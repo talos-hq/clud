@@ -374,6 +374,13 @@ blocks the command and tells the agent what to run instead.
 clud ships with a few built-in rules (bare `cargo`/`rustc` → `soldr cargo`,
 whole-disk `find /`). You add your own in `.clud/settings.json`.
 
+Projects with an executable root `push` and an attestation policy automatically
+use the `push-gate` rule (#2897). Branch pushes, `gh pr create`, and `gh pr ready`
+require a tree-bound HEAD attestation and, when installed, valid prooft Rust lint
+gates. Run `./push` to validate, attest, push and open the PR. This takes
+precedence over opt-in `pr_checks`; tags, deletions and default-branch pushes
+stay outside the gate. Override: `CLUD_BAD_CMD_OVERRIDE=push-gate:<reason>`.
+
 ### Turn it on
 
 The guard runs as a Claude Code hook. Add it once to `~/.claude/settings.json`

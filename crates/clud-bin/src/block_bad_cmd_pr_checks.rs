@@ -111,20 +111,9 @@ fn program_name(word: &str) -> &str {
 }
 
 fn statement_triggers(words: &[String]) -> bool {
-    // Skip `VAR=value` prefixes and transparent wrappers (`env`, `ghd`).
-    let mut rest = words;
-    while let Some(first) = rest.first() {
-        let is_assignment = first.contains('=') && !first.starts_with('-');
-        if is_assignment || matches!(program_name(first), "env" | "ghd" | "command") {
-            rest = &rest[1..];
-        } else {
-            break;
-        }
-    }
-    let Some(program) = rest.first() else {
+    let Some((program, args)) = command_parts(words) else {
         return false;
     };
-    let args = &rest[1..];
     match program_name(program) {
         "git" => {
             let sub = subcommand(args, &["-C", "-c", "--git-dir", "--work-tree"]);
@@ -142,9 +131,26 @@ fn statement_triggers(words: &[String]) -> bool {
     }
 }
 
+/// Shared command matching for the receipt and automatic attestation gates.
+pub(super) fn command_parts(words: &[String]) -> Option<(&str, &[String])> {
+    let mut rest = words;
+    while let Some(first) = rest.first() {
+        let assignment = first.contains('=') && !first.starts_with('-');
+        if assignment || matches!(program_name(first), "env" | "ghd" | "command" | "tap") {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    Some((program_name(rest.first()?), &rest[1..]))
+}
+
 /// The first non-flag argument and what follows it, skipping flags and the
 /// values of `value_flags`.
-fn subcommand<'a>(args: &'a [String], value_flags: &[&str]) -> Option<(&'a str, &'a [String])> {
+pub(super) fn subcommand<'a>(
+    args: &'a [String],
+    value_flags: &[&str],
+) -> Option<(&'a str, &'a [String])> {
     let mut i = 0;
     while let Some(word) = args.get(i) {
         if value_flags.contains(&word.as_str()) {

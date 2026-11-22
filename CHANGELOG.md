@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Automatically enforce `./push` for attestation-policy projects in the command
+  scanner, checking HEAD tree trailers and prooft Rust lint gates (#2897).
+
 ## 2.8.14 - 2026-09-23
 
 - The Claude-harness Codex bridge can recover clud-owned credentials during a

@@ -349,6 +349,15 @@ fn push_gate_reason(command: &str, cwd: &Path) -> Option<(&'static str, String)>
     if let Some(reason) = block_bad_cmd_stale_upstream::reason(command, cwd) {
         return Some(("STALE-UPSTREAM-BLOCKED", reason));
     }
+    if let Some(decision) = block_bad_cmd_push_gate::evaluate(command, cwd) {
+        return match decision {
+            block_bad_cmd_push_gate::Decision::Allow => None,
+            block_bad_cmd_push_gate::Decision::Deny(reason) => Some(("PUSH-GATE", reason)),
+            block_bad_cmd_push_gate::Decision::ReceiptDeny(reason) => {
+                Some(("PR-CHECKS-BLOCKED", reason))
+            }
+        };
+    }
     match block_bad_cmd_pr_checks::evaluate(command, cwd)? {
         block_bad_cmd_pr_checks::Decision::Deny(reason) => Some(("PR-CHECKS-BLOCKED", reason)),
         block_bad_cmd_pr_checks::Decision::Skipped => {
@@ -359,6 +368,23 @@ fn push_gate_reason(command: &str, cwd: &Path) -> Option<(&'static str, String)>
             None
         }
         block_bad_cmd_pr_checks::Decision::Allow => None,
+    }
+}
+
+fn log_push_denial(tag: &str, reason: &str, payload: &HookPayloadView) {
+    append_log(&format!("{tag}: {reason}"));
+    if tag == "PUSH-GATE" {
+        log_bad_cmd_denied(
+            &DenialProvenance {
+                matched_token: "git push / gh pr".into(),
+                normalized_program: "push-gate".into(),
+                rule_id: Some(block_bad_cmd_push_gate::RULE_ID.into()),
+                match_pattern: "git push / gh pr create / gh pr ready".into(),
+                match_mode: MatchMode::Glob,
+                source: None,
+            },
+            payload,
+        );
     }
 }
 
@@ -908,7 +934,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     // built-in `/code-review` hardcodes that range and clud does not own it.
     if event == PRE_TOOL_USE_EVENT && block_bad_cmd_gate::gates_tool(&payload.tool_name) {
         if let Some((tag, reason)) = push_gate_reason(&payload.command, &payload.cwd) {
-            append_log(&format!("{tag}: {reason}"));
+            log_push_denial(tag, &reason, &payload);
             println!("{}", deny_json(&reason));
             eprintln!("[clud] {reason}");
             return 2;
@@ -4194,6 +4220,9 @@ mod block_bad_cmd_grind_gate;
 
 #[path = "block_bad_cmd_stale_upstream.rs"]
 mod block_bad_cmd_stale_upstream;
+
+#[path = "block_bad_cmd_push_gate.rs"]
+mod block_bad_cmd_push_gate;
 
 #[path = "block_bad_cmd_pr_checks.rs"]
 mod block_bad_cmd_pr_checks;

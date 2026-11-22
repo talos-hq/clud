@@ -649,6 +649,14 @@ which test tier a change belongs in — lives in
   continues. Failing open there is deliberate: a broken guard must not become a
   wall in front of every tool call. The only in-repo user of
   `StdinMode::Piped`. See `docs/architecture/hook-dispatch.md`.
+- `block_bad_cmd_push_gate.rs` - automatic `./push` enforcement (#2897):
+  executable root `push` plus `[gate]` in `local-gate.toml` or
+  `ci-attestations.yml` selects this rule ahead of `pr_checks`. Branch pushes,
+  `gh pr create` and `gh pr ready` need HEAD's exact-tree `Local-Gate` trailer;
+  when installed, prooft must also verify every Rust lint gate within two seconds.
+  Tags, deletions and default-branch destinations are excluded.
+  `CLUD_BAD_CMD_OVERRIDE=push-gate:<reason>` logs the escape hatch. Git errors
+  fail open; fixture and injected-prooft tests live in `block_bad_cmd_push_gate_tests.rs`.
 - `block_bad_cmd_pr_checks.rs` - PR-checks gate (#2720): denies `git push` /
   `gh pr create` in a repo declaring `pr_checks.commands` until `clud pr-check`
   passed for `HEAD^{tree}`; pure `decide` over `Facts`, tests in
