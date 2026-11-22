@@ -168,6 +168,7 @@ pub fn child_env_policy_keys() -> Vec<&'static str> {
         "CLUD_EXE",
         running_process::ORIGINATOR_ENV_VAR,
         running_process::DAEMON_MARKER_ENV_VAR,
+        crate::process_scan::ORIGIN_START_ENV,
     ];
     keys.push(UNSAFE_MODE_ENV);
     keys.extend(crate::gc::session_tmp::OVERRIDDEN_KEYS.iter().copied());
@@ -263,6 +264,7 @@ fn apply_child_env_policy_with_nounset_opt_out(
         originator_key,
         running_process::DAEMON_MARKER_ENV_VAR,
         UNSAFE_MODE_ENV,
+        crate::process_scan::ORIGIN_START_ENV,
     ];
     if windows_stdio {
         strip_keys.extend(WINDOWS_STDIO_KEYS.iter().copied());
@@ -297,6 +299,15 @@ fn apply_child_env_policy_with_nounset_opt_out(
 
     let originator_value = format!("CLUD:{}", std::process::id());
     env.push((originator_key.to_string(), originator_value));
+    if let Some(origin_start) = crate::process_identity::origin_start(
+        std::process::id(),
+        crate::process_identity::self_start_time(),
+    ) {
+        env.push((
+            crate::process_scan::ORIGIN_START_ENV.into(),
+            origin_start.to_string(),
+        ));
+    }
 
     if windows_stdio {
         env.push(("PYTHONIOENCODING".to_string(), "utf-8".to_string()));

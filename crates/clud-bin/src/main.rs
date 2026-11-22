@@ -705,7 +705,7 @@ fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
             if *prompt {
                 return Some(clud::secret_prompt::run_doctor_prompt(!*no_open));
             }
-            clud::doctor::run(*json, *fix)
+            clud::doctor::run(*json, *fix, args.daemon_state_dir.as_deref())
         }
         args::Command::DshUpdate => {
             if !args.passthrough.is_empty() {
