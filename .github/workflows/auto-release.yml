@@ -732,6 +732,14 @@ jobs:
       # REL-009: one `clud-v<version>-<triple>-symbols.tar.zst` per target,
       # before the checksum step so SHA256SUMS lists every sidecar. A required
       # target (ci.symbols.REQUIRED_TARGETS) with no staged symbols fails here.
+      # ci.symbols runs zstd through ci.process (running-process only, PY-003);
+      # a managed interpreter, since the runner's system Python refuses pip.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install running-process
+        run: python -m pip install running-process==4.10.1
+
       - name: Pack debug-symbol sidecars
         shell: bash
         run: python -m ci.symbols pack debuginfo --version '${{ needs.preflight.outputs.version }}'
