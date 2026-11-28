@@ -120,9 +120,17 @@ belongs to; the release says it instead:
   the `target/<triple>/<profile>/` tree a local build's symbols live in.
 - Only `install` touches the network. The crash path and the startup
   notice never fetch.
+- **REL-009 (#2995):** releases from #2995 on publish
+  `clud-v<version>-<triple>-symbols.tar.zst` instead of the `.dwp`: the full
+  DWARF split from the shipped binary post-link (`ci/symbols.py`). When
+  `SHA256SUMS` lists that asset, `install` fetches it, verifies it, and
+  caches its `clud.debug` (the name the binary's `.gnu_debuglink` records)
+  under the same `<build-id>/` directory. Older releases still get their
+  `.dwp`.
 
-Windows and macOS publish no sidecar, so they are out of scope; publishing
-`.pdb` / `.dSYM` would reuse the same `BUILD-IDS.txt` shape.
+Windows and macOS `.pdb` / `.dSYM` sidecars are packed and published when the
+build lane produced one, but `install` only pairs ELF reports today; pairing
+them would reuse the same `BUILD-IDS.txt` shape.
 
 ## Test coverage
 

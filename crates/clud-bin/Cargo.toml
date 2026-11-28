@@ -120,6 +120,9 @@ zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 # archives. Pure Rust; flate2 is already in the tree through `zip`.
 tar = "0.4"
 flate2 = "1"
+# REL-009 (#2995): `clud symbols install` unpacks the release's
+# `-symbols.tar.zst` sidecar. Pure-Rust decoder: no zstd C dep.
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 vt100 = "0.16"
 unicode-width = "0.2"
 vte = "0.15"

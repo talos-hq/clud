@@ -1331,50 +1331,50 @@ Because `publish-pypi` failed, the dependent `publish-release` job was skipped,
 so those tags produced no GitHub release either — the pipeline was silently
 broken for three tags.
 
-`split-debuginfo = "packed"` produces the `.dwp` sidecar, but Cargo/toolchain
-combinations can still leave `.debug_*` sections in the linked executable.
-`strip = "debuginfo"` is therefore the release-wheel boundary: it removes only
-debug sections after the sidecar exists, while retaining the ordinary symbol
-table used by runtime diagnostics. The release x86_64 Linux wheel is capped at
-20 MB, so a future regression fails before PyPI upload.
+REL-009 (forge-ci/ci.yml#573, #2995) replaced the `.dwp` with a post-link
+split. `[profile.release]` keeps `debug = "line-tables-only"`, sets
+`split-debuginfo = "off"` (a `.dwp` duplicates DWARF the binary still carries,
+soldr#3038) and no longer sets `strip = "debuginfo"`, which threw away exactly
+what a sidecar must carry. `ci/symbols.py::split_wheel` then rewrites the final
+wheel's `clud`: `objcopy --only-keep-debug` to `clud.debug`, `strip
+--strip-debug`, `objcopy --add-gnu-debuglink=clud.debug`. The shims are only
+stripped. The shipped ELF is as small as before (no `.debug_*`, which
+`verify_no_elf_debug_sections` still asserts), and the release x86_64 Linux
+wheel stays capped at 20 MB, so a regression fails before PyPI upload.
 
-Only Linux changes. `packed` is already MSVC's default. On Apple it would select
-the `.dSYM` bundle, which means rustc runs `dsymutil` at link time -- the one
-way this setting could plausibly break a cross lane. It cannot: `soldr prepare`
-probes for dsymutil and, when it is missing, exports `-Csplit-debuginfo=off` in
-both `CARGO_TARGET_<T>_RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` for Apple
-triples, which outranks the profile key. Verified by inspecting `soldr prepare
---github-env` output per triple: the override is emitted for
-`aarch64-apple-darwin` and for neither `x86_64-unknown-linux-gnu` nor
-`x86_64-pc-windows-msvc`. That asymmetry is load-bearing -- if soldr ever
-emitted it for linux-gnu, this fix would silently stop working and the wheel
-would grow back.
+MSVC always writes `clud.pdb`. Apple gets `.dSYM` from
+`CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` in `ci/xbuild.py::build_env`,
+because a profile key cannot differ per target. `soldr prepare` still exports
+`-Csplit-debuginfo=off` for Apple triples when dsymutil is missing on the cross
+host, which outranks it, so those lanes may stage no `.dSYM`.
 
-The `.dwp` is attached to the GitHub release, and the routing is the part to not
-break:
+The sidecars are attached to the GitHub release, and the routing is the part to
+not break:
 
-- `ci/xbuild.py::collect_debuginfo` stages it under `dist-debuginfo/`,
-  **never** `dist/`. `_build-target.yml` uploads `dist/*` as the `wheels-*`
-  artifact and `publish-pypi` hands that to twine as `packages-dir`; a
-  non-package file there is the exact 400 this change removes.
+- `ci/xbuild.py::collect_debuginfo` stages `clud-<triple>.debug` / `.pdb` /
+  `.dSYM` under `dist-debuginfo/`, **never** `dist/`. `_build-target.yml`
+  uploads `dist/*` as the `wheels-*` artifact and `publish-pypi` hands that to
+  twine as `packages-dir`; a non-package file there fails the upload.
 - It ships as its own `debuginfo-<triple>` artifact, which `wheels-*` cannot
   match. Only `publish-release` downloads that pattern.
-- Every hop is non-fatal (`if-no-files-found: ignore`, `continue-on-error`,
-  `fail_on_unmatched_files: false`), because targets where `packed` writes no
-  `.dwp` must not block a release. The guarantee `fail_on_unmatched_files` used
-  to give is asserted explicitly instead: the checksums step runs
-  `ls dist/*.whl`.
-- Beside each `.dwp`, `ci/build_ids.py` stages a `clud-<triple>.build-id`
+- `publish-release` runs `python -m ci.symbols pack debuginfo --version <v>`,
+  which turns each staged file into `clud-v<version>-<triple>-symbols.tar.zst`
+  before the checksums step, so `SHA256SUMS` lists every sidecar. It fails the
+  release when a target in `ci.symbols.REQUIRED_TARGETS` (both Linux GNU
+  triples) staged nothing. A `.pdb` / `.dSYM` that exists is packed too.
+- Beside each `.debug`, `ci/build_ids.py` stages a `clud-<triple>.build-id`
   fragment read from the shipped wheel's `clud`. `publish-release` folds them
   into a `BUILD-IDS.txt` asset before the checksums step, so `SHA256SUMS`
   covers it; `clud symbols install` pairs a report to a sidecar through it
-  ([crash-reports.md](crash-reports.md#sidecar-pairing-by-published-build-id-1016)).
-  No PR workflow runs `publish-release`, so this path is exercised only by a
-  release.
+  ([crash-reports.md](crash-reports.md#sidecar-pairing-by-published-build-id-1016))
+  and installs `clud.debug` from the archive, falling back to the legacy
+  `clud-<triple>.dwp` for releases before #2995. No PR workflow runs
+  `publish-release`, so this path is exercised only by a release.
 
-Only `clud` itself gets a `.dwp`. It is the sole binary that installs the crash
-reporter, and the shims currently share its whole dep tree, so publishing all
-five would put ~900 MB of near-duplicate DWARF on every release page.
+Only `clud` itself gets a sidecar. It is the sole binary that installs the
+crash reporter, and the shims currently share its whole dep tree, so
+publishing all five would put ~900 MB of near-duplicate DWARF on every release
+page.
 
 Maturin's binary binding includes every enabled Cargo `[[bin]]`. The wheel
 packer removes `clud-ctrlc-probe` after packaging because it is a real-signal
@@ -1801,5 +1801,6 @@ Not fixed here, recorded so they are not rediscovered:
   save ~3–5 minutes at the cost of the uniform template and the structural
   "exec cannot compile" guarantee.
 - **Bundle size.** Each harness statically links the whole workspace; per-OS
-  filtering is applied in `ci/bundle.py`, but `split-debuginfo = "packed"` plus
-  excluding the debug files from the bundle would cut substantially more.
+  filtering is applied in `ci/bundle.py`, but splitting the debug info out
+  (as the release wheel does, `ci/symbols.py`) and excluding it from the
+  bundle would cut substantially more.

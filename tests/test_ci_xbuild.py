@@ -27,7 +27,7 @@ def test_linux_runner_wraps_cargo_with_memory_limit(monkeypatch) -> None:
     assert xbuild._run_argv(["cargo", "clippy"]) == [
         "bash",
         "-c",
-        "ulimit -v 13000000; exec \"$@\"",
+        'ulimit -v 13000000; exec "$@"',
         "clud-xbuild",
         "cargo",
         "clippy",
@@ -132,8 +132,10 @@ def test_static_musl_build_stages_one_verified_native_binary(
     monkeypatch.setattr(
         xbuild.process,
         "run",
-        lambda *_args, **_kwargs: native_calls.append(_args)
-        or SimpleNamespace(returncode=0, stdout="clud 2.9.0\n", stderr=""),
+        lambda *_args, **_kwargs: (
+            native_calls.append(_args)
+            or SimpleNamespace(returncode=0, stdout="clud 2.9.0\n", stderr="")
+        ),
     )
     args = argparse.Namespace(
         target=target, strategy="soldr", profile=profile, defer_native_version_check=defer
@@ -197,13 +199,6 @@ def test_release_linux_wheel_builds_without_zig() -> None:
     assert "CARGO_ZIGBUILD_PYTHON_PATH" not in source
 
 
-def test_release_profile_strips_debug_sections_but_keeps_runtime_symbols() -> None:
-    import tomllib
-
-    cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    assert cargo["profile"]["release"]["strip"] == "debuginfo"
-
-
 def test_release_linux_wheel_env_sets_no_whisper_vars(monkeypatch) -> None:
     """The release manylinux wheel no longer carries whisper's static C++ link
     mechanism (#1207).
@@ -256,7 +251,7 @@ def test_release_wheel_stripping_receives_the_explicit_cross_target(monkeypatch,
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     monkeypatch.setattr(wheel_repair, "repair_windows_gnu_wheel", lambda _wheel: None)
-    monkeypatch.setattr(xbuild, "collect_debuginfo", lambda *_args: None)
+    monkeypatch.setattr(xbuild, "collect_debuginfo", lambda *_args: [])
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="release")
     assert xbuild.cmd_wheel(args) == 0
@@ -273,7 +268,7 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
     monkeypatch.setattr(xbuild, "build_env", lambda *_args: {"CARGO_TARGET_DIR": "build-output"})
     monkeypatch.setattr(xbuild, "run", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
-    monkeypatch.setattr(xbuild, "collect_debuginfo", lambda *_args: None)
+    monkeypatch.setattr(xbuild, "collect_debuginfo", lambda *_args: [])
 
     def fake_build(**kwargs):
         seen["target_dir"] = kwargs["target_dir"]
@@ -398,66 +393,50 @@ def test_windows_soldr_env_folds_shadowed_rustflags_into_encoded() -> None:
     assert rustflags_key not in env
 
 
-def test_debuginfo_is_staged_outside_dist_so_it_cannot_reach_pypi(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    """The `.dwp` must never enter `dist/`.
+def test_linux_debuginfo_is_split_from_the_wheel_outside_dist(tmp_path, monkeypatch) -> None:
+    """REL-009: the ELF sidecar comes from a post-link split of the shipped wheel.
 
-    `_build-target.yml` uploads `dist/*` as the `wheels-*` artifact and
-    `publish-pypi` hands that straight to twine, which rejects a non-package
-    file -- the exact 400 that killed 2.7.2-2.7.4.
+    It is staged in `dist-debuginfo/`, never `dist/`: `_build-target.yml`
+    uploads `dist/*` as the `wheels-*` artifact and `publish-pypi` hands that
+    straight to twine, which rejects a non-package file.
     """
+    from ci import symbols
+
     target = "x86_64-unknown-linux-gnu"
-    release = tmp_path / "target" / target / "release"
-    release.mkdir(parents=True)
-    (release / "clud.dwp").write_bytes(b"dwarf")
-    # Neither shim installs the crash reporter and each .dwp is ~91 MB of the
-    # same DWARF, so only the main binary's symbols are published.
-    (release / "clud-shim.dwp").write_bytes(b"dwarf")
-    (release / "mock-agent.dwp").write_bytes(b"dwarf")
-    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    wheel = tmp_path / "dist" / "clud.whl"
+    calls: list[tuple[Path, str, Path]] = []
+
+    def split(wheel_arg: Path, target_arg: str, out: Path) -> Path:
+        calls.append((wheel_arg, target_arg, out))
+        return out / f"clud-{target_arg}.debug"
+
+    monkeypatch.setattr(symbols, "split_wheel", split)
     monkeypatch.setattr(xbuild, "DEBUGINFO_DIR", tmp_path / "dist-debuginfo")
 
-    staged = xbuild.collect_debuginfo(target, "release")
+    staged = xbuild.collect_debuginfo(target, "release", [wheel])
 
-    assert [path.name for path in staged] == [f"clud-{target}.dwp"]
-    assert all(path.parent == tmp_path / "dist-debuginfo" for path in staged)
-    assert not (tmp_path / "dist").exists()
-    assert f"clud-{target}.dwp (5 bytes)" in capsys.readouterr().out
+    assert calls == [(wheel, target, tmp_path / "dist-debuginfo")]
+    assert staged == [tmp_path / "dist-debuginfo" / f"clud-{target}.debug"]
 
 
-def test_debuginfo_is_found_in_deps_when_cargo_does_not_uplift_it(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    """2.7.5 shipped with no sidecar because only the uplifted path was checked.
+def test_apple_release_builds_request_a_dsym(monkeypatch) -> None:
+    import ci.env
 
-    The wheel shrank 101 MB -> 47 MB, proving the DWARF left the ELF, yet
-    `release/clud.dwp` did not exist: under maturin's `cargo rustc --bin`,
-    cargo uplifts the binary out of `deps/` but not reliably its `.dwp`. The
-    hash suffix is matched exactly so a sibling bin is never mistaken for
-    clud's own.
-    """
-    target = "x86_64-unknown-linux-gnu"
-    deps = tmp_path / "target" / target / "release" / "deps"
-    deps.mkdir(parents=True)
-    (deps / "clud-2f8a1c9d4e6b7a05.dwp").write_bytes(b"dwarf")
-    (deps / "clud_shim-9b3c7e1a2d4f6508.dwp").write_bytes(b"other")
-    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
-    monkeypatch.setattr(xbuild, "DEBUGINFO_DIR", tmp_path / "dist-debuginfo")
-
-    staged = xbuild.collect_debuginfo(target, "release")
-
-    assert [path.name for path in staged] == [f"clud-{target}.dwp"]
-    assert staged[0].read_bytes() == b"dwarf"
-    assert not (tmp_path / "dist").exists()
-    assert f"clud-{target}.dwp (5 bytes)" in capsys.readouterr().out
+    monkeypatch.setattr(ci.env, "build_env", lambda: {})
+    assert (
+        xbuild.build_env("aarch64-apple-darwin", "soldr")["CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO"]
+        == "packed"
+    )
+    assert "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO" not in xbuild.build_env(
+        "x86_64-unknown-linux-gnu", "soldr"
+    )
 
 
-def test_missing_debuginfo_is_reported_but_never_fatal(tmp_path, monkeypatch) -> None:
-    """Targets where `packed` writes no `.dwp` must not block a release."""
+def test_missing_native_debuginfo_is_left_to_the_release_gate(tmp_path, monkeypatch) -> None:
+    """A build job reports a missing `.pdb`; `ci.symbols pack` decides if it is fatal."""
     target = "aarch64-pc-windows-msvc"
     (tmp_path / "target" / target / "release").mkdir(parents=True)
-    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    monkeypatch.setattr(xbuild, "cargo_target_dir", lambda _env, _default: tmp_path / "target")
     monkeypatch.setattr(xbuild, "DEBUGINFO_DIR", tmp_path / "dist-debuginfo")
 
     assert xbuild.collect_debuginfo(target, "release") == []

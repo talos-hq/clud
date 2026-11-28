@@ -480,13 +480,13 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      # Sidecar debug info (`.dwp`), staged by ci/xbuild.py::collect_debuginfo
+      # Debug-symbol sidecar input (REL-009): Linux `clud-<triple>.debug`,
+      # MSVC `.pdb`, Apple `.dSYM`, staged by ci/xbuild.py::collect_debuginfo
       # into dist-debuginfo/ rather than dist/. That separation is what keeps
       # it off PyPI: only dist/* becomes a `wheels-*` artifact, and `wheels-*`
       # is the only pattern publish-pypi downloads into its packages-dir.
-      # `ignore` rather than `error`: a target that produces no .dwp (MSVC,
-      # Apple) must not fail the release. The collector logs each file's path
-      # and size, so an unexpected absence is visible in this job's log.
+      # `ignore` here; the release job's `ci.symbols pack` step is the gate
+      # that fails a release missing a required sidecar.
       - name: Upload debug info
         if: ${{ inputs.wheel-artifact != '' }}
         uses: actions/upload-artifact@v4

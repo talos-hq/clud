@@ -695,13 +695,12 @@ jobs:
           github-token: ${{ github.token }}
           path: standalone
 
-      # Sidecar debug info for the released binaries (Linux `.dwp`; see
-      # Cargo.toml [profile.release]). Downloaded into its own directory --
-      # never dist/ -- and only here, so it can never reach publish-pypi's
-      # packages-dir. Non-fatal: symbols are a nice-to-have, the release is not
-      # allowed to fail because a target produced none.
+      # Debug-symbol sidecars (REL-009, #2995; see Cargo.toml [profile.release]
+      # and ci/symbols.py). Downloaded into its own directory -- never dist/ --
+      # and only here, so it can never reach publish-pypi's packages-dir. Not
+      # continue-on-error: the "Pack debug-symbol sidecars" step below fails
+      # the release when a required target staged no symbols.
       - name: Download debug info
-        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: debuginfo-*
@@ -717,10 +716,10 @@ jobs:
         run: python -m installer.verify_native_assets '${{ needs.preflight.outputs.version }}' standalone
 
       # #1016: each Linux build job staged a one-line `clud-<triple>.build-id`
-      # fragment beside its `.dwp`, read from the shipped binary. This is the
+      # fragment beside its `.debug`, read from the shipped binary. This is the
       # only job where every triple's fragments meet, so fold them into one
       # BUILD-IDS.txt asset here -- before the checksum step, so SHA256SUMS
-      # covers it. `clud symbols install` fetches a `.dwp` only when the crash
+      # covers it. `clud symbols install` fetches a sidecar only when the crash
       # report's build-id matches this file's entry for its triple.
       - name: Combine build-ids
         shell: bash
@@ -730,15 +729,22 @@ jobs:
             python -m ci.build_ids combine debuginfo
           fi
 
+      # REL-009: one `clud-v<version>-<triple>-symbols.tar.zst` per target,
+      # before the checksum step so SHA256SUMS lists every sidecar. A required
+      # target (ci.symbols.REQUIRED_TARGETS) with no staged symbols fails here.
+      - name: Pack debug-symbol sidecars
+        shell: bash
+        run: python -m ci.symbols pack debuginfo --version '${{ needs.preflight.outputs.version }}'
+
       - name: Generate checksums
         shell: bash
         run: |
           set -euo pipefail
-          # `fail_on_unmatched_files` below had to relax to tolerate a missing
-          # .dwp, so assert the load-bearing half of it here instead: a release
+          # `fail_on_unmatched_files` below is relaxed for the optional asset
+          # directories, so assert the load-bearing half of it here instead: a release
           # with no wheels is always a bug.
           ls dist/*.whl > /dev/null
-          # Spans `debuginfo/` as well as `dist/`: a `.dwp` is fetched over the
+          # Spans `debuginfo/` as well as `dist/`: a sidecar is fetched over the
           # network and fed to a symbolizer, which is exactly the asset that
           # wants a checksum, and #1016 builds on SHA256SUMS covering every
           # attached file. Hashing happens inside each directory so the entries
@@ -795,9 +801,9 @@ jobs:
             dist/*
             debuginfo/*
             standalone/*
-          # False only because `debuginfo/*` is legitimately allowed to be
-          # empty. The "dist must not be empty" guard it used to provide is
-          # asserted explicitly by the checksums step above.
+          # False so a missing optional asset directory does not fail the
+          # upload. The "dist must not be empty" guard is asserted by the
+          # checksums step, and the sidecars by "Pack debug-symbol sidecars".
           fail_on_unmatched_files: false
 
   publish-candidate-catalog:

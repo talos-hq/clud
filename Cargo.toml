@@ -79,29 +79,20 @@ debug = "line-tables-only"
 opt-level = 1
 
 [profile.release]
+# REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as
+# a `<name>-v<version>-<triple>-symbols.tar.zst` sidecar instead of throwing
+# it away. Line tables (and the symbol table) are always generated; nothing is
+# stripped at build time -- `strip = "debuginfo"` is banned because it
+# discards exactly what the sidecar must carry.
 debug = "line-tables-only"
-# Cargo performs this after it has produced the packed `.dwp` sidecar.  Unlike
-# `strip = "symbols"`, this retains the normal symbol table used by runtime
-# diagnostics while ensuring a wheel cannot accidentally retain `.debug_*`.
-strip = "debuginfo"
-# Move the bulk of the DWARF into a sidecar instead of the shipped binary.
-# On ELF that debug info is embedded, which is why the manylinux wheel was
-# ~7x the Windows/macOS ones (those always wrote a `.pdb` / `.dSYM` sidecar)
-# and why 2.7.2/2.7.3/2.7.4 all died on PyPI's 100 MB project limit.
-# Only Linux actually changes. `packed` is already MSVC's default, and on
-# Apple it selects the `.dSYM` bundle -- but `soldr prepare` exports
-# `-Csplit-debuginfo=off` for Apple triples whenever dsymutil is unavailable,
-# which outranks this profile key, so the Apple cross lanes cannot break on it.
-# On ELF it emits a `.dwp` and moves `.debug_info` / `.debug_str` (and,
-# depending on DWARF version, `.debug_ranges`) out of the binary -- 72-91 MB of
-# the 2.7.4 `clud`'s 137 MB, projecting the wheel from 105 MB to ~40-44 MB.
-# `.debug_line` stays embedded, so a panic in a production wheel still
-# resolves file:line without fetching anything, and function names still come
-# from `.symtab`. What moves to the sidecar is the inlined-subroutine DIEs:
-# without the `.dwp` a backtrace gives one file:line per *physical* frame
-# instead of the expanded inline caller chain, so the sidecar is not optional
-# for full-fidelity traces. It is attached to the GitHub release
-# (ci/xbuild.py::collect_debuginfo) for the fetch path tracked by #1016.
-# [profile.dev] deliberately keeps everything embedded: a developer's crash
+# `off`, not `packed`: on ELF a `.dwp` duplicates DWARF the binary still
+# carries (soldr#3038). Linux instead links one fully-debug binary and
+# ci/symbols.py splits it post-link (`objcopy --only-keep-debug`, then
+# `strip --strip-debug`, then `objcopy --add-gnu-debuglink`), so the wheel
+# binary is as small as the old `strip = "debuginfo"` one while every DWARF
+# byte lands in the sidecar. MSVC always writes a `.pdb` regardless; Apple
+# triples get `packed` (a `.dSYM`) from ci/xbuild.py's per-target
+# `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO`, since a profile key cannot differ
+# per target. [profile.dev] keeps everything embedded: a developer's crash
 # must symbolicate with no sidecar at all.
-split-debuginfo = "packed"
+split-debuginfo = "off"
