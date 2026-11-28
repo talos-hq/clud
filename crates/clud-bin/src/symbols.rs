@@ -1216,8 +1216,13 @@ mod tests {
         let payload = symbols_archive(SYMBOLS_MEMBER, b"split dwarf");
         let mut net = release(BUILD_ID, &payload);
         let asset = symbols_asset_name("2.8.50", LINUX).unwrap();
-        assert_eq!(asset, "clud-v2.8.50-x86_64-unknown-linux-gnu-symbols.tar.zst");
-        net.manifest = net.manifest.replace(&sidecar_asset_name(LINUX).unwrap(), &asset);
+        assert_eq!(
+            asset,
+            "clud-v2.8.50-x86_64-unknown-linux-gnu-symbols.tar.zst"
+        );
+        net.manifest = net
+            .manifest
+            .replace(&sidecar_asset_name(LINUX).unwrap(), &asset);
 
         let code = install_with(&[report], &|url| net.fetch(url), &cache);
 
