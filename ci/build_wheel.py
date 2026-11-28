@@ -160,8 +160,8 @@ def strip_elf_debug(path: Path, target: str) -> None:
 def remove_elf_debug_metadata(wheel: Path, *, target: str | None = None) -> bool:
     """Remove the residual ELF debug-GDB section from release wheel scripts.
 
-    Cargo's ``strip = "debuginfo"`` removes DWARF but intentionally retains
-    ``.debug_gdb_scripts``. It is not symbol data, yet its debug-prefixed name
+    The post-link ``strip --strip-debug`` (ci/symbols.py) removes DWARF but
+    retains the allocated ``.debug_gdb_scripts``. It is not symbol data, yet its debug-prefixed name
     violates the artifact contract and confused the original audit. objcopy
     removes that one section without touching ``.symtab``.
     """

@@ -116,8 +116,7 @@ def test_record_then_combine_produces_one_sorted_manifest(tmp_path: Path) -> Non
 
     assert out == debuginfo / "BUILD-IDS.txt"
     assert out.read_text() == (
-        f"{arm_id.hex()}  aarch64-unknown-linux-gnu\n"
-        f"{BUILD_ID.hex()}  x86_64-unknown-linux-gnu\n"
+        f"{arm_id.hex()}  aarch64-unknown-linux-gnu\n{BUILD_ID.hex()}  x86_64-unknown-linux-gnu\n"
     )
     # Fragments are folded away so they are not attached as assets of their own;
     # the sidecar itself is untouched.
@@ -153,7 +152,7 @@ def test_the_asset_name_matches_the_fetcher() -> None:
     assert f'pub const BUILD_IDS_ASSET: &str = "{build_ids.BUILD_IDS_ASSET}";' in source
 
 
-def test_release_wheel_records_the_build_id_when_a_dwp_was_staged(
+def test_release_wheel_records_the_build_id_when_a_sidecar_was_staged(
     monkeypatch, tmp_path: Path
 ) -> None:
     target = "x86_64-unknown-linux-gnu"
@@ -170,7 +169,7 @@ def test_release_wheel_records_the_build_id_when_a_dwp_was_staged(
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     monkeypatch.setattr(wheel_repair, "repair_windows_gnu_wheel", lambda _wheel: None)
     monkeypatch.setattr(
-        xbuild, "collect_debuginfo", lambda *_args: [debuginfo / f"clud-{target}.dwp"]
+        xbuild, "collect_debuginfo", lambda *_args: [debuginfo / f"clud-{target}.debug"]
     )
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="release")

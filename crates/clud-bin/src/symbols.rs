@@ -4,16 +4,15 @@
 //! line tables in the binary itself (#374 PR 1, see
 //! [`crate::crash_report`]), so a backtrace resolves to file:line with
 //! nothing to fetch. Local dev builds stop there — everything is
-//! embedded. Release builds no longer do: `[profile.release]` sets
-//! `split-debuginfo = "packed"`, which moves the rest of the DWARF into
-//! a sidecar (a `.dwp` on Linux, the `.pdb` / `.dSYM` Windows and macOS
-//! always produced) so the manylinux wheel fits under PyPI's 100 MB
-//! project limit. What a release binary loses without its `.dwp` is the
-//! inlined-subroutine DIEs: file:line still resolves per *physical*
-//! frame and function names still come from `.symtab`, but the expanded
-//! inline caller chain does not. CI attaches the `.dwp` to the GitHub
-//! release, so the "fetch sidecars on first unsymbolicated report" path
-//! from the original issue is real work again rather than a no-op.
+//! embedded. Release builds no longer do: since REL-009 (#2995) CI splits
+//! the DWARF out of the linked Linux binary post-link (`ci/symbols.py`) and
+//! publishes it as `clud-v<version>-<triple>-symbols.tar.zst`, so the
+//! manylinux wheel fits under PyPI's 100 MB project limit. Releases before
+//! #2995 published a `.dwp` instead, which `install` still fetches for
+//! them. The sidecar carries the line tables and inlined-subroutine DIEs a
+//! release binary no longer has; function names still come from
+//! `.symtab`, so the "fetch sidecars on first unsymbolicated report" path
+//! from the original issue is real work rather than a no-op.
 //!
 //! - `clud symbols` (bare) prints a five-line summary of the crash-
 //!   reports directory.
@@ -82,6 +81,76 @@ pub fn sidecar_asset_name(target: &str) -> Option<String> {
 pub fn sidecar_url(version: &str, target: &str) -> Option<String> {
     let asset = sidecar_asset_name(target)?;
     Some(format!("{RELEASE_DOWNLOAD_BASE}/{version}/{asset}"))
+}
+
+/// The REL-009 (#2995) debug-symbol sidecar asset for `version` / `target`.
+///
+/// Releases from #2995 on ship `clud-v<version>-<triple>-symbols.tar.zst`,
+/// a zstd tarball holding [`SYMBOLS_MEMBER`]: the full DWARF split from the
+/// shipped binary post-link by `ci/symbols.py`. Must match
+/// `symbols_asset_name` there. Older releases only have the legacy
+/// [`sidecar_asset_name`] `.dwp`, which [`install_with`] still falls back to.
+#[must_use]
+pub fn symbols_asset_name(version: &str, target: &str) -> Option<String> {
+    target
+        .contains("-linux-")
+        .then(|| format!("clud-v{version}-{target}-symbols.tar.zst"))
+}
+
+/// The debug file inside a [`symbols_asset_name`] archive, and the name it is
+/// installed under: the binary's `.gnu_debuglink` records this name.
+pub const SYMBOLS_MEMBER: &str = "clud.debug";
+
+/// Pull [`SYMBOLS_MEMBER`] out of a `-symbols.tar.zst` asset.
+pub(crate) fn extract_symbols(archive: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let decoder = ruzstd::decoding::StreamingDecoder::new(archive)
+        .map_err(|err| format!("not a zstd stream: {err}"))?;
+    let mut tar = tar::Archive::new(decoder);
+    let entries = tar.entries().map_err(|err| format!("bad tar: {err}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|err| format!("bad tar entry: {err}"))?;
+        let is_member = entry
+            .path()
+            .map(|path| path.as_os_str() == SYMBOLS_MEMBER)
+            .unwrap_or(false);
+        if is_member {
+            let mut bytes = Vec::new();
+            entry
+                .read_to_end(&mut bytes)
+                .map_err(|err| format!("cannot read {SYMBOLS_MEMBER}: {err}"))?;
+            return Ok(bytes);
+        }
+    }
+    Err(format!("archive holds no {SYMBOLS_MEMBER}"))
+}
+
+/// Which published asset to fetch: the REL-009 archive when the release's
+/// manifest lists it, else the legacy `.dwp`.
+struct Choice {
+    asset: String,
+    url: String,
+    /// `Some(member)` when the asset is an archive to unpack.
+    member: Option<&'static str>,
+}
+
+fn choose_asset(manifest: &str, version: &str, target: &str, legacy: &str) -> Option<Choice> {
+    if let Some(asset) = symbols_asset_name(version, target) {
+        if expected_sha256(manifest, &asset).is_some() {
+            let url = format!("{RELEASE_DOWNLOAD_BASE}/{version}/{asset}");
+            return Some(Choice {
+                asset,
+                url,
+                member: Some(SYMBOLS_MEMBER),
+            });
+        }
+    }
+    Some(Choice {
+        asset: legacy.to_string(),
+        url: sidecar_url(version, target)?,
+        member: None,
+    })
 }
 
 /// The release's checksum manifest, which covers the sidecar assets.
@@ -484,14 +553,15 @@ pub fn install_with(reports: &[PathBuf], fetch: Fetch, cache_root: &Path) -> i32
         return 0;
     };
 
-    let destination = cache_root.join(&build_id).join(&asset);
-    if destination.is_file() {
-        println!(
-            "clud symbols: already have {} ({})",
-            asset,
-            destination.display()
-        );
-        return 0;
+    for have in [SYMBOLS_MEMBER, asset.as_str()] {
+        let destination = cache_root.join(&build_id).join(have);
+        if destination.is_file() {
+            println!(
+                "clud symbols: already have {have} ({})",
+                destination.display()
+            );
+            return 0;
+        }
     }
 
     // Pair first. Only a build-id the release published for this triple may
@@ -556,6 +626,12 @@ pub fn install_with(reports: &[PathBuf], fetch: Fetch, cache_root: &Path) -> i32
         );
         return 1;
     }
+    // REL-009 releases publish a `-symbols.tar.zst`; older ones a `.dwp`.
+    let Some(Choice { asset, url, member }) = choose_asset(&manifest, &version, &target, &asset)
+    else {
+        eprintln!("clud symbols: no sidecar URL for {target}");
+        return 1;
+    };
     // The expected digest is read *before* the payload, so there is never a
     // window where a downloaded file exists with nothing to check it against.
     let Some(expected) = expected_sha256(&manifest, &asset) else {
@@ -567,10 +643,6 @@ pub fn install_with(reports: &[PathBuf], fetch: Fetch, cache_root: &Path) -> i32
         return 1;
     };
 
-    let Some(url) = sidecar_url(&version, &target) else {
-        eprintln!("clud symbols: no sidecar URL for {target}");
-        return 1;
-    };
     println!("clud symbols: fetching {url}");
     let bytes = match fetch(&url) {
         Ok(bytes) => bytes,
@@ -590,6 +662,16 @@ pub fn install_with(reports: &[PathBuf], fetch: Fetch, cache_root: &Path) -> i32
         );
         return 1;
     }
+    let (bytes, destination) = match member {
+        Some(member) => match extract_symbols(&bytes) {
+            Ok(debug) => (debug, cache_root.join(&build_id).join(member)),
+            Err(err) => {
+                eprintln!("clud symbols: cannot unpack {asset}: {err}");
+                return 1;
+            }
+        },
+        None => (bytes, cache_root.join(&build_id).join(&asset)),
+    };
 
     if let Some(parent) = destination.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
@@ -1107,6 +1189,59 @@ mod tests {
         assert_eq!(seen[0], build_ids_url("2.8.0"), "pairing is checked first");
         assert_eq!(seen[1], checksum_manifest_url("2.8.0"));
         assert_eq!(seen[2], sidecar_url("2.8.0", LINUX).unwrap());
+    }
+
+    /// A REL-009 `-symbols.tar.zst` holding `member` with `data`.
+    fn symbols_archive(member: &str, data: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, member, data).unwrap();
+        let tar = builder.into_inner().unwrap();
+        ruzstd::encoding::compress_to_vec(
+            tar.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        )
+    }
+
+    /// REL-009 (#2995): a release whose SHA256SUMS lists the
+    /// `-symbols.tar.zst` asset installs its `clud.debug`, not the `.dwp`.
+    #[test]
+    fn a_rel_009_release_installs_the_debug_file_from_the_symbols_archive() {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let report = report_in(tmp.path(), "2.8.50", Some(BUILD_ID));
+        let cache = tmp.path().join("symbols");
+        let payload = symbols_archive(SYMBOLS_MEMBER, b"split dwarf");
+        let mut net = release(BUILD_ID, &payload);
+        let asset = symbols_asset_name("2.8.50", LINUX).unwrap();
+        assert_eq!(
+            asset,
+            "clud-v2.8.50-x86_64-unknown-linux-gnu-symbols.tar.zst"
+        );
+        net.manifest = net
+            .manifest
+            .replace(&sidecar_asset_name(LINUX).unwrap(), &asset);
+
+        let code = install_with(&[report], &|url| net.fetch(url), &cache);
+
+        assert_eq!(code, 0);
+        let installed = cache.join(BUILD_ID).join(SYMBOLS_MEMBER);
+        assert_eq!(fs::read(&installed).unwrap(), b"split dwarf");
+        let seen = net.seen.borrow();
+        assert_eq!(
+            seen[2],
+            format!("{RELEASE_DOWNLOAD_BASE}/2.8.50/{asset}"),
+            "the REL-009 asset is fetched, not the legacy .dwp"
+        );
+    }
+
+    #[test]
+    fn an_archive_without_the_debug_file_is_refused() {
+        let archive = symbols_archive("other.debug", b"x");
+        assert!(extract_symbols(&archive).is_err());
+        assert!(extract_symbols(b"not zstd").is_err());
     }
 
     /// Mismatch: a local build or a same-version rebuild. Skip, not an error,

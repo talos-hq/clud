@@ -33,7 +33,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import shlex
 import shutil
 import sys
@@ -151,6 +150,10 @@ def build_env(target: str, strategy: str) -> dict[str, str]:
     # Fresh-checkout CI has no prior incremental state to reuse; incremental
     # only costs compile time and target/ size here.
     env.setdefault("CARGO_INCREMENTAL", "0")
+    if target.endswith("-apple-darwin"):
+        # REL-009: Apple ships a `.dSYM` sidecar. `[profile.release]` says
+        # `off` for ELF's sake and a profile key cannot differ per target.
+        env.setdefault("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO", "packed")
     return env
 
 
@@ -402,64 +405,22 @@ DEBUGINFO_DIR = ROOT / "dist-debuginfo"
 DEV_WHEEL_COMPRESSLEVEL = 1
 
 
-def collect_debuginfo(target: str, profile: str) -> list[Path]:
-    """Stage this triple's sidecar debug info for the release job.
+def collect_debuginfo(target: str, profile: str, wheels: list[Path] | None = None) -> list[Path]:
+    """Stage this triple's debug-symbol sidecar for the release job (REL-009).
 
-    `[profile.release] split-debuginfo = "packed"` (Cargo.toml) writes the bulk
-    of the DWARF beside each binary instead of inside it. On ELF that is a
-    `.dwp`; on MSVC/Apple `packed` is already the default and the sidecar is a
-    `.pdb` / `.dSYM`, neither of which this collects -- only the `.dwp` is a
-    single file that is not already produced today, and only ELF embedded its
-    debug info in the shipped wheel.
-
-    Only `clud` itself, not the shipped shims. `crates/clud-bin/src/main.rs` is
-    the sole binary that installs the crash reporter, and each shim currently
-    shares clud-bin's whole dep tree, so their `.dwp`s are ~91 MB of duplicate
-    DWARF apiece -- five per Linux triple would put ~900 MB on every release
-    page to symbolicate crashes nothing reports. Their line tables stay
-    embedded regardless, so a shim panic still resolves file:line unaided.
-
-    Best-effort by contract: a target that produces no `.dwp` returns an empty
-    list and logs it. Missing symbols must never block a release -- the wheel
-    shrinking is the hard requirement, attaching symbols the secondary one.
+    ELF: `ci.symbols.split_wheel` splits the final wheel's `clud` post-link
+    and stages `clud-<triple>.debug`. MSVC / Apple: the linker's `clud.pdb` /
+    `clud.dSYM` is staged as-is. The release job packs each into
+    `clud-v<version>-<triple>-symbols.tar.zst` and fails when a required
+    target staged nothing (`ci.symbols.REQUIRED_TARGETS`).
     """
-    source = ROOT / "target" / target / profile
-    # Cargo uplifts the *binary* from `deps/clud-<hash>` to `release/clud`, but
-    # 2.7.5 shipped with no sidecar because it does not reliably uplift the
-    # `.dwp` alongside it under maturin's `cargo rustc --bin` invocation: the
-    # wheel shrank 101 MB -> 47 MB, so the DWARF did leave the ELF, yet
-    # `release/clud.dwp` did not exist. Look in `deps/` too, and match the
-    # hash suffix exactly so a differently-named bin cannot be mistaken for
-    # clud's own.
-    deps = sorted(
-        path
-        for path in source.glob("deps/clud-*.dwp")
-        if re.fullmatch(r"clud-[0-9a-f]{8,}", path.stem)
-    )
-    found = [path for path in (source / "clud.dwp", *deps) if path.is_file()][:1]
-    if not found:
-        # Self-diagnosing: name whatever split DWARF does exist so the next
-        # release says where it went instead of repeating this silence.
-        strays = [str(path.relative_to(source)) for path in sorted(source.rglob("*.dw[po]"))[:10]]
-        print(
-            f"no clud .dwp under {source}; split DWARF present: {strays or 'none'}",
-            flush=True,
-        )
-        return []
-    DEBUGINFO_DIR.mkdir(parents=True, exist_ok=True)
-    staged: list[Path] = []
-    for dwp in found:
-        # Suffix the triple so `merge-multiple: true` cannot collide the
-        # per-target artifacts on top of each other in the release job.
-        # Fixed stem, not `dwp.stem`: the deps/ copy is named `clud-<hash>`,
-        # and a release asset whose name carries a build hash is one #1016's
-        # fetcher could not predict. The triple suffix keeps `merge-multiple`
-        # from colliding the per-target artifacts.
-        dest = DEBUGINFO_DIR / f"clud-{target}.dwp"
-        dest.write_bytes(dwp.read_bytes())
-        print(f"debug info: {dest} ({dest.stat().st_size:,} bytes)", flush=True)
-        staged.append(dest)
-    return staged
+    from ci import symbols
+
+    if target.endswith("-linux-gnu"):
+        return [symbols.split_wheel(wheel, target, DEBUGINFO_DIR) for wheel in wheels or []]
+    target_dir = cargo_target_dir(dict(os.environ), ROOT / "target")
+    staged = symbols.collect_native(target, target_dir, profile, DEBUGINFO_DIR)
+    return [staged] if staged else []
 
 
 def verify_wheel_modes(wheel: Path) -> int:
@@ -524,7 +485,8 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         if verify_wheel_scripts(wheel) != 0 or verify_wheel_modes(wheel) != 0:
             return 1
         print(f"packaged soldr-built Windows wheel: {wheel}")
-        collect_debuginfo(args.target, profile)
+        if args.profile == "release":
+            collect_debuginfo(args.target, profile)
         return 0
     subcommand = [
         "build",
@@ -578,11 +540,15 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     if not wheels:
         print("build completed but produced no wheel", file=sys.stderr)
         return 1
+    staged: list[Path] = []
     for wheel in wheels:
         prune_nonproduction_scripts(
             wheel, compresslevel=DEV_WHEEL_COMPRESSLEVEL if args.profile == "dev" else None
         )
         if args.profile == "release":
+            # REL-009: split the DWARF into the symbols sidecar post-link
+            # (ci/symbols.py), then assert the shipped ELF kept none of it.
+            staged.extend(collect_debuginfo(args.target, profile, [wheel]))
             remove_elf_debug_metadata(wheel, target=args.target)
             verify_no_elf_debug_sections(wheel)
         if desktop_target(args.target):
@@ -590,8 +556,10 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         repair_windows_gnu_wheel(wheel)
         if verify_wheel_scripts(wheel) != 0 or verify_wheel_modes(wheel) != 0:
             return 1
-    if collect_debuginfo(args.target, profile):
-        # #1016: publish which binary this `.dwp` belongs to. Read from the
+    if args.profile == "release" and not args.target.endswith("-linux-gnu"):
+        staged.extend(collect_debuginfo(args.target, profile))
+    if staged and args.target.endswith("-linux-gnu"):
+        # #1016: publish which binary this sidecar belongs to. Read from the
         # final wheel -- the shipped bytes -- in the same job that staged the
         # sidecar; the release job folds the fragments into BUILD-IDS.txt.
         from ci.build_ids import record
