@@ -9034,3 +9034,21 @@ The bare `[gate] run` plan (`bosn ci run --trigger pr` with no `--job`) also rep
 - Read-only tools the hook does not guard (`Grep`, `Glob`, `WebSearch`, `WebFetch`) do not deliver. They cannot commit or push.
 - A multi-repository run has one session id, so a directive reaches every repository's agents.
 - A directive lives for one run. A standing rule belongs in the next plan.
+
+## DD-240: native crashes spool through kernal-api and become JSON reports on the next start
+
+**Status:** Accepted. Replaces the direct `crash-handler` dependency in `crates/clud-bin/src/crash_report.rs`.
+
+**Context:** clud attached `crash_handler::CrashHandler` itself and, from inside the signal / structured-exception handler, forced a `Backtrace`, formatted JSON and wrote `~/.clud/state/crashes/<unix_ms>-<role>-<pid>.json`. That allocates and does file I/O in a compromised context, which is not async-signal-safe and can deadlock on the allocator lock a crash interrupted. kernal-api (`=0.1.44`, `crash` feature) owns the one native handler for the forge-ci stack and takes no client callback.
+
+**Decision:**
+- `crash_report::install_native(role)` calls `kernal_api::crash::install_with_options` with `InstallOptions::new().without_sampler().spool_dir(<state>/crash-spool/)` at the same three points as before (foreground `main`, daemon server, worker), with the role in `CrashMetadata::instance_name`. The sampled mode signals every thread every 100 ms to 1 s, and timed socket reads, `poll`, `waitpid` and pty reads then fail with `EINTR` even under `SA_RESTART` (forge-ci/kernal-api#640), so clud runs sampler-less and needs no EINTR retries. The explicit `spool_dir` means clud never sets `KERNAL_API_CRASH_SPOOL_DIR`, so children it spawns (soldr, other kernal-api apps) do not inherit clud's spool and have their crashes reported as clud's. A role change re-registers, new guard first, so a later crash carries the new role.
+- `crash_report::install` (every clud start) calls `collect_spooled_crashes`: each full-size `.rpcrash` record is claimed by rename to `.draining`, parsed with `kernal_api::crash::spool::parse`, written as a `"kind": "native"` report in the existing schema and location, then deleted. Short files are live sinks and are left alone; unparseable records are renamed `.invalid`. The existing "previous crash report at ..." notice then sees the converted report.
+- Coverage is unchanged: SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT on Unix and SEH on Windows. Neither handler attaches SIGINT / CTRL_C_EVENT, so `ctrlc` (#372 / `ctrl_c_track`) stays authoritative for Ctrl-C. The panic hook is unchanged and still writes its report synchronously.
+
+**Trade-offs:**
+- **No backtrace.** Nothing walks the stack in the handler, and with no sampler the record has no pre-crash thread frames, so a native report carries only the fault code (`signal_or_exception` / `signal_number` / `exception_code`), the fault address (`faulting_address`) and the faulting thread's raw register context (`register_context`, hex). Its `backtrace` reads `<no pre-crash thread sample in record>`. The instruction and stack pointers in the register dump are the starting point for offline analysis against the matching symbols sidecar.
+- **The Linux fault address can read `0x0`** for a real fault (forge-ci/kernal-api#657), so a `faulting_address` of `0x0` on Linux does not by itself mean a null dereference; check the register context.
+- **The report appears on the next clud start**, not at crash time. A crash on a machine that never runs clud again leaves only the binary record in `crash-spool/`.
+- `args` comes from the bounded argv prefix kernal-api captures at install time (record format v3), passed through the same `sanitize_args` as panic reports. `target` and `build_id` are those of the binary that converts the record, which is the same build unless clud was upgraded in between; `version` comes from the record.
+- On macOS, fault code `6` means both `EXC_BREAKPOINT` and `SIGABRT` in the record, so it is labelled `EXC_BREAKPOINT_OR_SIGABRT`.
