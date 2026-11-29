@@ -27,8 +27,10 @@ pub fn rename_noclobber(from: &Path, to: &Path) -> io::Result<()> {
     let c_to = CString::new(to.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // SAFETY: both arguments are valid NUL-terminated paths for the call.
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    // Raw syscall: Linux builds target glibc 2.17, which has no wrapper.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             c_from.as_ptr(),
             libc::AT_FDCWD,
