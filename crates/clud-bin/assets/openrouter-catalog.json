@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-28T13:31:39Z",
+  "generated_at": "2026-11-29T13:43:49Z",
   "source": "https://openrouter.ai/api/v1/models",
   "pricing_estimate": {
     "label": "lowest-priced eligible models by weighted token-mix estimate; not a quality ranking",
@@ -4878,29 +4878,6 @@
       ]
     },
     {
-      "id": "moonshotai/kimi-k2",
-      "name": "MoonshotAI: Kimi K2 0711",
-      "provider": "moonshotai",
-      "context_length": 131072,
-      "input_price_per_token": 5.7e-07,
-      "output_price_per_token": 2.3e-06,
-      "cached_input_price_per_token": 5.7e-07,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": false,
-      "supports_reasoning_effort": false,
-      "reasoning": {
-        "supported_efforts": null,
-        "default_effort": null,
-        "default_enabled": null,
-        "mandatory": null
-      },
-      "supports_vision": false,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
       "id": "moonshotai/kimi-k2-0905",
       "name": "MoonshotAI: Kimi K2 0905",
       "provider": "moonshotai",
@@ -5025,9 +5002,9 @@
       "name": "MoonshotAI: Kimi K3.1 Pro",
       "provider": "moonshotai",
       "context_length": 1048576,
-      "input_price_per_token": 2.403e-07,
-      "output_price_per_token": 8.4023e-06,
-      "cached_input_price_per_token": 2e-07,
+      "input_price_per_token": 2.53e-07,
+      "output_price_per_token": 8.8e-06,
+      "cached_input_price_per_token": 1.8e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -5413,7 +5390,7 @@
       "provider": "nvidia",
       "context_length": 262144,
       "input_price_per_token": 5e-07,
-      "output_price_per_token": 2.2e-06,
+      "output_price_per_token": 2.15e-06,
       "cached_input_price_per_token": 1e-07,
       "supports_tools": true,
       "supports_text_input": true,
@@ -8301,9 +8278,9 @@
       "name": "OpenAI: gpt-oss-20b",
       "provider": "openai",
       "context_length": 131072,
-      "input_price_per_token": 3e-08,
-      "output_price_per_token": 1.3e-07,
-      "cached_input_price_per_token": 3e-08,
+      "input_price_per_token": 7.5e-08,
+      "output_price_per_token": 3e-07,
+      "cached_input_price_per_token": 3.75e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -9446,9 +9423,9 @@
       "name": "Qwen: Qwen3.5-9B",
       "provider": "qwen",
       "context_length": 262144,
-      "input_price_per_token": 8.5e-08,
-      "output_price_per_token": 1.25e-07,
-      "cached_input_price_per_token": 7.65e-08,
+      "input_price_per_token": 7.3e-08,
+      "output_price_per_token": 1.08e-07,
+      "cached_input_price_per_token": 6.6e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11630,9 +11607,9 @@
       "name": "Z.ai: GLM 5.2",
       "provider": "z-ai",
       "context_length": 1048576,
-      "input_price_per_token": 6.2e-07,
-      "output_price_per_token": 2.42e-06,
-      "cached_input_price_per_token": 1.4e-07,
+      "input_price_per_token": 7e-09,
+      "output_price_per_token": 6.8e-06,
+      "cached_input_price_per_token": 6e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -12505,12 +12482,12 @@
       "weighted_usd_per_million_tokens": 0.0476
     },
     {
-      "id": "openai/gpt-oss-20b",
-      "weighted_usd_per_million_tokens": 0.05
-    },
-    {
       "id": "openai/gpt-oss-120b:batch",
       "weighted_usd_per_million_tokens": 0.05088
+    },
+    {
+      "id": "tencent/hy4-flash",
+      "weighted_usd_per_million_tokens": 0.05275
     }
   ]
 }
