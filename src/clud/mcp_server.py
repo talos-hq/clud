@@ -396,6 +396,12 @@ def _extract_text(events: list) -> str:  # noqa: C901
             for item in (obj.get("message") or {}).get("content", []) or []:
                 if isinstance(item, dict) and item.get("type") == "text":
                     parts.append(item.get("text", ""))
+        elif kind == "item.completed":
+            item = obj.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                message = item.get("text")
+                if isinstance(message, str):
+                    parts.append(message)
     # A headless run's final `result` line echoes the last assistant message, so
     # the raw concatenation duplicates the answer. Collapse adjacent identical
     # blocks (whitespace-insensitive) without touching genuinely repeated prose
@@ -456,12 +462,14 @@ def _turn_summary(record: dict, turn_id: str = "") -> dict:
     }
 
 
-def _elapsed_s(record: dict) -> float:
-    """Seconds since the session was created (0.0 when unreadable)."""
+def _elapsed_s(record: dict, turn_id: str = "") -> float:
+    """Seconds from session creation until the requested turn completes."""
     created = record.get("created_at_ms")
     if not isinstance(created, (int, float)):
         return 0.0
-    return max(0.0, time.time() - float(created) / 1000.0)
+    completed = _turn_entry(record, turn_id).get("completed_at_ms")
+    end_ms = completed if isinstance(completed, (int, float)) else time.time() * 1000
+    return max(0.0, (end_ms - created) / 1000)
 
 
 async def _session_record(base: str, token: str, session_id: str) -> dict:
@@ -741,7 +749,7 @@ async def _snapshot(base: str, token: str, session_id: str, turn_id: str = "") -
         "state": record.get("state"),
         "current_turn_id": record.get("current_turn_id"),
         "done": _turn_done(record, turn_id),
-        "elapsed_s": round(_elapsed_s(record), 1),
+        "elapsed_s": round(_elapsed_s(record, turn_id), 1),
         "turn": _turn_summary(record, turn_id),
         "last_error": record.get("last_error"),
         "directives": [
@@ -968,9 +976,8 @@ async def session_result(
 ) -> str:
     """Collect a session's answer so far — safe to call while it is running.
 
-    `text` is the assembled plain-text answer (backend `result` / `assistant`
-    text), not the raw stream. When `done` is false the text is partial: keep
-    the handle and probe again rather than relaunching the work.
+    `text` is the assembled plain-text answer from backend message events.
+    When `done` is false, keep the handle to collect the rest of the answer.
 
     Args:
         session_id: The id returned by `session_start`.
