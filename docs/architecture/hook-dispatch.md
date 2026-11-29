@@ -340,6 +340,21 @@ is `crates/clud-bin/tests/fixtures/wait_loop/corpus.json`, run by
 session-flag hook clud injects at launch and, for a bare `codex`, the global
 entry described in [Global Codex hook](#global-codex-hook-1972).
 
+### Unfiltered tracer-attach guard (#2998)
+
+`strace -p`/`--attach` without `--seccomp-bpf` stops every syscall of every
+tracee for one tracer; `-e trace=` only filters what is printed. On
+2026-11-28 an agent attached it to ~240 user processes under load ~135 and
+interactive terminals fell below one keystroke a second.
+`block_bad_cmd_strace_attach.rs` refuses an attach without `--seccomp-bpf`,
+any attach to more than 8 targets (a `$(...)` target list counts as
+unbounded), and every `ltrace -p` (ltrace has no seccomp filter). Wrappers
+(`timeout`, `nice`, `sudo`, ...) are peeled first. Launch mode
+(`strace -f ./cmd`) is untouched, and `perf trace` is out of scope: it reads
+tracepoints and does not stop its targets. The refusal names
+`strace --seccomp-bpf -f -p <root>`, auditd and bpftrace. Override:
+`CLUD_BAD_CMD_OVERRIDE=strace-attach-unfiltered:<reason>`.
+
 ### Watch recovery and continuation (#2004)
 
 A rejected native watch is recoverable when the supported replacement is

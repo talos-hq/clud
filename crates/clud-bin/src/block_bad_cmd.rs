@@ -2540,6 +2540,10 @@ fn script_level_reason(
     if let Some(reason) = hand_written_wait_reason(script, command_text, scan, evaluation) {
         return Some(reason);
     }
+    // #2998: a tracer that stops every syscall of many processes.
+    if let Some(reason) = strace_attach_reason(script, command_text, evaluation) {
+        return Some(reason);
+    }
     // #1979: one GitHub mutation per command, never with a watch.
     mutation_chain_reason(script, command_text, evaluation)
 }
@@ -4288,6 +4292,14 @@ use block_bad_cmd_wait_loop::{
 
 #[path = "block_bad_cmd_wait_scan.rs"]
 mod block_bad_cmd_wait_scan;
+
+#[path = "block_bad_cmd_strace_attach.rs"]
+mod block_bad_cmd_strace_attach;
+use block_bad_cmd_strace_attach::strace_attach_reason;
+
+#[cfg(test)]
+#[path = "block_bad_cmd_strace_attach_tests.rs"]
+mod block_bad_cmd_strace_attach_tests;
 
 #[path = "block_bad_cmd_mutation_chain.rs"]
 mod block_bad_cmd_mutation_chain;
