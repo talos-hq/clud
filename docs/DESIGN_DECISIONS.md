@@ -9002,3 +9002,35 @@ The bare `[gate] run` plan (`bosn ci run --trigger pr` with no `--job`) also rep
 **Trust rules (unchanged):** the ledger is local and unshared. No hosted job reads it: `prooft plan` in `CI mode` takes no `--ledger`. Hosted PR runs still read the policy from the PR base and refuse untrusted heads, stale proofs and edited trailers. **The merge queue never consumes client attestations or ledgers.** It still runs every gate. Changing the globs edits `ci-attestations.yml`, so that PR runs in full.
 
 **Consequences:** a rebase or another worktree that leaves a lane's inputs alone costs a key computation instead of a lane run. A file that a lane reads but no glob matches would give a false PR-level skip, which the merge queue would still catch. That is why the globs are generous and the include check exists.
+
+## DD-239: mid-run grind directives ride the run-facts store and are delivered by refusing one tool call, not through the board
+
+**Status:** Accepted. Extends [DD-103](#dd-103-grind-run-facts-are-keyed-by-session-id-and-live-under-cludtmpgrind).
+
+**Context:** during a `/grind` run the user gave the main session a new rule ("no symbols in the PyPI upload"). The main session could not get it to the workers already running and said they "can't take new instructions while they run"; work that broke the rule was pushed (#2996). Every channel it had was closed to a grind agent. Workflow agents are not addressable by `SendMessage`. The `SubagentStart` hook told them to use board tools that no `grind-*` `tools:` line allows, and the board is pull-only. They read their issue once, at preflight. The plan comment is never edited.
+
+**Decision:**
+- A rule added mid-run is a **run directive**. The main session records it with `clud grind-facts directive -- <text>`, which appends to `~/.clud/tmp/grind/<session_id>.directives.jsonl`, beside the run facts.
+- clud's PreToolUse hook delivers it: a grind agent's next guarded tool call is refused once, with every directive it has not been shown as the reason. An agent started later gets them at its first call. `grind-gate` is exempt.
+- No grind role may record or list directives. A directive changes how goals are done and cannot add, drop or reorder goals.
+- Contract: [grind.md](architecture/grind.md#mid-run-directives-2996).
+
+**Rationale:**
+- The hook already knows who is calling (`agent_id`, `agent_type`, the parent's `session_id`) and already reads the per-session facts on every grind-role call. A sibling file costs a run without directives one failed `open`.
+- A refusal arrives before the call runs. PreToolUse `additionalContext` is read on the next model request, after the tool has run, so a directive recorded just before `git push` would arrive after the push.
+- A refusal cannot be skipped. Anything the agent must remember to read is a promise.
+
+**Alternatives Considered:**
+
+| Approach | Why not |
+|---|---|
+| Board tools in the grind `tools:` lists, plus "read the board between steps" | Delivery depends on the agent polling, and it widens the hard tool cap of every role. |
+| Board mail injected by a hook | The board lives in daemon memory, matches recipients by exact string and keeps the read cursor in the client. It would need a daemon call on every tool call of every agent. Automatic board delivery in general stays an experiment under #2955. |
+| A directives file the agents must re-read at checkpoints | The same soft promise as polling the board. The file is kept as the store; the hook makes reading it certain. |
+| No steering, only a check at PR time | A known violation gets built, pushed and possibly merged before anyone looks. The check is kept for PRs pushed before delivery. |
+
+**Consequences:**
+- Delivery waits for a guarded tool call. An agent inside a long command sees the directive when the command returns, and a push already running completes; the router checks those PRs against the directive.
+- Read-only tools the hook does not guard (`Grep`, `Glob`, `WebSearch`, `WebFetch`) do not deliver. They cannot commit or push.
+- A multi-repository run has one session id, so a directive reaches every repository's agents.
+- A directive lives for one run. A standing rule belongs in the next plan.

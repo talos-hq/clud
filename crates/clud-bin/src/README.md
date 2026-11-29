@@ -709,6 +709,7 @@ which test tier a change belongs in — lives in
   separate from the command-text probe next to it, because raw bytes may be
   truncated mid-token, write newlines as `\n`, and name the program by path.
 - `block_bad_cmd_grind_caps.rs` - per-role shell caps for the `/grind` agents, keyed on the payload's `agent_type` and the session's run facts (`grind_facts.rs`), including the integrator and `grind-worker` ban on stash mutations (read-only `git stash list` remains allowed) and the worker's parallel-mode `git worktree add` (#2873), read-only `rg --no-config` / `git grep` fallbacks for editors and reviewers without native search tools, plus the feature-mode router caps (`router_reason`) for callers without a grind role while those facts record a feature. The router-callable `grind-orchestrator` exception has an AST-backed read-only allowlist that rejects output redirections and command-local environment overrides; execution roles remain internal. See [grind.md](../../../docs/architecture/grind.md#role-caps).
+- `block_bad_cmd_grind_directive.rs` - delivers mid-run `/grind` directives (#2996): refuses a grind agent's next guarded tool call once, with the rules the main session recorded since that agent was last shown them. Store and CLI: `grind_directives.rs`. Contract: [grind.md](../../../docs/architecture/grind.md#mid-run-directives-2996).
 - `block_bad_cmd_grind_gate.rs` - session-relative native task metadata lookup and exact approved-check authorization for the internal `grind-gate` role. `block_bad_cmd_grind_gate_evidence.rs` records one attempt per native gate agent and checks readiness reports against the matching native tool outcome.
 - `block_bad_cmd_grind_resume.rs` - checks the current session transcript's native runtime version before graph resumption, refusing older or unknown runtimes without clearing deferred state.
 - `block_bad_cmd_grind_resume_origin.rs` - records native Workflow launch provenance and binds resume admission to a supported original cache, session and script path.
@@ -988,6 +989,10 @@ For a subcommand's syntax and flags, see the generated [CLI grammar](../../../do
   `~/.clud/tmp/grind/<session_id>.json`, which the hook's grind caps read by
   the payload's `session_id` (#1337); see
   [grind.md](../../../docs/architecture/grind.md#router-questions).
+- `clud grind-facts directive|directives` -> `grind_directives.rs` (through
+  `grind_facts::run_cli`): record and list the rules a user adds mid-run
+  (#2996); see
+  [grind.md](../../../docs/architecture/grind.md#mid-run-directives-2996).
 - `clud --clean-worktrees` -> `worktrees.rs`.
 - `clud optimize rust` -> `optimize.rs`.
 - `clud --fix-hooks` -> `hook_health/`.

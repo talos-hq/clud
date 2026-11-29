@@ -880,6 +880,15 @@ instruction does not convert a habit; the hook does.
   session, at most 24 checkouts per session, 2 days / 500 files retained. Fails
   open on every state, parse or filesystem error.
 
+### Grind directive delivery (#2996)
+
+A PreToolUse call from a `/grind` agent is refused once when the main session
+recorded a rule that agent has not been shown; the refusal reason is the rule
+and starts `[clud grind directive]`. It is a delivery, not a policy denial:
+the agent applies the rule and repeats the call. Logged as
+`GRIND-DIRECTIVE-DELIVERED`. [grind.md](grind.md#mid-run-directives-2996)
+owns the contract.
+
 ### Verification-to-edit ratio note (#1988)
 
 `block_bad_cmd_verify_ratio.rs` classifies each PreToolUse call as an edit

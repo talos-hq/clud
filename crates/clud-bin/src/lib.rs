@@ -106,6 +106,7 @@ pub mod gemini_models;
 pub mod gh_broker;
 pub mod graphics;
 pub mod grind;
+pub mod grind_directives;
 pub mod grind_facts;
 pub mod grind_reconcile;
 pub mod harness_picker;

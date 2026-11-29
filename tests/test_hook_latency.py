@@ -47,6 +47,20 @@ def test_mixed_hook_payloads_have_sub_20ms_p99(tmp_path: Path) -> None:
         )
         for command in commands
     ]
+    # #2996: a grind-role call looks for mid-run directives. With none
+    # recorded that is one failed open, and it must stay inside the budget.
+    payloads.append(
+        json.dumps(
+            {
+                "session_id": "latency",
+                "agent_id": "worker-1",
+                "agent_type": "grind-worker",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo ready"},
+                "cwd": str(tmp_path),
+            }
+        )
+    )
     samples_ms = []
     for index in range(1032):
         started = time.perf_counter_ns()

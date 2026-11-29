@@ -515,8 +515,10 @@ Issue [#1408](https://github.com/zackees/clud/issues/1408); spec
   `preflight` becomes `"handled"`, and the starting branch, stash name, WIP
   branch and local paths never appear. The local details stay in
   `plan.json`.
-- **Never edited.** Nobody edits the plan comment, so no decision can change
-  mid-run. Every later agent is told its URL and reads it before starting.
+- **Never edited.** Nobody edits the plan comment, so no plan decision
+  (goals, order, stages) can change mid-run. Every later agent is told its
+  URL and reads it before starting. A rule the user adds while the run works
+  does not touch the plan; it is a [mid-run directive](#mid-run-directives-2996).
 - **Size.** GitHub caps a comment at 65,536 characters. Per-child entries stay
   one line; above about 60,000 characters the plan is split into numbered
   comments marked `part=k/N`, linked from the first. A part that would
@@ -1092,6 +1094,62 @@ included.
 Other agents and the primary session are unaffected. The tests next to it
 own the exact allowlists. On top of the table, every `grind-*` role is
 denied `AskUserQuestion`, `gh issue create` and closing an issue.
+
+No grind role may run `clud grind-facts directive` or `directives`: the main
+session records [mid-run directives](#mid-run-directives-2996), and a role is
+shown them by the hook.
+
+### Mid-run directives (#2996)
+
+A rule the user gives the main session while a run's agents are working
+("no symbols in the PyPI upload") is a **run directive**. The plan cannot
+carry it (it is never edited), and no message channel reaches a grind agent:
+workflow agents are not addressable by `SendMessage`, their `tools:` lines
+hold no board tools, and they read their issue once. So the hook delivers it
+([DD-239](../DESIGN_DECISIONS.md#dd-239-mid-run-grind-directives-ride-the-run-facts-store-and-are-delivered-by-refusing-one-tool-call-not-through-the-board)).
+
+- **Record.** The main session runs `clud grind-facts directive -- <text>`.
+  It appends `{"seq", "at_ms", "text"}` to
+  `~/.clud/tmp/grind/<session_id>.directives.jsonl`, beside the run facts
+  and under the same lock. It is a separate file because the router rewrites
+  the facts with the Write tool and would drop a key. The command exits 2
+  outside a Claude Code session, when the session has no run facts (no run
+  is active), for empty text, for text over 2000 characters and for a 33rd
+  directive.
+- **Deliver.** On PreToolUse, for a call that carries `agent_id` and a
+  grind `agent_type`, the hook looks for directives that agent has not been
+  shown. If there are any it refuses that one call with all of them as the
+  reason, starting `[clud grind directive]`, and marks them shown
+  (`<session_id>.delivered/<agent>-<seq>`). The agent applies the rule and
+  repeats the call. A refusal is used, not `additionalContext`, because a
+  refusal arrives before the call runs: a `git push` issued after the
+  directive was recorded never runs before the agent has seen it.
+- **Once per agent, per directive.** A later directive is delivered alone.
+  An agent started after the directive (a fixup worker, a chaperone) gets
+  every one at its first guarded call, with no change to the running
+  workflow script. Two calls of one parallel tool batch race for the marker
+  with `create_new`; the loser goes on. A marker that cannot be written
+  still delivers: twice is acceptable, never is not.
+- **Who.** Every grind role except `grind-gate`, which runs one read-only
+  check and changes nothing. The main session and non-grind subagents are
+  never refused. Delivery comes before the role caps, so a call the caps
+  would refuse reports the directive first.
+- **Cost.** A run with no directives pays one failed `open` per grind-role
+  call: no daemon call, no extra process.
+- **Limits.** Delivery waits for a guarded tool call (`Bash`, `Write`,
+  `Edit`, `StructuredOutput`, ...): an agent inside a long command sees the
+  directive when it returns, and a push already running completes. The
+  router therefore checks every PR pushed before its agent received the
+  directive (`clud grind-facts directives` lists who has received what). A
+  directive changes how goals are done; it cannot add, drop or reorder
+  goals. It lives for one run: `clud grind-facts clear` removes it, a file
+  older than 72 hours is ignored, and `clud grind-facts path` keeps a live
+  run's current. A multi-repository run has one session id, so a directive
+  reaches every repository's agents.
+
+Code: `crates/clud-bin/src/grind_directives.rs` (store and CLI) and
+`crates/clud-bin/src/block_bad_cmd_grind_directive.rs` (delivery). The
+router's side is the `grind` skill, section 4d.
 
 ## Context pack (#1339, #1344)
 

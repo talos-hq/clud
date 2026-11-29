@@ -11,6 +11,9 @@ design rests on, on the real Claude Code:
 * another session's facts never apply: each session's planner is capped by
   its own run's facts, and one run clearing its file leaves the other alone.
 
+The last test pins that a workflow agent is shown a mid-run directive's
+refusal and carries on (#2996).
+
 The planner is driven through `grind-run`'s plan-only pass (as in
 `test_grind_plan_only.py`), whose `git worktree add` the caps allow only in
 parallel mode and refuse in plan-only mode.
@@ -121,3 +124,34 @@ def test_each_session_is_capped_by_its_own_runs_facts(harness: Harness) -> None:
     _, add3 = _worktree_add(h, "three")
     third = _run_planner(h, add3, {**DENIED, "content_contains": "plan-only"})
     assert '"is_error": true' in _planner_results(third)
+
+
+def test_workflow_agent_sees_a_directive_refusal(harness: Harness) -> None:
+    """#2996: a mid-run directive reaches a workflow agent as a refused call.
+
+    The hook's delivery rules are unit tested; this pins what only the real
+    harness shows: the refusal reason is shown to a workflow agent, which
+    then goes on and repeats its call.
+    """
+    h = harness
+    _seed(h, [101])
+    h.write_run_facts({"mode": "parallel"})
+    rule = "No symbols in the PyPI upload."
+    directives = h.run_facts_path().with_name(f"{h.session_id}.directives.jsonl")
+    directives.write_text(
+        json.dumps({"seq": 1, "at_ms": 0, "text": rule}) + "\n", encoding="utf-8"
+    )
+    command = f"git -C {h.repo} log --oneline -1"
+    plan = _classify({101: ("bug", None)}, {})
+    steps = [
+        _bash(command),
+        _after({**DENIED, "content_contains": "[clud grind directive]"}, _bash(command)),
+        _after({"is_error": False}, _structured(plan)),
+    ]
+    result = h.run("start grind", _script(h, [101], steps), timeout=300)
+    assert result.returncode == 0, result.stdout[-3000:]
+    _no_notes(result)
+    assert [c["tool_input"]["command"] for c in _planner_bash(result)] == [command, command]
+    assert rule in _planner_results(result)
+    delivered = h.run_facts_path().with_name(f"{h.session_id}.delivered")
+    assert [p.name.rsplit("-", 1)[1] for p in delivered.iterdir()] == ["1"]

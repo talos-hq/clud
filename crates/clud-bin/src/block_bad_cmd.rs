@@ -4324,11 +4324,25 @@ mod block_bad_cmd_claude_worktrees;
 #[path = "block_bad_cmd_claude_worktrees_tests.rs"]
 mod block_bad_cmd_claude_worktrees_tests;
 
+#[path = "block_bad_cmd_grind_directive.rs"]
+mod block_bad_cmd_grind_directive;
+
 /// The `/grind` refusals of a PreToolUse call: prints the denial and returns
 /// the hook's exit code, or `None` when the call may go on.
 ///
-/// Role caps: a capped agent's shell call must fit its role.
+/// Mid-run directives first (#2996): a rule the user added is shown to a
+/// grind agent once, ahead of anything the caps would say about the call.
+/// Then the role caps: a capped agent's shell call must fit its role.
 fn grind_pretool_denial(payload: &HookPayloadView) -> Option<i32> {
+    if let Some(reason) = block_bad_cmd_grind_directive::reason(payload) {
+        append_log(&format!(
+            "GRIND-DIRECTIVE-DELIVERED agent_id={:?} agent_type={:?}",
+            payload.agent_id, payload.agent_type
+        ));
+        println!("{}", deny_json(&reason));
+        eprintln!("{reason}");
+        return Some(2);
+    }
     let reason = grind_caps_reason(payload)?;
     append_log(&format!("GRIND-CAPS-BLOCKED: {reason}"));
     println!("{}", deny_json(&reason));

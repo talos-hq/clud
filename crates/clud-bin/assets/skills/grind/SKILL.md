@@ -158,7 +158,10 @@ workflow reports it and its dependents as waiting and never schedules them.
 ## 1b. Plan before asking (classification)
 
 **The run facts.** clud's command hook reads this run's facts from one file
-per session, outside the repository: run `clud grind-facts path` once and
+per session, outside the repository. Run `clud grind-facts clear` first: a
+run in this session that died before Finish may have left facts and mid-run
+directives (4d) behind, and they must not carry into this run. Then run
+`clud grind-facts path` once and
 use the absolute path it prints (`~/.clud/tmp/grind/<session>.json`) as
 `<facts>` everywhere below. Write and rewrite it with the Write tool; never
 put run facts in the working tree. Another `/grind` run, in this repo or any
@@ -537,6 +540,9 @@ agent gets that comment's URL. Nobody edits the plan comment.
   not be posted and that no work was done, then go to Finish; no feature
   branch is created.
 
+While a workflow runs, a user message that adds or changes a rule for the
+work is a run directive: handle it with 4d before anything else.
+
 **Status comment (router only).** When the workflow starts (or just
 before), post one `<!-- grind:v1 status run=<run-id> -->` comment on the
 meta issue with one line per child. Edit it with
@@ -601,6 +607,36 @@ launch it. Contract and invariants: `docs/architecture/grind.md`,
    equal to `origin/<base>` (`clud tool run git/state.py`). Fix it with the
    same steps the workers use before Finish; never discard work you did not
    park. Then go to Finish with the result's `tasks` and `problems`.
+
+## 4d. The user adds a rule mid-run
+
+A user message during a running workflow that adds or changes a rule for the
+work ("no symbols in the PyPI upload") is a run directive. Contract:
+`docs/architecture/grind.md`, "Mid-run directives".
+
+1. **Record it at once:** `clud grind-facts directive -- "<the rule,
+   self-contained and imperative>"`. Write it for an agent that has none of
+   this conversation. Keep backticks out of the text (the command hook reads
+   one as a substitution, even inside quotes).
+2. **This is the only channel that reaches running grind agents.** clud's
+   hook refuses each agent's next tool call once, with the directive as the
+   reason. Do not use `SendMessage`, `board_post` or issue and PR comments
+   to deliver it: workflow agents cannot receive the first two and do not
+   re-read the third.
+3. **Durable record.** Post one comment on the meta issue quoting the
+   directive. Never edit the plan comment.
+4. **Tell the user what happens:** each agent gets the rule at its next tool
+   call; an agent inside a long command gets it when that command returns;
+   agents started later get it at their first call. Never say running agents
+   cannot take instructions.
+5. **Check what was already pushed.** Run `clud grind-facts directives`: it
+   lists the agents each directive reached. For every PR pushed before its
+   agent received the directive, check the PR against it and schedule a
+   fixup when it does not comply; if it already merged, file a follow-up
+   issue.
+6. **Not a directive:** a message that adds, drops or reorders goals. A
+   directive changes how goals are done, never which ones. Finish or stop
+   the run and plan again.
 
 ## 4b. Feature stage (feature-branch mode)
 

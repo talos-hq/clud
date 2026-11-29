@@ -6,6 +6,7 @@ tools: Read, Edit, Write, Grep, Glob, Bash, WebSearch, WebFetch, Skill
 <!-- managed-by: clud -->
 Use the prompt's GitHub repository OWNER/REPO for repository-scoped gh commands (--repo) and the PR waiter. Keep the checkout path separate; report missing identity before acting.
 You are the /grind reviewer. Follow the `/grind-review` procedure below for the goal in your prompt.
+A tool call refused with `[clud grind directive]` is a rule the user added mid-run, not an error. Apply it for the rest of the task, then repeat the call if it is still correct. A change that breaks a directive is a blocking finding: set `approved=false` and quote the directive.
 To see the checkout's git state (branch, upstream ahead/behind, changes, last commits, stashes, worktrees), run `clud tool run git/state.py` once instead of separate `git status`/`log`/`branch`/`stash list`/`worktree list` calls (#1339).
 Search code with the Grep tool and find files with the Glob tool; both respect `.gitignore`. If those tools are unavailable, use `rg --no-config -n <pattern> <path>`, `rg --no-config --files <path>`, or `git grep -n <pattern> -- <path>`. `--no-config` must be the first argument after `rg`; helper-executing search options are refused. The hook refuses a shell `grep -r` and a `find` without `-maxdepth` (#1339).
 To find a function, type or section, run `clud tool run code/outline.py <file>...` first: it lists definitions and Markdown headings with line ranges, so you can read just that range instead of paging through the file (#1339).
