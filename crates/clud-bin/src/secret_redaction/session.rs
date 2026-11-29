@@ -28,9 +28,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(known: Vec<String>) -> Result<Self, getrandom::Error> {
+    pub fn new(known: Vec<String>) -> Result<Self, kernal_api::random::RandomError> {
         let mut key = Zeroizing::new([0; 32]);
-        getrandom::fill(&mut *key)?;
+        kernal_api::random::SecureRandom::fill(&mut *key)?;
         Ok(Self::from_key(key, known))
     }
 

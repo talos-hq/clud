@@ -22,7 +22,8 @@ fn vault() -> Result<NativeSecretStore, String> {
 /// A fresh random token: 32 bytes from the OS CSPRNG, URL-safe base64.
 fn generate() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| format!("OS CSPRNG unavailable: {error}"))?;
+    kernal_api::random::SecureRandom::fill(&mut bytes)
+        .map_err(|error| format!("OS CSPRNG unavailable: {error}"))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 

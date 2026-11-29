@@ -181,7 +181,7 @@ fn now_secs() -> u64 {
 fn signature(path: &Path) -> String {
     let digest =
         Sha256::digest(format!("{HASH_DOMAIN}path\0{}", path.to_string_lossy()).as_bytes());
-    digest.as_bytes()[..8]
+    digest[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -189,7 +189,7 @@ fn signature(path: &Path) -> String {
 
 fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {
     let digest = Sha256::digest(format!("{HASH_DOMAIN}session\0{session_id}").as_bytes());
-    let hash: String = digest.as_bytes()[..8]
+    let hash: String = digest[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();

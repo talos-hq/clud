@@ -24,7 +24,7 @@ pub fn user_home() -> Option<PathBuf> {
         crate::platform::host::WINDOWS,
         std::env::var_os("USERPROFILE"),
         std::env::var_os("HOME"),
-        dirs::home_dir,
+        kernal_api::platform::fs::user_home_dir,
     )
 }
 

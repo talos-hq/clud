@@ -46,7 +46,7 @@ fn encode(value: &Value) -> Result<Vec<u8>, String> {
 
 pub(super) fn claim(payload: &HookPayloadView, facts: &Value) -> Result<(), String> {
     let mut random = [0_u8; 16];
-    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    kernal_api::random::SecureRandom::fill(&mut random).map_err(|e| e.to_string())?;
     let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let bytes = encode(&json!({
         "binding": binding(payload, facts)?, "outcome": "pending", "nonce": nonce,

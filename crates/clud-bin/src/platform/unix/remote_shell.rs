@@ -307,7 +307,8 @@ impl LeaderListener {
         let exe = std::env::current_exe()?;
         crate::alias_link::install_alias(&exe, &dir.path().join(leader::PROGRAM))?;
         let mut raw = [0u8; 16];
-        getrandom::fill(&mut raw).map_err(|e| io::Error::other(e.to_string()))?;
+        kernal_api::random::SecureRandom::fill(&mut raw)
+            .map_err(|e| io::Error::other(e.to_string()))?;
         let nonce = raw.iter().map(|byte| format!("{byte:02x}")).collect();
         Ok(Self {
             dir,

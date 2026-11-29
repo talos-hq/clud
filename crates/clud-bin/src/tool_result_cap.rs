@@ -71,7 +71,7 @@ fn render(text: &str, limit: usize, path: &std::path::Path) -> String {
         .count()
         + 1;
     let end = start + lines - 1;
-    let path = shell_words::quote(&path.to_string_lossy()).into_owned();
+    let path = kernal_api::arguments::quote_posix(&path.to_string_lossy());
     let marker = format!("[{lines} lines / {} bytes omitted; re-read with clud tool run code/slice.py {path} --lines {start}-{end}; {limit}-byte head/tail budget plus marker (may exceed cap)]\n", omitted.len());
     format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
 }
@@ -118,7 +118,7 @@ mod tests {
             .split(" --lines")
             .next()
             .unwrap();
-        let paths = shell_words::split(path).unwrap();
+        let paths = kernal_api::arguments::parse_posix(path).unwrap();
         assert_eq!(paths.len(), 1);
         let path = &paths[0];
         assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());

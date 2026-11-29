@@ -240,7 +240,10 @@ impl UnifiedGatewayConfig {
     }
 
     /// Configure after credentials and test upstream overrides have resolved.
-    pub fn with_redaction(mut self, explicit: Option<bool>) -> Result<Self, getrandom::Error> {
+    pub fn with_redaction(
+        mut self,
+        explicit: Option<bool>,
+    ) -> Result<Self, kernal_api::random::RandomError> {
         self.redaction_override = explicit;
         self.redaction = if explicit == Some(false) {
             None
@@ -741,13 +744,13 @@ impl BridgeHandle {
             Some(token) => token.clone(),
             None => {
                 let mut token_bytes = [0_u8; 32];
-                getrandom::fill(&mut token_bytes)
+                kernal_api::random::SecureRandom::fill(&mut token_bytes)
                     .map_err(|error| BridgeError::Random(error.to_string()))?;
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes)
             }
         };
         let mut fallback_bytes = [0_u8; 16];
-        getrandom::fill(&mut fallback_bytes)
+        kernal_api::random::SecureRandom::fill(&mut fallback_bytes)
             .map_err(|error| BridgeError::Random(error.to_string()))?;
         // This is intentionally independent from the bearer: it is safe to
         // send upstream as the root of a headerless conversation but remains
@@ -6394,7 +6397,7 @@ fn anthropic_error_type(status: u16) -> &'static str {
 /// to be unique enough to correlate one turn.
 fn new_message_id() -> String {
     let mut bytes = [0_u8; 12];
-    if getrandom::fill(&mut bytes).is_err() {
+    if kernal_api::random::SecureRandom::fill(&mut bytes).is_err() {
         return "msg_clud_bridge".to_string();
     }
     format!(

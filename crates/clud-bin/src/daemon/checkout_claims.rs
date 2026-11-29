@@ -728,7 +728,7 @@ fn reconnect_with_backoff<T>(
 /// do not reconnect in lockstep.
 fn presence_jitter(delay: Duration) -> Duration {
     let mut byte = [0u8; 1];
-    let _ = getrandom::fill(&mut byte);
+    let _ = kernal_api::random::SecureRandom::fill(&mut byte);
     delay.mul_f64(0.75 + f64::from(byte[0]) / 510.0)
 }
 

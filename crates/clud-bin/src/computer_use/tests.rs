@@ -415,14 +415,20 @@ fn codex_overrides_are_valid_toml_and_preapprove_tools() {
         let key = key.trim_start_matches("mcp_servers.cua.");
         doc.push_str(&format!("{key} = {value}\n"));
     }
-    let parsed: toml::Value = toml::from_str(&doc).unwrap();
-    assert_eq!(parsed["command"].as_str(), Some("C:\\clud\\clud.exe"));
+    use crate::toml_value::{as_str, get};
+    let parsed = crate::toml_value::parse(&doc).unwrap();
     assert_eq!(
-        parsed["env"][session_env::MODE_ENV].as_str(),
+        get(&parsed, "command").and_then(as_str),
+        Some("C:\\clud\\clud.exe")
+    );
+    assert_eq!(
+        get(&parsed, "env")
+            .and_then(|env| get(env, session_env::MODE_ENV))
+            .and_then(as_str),
         Some("standard")
     );
     assert_eq!(
-        parsed["default_tools_approval_mode"].as_str(),
+        get(&parsed, "default_tools_approval_mode").and_then(as_str),
         Some("approve")
     );
 }

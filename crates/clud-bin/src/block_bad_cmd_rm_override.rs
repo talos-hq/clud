@@ -1073,7 +1073,7 @@ fn executable_digest(path: &Path) -> std::io::Result<[u8; 32]> {
         }
         digest.update(&buffer[..count]);
     }
-    Ok(*digest.finalize().as_bytes())
+    Ok(digest.finalize().into())
 }
 
 /// `gh issue|pr` verbs that only talk to the forge (#2454): their text

@@ -109,12 +109,12 @@ pub(super) fn codex_bridge_overrides() -> Vec<String> {
 pub(super) fn codex_overrides_for(server: &serde_json::Value) -> Vec<String> {
     let toml_of = |value: &serde_json::Value| -> Option<String> {
         Some(match value {
-            serde_json::Value::String(s) => toml::Value::String(s.clone()).to_string(),
+            serde_json::Value::String(s) => kernal_api::config::quote_toml_string(s),
             serde_json::Value::Array(items) => {
                 let items: Vec<String> = items
                     .iter()
                     .filter_map(|item| item.as_str())
-                    .map(|item| toml::Value::String(item.to_string()).to_string())
+                    .map(kernal_api::config::quote_toml_string)
                     .collect();
                 format!("[{}]", items.join(","))
             }
@@ -124,7 +124,7 @@ pub(super) fn codex_overrides_for(server: &serde_json::Value) -> Vec<String> {
                     .filter_map(|(k, v)| {
                         Some(format!(
                             "{k}={}",
-                            toml::Value::String(v.as_str()?.to_string())
+                            kernal_api::config::quote_toml_string(v.as_str()?)
                         ))
                     })
                     .collect();
@@ -256,8 +256,11 @@ mod tests {
         );
         assert!(out.iter().all(|arg| !arg.contains('>')), "cmd.exe redirect");
         let args = out[3].split_once('=').unwrap().1;
-        let parsed: toml::Value = toml::from_str(&format!("a={args}")).unwrap();
-        assert_eq!(parsed["a"][2].as_str(), Some(">=3.11"));
+        let parsed = crate::toml_value::parse_value(args).unwrap();
+        assert_eq!(
+            crate::toml_value::index(&parsed, 2).and_then(crate::toml_value::as_str),
+            Some(">=3.11")
+        );
         assert!(codex_overrides_for(&serde_json::json!({})).is_empty());
     }
 

@@ -15,7 +15,7 @@ pub mod transcript;
 /// A random RFC 4122 version-4 UUID, the form Claude's `--session-id` takes.
 pub fn new_session_uuid() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
+    kernal_api::random::SecureRandom::fill(&mut bytes)
         .map_err(|_| "could not allocate a provider session identity".to_string())?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

@@ -27,14 +27,6 @@ ctrlc = "3"
 # not by every `clud --help` / `clud --version` startup. Windows and macOS
 # keep the in-process cpal/rodio path below. Transcription itself is
 # stubbed out on every platform (whisper-rs removed; see voice/worker.rs).
-# Issue #13: model auto-downloader needs a per-OS cache dir resolver,
-# a small blocking HTTP client, and a hash verifier. `ureq` is sync and
-# avoids dragging in a tokio runtime just to fetch one file.
-dirs = "5"
-# Issue #626: per-launch bearer tokens for the authenticated loopback bridge.
-# `fill` delegates to the operating system CSPRNG and avoids a general-purpose
-# RNG dependency for one 256-bit secret.
-getrandom = "0.4"
 # Issue #132: gitignore-aware repo walk for the startup large-file guard.
 # Matches the major version ripgrep / fd use; no feature flags needed.
 ignore = "0.4"
@@ -60,8 +52,19 @@ sha2 = "0.10"
 # missed notifications / watcher failure, so the watcher is never the sole
 # source of truth.
 # Advisory file locks (issue #138; session registry, gc-daemon bringup and
-# friends) go through kernal-api `fs`, wrapped in `crate::file_lock`.
-kernal-api = { workspace = true, features = ["hash-sha256", "fs-watch", "fs"] }
+# friends) go through kernal-api `fs`, wrapped in `crate::file_lock`; `fs`
+# also resolves the per-user cache and pictures dirs. OS randomness is
+# `secure-random`, POSIX word quoting/splitting is `command-arguments`, and
+# one-shot TOML reads and value quoting are `config-toml` (round-trip edits
+# of settings.toml stay on toml_edit).
+kernal-api = { workspace = true, features = [
+    "hash-sha256",
+    "fs-watch",
+    "fs",
+    "secure-random",
+    "command-arguments",
+    "config-toml",
+] }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,
 # DD-219): ephemeral X25519, HKDF-SHA256 and ChaCha20-Poly1305. All three
@@ -106,11 +109,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 sysinfo = "0.37"
 terminal_size = "0.4"
-# Plain serde-friendly TOML deserializer. Used by the shell::git_bash_resolver
-# manifest reader (issue #447); the existing toml_edit dep keeps round-trip
-# editing of settings.toml, but a one-shot `toml::from_str` is the cleanest
-# fit for an embedded vendor manifest.
-toml = "0.8"
 toml_edit = "0.25.11"
 # Issue #447: pure-Rust zip extraction for the vendored Git Bash bundle.
 # `deflate` is the only compression method present in git-bash-bin.zip;
@@ -142,9 +140,6 @@ tiny_http = "0.12"
 # (~50 LOC of platform glue: macOS `open`, Linux `xdg-open`, Windows
 # `cmd /c start`). One dep beats triplicate hand-rolled code.
 open = "5"
-# Issue #457: split EDITOR/VISUAL-style commands such as `code --wait`
-# without sending config paths through an ad hoc shell string.
-shell-words = "1.1"
 # zackees/clud#519: generic `bad_commands` rule matching in the
 # block-bad-cmd hook — glob patterns compile to an anchored regex, and
 # `match_mode: "regex"` rules use this directly.

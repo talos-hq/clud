@@ -107,7 +107,7 @@ pub fn claude_allowed_tools_arg() -> String {
 
 /// Codex `-c` overrides registering the same server.
 pub fn codex_config_overrides(exe: &Path, mode: PermissionMode) -> Vec<String> {
-    let exe = toml::Value::String(exe.to_string_lossy().into_owned());
+    let exe = kernal_api::config::quote_toml_string(&exe.to_string_lossy());
     let prefix = format!("mcp_servers.{SERVER_NAME}");
     vec![
         format!("{prefix}.command={exe}"),

@@ -83,7 +83,7 @@ impl Backoff {
 
 fn jitter_fraction() -> f64 {
     let mut bytes = [0_u8; 4];
-    if getrandom::fill(&mut bytes).is_err() {
+    if kernal_api::random::SecureRandom::fill(&mut bytes).is_err() {
         return 0.5;
     }
     f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX)

@@ -148,7 +148,12 @@ fn host_name() -> String {
 pub(crate) fn prompt_options(options: &SudoOptions, attempt: u32) -> Options {
     let title = format!("sudo password for {} on {}", user_name(), host_name());
     let purpose = options.reason.as_deref().map_or_else(
-        || format!("Run as root: {}", shell_words::join(&options.command)),
+        || {
+            format!(
+                "Run as root: {}",
+                kernal_api::arguments::join_posix(&options.command)
+            )
+        },
         |reason| reason.trim().to_owned(),
     );
     let retry = if attempt > 1 {
@@ -411,7 +416,7 @@ fn write_line(writer: &mut dyn Write, line: &[u8]) -> std::io::Result<()> {
 
 fn dry_run(options: &SudoOptions) -> i32 {
     let prompt = prompt_options(options, 1);
-    let command = shell_words::join(&options.command);
+    let command = kernal_api::arguments::join_posix(&options.command);
     println!(
         "{}\n{}\nPrompt engine: {}\nIf sudo needs no password: sudo -n {command}\nOtherwise: sudo -S -v, one masked prompt per password sudo asks for (at most 3), then sudo -n {command} (or sudo -S -p '' {command} when sudo keeps no ticket)",
         prompt.title,

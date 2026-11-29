@@ -1496,8 +1496,7 @@ fn optional_personality_reference_is_additive_for_both_harnesses() {
                     .iter()
                     .find_map(|s| s.strip_prefix("developer_instructions="))
                     .unwrap();
-                format!("value={value}").parse::<toml::Table>().unwrap()["value"]
-                    .as_str()
+                crate::toml_value::as_str(&crate::toml_value::parse_value(value).unwrap())
                     .unwrap()
                     .into()
             }

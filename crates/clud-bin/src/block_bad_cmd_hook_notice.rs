@@ -56,10 +56,7 @@ pub(super) fn collapse(notices: &[String]) -> Vec<String> {
 
 fn digest(text: &str) -> String {
     let digest = Sha256::digest(format!("{HASH_DOMAIN}{text}").as_bytes());
-    digest.as_bytes()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {

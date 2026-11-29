@@ -31,18 +31,17 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use kernal_api::hash::Sha256Hasher as Sha256;
-use serde::Deserialize;
 
 /// Manifest TOML embedded at compile time. See module docs.
 pub const EMBEDDED_MANIFEST_TOML: &str = include_str!("../../vendor/win32/git-bash-bin.toml");
 
 /// Parsed shape of `crates/clud-bin/vendor/win32/git-bash-bin.toml`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitBashManifest {
     pub git_bash_bin: GitBashEntry,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitBashEntry {
     pub url: String,
     pub size_bytes: u64,
@@ -54,8 +53,34 @@ pub struct GitBashEntry {
 
 /// Default manifest, parsed once from the embedded TOML.
 pub fn embedded_manifest() -> Result<GitBashManifest, FetchError> {
-    toml::from_str(EMBEDDED_MANIFEST_TOML).map_err(|error| FetchError::Manifest {
+    parse_manifest(EMBEDDED_MANIFEST_TOML).map_err(|error| FetchError::Manifest {
         message: format!("embedded git-bash-bin.toml malformed: {error}"),
+    })
+}
+
+fn parse_manifest(source: &str) -> Result<GitBashManifest, String> {
+    use crate::toml_value::{as_integer, as_str, get};
+    let root = crate::toml_value::parse(source).map_err(|error| error.to_string())?;
+    let table = get(&root, "git_bash_bin").ok_or("missing [git_bash_bin]")?;
+    let text = |key: &str| {
+        get(table, key)
+            .and_then(as_str)
+            .map(str::to_owned)
+            .ok_or(format!("git_bash_bin.{key} must be a string"))
+    };
+    let size_bytes = get(table, "size_bytes")
+        .and_then(as_integer)
+        .and_then(|size| u64::try_from(size).ok())
+        .ok_or("git_bash_bin.size_bytes must be a non-negative integer")?;
+    Ok(GitBashManifest {
+        git_bash_bin: GitBashEntry {
+            url: text("url")?,
+            size_bytes,
+            sha256: text("sha256")?,
+            upstream_repo: text("upstream_repo")?,
+            upstream_commit_sha: text("upstream_commit_sha")?,
+            relative_bash_path: text("relative_bash_path")?,
+        },
     })
 }
 

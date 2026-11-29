@@ -1113,13 +1113,17 @@ mod tests {
     /// stdin. The macOS-only dependency entry must keep `use-dev-tty`.
     #[test]
     fn macos_crossterm_uses_the_dev_tty_event_source() {
-        let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-        let features = manifest["target"]["cfg(target_os = \"macos\")"]["dependencies"]
-            ["crossterm"]["features"]
-            .as_array()
+        use crate::toml_value::{as_array, as_str, get};
+        let manifest = crate::toml_value::parse(include_str!("../Cargo.toml")).unwrap();
+        let features = get(&manifest, "target")
+            .and_then(|v| get(v, "cfg(target_os = \"macos\")"))
+            .and_then(|v| get(v, "dependencies"))
+            .and_then(|v| get(v, "crossterm"))
+            .and_then(|v| get(v, "features"))
+            .and_then(as_array)
             .expect("macOS crossterm entry lists features");
         assert!(
-            features.iter().any(|f| f.as_str() == Some("use-dev-tty")),
+            features.iter().any(|f| as_str(f) == Some("use-dev-tty")),
             "macOS crossterm must enable use-dev-tty (#2815): {features:?}"
         );
     }

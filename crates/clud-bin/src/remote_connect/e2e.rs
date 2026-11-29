@@ -75,7 +75,8 @@ pub(super) struct Handshake {
 impl Handshake {
     pub(super) fn new() -> Result<Self, String> {
         let mut nonce = [0_u8; 32];
-        getrandom::fill(&mut nonce).map_err(|_| "no system randomness for encryption")?;
+        kernal_api::random::SecureRandom::fill(&mut nonce)
+            .map_err(|_| "no system randomness for encryption")?;
         let secret = EphemeralSecret::random();
         let public = PublicKey::from(&secret);
         Ok(Self {

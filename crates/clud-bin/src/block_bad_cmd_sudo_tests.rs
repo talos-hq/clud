@@ -5,7 +5,7 @@ use super::super::{evaluate_command, BAD_CMD_OVERRIDE_ENV};
 use super::*;
 
 fn words(command: &str) -> Vec<String> {
-    shell_words::split(command).unwrap()
+    kernal_api::arguments::parse_posix(command).unwrap()
 }
 
 #[test]

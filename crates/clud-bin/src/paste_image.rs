@@ -76,7 +76,7 @@ fn kitty_text_payload(text: String) -> io::Result<KittyPastePayload> {
 
 fn kitty_pictures_dir() -> io::Result<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(path) = dirs::picture_dir() {
+    if let Some(path) = kernal_api::platform::fs::user_picture_dir() {
         candidates.push(path.join("clud-kitty-pastes"));
     }
     if let Some(path) = crate::home::user_home() {
@@ -141,7 +141,7 @@ fn kitty_image_payload_in(
         ));
     }
     let mut random = [0_u8; 16];
-    getrandom::fill(&mut random)
+    kernal_api::random::SecureRandom::fill(&mut random)
         .map_err(|err| io::Error::other(format!("name clipboard PNG: {err}")))?;
     let suffix = random
         .iter()

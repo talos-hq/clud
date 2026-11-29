@@ -11,7 +11,8 @@ pub const COOKIE_NAME: &str = "clud_dashboard_token";
 
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable for dashboard capability");
+    kernal_api::random::SecureRandom::fill(&mut bytes)
+        .expect("OS CSPRNG unavailable for dashboard capability");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 

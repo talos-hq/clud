@@ -172,7 +172,7 @@ pub(super) fn replacement(words: &[String]) -> String {
     if words.len() <= command {
         return "clud sudo -- <command> [args...]".into();
     }
-    format!("clud sudo -- {}", shell_words::join(&argv))
+    format!("clud sudo -- {}", kernal_api::arguments::join_posix(&argv))
 }
 
 /// The hook's per-command rule: `Some(reason)` refuses the call.
