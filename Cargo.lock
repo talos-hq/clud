@@ -798,7 +798,6 @@ dependencies = [
  "strum",
  "sysinfo 0.37.2",
  "tar",
- "tempfile",
  "terminal_size",
  "thiserror 2.0.20",
  "tiny_http",

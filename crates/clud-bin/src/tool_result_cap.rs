@@ -36,13 +36,13 @@ pub(crate) fn cap(text: &str, limit: usize) -> io::Result<String> {
             return Ok(render(text, limit, path));
         }
     }
-    let mut artifact = tempfile::Builder::new()
-        .prefix("clud-tool-result-")
-        .suffix(".txt")
-        .tempfile()?;
+    let (mut artifact, path) = crate::temp_file::create_kept_with_suffix(
+        &std::env::temp_dir(),
+        "clud-tool-result-",
+        ".txt",
+    )?;
     artifact.write_all(text.as_bytes())?;
     artifact.flush()?;
-    let (_, path) = artifact.keep().map_err(|error| error.error)?;
     let emitted = render(text, limit, &path);
     spills.insert(key, path);
     Ok(emitted)
@@ -122,8 +122,8 @@ mod tests {
         assert_eq!(paths.len(), 1);
         let path = &paths[0];
         assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
-        // TempPath cleanup keeps tests from leaving persistent production spills.
-        drop(tempfile::TempPath::try_from_path(path).unwrap());
+        // Cleanup keeps tests from leaving persistent production spills.
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -485,9 +485,7 @@ fn write_profile(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<(
     } else {
         0o600
     };
-    let mut stage = tempfile::Builder::new()
-        .prefix(".clud-profile-")
-        .tempfile_in(parent)
+    let mut stage = kernal_api::platform::fs::TemporaryFile::in_directory(parent, ".clud-profile-")
         .map_err(|error| error.to_string())?;
     stage.write_all(bytes).map_err(|error| error.to_string())?;
     stage

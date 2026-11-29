@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn a_non_terminal_gets_an_inert_guard() {
-        let file = tempfile::tempfile().unwrap();
+        let file = kernal_api::platform::fs::temporary_file().unwrap();
         let guard = suppress_echo_on(file.as_raw_fd()).unwrap();
         assert!(guard.original.is_none());
     }

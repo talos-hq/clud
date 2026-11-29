@@ -727,7 +727,7 @@ mod tests {
 
     #[test]
     fn classify_file() {
-        let tmp = tempfile::NamedTempFile::new().expect("tmp");
+        let tmp = kernal_api::platform::fs::TemporaryFile::new().expect("tmp");
         std::fs::write(tmp.path(), "task body").unwrap();
         let path_str = tmp.path().to_string_lossy().to_string();
         match classify(&path_str) {

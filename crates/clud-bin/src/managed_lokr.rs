@@ -164,9 +164,7 @@ fn install_embedded(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String>
     if path.exists() {
         return verify_installed(path, bundle);
     }
-    let mut stage = tempfile::Builder::new()
-        .prefix(".lokr-")
-        .tempfile_in(parent)
+    let mut stage = kernal_api::platform::fs::TemporaryFile::in_directory(parent, ".lokr-")
         .map_err(|error| error.to_string())?;
     stage
         .write_all(bundle.bytes)
@@ -174,9 +172,9 @@ fn install_embedded(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String>
         .map_err(|error| error.to_string())?;
     crate::self_install::transaction::validate_host_executable(stage.as_file_mut())?;
     fs_host::make_executable(stage.path())?;
-    match stage.persist_noclobber(&path) {
-        Ok(_) => {}
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+    match crate::temp_file::persist_noclobber(stage, &path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.to_string()),
     }
     // Concurrent first use can publish the same immutable bundle first. Reuse

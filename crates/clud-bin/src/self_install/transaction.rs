@@ -211,11 +211,9 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
         return Err("installed executable disappeared after consent".into());
     }
     let suffix = if host::WINDOWS { ".exe" } else { ".bin" };
-    let mut stage = tempfile::Builder::new()
-        .prefix(".clud-install-")
-        .suffix(suffix)
-        .tempfile_in(parent)
-        .map_err(|error| format!("create private stage: {error}"))?;
+    let mut stage =
+        crate::temp_file::SuffixedTemporaryFile::in_directory(parent, ".clud-install-", suffix)
+            .map_err(|error| format!("create private stage: {error}"))?;
     match &mut plan.source {
         Source::Current {
             path,
@@ -610,7 +608,8 @@ fn consume_published_reader(
     if asset.media_type == MediaType::Direct {
         verify_direct_reader(reader, target, asset)?;
     } else {
-        let mut wheel = tempfile::tempfile().map_err(|error| error.to_string())?;
+        let mut wheel =
+            kernal_api::platform::fs::temporary_file().map_err(|error| error.to_string())?;
         io::copy(&mut reader.take(asset.size_bytes + 1), &mut wheel)
             .map_err(|error| error.to_string())?;
         wheel
@@ -871,11 +870,11 @@ mod tests {
     fn exact_release_body_rejects_truncation_and_changed_digest() {
         let bytes = b"published native bytes";
         let asset = direct_asset(bytes);
-        let mut complete = tempfile::tempfile().unwrap();
+        let mut complete = kernal_api::platform::fs::temporary_file().unwrap();
         verify_direct_reader(&mut &bytes[..], &mut complete, &asset).unwrap();
-        let mut truncated = tempfile::tempfile().unwrap();
+        let mut truncated = kernal_api::platform::fs::temporary_file().unwrap();
         assert!(verify_direct_reader(&mut &bytes[..5], &mut truncated, &asset).is_err());
-        let mut altered = tempfile::tempfile().unwrap();
+        let mut altered = kernal_api::platform::fs::temporary_file().unwrap();
         assert!(
             verify_direct_reader(&mut &b"published native bytez"[..], &mut altered, &asset)
                 .is_err()
@@ -886,7 +885,7 @@ mod tests {
     fn exact_digest_decides_release_reuse() {
         let bytes = b"published native bytes";
         let asset = direct_asset(bytes);
-        let mut local = tempfile::NamedTempFile::new().unwrap();
+        let mut local = kernal_api::platform::fs::TemporaryFile::new().unwrap();
         local.write_all(bytes).unwrap();
         assert!(current_matches_asset(local.path(), &asset).unwrap());
         local.as_file_mut().set_len(0).unwrap();
@@ -916,7 +915,7 @@ mod tests {
 
     #[test]
     fn wrong_native_format_is_rejected() {
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = kernal_api::platform::fs::temporary_file().unwrap();
         file.write_all(b"not a native executable").unwrap();
         assert!(
             validate_native_header(&mut file, Os::Linux, Arch::X86_64, Flavor::Native).is_err()

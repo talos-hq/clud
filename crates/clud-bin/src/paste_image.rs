@@ -127,7 +127,7 @@ fn kitty_image_payload_in(
 
     // The temporary file is private until complete. `persist_noclobber` then
     // publishes the PNG at a random create-new path without overwriting one.
-    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    let mut temporary = kernal_api::platform::fs::TemporaryFile::in_directory(dir, ".tmp")?;
     image::DynamicImage::ImageRgba8(image)
         .write_to(temporary.as_file_mut(), image::ImageFormat::Png)
         .map_err(|err| io::Error::other(format!("encode clipboard png: {err}")))?;
@@ -157,8 +157,7 @@ fn kitty_image_payload_in(
             )
         })?
         .to_string();
-    temporary
-        .persist_noclobber(&path)
+    crate::temp_file::persist_noclobber(temporary, &path)
         .map_err(|err| io::Error::other(format!("publish clipboard PNG: {err}")))?;
     Ok(KittyPastePayload {
         kind: "image",

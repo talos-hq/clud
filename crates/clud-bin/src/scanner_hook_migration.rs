@@ -84,12 +84,12 @@ fn write_config(path: &Path, text: &str) -> io::Result<()> {
     };
     let parent = destination.parent().expect("config has parent");
     std::fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = kernal_api::platform::fs::TemporaryFile::in_directory(parent, ".tmp")?;
     if let Ok(metadata) = std::fs::metadata(&destination) {
         file.as_file().set_permissions(metadata.permissions())?;
     }
     file.write_all(text.as_bytes())?;
-    file.persist(destination).map_err(|error| error.error)?;
+    file.persist(&destination)?;
     Ok(())
 }
 

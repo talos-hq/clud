@@ -206,7 +206,7 @@ fn write_to_console_input_targets_standard_input() {
 #[test]
 fn write_to_console_input_fails_when_stdin_is_not_a_console() {
     let _guard = console_lock();
-    let file = tempfile::tempfile().expect("temp file");
+    let file = kernal_api::platform::fs::temporary_file().expect("temp file");
     with_stdin(HANDLE(file.as_raw_handle()), || {
         assert!(write_to_console_input(&build_input_records("x")).is_err());
     });
