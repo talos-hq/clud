@@ -78,12 +78,11 @@ fn transcribe_with(
     deadline: Duration,
 ) -> Result<String, String> {
     // The guard gives a unique name and removes it on drop, on every path.
-    let wav_file = crate::temp_file::SuffixedTemporaryFile::in_directory(
-        &std::env::temp_dir(),
-        "clud-voice-",
-        ".wav",
-    )
-    .map_err(|error| format!("could not create a temporary WAV: {error}"))?;
+    let wav_file = kernal_api::platform::fs::TemporaryFile::builder()
+        .prefix("clud-voice-")
+        .suffix(".wav")
+        .in_directory(&std::env::temp_dir())
+        .map_err(|error| format!("could not create a temporary WAV: {error}"))?;
     std::fs::write(wav_file.path(), wav::encode(audio, TARGET_SAMPLE_RATE))
         .map_err(|error| format!("could not write the temporary WAV: {error}"))?;
 

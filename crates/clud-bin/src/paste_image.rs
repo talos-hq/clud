@@ -157,7 +157,8 @@ fn kitty_image_payload_in(
             )
         })?
         .to_string();
-    crate::temp_file::persist_noclobber(temporary, &path)
+    temporary
+        .persist_noclobber(&path)
         .map_err(|err| io::Error::other(format!("publish clipboard PNG: {err}")))?;
     Ok(KittyPastePayload {
         kind: "image",

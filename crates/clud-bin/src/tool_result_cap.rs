@@ -36,11 +36,14 @@ pub(crate) fn cap(text: &str, limit: usize) -> io::Result<String> {
             return Ok(render(text, limit, path));
         }
     }
-    let (mut artifact, path) = crate::temp_file::create_kept_with_suffix(
-        &std::env::temp_dir(),
-        "clud-tool-result-",
-        ".txt",
-    )?;
+    let (mut artifact, path) = kernal_api::platform::fs::TemporaryFile::builder()
+        .prefix("clud-tool-result-")
+        .suffix(".txt")
+        .in_directory(&std::env::temp_dir())
+        .and_then(|file| {
+            let handle = file.as_file().try_clone()?;
+            Ok((handle, file.keep()?))
+        })?;
     artifact.write_all(text.as_bytes())?;
     artifact.flush()?;
     let emitted = render(text, limit, &path);

@@ -790,7 +790,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
- "signal-hook",
  "similar",
  "strum",
  "sysinfo 0.37.2",
@@ -808,7 +807,6 @@ dependencies = [
  "url",
  "vt100",
  "vte",
- "walkdir",
  "wasmi",
  "webpki-roots 0.26.11",
  "which",
@@ -2985,9 +2983,9 @@ dependencies = [
 
 [[package]]
 name = "kernal-api"
-version = "0.1.45"
+version = "0.1.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce39d1682b2101a58421f4e3e5a6f6b8b167b2c3ae905cd4b7a4df50a1716efb"
+checksum = "f25e168e174b4953075b100314b65baea6cf6e0a2bfa58d3364f82ab895f44cb"
 dependencies = [
  "blake3",
  "bytes",
@@ -5640,7 +5638,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",

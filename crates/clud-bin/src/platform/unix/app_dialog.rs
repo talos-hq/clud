@@ -75,12 +75,15 @@ impl Dialogs for NativeDialogs {
     fn open_terminal(&mut self, script: &str) -> Result<(), String> {
         // Kept, not deleted on drop: Terminal reads it after `open` returns.
         // Written by this process, so it carries no quarantine attribute.
-        let (mut file, path) = crate::temp_file::create_kept_with_suffix(
-            &std::env::temp_dir(),
-            "clud-installer-",
-            ".command",
-        )
-        .map_err(|error| error.to_string())?;
+        let (mut file, path) = kernal_api::platform::fs::TemporaryFile::builder()
+            .prefix("clud-installer-")
+            .suffix(".command")
+            .in_directory(&std::env::temp_dir())
+            .and_then(|file| {
+                let handle = file.as_file().try_clone()?;
+                Ok((handle, file.keep()?))
+            })
+            .map_err(|error| error.to_string())?;
         file.write_all(script.as_bytes())
             .map_err(|error| error.to_string())?;
         file.set_permissions(std::fs::Permissions::from_mode(0o700))
