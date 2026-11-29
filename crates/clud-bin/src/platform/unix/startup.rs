@@ -23,28 +23,25 @@ pub fn try_register_console_drop_target_pty() -> (
 }
 
 /// Issue #517: install clud's own handler for `SIGTERM` / `SIGHUP` /
-/// `SIGQUIT` — three signals the unmodified `ctrlc` crate never touches
-/// (its `termination` feature, which would add `SIGTERM`/`SIGHUP`, is not
-/// enabled). Without this, `SIGHUP` (controlling terminal closed) and
-/// `SIGQUIT` (Ctrl+\\) kill the process under the OS default disposition
-/// before any clud code runs, and `SIGTERM` (e.g. `docker stop`) is
-/// likewise unobserved.
+/// `SIGQUIT` — three signals `crate::ctrl_c_handler` never touches.
+/// Without this, `SIGHUP` (controlling terminal closed) and `SIGQUIT`
+/// (Ctrl+\\) kill the process under the OS default disposition before any
+/// clud code runs, and `SIGTERM` (e.g. `docker stop`) is likewise
+/// unobserved.
 ///
-/// Deliberately mirrors [`install_windows_ctrl_event_probe`]'s "record the
-/// specific kind, then flip the same flag `ctrlc` flips for Ctrl+C" shape
-/// — but the mechanism differs because Unix has no OS-level handler
-/// chaining the way `SetConsoleCtrlHandler` does. Rather than replacing
-/// `ctrlc`'s installed `SIGINT` handler (which a second raw `sigaction`
-/// call would silently clobber), this claims three signals `ctrlc` never
-/// registers at all, so there is nothing to chain to and no vendoring of
-/// `ctrlc` is required.
+/// Mirrors the Windows console-event handling's "record the specific kind,
+/// then flip the same flag the Ctrl+C handler flips" shape. Rather than
+/// replacing the installed `SIGINT` handler, this claims three signals it
+/// never registers at all, so there is nothing to chain to.
 ///
-/// Uses `signal_hook::iterator::Signals` — the same pattern already used
-/// for `SIGWINCH` in `session.rs` — which delivers signals to a plain
-/// background thread via a self-pipe rather than running our code inside
-/// actual signal-handler context, so no `unsafe`/async-signal-safety
-/// reasoning is needed here (unlike the Windows probe above, which must
-/// run inside the OS console-handler thread).
+/// Stays on `signal_hook` rather than kernal-api `process-signal`: the
+/// recorded sender carries the uid from `siginfo_t` (#520), and
+/// `SignalInfo` exposes only the pid.
+///
+/// Uses `signal_hook::iterator::SignalsInfo`, which delivers signals to a
+/// plain background thread via a self-pipe rather than running our code
+/// inside actual signal-handler context, so no `unsafe`/async-signal-safety
+/// reasoning is needed here.
 ///
 /// Behavior change to be aware of: once this is installed, clud no
 /// longer *dies* on `SIGTERM`/`SIGHUP`/`SIGQUIT` — it sets `interrupted`,
@@ -132,13 +129,6 @@ pub(crate) fn unix_termination_signal_kind(sig: i32) -> crate::ctrl_c_track::Ctr
     }
 }
 
-pub fn install_windows_ctrl_event_probe() {
-    // The probe needs `SetConsoleCtrlHandler`, which only exists on
-    // Windows. On Unix the `ctrlc` crate's `signal-hook` backend
-    // already disambiguates SIGINT from SIGTERM, so leaving the
-    // event-kind field as `None` is the correct, honest answer.
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -177,7 +167,7 @@ mod tests {
     }
 
     /// Issue #517: on Unix, every press through `run_ctrl_c_handler` is
-    /// unambiguously SIGINT (ctrlc's `termination` feature is off, so
+    /// unambiguously SIGINT (the Ctrl+C handler claims nothing else, so
     /// nothing else routes through this closure) and must stamp
     /// `CtrlEventKind::CtrlC` so the dashboard's `ctrl_event_kind` field
     /// is populated on Unix the same way the Windows probe populates it.

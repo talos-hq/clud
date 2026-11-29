@@ -15,11 +15,6 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 # #1708: masked native credential window; no persistence or browser surface.
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "clipboard", "wayland", "x11"] }
-# Native crash capture lives in kernal-api `crash` (DD-240, below). Like the
-# direct crash-handler it replaced, it does NOT attach a SIGINT /
-# CTRL_C_EVENT handler, so `ctrlc` (#372 / `ctrl_c_track`) remains the
-# authoritative handler for Ctrl-C / Ctrl-Break.
-ctrlc = "3"
 # Issue #13: voice-mode stack. Linux capture shells out to `arecord` on
 # F3 press so libasound is loaded only by that on-demand helper process,
 # not by every `clud --help` / `clud --version` startup. Windows and macOS
@@ -65,6 +60,7 @@ kernal-api = { workspace = true, features = [
     "command-arguments",
     "config-toml",
     "crash",
+    "process-signal",
 ] }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,
@@ -206,6 +202,11 @@ rodio = { version = "0.21", default-features = false, features = ["playback"] }
 [target.'cfg(unix)'.dependencies]
 eframe = { version = "=0.37.0", default-features = false, features = ["glow"] }
 libc = "0.2"
+# Ctrl-C / console events, SIGWINCH and the shim's forwarding use kernal-api
+# `process-signal` (`crate::ctrl_c_handler`). signal-hook stays for two sites
+# it cannot serve yet: the termination probe records the sender's uid
+# (`SignalInfo` has only the pid, #520) and the remote shell claims
+# SIGTSTP/SIGTTIN/SIGTTOU, which `ProcessSignal` does not name.
 signal-hook = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]

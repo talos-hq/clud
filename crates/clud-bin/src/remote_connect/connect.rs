@@ -389,7 +389,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
         .map_err(|_| "cannot print remote keyword")?;
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
+    crate::ctrl_c_handler::set_handler(move |_| signal.store(true, Ordering::Relaxed))
         .map_err(|_| "cannot install remote cancellation handler")?;
     let mut state = ProxySession {
         socket,

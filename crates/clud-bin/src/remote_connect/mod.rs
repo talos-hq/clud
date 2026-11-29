@@ -115,7 +115,7 @@ fn run_session(host: &str, mode: Option<connect::Mode>) -> Result<i32, String> {
         .map_err(|_| "cannot print remote keyword")?;
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
+    crate::ctrl_c_handler::set_handler(move |_| signal.store(true, Ordering::Relaxed))
         .map_err(|_| "cannot install remote cancellation handler")?;
     let inline = answers_inline();
     let input = stdin_lines();

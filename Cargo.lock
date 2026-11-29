@@ -760,7 +760,6 @@ dependencies = [
  "clap",
  "cpal",
  "crossterm",
- "ctrlc",
  "eframe",
  "filetime",
  "flate2",
@@ -1146,17 +1145,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctrlc"
-version = "3.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0b1fab2ae45819af2d0731d60f2afe17227ebb1a1538a236da84c93e9a60162"
-dependencies = [
- "dispatch2",
- "nix 0.31.3",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1336,8 +1324,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
- "block2 0.6.2",
- "libc",
  "objc2 0.6.4",
 ]
 
@@ -2894,9 +2880,9 @@ dependencies = [
 
 [[package]]
 name = "kernal-api"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "927d02e1690d63855acb3a8159850e7a1cd857250419e358bead6ab444a3c916"
+checksum = "ce39d1682b2101a58421f4e3e5a6f6b8b167b2c3ae905cd4b7a4df50a1716efb"
 dependencies = [
  "blake3",
  "crash-handler",
@@ -2914,6 +2900,7 @@ dependencies = [
  "running-process",
  "sha2",
  "shell-words",
+ "signal-hook-registry",
  "sysinfo 0.39.6",
  "tempfile",
  "thiserror 2.0.20",
