@@ -62,7 +62,7 @@ pub fn install_unix_termination_probe(interrupted: &Arc<AtomicBool>) {
         move |info| {
             use std::sync::atomic::Ordering;
             crate::ctrl_c_track::record_observed();
-            crate::ctrl_c_track::record_signal_origin(signal_origin(&info));
+            crate::ctrl_c_track::record_signal_origin(signal_origin(info));
             crate::ctrl_c_track::record_event_kind(unix_termination_signal_kind(info.number()));
             flag.store(true, Ordering::SeqCst);
         },
