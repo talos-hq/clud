@@ -230,9 +230,51 @@ impl Request {
     fn send(self, body: &[u8]) -> Result<Response, Error> {
         let started = Instant::now();
         let total = self.config.timeout.unwrap_or(UNBOUNDED);
-        let mut url = self.url.clone();
-        let mut method = self.method;
-        let mut headers = self.headers.clone();
+        let mut hop = Hop::new(&self);
+        loop {
+            let remaining = total
+                .checked_sub(started.elapsed())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| hop.error(io::ErrorKind::TimedOut, "HTTP deadline elapsed"))?;
+            let inner = hop.execute(self.limits(remaining), body)?;
+            let status = inner.status();
+            let location = inner
+                .header("location")
+                .filter(|_| matches!(status, 301..=303 | 307 | 308) && self.config.redirects > 0)
+                .map(|location| String::from_utf8_lossy(location).into_owned());
+            let Some(location) = location else {
+                let response = Response {
+                    url: hop.url,
+                    inner: Box::new(inner),
+                };
+                return if status >= 400 {
+                    Err(Error::Status(status, response))
+                } else {
+                    Ok(response)
+                };
+            };
+            if hop.count == self.config.redirects {
+                // ureq returns a 3xx as is only when redirects are disabled.
+                return Err(hop.error(io::ErrorKind::Other, "too many redirects"));
+            }
+            drop(inner);
+            hop.follow(status, &location)
+                .map_err(|message| hop.error(io::ErrorKind::InvalidData, message))?;
+        }
+    }
+}
+
+/// Request state that changes as redirects are followed.
+struct Hop {
+    url: String,
+    method: Method,
+    headers: Vec<(String, String)>,
+    count: u8,
+}
+
+impl Hop {
+    fn new(request: &Request) -> Self {
+        let mut headers = request.headers.clone();
         if !headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
@@ -242,84 +284,75 @@ impl Request {
                 concat!("clud/", env!("CARGO_PKG_VERSION")).to_owned(),
             ));
         }
-        let mut hops = 0u8;
-        loop {
-            let transport = |error: io::Error| Error::Transport(Transport::from_io(&url, error));
-            let remaining = total
-                .checked_sub(started.elapsed())
-                .filter(|left| !left.is_zero())
-                .ok_or_else(|| {
-                    transport(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "HTTP deadline elapsed",
-                    ))
-                })?;
-            let client =
-                BlockingClient::new(runtime()?, self.limits(remaining)).map_err(transport)?;
-            let borrowed: Vec<(&str, &str)> = headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .collect();
-            let inner = client
-                .execute(RawRequest {
-                    method,
-                    url: &url,
-                    headers: &borrowed,
-                    body: if method == Method::Post { body } else { &[] },
-                })
-                .map_err(transport)?;
-            let status = inner.status();
-            let location = inner
-                .header("location")
-                .filter(|_| matches!(status, 301..=303 | 307 | 308))
-                .filter(|_| self.config.redirects > 0)
-                .map(|location| String::from_utf8_lossy(location).into_owned());
-            if location.is_some() && hops == self.config.redirects {
-                // ureq returns a 3xx as is only when redirects are disabled.
-                return Err(transport(io::Error::other("too many redirects")));
-            }
-            let Some(location) = location else {
-                let response = Response { url, inner };
-                return if status >= 400 {
-                    Err(Error::Status(status, response))
-                } else {
-                    Ok(response)
-                };
-            };
-            drop(inner);
-            let invalid = |message: &'static str| {
-                transport(io::Error::new(io::ErrorKind::InvalidData, message))
-            };
-            let previous = url::Url::parse(&url).map_err(|_| invalid("invalid HTTP url"))?;
-            let next = previous
-                .join(&location)
-                .map_err(|_| invalid("invalid HTTP redirect url"))?;
-            if previous.scheme() == "https" && next.scheme() != "https" {
-                return Err(invalid("HTTP redirect would downgrade HTTPS"));
-            }
-            if previous.origin() != next.origin() {
-                headers.retain(|(name, _)| {
-                    !name.eq_ignore_ascii_case("authorization")
-                        && !name.eq_ignore_ascii_case("cookie")
-                });
-            }
-            if method == Method::Post && matches!(status, 301..=303) {
-                method = Method::Get;
-                headers.retain(|(name, _)| {
-                    !name.eq_ignore_ascii_case("content-type")
-                        && !name.eq_ignore_ascii_case("content-encoding")
-                });
-            }
-            url = next.to_string();
-            hops += 1;
+        Self {
+            url: request.url.clone(),
+            method: request.method,
+            headers,
+            count: 0,
         }
+    }
+
+    fn error(&self, kind: io::ErrorKind, message: &'static str) -> Error {
+        Error::Transport(Transport::from_io(&self.url, io::Error::new(kind, message)))
+    }
+
+    fn execute(&self, limits: Limits, body: &[u8]) -> Result<BlockingResponse<'static>, Error> {
+        let transport = |error: io::Error| Error::Transport(Transport::from_io(&self.url, error));
+        let client = BlockingClient::new(runtime()?, limits).map_err(transport)?;
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        client
+            .execute(RawRequest {
+                method: self.method,
+                url: &self.url,
+                headers: &headers,
+                body: if self.method == Method::Post {
+                    body
+                } else {
+                    &[]
+                },
+            })
+            .map_err(transport)
+    }
+
+    /// Move to `location`, applying ureq's cross-origin and POST rules.
+    fn follow(&mut self, status: u16, location: &str) -> Result<(), &'static str> {
+        let previous = url::Url::parse(&self.url).map_err(|_| "invalid HTTP url")?;
+        let next = previous
+            .join(location)
+            .map_err(|_| "invalid HTTP redirect url")?;
+        if previous.scheme() == "https" && next.scheme() != "https" {
+            return Err("HTTP redirect would downgrade HTTPS");
+        }
+        if previous.origin() != next.origin() {
+            self.drop_headers(&["authorization", "cookie"]);
+        }
+        if self.method == Method::Post && matches!(status, 301..=303) {
+            self.method = Method::Get;
+            self.drop_headers(&["content-type", "content-encoding"]);
+        }
+        self.url = next.to_string();
+        self.count += 1;
+        Ok(())
+    }
+
+    fn drop_headers(&mut self, names: &[&str]) {
+        self.headers.retain(|(name, _)| {
+            !names
+                .iter()
+                .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        });
     }
 }
 
 /// A received response head with its unread body.
 pub struct Response {
     url: String,
-    inner: BlockingResponse<'static>,
+    // Boxed so `Error::Status` stays small.
+    inner: Box<BlockingResponse<'static>>,
 }
 
 impl fmt::Debug for Response {
