@@ -33,6 +33,7 @@ class _DaemonState:
         self.polls = 0
         self.requests: list[tuple[str, str, dict, object]] = []
         self.events: list[dict] = []
+        self.created_at_ms = int(time.time() * 1000) - 5000
         #: None = the default (running until `seal_after_polls`), else one of
         #: "idle" / "failed" / "terminated".
         self.terminal_state: str | None = None
@@ -89,7 +90,7 @@ def _make_handler(state: _DaemonState):  # noqa: C901
                         "state": "completed" if sealed else "running",
                         "disposition": "exit_0" if sealed else None,
                         "generation": 1,
-                        "completed_at_ms": 1 if sealed else None,
+                        "completed_at_ms": state.created_at_ms + 1200 if sealed else None,
                     }
                 ]
             return {
@@ -100,7 +101,7 @@ def _make_handler(state: _DaemonState):  # noqa: C901
                 "state": session_state,
                 "generation": 1,
                 "current_turn_id": active,
-                "created_at_ms": int(time.time() * 1000) - 5000,
+                "created_at_ms": state.created_at_ms,
                 "updated_at_ms": int(time.time() * 1000),
                 "last_error": None,
                 "turns": turns,
@@ -240,6 +241,10 @@ def _event(cursor: int, turn_id: str, text: str) -> dict:
     line = json.dumps(
         {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
     )
+    return _jsonl_event(cursor, turn_id, line)
+
+
+def _jsonl_event(cursor: int, turn_id: str, line: str) -> dict:
     return {
         "cursor": cursor,
         "at_ms": cursor,
@@ -516,6 +521,40 @@ def test_session_result_pages_events_with_a_cursor(bridge, wired):
     )
     assert again["text"] == ""
     assert again["next_cursor"] == 150
+
+
+@pytest.mark.parametrize("tool", ["session_result", "session_wait", "session_wait_any"])
+def test_session_tools_assemble_codex_messages(bridge, wired, tool):
+    lines = [
+        '{"type":"item.updated","item":{"id":"item_1","type":"agent_message","text":"Draft"}}',
+        '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Progress"}}',
+        '{"type":"item.completed","item":{"id":"item_2","type":"reasoning","text":"Private"}}',
+        '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Filed."}}',
+        '{"type":"turn.completed"}',
+    ]
+    wired.events = [_jsonl_event(cursor, "turn-1", line) for cursor, line in enumerate(lines, 1)]
+    session = ["sess-x"] if tool == "session_wait_any" else "sess-x"
+    payload = _result(_run(getattr(bridge, tool)(session, _FakeCtx())))
+    assert payload["done"] is True
+    result = payload["sealed"][0] if tool == "session_wait_any" else payload
+    assert result["text"] == "Progress\nFiled."
+    assert result["elapsed_s"] == 1.2
+
+
+def test_session_elapsed_freezes_at_requested_turn_completion(bridge, wired):
+    wired.seal_after_polls = 10_000
+    wired.turns = [
+        {
+            "id": "turn-0",
+            "state": "completed",
+            "completed_at_ms": wired.created_at_ms + 1200,
+        },
+        {"id": "turn-1", "state": "running", "completed_at_ms": None},
+    ]
+    finished = _result(_run(bridge.session_result("sess-x", _FakeCtx(), turn_id="turn-0")))
+    running = _result(_run(bridge.session_result("sess-x", _FakeCtx())))
+    assert finished["elapsed_s"] == 1.2
+    assert running["elapsed_s"] >= 5.0
 
 
 def test_session_result_filters_by_turn(bridge, wired):
