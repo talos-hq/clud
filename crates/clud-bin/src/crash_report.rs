@@ -11,7 +11,7 @@
 //!   attach a SIGINT / CTRL_C_EVENT handler, so the existing `ctrlc`-based
 //!   Ctrl-C path (#372 / `ctrl_c_track`) remains authoritative for
 //!   user-initiated cancellation. A native crash spools a binary record that
-//!   the next clud start converts (DD-239).
+//!   the next clud start converts (DD-240).
 //!
 //! Both paths end in one writer that produces records at
 //! `~/.clud/state/crashes/<unix_ms>-<role>-<pid>.json`, with rotation at 50
@@ -96,7 +96,7 @@ struct CrashReport {
     faulting_address: Option<String>,
     /// Hex dump of the faulting thread's raw platform register context
     /// (`ucontext_t` / Mach thread state / `CONTEXT`) from the spool record.
-    /// A sampler-less install (DD-239) captures no frames, so this is the
+    /// A sampler-less install (DD-240) captures no frames, so this is the
     /// only machine state a native report carries.
     #[serde(skip_serializing_if = "Option::is_none")]
     register_context: Option<String>,
@@ -275,7 +275,7 @@ fn crash_metadata(role: &str) -> kernal_api::crash::CrashMetadata {
 ///
 /// No clud code runs in the crash context: kernal-api writes one fixed-size
 /// binary record, and [`collect_spooled_crashes`] converts it into the usual
-/// JSON report on the next clud start (docs/DESIGN_DECISIONS.md, DD-239).
+/// JSON report on the next clud start (docs/DESIGN_DECISIONS.md, DD-240).
 pub fn install_native(role: &str) {
     install(role);
     let mut slot = match NATIVE_GUARD.lock() {

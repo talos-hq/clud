@@ -15,7 +15,7 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 # #1708: masked native credential window; no persistence or browser surface.
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "clipboard", "wayland", "x11"] }
-# Native crash capture lives in kernal-api `crash` (DD-239, below). Like the
+# Native crash capture lives in kernal-api `crash` (DD-240, below). Like the
 # direct crash-handler it replaced, it does NOT attach a SIGINT /
 # CTRL_C_EVENT handler, so `ctrlc` (#372 / `ctrl_c_track`) remains the
 # authoritative handler for Ctrl-C / Ctrl-Break.
@@ -55,7 +55,7 @@ sha2 = "0.10"
 # `secure-random`, POSIX word quoting/splitting is `command-arguments`, and
 # one-shot TOML reads and value quoting are `config-toml` (round-trip edits
 # of settings.toml stay on toml_edit).
-# kernal-api `crash` (DD-239): SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT on
+# kernal-api `crash` (DD-240): SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT on
 # Unix and structured exceptions on Windows, spooled as `.rpcrash` records.
 kernal-api = { workspace = true, features = [
     "hash-sha256",
