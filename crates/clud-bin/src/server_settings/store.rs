@@ -132,7 +132,7 @@ fn refresh(
 }
 
 pub(crate) fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
-    let response = ureq::AgentBuilder::new()
+    let response = crate::http_client::AgentBuilder::new()
         .timeout(FETCH_TIMEOUT)
         .build()
         .get(url)

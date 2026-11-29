@@ -553,7 +553,7 @@ fn fetch_catalog() -> Result<Catalog, String> {
             .into_string()
             .map_err(|_| "candidate tag is not valid UTF-8")?;
         let (url, version) = candidate_catalog_url(&tag)?;
-        let response = ureq::AgentBuilder::new()
+        let response = crate::http_client::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .redirects(3)
             .build()
@@ -595,7 +595,7 @@ fn fetch_published_catalog(urls: &[&str]) -> Result<Catalog, String> {
 
 fn fetch_catalog_from(url: &str) -> Result<Catalog, String> {
     let github = crate::published_urls::is_github_owned(url);
-    let response = ureq::AgentBuilder::new()
+    let response = crate::http_client::AgentBuilder::new()
         .timeout(Duration::from_secs(12))
         .redirects(if github { 3 } else { 0 })
         .build()

@@ -567,7 +567,7 @@ fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), Strin
             .map_err(|error| format!("candidate asset {}: {error}", path.display()))?;
         return consume_published_reader(&mut source, target, asset);
     }
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_secs(30))
         .build();
@@ -575,7 +575,7 @@ fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), Strin
     let mut response = None;
     for hop in 0..=4 {
         let value = match agent.get(&url).call() {
-            Ok(value) | Err(ureq::Error::Status(_, value)) => value,
+            Ok(value) | Err(crate::http_client::Error::Status(_, value)) => value,
             Err(error) => return Err(format!("release download failed: {error}")),
         };
         if (300..400).contains(&value.status()) {

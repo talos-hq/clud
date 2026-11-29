@@ -277,7 +277,7 @@ fn refresh_remote_once(
         #[serde(default)]
         expires_in: Option<u64>,
     }
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(5))
         .build();
@@ -289,13 +289,14 @@ fn refresh_remote_once(
             ("client_id", CODEX_CLIENT_ID),
         ])
         .map_err(|error| match error {
-            ureq::Error::Transport(transport) => match transport.kind() {
-                ureq::ErrorKind::Dns
-                | ureq::ErrorKind::ConnectionFailed
-                | ureq::ErrorKind::ProxyConnect => RefreshFailure::Temporary,
+            crate::http_client::Error::Transport(transport) => match transport.kind() {
+                crate::http_client::ErrorKind::Dns
+                | crate::http_client::ErrorKind::ConnectionFailed => RefreshFailure::Temporary,
                 _ => RefreshFailure::Ambiguous,
             },
-            ureq::Error::Status(status, response) => classify_refresh_status(status, response),
+            crate::http_client::Error::Status(status, response) => {
+                classify_refresh_status(status, response)
+            }
         })?;
     let tokens: Tokens =
         serde_json::from_reader(response.into_reader()).map_err(|_| RefreshFailure::Malformed)?;
@@ -312,7 +313,7 @@ fn refresh_remote_once(
     Ok((tokens.access_token, tokens.refresh_token, expiry))
 }
 
-fn classify_refresh_status(status: u16, response: ureq::Response) -> RefreshFailure {
+fn classify_refresh_status(status: u16, response: crate::http_client::Response) -> RefreshFailure {
     if status == 408 || status >= 500 {
         // The token endpoint may have rotated the one-time grant before its
         // response was lost. Retrying it could trigger reuse invalidation.
@@ -599,7 +600,7 @@ fn exchange_code(
         #[serde(default)]
         expires_in: Option<u64>,
     }
-    let response = ureq::post(&format!("{OAUTH_ISSUER}/oauth/token"))
+    let response = crate::http_client::post(&format!("{OAUTH_ISSUER}/oauth/token"))
         .send_form(&[
             ("grant_type", "authorization_code"),
             ("code", code),

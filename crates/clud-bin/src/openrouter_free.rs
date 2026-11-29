@@ -352,7 +352,7 @@ pub fn explain(
 /// id is refused does it make one more free call, to `/credits`, so the
 /// explanation never suggests a paid model the account cannot pay for.
 pub fn probe(wire_id: &str, key: &str, catalog: &Catalog) -> ProbeVerdict {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .timeout(PROBE_TIMEOUT)
         .redirects(0)
         .build();
@@ -367,7 +367,7 @@ pub fn probe(wire_id: &str, key: &str, catalog: &Catalog) -> ProbeVerdict {
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
     {
-        Err(ureq::Error::Status(status, response)) => {
+        Err(crate::http_client::Error::Status(status, response)) => {
             let mut text = String::new();
             let _ = response.into_reader().take(8192).read_to_string(&mut text);
             classify(status, &text)

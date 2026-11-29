@@ -195,7 +195,7 @@ struct Failure {
 /// Download the product's bootstrap into `~/.clud/cache/install/<target>/`.
 fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathBuf, String> {
     let url = product.bootstrap_url(branch);
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(30))
         .build();

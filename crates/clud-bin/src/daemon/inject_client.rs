@@ -50,13 +50,16 @@ pub fn request_body(options: &InjectOptions) -> Value {
     })
 }
 
-pub(super) fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+pub(super) fn agent() -> crate::http_client::Agent {
+    crate::http_client::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
         .build()
 }
 
-pub(super) fn call(request: ureq::Request, body: Option<&Value>) -> Result<(u16, Value), String> {
+pub(super) fn call(
+    request: crate::http_client::Request,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
     let response = match body {
         Some(body) => request
             .set("Content-Type", "application/json")
@@ -65,7 +68,7 @@ pub(super) fn call(request: ureq::Request, body: Option<&Value>) -> Result<(u16,
     };
     let response = match response {
         Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
+        Err(crate::http_client::Error::Status(_, response)) => response,
         Err(error) => return Err(format!("daemon API unreachable: {error}")),
     };
     let status = response.status();

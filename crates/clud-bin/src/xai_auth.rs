@@ -119,7 +119,7 @@ enum PollAttempt {
 /// `for_test` to shorten polling.
 #[derive(Clone)]
 pub struct XaiOAuth {
-    agent: ureq::Agent,
+    agent: crate::http_client::Agent,
     discovery_url: String,
     min_poll_interval: Duration,
     max_poll_duration: Duration,
@@ -139,7 +139,9 @@ impl XaiOAuth {
     /// Build a client with explicit polling bounds (tests / seams).
     pub fn with_limits(min_poll_interval: Duration, max_poll_duration: Duration) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build(),
+            agent: crate::http_client::AgentBuilder::new()
+                .timeout(HTTP_TIMEOUT)
+                .build(),
             discovery_url: XAI_DISCOVERY_URL.to_string(),
             min_poll_interval,
             max_poll_duration,
@@ -303,7 +305,7 @@ impl XaiOAuth {
             Ok(response) => response
                 .into_string()
                 .map_err(|error| format!("{what}: read response: {error}")),
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 let body = response.into_string().unwrap_or_default();
                 Err(format!(
                     "{what} failed with status {status}: {}",
@@ -328,9 +330,9 @@ impl XaiOAuth {
                     .map_err(|error| format!("xai token: read response: {error}"))?;
                 Ok((status, body))
             }
-            // ureq reports non-2xx as Err(Status); the body still carries the
+            // The client reports 4xx/5xx as Err(Status); the body still carries the
             // OAuth error code on 400 responses.
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 Ok((status, response.into_string().unwrap_or_default()))
             }
             Err(error) => Err(format!("xai token: request failed: {error}")),

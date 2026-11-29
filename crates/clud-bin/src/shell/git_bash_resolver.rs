@@ -112,7 +112,7 @@ pub fn bash_exe_path(home: &Path, manifest: &GitBashManifest) -> PathBuf {
 /// after the first successful run because the sentinel short-circuits.
 pub fn resolve_or_fetch_git_bash(home: &Path) -> Result<PathBuf, FetchError> {
     let manifest = embedded_manifest()?;
-    resolve_or_fetch_with(home, &manifest, &UreqFetcher)
+    resolve_or_fetch_with(home, &manifest, &HttpFetcher)
 }
 
 /// Test-friendly variant: caller supplies the manifest and the fetcher so
@@ -174,12 +174,12 @@ pub trait ArchiveFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError>;
 }
 
-/// Default fetcher backed by `ureq`. Times out at 60 s — the bundle is ~9 MB.
-pub struct UreqFetcher;
+/// Default fetcher over [`crate::http_client`]. Times out at 60 s — the bundle is ~9 MB.
+pub struct HttpFetcher;
 
-impl ArchiveFetcher for UreqFetcher {
+impl ArchiveFetcher for HttpFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::http_client::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(15))
             .timeout(std::time::Duration::from_secs(60))
             .build();

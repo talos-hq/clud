@@ -63,7 +63,7 @@ fn record_attempt(path: &Path) {
 }
 
 fn fetch_manifest(url: &str) -> Result<Manifest, String> {
-    let response = ureq::AgentBuilder::new()
+    let response = crate::http_client::AgentBuilder::new()
         .timeout(Duration::from_millis(900))
         .build()
         .get(url)

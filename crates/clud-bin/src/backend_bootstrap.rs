@@ -584,7 +584,7 @@ fn trusted_codex_update() -> Result<(), String> {
     }
     let home = std::env::var_os("HOME").ok_or("HOME is required")?;
     let home = std::fs::canonicalize(home).map_err(|e| format!("cannot resolve HOME: {e}"))?;
-    let response = ureq::get(CODEX_TRUSTED_INSTALLER_URL)
+    let response = crate::http_client::get(CODEX_TRUSTED_INSTALLER_URL)
         .timeout(Duration::from_secs(30))
         .call()
         .map_err(|e| format!("cannot fetch Codex installer: {e}"))?;

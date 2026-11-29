@@ -394,7 +394,7 @@ fn probe_with_deadline(
 }
 
 fn probe_key_at(url: &str, key: &str) -> ProbeOutcome {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .redirects(0)
         .build();
@@ -404,7 +404,7 @@ fn probe_key_at(url: &str, key: &str) -> ProbeOutcome {
         .call();
     match result {
         Ok(response) if response.status() == 200 => ProbeOutcome::Accepted,
-        Err(ureq::Error::Status(status @ (401 | 403), response)) => {
+        Err(crate::http_client::Error::Status(status @ (401 | 403), response)) => {
             let mut body = String::new();
             let _ = response.into_reader().take(4096).read_to_string(&mut body);
             let message = serde_json::from_str::<serde_json::Value>(&body)

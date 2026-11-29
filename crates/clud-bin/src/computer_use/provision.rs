@@ -271,7 +271,7 @@ pub fn validate_location(value: &str, initial: bool) -> Result<(), String> {
 }
 
 fn download(artifact: &Artifact) -> Result<Vec<u8>, String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(60))
@@ -280,7 +280,7 @@ fn download(artifact: &Artifact) -> Result<Vec<u8>, String> {
     validate_location(&location, true)?;
     for _ in 0..5 {
         let response = match agent.get(&location).call() {
-            Ok(value) | Err(ureq::Error::Status(_, value)) => value,
+            Ok(value) | Err(crate::http_client::Error::Status(_, value)) => value,
             Err(error) => return Err(format!("cua-driver download failed: {error}")),
         };
         if (300..400).contains(&response.status()) {
