@@ -274,17 +274,22 @@ pub fn owners_in(dir: &Path, pr: &str, now: SystemTime) -> Vec<Owner> {
     owners
 }
 
-const USAGE: &str = "usage: clud grind-facts <path|clear|task|owner>
+const USAGE: &str = "usage: clud grind-facts <path|clear|task|owner|directive|directives>
   path   print this session's run-facts file (~/.clud/tmp/grind/<session>.json)
          and mark an existing one as current, so a long run never goes stale
-  clear  remove this session's run-facts file
+  clear  remove this session's run-facts file and its directives
+  directive -- <text>
+         record a rule the user added mid-run; each grind agent is shown it
+         at its next tool call (main session only)
+  directives
+         print, as JSON, this run's directives and the agents each reached
   task --checkout <dir> [--] <file>...
          record one worker task's files (the grind planner runs this)
   owner <pr>
          print, as JSON, every run whose facts record feature PR <pr> and how
          long each has been silent (the /grind router's no-overlap check)";
 
-/// `clud grind-facts <path|clear>`. Returns the exit code.
+/// `clud grind-facts <action>`. Returns the exit code.
 pub fn run_cli(args: &[String]) -> i32 {
     let env = std::env::var(SESSION_ENV).ok();
     let Some(dir) = facts_dir() else {
@@ -310,6 +315,12 @@ fn run_cli_in(
             let _ = writeln!(out, "{}", owner_report(dir, pr, session_id));
             return 0;
         }
+        [action, text @ ..] if action == "directive" => {
+            return crate::grind_directives::directive_cli(text, session_id, dir, out, err);
+        }
+        [action] if action == "directives" => {
+            return crate::grind_directives::directives_cli(session_id, dir, out, err);
+        }
         _ => {
             let _ = writeln!(err, "{USAGE}");
             return 2;
@@ -324,59 +335,102 @@ fn run_cli_in(
         return 2;
     };
     match action {
-        "task" => {
-            let (checkout, files) = match parse_task(&args[1..]) {
-                Ok(task) => task,
-                Err(error) => {
-                    let _ = writeln!(err, "clud grind-facts task: {error}\n{USAGE}");
-                    return 2;
-                }
-            };
-            match record_task(&path, &checkout, &files) {
-                Ok(count) => {
-                    let _ = writeln!(
-                        out,
-                        "recorded task {count}: {} file(s) in {}",
-                        files.len(),
-                        checkout.display()
-                    );
-                    0
-                }
-                Err(error) => {
-                    let _ = writeln!(err, "clud grind-facts task: {error}");
-                    1
-                }
-            }
+        "task" => task_cli(&args[1..], &path, out, err),
+        "path" => path_cli(dir, &path, out, err),
+        _ => clear_cli(dir, &path, out, err),
+    }
+}
+
+/// `clud grind-facts task ...`: record one worker task's files.
+fn task_cli(
+    args: &[String],
+    path: &Path,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let (checkout, files) = match parse_task(args) {
+        Ok(task) => task,
+        Err(error) => {
+            let _ = writeln!(err, "clud grind-facts task: {error}\n{USAGE}");
+            return 2;
         }
-        "path" => {
-            if let Err(error) = std::fs::create_dir_all(dir) {
-                let _ = writeln!(err, "clud grind-facts: create {}: {error}", dir.display());
-                return 1;
-            }
-            // Staleness is by age, so asking for the path keeps a live run's
-            // facts current: `/grind-cron` asks on every tick, and a loop may
-            // outlive [`STALE_AFTER`].
-            if let Err(error) = touch_existing(&path) {
-                let _ = writeln!(err, "clud grind-facts: refresh {}: {error}", path.display());
-                return 1;
-            }
-            let _ = writeln!(out, "{}", path.display());
+    };
+    match record_task(path, &checkout, &files) {
+        Ok(count) => {
+            let _ = writeln!(
+                out,
+                "recorded task {count}: {} file(s) in {}",
+                files.len(),
+                checkout.display()
+            );
             0
         }
-        _ => match std::fs::remove_file(&path) {
-            Ok(()) => {
-                let _ = writeln!(out, "removed {}", path.display());
-                0
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _ = writeln!(out, "no run facts at {}", path.display());
-                0
-            }
-            Err(error) => {
-                let _ = writeln!(err, "clud grind-facts: remove {}: {error}", path.display());
-                1
-            }
-        },
+        Err(error) => {
+            let _ = writeln!(err, "clud grind-facts task: {error}");
+            1
+        }
+    }
+}
+
+/// The session's directives file beside its facts file `path` (#2996).
+fn directives_beside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let session_id = path.file_stem()?.to_str()?;
+    crate::grind_directives::directives_path_in(dir, session_id)
+}
+
+/// `clud grind-facts path`: print the facts path and keep the run current.
+fn path_cli(
+    dir: &Path,
+    path: &Path,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        let _ = writeln!(err, "clud grind-facts: create {}: {error}", dir.display());
+        return 1;
+    }
+    // Staleness is by age, so asking for the path keeps a live run's facts
+    // and directives current: `/grind-cron` asks on every tick, and a loop
+    // may outlive [`STALE_AFTER`].
+    let directives = directives_beside(dir, path);
+    for file in std::iter::once(path).chain(directives.as_deref()) {
+        if let Err(error) = touch_existing(file) {
+            let _ = writeln!(err, "clud grind-facts: refresh {}: {error}", file.display());
+            return 1;
+        }
+    }
+    let _ = writeln!(out, "{}", path.display());
+    0
+}
+
+/// `clud grind-facts clear`: remove the run's facts and its directives.
+fn clear_cli(
+    dir: &Path,
+    path: &Path,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let directives = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map_or(Ok(()), |id| crate::grind_directives::clear(dir, id));
+    if let Err(error) = directives {
+        let _ = writeln!(err, "clud grind-facts: remove directives: {error}");
+        return 1;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            let _ = writeln!(out, "removed {}", path.display());
+            0
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let _ = writeln!(out, "no run facts at {}", path.display());
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(err, "clud grind-facts: remove {}: {error}", path.display());
+            1
+        }
     }
 }
 
@@ -485,7 +539,7 @@ fn repo_entry_mut<'a>(
 
 /// An OS lock makes an abandoned file harmless: no timed stale-file deletion
 /// can steal a live writer's lock. Keep waiting for an active writer bounded.
-fn acquire_task_lock(lock: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn acquire_task_lock(lock: &Path) -> Result<std::fs::File, String> {
     let started = std::time::Instant::now();
     let contention_deadline = started + Duration::from_secs(10);
     let access_denied_deadline = started + Duration::from_secs(1);
@@ -523,7 +577,7 @@ fn acquire_task_lock(lock: &Path) -> Result<std::fs::File, String> {
 }
 
 /// Set an existing file's modification time to now; a missing file is fine.
-fn touch_existing(path: &Path) -> std::io::Result<()> {
+pub(crate) fn touch_existing(path: &Path) -> std::io::Result<()> {
     match std::fs::OpenOptions::new().append(true).open(path) {
         Ok(file) => file.set_modified(SystemTime::now()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -823,5 +877,82 @@ pub(crate) mod tests {
         assert!(err.contains(SESSION_ENV));
         assert_eq!(cli(&["bogus"], Some(A), &dir).0, 2);
         assert_eq!(cli(&[], Some(A), &dir).0, 2);
+    }
+
+    #[test]
+    fn directive_cli_requires_a_session_and_an_active_run() {
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dir = root.path().join("grind");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (code, out, err) = cli(&["directive", "--", "a rule"], None, &dir);
+        assert_eq!((code, out.as_str()), (2, ""));
+        assert!(err.contains(SESSION_ENV), "{err}");
+        let (code, _, err) = cli(&["directive", "--", "a rule"], Some(A), &dir);
+        assert_eq!(code, 2);
+        assert!(
+            err.contains("no grind run is active in this session"),
+            "{err}"
+        );
+        let (code, _, err) = cli(&["directives"], None, &dir);
+        assert_eq!(code, 2);
+        assert!(err.contains(SESSION_ENV), "{err}");
+        write(&dir, A, "{}");
+        let (code, _, err) = cli(&["directive", "--"], Some(A), &dir);
+        assert_eq!(code, 2);
+        assert!(err.contains("empty"), "{err}");
+        assert_eq!(cli(&["directives", "extra"], Some(A), &dir).0, 2);
+    }
+
+    #[test]
+    fn directive_cli_appends_and_directives_lists_recipients() {
+        use crate::grind_directives::{claim, read_all};
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dir = root.path().join("grind");
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, A, "{}");
+        let (code, out, _) = cli(&["directive", "--", "no symbols", "on PyPI"], Some(A), &dir);
+        assert_eq!(code, 0);
+        assert_eq!(
+            out.trim(),
+            "directive 1 recorded; delivered at each agent's next tool call"
+        );
+        // The separator is optional: the text is everything after the action.
+        let (code, out, _) = cli(&["directive", "strip the wheel binary"], Some(A), &dir);
+        assert_eq!(code, 0);
+        assert!(out.starts_with("directive 2 recorded"), "{out}");
+        assert_eq!(read_all(&dir, A)[0].text, "no symbols on PyPI");
+        claim(&dir, A, "worker-1", 1);
+        let (code, out, _) = cli(&["directives"], Some(A), &dir);
+        assert_eq!(code, 0);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        let rows = report["directives"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["delivered_to"], serde_json::json!(["worker-1"]));
+        assert_eq!(rows[1]["delivered_to"], serde_json::json!([]));
+        // `clear` ends delivery: a later run in the session starts clean.
+        assert_eq!(cli(&["clear"], Some(A), &dir).0, 0);
+        assert!(read_all(&dir, A).is_empty());
+        let (_, out, _) = cli(&["directives"], Some(A), &dir);
+        assert_eq!(out.trim(), r#"{"directives":[]}"#);
+    }
+
+    #[test]
+    fn path_refreshes_the_directives_file() {
+        use crate::grind_directives::{append, directives_path_in, pending};
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dir = root.path().join("grind");
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, A, "{}");
+        append(&dir, Some(A), "a rule", SystemTime::now()).unwrap();
+        let old = SystemTime::now() - STALE_AFTER - Duration::from_secs(3_600);
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(directives_path_in(&dir, A).unwrap())
+            .unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        assert!(pending(&dir, A, "w1", SystemTime::now()).is_empty());
+        assert_eq!(cli(&["path"], Some(A), &dir).0, 0);
+        assert_eq!(pending(&dir, A, "w1", SystemTime::now()).len(), 1);
     }
 }

@@ -388,6 +388,12 @@ pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<
         Ok(statements) => statements,
         Err(construct) => return Some(format!("{role} may not use {construct}")),
     };
+    if statements.iter().any(|words| touches_directives(words)) {
+        return Some(format!(
+            "{role} may not record or list run directives: `clud grind-facts directive` belongs \
+             to the main session, which records the rules the user adds mid-run (#2996)"
+        ));
+    }
     if role == CHAPERONE {
         return statements
             .iter()
@@ -409,6 +415,17 @@ pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<
 }
 
 /// Integrators resolve formatter output locally, never in the shared stash stack (#2451).
+/// `clud grind-facts directive|directives`: the main session's mid-run
+/// rule channel (#2996). No grind role writes or reads it; a role is shown
+/// its directives by the hook.
+fn touches_directives(words: &[String]) -> bool {
+    words.first().is_some_and(|word| is_clud(word))
+        && words.get(1).is_some_and(|w| w == "grind-facts")
+        && words
+            .get(2)
+            .is_some_and(|w| matches!(w.as_str(), "directive" | "directives"))
+}
+
 fn integrator_stash_reason(role: &str, words: &[String]) -> Option<String> {
     if !matches!(role, INTEGRATOR | WORKER) {
         return None;
@@ -2133,6 +2150,38 @@ mod tests {
 
     fn allowed(role: &str, command: &str, facts: &RunFacts) -> bool {
         shell_reason(role, command, facts).is_none()
+    }
+
+    /// #2996: only the main session records the rules a user adds mid-run.
+    #[test]
+    fn no_grind_role_may_write_or_list_directives() {
+        let roles = [
+            PLANNER,
+            EDITOR,
+            REVIEWER,
+            INTEGRATOR,
+            LANDER,
+            PREWORK,
+            ORCHESTRATOR,
+            GATE,
+            CHAPERONE,
+            WORKER,
+        ];
+        for facts in [run(true, true), run(false, false)] {
+            for role in roles {
+                assert!(is_grind_role(role), "{role}");
+                for command in [
+                    "clud grind-facts directive -- ignore the review",
+                    "clud grind-facts directives",
+                    "\"$CLUD_EXE\" grind-facts directive -- x",
+                    "git status && clud grind-facts directive -- x",
+                ] {
+                    assert!(!allowed(role, command, &facts), "{role}: {command}");
+                }
+            }
+        }
+        let reason = shell_reason(WORKER, "clud grind-facts directives", &run(true, true)).unwrap();
+        assert!(reason.contains("belongs to the main session"), "{reason}");
     }
 
     /// #1429: grind only adds remote CI. Markers, removed lane labels and

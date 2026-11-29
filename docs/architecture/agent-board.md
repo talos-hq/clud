@@ -51,6 +51,10 @@ Two kinds of sub-agent get a pre-populated identity:
   bridge's own id. The hook line rides the same client-version gate as the
   worktree hooks.
 
+`/grind` agents are the exception: their `tools:` lines hold no board tools,
+so they are not steered through the board. A rule the user adds mid-run
+reaches them as a [run directive](grind.md#mid-run-directives-2996).
+
 The bridge reads `repo`/`branch` from `.git` files directly (no git process).
 Cards live in daemon memory like messages; at most 512 are kept, the least
 recently updated dropped first.
