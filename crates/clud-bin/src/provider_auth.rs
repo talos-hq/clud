@@ -1156,7 +1156,9 @@ mod tests {
             let mut request = [0_u8; 2048];
             let size = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.contains("Authorization: Bearer sk-0123456789abcdef0123456789abcdef"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-0123456789abcdef0123456789abcdef"));
             let body = "{\"error\":{\"message\":\"Authentication Fails, sk-0123456789abcdef0123456789abcdef invalid\"}}";
             write!(
                 stream,
