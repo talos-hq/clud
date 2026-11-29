@@ -151,7 +151,6 @@ regex = "1"
 tree-sitter = "=0.26.13"
 tree-sitter-bash = "=0.25.1"
 tree-sitter-powershell = "=0.26.4"
-tempfile = "3"
 os_pipe = "1.2.3"
 # Read-only Hermes config detection in `clud setup` only (setup_command/hermes.rs),
 # and validation of a product's `config.yaml` before and after `clud install`

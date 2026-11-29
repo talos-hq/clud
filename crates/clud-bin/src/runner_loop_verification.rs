@@ -191,9 +191,10 @@ fn marker_parent(path: &Path) -> &Path {
 }
 
 fn publish_verified_done(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(marker_parent(path))?;
+    let mut file =
+        kernal_api::platform::fs::TemporaryFile::in_directory(marker_parent(path), ".tmp")?;
     file.write_all(body)?;
-    file.persist_noclobber(path)?;
+    crate::temp_file::persist_noclobber(file, path)?;
     Ok(())
 }
 

@@ -222,11 +222,7 @@ fn spawn_capture(command: &[String]) -> io::Result<(SpawnedChild, CaptureReader)
 
 fn create_artifact(root: &Path) -> io::Result<(File, PathBuf)> {
     crate::platform::test_capture::verify_root(root)?;
-    let temporary = tempfile::Builder::new()
-        .prefix("local-test-")
-        .suffix(".log")
-        .tempfile_in(root)?;
-    let (artifact, path) = temporary.keep().map_err(|error| error.error)?;
+    let (artifact, path) = crate::temp_file::create_kept_with_suffix(root, "local-test-", ".log")?;
     crate::platform::test_capture::verify_file(&artifact)?;
     Ok((artifact, path))
 }

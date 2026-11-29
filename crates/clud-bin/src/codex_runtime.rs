@@ -94,8 +94,8 @@ fn fetch_first_manifest(urls: &[&str]) -> Result<Manifest, String> {
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path.parent().ok_or("model cache has no parent directory")?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let mut temporary = kernal_api::platform::fs::TemporaryFile::in_directory(parent, ".tmp")
+        .map_err(|error| error.to_string())?;
     serde_json::to_writer(&mut temporary, value).map_err(|error| error.to_string())?;
     temporary.persist(path).map_err(|error| error.to_string())?;
     Ok(())

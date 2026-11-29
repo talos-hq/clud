@@ -223,7 +223,7 @@ pub struct ForegroundRuntime {
 struct ClaudeSettings {
     value: String,
     replaces_user_argument: bool,
-    _temp_file: tempfile::NamedTempFile,
+    _temp_file: crate::temp_file::SuffixedTemporaryFile,
 }
 
 impl ForegroundRuntime {
@@ -1782,15 +1782,13 @@ fn spill_system_prompt_for_batch_wrapper(
     let Some(dir) = dir() else {
         return;
     };
-    let written = tempfile::Builder::new()
-        .prefix("clud-claude-system-prompt-")
-        .suffix(".md")
-        .tempfile_in(&dir)
-        .and_then(|mut file| {
-            file.write_all(prompt.as_bytes())?;
-            file.keep().map_err(|error| error.error)
-        });
-    let Ok((_, path)) = written else {
+    let written =
+        crate::temp_file::create_kept_with_suffix(&dir, "clud-claude-system-prompt-", ".md")
+            .and_then(|(mut file, path)| {
+                file.write_all(prompt.as_bytes())?;
+                Ok(path)
+            });
+    let Ok(path) = written else {
         return;
     };
     command[index] = "--append-system-prompt-file".to_string();
@@ -1875,12 +1873,9 @@ fn write_launch_scoped_settings(
 fn launch_settings_file(
     root: &std::path::Path,
     fallback: impl FnOnce() -> Option<std::path::PathBuf>,
-) -> Result<tempfile::NamedTempFile, BridgeError> {
+) -> Result<crate::temp_file::SuffixedTemporaryFile, BridgeError> {
     let create = |dir: &std::path::Path| {
-        tempfile::Builder::new()
-            .prefix("clud-claude-settings-")
-            .suffix(".json")
-            .tempfile_in(dir)
+        crate::temp_file::SuffixedTemporaryFile::in_directory(dir, "clud-claude-settings-", ".json")
     };
     let error = match create(root) {
         Ok(file) => return Ok(file),

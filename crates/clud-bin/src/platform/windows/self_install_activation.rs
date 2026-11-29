@@ -315,7 +315,8 @@ fn run_baseline(script: &str) -> Result<String, String> {
     let cwd =
         kernal_api::platform::fs::TemporaryDirectory::new().map_err(|error| error.to_string())?;
     command.current_dir(cwd.path());
-    let mut output = tempfile::tempfile().map_err(|error| error.to_string())?;
+    let mut output =
+        kernal_api::platform::fs::temporary_file().map_err(|error| error.to_string())?;
     let mut child = spawn_with_env_policy(
         &mut command,
         SpawnStdio {

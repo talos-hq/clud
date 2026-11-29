@@ -65,7 +65,8 @@ impl PeerCache {
     fn store_at(&self, peer: SocketAddr, now: SystemTime) -> io::Result<()> {
         let directory = self.0.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(directory)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        let mut temporary =
+            kernal_api::platform::fs::TemporaryFile::in_directory(directory, ".tmp")?;
         let seen = now
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?

@@ -799,7 +799,6 @@ dependencies = [
  "strum",
  "sysinfo 0.37.2",
  "tar",
- "tempfile",
  "terminal_size",
  "thiserror 2.0.20",
  "tiny_http",
@@ -2867,9 +2866,9 @@ dependencies = [
 
 [[package]]
 name = "kernal-api"
-version = "0.1.43"
+version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc0ea71ece4f60c9fffa951f043c702f07f40e7a8d1f11af0abc9af83d8e1921"
+checksum = "927d02e1690d63855acb3a8159850e7a1cd857250419e358bead6ab444a3c916"
 dependencies = [
  "blake3",
  "dirs",
