@@ -749,7 +749,10 @@ mod tests {
             .timeout(Duration::from_secs(10))
             .call()
             .unwrap();
-        assert!(server.join().unwrap().contains("host: dashboard.local:1\r\n"));
+        assert!(server
+            .join()
+            .unwrap()
+            .contains("host: dashboard.local:1\r\n"));
     }
 
     #[test]

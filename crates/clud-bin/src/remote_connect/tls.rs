@@ -16,12 +16,12 @@
 //! without letting a full uplink fail the call, and reads whatever has
 //! arrived whether or not writes are stuck. `WouldBlock` from `flush` means
 //! records are still queued; from `read`, that nothing has arrived.
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
 
 /// A TLS client connection over `S` (a TCP stream; a test double in tests).
 pub(super) struct TlsStream<S> {

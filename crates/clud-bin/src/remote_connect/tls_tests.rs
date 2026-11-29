@@ -1,10 +1,10 @@
 //! `TlsStream` on a congested uplink, against a real rustls server.
 use super::*;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 /// A self-signed certificate for `localhost` and its key, for tests only.
 const CERT: &[u8] = include_bytes!("testdata/tls_test_cert.der");
@@ -286,26 +286,58 @@ fn http_can_dial_a_remembered_address_without_changing_the_tls_hostname() {
             .unwrap();
         tls.flush().unwrap();
     });
-    let agent = relay_agent_with(
-        &origin,
-        Some(address),
-        Some(CERT),
-        move |host, port, _| {
-            assert_eq!(host, "localhost");
-            assert_eq!(port, address.port());
-            Err(io::ErrorKind::NotFound.into())
-        },
-    )
+    let agent = relay_agent_with(&origin, Some(address), Some(CERT), move |host, port, _| {
+        assert_eq!(host, "localhost");
+        assert_eq!(port, address.port());
+        Err(io::ErrorKind::NotFound.into())
+    })
     .unwrap();
     let url = origin.join("api/remote/status").unwrap();
     assert_eq!(
         agent
-            .get(url.as_str())
-            .call()
+            .send(|agent| agent.get(url.as_str()).call())
             .unwrap()
             .into_string()
             .unwrap(),
         "{}"
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn http_falls_back_to_the_next_candidate_when_one_refuses() {
+    use super::super::transport::relay_agent_with;
+
+    let refused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = refused.local_addr().unwrap().port();
+    drop(refused);
+    // Same port on another loopback address: the first candidate refuses.
+    let Ok(listener) = TcpListener::bind(("127.0.0.2", port)) else {
+        return;
+    };
+    let dead: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let live = listener.local_addr().unwrap();
+    let origin = url::Url::parse(&format!("https://localhost:{port}/")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(server_config()).unwrap(), tcp);
+        let mut buffer = [0_u8; 4096];
+        let _ = tls.read(&mut buffer).unwrap();
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+        tls.flush().unwrap();
+    });
+    let agent = relay_agent_with(&origin, None, Some(CERT), move |_, _, _| {
+        Ok(vec![dead, live])
+    })
+    .unwrap();
+    let url = origin.join("api/remote/status").unwrap();
+    let body = agent
+        .send(|agent| agent.get(url.as_str()).call())
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(body, "ok");
     server.join().unwrap();
 }

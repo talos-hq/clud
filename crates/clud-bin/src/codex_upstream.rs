@@ -27,7 +27,6 @@
 //! rather than carrying the library's message, because those messages embed
 //! the URL and would put the endpoint into logs.
 
-use std::error::Error as _;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -1086,7 +1085,12 @@ impl<C: CredentialSource> UpstreamClient<C> {
     /// Every header is constructed here and nothing from the downstream request
     /// is copied, so the harness's Anthropic bearer cannot travel upstream.
     /// `session-id`/`thread-id` are hyphenated upstream, not underscored.
-    fn identity_request(&self, target: &UpstreamTarget, url: &str, accept: &str) -> crate::http_client::Request {
+    fn identity_request(
+        &self,
+        target: &UpstreamTarget,
+        url: &str,
+        accept: &str,
+    ) -> crate::http_client::Request {
         self.request(target, url, accept, true)
     }
 
@@ -1180,11 +1184,13 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 let mut reader = response.into_reader();
                 read_reply(&mut reader, status)
             }
-            Err(crate::http_client::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
-                UpstreamError::Timeout
-            } else {
-                UpstreamError::Transport("connection failed")
-            }),
+            Err(crate::http_client::Error::Transport(error)) => {
+                Err(if is_timeout_transport(&error) {
+                    UpstreamError::Timeout
+                } else {
+                    UpstreamError::Transport("connection failed")
+                })
+            }
         }
     }
 
@@ -1250,11 +1256,13 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 let mut reader = response.into_reader();
                 read_reply(&mut reader, status)
             }
-            Err(crate::http_client::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
-                UpstreamError::Timeout
-            } else {
-                UpstreamError::Transport("connection failed")
-            }),
+            Err(crate::http_client::Error::Transport(error)) => {
+                Err(if is_timeout_transport(&error) {
+                    UpstreamError::Timeout
+                } else {
+                    UpstreamError::Transport("connection failed")
+                })
+            }
         }
     }
 
@@ -1317,11 +1325,13 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 let content_type = response.header("content-type").map(str::to_string);
                 read_reply(&mut response.into_reader(), status, content_type)
             }
-            Err(crate::http_client::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
-                UpstreamError::Timeout
-            } else {
-                UpstreamError::Transport("connection failed")
-            }),
+            Err(crate::http_client::Error::Transport(error)) => {
+                Err(if is_timeout_transport(&error) {
+                    UpstreamError::Timeout
+                } else {
+                    UpstreamError::Transport("connection failed")
+                })
+            }
         }
     }
 

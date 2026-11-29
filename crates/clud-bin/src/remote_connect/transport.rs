@@ -424,11 +424,16 @@ fn create_once(
     if let Some(mode) = mode {
         body["mode"] = mode.into();
     }
+    let url = base.join("api/remote/sessions").unwrap();
+    let body = body.to_string();
     let response = relay_agent(base, Arc::clone(&resolver), peer)
         .map_err(Failure::Fatal)?
-        .post(base.join("api/remote/sessions").unwrap().as_str())
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string())
+        .send(|agent| {
+            agent
+                .post(url.as_str())
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+        })
         .map_err(|error| {
             creation_failure(match error {
                 crate::http_client::Error::Status(code, _) => Some(code),
@@ -860,21 +865,49 @@ fn relay_agent(
     base: &Url,
     resolver: Arc<dns::Resolver>,
     peer: Option<SocketAddr>,
-) -> Result<crate::http_client::Agent, String> {
+) -> Result<RelayAgent, String> {
     relay_agent_with(base, peer, None, move |host, port, wait| {
         resolver.with_fallback(host, port, wait, peer)
     })
 }
 
-/// The relay's HTTP agent: bundled roots plus the platform store (and
-/// `extra_root`, for tests), dialing the address `resolve` (with the
-/// remembered peer as fallback) picks while the URL keeps the TLS name.
+/// One relay agent per dial candidate, tried in order.
+pub(super) struct RelayAgent {
+    agents: Vec<crate::http_client::Agent>,
+}
+
+impl RelayAgent {
+    /// Run `request` on each candidate until one gets an answer. Only a
+    /// failure the client reports as unsent moves to the next candidate, so a
+    /// request the relay may have seen is never replayed.
+    pub(super) fn send(
+        &self,
+        request: impl Fn(
+            &crate::http_client::Agent,
+        ) -> Result<crate::http_client::Response, crate::http_client::Error>,
+    ) -> Result<crate::http_client::Response, crate::http_client::Error> {
+        let (last, earlier) = self.agents.split_last().expect("at least one relay agent");
+        for agent in earlier {
+            match request(agent) {
+                Err(crate::http_client::Error::Transport(transport))
+                    if transport.request_not_sent() => {}
+                result => return result,
+            }
+        }
+        request(last)
+    }
+}
+
+/// The relay's HTTP agents: bundled roots plus the platform store (and
+/// `extra_root`, for tests), each pinned to one of up to four addresses
+/// `resolve` (with the remembered peer as fallback) yields, while the URL
+/// keeps the TLS name.
 pub(super) fn relay_agent_with(
     base: &Url,
     peer: Option<SocketAddr>,
     extra_root: Option<&[u8]>,
     resolve: impl Fn(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
-) -> Result<crate::http_client::Agent, String> {
+) -> Result<RelayAgent, String> {
     let host = base.host_str().ok_or("missing remote host")?;
     let port = base.port_or_known_default().ok_or("missing remote port")?;
     let host = host.trim_matches(['[', ']']);
@@ -885,23 +918,30 @@ pub(super) fn relay_agent_with(
     if let Some(der) = extra_root {
         builder = builder.add_root_certificate_der(der);
     }
-    // An unresolvable name is left to the client, whose DNS failure is a
-    // retryable transport error.
-    if let Some(address) = dial_addresses(resolve(host, port, dns_wait(peer)), peer)
-        .ok()
-        .and_then(|addresses| addresses.into_iter().find(|address| address.port() == port))
-    {
-        builder = builder.resolve(host, address.ip());
+    let candidates = dial_addresses(resolve(host, port, dns_wait(peer)), peer)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|address| address.port() == port);
+    let mut agents: Vec<_> = candidates
+        .map(|address| builder.clone().resolve(host, address.ip()).build())
+        .collect();
+    if agents.is_empty() {
+        // An unresolvable name is left to the client, whose DNS failure is a
+        // retryable transport error.
+        agents.push(builder.build());
     }
-    Ok(builder.build())
+    Ok(RelayAgent { agents })
 }
 
 pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
     let response = relay_agent(base, Arc::clone(&session.resolver), last_peer(session))
         .ok()?
-        .get(base.join("api/remote/status").ok()?.as_str())
-        .query("keyword", &session.keyword)
-        .call()
+        .send(|agent| {
+            agent
+                .get(base.join("api/remote/status").unwrap().as_str())
+                .query("keyword", &session.keyword)
+                .call()
+        })
         .ok()?;
     let mut bytes = Vec::new();
     response
