@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use kernal_api::platform::fs::TemporaryFile;
 
 /// Publish `file` at `dest` only if nothing is there yet, failing with
-/// `AlreadyExists` otherwise. The new name is a hard link, so readers see the
-/// complete file or nothing; the temporary name is then removed.
+/// `AlreadyExists` otherwise. A single no-replace rename, so readers see the
+/// complete file or nothing and the published file never has a second link.
 pub(crate) fn persist_noclobber(file: TemporaryFile, dest: &Path) -> io::Result<()> {
-    std::fs::hard_link(file.path(), dest)?;
-    // Published already; a leftover temporary name is only clutter.
-    let _ = file.close();
-    Ok(())
+    // `keep` closes the handle (Windows cannot rename it otherwise) and
+    // clears the temporary attribute; cleanup on failure is ours from here.
+    let path = file.keep()?;
+    crate::platform::fs_private::rename_noclobber(&path, dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&path);
+    })
 }
 
 /// Create `<dir>/<prefix><random><suffix>` exclusively and keep it: the
