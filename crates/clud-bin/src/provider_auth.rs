@@ -1136,7 +1136,10 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0_u8; 2048];
             let size = stream.read(&mut request).unwrap();
-            assert!(String::from_utf8_lossy(&request[..size]).contains("Authorization: Bearer "));
+            // Header names are case-insensitive; the client sends them lowercase.
+            assert!(String::from_utf8_lossy(&request[..size])
+                .to_ascii_lowercase()
+                .contains("authorization: bearer "));
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
