@@ -278,7 +278,7 @@ fn start_worker_runtime(
 ) -> io::Result<ForegroundRuntime> {
     ForegroundRuntime::start(
         plan,
-        child_env_from_login_base(login_env.to_vec(), client_env),
+        child_env_from_login_base(login_env.to_vec(), client_env, plan.unsafe_mode),
     )
     .map_err(|err| io::Error::other(err.to_string()))
 }
@@ -460,6 +460,7 @@ fn run_repeat_once(
         env: Some(child_env_from_login_base(
             spec.login_env.clone(),
             &spec.client_env,
+            spec.plan.unsafe_mode,
         )),
         capture: true,
         stderr_mode: StderrMode::Stdout,

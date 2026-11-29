@@ -23,16 +23,8 @@ use super::types::ENV_BACKLOG_BYTES;
 /// `PATH` is a straight client-wins replacement rather than a union of the
 /// two. #933 leaves that open and notes replacement is the more predictable
 /// reading, and it is also the one that actually fixes the reported bug: a
-/// union would keep the daemon's stale entries on the front of the path,
-/// where a shadowing old binary still wins the lookup.
+/// union would keep the daemon's stale entries on the front of the path.
 ///
-/// An empty `client_env` means the request came from a client older than this
-/// field, so the daemon's environment is used unchanged — the previous
-/// behaviour, rather than an empty environment.
-fn session_base(client_env: &[(String, String)]) -> Vec<(String, String)> {
-    session_base_from(std::env::vars().collect(), client_env)
-}
-
 /// Merge an admission-time login baseline with the session initiator's
 /// environment. An empty baseline means a spec from before #933's remaining
 /// login-baseline slice, so preserve the legacy daemon-env fallback.
@@ -40,14 +32,11 @@ fn session_base_from(
     login_env: Vec<(String, String)>,
     client_env: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut base: Vec<(String, String)> = if login_env.is_empty() {
+    let base = if login_env.is_empty() {
         std::env::vars().collect()
     } else {
         login_env
     };
-    // A daemon may have been started by an unsafe launch. Its ambient marker
-    // must never become the default for a later, unrelated client session.
-    base.retain(|(key, _)| key != crate::runner::UNSAFE_MODE_ENV);
     merge_env(base, client_env)
 }
 
@@ -75,17 +64,9 @@ fn merge_env(
     daemon
 }
 
-/// The child environment for a daemon-launched session: the daemon's own
-/// environment with the session initiator's layered over it, then every policy
-/// layer [`crate::runner::apply_child_env_policy`] owns.
-///
-/// An empty `client_env` is the documented fallback — the daemon's own
-/// environment unchanged — and is what a call site with no session initiator in
-/// hand (the API turn controller, diagnostics) passes. The zero-argument
-/// `child_env()` this module also used to expose is gone: it had exactly one
-/// non-test caller, and that caller wanted the client env (#1209).
+#[cfg(test)]
 pub(crate) fn child_env_from(client_env: &[(String, String)]) -> Vec<(String, String)> {
-    child_env_with_base(session_base(client_env))
+    child_env_from_login_base(Vec::new(), client_env, false)
 }
 
 /// The worker path supplies the daemon's persisted login baseline captured at
@@ -94,22 +75,9 @@ pub(crate) fn child_env_from(client_env: &[(String, String)]) -> Vec<(String, St
 pub(super) fn child_env_from_login_base(
     login_env: Vec<(String, String)>,
     client_env: &[(String, String)],
+    unsafe_mode: bool,
 ) -> Vec<(String, String)> {
-    child_env_with_base(session_base_from(login_env, client_env))
-}
-
-/// The daemon half of the merged builder (#1209): compute the base, then
-/// hand it to the single policy owner.
-///
-/// A named seam rather than an inlined call so the guard test below can
-/// pin "the daemon path really is the same function" against a synthetic
-/// base, without mutating this process's environment. This module used to
-/// re-implement the IN_CLUD/originator tag, session temp (#509),
-/// completion guard (#753), nounset (#1066) and `activate_rm` layers
-/// itself, and the Windows UTF-8 stdio pair had already drifted into the
-/// runner only, so Windows daemon sessions lost UTF-8 stdio.
-fn child_env_with_base(base: Vec<(String, String)>) -> Vec<(String, String)> {
-    crate::runner::apply_child_env_policy(base)
+    crate::runner::apply_launch_env_policy(session_base_from(login_env, client_env), unsafe_mode)
 }
 
 /// Replace `path` with the JSON encoding of `value` without ever leaving the
@@ -265,6 +233,17 @@ pub(super) fn parse_byte_size(raw: &str) -> Option<usize> {
 mod tests {
     //! Issue #25: configurable attach-replay backlog cap.
     use super::*;
+
+    #[test]
+    fn daemon_launch_plan_owns_the_deletion_mode() {
+        let marker = crate::runner::UNSAFE_MODE_ENV;
+        let inherited = pairs(&[(marker, "1"), ("PATH", "/login")]);
+        let safe = child_env_from_login_base(inherited.clone(), &inherited, false);
+        assert_eq!(value_of(&safe, marker), None);
+
+        let unsafe_launch = child_env_from_login_base(inherited, &[], true);
+        assert_eq!(value_of(&unsafe_launch, marker), Some("1"));
+    }
 
     /// Concurrent writers of one JSON state file must never publish an empty
     /// or partial file. A shared `<name>.tmp` let one writer's truncating
@@ -718,21 +697,6 @@ mod tests {
         assert_eq!(value_of(&merged, "VIRTUAL_ENV"), None);
     }
 
-    #[test]
-    fn daemon_unsafe_marker_only_comes_from_the_new_client() {
-        let login = pairs(&[(crate::runner::UNSAFE_MODE_ENV, "1"), ("PATH", "/login")]);
-        let safe = session_base_from(login.clone(), &pairs(&[("PATH", "/client")]));
-        assert_eq!(value_of(&safe, crate::runner::UNSAFE_MODE_ENV), None);
-        let unsafe_client =
-            session_base_from(login, &pairs(&[(crate::runner::UNSAFE_MODE_ENV, "1")]));
-        assert_eq!(
-            value_of(&unsafe_client, crate::runner::UNSAFE_MODE_ENV),
-            Some("1")
-        );
-        let child = child_env_with_base(unsafe_client);
-        assert_eq!(value_of(&child, crate::runner::UNSAFE_MODE_ENV), Some("1"));
-    }
-
     /// Later client entries win over earlier ones for the same key, so a
     /// duplicate in the shipped list cannot resurrect a stale value.
     #[test]
@@ -817,7 +781,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            child_env_with_base(base.clone()),
+            child_env_from_login_base(base.clone(), &[], false),
             crate::runner::apply_child_env_policy(base)
         );
     }

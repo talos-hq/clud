@@ -44,8 +44,8 @@ const BOARD_ID_ENV: &str = "CLUD_BOARD_ID";
 /// so the sub-agent can report back without being told who asked.
 const BOARD_PARENT_ENV: &str = "CLUD_BOARD_PARENT";
 
-fn api_turn_env(client_env: &[(String, String)]) -> Vec<(String, String)> {
-    super::io_helpers::child_env_from(client_env)
+fn api_turn_env(client_env: &[(String, String)], unsafe_mode: bool) -> Vec<(String, String)> {
+    super::io_helpers::child_env_from_login_base(Vec::new(), client_env, unsafe_mode)
         .into_iter()
         .filter(|(key, _)| {
             key != crate::log_event::ENV_DAEMON_HTTP_TOKEN
@@ -65,8 +65,9 @@ fn turn_process_config(
     cwd: std::path::PathBuf,
     client_env: &[(String, String)],
     session_id: &str,
+    unsafe_mode: bool,
 ) -> ProcessConfig {
-    let mut env = api_turn_env(client_env);
+    let mut env = api_turn_env(client_env, unsafe_mode);
     env.retain(|(key, _)| key != BOARD_ID_ENV && key != BOARD_PARENT_ENV);
     env.push((BOARD_ID_ENV.to_string(), session_id.to_string()));
     if let Some(parent) = super::board::agent_card(session_id)
@@ -218,6 +219,7 @@ pub fn launch_claimed_turn_with_client_env(
         session.cwd.clone(),
         client_env,
         session_id,
+        plan.unsafe_mode,
     )));
     if let Err(error) = process.start() {
         let _ = store.finish_turn(
@@ -499,7 +501,7 @@ mod tests {
 
     #[test]
     fn captured_api_turn_environment_excludes_dashboard_capabilities() {
-        assert!(!api_turn_env(&[])
+        assert!(!api_turn_env(&[], false)
             .iter()
             .any(|(key, _)| key == crate::log_event::ENV_DAEMON_HTTP_TOKEN
                 || key == crate::log_event::ENV_DAEMON_HTTP_SERVER));
@@ -532,7 +534,7 @@ mod tests {
             ("CLUD_TEST_CLIENT_ONLY", "1"),
         ]);
         let cwd = home.path().to_path_buf();
-        let config = turn_process_config(vec!["claude".to_string()], cwd, &client, "s1");
+        let config = turn_process_config(vec!["claude".to_string()], cwd, &client, "s1", false);
         // Borrowed, not moved out: a partial move of `config.env` would stop
         // compiling the day `ProcessConfig` grows a `Drop` impl upstream.
         let env = config
@@ -562,7 +564,7 @@ mod tests {
     fn no_client_env_falls_back_to_the_daemon_environment() {
         let temp = TemporaryDirectory::new().unwrap();
         let cwd = temp.path().to_path_buf();
-        let config = turn_process_config(vec!["claude".to_string()], cwd, &[], "s1");
+        let config = turn_process_config(vec!["claude".to_string()], cwd, &[], "s1", false);
         let env = config
             .env
             .as_deref()
@@ -583,6 +585,7 @@ mod tests {
             temp.path().to_path_buf(),
             &client,
             "sess-42",
+            false,
         );
         let env = config.env.as_deref().unwrap();
         assert_eq!(value_of(env, BOARD_ID_ENV), Some("sess-42"));
@@ -604,6 +607,7 @@ mod tests {
             temp.path().to_path_buf(),
             &client,
             "sess-parented",
+            false,
         );
         let env = config.env.as_deref().unwrap();
         assert_eq!(value_of(env, BOARD_PARENT_ENV), Some("main-agent"));

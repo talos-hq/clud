@@ -188,7 +188,7 @@ pub fn run_plan_pty(
         .flatten();
     let (runtime, statusline_injected) = match ForegroundRuntime::start_with_statusline(
         plan,
-        child_env_for_backend(plan.backend),
+        child_env_for_backend(plan.backend, plan.unsafe_mode),
         statusline.as_ref(),
         status_writer.as_ref(),
     ) {
@@ -676,7 +676,7 @@ pub(super) fn start_subprocess_runtime(
     };
     ForegroundRuntime::start_with_statusline(
         plan,
-        child_env_for_backend(plan.backend),
+        child_env_for_backend(plan.backend, plan.unsafe_mode),
         injection.as_ref(),
         writer,
     )
@@ -792,7 +792,7 @@ mod tests {
     fn child_env_for_backend_does_not_set_shell_vars_when_toggle_off() {
         let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         for backend in [Backend::Claude, Backend::Codex] {
-            let env = child_env_for_backend_at(backend, Some(home.path()));
+            let env = child_env_for_backend_at(backend, Some(home.path()), false);
             assert_eq!(env_lookup(&env, "CLUD_DISABLE_POWERSHELL"), None);
             assert_eq!(env_lookup(&env, "CLAUDE_CODE_USE_POWERSHELL_TOOL"), None);
             assert_eq!(env_lookup(&env, "CLAUDE_CODE_GIT_BASH_PATH"), None);
@@ -804,7 +804,7 @@ mod tests {
         let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         clud_settings::save_shell_disable_powershell_at(home.path(), true).unwrap();
 
-        let codex_env = child_env_for_backend_at(Backend::Codex, Some(home.path()));
+        let codex_env = child_env_for_backend_at(Backend::Codex, Some(home.path()), false);
         assert_eq!(
             env_lookup(&codex_env, "CLUD_DISABLE_POWERSHELL").as_deref(),
             Some("1"),
@@ -846,7 +846,7 @@ mod tests {
         clud_settings::save_shell_disable_powershell_at(home.path(), true).unwrap();
         let expected_bash = warm_cache_vendored_bash(home.path());
 
-        let env = child_env_for_backend_at(Backend::Claude, Some(home.path()));
+        let env = child_env_for_backend_at(Backend::Claude, Some(home.path()), false);
         assert_eq!(
             env_lookup(&env, "CLUD_DISABLE_POWERSHELL").as_deref(),
             Some("1")
@@ -874,7 +874,7 @@ mod tests {
         )
         .unwrap();
 
-        let claude_env = child_env_for_backend_at(Backend::Claude, Some(home.path()));
+        let claude_env = child_env_for_backend_at(Backend::Claude, Some(home.path()), false);
         assert_eq!(
             env_lookup(&claude_env, "CLUD_DISABLE_POWERSHELL"),
             None,
@@ -885,7 +885,7 @@ mod tests {
             None
         );
 
-        let codex_env = child_env_for_backend_at(Backend::Codex, Some(home.path()));
+        let codex_env = child_env_for_backend_at(Backend::Codex, Some(home.path()), false);
         assert_eq!(
             env_lookup(&codex_env, "CLUD_DISABLE_POWERSHELL").as_deref(),
             Some("1"),
