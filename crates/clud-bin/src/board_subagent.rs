@@ -7,6 +7,9 @@
 //! `additionalContext`, together with its cwd and parent; the subagent passes
 //! it back as the board tools' `agent_id` argument and fills its "working on
 //! now" slot with `board_status`.
+//!
+//! A `/grind` role holds no board tools, so it gets no board id (#2996): it is
+//! told how a rule added mid-run reaches it instead.
 
 use serde_json::{json, Value};
 
@@ -59,7 +62,9 @@ pub fn subagent_board_id(parent: &str, agent_type: &str, agent_id: &str) -> Stri
     }
 }
 
-/// The context handed to the subagent.
+/// The context handed to a subagent that may hold the board tools. A
+/// subagent's `tools:` line decides whether it has them, and the hook cannot
+/// see that line, so the text is conditional (#2996).
 #[must_use]
 pub fn context(id: &str, parent: &str, cwd: &str) -> String {
     let parent_line = if parent.is_empty() {
@@ -68,14 +73,28 @@ pub fn context(id: &str, parent: &str, cwd: &str) -> String {
         format!("Your parent agent's board id is `{parent}`; report to it there.")
     };
     format!(
-        "You are connected to clud's agent bulletin board (the `clud` MCP server, \
-`mcp__clud__board_*` tools). Your board id is `{id}`; your cwd is `{cwd}`. \
+        "If your tools include `mcp__clud__board_*` (clud's agent bulletin board, the `clud` \
+MCP server), your board id is `{id}`; your cwd is `{cwd}`. \
 {parent_line} You share your parent's MCP connection, so ALWAYS pass \
 `agent_id=\"{id}\"` to board_whoami, board_status, board_read and board_post, \
 otherwise you speak as your parent. First call \
 `board_status(agent_id=\"{id}\", cwd=\"{cwd}\", working_on=\"<one line>\")` to fill \
 your \"what I'm working on now\" slot, update it when your step changes, and \
-call `board_read(agent_id=\"{id}\")` between major steps for instructions."
+call `board_read(agent_id=\"{id}\")` between major steps for instructions. \
+Without those tools, ignore this; you have no board access."
+    )
+}
+
+/// The context handed to a `/grind` role. Its `tools:` line holds no board
+/// tools, so it gets no board id; a rule added mid-run reaches it as a refused
+/// tool call instead (docs/architecture/grind.md, "Mid-run directives").
+#[must_use]
+pub fn grind_context() -> String {
+    format!(
+        "You have no agent-board tools; do not look for them. If the user adds a rule while \
+you work, your next tool call is refused once with a reason starting `{}`. That \
+is not an error: apply the rule, then repeat the call if it is still correct.",
+        crate::grind_directives::MARKER
     )
 }
 
@@ -95,12 +114,17 @@ pub fn run(stdin: &str) -> i32 {
 pub fn output_for(stdin: &str, parent: &str) -> Option<Value> {
     let payload: Value = serde_json::from_str(stdin).ok()?;
     let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
-    let id = subagent_board_id(parent, text("agent_type"), text("agent_id"));
-    let cwd = text("cwd");
+    let agent_type = text("agent_type");
+    let additional = if crate::block_bad_cmd::is_grind_agent(agent_type) {
+        grind_context()
+    } else {
+        let id = subagent_board_id(parent, agent_type, text("agent_id"));
+        context(&id, parent, text("cwd"))
+    };
     Some(json!({
         "hookSpecificOutput": {
             "hookEventName": SUBAGENT_START_EVENT,
-            "additionalContext": context(&id, parent, cwd),
+            "additionalContext": additional,
         }
     }))
 }
@@ -138,5 +162,52 @@ mod tests {
         assert!(ctx.contains("`main-7`"));
         assert!(ctx.contains("board_status(agent_id="));
         assert!(output_for("not json", "p").is_none());
+    }
+
+    fn additional(agent_type: &str) -> String {
+        let stdin = json!({
+            "hook_event_name": SUBAGENT_START_EVENT,
+            "agent_id": "abcdef0123",
+            "agent_type": agent_type,
+            "cwd": "/repo",
+            "session_id": "s",
+        })
+        .to_string();
+        output_for(&stdin, "main-7").unwrap()["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn grind_roles_are_not_told_to_use_board_tools() {
+        for role in [
+            "grind-worker",
+            "grind-chaperone",
+            "grind-planner",
+            "grind-gate",
+        ] {
+            let ctx = additional(role);
+            assert!(!ctx.contains("board_status"), "{role}: {ctx}");
+            assert!(!ctx.contains("board_read"), "{role}: {ctx}");
+            assert!(!ctx.contains("main-7"), "{role}: {ctx}");
+            assert!(ctx.contains("`[clud grind directive]`"), "{role}: {ctx}");
+        }
+    }
+
+    #[test]
+    fn other_agents_get_conditional_board_text() {
+        for agent_type in ["general-purpose", "Explore", ""] {
+            let ctx = additional(agent_type);
+            assert!(
+                ctx.starts_with("If your tools include `mcp__clud__board_*`"),
+                "{agent_type}: {ctx}"
+            );
+            assert!(
+                ctx.ends_with("Without those tools, ignore this; you have no board access."),
+                "{agent_type}: {ctx}"
+            );
+            assert!(ctx.contains("board_read(agent_id="), "{agent_type}: {ctx}");
+        }
     }
 }
