@@ -95,10 +95,7 @@ impl Hunt {
             key.push_str(&format!("{}\0{}\0{}\n", range.path, range.start, range.end));
         }
         let digest = Sha256::digest(format!("{HASH_DOMAIN}{key}").as_bytes());
-        digest.as_bytes()[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -313,10 +310,7 @@ fn shell_tool(tool_name: &str) -> bool {
 
 fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {
     let digest = Sha256::digest(format!("{HASH_DOMAIN}session\0{session_id}").as_bytes());
-    let hash: String = digest.as_bytes()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hash: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     state_dir.join(DIR_NAME).join(format!("{hash}.json"))
 }
 

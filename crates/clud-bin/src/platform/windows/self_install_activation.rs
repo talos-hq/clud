@@ -32,7 +32,7 @@ pub fn terminal_commands(destination: &Path) -> Result<Vec<(&'static str, String
     let script = format!("{powershell}; & \"$env:SystemRoot\\System32\\cmd.exe\" /D /V:OFF");
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = STANDARD.encode(bytes);
-    let quoted = shell_words::quote(value);
+    let quoted = kernal_api::arguments::quote_posix(value);
     Ok(vec![
         ("PowerShell", powershell),
         (

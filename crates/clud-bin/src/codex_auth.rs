@@ -672,7 +672,7 @@ fn safe_identity_claims(token: &str) -> Option<SafeIdentityClaims> {
     })
 }
 
-fn pkce_pair() -> Result<(String, String), getrandom::Error> {
+fn pkce_pair() -> Result<(String, String), kernal_api::random::RandomError> {
     let verifier = random_urlsafe(64)?;
     let challenge = base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
@@ -681,9 +681,9 @@ fn pkce_pair() -> Result<(String, String), getrandom::Error> {
     Ok((verifier, challenge))
 }
 
-fn random_urlsafe(bytes: usize) -> Result<String, getrandom::Error> {
+fn random_urlsafe(bytes: usize) -> Result<String, kernal_api::random::RandomError> {
     let mut raw = vec![0_u8; bytes];
-    getrandom::fill(&mut raw)?;
+    kernal_api::random::SecureRandom::fill(&mut raw)?;
     Ok(base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         raw,

@@ -51,10 +51,7 @@ pub const AUTOCOMPACT_PCT_ENV: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 /// domain prefix keeps it from matching any other clud hash of the same id.
 pub fn session_hash(session_id: &str) -> String {
     let digest = Sha256::digest(format!("{HASH_DOMAIN}{session_id}").as_bytes());
-    digest.as_bytes()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// How the child reaches its model.
@@ -305,7 +302,7 @@ fn now_secs() -> u64 {
 
 fn random_token() -> Option<String> {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).ok()?;
+    kernal_api::random::SecureRandom::fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 

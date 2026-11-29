@@ -226,7 +226,7 @@ fn editor_from_env() -> Option<String> {
 }
 
 fn split_editor_command(command: &str) -> Result<Vec<String>, String> {
-    let argv = shell_words::split(command)
+    let argv = kernal_api::arguments::parse_posix(command)
         .map_err(|error| format!("failed to parse editor command `{command}`: {error}"))?;
     if argv.is_empty() {
         Err("editor command is empty".to_string())

@@ -156,7 +156,7 @@ impl StatusStateWriter {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
         let mut random = [0u8; 16];
-        let nonce = if getrandom::fill(&mut random).is_ok() {
+        let nonce = if kernal_api::random::SecureRandom::fill(&mut random).is_ok() {
             format!("{:032x}", u128::from_le_bytes(random))
         } else {
             format!(

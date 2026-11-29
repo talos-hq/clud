@@ -1578,7 +1578,7 @@ fn backoff_delay(attempt: u32, config: &UpstreamConfig, jitter: f64) -> Duration
 /// better than failing the request over it.
 fn jitter_fraction() -> f64 {
     let mut bytes = [0_u8; 4];
-    if getrandom::fill(&mut bytes).is_err() {
+    if kernal_api::random::SecureRandom::fill(&mut bytes).is_err() {
         return 0.5;
     }
     f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX)
@@ -3166,9 +3166,9 @@ mod live_probe {
         })
     }
 
-    fn new_cache_canary_key() -> Result<String, getrandom::Error> {
+    fn new_cache_canary_key() -> Result<String, kernal_api::random::RandomError> {
         let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes)?;
+        kernal_api::random::SecureRandom::fill(&mut bytes)?;
         let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         Ok(format!("clud-live-cache-canary-{hex}"))
     }

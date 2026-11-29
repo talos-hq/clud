@@ -36,11 +36,12 @@ const MODEL_SHA256: &str = "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b
 /// Compute the default per-OS cache path for the model.
 ///
 /// Falls back to `./.clud-cache/whisper/` (relative to cwd) if
-/// `dirs::cache_dir()` returns `None`, which happens on stripped
+/// `kernal_api::platform::fs::user_cache_dir()` returns `None`, which happens on stripped
 /// environments where neither `XDG_CACHE_HOME` nor the home dir
 /// is resolvable.
 pub(super) fn default_cache_path() -> PathBuf {
-    let base = dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".clud-cache"));
+    let base =
+        kernal_api::platform::fs::user_cache_dir().unwrap_or_else(|| PathBuf::from(".clud-cache"));
     base.join("clud").join("whisper").join(MODEL_FILENAME)
 }
 

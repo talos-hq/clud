@@ -316,7 +316,7 @@ fn shell_tool(tool_name: &str) -> bool {
 
 fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {
     let digest = Sha256::digest(format!("{HASH_DOMAIN}session\0{session_id}").as_bytes());
-    let hash: String = digest.as_bytes()[..8]
+    let hash: String = digest[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();

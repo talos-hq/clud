@@ -208,6 +208,7 @@ pub mod symbols;
 pub(crate) mod terminal_queries;
 pub mod test_runtime;
 pub mod toast;
+pub mod toml_value;
 pub mod tool_cli;
 pub mod tool_info;
 pub mod tool_install;

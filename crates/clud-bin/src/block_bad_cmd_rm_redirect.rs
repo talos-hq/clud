@@ -275,7 +275,7 @@ fn raw_words(invocation: &Invocation, words: &[String]) -> Vec<String> {
     }
     words
         .iter()
-        .map(|w| shell_words::quote(w).into_owned())
+        .map(|w| kernal_api::arguments::quote_posix(w))
         .collect()
 }
 

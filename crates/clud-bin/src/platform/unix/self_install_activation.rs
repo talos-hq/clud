@@ -41,7 +41,7 @@ pub fn terminal_commands(destination: &Path) -> Result<Vec<(&'static str, String
     if value.contains([':', '\0', '\n', '\r']) {
         return Err("install directory cannot be represented in a shell PATH".into());
     }
-    let quoted = shell_words::quote(value);
+    let quoted = kernal_api::arguments::quote_posix(value);
     Ok(vec![
         (
             "Bash/zsh",
@@ -109,7 +109,7 @@ fn plan_in(destination: &Path, env: &ShellEnv) -> Result<ActivationHost, String>
         .ok_or("login shell name is unavailable")?;
     let Some(paths) = startup_files(name, env)? else {
         let bin_text = bin.to_string_lossy();
-        let quoted = shell_words::quote(&bin_text);
+        let quoted = kernal_api::arguments::quote_posix(&bin_text);
         return Ok(ActivationHost {
             shell: env.shell.clone(),
             snippet: String::new(),
@@ -177,7 +177,7 @@ fn managed_snippet(shell_name: &str, bin: &Path) -> Result<String, String> {
         ));
     }
     let bin_text = bin.to_string_lossy();
-    let quoted = shell_words::quote(&bin_text);
+    let quoted = kernal_api::arguments::quote_posix(&bin_text);
     Ok(format!(
         "{START}\ncase \"$PATH\" in\n  {quoted}:*) ;;\n  *) PATH={quoted}:\"$PATH\"; export PATH ;;\nesac\n{END}\n"
     ))
@@ -420,7 +420,7 @@ pub fn reload_hint(plan: &ActivationHost) -> String {
     match plan.edits.first() {
         Some(edit) => format!(
             "Open a new terminal, or run `source {}`, to use clud in this one.",
-            shell_words::quote(&edit.path.to_string_lossy())
+            kernal_api::arguments::quote_posix(&edit.path.to_string_lossy())
         ),
         None => "Open a new terminal to use clud.".to_owned(),
     }

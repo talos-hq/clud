@@ -778,11 +778,9 @@ fn configured_codex_instructions(
 }
 
 fn parse_codex_instruction_override(raw: &str) -> Option<String> {
-    format!("value = {raw}")
-        .parse::<toml::Table>()
-        .ok()?
-        .get("value")?
-        .as_str()
+    crate::toml_value::parse_value(raw)
+        .as_ref()
+        .and_then(crate::toml_value::as_str)
         .map(str::to_string)
 }
 
@@ -988,7 +986,7 @@ fn build_launch_plan_for_target_at(
                 "-c".into(),
                 format!(
                     "developer_instructions={}",
-                    toml::Value::String(instructions)
+                    kernal_api::config::quote_toml_string(&instructions)
                 ),
             ]);
         }
@@ -1485,7 +1483,7 @@ fn existing_codex_instructions(args: &Args, cwd: &Path) -> Option<String> {
         .or_else(|| crate::home::user_home().map(|home| home.join(".codex")))?;
     let user_config = std::fs::read_to_string(config_dir.join("config.toml"))
         .ok()
-        .and_then(|text| text.parse::<toml::Value>().ok());
+        .and_then(|text| crate::toml_value::parse(&text).ok());
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let root = git_root_from(&cwd);
     let trusted =
@@ -1496,11 +1494,10 @@ fn existing_codex_instructions(args: &Args, cwd: &Path) -> Option<String> {
             let project_config = directory.join(".codex").join("config.toml");
             if let Some(instructions) = std::fs::read_to_string(project_config)
                 .ok()
-                .and_then(|text| text.parse::<toml::Value>().ok())
+                .and_then(|text| crate::toml_value::parse(&text).ok())
                 .and_then(|config| {
-                    config
-                        .get("developer_instructions")?
-                        .as_str()
+                    crate::toml_value::get(&config, "developer_instructions")
+                        .and_then(crate::toml_value::as_str)
                         .map(str::to_string)
                 })
             {
@@ -1515,9 +1512,8 @@ fn existing_codex_instructions(args: &Args, cwd: &Path) -> Option<String> {
             directory = parent;
         }
     }
-    user_config?
-        .get("developer_instructions")?
-        .as_str()
+    crate::toml_value::get(&user_config?, "developer_instructions")
+        .and_then(crate::toml_value::as_str)
         .map(str::to_string)
 }
 

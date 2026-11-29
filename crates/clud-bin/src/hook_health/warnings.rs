@@ -67,7 +67,7 @@ pub(in crate::hook_health) fn uv_run_hook_warnings(summary: &FrontendHookSummary
 }
 
 pub(super) fn uv_run_without_safe_flag(command: &str) -> bool {
-    let words = shell_words::split(command)
+    let words = kernal_api::arguments::parse_posix(command)
         .unwrap_or_else(|_| command.split_whitespace().map(str::to_string).collect());
     words.windows(2).enumerate().any(|(index, pair)| {
         if !matches!(pair[0].as_str(), "uv" | "uv.exe") || pair[1] != "run" {

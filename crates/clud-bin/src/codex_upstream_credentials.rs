@@ -130,7 +130,7 @@ pub(super) fn metered_api_key_gate(
 /// unique enough to correlate one session.
 pub(super) fn new_session_id() -> String {
     let mut bytes = [0_u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
+    if kernal_api::random::SecureRandom::fill(&mut bytes).is_err() {
         return "00000000-0000-4000-8000-000000000000".to_string();
     }
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
