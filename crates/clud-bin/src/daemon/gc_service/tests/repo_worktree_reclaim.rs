@@ -262,8 +262,9 @@ fn janitor_quarantines_verified_partial_removal_and_keeps_unknown_files() {
     assert!(!registrations.contains("repo-wt-surviving-git"));
     assert!(registrations.contains("repo-wt-unknown"));
     let trash = wt_root.with_file_name("trash");
-    assert!(walkdir::WalkDir::new(trash)
-        .into_iter()
+    assert!(kernal_api::platform::fs::DirectoryWalk::new(trash)
+        .parallelism(kernal_api::platform::fs::DirectoryWalkParallelism::Sequential)
+        .walk()
         .filter_map(Result::ok)
         .any(|entry| {
             entry.file_name() == "base.txt" && fs::read_to_string(entry.path()).unwrap() == "base\n"

@@ -144,7 +144,7 @@ pub fn is_fresh(source: &Path, target: &Path) -> bool {
 /// Whether `candidate` is `source` itself: the same file (a hardlink) or a
 /// symlink that resolves to it. A byte copy is not detected here.
 pub fn is_alias_of(source: &Path, candidate: &Path) -> bool {
-    same_file::is_same_file(source, candidate).unwrap_or(false)
+    kernal_api::platform::fs::path_file::same_file(source, candidate).unwrap_or(false)
 }
 
 #[cfg(test)]

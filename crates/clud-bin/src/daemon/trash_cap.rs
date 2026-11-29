@@ -184,9 +184,10 @@ fn strictly_inside(root: &Path, path: &Path) -> bool {
 
 /// Apparent size of a tree; symlinks are counted, never followed.
 fn tree_bytes(path: &Path) -> u64 {
-    walkdir::WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
+    kernal_api::platform::fs::DirectoryWalk::new(path.to_path_buf())
+        .follow_symbolic_links(false)
+        .parallelism(kernal_api::platform::fs::DirectoryWalkParallelism::Sequential)
+        .walk()
         .flatten()
         .filter_map(|entry| entry.metadata().ok())
         .filter(|meta| !meta.is_dir())
