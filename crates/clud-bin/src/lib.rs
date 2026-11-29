@@ -69,7 +69,6 @@ pub mod computer_use;
 pub mod config;
 pub mod optional_context;
 pub mod scanner_hook_migration;
-mod temp_file;
 pub mod temp_home_logs;
 mod tool_result_cap;
 /// The Windows native terminal-input adapter (`platform/windows/console_input.rs`);

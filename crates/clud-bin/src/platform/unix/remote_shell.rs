@@ -130,16 +130,23 @@ fn connect_client() -> io::Result<UnixStream> {
 /// than `SIG_IGN`: an ignored disposition survives `exec`, so the shell's
 /// commands could not be interrupted, while a handler is reset to default.
 fn install_signal_handlers() -> io::Result<Arc<AtomicBool>> {
-    use signal_hook::consts::signal::{
-        SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU,
-    };
+    // Like signal-hook's flag handlers before it, registering the tty stop
+    // signals replaces their default stop: the leader stays running, which
+    // is the intent here, so no handler re-raises SIGSTOP.
+    use kernal_api::process_signal::{register_flag, ProcessSignal};
     let stop = Arc::new(AtomicBool::new(false));
     let ignored = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGTERM] {
-        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    for signal in [ProcessSignal::Hangup, ProcessSignal::Terminate] {
+        register_flag(signal, Arc::clone(&stop))?;
     }
-    for signal in [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU] {
-        signal_hook::flag::register(signal, Arc::clone(&ignored))?;
+    for signal in [
+        ProcessSignal::Interrupt,
+        ProcessSignal::Quit,
+        ProcessSignal::TerminalStop,
+        ProcessSignal::TerminalInput,
+        ProcessSignal::TerminalOutput,
+    ] {
+        register_flag(signal, Arc::clone(&ignored))?;
     }
     Ok(stop)
 }

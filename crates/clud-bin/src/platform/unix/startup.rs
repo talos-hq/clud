@@ -1,6 +1,6 @@
 //! Unix half of `crate::startup`: there is no console IDropTarget or
 //! console-control probe here; SIGTERM/SIGHUP/SIGQUIT are observed
-//! through `signal_hook` instead.
+//! through kernal-api `process-signal` instead.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -34,14 +34,11 @@ pub fn try_register_console_drop_target_pty() -> (
 /// replacing the installed `SIGINT` handler, this claims three signals it
 /// never registers at all, so there is nothing to chain to.
 ///
-/// Stays on `signal_hook` rather than kernal-api `process-signal`: the
-/// recorded sender carries the uid from `siginfo_t` (#520), and
-/// `SignalInfo` exposes only the pid.
-///
-/// Uses `signal_hook::iterator::SignalsInfo`, which delivers signals to a
-/// plain background thread via a self-pipe rather than running our code
-/// inside actual signal-handler context, so no `unsafe`/async-signal-safety
-/// reasoning is needed here.
+/// Uses kernal-api `process_signal::on_signal`, which runs the handler on
+/// a dedicated thread rather than in signal-handler context, so no
+/// `unsafe`/async-signal-safety reasoning is needed here. The recorded
+/// sender carries the uid from `siginfo_t` (#520) via
+/// `SignalInfo::sender_uid`.
 ///
 /// Behavior change to be aware of: once this is installed, clud no
 /// longer *dies* on `SIGTERM`/`SIGHUP`/`SIGQUIT` — it sets `interrupted`,
@@ -53,33 +50,31 @@ pub fn try_register_console_drop_target_pty() -> (
 /// "die immediately" — but is worth knowing before assuming a hung
 /// process will always respond to a bare SIGTERM.
 pub fn install_unix_termination_probe(interrupted: &Arc<AtomicBool>) {
-    use signal_hook::consts::signal::{SIGHUP, SIGQUIT, SIGTERM};
-    use signal_hook::iterator::exfiltrator::WithRawSiginfo;
-    use signal_hook::iterator::SignalsInfo;
+    use kernal_api::process_signal::{self, ProcessSignal};
 
-    // #520: `WithRawSiginfo` copies `siginfo_t` out of the handler into the
-    // self-pipe, so its sender is read on this ordinary thread with no
-    // async-signal-safety reasoning of our own.
-    let mut signals = match SignalsInfo::<WithRawSiginfo>::new([SIGTERM, SIGHUP, SIGQUIT]) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "[clud] warning: failed to install SIGTERM/SIGHUP/SIGQUIT handler: {}",
-                e
-            );
-            return;
-        }
-    };
     let flag = Arc::clone(interrupted);
-    std::thread::spawn(move || {
-        use std::sync::atomic::Ordering;
-        for info in signals.forever() {
+    let guard = process_signal::on_signal(
+        &[
+            ProcessSignal::Terminate,
+            ProcessSignal::Hangup,
+            ProcessSignal::Quit,
+        ],
+        move |info| {
+            use std::sync::atomic::Ordering;
             crate::ctrl_c_track::record_observed();
             crate::ctrl_c_track::record_signal_origin(signal_origin(&info));
-            crate::ctrl_c_track::record_event_kind(unix_termination_signal_kind(info.si_signo));
+            crate::ctrl_c_track::record_event_kind(unix_termination_signal_kind(info.number()));
             flag.store(true, Ordering::SeqCst);
-        }
-    });
+        },
+    );
+    match guard {
+        // Installed for the life of the process, as before.
+        Ok(guard) => std::mem::forget(guard),
+        Err(e) => eprintln!(
+            "[clud] warning: failed to install SIGTERM/SIGHUP/SIGQUIT handler: {}",
+            e
+        ),
+    }
 }
 
 // `libc` defines these for Linux but not for Apple targets, whose values
@@ -96,21 +91,22 @@ const SI_QUEUE: libc::c_int = libc::SI_QUEUE;
 /// The sender `siginfo_t` names (#520). Only a signal sent by a process
 /// (`kill(2)`, `SI_USER`) or `sigqueue(3)` (`SI_QUEUE`) carries one; a
 /// terminal-generated SIGHUP or SIGQUIT does not.
-fn signal_origin(info: &libc::siginfo_t) -> Option<crate::ctrl_c_track::SignalOrigin> {
+fn signal_origin(
+    info: &kernal_api::process_signal::SignalInfo,
+) -> Option<crate::ctrl_c_track::SignalOrigin> {
     // macOS delivers a `kill(2)` with `si_code` 0, not its `SI_USER`
     // (0x10001); on Linux `SI_USER` is 0 already.
-    if info.si_code != 0 && info.si_code != SI_USER && info.si_code != SI_QUEUE {
+    let code = info.code()?;
+    if code != 0 && code != SI_USER && code != SI_QUEUE {
         return None;
     }
-    // SAFETY: for these codes the kernel fills the `_kill`/`_rt` member,
-    // whose leading pid/uid fields these accessors read.
-    let (pid, uid) = unsafe { (info.si_pid(), info.si_uid()) };
-    if pid <= 0 {
+    let pid = info.sender_pid()?;
+    if pid == 0 {
         return None;
     }
     Some(crate::ctrl_c_track::SignalOrigin {
-        pid: u32::try_from(pid).unwrap_or(0),
-        uid,
+        pid,
+        uid: info.sender_uid()?,
     })
 }
 
@@ -120,7 +116,7 @@ fn signal_origin(info: &libc::siginfo_t) -> Option<crate::ctrl_c_track::SignalOr
 /// signal (the integration test in `tests/integration/signals/platform/unix/ctrlc_signal_kinds.rs` covers
 /// the end-to-end real-signal path).
 pub(crate) fn unix_termination_signal_kind(sig: i32) -> crate::ctrl_c_track::CtrlEventKind {
-    use signal_hook::consts::signal::{SIGHUP, SIGQUIT, SIGTERM};
+    use libc::{SIGHUP, SIGQUIT, SIGTERM};
     match sig {
         SIGTERM => crate::ctrl_c_track::CtrlEventKind::Term,
         SIGHUP => crate::ctrl_c_track::CtrlEventKind::Hup,
@@ -192,7 +188,7 @@ mod tests {
     /// used by the Unix termination probe.
     #[test]
     fn unix_termination_signal_kind_maps_known_signals() {
-        use signal_hook::consts::signal::{SIGHUP, SIGQUIT, SIGTERM};
+        use libc::{SIGHUP, SIGQUIT, SIGTERM};
         assert_eq!(
             super::unix_termination_signal_kind(SIGTERM),
             crate::ctrl_c_track::CtrlEventKind::Term
@@ -208,8 +204,8 @@ mod tests {
     }
 
     /// Any signal number outside the registered set (which should never
-    /// happen in practice, since `Signals::new` only ever delivers what
-    /// it was constructed with) must funnel into `Unknown` rather than
+    /// happen in practice, since `on_signal` only ever delivers what
+    /// it was registered for) must funnel into `Unknown` rather than
     /// panicking — matches the same defensive default as
     /// `CtrlEventKind::from_raw`.
     #[test]

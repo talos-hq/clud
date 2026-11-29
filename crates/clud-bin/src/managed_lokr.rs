@@ -172,8 +172,8 @@ fn install_embedded(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String>
         .map_err(|error| error.to_string())?;
     crate::self_install::transaction::validate_host_executable(stage.as_file_mut())?;
     fs_host::make_executable(stage.path())?;
-    match crate::temp_file::persist_noclobber(stage, &path) {
-        Ok(()) => {}
+    match stage.persist_noclobber(&path).map_err(|error| error.error) {
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.to_string()),
     }

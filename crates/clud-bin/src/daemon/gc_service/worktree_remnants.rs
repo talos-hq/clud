@@ -134,10 +134,10 @@ pub(super) fn verify(root: &Path, path: &Path) -> Result<PathBuf, &'static str> 
 fn verify_contents(path: &Path, receipt: &RemovalReceipt) -> Result<(), &'static str> {
     let dot_git = path.join(".git");
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut files = walkdir::WalkDir::new(path)
+    let mut files = kernal_api::platform::fs::DirectoryWalk::new(path.to_path_buf())
         .min_depth(1)
         .max_open(8)
-        .into_iter();
+        .walk();
     let mut remaining = 128usize;
     while let Some(entry) = files.next() {
         if remaining == 0 || Instant::now() >= deadline {
@@ -148,7 +148,7 @@ fn verify_contents(path: &Path, receipt: &RemovalReceipt) -> Result<(), &'static
         if entry.path() == dot_git {
             continue;
         }
-        if entry.file_type().is_dir() {
+        if entry.is_directory() {
             if receipt.caches.iter().any(|(cache, created)| {
                 entry.path() == path.join(cache)
                     && fs::symlink_metadata(entry.path())
@@ -161,7 +161,7 @@ fn verify_contents(path: &Path, receipt: &RemovalReceipt) -> Result<(), &'static
             }
             continue;
         }
-        if !entry.file_type().is_file() {
+        if !entry.is_file() {
             return Err("remnant has unknown contents");
         }
         let relative = entry

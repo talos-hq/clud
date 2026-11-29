@@ -128,7 +128,6 @@ wasmi = "0.40.0"
 # Embedded QuickJS engine for `clud workflow` scripts (Anthropic workflow
 # format: export const meta + agent/parallel/pipeline/phase), #2471.
 rquickjs = { version = "0.14", features = ["futures", "macro", "loader"] }
-walkdir = "2"
 which = "7"
 # Issue #183: in-process HTTP listener for the `clud ui` dashboard.
 # `tiny_http` is pure Rust, synchronous, and slots into the daemon's
@@ -206,11 +205,8 @@ rodio = { version = "0.21", default-features = false, features = ["playback"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["glow"] }
 libc = "0.2"
 # Ctrl-C / console events, SIGWINCH and the shim's forwarding use kernal-api
-# `process-signal` (`crate::ctrl_c_handler`). signal-hook stays for two sites
-# it cannot serve yet: the termination probe records the sender's uid
-# (`SignalInfo` has only the pid, #520) and the remote shell claims
-# SIGTSTP/SIGTTIN/SIGTTOU, which `ProcessSignal` does not name.
-signal-hook = "0.3"
+# `process-signal` (`crate::ctrl_c_handler`), as do the termination probe
+# and the remote shell's job-control signals.
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Issue #2815: crossterm's default event source registers its input fd with

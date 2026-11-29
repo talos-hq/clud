@@ -194,7 +194,7 @@ fn publish_verified_done(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let mut file =
         kernal_api::platform::fs::TemporaryFile::in_directory(marker_parent(path), ".tmp")?;
     file.write_all(body)?;
-    crate::temp_file::persist_noclobber(file, path)?;
+    file.persist_noclobber(path)?;
     Ok(())
 }
 

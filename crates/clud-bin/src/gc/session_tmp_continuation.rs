@@ -10,8 +10,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use kernal_api::platform::fs::{
+    DirectoryEntry, DirectoryWalk, DirectoryWalkIter, DirectoryWalkParallelism,
+};
 use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
 
 use super::delete_audit;
 use super::session_tmp::{PendingPhases, MAX_NESTED_DEPTH, SIZE_REPORT_THRESHOLD, STALE_THRESHOLD};
@@ -828,11 +830,11 @@ fn delete_candidate_batch(
     }
     // Drop all directory iterators before removing anything. Windows can
     // refuse removal when the sweeper itself holds the directory open.
-    let batch = WalkDir::new(path)
-        .follow_links(false)
+    let batch = DirectoryWalk::new(path.to_path_buf())
+        .follow_symbolic_links(false)
         .contents_first(true)
         .min_depth(1)
-        .into_iter()
+        .walk()
         .take(grant)
         .map(|entry| {
             entry
@@ -1316,6 +1318,60 @@ pub(super) struct ScanCursor {
     dir_mtimes: BTreeMap<EncodedPath, u128>,
 }
 
+/// The scan's walk: `walkdir`'s defaults (read-directory order, depth-first
+/// on this thread, ten open handles) plus the last directory it yielded, so
+/// an error item can be pinned to the directory it names.
+struct ScanWalk {
+    inner: DirectoryWalkIter,
+    last_dir: Option<PathBuf>,
+}
+
+impl ScanWalk {
+    fn new(root: &Path) -> Self {
+        Self {
+            inner: DirectoryWalk::new(root.to_path_buf())
+                .follow_symbolic_links(false)
+                .min_depth(1)
+                .parallelism(DirectoryWalkParallelism::Sequential)
+                .walk(),
+            last_dir: None,
+        }
+    }
+
+    fn next(&mut self) -> Option<io::Result<DirectoryEntry>> {
+        let item = self.inner.next()?;
+        if let Ok(entry) = &item {
+            if entry.is_directory() {
+                self.last_dir = Some(entry.path().to_path_buf());
+            }
+        }
+        Some(item)
+    }
+
+    fn skip_current_dir(&mut self) {
+        self.inner.skip_current_dir();
+    }
+
+    /// The path a walk error names. kernal-api spells it into the message
+    /// (`IO error for operation on <path>: ...`); an unreadable directory's
+    /// error follows the directory itself, so the exact (possibly
+    /// non-Unicode) path is the last directory yielded or the root.
+    fn error_path(&self, err: &io::Error, root: &Path) -> PathBuf {
+        const PREFIX: &str = "IO error for operation on ";
+        let message = err.to_string();
+        let Some(rest) = message.strip_prefix(PREFIX) else {
+            return root.to_path_buf();
+        };
+        for known in self.last_dir.as_deref().into_iter().chain([root]) {
+            if rest.starts_with(&format!("{}: ", known.display())) {
+                return known.to_path_buf();
+            }
+        }
+        rest.split_once(": ")
+            .map_or_else(|| root.to_path_buf(), |(path, _)| PathBuf::from(path))
+    }
+}
+
 /// JSON cannot encode arbitrary OS path bytes. Store them as base64 instead
 /// of lossy UTF-8 so a foreign tool's non-Unicode temp name is never changed
 /// into a different deletion target on resume.
@@ -1383,14 +1439,10 @@ impl ScanCursor {
     /// `PermissionDenied` is recorded once instead of failing the scan. Both
     /// walks (prefix revalidation and new entries) call this, so they stay in
     /// step.
-    fn absorb_foreign(
-        &mut self,
-        walk: &mut walkdir::IntoIter,
-        entry: &walkdir::Result<walkdir::DirEntry>,
-    ) -> bool {
+    fn absorb_foreign(&mut self, walk: &mut ScanWalk, entry: &io::Result<DirectoryEntry>) -> bool {
         match entry {
             Ok(entry) => {
-                let foreign = entry.file_type().is_dir()
+                let foreign = entry.is_directory()
                     && fs::symlink_metadata(entry.path())
                         .is_ok_and(|meta| owned_by_other_user(&meta));
                 if foreign {
@@ -1399,8 +1451,8 @@ impl ScanCursor {
                 }
                 foreign
             }
-            Err(err) if err.io_error().is_some_and(is_terminal_denial) => {
-                let path = err.path().unwrap_or(&self.root).to_path_buf();
+            Err(err) if is_terminal_denial(err) => {
+                let path = walk.error_path(err, &self.root);
                 self.foreign.insert(EncodedPath(path));
                 true
             }
@@ -1473,7 +1525,7 @@ impl ScanCursor {
     /// count: a file can become active without changing its parent's mtime.
     fn revalidate_prefix(
         &mut self,
-        walk: &mut walkdir::IntoIter,
+        walk: &mut ScanWalk,
         now: SystemTime,
         touched_dirs: &BTreeMap<EncodedPath, u128>,
     ) -> Option<ScanVerdict> {
@@ -1487,9 +1539,8 @@ impl ScanCursor {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
-                    let path = err.path().unwrap_or(&self.root).to_path_buf();
-                    let kind = err.io_error().map_or(io::ErrorKind::Other, io::Error::kind);
-                    self.capture_error(&path, &io::Error::new(kind, err.to_string()), now);
+                    let path = walk.error_path(&err, &self.root);
+                    self.capture_error(&path, &io::Error::new(err.kind(), err.to_string()), now);
                     return Some(ScanVerdict::Inconclusive);
                 }
             };
@@ -1522,10 +1573,7 @@ impl ScanCursor {
         if let Some(verdict) = self.check_known_dirs(now) {
             return verdict;
         }
-        let mut walk = WalkDir::new(&self.root)
-            .follow_links(false)
-            .min_depth(1)
-            .into_iter();
+        let mut walk = ScanWalk::new(&self.root);
         if let Some(verdict) = self.revalidate_prefix(&mut walk, now, touched_dirs) {
             return verdict;
         }
@@ -1543,9 +1591,8 @@ impl ScanCursor {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
-                    let path = err.path().unwrap_or(&self.root).to_path_buf();
-                    let kind = err.io_error().map_or(io::ErrorKind::Other, io::Error::kind);
-                    self.capture_error(&path, &io::Error::new(kind, err.to_string()), now);
+                    let path = unseen.error_path(&err, &self.root);
+                    self.capture_error(&path, &io::Error::new(err.kind(), err.to_string()), now);
                     continue;
                 }
             };

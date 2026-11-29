@@ -211,9 +211,11 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
         return Err("installed executable disappeared after consent".into());
     }
     let suffix = if host::WINDOWS { ".exe" } else { ".bin" };
-    let mut stage =
-        crate::temp_file::SuffixedTemporaryFile::in_directory(parent, ".clud-install-", suffix)
-            .map_err(|error| format!("create private stage: {error}"))?;
+    let mut stage = kernal_api::platform::fs::TemporaryFile::builder()
+        .prefix(".clud-install-")
+        .suffix(suffix)
+        .in_directory(parent)
+        .map_err(|error| format!("create private stage: {error}"))?;
     match &mut plan.source {
         Source::Current {
             path,
