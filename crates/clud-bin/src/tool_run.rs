@@ -776,7 +776,8 @@ fn drain_into_tee(process: &NativeProcess, tee: &mut TeeWriter, emitted: usize) 
 /// Apply the installed reporter's lifetime policy to absolute paths and symlinks too.
 pub(crate) fn watchdog_for_tool(rel_path: &str, tool_path: &Path, tools_root: &Path) -> Watchdog {
     let reporter = tools_root.join("diagnostics/test_report.py");
-    let is_reporter = same_file::is_same_file(tool_path, &reporter).unwrap_or(false);
+    let is_reporter =
+        kernal_api::platform::fs::path_file::same_file(tool_path, &reporter).unwrap_or(false);
     Watchdog::for_rel_path(if is_reporter {
         "diagnostics/test_report.py"
     } else {

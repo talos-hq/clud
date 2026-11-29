@@ -457,7 +457,9 @@ fn expose_helper_beside_launcher(launcher: &Path, source: &Path) -> io::Result<(
         return Ok(());
     };
     let scanner = dir.join(native_helper_name());
-    if scanner.exists() && !same_file::is_same_file(launcher, source).unwrap_or(false) {
+    if scanner.exists()
+        && !kernal_api::platform::fs::path_file::same_file(launcher, source).unwrap_or(false)
+    {
         return Ok(());
     }
     crate::alias_link::install_alias(source, &scanner)?;
@@ -1025,7 +1027,10 @@ mod tests {
 
         let after = fs::symlink_metadata(&entry).unwrap();
         assert_eq!(before.modified().unwrap(), after.modified().unwrap());
-        assert!(same_file::is_same_file(&clud, &entry).unwrap() || before.len() == after.len());
+        assert!(
+            kernal_api::platform::fs::path_file::same_file(&clud, &entry).unwrap()
+                || before.len() == after.len()
+        );
     }
 
     #[test]

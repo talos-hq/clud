@@ -24,19 +24,16 @@ eframe = { version = "=0.37.0", default-features = false, features = ["default_f
 # Matches the major version ripgrep / fd use; no feature flags needed.
 ignore = "0.4"
 # File identity (including NTFS hardlinks), rather than matching size/mtime.
-same-file = "1"
 # Exact line diffs for compact tool summaries (Apache-2.0).
 similar = "3.1"
 # Issue #556: in-process git-index parse for the large-file guard's fast
 # (tracked-files + cached sizes) pass. Pinned exactly; license MIT OR
 # Apache-2.0 (gitoxide family). Only the index reader is pulled in — no ODB,
 # no network, no hashing on the scan path.
-gix-index = "=0.54.0"
-# gix-index pulls in gix-hash but leaves the hash-backend feature to the
-# top-level crate; without one, gix-hash fails to compile ("set the sha1 or
-# sha256 feature"). We only enable the SHA-1 backend (the index parse itself
-# runs with skip_hash). Transitive dep, pinned to match; MIT OR Apache-2.0.
-gix-hash = { version = "=0.26.0", features = ["sha1"] }
+# gix-hash needs a hash backend feature or it fails to compile ("set the sha1
+# or sha256 feature"). gix-index's own `sha1` feature forwards to gix-hash, so
+# no direct gix-hash dependency is needed (the index parse runs with skip_hash).
+gix-index = { version = "=0.54.0", features = ["sha1"] }
 # Kept only for the `Hmac<Sha256>` / `Hkdf<Sha256>` type parameters; plain
 # digests go through kernal-api `hash-sha256`.
 sha2 = "0.10"
