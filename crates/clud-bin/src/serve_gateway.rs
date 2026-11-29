@@ -34,7 +34,7 @@ pub fn run(
     match start(port, claude, codex, openrouter, deepseek, kimi) {
         Ok(mut bridge) => {
             let (sender, receiver) = std::sync::mpsc::channel();
-            if ctrlc::set_handler(move || {
+            if crate::ctrl_c_handler::set_handler(move |_| {
                 let _ = sender.send(());
             })
             .is_err()

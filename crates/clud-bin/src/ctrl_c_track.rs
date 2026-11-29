@@ -87,20 +87,18 @@ impl InvocationKind {
 /// Specific console-control event / signal that fired clud's interrupt
 /// handler.
 ///
-/// On Windows, `ctrlc::set_handler` folds five distinct console events
+/// On Windows, [`crate::ctrl_c_handler`] folds five distinct console events
 /// (`CTRL_C_EVENT`, `CTRL_BREAK_EVENT`, `CTRL_CLOSE_EVENT`,
-/// `CTRL_LOGOFF_EVENT`, `CTRL_SHUTDOWN_EVENT`) into one callback, so by
-/// default we can't tell a real keyboard Ctrl+C from a
-/// `GenerateConsoleCtrlEvent` call somewhere in the descendant tree.
-/// The Windows probe in [`crate::startup`] inspects `dwCtrlType` before
-/// the ctrlc handler runs and stores the result here so the dashboard
-/// can show *which* event actually fired.
+/// `CTRL_LOGOFF_EVENT`, `CTRL_SHUTDOWN_EVENT`) into one callback, so the
+/// handler in [`crate::startup::install_ctrl_c_flag`] stamps the event's
+/// control type here before classifying the press, letting the dashboard
+/// tell a real keyboard Ctrl+C from a `GenerateConsoleCtrlEvent` call
+/// somewhere in the descendant tree.
 ///
-/// On Unix, `ctrlc` (without the `termination` feature, which clud does
-/// not enable) only ever installs a `SIGINT` handler — so `CtrlC` is
+/// On Unix that handler only claims `SIGINT` — so `CtrlC` is
 /// stamped directly by [`crate::startup::run_ctrl_c_handler`]. clud
 /// separately installs its own handler (issue #517) for `SIGTERM` /
-/// `SIGHUP` / `SIGQUIT` — signals `ctrlc` never touches — so those get
+/// `SIGHUP` / `SIGQUIT` — signals the Ctrl+C handler never touches — so those get
 /// their own variants below and flip the same interrupted flag as
 /// Ctrl+C.
 ///
@@ -413,10 +411,10 @@ pub fn was_observed() -> bool {
     OBSERVED_UNIX_MS.load(Ordering::SeqCst) != 0
 }
 
-/// Record which specific console-control event the Windows probe saw.
-/// Called from the `SetConsoleCtrlHandler` callback installed by
-/// [`crate::startup::install_ctrl_c_flag`] before the `ctrlc` handler
-/// fires. Signal-safe: a single atomic store, no allocation, no lock.
+/// Record which specific console-control event Windows delivered.
+/// Called from the handler installed by
+/// [`crate::startup::install_ctrl_c_flag`] before the press is
+/// classified. Signal-safe: a single atomic store, no allocation, no lock.
 ///
 /// The last write wins, matching the [`record_observed`] semantics
 /// above: a burst of events maps to "the kind of the most recent one".

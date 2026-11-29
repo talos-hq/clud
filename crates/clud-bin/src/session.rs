@@ -866,7 +866,7 @@ where
 /// `resize_tx` with `(rows, cols)` whenever the user resizes their
 /// terminal window.
 ///
-/// Unix: a SIGWINCH signal handler via `signal-hook`. Zero-latency;
+/// Unix: a SIGWINCH signal handler via kernal-api `process-signal`. Zero-latency;
 /// the kernel delivers the signal the moment the terminal resizes.
 ///
 /// Windows: 150 ms polling of `crossterm::terminal::size()`. The

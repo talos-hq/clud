@@ -138,14 +138,21 @@ pub fn install_ctrl_c_flag(verbose: bool) -> Arc<AtomicBool> {
     let interrupted = Arc::new(AtomicBool::new(false));
     let handler_flag = Arc::clone(&interrupted);
     // Snapshot interactivity once at install time so the handler
-    // doesn't have to call `isatty()` from the ctrlc thread on every
+    // doesn't have to call `isatty()` from the signal thread on every
     // press. Issue #377's double-Ctrl+C guard is meant to protect
     // interactive users from accidental teardown; scripts and CI
     // (which redirect stdin/stderr) should keep the historical
     // single-press exit so existing automation isn't broken.
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
-    if let Err(e) = ctrlc::set_handler(move || {
+    if let Err(e) = crate::ctrl_c_handler::set_handler(move |info| {
+        // Windows folds five console events into this handler; stamp
+        // which one fired before the press is classified (issue #517).
+        if crate::platform::host::WINDOWS {
+            crate::ctrl_c_track::record_event_kind(crate::ctrl_c_track::CtrlEventKind::from_raw(
+                u32::try_from(info.number()).unwrap_or(u32::MAX),
+            ));
+        }
         run_ctrl_c_handler(
             verbose,
             interactive,
@@ -161,7 +168,6 @@ pub fn install_ctrl_c_flag(verbose: bool) -> Arc<AtomicBool> {
     }) {
         eprintln!("[clud] warning: failed to install Ctrl+C handler: {}", e);
     }
-    crate::platform::startup::install_windows_ctrl_event_probe();
     crate::platform::startup::install_unix_termination_probe(&interrupted);
     interrupted
 }
@@ -227,8 +233,8 @@ pub(crate) fn run_ctrl_c_handler(
     };
     use std::sync::atomic::Ordering;
 
-    // Issue #517: on Unix, `ctrlc` (without the `termination` feature)
-    // only ever installs a SIGINT handler, so every press that reaches
+    // Issue #517: on Unix, `crate::ctrl_c_handler` only ever claims
+    // SIGINT, so every press that reaches
     // this closure unambiguously means SIGINT/Ctrl+C. On Windows the
     // kind is already stamped by `install_windows_ctrl_event_probe`
     // *before* this handler runs (it can be CtrlC, CtrlBreak, ...), so

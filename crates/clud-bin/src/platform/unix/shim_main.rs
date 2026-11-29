@@ -59,12 +59,12 @@ pub fn wait_child(
 mod unix_signals {
     //! Shell-style signal handling for [`super::wait_child`].
 
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-    use signal_hook::SigId;
+    use kernal_api::process_signal::{self, ProcessSignal, RawRegistration};
+    use libc::{SIGINT, SIGQUIT};
 
     pub struct Forwarding {
         saved: Vec<(i32, libc::sighandler_t)>,
-        forwarders: Vec<SigId>,
+        forwarders: Vec<RawRegistration>,
     }
 
     impl Forwarding {
@@ -79,11 +79,14 @@ mod unix_signals {
                 saved.push((signal, old));
             }
             let mut forwarders = Vec::new();
-            for signal in [SIGTERM, SIGHUP] {
+            for kind in [ProcessSignal::Terminate, ProcessSignal::Hangup] {
+                let Some(signal) = kind.raw_number() else {
+                    continue;
+                };
                 // SAFETY: the action only calls kill(2), which is
                 // async-signal-safe, with values captured by copy.
                 let id = unsafe {
-                    signal_hook::low_level::register(signal, move || {
+                    process_signal::register_raw(kind, move |_| {
                         libc::kill(pid, signal);
                     })
                 };
@@ -98,7 +101,7 @@ mod unix_signals {
     impl Drop for Forwarding {
         fn drop(&mut self) {
             for id in self.forwarders.drain(..) {
-                signal_hook::low_level::unregister(id);
+                process_signal::unregister_raw(id);
             }
             for (signal, old) in self.saved.drain(..) {
                 // SAFETY: restoring the disposition this guard replaced.

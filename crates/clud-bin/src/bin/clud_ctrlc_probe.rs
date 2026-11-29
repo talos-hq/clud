@@ -2,7 +2,7 @@
 //!
 //! Installs the real production interrupt path
 //! (`clud::startup::install_ctrl_c_flag`, which also wires up the
-//! Windows console-control probe and the Unix SIGTERM/SIGHUP/SIGQUIT
+//! Windows console-event stamping and the Unix SIGTERM/SIGHUP/SIGQUIT
 //! probe), then reports which `CtrlEventKind` fired. Integration tests
 //! drive this binary with real OS signals / console-control events
 //! (`libc::kill` on Unix, `GenerateConsoleCtrlEvent` on Windows) instead
