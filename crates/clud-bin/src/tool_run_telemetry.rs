@@ -94,14 +94,17 @@ fn post_tool_telemetry(server: &str, token: &str, event: &ToolTelemetryEvent<'_>
         return;
     };
     let url = format!("{}/tools/event", server.trim_end_matches('/'));
-    let _ = ureq::AgentBuilder::new()
+    let mut request = crate::http_client::AgentBuilder::new()
         .timeout(TOOL_TELEMETRY_TIMEOUT)
         .build()
         .post(&url)
         .set("Content-Type", "application/json")
-        .set("Host", &crate::log_event::dashboard_host_header(server))
-        .set("Cookie", &format!("clud_dashboard_token={token}"))
-        .send_bytes(&body);
+        .set("Cookie", &format!("clud_dashboard_token={token}"));
+    // The facade accepts a caller Host only on http:// (the dashboard).
+    if server.starts_with("http://") {
+        request = request.set("Host", &crate::log_event::dashboard_host_header(server));
+    }
+    let _ = request.send_bytes(&body);
 }
 
 fn current_unix_millis() -> u64 {

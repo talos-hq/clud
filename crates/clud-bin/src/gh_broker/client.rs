@@ -86,9 +86,9 @@ impl BrokerClient {
         Some((format!("127.0.0.1:{port}"), token))
     }
 
-    fn post(&self, path: &str, body: &[u8], timeout: Duration) -> Option<ureq::Response> {
+    fn post(&self, path: &str, body: &[u8], timeout: Duration) -> Option<crate::http_client::Response> {
         let (host, token) = self.listener()?;
-        ureq::AgentBuilder::new()
+        crate::http_client::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout(timeout)
             .build()
@@ -243,9 +243,9 @@ mod tests {
 
     /// `Err` carries the HTTP status (0 for a transport error).
     fn get(url: &str) -> Result<(u16, Vec<u8>, Option<String>), u16> {
-        let response = ureq::get(url).call().map_err(|error| match error {
-            ureq::Error::Status(code, _) => code,
-            ureq::Error::Transport(_) => 0,
+        let response = crate::http_client::get(url).call().map_err(|error| match error {
+            crate::http_client::Error::Status(code, _) => code,
+            crate::http_client::Error::Transport(_) => 0,
         })?;
         let status = response.status();
         let content_type = response.header("content-type").map(str::to_string);

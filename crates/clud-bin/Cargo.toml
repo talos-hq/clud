@@ -59,6 +59,7 @@ kernal-api = { workspace = true, features = [
     "crash",
     "process-signal",
     "http-client-rustls",
+    "http-client-platform-roots",
 ] }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,
@@ -68,14 +69,15 @@ x25519-dalek = { version = "2", features = ["getrandom"] }
 hkdf = "0.12"
 chacha20poly1305 = "0.10"
 # HTTP goes through kernal-api `http-client-rustls`, wrapped by
-# `crate::http_client`. ureq remains only where the facade lacks a piece
-# (forge-ci/kernal-api#670): a caller-set Host (dashboard posts), extra TLS
-# roots (remote_connect), and cancellable tracked sockets (serve_transport,
-# codex_bridge, codex_upstream).
-ureq = { version = "2", default-features = false, features = ["tls"] }
-webpki-roots = "0.26.11"
+# `crate::http_client`; `http-client-platform-roots` lets remote assistance add
+# the OS trust store to its relay calls.
 url = "2"
-# Remote assistance adds system roots only to its own HTTP/WebSocket connectors.
+# The remote-assistance WebSocket drives its own non-blocking TLS stream
+# (remote_connect/tls.rs), which the kernal-api facade cannot provide yet
+# (forge-ci/kernal-api#630). Only that stream uses rustls, the bundled roots
+# and the OS trust store directly.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26.11"
 rustls-native-certs = "0.8"
 tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 # Issue #73 / #110: embedded KV store for the session and tracked-entry

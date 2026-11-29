@@ -4,7 +4,7 @@ use super::{dns, e2e, peer_cache::PeerCache};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -268,17 +268,21 @@ pub(super) fn base_url(host: &str) -> Result<Url, String> {
     Ok(base)
 }
 
-fn tls_config() -> Result<Arc<ureq::rustls::ClientConfig>, String> {
+/// TLS for the WebSocket session stream only. It stays on rustls directly
+/// because the stream is driven non-blocking by [`tls::TlsStream`], and
+/// kernal-api has no reusable TLS connector for a caller-owned socket yet
+/// (forge-ci/kernal-api#630). The relay's HTTP calls use the kernal-api client
+/// with the same trust (bundled roots plus the platform store).
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     // Preserve bundled public roots while allowing an operator-installed CA.
-    // This is remote-only; unrelated ureq callers retain their existing trust.
-    let mut roots = ureq::rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    let config = ureq::rustls::ClientConfig::builder_with_provider(
-        ureq::rustls::crypto::ring::default_provider().into(),
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
     )
-    .with_protocol_versions(&[&ureq::rustls::version::TLS12, &ureq::rustls::version::TLS13])
+    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
     .map_err(|_| "remote TLS protocol configuration failed")?
     .with_root_certificates(roots)
     .with_no_client_auth();
@@ -370,10 +374,11 @@ fn retrying<T>(host: &str, mut attempt: impl FnMut() -> Result<T, Failure>) -> R
 
 /// Whether a failed session creation is worth another attempt: the request
 /// never got an answer, or the server is overloaded or restarting.
-fn creation_failure(error: &ureq::Error) -> Failure {
-    let retry = match error {
-        ureq::Error::Status(code, _) => matches!(code, 408 | 429) || *code >= 500,
-        ureq::Error::Transport(_) => true,
+/// `status` is `None` when no response arrived.
+fn creation_failure(status: Option<u16>) -> Failure {
+    let retry = match status {
+        Some(code) => matches!(code, 408 | 429) || code >= 500,
+        None => true,
     };
     let reason = "could not create remote session".to_owned();
     if retry {
@@ -424,7 +429,12 @@ fn create_once(
         .post(base.join("api/remote/sessions").unwrap().as_str())
         .set("Content-Type", "application/json")
         .send_string(&body.to_string())
-        .map_err(|error| creation_failure(&error))?;
+        .map_err(|error| {
+            creation_failure(match error {
+                crate::http_client::Error::Status(code, _) => Some(code),
+                crate::http_client::Error::Transport(_) => None,
+            })
+        })?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -678,7 +688,7 @@ fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, Conn
 pub(super) fn connect_socket_with(
     session: &Session,
     resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
-    tls_config: impl FnOnce() -> Result<Arc<ureq::rustls::ClientConfig>, String>,
+    tls_config: impl FnOnce() -> Result<Arc<rustls::ClientConfig>, String>,
     control: Option<&DialControl>,
 ) -> Result<Socket, ConnectError> {
     let ws_url = socket_url(session);
@@ -777,7 +787,7 @@ impl Drop for CandidateRace {
 fn race_candidates(
     addresses: Vec<SocketAddr>,
     host: &str,
-    config: Option<Arc<ureq::rustls::ClientConfig>>,
+    config: Option<Arc<rustls::ClientConfig>>,
     deadline: Instant,
 ) -> CandidateRace {
     let (ready, streams) = mpsc::channel();
@@ -807,7 +817,7 @@ fn race_candidates(
 fn preconnect(
     address: SocketAddr,
     host: &str,
-    config: Option<Arc<ureq::rustls::ClientConfig>>,
+    config: Option<Arc<rustls::ClientConfig>>,
     deadline: Instant,
 ) -> io::Result<tls::Stream> {
     let timeout = deadline.saturating_duration_since(Instant::now());
@@ -850,35 +860,40 @@ fn relay_agent(
     base: &Url,
     resolver: Arc<dns::Resolver>,
     peer: Option<SocketAddr>,
-) -> Result<ureq::Agent, String> {
-    relay_agent_with(base, peer, tls_config()?, move |host, port, wait| {
+) -> Result<crate::http_client::Agent, String> {
+    relay_agent_with(base, peer, None, move |host, port, wait| {
         resolver.with_fallback(host, port, wait, peer)
     })
 }
 
+/// The relay's HTTP agent: bundled roots plus the platform store (and
+/// `extra_root`, for tests), dialing the address `resolve` (with the
+/// remembered peer as fallback) picks while the URL keeps the TLS name.
 pub(super) fn relay_agent_with(
     base: &Url,
     peer: Option<SocketAddr>,
-    config: Arc<ureq::rustls::ClientConfig>,
-    resolve: impl Fn(&str, u16, Duration) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
-) -> Result<ureq::Agent, String> {
-    let host = base.host_str().ok_or("missing remote host")?.to_owned();
+    extra_root: Option<&[u8]>,
+    resolve: impl Fn(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
+) -> Result<crate::http_client::Agent, String> {
+    let host = base.host_str().ok_or("missing remote host")?;
     let port = base.port_or_known_default().ok_or("missing remote port")?;
-    let netloc = format!("{host}:{port}");
-    Ok(ureq::AgentBuilder::new()
-        .tls_config(config)
-        .resolver(move |lookup: &str| {
-            if lookup != netloc {
-                // A configured HTTP proxy has a separate DNS name and must
-                // never use the remembered relay address.
-                return lookup.to_socket_addrs().map(Iterator::collect);
-            }
-            let addresses = resolve(host.trim_matches(['[', ']']), port, dns_wait(peer));
-            dial_addresses(addresses, peer).map_err(|error| io::Error::other(String::from(error)))
-        })
+    let host = host.trim_matches(['[', ']']);
+    let mut builder = crate::http_client::AgentBuilder::new()
+        .platform_roots(true)
         .redirects(0)
-        .timeout(Duration::from_secs(15))
-        .build())
+        .timeout(Duration::from_secs(15));
+    if let Some(der) = extra_root {
+        builder = builder.add_root_certificate_der(der);
+    }
+    // An unresolvable name is left to the client, whose DNS failure is a
+    // retryable transport error.
+    if let Some(address) = dial_addresses(resolve(host, port, dns_wait(peer)), peer)
+        .ok()
+        .and_then(|addresses| addresses.into_iter().find(|address| address.port() == port))
+    {
+        builder = builder.resolve(host, address.ip());
+    }
+    Ok(builder.build())
 }
 
 pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
@@ -946,19 +961,16 @@ mod tests {
 
     #[test]
     fn only_a_network_failure_or_an_overloaded_server_is_retried() {
-        let status = |code| {
-            let response = ureq::Response::new(code, "status", "").unwrap();
-            ureq::Error::Status(code, response)
-        };
+        let status = Some;
         for code in [408, 429, 500, 502, 503] {
             assert!(
-                matches!(creation_failure(&status(code)), Failure::Retry(_)),
+                matches!(creation_failure(status(code)), Failure::Retry(_)),
                 "{code}"
             );
         }
         for code in [400, 401, 403, 404, 422] {
             assert!(
-                matches!(creation_failure(&status(code)), Failure::Fatal(_)),
+                matches!(creation_failure(status(code)), Failure::Fatal(_)),
                 "{code}"
             );
         }

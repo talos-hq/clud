@@ -15,21 +15,31 @@
 //!   [`Response::get_url`] is the final URL. A cross-origin hop drops
 //!   `Authorization` and `Cookie`; POST becomes GET for 301-303.
 //!
-//! Differences the facade imposes: only GET, HEAD and POST exist, the `Host`
-//! header and proxies cannot be set, the TLS roots are the bundled Mozilla set,
-//! and HTTPS-to-HTTP redirects are refused. Sites that need any of those stay
-//! on ureq.
+//! Differences the facade imposes: only GET, HEAD and POST exist, a `Host`
+//! header is accepted only on `http://` URLs, proxies are never used, and
+//! HTTPS-to-HTTP redirects are refused. The TLS roots are the bundled Mozilla
+//! set plus whatever [`AgentBuilder::platform_roots`] and
+//! [`AgentBuilder::add_root_certificate_der`] add. [`AgentBuilder::cancel_token`]
+//! aborts every pending connect and read of the agent's requests.
+//!
+//! Errors are classified with the facade's typed `ErrorKind::of`, never by
+//! parsing messages.
 //!
 //! Requests are driven by one lazily built, process-wide kernel runtime with a
 //! single worker. Calls must not come from inside an async runtime.
 
 use std::fmt;
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use kernal_api::async_engine::{Runtime, RuntimeBuilder};
-use kernal_api::http::{BlockingClient, BlockingResponse, Limits, Method, Request as RawRequest};
+pub use kernal_api::http::CancelToken;
+use kernal_api::http::{
+    BlockingClient, BlockingResponse, Client, ErrorKind as FacadeKind, Limits, Method,
+    Request as RawRequest,
+};
 
 /// The longest deadline the facade accepts; stands in for "no timeout".
 const UNBOUNDED: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -53,12 +63,32 @@ fn runtime() -> Result<&'static Runtime, Error> {
 }
 
 /// Builds an [`Agent`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentBuilder {
     redirects: u8,
     timeout: Option<Duration>,
     connect: Option<Duration>,
     read: Option<Duration>,
+    platform_roots: bool,
+    roots_der: Vec<Arc<[u8]>>,
+    pinned: Vec<(String, IpAddr)>,
+    cancel: Option<CancelToken>,
+    plaintext_loopback: bool,
+}
+
+impl fmt::Debug for AgentBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentBuilder")
+            .field("redirects", &self.redirects)
+            .field("timeout", &self.timeout)
+            .field("connect", &self.connect)
+            .field("read", &self.read)
+            .field("platform_roots", &self.platform_roots)
+            .field("added_roots", &self.roots_der.len())
+            .field("pinned", &self.pinned)
+            .field("cancellable", &self.cancel.is_some())
+            .finish()
+    }
 }
 
 impl Default for AgentBuilder {
@@ -74,7 +104,51 @@ impl AgentBuilder {
             timeout: None,
             connect: None,
             read: None,
+            platform_roots: false,
+            roots_der: Vec::new(),
+            pinned: Vec::new(),
+            cancel: None,
+            plaintext_loopback: false,
         }
+    }
+
+    /// Also trust the operating system's certificate store (networks behind
+    /// TLS inspection), in addition to the bundled roots.
+    pub fn platform_roots(mut self, enabled: bool) -> Self {
+        self.platform_roots = enabled;
+        self
+    }
+
+    /// Trust one more DER-encoded root certificate.
+    pub fn add_root_certificate_der(mut self, der: &[u8]) -> Self {
+        self.roots_der.push(Arc::from(der));
+        self
+    }
+
+    /// Connect to `address` for `host` instead of resolving it; the `Host`
+    /// header, TLS name and certificate check still come from the URL. Ignored
+    /// for IP-literal hosts.
+    pub fn resolve(mut self, host: &str, address: IpAddr) -> Self {
+        let host = host.trim_matches(['[', ']']);
+        if host.parse::<IpAddr>().is_err() {
+            self.pinned.push((host.to_owned(), address));
+        }
+        self
+    }
+
+    /// Abort every pending connect, response wait and body read once `token`
+    /// is cancelled; later requests fail before connecting.
+    pub fn cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    /// Debug-only test seam: send `https://` requests to a loopback host as
+    /// plaintext `http://`, so integration fixtures need no private key.
+    #[cfg(debug_assertions)]
+    pub(crate) fn plaintext_loopback(mut self, enabled: bool) -> Self {
+        self.plaintext_loopback = enabled;
+        self
     }
 
     /// Overall deadline for the exchange, including the response body.
@@ -127,13 +201,39 @@ impl Agent {
     }
 
     fn request(&self, method: Method, url: &str) -> Request {
+        let url = if self.config.plaintext_loopback {
+            plaintext_loopback_url(url)
+        } else {
+            url.to_owned()
+        };
         Request {
             config: (*self.config).clone(),
             method,
-            url: url.to_owned(),
+            url,
             headers: Vec::new(),
         }
     }
+}
+
+/// `https://<loopback>` rewritten to `http://`; anything else unchanged.
+fn plaintext_loopback_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if parsed.scheme() != "https" || !loopback {
+        return url.to_owned();
+    }
+    let port = parsed.port_or_known_default();
+    if parsed.set_scheme("http").is_err() || parsed.set_port(port).is_err() {
+        return url.to_owned();
+    }
+    parsed.to_string()
 }
 
 /// GET with the default policy.
@@ -161,6 +261,15 @@ impl Request {
         self.headers
             .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// Append one query pair to the URL.
+    pub fn query(mut self, name: &str, value: &str) -> Self {
+        if let Ok(mut parsed) = url::Url::parse(&self.url) {
+            parsed.query_pairs_mut().append_pair(name, value);
+            self.url = parsed.to_string();
+        }
         self
     }
 
@@ -266,6 +375,7 @@ impl Request {
 
 /// Request state that changes as redirects are followed.
 struct Hop {
+    config: AgentBuilder,
     url: String,
     method: Method,
     headers: Vec<(String, String)>,
@@ -285,6 +395,7 @@ impl Hop {
             ));
         }
         Self {
+            config: request.config.clone(),
             url: request.url.clone(),
             method: request.method,
             headers,
@@ -297,8 +408,22 @@ impl Hop {
     }
 
     fn execute(&self, limits: Limits, body: &[u8]) -> Result<BlockingResponse<'static>, Error> {
+        let runtime = runtime()?;
         let transport = |error: io::Error| Error::Transport(Transport::from_io(&self.url, error));
-        let client = BlockingClient::new(runtime()?, limits).map_err(transport)?;
+        let mut builder = Client::builder(limits).platform_roots(self.config.platform_roots);
+        for der in &self.config.roots_der {
+            builder = builder.add_root_certificate_der(der);
+        }
+        for (host, address) in &self.config.pinned {
+            builder = builder.resolve(host, *address);
+        }
+        if let Some(token) = &self.config.cancel {
+            builder = builder.cancel_token(token.clone());
+        }
+        let client = builder
+            .build()
+            .and_then(|client| BlockingClient::from_client(runtime, client))
+            .map_err(transport)?;
         let headers: Vec<(&str, &str)> = self
             .headers
             .iter()
@@ -328,7 +453,7 @@ impl Hop {
             return Err("HTTP redirect would downgrade HTTPS");
         }
         if previous.origin() != next.origin() {
-            self.drop_headers(&["authorization", "cookie"]);
+            self.drop_headers(&["authorization", "cookie", "host"]);
         }
         if self.method == Method::Post && matches!(status, 301..=303) {
             self.method = Method::Get;
@@ -382,7 +507,7 @@ impl Response {
     }
 
     /// The body as a stream.
-    pub fn into_reader(self) -> impl Read + Send {
+    pub fn into_reader(self) -> Box<dyn Read + Send> {
         self.inner
     }
 
@@ -459,6 +584,7 @@ pub struct Transport {
     url: String,
     message: String,
     timed_out: bool,
+    not_sent: bool,
 }
 
 impl Transport {
@@ -468,51 +594,37 @@ impl Transport {
             url: url.to_owned(),
             message,
             timed_out: false,
+            not_sent: false,
         }
     }
 
     fn from_io(url: &str, error: io::Error) -> Self {
-        let message = error.to_string();
-        let mut chain = String::new();
-        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-        let mut connect_os_error = false;
-        while let Some(current) = source {
-            chain.push_str(&current.to_string().to_ascii_lowercase());
-            chain.push('\n');
-            if let Some(io) = current.downcast_ref::<io::Error>() {
-                connect_os_error |= matches!(
-                    io.kind(),
-                    io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::AddrNotAvailable
-                        | io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                );
+        let facade = FacadeKind::of(&error);
+        let kind = match facade {
+            Some(FacadeKind::InvalidRequest) => ErrorKind::InvalidUrl,
+            Some(FacadeKind::Dns) => ErrorKind::Dns,
+            Some(FacadeKind::Connect | FacadeKind::Tls | FacadeKind::ConnectTimeout) => {
+                ErrorKind::ConnectionFailed
             }
-            source = current.source();
-        }
-        let timed_out = error.kind() == io::ErrorKind::TimedOut;
-        let kind = if error.kind() == io::ErrorKind::InvalidData && chain.contains("url") {
-            ErrorKind::InvalidUrl
-        } else if chain.contains("dns error") {
-            ErrorKind::Dns
-        } else if chain.contains("connect timed out")
-            || chain.contains("tcp connect error")
-            || connect_os_error
-        {
-            ErrorKind::ConnectionFailed
-        } else {
-            ErrorKind::Io
+            _ => ErrorKind::Io,
         };
         Self {
             kind,
             url: url.to_owned(),
-            message,
-            timed_out,
+            message: error.to_string(),
+            timed_out: error.kind() == io::ErrorKind::TimedOut,
+            not_sent: facade.is_some_and(FacadeKind::request_not_sent),
         }
     }
 
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// True only when the facade reports the failure happened before any
+    /// request byte was written, so a retry cannot repeat a side effect.
+    pub fn request_not_sent(&self) -> bool {
+        self.not_sent
     }
 
     /// Whether a connect, read or overall deadline expired.
@@ -599,5 +711,80 @@ mod tests {
             .call()
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ConnectionFailed, "{error}");
+        match error {
+            Error::Transport(transport) => assert!(transport.request_not_sent()),
+            Error::Status(..) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_after_sending_may_have_been_sent() {
+        let url = serve_once("");
+        let error = post(&url)
+            .timeout(Duration::from_secs(10))
+            .send_string("x")
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+        match error {
+            Error::Transport(transport) => assert!(!transport.request_not_sent()),
+            Error::Status(..) => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn host_header_reaches_an_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let count = stream.read(&mut buffer).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&buffer[..count]).to_ascii_lowercase()
+        });
+        get(&format!("http://{address}/"))
+            .set("Host", "dashboard.local:1")
+            .timeout(Duration::from_secs(10))
+            .call()
+            .unwrap();
+        assert!(server.join().unwrap().contains("host: dashboard.local:1\r\n"));
+    }
+
+    #[test]
+    fn a_cancelled_agent_fails_without_connecting() {
+        let token = CancelToken::new();
+        token.cancel();
+        let error = AgentBuilder::new()
+            .cancel_token(token)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .get("http://127.0.0.1:9/")
+            .call()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io, "{error}");
+    }
+
+    #[test]
+    fn query_appends_encoded_pairs() {
+        let request = get("http://127.0.0.1/p?a=1").query("k", "x y");
+        assert_eq!(request.url, "http://127.0.0.1/p?a=1&k=x+y");
+    }
+
+    #[test]
+    fn plaintext_seam_only_rewrites_loopback_https() {
+        assert_eq!(
+            plaintext_loopback_url("https://127.0.0.1:8443/v1"),
+            "http://127.0.0.1:8443/v1"
+        );
+        assert_eq!(
+            plaintext_loopback_url("https://localhost/v1"),
+            "http://localhost:443/v1"
+        );
+        assert_eq!(
+            plaintext_loopback_url("https://example.com/v1"),
+            "https://example.com/v1"
+        );
     }
 }

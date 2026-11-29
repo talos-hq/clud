@@ -822,8 +822,8 @@ impl<C: CredentialSource> UpstreamClient<C> {
         self
     }
 
-    fn agent(&self) -> ureq::Agent {
-        let builder = ureq::AgentBuilder::new()
+    fn agent(&self) -> crate::http_client::Agent {
+        let builder = crate::http_client::AgentBuilder::new()
             .timeout_connect(self.config.connect_timeout)
             .timeout_read(self.config.read_timeout);
         match &self.shutdown_sockets {
@@ -914,14 +914,14 @@ impl<C: CredentialSource> UpstreamClient<C> {
         let request = self.request(&target, &target.compact_url(), "application/json", false);
         let response = match request.send_bytes(&body) {
             Ok(response) => response,
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 return Err(UpstreamError::Status(capture_failure(
                     status,
                     response,
                     self.config.max_retry_delay,
                 )));
             }
-            Err(ureq::Error::Transport(_)) => {
+            Err(crate::http_client::Error::Transport(_)) => {
                 return Err(UpstreamError::Transport("connection failed"));
             }
         };
@@ -1086,7 +1086,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
     /// Every header is constructed here and nothing from the downstream request
     /// is copied, so the harness's Anthropic bearer cannot travel upstream.
     /// `session-id`/`thread-id` are hyphenated upstream, not underscored.
-    fn identity_request(&self, target: &UpstreamTarget, url: &str, accept: &str) -> ureq::Request {
+    fn identity_request(&self, target: &UpstreamTarget, url: &str, accept: &str) -> crate::http_client::Request {
         self.request(target, url, accept, true)
     }
 
@@ -1096,7 +1096,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
         url: &str,
         accept: &str,
         beta: bool,
-    ) -> ureq::Request {
+    ) -> crate::http_client::Request {
         let version = match &target.client_version {
             Some(version) => version.clone(),
             None if target.official_subscription => (self.compatibility_version)(Lookup::Current),
@@ -1176,11 +1176,11 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 let mut reader = response.into_reader();
                 read_reply(&mut reader, status)
             }
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 let mut reader = response.into_reader();
                 read_reply(&mut reader, status)
             }
-            Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
+            Err(crate::http_client::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
                 UpstreamError::Transport("connection failed")
@@ -1246,11 +1246,11 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 let mut reader = response.into_reader();
                 read_reply(&mut reader, status)
             }
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 let mut reader = response.into_reader();
                 read_reply(&mut reader, status)
             }
-            Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
+            Err(crate::http_client::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
                 UpstreamError::Transport("connection failed")
@@ -1313,11 +1313,11 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 let content_type = response.header("content-type").map(str::to_string);
                 read_reply(&mut response.into_reader(), status, content_type)
             }
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 let content_type = response.header("content-type").map(str::to_string);
                 read_reply(&mut response.into_reader(), status, content_type)
             }
-            Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
+            Err(crate::http_client::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
                 UpstreamError::Transport("connection failed")
@@ -1379,14 +1379,14 @@ impl<C: CredentialSource> UpstreamClient<C> {
         let mut reader = match request.send_bytes(body) {
             Ok(response) => response.into_reader(),
             // A non-2xx answer is the client's error envelope, not ours.
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 let mut failure = response.into_reader();
                 return Ok(ImagesStreamOutcome::Rejected(read_reply(
                     &mut failure,
                     status,
                 )?));
             }
-            Err(ureq::Error::Transport(error)) => {
+            Err(crate::http_client::Error::Transport(error)) => {
                 return Err(if is_timeout_transport(&error) {
                     UpstreamError::Timeout
                 } else {
@@ -1453,14 +1453,14 @@ impl<C: CredentialSource> UpstreamClient<C> {
             // `cf-ray` that distinguishes an edge failure from an application
             // one, and its body is what separates a permanent rejection from a
             // transient outage (#764). Neither survives past classification.
-            Err(ureq::Error::Status(status, response)) => {
+            Err(crate::http_client::Error::Status(status, response)) => {
                 return Err(UpstreamError::Status(capture_failure(
                     status,
                     response,
                     self.config.max_retry_delay,
                 )));
             }
-            Err(ureq::Error::Transport(error)) => {
+            Err(crate::http_client::Error::Transport(error)) => {
                 return Err(
                     if Instant::now() >= send_deadline && is_timeout_transport(&error) {
                         UpstreamError::Timeout
@@ -1514,12 +1514,9 @@ impl<C: CredentialSource> UpstreamClient<C> {
     }
 }
 
-/// Whether ureq wrapped an underlying socket timeout while parsing a response.
-fn is_timeout_transport(error: &ureq::Transport) -> bool {
-    error
-        .source()
-        .and_then(|source| source.downcast_ref::<std::io::Error>())
-        .is_some_and(|source| source.kind() == std::io::ErrorKind::TimedOut)
+/// Whether a connect, read or overall deadline expired.
+fn is_timeout_transport(error: &crate::http_client::Transport) -> bool {
+    error.is_timeout()
 }
 
 /// Reduce an error response to a classified summary, then drop it.
@@ -1528,7 +1525,7 @@ fn is_timeout_transport(error: &ureq::Transport) -> bool {
 /// cannot be read at all still yields a usable classification from the status.
 fn capture_failure(
     status: u16,
-    response: ureq::Response,
+    response: crate::http_client::Response,
     max_retry_delay: Duration,
 ) -> UpstreamFailure {
     let header = |name: &str| response.header(name).map(str::to_string);

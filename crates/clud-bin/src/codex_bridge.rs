@@ -2869,7 +2869,7 @@ fn fetch_standalone_claude_model_page(
     cursor: Option<&str>,
 ) -> Result<serde_json::Value, ()> {
     let headers = standalone_claude_headers(config, ConversationRoute::Claude, &[])?.ok_or(())?;
-    let builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(15));
+    let builder = crate::http_client::AgentBuilder::new().timeout(Duration::from_secs(15));
     let agent = crate::serve_transport::tracked_agent(builder, &config.standalone_upstreams);
     let mut request = agent
         .get(&format!(
@@ -4315,23 +4315,13 @@ fn may_be_route_terminal(status: u16) -> bool {
     matches!(status, 400 | 401 | 402 | 403 | 429)
 }
 
-/// Whether a `ureq` transport failure was a *timeout* rather than a dead peer.
+/// Whether a transport failure was a *timeout* rather than a dead peer.
 ///
-/// `ureq` 2.x reports both as `ErrorKind::Io`, so the distinction has to be
-/// recovered from the error chain: its timeout path builds an `io::Error` with
-/// `ErrorKind::TimedOut`, normalizing the `WouldBlock` a POSIX socket timeout
-/// actually produces. Without this the bridge answered a hung upstream with
-/// the same 502 it uses for an unreachable one, and the harness could not tell
-/// "retry me" from "this route is broken" (#1263).
-fn transport_timed_out(error: &ureq::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
-    while let Some(current) = source {
-        if let Some(io) = current.downcast_ref::<std::io::Error>() {
-            return io.kind() == std::io::ErrorKind::TimedOut;
-        }
-        source = std::error::Error::source(current);
-    }
-    false
+/// Without this the bridge answered a hung upstream with the same 502 it uses
+/// for an unreachable one, and the harness could not tell "retry me" from
+/// "this route is broken" (#1263).
+fn transport_timed_out(error: &crate::http_client::Error) -> bool {
+    matches!(error, crate::http_client::Error::Transport(transport) if transport.is_timeout())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4839,7 +4829,7 @@ fn build_proxy_request(
     target: &AnthropicProxyTarget<'_>,
     headers: &[(String, String)],
     idle_timeout: Duration,
-) -> ureq::Request {
+) -> crate::http_client::Request {
     // #1263: byte-idle, not a whole-request deadline. `Request::timeout()` is
     // documented as covering "reading the response body" and *takes precedence
     // over* `timeout_read()`, so the budget this hop is handed
@@ -4855,10 +4845,9 @@ fn build_proxy_request(
     } else {
         idle_timeout
     };
-    let builder = ureq::AgentBuilder::new()
+    let builder = crate::http_client::AgentBuilder::new()
         .timeout_connect(connect_timeout)
-        .timeout_read(idle_timeout)
-        .timeout_write(idle_timeout);
+        .timeout_read(idle_timeout);
     let agent = match target.sockets {
         Some(sockets) => crate::serve_transport::tracked_agent(builder, sockets),
         None => builder.build(),
@@ -4902,12 +4891,12 @@ fn proxy_forwards_header(name: &str, injects_api_key: bool) -> bool {
 /// been written, and returned as the outcome.
 fn send_proxy_request(
     stream: &mut TcpStream,
-    request: ureq::Request,
+    request: crate::http_client::Request,
     body: &[u8],
-) -> Result<ureq::Response, ProxyOutcome> {
+) -> Result<crate::http_client::Response, ProxyOutcome> {
     match request.send_bytes(body) {
         Ok(response) => Ok(response),
-        Err(ureq::Error::Status(_, response)) => Ok(response),
+        Err(crate::http_client::Error::Status(_, response)) => Ok(response),
         Err(error) if transport_timed_out(&error) => {
             // #1263: a *timeout* is not a broken gateway hop. Answering it 502
             // told the harness "this route is dead" when the honest answer is

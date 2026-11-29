@@ -3,8 +3,8 @@ use super::*;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use ureq::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use ureq::rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 /// A self-signed certificate for `localhost` and its key, for tests only.
 const CERT: &[u8] = include_bytes!("testdata/tls_test_cert.der");
@@ -39,8 +39,8 @@ impl Write for Gate {
     }
 }
 
-fn provider() -> Arc<ureq::rustls::crypto::CryptoProvider> {
-    Arc::new(ureq::rustls::crypto::ring::default_provider())
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn client_config() -> Arc<ClientConfig> {
@@ -289,7 +289,7 @@ fn http_can_dial_a_remembered_address_without_changing_the_tls_hostname() {
     let agent = relay_agent_with(
         &origin,
         Some(address),
-        client_config(),
+        Some(CERT),
         move |host, port, _| {
             assert_eq!(host, "localhost");
             assert_eq!(port, address.port());

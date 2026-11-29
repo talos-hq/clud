@@ -85,14 +85,17 @@ pub fn run(cmd: &str, fail_on_no_server: bool) -> i32 {
         }
     };
 
-    let result = ureq::AgentBuilder::new()
+    let mut request = crate::http_client::AgentBuilder::new()
         .timeout(POST_TIMEOUT)
         .build()
         .post(&url)
         .set("Content-Type", "application/json")
-        .set("Host", &dashboard_host_header(&server))
-        .set("Cookie", &format!("clud_dashboard_token={token}"))
-        .send_bytes(&body);
+        .set("Cookie", &format!("clud_dashboard_token={token}"));
+    // The facade accepts a caller Host only on http:// (the dashboard).
+    if server.starts_with("http://") {
+        request = request.set("Host", &dashboard_host_header(&server));
+    }
+    let result = request.send_bytes(&body);
 
     match result {
         Ok(resp) if (200..300).contains(&resp.status()) => 0,

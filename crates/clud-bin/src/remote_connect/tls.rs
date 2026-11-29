@@ -20,8 +20,8 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
-use ureq::rustls::pki_types::ServerName;
-use ureq::rustls::{ClientConfig, ClientConnection};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection};
 
 /// A TLS client connection over `S` (a TCP stream; a test double in tests).
 pub(super) struct TlsStream<S> {
