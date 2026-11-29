@@ -249,19 +249,19 @@ impl OAuthClock for SystemClock {
     }
 }
 
-/// `ureq`-backed transport: one POST with a 30s timeout.
+/// [`crate::http_client`] transport: one POST with a 30s timeout.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UreqTransport;
 
 impl UreqTransport {
-    fn agent() -> ureq::Agent {
-        ureq::AgentBuilder::new()
+    fn agent() -> crate::http_client::Agent {
+        crate::http_client::AgentBuilder::new()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECONDS))
             .build()
     }
 }
 
-fn read_reply(response: ureq::Response) -> Result<HttpReply, MetaAuthError> {
+fn read_reply(response: crate::http_client::Response) -> Result<HttpReply, MetaAuthError> {
     let status = response.status();
     let body = response
         .into_string()
@@ -269,16 +269,18 @@ fn read_reply(response: ureq::Response) -> Result<HttpReply, MetaAuthError> {
     Ok(HttpReply { status, body })
 }
 
-fn send(request: Result<ureq::Response, ureq::Error>) -> Result<HttpReply, MetaAuthError> {
+fn send(
+    request: Result<crate::http_client::Response, crate::http_client::Error>,
+) -> Result<HttpReply, MetaAuthError> {
     match request {
         Ok(response) => read_reply(response),
         // A non-2xx answer is data, not a transport failure: the body carries
         // the OAuth error code the state machine switches on.
-        Err(ureq::Error::Status(status, response)) => Ok(HttpReply {
+        Err(crate::http_client::Error::Status(status, response)) => Ok(HttpReply {
             status,
             body: response.into_string().unwrap_or_default(),
         }),
-        Err(ureq::Error::Transport(transport)) => Err(MetaAuthError::new(format!(
+        Err(crate::http_client::Error::Transport(transport)) => Err(MetaAuthError::new(format!(
             "meta oauth request failed: {transport}"
         ))),
     }

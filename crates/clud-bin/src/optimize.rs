@@ -455,7 +455,7 @@ fn install_soldr_from_url(
 ) -> Result<String, String> {
     let archive = temp_dir.join(&asset.file_name);
     eprintln!("[clud] downloading {url}");
-    let response = ureq::get(url)
+    let response = crate::http_client::get(url)
         .call()
         .map_err(|error| format!("download {url}: {error}"))?;
     let mut reader = response.into_reader();

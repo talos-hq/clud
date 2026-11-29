@@ -117,6 +117,7 @@ pub mod hook_handshake;
 pub mod hook_health;
 pub mod hook_payload_guard;
 pub mod hook_trust;
+pub mod http_client;
 pub mod images_ingress;
 mod ingress_cache;
 pub mod install;

@@ -394,7 +394,7 @@ fn probe_with_deadline(
 }
 
 fn probe_key_at(url: &str, key: &str) -> ProbeOutcome {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .redirects(0)
         .build();
@@ -404,7 +404,7 @@ fn probe_key_at(url: &str, key: &str) -> ProbeOutcome {
         .call();
     match result {
         Ok(response) if response.status() == 200 => ProbeOutcome::Accepted,
-        Err(ureq::Error::Status(status @ (401 | 403), response)) => {
+        Err(crate::http_client::Error::Status(status @ (401 | 403), response)) => {
             let mut body = String::new();
             let _ = response.into_reader().take(4096).read_to_string(&mut body);
             let message = serde_json::from_str::<serde_json::Value>(&body)
@@ -1136,7 +1136,10 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0_u8; 2048];
             let size = stream.read(&mut request).unwrap();
-            assert!(String::from_utf8_lossy(&request[..size]).contains("Authorization: Bearer "));
+            // Header names are case-insensitive; the client sends them lowercase.
+            assert!(String::from_utf8_lossy(&request[..size])
+                .to_ascii_lowercase()
+                .contains("authorization: bearer "));
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
@@ -1153,7 +1156,9 @@ mod tests {
             let mut request = [0_u8; 2048];
             let size = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.contains("Authorization: Bearer sk-0123456789abcdef0123456789abcdef"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-0123456789abcdef0123456789abcdef"));
             let body = "{\"error\":{\"message\":\"Authentication Fails, sk-0123456789abcdef0123456789abcdef invalid\"}}";
             write!(
                 stream,

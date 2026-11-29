@@ -267,7 +267,7 @@ impl OAuthClock for SystemClock {
     }
 }
 
-/// `ureq`-backed transport: one form-encoded POST with a 30s timeout.
+/// [`crate::http_client`] transport: one form-encoded POST with a 30s timeout.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UreqTransport;
 
@@ -278,7 +278,7 @@ impl OAuthTransport for UreqTransport {
         form: &[(&str, &str)],
         headers: &[(&str, &str)],
     ) -> Result<HttpReply, KimiAuthError> {
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::http_client::AgentBuilder::new()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECONDS))
             .build();
         let body = form_encode(form);
@@ -293,18 +293,18 @@ impl OAuthTransport for UreqTransport {
             Ok(response) => read_reply(response),
             // Kimi answers 200 with an `error` body while pending, but a 400
             // with the same shape is also valid RFC 8628; keep the body.
-            Err(ureq::Error::Status(status, response)) => Ok(HttpReply {
+            Err(crate::http_client::Error::Status(status, response)) => Ok(HttpReply {
                 status,
                 body: response.into_string().unwrap_or_default(),
             }),
-            Err(ureq::Error::Transport(transport)) => Err(KimiAuthError::new(format!(
-                "kimi oauth request failed: {transport}"
-            ))),
+            Err(crate::http_client::Error::Transport(transport)) => Err(KimiAuthError::new(
+                format!("kimi oauth request failed: {transport}"),
+            )),
         }
     }
 }
 
-fn read_reply(response: ureq::Response) -> Result<HttpReply, KimiAuthError> {
+fn read_reply(response: crate::http_client::Response) -> Result<HttpReply, KimiAuthError> {
     let status = response.status();
     let body = response
         .into_string()

@@ -223,14 +223,14 @@ fn validate_location(value: &str, version: &str, initial: bool) -> Result<(), St
 }
 
 fn download(remote: Remote<'_>, version: &str) -> Result<Vec<u8>, String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::http_client::AgentBuilder::new()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(30))
         .build();
     let mut location = remote.url.to_owned();
     for hop in 0..=4 {
         let response = match agent.get(&location).call() {
-            Ok(value) | Err(ureq::Error::Status(_, value)) => value,
+            Ok(value) | Err(crate::http_client::Error::Status(_, value)) => value,
             Err(_) => return Err("pinned lokr download failed".into()),
         };
         if (300..400).contains(&response.status()) {

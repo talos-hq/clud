@@ -287,7 +287,7 @@ fn built_in() -> Catalog {
 }
 
 fn fetch() -> Result<Vec<u8>, String> {
-    let response = ureq::AgentBuilder::new()
+    let response = crate::http_client::AgentBuilder::new()
         .timeout(FETCH_TIMEOUT)
         .redirects(0)
         .build()

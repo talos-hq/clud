@@ -88,8 +88,8 @@ pub(super) fn ensure_downloaded_in_background(done_flag: Arc<AtomicBool>) {
 /// temp file alongside, verifies SHA-256, then atomic-renames.
 /// Idempotent: succeeds without downloading if a valid copy
 /// already exists.
-fn download_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn download_agent() -> crate::http_client::Agent {
+    crate::http_client::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(Duration::from_secs(60))
         .build()
@@ -114,7 +114,7 @@ fn download_to_cache() -> Result<PathBuf, String> {
         final_path
     );
 
-    // Connect and per-read stall timeouts, not an overall deadline: ureq's
+    // Connect and per-read stall timeouts, not an overall deadline: the client's
     // `timeout` also covers the body, so a ~466 MB download on a link slower
     // than ~12 Mbit/s always failed partway (#1917).
     let response = download_agent()

@@ -200,7 +200,9 @@ fn send(target: &Target) {
     let Some(body) = heartbeat_body(&target.body) else {
         return;
     };
-    let agent = ureq::AgentBuilder::new().timeout(HEARTBEAT_TIMEOUT).build();
+    let agent = crate::http_client::AgentBuilder::new()
+        .timeout(HEARTBEAT_TIMEOUT)
+        .build();
     let mut request = agent
         .post(&target.url)
         .set("Content-Type", "application/json");

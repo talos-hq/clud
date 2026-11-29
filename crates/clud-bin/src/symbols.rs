@@ -334,12 +334,11 @@ impl std::fmt::Display for FetchError {
     }
 }
 
-/// The real fetcher. `ureq` is already this crate's HTTP client (`codex_auth`,
-/// `codex_bridge`).
-fn ureq_fetch(url: &str) -> Result<Vec<u8>, FetchError> {
-    let response = match ureq::get(url).call() {
+/// The real fetcher, over the crate HTTP client ([`crate::http_client`]).
+fn http_fetch(url: &str) -> Result<Vec<u8>, FetchError> {
+    let response = match crate::http_client::get(url).call() {
         Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return Err(FetchError::NotFound),
+        Err(crate::http_client::Error::Status(404, _)) => return Err(FetchError::NotFound),
         Err(err) => return Err(FetchError::Failed(err.to_string())),
     };
     let mut bytes = Vec::new();
@@ -499,7 +498,7 @@ pub fn install(reports: &[PathBuf]) -> i32 {
             return 1;
         }
     };
-    install_with(reports, &ureq_fetch, &cache)
+    install_with(reports, &http_fetch, &cache)
 }
 
 /// Test seam for [`install`].

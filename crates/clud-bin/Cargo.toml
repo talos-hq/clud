@@ -58,6 +58,7 @@ kernal-api = { workspace = true, features = [
     "config-toml",
     "crash",
     "process-signal",
+    "http-client-rustls",
 ] }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,
@@ -66,6 +67,11 @@ hmac = "0.12.1"
 x25519-dalek = { version = "2", features = ["getrandom"] }
 hkdf = "0.12"
 chacha20poly1305 = "0.10"
+# HTTP goes through kernal-api `http-client-rustls`, wrapped by
+# `crate::http_client`. ureq remains only where the facade lacks a piece
+# (forge-ci/kernal-api#670): a caller-set Host (dashboard posts), extra TLS
+# roots (remote_connect), and cancellable tracked sockets (serve_transport,
+# codex_bridge, codex_upstream).
 ureq = { version = "2", default-features = false, features = ["tls"] }
 webpki-roots = "0.26.11"
 url = "2"
