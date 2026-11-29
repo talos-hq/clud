@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -69,8 +70,9 @@ def _sections(path: Path) -> str:
 
 
 @pytest.mark.skipif(
-    not all(shutil.which(tool) for tool in ("cc", "objcopy", "strip", "readelf")),
-    reason="needs a native C compiler and GNU binutils",
+    not sys.platform.startswith("linux")
+    or not all(shutil.which(tool) for tool in ("cc", "objcopy", "strip", "readelf")),
+    reason="needs a native ELF C compiler and GNU binutils (Windows cc writes built.exe, a PE)",
 )
 def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
     source = tmp_path / "main.c"
