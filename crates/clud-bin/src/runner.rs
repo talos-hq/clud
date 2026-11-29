@@ -138,6 +138,18 @@ pub const WINDOWS_STDIO_KEYS: &[&str] = &["PYTHONIOENCODING", "PYTHONUTF8"];
 /// session rather than interpreting a user's ambient environment themselves.
 pub const UNSAFE_MODE_ENV: &str = "CLUD_UNSAFE_MODE";
 
+/// Build the shell policy from the same mode that produced the launch argv.
+pub(crate) fn apply_launch_env_policy(
+    mut base: Vec<(String, String)>,
+    unsafe_mode: bool,
+) -> Vec<(String, String)> {
+    base.retain(|(key, _)| !key.eq_ignore_ascii_case(UNSAFE_MODE_ENV));
+    if unsafe_mode {
+        base.push((UNSAFE_MODE_ENV.to_string(), "1".to_string()));
+    }
+    apply_child_env_policy(base)
+}
+
 pub fn unsafe_mode_enabled() -> bool {
     std::env::var(UNSAFE_MODE_ENV).ok().as_deref() == Some("1")
 }
@@ -203,7 +215,7 @@ pub fn child_env_policy_keys() -> Vec<&'static str> {
 /// - Finally, activates the `rm` shim session (`rm`, `safe-rm`).
 ///
 /// This is now the ONE builder: [`child_env`] calls it with
-/// `std::env::vars()`, and `daemon::io_helpers::child_env_from` calls it
+/// `std::env::vars()`, and `apply_launch_env_policy` also calls it
 /// with the daemon+client merged base — the merge #1209 introduced after
 /// the Windows stdio pair had drifted into only one of the two builders.
 pub fn apply_child_env_policy(base: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -410,15 +422,19 @@ pub fn child_env() -> Vec<(String, String)> {
 ///   here we just hand it `CLUD_DISABLE_POWERSHELL=1` for advisory use.
 ///
 /// `Backend::Claude` is the case that actually changes behavior today.
-pub fn child_env_for_backend(backend: Backend) -> Vec<(String, String)> {
+pub fn child_env_for_backend(backend: Backend, unsafe_mode: bool) -> Vec<(String, String)> {
     let home = crate::home::user_home();
-    child_env_for_backend_at(backend, home.as_deref())
+    child_env_for_backend_at(backend, home.as_deref(), unsafe_mode)
 }
 
 /// Test seam — accepts the home dir explicitly so the policy can be exercised
 /// against a temp directory without mutating the real `~/.clud/settings.json`.
-pub fn child_env_for_backend_at(backend: Backend, home: Option<&Path>) -> Vec<(String, String)> {
-    let mut env = child_env();
+pub fn child_env_for_backend_at(
+    backend: Backend,
+    home: Option<&Path>,
+    unsafe_mode: bool,
+) -> Vec<(String, String)> {
+    let mut env = apply_launch_env_policy(std::env::vars().collect(), unsafe_mode);
     let Some(home) = home else {
         return env;
     };

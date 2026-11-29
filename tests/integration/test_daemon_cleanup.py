@@ -136,6 +136,39 @@ class TestDaemonSessionHardening:
         assert result.returncode == 0
         assert "No active sessions" in result.stdout
 
+    def test_unsafe_attach_reports_that_a_fresh_launch_is_required(
+        self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+    ) -> None:
+        state_dir = tmp_path / "daemon-state"
+        env = managed_env(mock_env, state_dir)
+        proc, session_id = launch_detached(
+            clud_binary,
+            env,
+            "--codex",
+            "--safe",
+            "-p",
+            "safe-session",
+            "--",
+            "--mock-sleep-ms",
+            "5000",
+        )
+        try:
+            assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
+            result = process.run(
+                [str(clud_binary), "--unsafe", "attach", session_id],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env,
+            )
+            assert "Start a fresh session with clud --unsafe" in result.stderr
+            report = attach_for_report(clud_binary, env, state_dir, session_id, "safe-session")
+            assert any(
+                "developer_instructions=" in arg and "safe-rm" in arg for arg in report["args"]
+            )
+        finally:
+            kill_daemon_for_session(state_dir, session_id)
+
     def test_attach_auto_attaches_single_session(
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:

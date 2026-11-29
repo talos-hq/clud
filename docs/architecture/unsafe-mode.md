@@ -10,7 +10,9 @@ be visible in `--dry-run` and must not persist in user or repository settings.
 ## Scope
 
 The switch applies to the launched session and its subagents, including a
-daemon-hosted session. A nested `clud` launch chooses its own mode; an inherited
+daemon-hosted session. Attaching to a running session keeps that session's
+original mode and instructions. To change modes, start a fresh session with
+`clud --unsafe` or launch without the flag to restore the defaults. A nested `clud` launch chooses its own mode; an inherited
 unsafe environment value cannot silently turn on unsafe mode in a new launch.
 The session marker must come from the parsed launch flag and be propagated by
 the shared child environment builder. Helpers must read only this marker, not

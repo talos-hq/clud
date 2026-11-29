@@ -44,8 +44,7 @@ def world(tmp_path: Path) -> tuple[Path, Path, dict[str, str], Path]:
     log = tmp_path / "handoff.json"
     stub = stub_dir / name
     stub.write_text(
-        # Debian's system interpreter is outside clud's shim. python-name-lint: allow-next-line
-        "#!/usr/bin/python3\nimport json, os, sys\n"
+        f"#!{sys.executable}\nimport json, os, sys\n"
         'open(os.environ["RM_STUB_LOG"], "w").write(json.dumps(sys.argv[1:]))\n',
         encoding="utf-8",
     )
@@ -86,7 +85,7 @@ def test_unsafe_session_hands_catastrophic_rm_to_the_real_binary(world) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX backend fixture")
-def test_new_launch_does_not_inherit_unsafe_from_parent(tmp_path: Path) -> None:
+def test_codex_launch_keeps_deletion_instructions_and_shell_mode_in_sync(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "bin"
@@ -95,21 +94,28 @@ def test_new_launch_does_not_inherit_unsafe_from_parent(tmp_path: Path) -> None:
     codex.write_text(
         # A JSON-mode Codex returns its final answer as an agent_message event.
         "#!/bin/sh\n"
+        "deletion_policy=absent\n"
+        'for arg in "$@"; do case "$arg" in developer_instructions=*safe-rm*) '
+        "deletion_policy=present;; esac; done\n"
         'printf \'{"type":"item.completed","item":{"id":"probe",'
-        '"type":"agent_message","text":"unsafe=%s"}}\\n\' '
-        '"${CLUD_UNSAFE_MODE:-unset}"\n'
+        '"type":"agent_message","text":"unsafe=%s deletion_policy=%s"}}\\n\' '
+        '"${CLUD_UNSAFE_MODE:-unset}" "$deletion_policy"\n'
         'printf \'{"type":"turn.completed","usage":{}}\\n\'\n',
         encoding="utf-8",
     )
     codex.chmod(0o755)
     env = os.environ.copy()
+    env.pop("CODEX_HOME", None)
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),
         PATH=os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
         CLUD_UNSAFE_MODE="1",
     )
-    for flag, expected in (([], "unsafe=unset"), (["--unsafe"], "unsafe=1")):
+    for flag, expected in (
+        (["--safe"], "unsafe=unset deletion_policy=present"),
+        (["--unsafe"], "unsafe=1 deletion_policy=absent"),
+    ):
         result = process.run(
             [str(binary("clud")), "--codex", "--no-daemon", *flag, "-p", "probe"],
             cwd=str(tmp_path),
@@ -422,8 +428,7 @@ def test_busybox_handoff_does_not_receive_gnu_only_flags(world, tmp_path: Path) 
     stub_dir = tmp_path / "stub"
     applet = stub_dir / "busybox"
     applet.write_text(
-        # Debian's system interpreter is outside clud's shim. python-name-lint: allow-next-line
-        "#!/usr/bin/python3\nimport json, os, sys\n"
+        f"#!{sys.executable}\nimport json, os, sys\n"
         'open(os.environ["RM_STUB_LOG"], "w").write(json.dumps(sys.argv[1:]))\n',
         encoding="utf-8",
     )

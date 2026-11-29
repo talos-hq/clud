@@ -700,6 +700,11 @@ fn path_string(path: &Path) -> String {
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
 )]
 pub fn handle_special_command(args: &Args, interrupted: &AtomicBool) -> Option<i32> {
+    if args.unsafe_mode && matches!(args.command, Some(Command::Attach { .. })) {
+        eprintln!(
+            "[clud] --unsafe takes effect at launch. Start a fresh session with clud --unsafe to change safety mode."
+        );
+    }
     match &args.command {
         Some(Command::Attach {
             session_id: Some(session_id),
