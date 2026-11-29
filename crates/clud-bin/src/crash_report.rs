@@ -5,14 +5,15 @@
 //! - [`install`] sets up a Rust panic hook that writes a JSON record on every
 //!   `panic!()` before chaining to the previously-installed hook so stderr
 //!   behavior is preserved.
-//! - [`install_native`] additionally attaches a native crash handler (via the
-//!   `crash-handler` crate) for SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT
-//!   on Unix and structured exceptions (EXCEPTION_ACCESS_VIOLATION, etc.) on
-//!   Windows. The crate explicitly does not attach a SIGINT / CTRL_C_EVENT
-//!   handler, so the existing `ctrlc`-based Ctrl-C path (#372 /
-//!   `ctrl_c_track`) remains authoritative for user-initiated cancellation.
+//! - [`install_native`] additionally arms `kernal_api::crash` (sampler-less)
+//!   for SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT on Unix and structured
+//!   exceptions (EXCEPTION_ACCESS_VIOLATION, etc.) on Windows. It does not
+//!   attach a SIGINT / CTRL_C_EVENT handler, so the existing `ctrlc`-based
+//!   Ctrl-C path (#372 / `ctrl_c_track`) remains authoritative for
+//!   user-initiated cancellation. A native crash spools a binary record that
+//!   the next clud start converts (DD-239).
 //!
-//! Both paths share one writer that produces records at
+//! Both paths end in one writer that produces records at
 //! `~/.clud/state/crashes/<unix_ms>-<role>-<pid>.json`, with rotation at 50
 //! reports.
 //!
@@ -93,6 +94,12 @@ struct CrashReport {
     exception_code: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     faulting_address: Option<String>,
+    /// Hex dump of the faulting thread's raw platform register context
+    /// (`ucontext_t` / Mach thread state / `CONTEXT`) from the spool record.
+    /// A sampler-less install (DD-239) captures no frames, so this is the
+    /// only machine state a native report carries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    register_context: Option<String>,
     backtrace: String,
 }
 
@@ -209,6 +216,7 @@ fn write_panic_report(
         signal_number: None,
         exception_code: None,
         faulting_address: None,
+        register_context: None,
         backtrace,
     };
 
@@ -284,20 +292,17 @@ pub fn install_native(role: &str) {
     let Ok(spool) = crash_spool_dir() else {
         return;
     };
-    // kernal-api 0.1.41 takes the spool location only from this variable,
-    // and reads it only while `install` creates the sink. Set it for the
-    // call and restore it at once, so children clud spawns (soldr, other
-    // kernal-api apps) never inherit clud's spool and file their crashes
-    // as clud's.
-    let env = kernal_api::crash::spool::SPOOL_DIR_ENV;
-    let previous = std::env::var_os(env);
-    std::env::set_var(env, &spool);
-    let installed =
-        kernal_api::crash::install(kernal_api::crash::CrashPolicy::On, crash_metadata(role));
-    match previous {
-        Some(value) => std::env::set_var(env, value),
-        None => std::env::remove_var(env),
-    }
+    // Sampler-less: the sampled mode signals every thread periodically,
+    // which makes timed socket reads and other bounded waits fail with
+    // EINTR. The explicit spool dir keeps KERNAL_API_CRASH_SPOOL_DIR unset,
+    // so children clud spawns never file their crashes as clud's.
+    let installed = kernal_api::crash::install_with_options(
+        kernal_api::crash::CrashPolicy::On,
+        crash_metadata(role),
+        kernal_api::crash::InstallOptions::new()
+            .without_sampler()
+            .spool_dir(spool),
+    );
     match installed {
         Ok(guard) => {
             // Drop the old registration only after the new one exists, so
@@ -388,9 +393,9 @@ fn report_from_record(raw: &kernal_api::crash::spool::RawCrashReport) -> CrashRe
         kind: "native",
         pid: raw.pid,
         cwd: (!raw.metadata.cwd.is_empty()).then(|| raw.metadata.cwd.clone()),
-        // The record carries no argv: nothing variable-length is copied in
-        // the crash context.
-        args: Vec::new(),
+        // Captured by kernal-api at install time (record format v3); older
+        // records carry none.
+        args: sanitize_args(raw.argv.clone()),
         timestamp_unix_ms: u128::from(raw.crash_unix_ms),
         panic_location: None,
         panic_message: None,
@@ -398,6 +403,12 @@ fn report_from_record(raw: &kernal_api::crash::spool::RawCrashReport) -> CrashRe
         signal_number: meta.signal_number,
         exception_code: meta.exception_code,
         faulting_address: meta.faulting_address,
+        register_context: (!raw.raw_context.is_empty()).then(|| {
+            raw.raw_context
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        }),
         backtrace: render_record_backtrace(raw),
     }
 }
@@ -867,7 +878,8 @@ mod tests {
                     }],
                 },
             ],
-            raw_context: Vec::new(),
+            argv: vec!["clud".to_string(), "daemon".to_string()],
+            raw_context: vec![0x01, 0xab],
             truncated: false,
         }
     }
@@ -893,6 +905,8 @@ mod tests {
         assert_eq!(json["timestamp_unix_ms"], 1_700_000_000_123_u64);
         assert_eq!(json["signal_or_exception"], native_segv_label());
         assert_eq!(json["faulting_address"], "0xdeadbeef");
+        assert_eq!(json["args"], serde_json::json!(["clud", "daemon"]));
+        assert_eq!(json["register_context"], "01ab");
         assert!(json.get("panic_message").is_none());
         let bt = json["backtrace"].as_str().expect("backtrace string");
         assert!(
@@ -906,7 +920,7 @@ mod tests {
 
     #[test]
     fn collect_converts_finished_records_and_deletes_them() -> std::io::Result<()> {
-        let tmp = TempDir::new()?;
+        let tmp = TemporaryDirectory::new()?;
         let spool = tmp.path().join("crash-spool");
         let crashes = tmp.path().join("crashes");
         fs::create_dir_all(&spool)?;
@@ -941,7 +955,7 @@ mod tests {
 
     #[test]
     fn collect_quarantines_a_corrupt_record() -> std::io::Result<()> {
-        let tmp = TempDir::new()?;
+        let tmp = TemporaryDirectory::new()?;
         let spool = tmp.path().join("crash-spool");
         let crashes = tmp.path().join("crashes");
         fs::create_dir_all(&spool)?;
@@ -1024,6 +1038,7 @@ mod tests {
                 signal_number: None,
                 exception_code: None,
                 faulting_address: None,
+                register_context: None,
                 backtrace: String::new(),
             };
             let json = serde_json::to_value(&report).expect("serialize");
@@ -1060,6 +1075,7 @@ mod tests {
                 signal_number: None,
                 exception_code: None,
                 faulting_address: None,
+                register_context: None,
                 backtrace: String::new(),
             };
             let json = serde_json::to_value(&report).expect("serialize");
