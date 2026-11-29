@@ -4327,6 +4327,12 @@ mod block_bad_cmd_claude_worktrees_tests;
 #[path = "block_bad_cmd_grind_directive.rs"]
 mod block_bad_cmd_grind_directive;
 
+/// Whether `agent_type` is a capped `/grind` role. The role list lives in the
+/// caps module; this is its one door for the rest of the crate.
+pub(crate) fn is_grind_agent(agent_type: &str) -> bool {
+    block_bad_cmd_grind_caps::is_grind_role(agent_type)
+}
+
 /// The `/grind` refusals of a PreToolUse call: prints the denial and returns
 /// the hook's exit code, or `None` when the call may go on.
 ///

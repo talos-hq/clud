@@ -53,7 +53,11 @@ Two kinds of sub-agent get a pre-populated identity:
 
 `/grind` agents are the exception: their `tools:` lines hold no board tools,
 so they are not steered through the board. A rule the user adds mid-run
-reaches them as a [run directive](grind.md#mid-run-directives-2996).
+reaches them as a [run directive](grind.md#mid-run-directives-2996). The
+`SubagentStart` hook mints no board id for them and tells them that instead.
+For every other subagent the hook's text is conditional on the agent holding
+the `mcp__clud__board_*` tools, because the hook cannot see a subagent's
+`tools:` line.
 
 The bridge reads `repo`/`branch` from `.git` files directly (no git process).
 Cards live in daemon memory like messages; at most 512 are kept, the least
