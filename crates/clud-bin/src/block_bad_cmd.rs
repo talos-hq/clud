@@ -901,13 +901,9 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         }
     }
 
-    // `/grind` role caps: a capped agent's shell call must fit its role.
     if event == PRE_TOOL_USE_EVENT {
-        if let Some(reason) = grind_caps_reason(&payload) {
-            append_log(&format!("GRIND-CAPS-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
-            eprintln!("[clud grind caps] {reason}");
-            return 2;
+        if let Some(code) = grind_pretool_denial(&payload) {
+            return code;
         }
     }
 
@@ -4327,6 +4323,18 @@ mod block_bad_cmd_claude_worktrees;
 #[cfg(test)]
 #[path = "block_bad_cmd_claude_worktrees_tests.rs"]
 mod block_bad_cmd_claude_worktrees_tests;
+
+/// The `/grind` refusals of a PreToolUse call: prints the denial and returns
+/// the hook's exit code, or `None` when the call may go on.
+///
+/// Role caps: a capped agent's shell call must fit its role.
+fn grind_pretool_denial(payload: &HookPayloadView) -> Option<i32> {
+    let reason = grind_caps_reason(payload)?;
+    append_log(&format!("GRIND-CAPS-BLOCKED: {reason}"));
+    println!("{}", deny_json(&reason));
+    eprintln!("[clud grind caps] {reason}");
+    Some(2)
+}
 
 /// The `/grind` role-cap denial for this call, if its agent is a capped role,
 /// or the feature-branch-mode router caps for any other caller while
