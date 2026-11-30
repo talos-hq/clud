@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-29T13:43:49Z",
+  "generated_at": "2026-11-30T16:05:27Z",
   "source": "https://openrouter.ai/api/v1/models",
   "pricing_estimate": {
     "label": "lowest-priced eligible models by weighted token-mix estimate; not a quality ranking",
@@ -1786,8 +1786,8 @@
       "name": "DeepSeek: DeepSeek V4 Pro 0423",
       "provider": "deepseek",
       "context_length": 1048576,
-      "input_price_per_token": 8.9e-07,
-      "output_price_per_token": 1.5069e-06,
+      "input_price_per_token": 8.0954e-07,
+      "output_price_per_token": 1.5546e-06,
       "cached_input_price_per_token": 2e-07,
       "supports_tools": true,
       "supports_text_input": true,
@@ -3158,9 +3158,9 @@
       "name": "Google: Gemma 4 26B A4B",
       "provider": "google",
       "context_length": 262144,
-      "input_price_per_token": 6.75e-08,
-      "output_price_per_token": 2.25e-07,
-      "cached_input_price_per_token": 3.75e-08,
+      "input_price_per_token": 9e-08,
+      "output_price_per_token": 3e-07,
+      "cached_input_price_per_token": 5e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -3391,29 +3391,6 @@
         "mandatory": false
       },
       "supports_vision": true,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
-      "id": "inclusionai/ling-3.0-tiny",
-      "name": "inclusionAI: Ling 3.0 Tiny",
-      "provider": "inclusionai",
-      "context_length": 262144,
-      "input_price_per_token": 1.5e-08,
-      "output_price_per_token": 4.5e-08,
-      "cached_input_price_per_token": 3e-09,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": false,
-      "reasoning": {
-        "supported_efforts": null,
-        "default_effort": null,
-        "default_enabled": true,
-        "mandatory": false
-      },
-      "supports_vision": false,
       "eligible_for_coding": true,
       "ineligibility_reasons": []
     },
@@ -4209,9 +4186,9 @@
       "name": "MiniMax: MiniMax M3.1 Flash",
       "provider": "minimax",
       "context_length": 1048576,
-      "input_price_per_token": 1.5e-07,
-      "output_price_per_token": 6e-07,
-      "cached_input_price_per_token": 1.5e-08,
+      "input_price_per_token": 7.5e-08,
+      "output_price_per_token": 3e-07,
+      "cached_input_price_per_token": 7.5e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4951,9 +4928,9 @@
       "name": "MoonshotAI: Kimi K2.7 Code",
       "provider": "moonshotai",
       "context_length": 262144,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 3e-06,
-      "cached_input_price_per_token": 1.2e-07,
+      "input_price_per_token": 6.3e-07,
+      "output_price_per_token": 3.5e-06,
+      "cached_input_price_per_token": 1.5e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -5205,88 +5182,6 @@
       "ineligibility_reasons": []
     },
     {
-      "id": "nex-agi/nex-n2.5-mini",
-      "name": "Nex AGI: Nex-N2.5-Mini",
-      "provider": "nex-agi",
-      "context_length": 262144,
-      "input_price_per_token": 2.5e-08,
-      "output_price_per_token": 1e-07,
-      "cached_input_price_per_token": 2.5e-09,
-      "supports_tools": false,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": true,
-      "reasoning": {
-        "supported_efforts": [
-          "high",
-          "medium",
-          "none"
-        ],
-        "default_effort": "high",
-        "default_enabled": null,
-        "mandatory": false
-      },
-      "supports_vision": true,
-      "eligible_for_coding": false,
-      "ineligibility_reasons": [
-        "requires tools and tool_choice support"
-      ]
-    },
-    {
-      "id": "nex-agi/nex-n2.5-pro",
-      "name": "Nex AGI: Nex-N2.5-Pro",
-      "provider": "nex-agi",
-      "context_length": 262144,
-      "input_price_per_token": 7.5e-08,
-      "output_price_per_token": 2.5e-07,
-      "cached_input_price_per_token": 1.5e-08,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": true,
-      "reasoning": {
-        "supported_efforts": [
-          "high",
-          "medium",
-          "none"
-        ],
-        "default_effort": "high",
-        "default_enabled": null,
-        "mandatory": false
-      },
-      "supports_vision": true,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
-      "id": "nex-agi/nex-n2.6",
-      "name": "Nex AGI: Nex-N2.6",
-      "provider": "nex-agi",
-      "context_length": 262144,
-      "input_price_per_token": 1.2e-07,
-      "output_price_per_token": 4e-07,
-      "cached_input_price_per_token": 2.4e-08,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": true,
-      "reasoning": {
-        "supported_efforts": [
-          "high",
-          "medium"
-        ],
-        "default_effort": "high",
-        "default_enabled": null,
-        "mandatory": true
-      },
-      "supports_vision": true,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
       "id": "nousresearch/hermes-4-405b",
       "name": "Nous: Hermes 4 405B",
       "provider": "nousresearch",
@@ -5439,38 +5334,13 @@
       "ineligibility_reasons": []
     },
     {
-      "id": "nvidia/nemotron-3.5-content-safety",
-      "name": "NVIDIA: Nemotron 3.5 Content Safety",
-      "provider": "nvidia",
-      "context_length": 131072,
-      "input_price_per_token": 2e-07,
-      "output_price_per_token": 2e-07,
-      "cached_input_price_per_token": 2e-07,
-      "supports_tools": false,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": false,
-      "reasoning": {
-        "supported_efforts": null,
-        "default_effort": null,
-        "default_enabled": true,
-        "mandatory": false
-      },
-      "supports_vision": true,
-      "eligible_for_coding": false,
-      "ineligibility_reasons": [
-        "requires tools and tool_choice support"
-      ]
-    },
-    {
       "id": "nvidia/nemotron-3.5-lightning",
       "name": "NVIDIA: Nemotron 3.5 Lightning",
       "provider": "nvidia",
       "context_length": 1048576,
-      "input_price_per_token": 5e-08,
+      "input_price_per_token": 7e-08,
       "output_price_per_token": 2e-07,
-      "cached_input_price_per_token": 1e-08,
+      "cached_input_price_per_token": 4e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -9423,9 +9293,9 @@
       "name": "Qwen: Qwen3.5-9B",
       "provider": "qwen",
       "context_length": 262144,
-      "input_price_per_token": 7.3e-08,
-      "output_price_per_token": 1.08e-07,
-      "cached_input_price_per_token": 6.6e-08,
+      "input_price_per_token": 8.5e-08,
+      "output_price_per_token": 1.25e-07,
+      "cached_input_price_per_token": 7.65e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -10484,9 +10354,9 @@
       "name": "Tencent: Hy3",
       "provider": "tencent",
       "context_length": 262144,
-      "input_price_per_token": 1.32e-07,
-      "output_price_per_token": 5.28e-07,
-      "cached_input_price_per_token": 3.3e-08,
+      "input_price_per_token": 8.25e-08,
+      "output_price_per_token": 3.3e-07,
+      "cached_input_price_per_token": 2.0625e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -10538,9 +10408,9 @@
       "name": "Tencent: Hy4 flash",
       "provider": "tencent",
       "context_length": 1048576,
-      "input_price_per_token": 3.5e-08,
-      "output_price_per_token": 1.405e-07,
-      "cached_input_price_per_token": 1.5e-09,
+      "input_price_per_token": 7e-08,
+      "output_price_per_token": 2.81e-07,
+      "cached_input_price_per_token": 3e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -10561,9 +10431,9 @@
       "name": "Tencent: Hy4 preview",
       "provider": "tencent",
       "context_length": 1048576,
-      "input_price_per_token": 8.34e-07,
-      "output_price_per_token": 2.501e-06,
-      "cached_input_price_per_token": 4.2e-08,
+      "input_price_per_token": 7.506e-07,
+      "output_price_per_token": 2.2509e-06,
+      "cached_input_price_per_token": 3.78e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11492,9 +11362,9 @@
       "name": "Z.ai: GLM 4.7",
       "provider": "z-ai",
       "context_length": 204800,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 2.2e-06,
-      "cached_input_price_per_token": 1.1e-07,
+      "input_price_per_token": 4e-07,
+      "output_price_per_token": 1.75e-06,
+      "cached_input_price_per_token": 8e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11630,33 +11500,6 @@
       "ineligibility_reasons": []
     },
     {
-      "id": "z-ai/glm-5.2:batch",
-      "name": "Z.ai: GLM 5.2 (batch)",
-      "provider": "z-ai",
-      "context_length": 1048576,
-      "input_price_per_token": 3.22e-07,
-      "output_price_per_token": 9.89e-07,
-      "cached_input_price_per_token": 1.09e-07,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": true,
-      "reasoning": {
-        "supported_efforts": [
-          "xhigh",
-          "high",
-          "none"
-        ],
-        "default_effort": "high",
-        "default_enabled": true,
-        "mandatory": false
-      },
-      "supports_vision": false,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
       "id": "z-ai/glm-5.3",
       "name": "Z.ai: GLM 5.3",
       "provider": "z-ai",
@@ -11688,8 +11531,8 @@
       "name": "Z.ai: GLM 5.3 Flash",
       "provider": "z-ai",
       "context_length": 1048576,
-      "input_price_per_token": 1.5e-07,
-      "output_price_per_token": 5e-07,
+      "input_price_per_token": 3.56e-08,
+      "output_price_per_token": 8.15e-08,
       "cached_input_price_per_token": 3e-08,
       "supports_tools": true,
       "supports_text_input": true,
@@ -12153,6 +11996,34 @@
       "ineligibility_reasons": []
     },
     {
+      "id": "~moonshotai/kimi-pro-latest",
+      "name": "MoonshotAI: Kimi Pro Latest",
+      "provider": "moonshotai",
+      "context_length": 1048576,
+      "input_price_per_token": 2.403e-07,
+      "output_price_per_token": 8.1523e-06,
+      "cached_input_price_per_token": 2e-07,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "max",
+          "high",
+          "low",
+          "none"
+        ],
+        "default_effort": "max",
+        "default_enabled": true,
+        "mandatory": false
+      },
+      "supports_vision": true,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
       "id": "~openai/gpt-astra-latest",
       "name": "OpenAI: GPT Astra Latest",
       "provider": "openai",
@@ -12385,9 +12256,9 @@
       "name": "Z.ai: GLM Latest",
       "provider": "z-ai",
       "context_length": 1048576,
-      "input_price_per_token": 6.99e-08,
-      "output_price_per_token": 1.4e-06,
-      "cached_input_price_per_token": 6.89e-08,
+      "input_price_per_token": 6.98e-08,
+      "output_price_per_token": 1.32e-06,
+      "cached_input_price_per_token": 7.03e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -12454,10 +12325,6 @@
       "weighted_usd_per_million_tokens": 0.0151
     },
     {
-      "id": "inclusionai/ling-3.0-tiny",
-      "weighted_usd_per_million_tokens": 0.0198
-    },
-    {
       "id": "inclusionai/ling-3.0-flash",
       "weighted_usd_per_million_tokens": 0.02772
     },
@@ -12474,6 +12341,10 @@
       "weighted_usd_per_million_tokens": 0.0416
     },
     {
+      "id": "z-ai/glm-5.3-flash",
+      "weighted_usd_per_million_tokens": 0.04422
+    },
+    {
       "id": "~z-ai/glm-flash-latest",
       "weighted_usd_per_million_tokens": 0.04422
     },
@@ -12486,8 +12357,8 @@
       "weighted_usd_per_million_tokens": 0.05088
     },
     {
-      "id": "tencent/hy4-flash",
-      "weighted_usd_per_million_tokens": 0.05275
+      "id": "meta-llama/llama-3.1-8b-instruct",
+      "weighted_usd_per_million_tokens": 0.0535
     }
   ]
 }
