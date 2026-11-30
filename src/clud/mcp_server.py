@@ -740,7 +740,7 @@ async def _result_payload(
             None,
         )
         if provider_result:
-            if provider_result.conversation_id is not None:
+            if provider_result.has_conversation_id:
                 payload["conversation_id"] = provider_result.conversation_id
             if provider_result.has_usage:
                 payload["usage"] = provider_result.usage

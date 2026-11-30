@@ -154,7 +154,10 @@ def test_event_page_keeps_structured_provider_failures_and_unknown_events(bridge
     page = bridge.EventPage.from_wire(
         {
             "events": [
-                {"kind": "backend_result", "data": {"error": failure, "response": 17}},
+                {
+                    "kind": "backend_result",
+                    "data": {"error": failure, "response": 17, "conversation_id": None},
+                },
                 unknown,
             ],
             "next_cursor": 3,
@@ -163,6 +166,8 @@ def test_event_page_keeps_structured_provider_failures_and_unknown_events(bridge
     result = page.events[0].result
     assert result.error == failure
     assert result.response is None
+    assert result.has_conversation_id
+    assert result.conversation_id is None
     assert page.events[1].wire == unknown
 
 

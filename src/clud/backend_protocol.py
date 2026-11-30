@@ -261,6 +261,7 @@ class EventKind(str, Enum):
 class BackendResult:
     response: str | None
     conversation_id: str | None
+    has_conversation_id: bool
     error: object
     usage: object
     has_usage: bool
@@ -273,6 +274,7 @@ class BackendResult:
         return cls(
             response=response if isinstance(response, str) else None,
             conversation_id=conversation_id if isinstance(conversation_id, str) else None,
+            has_conversation_id="conversation_id" in fields,
             error=fields.get("error"),
             usage=fields.get("usage"),
             has_usage="usage" in fields,
