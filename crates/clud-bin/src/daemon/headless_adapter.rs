@@ -3,6 +3,7 @@
 //! Lifecycle code owns persistence and output draining. This module owns only
 //! canonical plan construction and interpretation of individual JSONL lines.
 
+use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::api_sessions::ApiSessionBackend;
@@ -84,8 +85,61 @@ pub(super) enum BackendEvent {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClaudeWireEvent {
+    System {
+        #[serde(flatten)]
+        subtype: ClaudeSystemEvent,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum ClaudeSystemEvent {
+    Init { session_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum CodexWireEvent {
+    #[serde(rename = "thread.started")]
+    ThreadStarted { thread_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum AntigravityWireEvent {
+    Init { conversation_id: String },
+    Result { result: Value },
+}
+
+#[derive(Default, Deserialize)]
+struct AntigravityResultIdentity {
+    #[serde(default, deserialize_with = "optional_wire_field")]
+    conversation_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_wire_field")]
+    status: Option<AntigravityStatus>,
+}
+
+fn optional_wire_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).ok())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum AntigravityStatus {
+    Success,
+    #[serde(other)]
+    Other,
+}
+
 /// Parse one JSONL record without treating future provider events as errors.
-#[allow(dead_code)] // The worker output observer lands in the following slice.
 pub(super) fn parse_backend_event(backend: ApiSessionBackend, line: &str) -> BackendEvent {
     let value = match serde_json::from_str::<Value>(line) {
         Ok(value) => value,
@@ -96,45 +150,33 @@ pub(super) fn parse_backend_event(backend: ApiSessionBackend, line: &str) -> Bac
             }
         }
     };
-    if backend == ApiSessionBackend::Antigravity {
-        if let Some(payload) = value.get("result").filter(|_| value["event"] == "result") {
-            return BackendEvent::AntigravityResult {
-                id: payload["conversation_id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned),
-                failed: payload["status"] != "SUCCESS",
-                payload: payload.clone(),
-            };
-        }
-        if value["event"] == "init" {
-            if let Some(id) = value["conversation_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-            {
-                return BackendEvent::ProviderSessionId(id.to_string());
-            }
-        }
-        return BackendEvent::Opaque(value);
-    }
     let identity = match backend {
-        ApiSessionBackend::Claude => value
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|kind| *kind == "system")
-            .and_then(|_| value.get("subtype").and_then(Value::as_str))
-            .filter(|kind| *kind == "init")
-            .and_then(|_| value.get("session_id").and_then(Value::as_str)),
-        ApiSessionBackend::Codex => value
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|kind| *kind == "thread.started")
-            .and_then(|_| value.get("thread_id").and_then(Value::as_str)),
-        ApiSessionBackend::Antigravity => unreachable!("Antigravity was handled above"),
+        ApiSessionBackend::Claude => match ClaudeWireEvent::deserialize(&value) {
+            Ok(ClaudeWireEvent::System {
+                subtype: ClaudeSystemEvent::Init { session_id },
+            }) => Some(session_id),
+            Err(_) => None,
+        },
+        ApiSessionBackend::Codex => match CodexWireEvent::deserialize(&value) {
+            Ok(CodexWireEvent::ThreadStarted { thread_id }) => Some(thread_id),
+            Err(_) => None,
+        },
+        ApiSessionBackend::Antigravity => match AntigravityWireEvent::deserialize(&value) {
+            Ok(AntigravityWireEvent::Init { conversation_id }) => Some(conversation_id),
+            Ok(AntigravityWireEvent::Result { result }) => {
+                let identity = AntigravityResultIdentity::deserialize(&result).unwrap_or_default();
+                return BackendEvent::AntigravityResult {
+                    id: identity.conversation_id.filter(|id| !id.is_empty()),
+                    failed: !matches!(identity.status, Some(AntigravityStatus::Success)),
+                    payload: result,
+                };
+            }
+            Err(_) => None,
+        },
     };
     identity
         .filter(|id| !id.is_empty())
-        .map(|id| BackendEvent::ProviderSessionId(id.to_string()))
+        .map(BackendEvent::ProviderSessionId)
         .unwrap_or(BackendEvent::Opaque(value))
 }
 
@@ -298,6 +340,31 @@ mod tests {
                 "hello"
             ]
         );
+    }
+
+    #[test]
+    fn antigravity_result_fields_decode_independently() {
+        for (line, expected_id, failed) in [
+            (
+                r#"{"event":"result","result":{"conversation_id":17,"status":"SUCCESS"}}"#,
+                None,
+                false,
+            ),
+            (
+                r#"{"event":"result","result":{"conversation_id":"google-id","status":17}}"#,
+                Some("google-id"),
+                true,
+            ),
+        ] {
+            let BackendEvent::AntigravityResult {
+                id, failed: actual, ..
+            } = parse_backend_event(ApiSessionBackend::Antigravity, line)
+            else {
+                panic!("expected an Antigravity result");
+            };
+            assert_eq!(id.as_deref(), expected_id);
+            assert_eq!(actual, failed);
+        }
     }
 
     #[test]

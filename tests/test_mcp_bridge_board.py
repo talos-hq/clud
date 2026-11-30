@@ -23,10 +23,10 @@ def fake_api(bridge, monkeypatch):
     board: list[dict] = []
 
     async def discover():
-        return "http://127.0.0.1:1", "tok"
+        return bridge.DaemonEndpoint("http://127.0.0.1:1", "tok")
 
-    async def api(base, token, method, path, body=None, headers=None):
-        del base, token, headers
+    async def api(endpoint, method, path, body=None, headers=None):
+        del endpoint, headers
         calls.append((method, path, body))
         if method == "POST":
             message = {**body, "cursor": len(board) + 1}
@@ -154,10 +154,10 @@ def _late_message_api(bridge, monkeypatch, bridge_after_polls: int, body: str = 
     paths: list[str] = []
 
     async def discover():
-        return "http://127.0.0.1:1", "tok"
+        return bridge.DaemonEndpoint("http://127.0.0.1:1", "tok")
 
-    async def api(base, token, method, path, body_=None, headers=None):
-        del base, token, headers
+    async def api(endpoint, method, path, body_=None, headers=None):
+        del endpoint, headers
         if method == "POST":
             message = {**(body_ or {}), "cursor": len(board) + 1}
             board.append(message)
@@ -241,7 +241,7 @@ def fake_directory(bridge, fake_api, monkeypatch):
     cards: dict[str, dict] = {}
     message_api = bridge._api
 
-    async def api(base, token, method, path, body=None, headers=None):
+    async def api(endpoint, method, path, body=None, headers=None):
         if path.startswith("/v1/board/agents"):
             fake_api.append((method, path, body))
             if method == "POST":
@@ -253,7 +253,7 @@ def fake_directory(bridge, fake_api, monkeypatch):
                 found = cards.get(urllib.parse.unquote(ident))
                 return (200, found) if found else (404, {"code": "not_found"})
             return 200, {"agents": list(cards.values())}
-        return await message_api(base, token, method, path, body, headers)
+        return await message_api(endpoint, method, path, body, headers)
 
     monkeypatch.setattr(bridge, "_api", api)
     monkeypatch.setattr(bridge, "_sub_cursors", {})
@@ -306,5 +306,7 @@ def test_git_facts_read_slug_and_branch_without_git(bridge, tmp_path) -> None:
     (git / "config").write_text('[remote "origin"]\n\turl = git@github.com:zackees/clud.git\n')
     sub = tmp_path / "pkg"
     sub.mkdir()
-    assert bridge._git_facts(str(sub)) == {"branch": "feat/board", "repo": "zackees/clud"}
+    facts = bridge._git_facts(str(sub))
+    assert facts.branch == "feat/board"
+    assert facts.repo == "zackees/clud"
     assert bridge._github_slug("https://gitlab.com/a/b") == ""

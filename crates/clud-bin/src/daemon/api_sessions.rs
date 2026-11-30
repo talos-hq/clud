@@ -48,6 +48,19 @@ impl ApiSessionBackend {
     }
 }
 
+impl std::str::FromStr for ApiSessionBackend {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            "antigravity" => Ok(Self::Antigravity),
+            _ => Err("expected backend claude, codex, or antigravity"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiSessionState {

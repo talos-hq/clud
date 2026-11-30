@@ -6,7 +6,65 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+
+use super::api_http_client::ApiClient;
+
+use super::api_http_types::InjectTurnRequest;
+use super::api_session_inject::{InjectOutcome, InjectionKind, InjectionState};
+
+#[derive(Serialize)]
+struct InjectionResult {
+    #[serde(flatten)]
+    outcome: InjectOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(flatten)]
+    settled_nulls: SettledNulls,
+}
+
+/// Settled CLI results historically include both fields, even when the
+/// server's outcome omits them. Present unit values serialize as JSON null.
+#[derive(Default, Serialize)]
+struct SettledNulls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<()>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<()>,
+}
+
+impl InjectionResult {
+    fn settled(outcome: InjectOutcome) -> Self {
+        Self {
+            settled_nulls: SettledNulls {
+                turn_id: outcome.turn_id.is_none().then_some(()),
+                error: outcome.error.is_none().then_some(()),
+            },
+            outcome,
+            note: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionInjections {
+    #[serde(default)]
+    injections: Vec<InjectionProgress>,
+}
+
+#[derive(Deserialize)]
+struct InjectionProgress {
+    seq: u64,
+    state: InjectionState,
+    turn_id: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiError {
+    code: Option<String>,
+    message: Option<String>,
+}
 
 /// Parsed `clud inject` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,53 +89,26 @@ pub fn default_client_msg_id(session: &str, message: &str) -> String {
 }
 
 /// The JSON body sent to the daemon.
-pub fn request_body(options: &InjectOptions) -> Value {
+fn request_body(options: &InjectOptions) -> InjectTurnRequest {
     let from = options
         .from
         .clone()
         .or_else(|| std::env::var("CLUD_BOARD_ID").ok())
         .or_else(|| std::env::var("CLUD_SESSION_ID").ok())
         .unwrap_or_else(|| "cli".to_string());
-    serde_json::json!({
-        "message": options.message,
-        "client_msg_id": options
-            .client_msg_id
-            .clone()
-            .unwrap_or_else(|| default_client_msg_id(&options.session, &options.message)),
-        "interrupt": options.interrupt,
-        "from": from,
-        "ticket": options.ticket,
-    })
-}
-
-pub(super) fn agent() -> crate::http_client::Agent {
-    crate::http_client::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .build()
-}
-
-pub(super) fn call(
-    request: crate::http_client::Request,
-    body: Option<&Value>,
-) -> Result<(u16, Value), String> {
-    let response = match body {
-        Some(body) => request
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string()),
-        None => request.call(),
-    };
-    let response = match response {
-        Ok(response) => response,
-        Err(crate::http_client::Error::Status(_, response)) => response,
-        Err(error) => return Err(format!("daemon API unreachable: {error}")),
-    };
-    let status = response.status();
-    let value = response
-        .into_string()
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(Value::Null);
-    Ok((status, value))
+    InjectTurnRequest {
+        message: options.message.clone(),
+        client_msg_id: Some(
+            options
+                .client_msg_id
+                .clone()
+                .unwrap_or_else(|| default_client_msg_id(&options.session, &options.message)),
+        ),
+        interrupt: options.interrupt,
+        from: Some(from),
+        ticket: options.ticket.clone(),
+        kind: InjectionKind::Directive,
+    }
 }
 
 /// Run `clud inject`; returns the process exit code.
@@ -86,14 +117,15 @@ pub fn run(state_dir: &Path, options: &InjectOptions) -> i32 {
         eprintln!("[clud] daemon unavailable: {error}");
         return 1;
     }
-    let (port, token) = match super::http::read_api_info(state_dir) {
-        Ok((_, Some(port), Some(token), _)) => (port, token),
+    let info = super::http::read_api_info(state_dir).ok();
+    let endpoint = match info.as_ref().and_then(super::http::ApiInfo::endpoint) {
+        Some(endpoint) => endpoint,
         _ => {
             eprintln!("[clud] daemon API listener unavailable; restart the daemon");
             return 1;
         }
     };
-    match inject(port, &token, options) {
+    match inject(ApiClient::new(endpoint), options) {
         Ok(result) => report(&result, options.json),
         Err(message) => {
             if options.json {
@@ -110,75 +142,83 @@ pub fn run(state_dir: &Path, options: &InjectOptions) -> i32 {
 }
 
 /// POST the injection, then (unless detached) wait for it to settle.
-pub fn inject(port: u16, token: &str, options: &InjectOptions) -> Result<Value, String> {
-    let base = format!("http://127.0.0.1:{port}/v1/sessions/{}", options.session);
-    let agent = agent();
-    let auth = format!("Bearer {token}");
-    let (status, reply) = call(
-        agent
-            .post(&format!("{base}/inject"))
-            .set("Authorization", &auth),
-        Some(&request_body(options)),
-    )?;
+fn inject(client: ApiClient, options: &InjectOptions) -> Result<InjectionResult, String> {
+    let path = format!("/v1/sessions/{}", options.session);
+    let (status, reply) = client.post(&format!("{path}/inject"), request_body(options))?;
     if status != 202 {
-        let code = reply["code"].as_str().unwrap_or("error");
-        let message = reply["message"].as_str().unwrap_or("request rejected");
+        let error: ApiError = serde_json::from_value(reply).unwrap_or_default();
+        let code = error.code.as_deref().unwrap_or("error");
+        let message = error.message.as_deref().unwrap_or("request rejected");
         return Err(format!("{code}: {message} (HTTP {status})"));
     }
-    if options.detach || reply["state"] != "queued" {
-        return Ok(reply);
+    let mut outcome: InjectOutcome = serde_json::from_value(reply)
+        .map_err(|error| format!("invalid injection response: {error}"))?;
+    if options.detach || outcome.state != InjectionState::Queued {
+        return Ok(InjectionResult {
+            outcome,
+            note: None,
+            settled_nulls: SettledNulls::default(),
+        });
     }
-    let seq = reply["seq"].as_u64().unwrap_or(0);
+
     let deadline = Instant::now() + Duration::from_secs(options.timeout_secs);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
-        let (status, record) = call(agent.get(&base).set("Authorization", &auth), None)?;
+        let (status, record) = client.get(&path)?;
         if status != 200 {
             return Err(format!("session lookup failed (HTTP {status})"));
         }
-        let entry = record["injections"]
-            .as_array()
-            .and_then(|entries| entries.iter().find(|entry| entry["seq"] == seq));
-        if let Some(entry) = entry.filter(|entry| entry["state"] != "queued") {
-            let mut settled = reply.clone();
-            settled["state"] = entry["state"].clone();
-            settled["turn_id"] = entry["turn_id"].clone();
-            settled["error"] = entry["error"].clone();
-            settled["accepted"] = Value::Bool(entry["state"] != "failed");
-            return Ok(settled);
+        let record: SessionInjections = serde_json::from_value(record)
+            .map_err(|error| format!("invalid session injection list: {error}"))?;
+        if let Some(entry) = record
+            .injections
+            .into_iter()
+            .find(|entry| entry.seq == outcome.seq && entry.state != InjectionState::Queued)
+        {
+            outcome.state = entry.state;
+            outcome.turn_id = entry.turn_id;
+            outcome.error = entry.error;
+            outcome.accepted = entry.state != InjectionState::Failed;
+            return Ok(InjectionResult::settled(outcome));
         }
     }
-    let mut pending = reply;
-    pending["note"] = Value::String(format!(
+    let note = format!(
         "still queued after {}s; the running turn has not ended. It stays queued and is delivered at the next turn boundary",
         options.timeout_secs
-    ));
-    Ok(pending)
+    );
+    Ok(InjectionResult {
+        outcome,
+        note: Some(note),
+        settled_nulls: SettledNulls::default(),
+    })
 }
 
-fn report(result: &Value, json: bool) -> i32 {
-    let failed = result["state"] == "failed";
+fn report(result: &InjectionResult, json: bool) -> i32 {
+    let outcome = &result.outcome;
     if json {
-        println!("{result}");
+        println!(
+            "{}",
+            serde_json::to_string(result).expect("serialize injection result")
+        );
     } else {
-        let state = result["state"].as_str().unwrap_or("?");
-        let seq = result["seq"].as_u64().unwrap_or(0);
+        let state = outcome.state.as_str();
+        let seq = outcome.seq;
         let mut line = format!("[clud] injection seq {seq}: {state}");
-        if let Some(turn) = result["turn_id"].as_str() {
+        if let Some(turn) = &outcome.turn_id {
             line.push_str(&format!(" (turn {turn})"));
         }
-        if result["duplicate"] == true {
+        if outcome.duplicate {
             line.push_str(" [duplicate client_msg_id; not delivered again]");
         }
-        if let Some(error) = result["error"].as_str() {
+        if let Some(error) = &outcome.error {
             line.push_str(&format!(": {error}"));
         }
-        if let Some(note) = result["note"].as_str() {
+        if let Some(note) = &result.note {
             line.push_str(&format!(" -- {note}"));
         }
         println!("{line}");
     }
-    i32::from(failed)
+    i32::from(outcome.state == InjectionState::Failed)
 }
 
 #[cfg(test)]
@@ -203,18 +243,41 @@ mod tests {
     fn retries_of_the_same_cli_call_share_a_client_msg_id() {
         let a = request_body(&options());
         let b = request_body(&options());
-        assert_eq!(a["client_msg_id"], b["client_msg_id"]);
+        assert_eq!(a.client_msg_id, b.client_msg_id);
         let mut other = options();
         other.message = "do Y".to_string();
-        assert_ne!(a["client_msg_id"], request_body(&other)["client_msg_id"]);
+        assert_ne!(a.client_msg_id, request_body(&other).client_msg_id);
     }
 
     #[test]
     fn body_carries_interrupt_from_and_ticket() {
         let body = request_body(&options());
-        assert_eq!(body["interrupt"], true);
-        assert_eq!(body["from"], "op");
-        assert_eq!(body["ticket"], "T-2");
-        assert_eq!(body["message"], "do X");
+        assert!(body.interrupt);
+        assert_eq!(body.from.as_deref(), Some("op"));
+        assert_eq!(body.ticket.as_deref(), Some("T-2"));
+        assert_eq!(body.message, "do X");
+    }
+
+    #[test]
+    fn only_settled_cli_output_fills_in_missing_fields_with_null() {
+        let outcome = InjectOutcome {
+            accepted: true,
+            session_id: "sess-a".into(),
+            seq: 1,
+            state: InjectionState::Delivered,
+            turn_id: Some("turn-a".into()),
+            error: None,
+            duplicate: false,
+        };
+        let direct = serde_json::to_value(InjectionResult {
+            outcome: outcome.clone(),
+            note: None,
+            settled_nulls: SettledNulls::default(),
+        })
+        .unwrap();
+        assert!(direct.get("error").is_none());
+        let settled = serde_json::to_value(InjectionResult::settled(outcome)).unwrap();
+        assert_eq!(settled.get("error"), Some(&serde_json::Value::Null));
+        assert_eq!(settled["turn_id"], "turn-a");
     }
 }

@@ -18,10 +18,12 @@ import re
 import shlex
 import shutil
 
+from clud.backend_protocol import Backend
+
 #: Claude Code rejects a ``/goal`` condition longer than this (#2372, #2522).
 GOAL_CONDITION_LIMIT = 4000
 
-BACKENDS = ("claude", "codex", "antigravity")
+BACKENDS = tuple(backend.value for backend in Backend)
 
 #: Model families whose dotted or spaced spellings the harness rejects.
 _FAMILY_TYPO = re.compile(

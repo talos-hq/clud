@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::api_http_types::InjectTurnRequest;
 use super::api_session_lifecycle::{ApiSessionLifecycle, LifecycleError, LifecycleReply};
 use super::api_sessions::{
     ApiSessionRecord, ApiSessionState, ApiSessionStore, ApiSessionStoreError,
@@ -146,7 +147,7 @@ pub struct InjectRequest {
 }
 
 /// The `{accepted, state, seq}` result every accepted injection gets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InjectOutcome {
     pub accepted: bool,
     pub session_id: String,
@@ -585,21 +586,6 @@ impl ApiSessionLifecycle {
     }
 }
 
-#[derive(Deserialize)]
-struct InjectDto {
-    message: String,
-    #[serde(default)]
-    client_msg_id: Option<String>,
-    #[serde(default)]
-    interrupt: bool,
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    ticket: Option<String>,
-    #[serde(default)]
-    kind: InjectionKind,
-}
-
 /// Bound on one injected message; matches the turn endpoint's limit.
 const MAX_INJECT_BYTES: usize = 64 * 1024;
 
@@ -625,7 +611,7 @@ pub(super) fn handle_http(
     };
     let Some(body) = read_body(&mut request)
         .ok()
-        .and_then(|body| serde_json::from_slice::<InjectDto>(&body).ok())
+        .and_then(|body| serde_json::from_slice::<InjectTurnRequest>(&body).ok())
     else {
         reply(
             request,

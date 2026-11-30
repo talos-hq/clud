@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tiny_http::{Method, Request};
 
 use crate::args::Args;
@@ -16,6 +16,7 @@ use crate::backend::{
 };
 use crate::command::{HeadlessSession, HeadlessTurnRequest};
 
+use super::api_http_types::{CreateSessionRequest, SubmitTurnRequest};
 use super::api_session_lifecycle::{ApiSessionLifecycle, LifecycleError, LifecycleReply};
 use super::api_sessions::{
     ApiSessionBackend, ApiSessionEvent, ApiSessionRecord, ApiSessionStore, ApiSessionStoreError,
@@ -86,26 +87,6 @@ pub(super) fn set_test_headless_executable(
     }
 }
 
-#[derive(Deserialize)]
-struct CreateDto {
-    backend: ApiSessionBackend,
-    cwd: PathBuf,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    safe: bool,
-    /// The creating client declares its own origin. A request that does not
-    /// is created by the daemon's own API entry point: `daemon`. `unknown` is
-    /// reserved for records written before origins existed.
-    #[serde(default = "daemon_origin")]
-    origin: crate::session_origin::SessionOrigin,
-    /// Board id of the creating agent. The daemon files the new session's
-    /// card on the bulletin board under it (docs/architecture/agent-board.md).
-    #[serde(default)]
-    board_parent: Option<String>,
-}
 /// File a new API session's bulletin-board card: its id is the session id
 /// (the turn's `CLUD_BOARD_ID`), pre-populated with cwd, backend and parent.
 fn register_board_card(record: &super::api_sessions::ApiSessionRecord, parent: Option<String>) {
@@ -132,16 +113,6 @@ fn register_board_card(record: &super::api_sessions::ApiSessionRecord, parent: O
     }
 }
 
-fn daemon_origin() -> crate::session_origin::SessionOrigin {
-    crate::session_origin::SessionOrigin::Daemon
-}
-
-#[derive(Deserialize)]
-struct TurnDto {
-    message: String,
-    #[serde(default)]
-    interrupt_running: bool,
-}
 #[derive(Serialize)]
 struct ErrorDto<'a> {
     code: &'a str,
@@ -424,7 +395,7 @@ pub(super) fn handle(
     if method == Method::Post && path == "/v1/sessions" {
         let Some(body) = read_body(&mut request)
             .ok()
-            .and_then(|body| serde_json::from_slice::<CreateDto>(&body).ok())
+            .and_then(|body| serde_json::from_slice::<CreateSessionRequest>(&body).ok())
         else {
             return error(
                 request,
@@ -546,7 +517,7 @@ pub(super) fn handle(
             let key = header(&request, "Idempotency-Key");
             let Some(body) = read_body(&mut request)
                 .ok()
-                .and_then(|body| serde_json::from_slice::<TurnDto>(&body).ok())
+                .and_then(|body| serde_json::from_slice::<SubmitTurnRequest>(&body).ok())
             else {
                 return error(
                     request,
@@ -667,12 +638,13 @@ mod tests {
                 r#"{{"backend":"claude","cwd":"/","origin":"{}"}}"#,
                 origin.as_str()
             );
-            let dto: CreateDto = serde_json::from_str(&body).unwrap();
+            let dto: CreateSessionRequest = serde_json::from_str(&body).unwrap();
             assert_eq!(dto.origin, origin);
         }
-        let absent: CreateDto = serde_json::from_str(r#"{"backend":"claude","cwd":"/"}"#).unwrap();
+        let absent: CreateSessionRequest =
+            serde_json::from_str(r#"{"backend":"claude","cwd":"/"}"#).unwrap();
         assert_eq!(absent.origin, SessionOrigin::Daemon);
-        assert!(serde_json::from_str::<CreateDto>(
+        assert!(serde_json::from_str::<CreateSessionRequest>(
             r#"{"backend":"claude","cwd":"/","origin":"bogus"}"#
         )
         .is_err());

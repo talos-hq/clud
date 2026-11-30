@@ -179,21 +179,24 @@ fn run_daemon_subcommand(state_dir: &Path, subcommand: &DaemonSubcommand) -> i32
                 return 1;
             }
             match super::http::read_api_info(state_dir) {
-                Ok((pid, Some(port), Some(token), version)) if *json => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"base_url": format!("http://127.0.0.1:{port}"), "token": token, "pid": pid, "version": version})
-                    );
-                    0
-                }
-                Ok((_pid, Some(port), Some(_token), _version)) => {
-                    println!("daemon API available on port {port}; use --json for credentials");
-                    0
-                }
-                Ok(_) => {
-                    eprintln!("[clud] API listener unavailable; restart daemon");
-                    1
-                }
+                Ok(info) => match info.discovery() {
+                    Some(discovery) if *json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&discovery).expect("serialize API discovery")
+                        );
+                        0
+                    }
+                    Some(_) => {
+                        let port = info.port.expect("discovery requires an API port");
+                        println!("daemon API available on port {port}; use --json for credentials");
+                        0
+                    }
+                    None => {
+                        eprintln!("[clud] API listener unavailable; restart daemon");
+                        1
+                    }
+                },
                 Err(err) => {
                     eprintln!("[clud] cannot read API info: {err}");
                     1
@@ -779,8 +782,15 @@ pub fn handle_special_command(args: &Args, interrupted: &AtomicBool) -> Option<i
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+            let backend = match options.backend.parse() {
+                Ok(backend) => backend,
+                Err(error) => {
+                    eprintln!("[clud] {error}");
+                    return Some(2);
+                }
+            };
             let request = super::session_new_client::NewSessionRequest {
-                backend: options.backend.clone(),
+                backend,
                 cwd,
                 name: options.name.clone(),
                 model: options.model.clone(),
