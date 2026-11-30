@@ -38,7 +38,7 @@ the shape that matters in GitHub Actions spans lines:
 
     - uses: taiki-e/install-action@v2
       with:
-        tool: cargo-xwin
+        tool: TOOL_NAME
 
 Before #714 those patterns were compiled with `re.MULTILINE` but matched
 per-line, so they could never fire.
@@ -392,7 +392,7 @@ def _scan_rust(text: str) -> tuple[str, bool]:  # noqa: C901
     approaches are wrong in a way that matters:
 
     * `/\\*.*?\\*/` stops at the first `*/`, but **Rust block comments nest**,
-      so `/* /* */ cargo xwin build */` would leave live-looking text behind.
+      so `/* /* */ command */` would leave live-looking text behind.
     * Splitting a line at `//` cuts strings containing `//` — a URL such as
       `"https://github.com/rust-cross/cargo-xwin"` is a real reference to the
       banned tool and must survive to be reported, and truncating there also
