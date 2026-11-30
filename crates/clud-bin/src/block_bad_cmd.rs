@@ -2565,6 +2565,9 @@ fn invocation_reason(
             invocation.source
         ));
     }
+    if let Some(reason) = block_bad_cmd_gh_route::admin_merge_refusal(&words) {
+        return Some(reason);
+    }
     if let Some(reason) = find_filesystem_root_reason(&words, evaluation) {
         return Some(reason);
     }

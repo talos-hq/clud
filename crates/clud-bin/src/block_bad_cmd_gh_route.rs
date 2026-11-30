@@ -6,6 +6,24 @@
 
 use super::block_bad_cmd_shell::{parse_command_with_home, program_name};
 use super::ShellDialect;
+use std::ffi::OsString;
+
+pub(super) fn admin_merge_refusal(words: &[String]) -> Option<String> {
+    let (program, args) = words.split_first()?;
+    let merge_args = if names_real_gh(program) {
+        args
+    } else if program_name(program) == "ghd"
+        && args.first().is_some_and(|arg| program_name(arg) == "gh")
+    {
+        &args[1..]
+    } else {
+        return None;
+    };
+    let args: Vec<OsString> = merge_args.iter().map(OsString::from).collect();
+    crate::shim_main::admin_merge::uses_admin(&args).then(|| {
+        "[admin-attestation] Run `gh pr merge … --admin` through the clud PATH shim so it can verify and pin the PR head.".into()
+    })
+}
 
 /// Variables that name the real gh inside a clud session.
 const REAL_GH_VARS: &[&str] = &["CLUD_GH_SHIM_TARGET", "GHD_REAL_GH"];

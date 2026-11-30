@@ -7,12 +7,14 @@
 //! looks the invoked name up in `crate::shim_registry::SHIMS`, validates the
 //! session, and either runs one of the handlers below with a validated
 //! [`dispatch::Session`] or execs the next real binary on PATH. Outside a
-//! valid clud session every alias behaves like the binary it shadows; see
+//! valid clud session passthrough aliases behave like the binaries they shadow,
+//! with the admin merge gate also active for the standalone gh alias. See
 //! `docs/architecture/shim-dispatch.md`.
 //!
 //! Handlers never read a session key and never decide a no-session exit;
 //! `session_contract_is_owned_by_dispatch` below enforces that.
 
+pub(crate) mod admin_merge;
 mod dispatch;
 
 use std::ffi::OsString;

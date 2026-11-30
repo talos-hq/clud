@@ -9052,3 +9052,17 @@ The bare `[gate] run` plan (`bosn ci run --trigger pr` with no `--job`) also rep
 - **The report appears on the next clud start**, not at crash time. A crash on a machine that never runs clud again leaves only the binary record in `crash-spool/`.
 - `args` comes from the bounded argv prefix kernal-api captures at install time (record format v3), passed through the same `sanitize_args` as panic reports. `target` and `build_id` are those of the binary that converts the record, which is the same build unless clud was upgraded in between; `version` comes from the record.
 - On macOS, fault code `6` means both `EXC_BREAKPOINT` and `SIGABRT` in the record, so it is labelled `EXC_BREAKPOINT_OR_SIGABRT`.
+
+## DD-241: the gh shim applies prooft verification to admin merges
+
+**Status:** Accepted.
+
+**Context:** GitHub admin merges can bypass the queue and required checks.
+Clud's PreToolUse protocol can return `updatedInput`, but Codex may ignore
+that rewrite. A hook also has no role in an owner's regular shell.
+
+**Decision:** Enforce the same [admin merge gate](architecture/shim-dispatch.md#admin-merge-attestation)
+in both modes of the existing `gh` alias. The hook refuses explicit raw
+GitHub CLI admin merges in agent shell commands so they go through the
+gate. Using the verified head SHA as GitHub's merge precondition closes
+the race between the read and the merge.

@@ -10,14 +10,14 @@
 //! 3. **Fail-open passthrough.** Without a valid session a `Passthrough` shim
 //!    execs the next same-named binary on PATH, printing nothing. The only
 //!    failure is the shell's own `127 command not found`, when no real binary
-//!    exists.
+//!    exists. The gh alias still checks admin merges in this mode.
 //!
 //! Handlers in `shim_main.rs` receive a [`Session`] and never read a session
 //! key, so none of them can fail closed for a session reason. The guard test
 //! in `shim_main.rs` enforces that split.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::shim_registry::{self as registry, Fallback, ShimKind};
 
@@ -119,6 +119,11 @@ pub fn run(argv: &[OsString]) -> i32 {
         Decision::Native(kind) => native(kind, args),
         Decision::Session(session) => handle(session, args),
         Decision::Passthrough(name) => match resolve_passthrough(&name, &facts) {
+            Some(real)
+                if registry::lookup(&argv0).is_some_and(|spec| spec.kind == ShimKind::Gh) =>
+            {
+                gate_admin_merge(&real, args, |args| super::exec(&name, &real, args))
+            }
             Some(real) => super::exec(&name, &real, args),
             None => {
                 eprintln!("{name}: command not found");
@@ -269,9 +274,21 @@ fn handle(session: Session, args: &[OsString]) -> i32 {
             );
             127
         }
-        Session::Gh(gh) => super::gh_shim::run(&gh, args),
+        Session::Gh(gh) => {
+            gate_admin_merge(&gh.target, args, |args| super::gh_shim::run(&gh, args))
+        }
         Session::Git { target } => super::git_shim::run(&target, args),
         Session::Rm => super::rm_shim::run(args),
+    }
+}
+
+fn gate_admin_merge(real: &Path, args: &[OsString], relay: impl FnOnce(&[OsString]) -> i32) -> i32 {
+    match super::admin_merge::prepare(real, args) {
+        Ok(prepared) => relay(prepared.as_deref().unwrap_or(args)),
+        Err(reason) => {
+            eprintln!("{reason}");
+            1
+        }
     }
 }
 
