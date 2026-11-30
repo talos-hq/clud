@@ -8,6 +8,7 @@ Code and Codex backends.
   Antigravity-native options and commands directly, preserve their argv, and
   keep existing calls using the separator working. Check collisions such as
   `--mode`, native command names, and option values that resemble clud flags.
+  Accept `--agy` as a visible alias for `--antigravity`.
 - [x] Reject clud safety options on the standalone launch with an explicit
   diagnostic. Google owns permission enforcement on this path. Report
   unsupported clud-only options clearly.

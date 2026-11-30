@@ -82,7 +82,7 @@ pub struct Args {
     pub codex: bool,
 
     /// Use Google's Antigravity CLI with native sign-in and direct agy options.
-    #[arg(long, conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "harness", "unified", "mode"])]
+    #[arg(long, visible_alias = "agy", conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "harness", "unified", "mode"])]
     pub antigravity: bool,
 
     /// Use DeepSeek's Anthropic-compatible API through the Claude harness.
@@ -2822,6 +2822,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--claude",
     "--codex",
     "--antigravity",
+    "--agy",
     "--deepseek",
     "--kimi",
     "--openrouter",

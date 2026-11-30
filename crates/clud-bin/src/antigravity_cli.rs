@@ -59,7 +59,7 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
     let mut candidates = raw.iter().skip(1).peekable();
     let selected = loop {
         match candidates.next().map(String::as_str) {
-            Some("--antigravity") => break true,
+            Some("--antigravity" | "--agy") => break true,
             None | Some("--") => break false,
             Some(flag) if TOP_LEVEL_SUBCOMMANDS.contains(&flag) => break false,
             Some("-r" | "--resume")
@@ -125,7 +125,7 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
         }
         if matches!(
             flag,
-            "--antigravity" | "--last" | "--dry-run" | "--safe" | "--unsafe"
+            "--antigravity" | "--agy" | "--last" | "--dry-run" | "--safe" | "--unsafe"
         ) {
             clud.push(arg.clone());
             continue;
@@ -455,6 +455,21 @@ mod tests {
     }
 
     #[test]
+    fn agy_alias_uses_the_same_history_and_direct_native_options() {
+        let invocation = |flag| parse(&["clud", flag, "-c", "0", "-p", "hello", "--mode", "plan"]);
+        let canonical = invocation("--antigravity");
+        let alias = invocation("--agy");
+        assert!(alias.antigravity);
+        assert!(picks_history(&alias));
+        assert_eq!(alias.continue_index, Some(0));
+        assert!(validate_passthrough(&alias).is_ok());
+        assert_eq!(
+            launch_argv(&alias, "agy", Some("selected")),
+            launch_argv(&canonical, "agy", Some("selected"))
+        );
+    }
+
+    #[test]
     fn direct_options_preserve_native_values_and_normalize_shared_options() {
         let args = parse(&[
             "clud",
@@ -544,6 +559,7 @@ mod tests {
     fn selector_values_do_not_change_the_backend() {
         for argv in [
             &["clud", "-p", "--antigravity"][..],
+            &["clud", "-p", "--agy"][..],
             &["clud", "tool", "run", "--antigravity"][..],
             &["clud", "--", "--antigravity"][..],
         ] {

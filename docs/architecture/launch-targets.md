@@ -22,8 +22,8 @@ launch maps to `dsh web`; a prompt-bearing launch maps to
 OpenCode selection, provider configuration and acceptance tests are specified
 in [opencode.md](opencode.md).
 
-`clud --antigravity` opens Google's installed `agy` executable in the current
-terminal. Antigravity owns Google sign-in, workspace trust, settings, and
+`clud --antigravity` and its alias `clud --agy` open Google's installed `agy`
+executable in the current terminal. Antigravity owns Google sign-in, workspace trust, settings, and
 permissions for this standalone launch. `-c` opens a numbered picker for
 Antigravity's saved conversations for the workspace, with the newest first.
 clud reads structured history over ACP and falls back to the native listing
