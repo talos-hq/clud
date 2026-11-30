@@ -29,9 +29,13 @@ Antigravity's saved conversations, with the newest first. Use `-c N` to
 select a zero-based history entry directly. `-p PROMPT` streams Antigravity
 conversation events as newline-delimited JSON on stdout. Combine `-c`
 and `-p` to send a turn to a saved conversation. The picker writes to stderr.
-Use `--model` to select a model. Pass other native flags after `--`, for
-example `clud --antigravity -- --version`. Managed clud sessions use the
-provider and harness resolution described below.
+Use `--resume ID` to address a saved conversation by ID and `--last` to
+continue the newest conversation in the workspace. Use `--model` and
+`--effort` to configure the turn. Antigravity flags and commands are accepted
+directly, including `clud --antigravity --mode plan -p "Review this change"`
+and `clud --antigravity conversations list --limit 10`. The legacy `--`
+separator also works. clud rejects `--safe` and `--unsafe` for this launch
+path. Antigravity's own permissions and sandbox settings apply.
 
 ## Resolution
 

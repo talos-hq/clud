@@ -568,7 +568,7 @@ fn run_meta_device_login_seam(cmd: Option<&args::Command>) -> i32 {
 fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
     if args.antigravity {
         if args.command.is_some() {
-            eprintln!("--antigravity accepts native agy arguments after --");
+            eprintln!("--antigravity cannot be combined with a clud subcommand");
             return Some(2);
         }
         return Some(clud::antigravity_cli::run(args));

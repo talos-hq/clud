@@ -304,7 +304,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `--resume-mode` | `auto|native|portable` | `auto` | How `-c`/`--last` resumes the selected session: `auto` (native when safe, portable recovery otherwise), `native` (Claude's own resume), or `portable` (a new session rebuilt from the transcript) |
 | `--claude` | switch |  | Use Claude as the backend (the default) Conflicts with `--codex`, `--deepseek`, `--kimi`, `--openrouter`. |
 | `--codex` | switch |  | Use Codex as the backend. Conflicts with `--claude`, `--deepseek`, `--kimi`, `--openrouter`. |
-| `--antigravity` | switch |  | Open Google's Antigravity CLI with its native sign-in and terminal UI. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--harness`, `--unified`, `--mode`. |
+| `--antigravity` | switch |  | Use Google's Antigravity CLI with native sign-in and direct agy options. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--harness`, `--unified`, `--mode`. |
 | `--deepseek` | switch |  | Use DeepSeek's Anthropic-compatible API through the Claude harness. Conflicts with `--claude`, `--codex`, `--kimi`, `--openrouter`. |
 | `--kimi` | switch |  | Use Kimi's Anthropic-compatible API through the Claude harness. Conflicts with `--claude`, `--codex`, `--deepseek`, `--openrouter`, `--provider`, `--unified`, `--mode`. |
 | `--openrouter` | switch |  | Use OpenRouter's Anthropic-compatible API through the Claude harness. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--provider`, `--unified`, `--mode`. |
