@@ -566,6 +566,13 @@ fn run_meta_device_login_seam(cmd: Option<&args::Command>) -> i32 {
 /// Codex updates, credential management and catalog queries: self-contained,
 /// and none of them may resolve a backend or start a daemon.
 fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
+    if args.antigravity {
+        if args.command.is_some() {
+            eprintln!("--antigravity accepts native agy arguments after --");
+            return Some(2);
+        }
+        return Some(clud::antigravity_cli::run(args));
+    }
     let code = match args.command.as_ref()? {
         args::Command::Remote { action } => clud::remote_connect::run(action),
         args::Command::CludBot => {

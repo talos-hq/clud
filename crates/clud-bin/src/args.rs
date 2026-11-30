@@ -81,6 +81,10 @@ pub struct Args {
     #[arg(long = "codex", conflicts_with_all = ["claude", "deepseek", "kimi", "openrouter"])]
     pub codex: bool,
 
+    /// Open Google's Antigravity CLI with its native sign-in and terminal UI.
+    #[arg(long, conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "harness", "unified", "mode"])]
+    pub antigravity: bool,
+
     /// Use DeepSeek's Anthropic-compatible API through the Claude harness.
     #[arg(long = "deepseek", conflicts_with_all = ["claude", "codex", "kimi", "openrouter"])]
     pub deepseek: bool,
@@ -2810,6 +2814,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--continue",
     "--claude",
     "--codex",
+    "--antigravity",
     "--deepseek",
     "--kimi",
     "--openrouter",
@@ -3195,6 +3200,29 @@ mod grind_scripts_parse_tests {
                 action: ClaimSubcommand::Release { yes: true, .. }
             })
         ));
+    }
+
+    #[test]
+    fn antigravity_forwards_native_arguments_after_separator() {
+        let args = Args::parse_from_raw(
+            [
+                "clud",
+                "--antigravity",
+                "--model",
+                "gemini-4-neon-low",
+                "-p",
+                "Reply with OK.",
+                "--",
+                "--mode",
+                "plan",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        assert!(args.antigravity);
+        assert_eq!(args.model.as_deref(), Some("gemini-4-neon-low"));
+        assert_eq!(args.prompt.as_deref(), Some("Reply with OK."));
+        assert_eq!(args.passthrough, ["--mode", "plan"]);
     }
 
     #[test]

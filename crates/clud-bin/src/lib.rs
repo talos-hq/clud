@@ -27,6 +27,7 @@ pub mod ab;
 pub mod alias_link;
 pub mod alpha_search_ingress;
 pub mod anthropic_usage;
+pub mod antigravity_cli;
 pub mod args;
 pub mod attribution;
 pub mod auth;

@@ -198,6 +198,7 @@ fn backend_prompt_launch_plan(
     backend_path: &str,
 ) -> command::LaunchPlan {
     let launch_args = Args {
+        antigravity: false,
         web_term: false,
         kitty_term: false,
         artifact_tool: false,

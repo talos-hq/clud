@@ -22,6 +22,17 @@ launch maps to `dsh web`; a prompt-bearing launch maps to
 OpenCode selection, provider configuration and acceptance tests are specified
 in [opencode.md](opencode.md).
 
+`clud --antigravity` opens Google's installed `agy` executable in the current
+terminal. Antigravity owns Google sign-in, workspace trust, settings, and
+permissions for this standalone launch. `-c` opens a numbered picker for
+Antigravity's saved conversations, with the newest first. Use `-c N` to
+select a zero-based history entry directly. `-p PROMPT` streams Antigravity
+conversation events as newline-delimited JSON on stdout. Combine `-c`
+and `-p` to send a turn to a saved conversation. The picker writes to stderr.
+Use `--model` to select a model. Pass other native flags after `--`, for
+example `clud --antigravity -- --version`. Managed clud sessions use the
+provider and harness resolution described below.
+
 ## Resolution
 
 `backend::resolve_launch_target` is the single precedence and validation
