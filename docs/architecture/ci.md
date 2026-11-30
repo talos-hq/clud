@@ -1299,6 +1299,9 @@ and macOS direct downloads from those wheels; it never relabels a GNU Linux
 wheel executable as musl. `installer.verify_native_assets` checks the exact
 six-file direct-download set before checksums and release upload. The musl
 assets must have the expected ELF machine and no `PT_INTERP` or `DT_NEEDED`.
+Release packaging strips embedded debug sections from a staged copy before
+verifying and hashing the standalone ELF. The Cargo output retains its debug
+data.
 
 The static musl build artifacts use `standalone-musl-*`, outside the `wheels-*`
 pattern consumed by PyPI. The release publisher downloads them from the same

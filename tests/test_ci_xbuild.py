@@ -113,6 +113,8 @@ def test_static_musl_zigbuild_is_refused() -> None:
 def test_static_musl_build_stages_one_verified_native_binary(
     tmp_path, monkeypatch, profile, target, machine, defer
 ) -> None:
+    from ci import build_wheel
+
     output_profile = "release" if profile == "release" else "debug"
     binary = tmp_path / "target" / target / output_profile / "clud"
     binary.parent.mkdir(parents=True)
@@ -123,6 +125,16 @@ def test_static_musl_build_stages_one_verified_native_binary(
     struct.pack_into("<HH", payload, 54, 56, 1)
     struct.pack_into("<I", payload, 64, 1)
     binary.write_bytes(payload)
+    stripped_payload = bytes(payload) + b"stripped"
+    strip_calls = []
+
+    def strip_staged_copy(path: Path, triple: str) -> None:
+        strip_calls.append(triple)
+        assert path != binary
+        assert path.read_bytes() == payload
+        path.write_bytes(stripped_payload)
+
+    monkeypatch.setattr(build_wheel, "strip_elf_debug", strip_staged_copy)
     commands = []
     monkeypatch.setattr(xbuild, "ROOT", tmp_path)
     monkeypatch.setattr(xbuild, "build_env", lambda *_: {})
@@ -145,8 +157,13 @@ def test_static_musl_build_stages_one_verified_native_binary(
     if profile == "release":
         expected.append("--release")
     assert commands == [[*expected, "--target", target]]
-    assert (tmp_path / "standalone" / f"clud-2.9.0-{target}").read_bytes() == payload
+    staged = tmp_path / "standalone" / f"clud-2.9.0-{target}"
+    assert staged.read_bytes() == (stripped_payload if profile == "release" else payload)
+    assert strip_calls == ([target] if profile == "release" else [])
+    assert binary.read_bytes() == payload
     assert len(native_calls) == (0 if defer else 1)
+    if native_calls:
+        assert Path(native_calls[0][0][0]).name == staged.name
     assert not (tmp_path / "dist").exists()
 
 
