@@ -7,26 +7,208 @@ use running_process::CommandSpec;
 
 use crate::args::Args;
 
+mod history;
+mod installation;
+
+pub(crate) use installation::locate as locate_installed;
+
+const NATIVE_VALUE_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--output-format",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt-interactive",
+    "--settings",
+    "-i",
+];
+
+const NATIVE_COMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "conversations",
+    "doctor",
+    "help",
+    "install",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+];
+
+fn clud_value_flag(flag: &str) -> bool {
+    matches!(flag, "--model" | "--effort" | "-p" | "--prompt")
+}
+
+pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    use crate::args::{
+        SPLITTER_BOOL_FLAGS, SPLITTER_SHORT_BOOL_FLAGS, SPLITTER_SHORT_VALUE_FLAGS,
+        SPLITTER_VALUE_FLAGS, TOP_LEVEL_SUBCOMMANDS,
+    };
+    let mut candidates = raw.iter().skip(1).peekable();
+    let selected = loop {
+        match candidates.next().map(String::as_str) {
+            Some("--antigravity" | "--agy") => break true,
+            None | Some("--") => break false,
+            Some(flag) if TOP_LEVEL_SUBCOMMANDS.contains(&flag) => break false,
+            Some("-r" | "--resume")
+                if candidates.peek().is_none_or(|next| next.starts_with('-')) => {}
+            Some(flag)
+                if SPLITTER_VALUE_FLAGS.contains(&flag)
+                    || SPLITTER_SHORT_VALUE_FLAGS.contains(&flag)
+                    || NATIVE_VALUE_FLAGS.contains(&flag) =>
+            {
+                candidates.next();
+            }
+            _ => {}
+        }
+    };
+    if !selected {
+        return Ok((raw.to_vec(), Vec::new()));
+    }
+
+    let mut clud = vec![raw[0].clone()];
+    let mut native = Vec::new();
+    let mut args = raw[1..].iter().peekable();
+    while let Some(arg) = args.next() {
+        let (flag, joined) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        if arg == "--" {
+            native.extend(args.cloned());
+            break;
+        }
+        if NATIVE_COMMANDS.contains(&arg.as_str()) {
+            native.push(arg.clone());
+            native.extend(args.cloned());
+            break;
+        }
+        if matches!(flag, "-c" | "--continue") {
+            clud.push(arg.clone());
+            if !joined
+                && args
+                    .peek()
+                    .is_some_and(|value| value.parse::<usize>().is_ok())
+            {
+                clud.extend(args.next().cloned());
+            }
+            continue;
+        }
+        if matches!(flag, "-r" | "--resume") {
+            let id = arg.split_once('=').map(|(_, id)| id).or_else(|| {
+                args.next_if(|next| !next.starts_with('-'))
+                    .map(String::as_str)
+            });
+            clud.push(format!("--resume={}", id.unwrap_or_default()));
+            continue;
+        }
+        if clud_value_flag(flag) {
+            clud.push(
+                arg.strip_prefix("-p=")
+                    .map_or_else(|| arg.clone(), |prompt| format!("--prompt={prompt}")),
+            );
+            if !joined {
+                clud.extend(args.next().cloned());
+            }
+            continue;
+        }
+        if matches!(
+            flag,
+            "--antigravity" | "--agy" | "--last" | "--dry-run" | "--safe" | "--unsafe"
+        ) {
+            clud.push(arg.clone());
+            continue;
+        }
+        if NATIVE_VALUE_FLAGS.contains(&flag) {
+            native.push(arg.clone());
+            if !joined {
+                native.extend(args.next().cloned());
+            }
+            continue;
+        }
+        if !matches!(flag, "--help" | "-h" | "--version")
+            && (SPLITTER_VALUE_FLAGS.contains(&flag)
+                || SPLITTER_SHORT_VALUE_FLAGS.contains(&flag)
+                || SPLITTER_BOOL_FLAGS.contains(&flag)
+                || SPLITTER_SHORT_BOOL_FLAGS.contains(&flag))
+        {
+            return Err(format!(
+                "clud option {flag} is unavailable with --antigravity"
+            ));
+        }
+        native.push(arg.clone());
+    }
+    Ok((clud, native))
+}
+
 pub fn run(args: &Args) -> i32 {
     if let Err(error) = validate_passthrough(args) {
         eprintln!("Antigravity CLI: {error}");
         return 2;
     }
+    let doctor = args.passthrough == ["doctor"];
     if args.dry_run {
+        let command = if doctor {
+            vec!["agy".into(), "--version".into()]
+        } else {
+            launch_argv(args, "agy", None)
+        };
         println!(
             "{}",
             serde_json::json!({
-                "command": launch_argv(args, "agy", None),
-                "select_history": args.continue_session,
+                "command": command,
+                "select_history": picks_history(args),
                 "history_index": args.continue_index,
             })
         );
         return 0;
     }
-    let Ok(executable) = which::which("agy") else {
-        eprintln!("Antigravity CLI (agy) is missing from PATH. Install it from https://antigravity.google/docs/getting-started?tab=cli");
-        return 127;
+    let executable = match installation::locate() {
+        Some(path) => path,
+        None if args.passthrough == ["install"] => match installation::install() {
+            Ok(path) => {
+                println!("Installed Antigravity CLI at {}", path.display());
+                return 0;
+            }
+            Err(error) => {
+                eprintln!("Antigravity CLI: {error}");
+                return 1;
+            }
+        },
+        None => {
+            eprintln!(
+                "Antigravity CLI (agy) was not found. Use `clud --antigravity install` or see {}.",
+                installation::INSTALL_DOCS
+            );
+            return 127;
+        }
     };
+    if doctor {
+        println!("Antigravity CLI at {}", executable.display());
+        return crate::backend_bootstrap::interactive_command_status(
+            CommandSpec::Argv(vec![
+                executable.to_string_lossy().into_owned(),
+                "--version".into(),
+            ]),
+            None,
+            None,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Antigravity CLI: {error}");
+            1
+        });
+    }
     match launch(args, &executable.to_string_lossy()) {
         Ok(code) => code,
         Err(error) => {
@@ -37,10 +219,35 @@ pub fn run(args: &Args) -> i32 {
 }
 
 fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
-    for native_arg in &args.passthrough {
-        let flag = native_arg
+    if args.safe || args.unsafe_mode {
+        return Err(
+            "clud --safe and --unsafe are unavailable for Antigravity; agy owns permissions",
+        );
+    }
+    if usize::from(args.continue_session)
+        + usize::from(args.resume.is_some())
+        + usize::from(args.last)
+        > 1
+    {
+        return Err("choose one of --continue, --resume, or --last");
+    }
+    let mut native_args = args.passthrough.iter();
+    while let Some(native_arg) = native_args.next() {
+        let (flag, joined) = native_arg
             .split_once('=')
-            .map_or(native_arg.as_str(), |(flag, _)| flag);
+            .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
+        if NATIVE_COMMANDS.contains(&native_arg.as_str()) {
+            if args.prompt.is_some()
+                || args.model.is_some()
+                || args.effort.is_some()
+                || args.continue_session
+                || args.resume.is_some()
+                || args.last
+            {
+                return Err("use Antigravity subcommand options after the subcommand name");
+            }
+            break;
+        }
         if args.prompt.is_some()
             && matches!(
                 flag,
@@ -51,20 +258,27 @@ fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
                 "-p sets the prompt and stream-json output; omit native prompt and output flags",
             );
         }
-        if args.continue_session
+        if (args.continue_session || args.resume.is_some() || args.last)
             && matches!(
                 flag,
                 "-c" | "--continue" | "-r" | "--resume" | "--conversation"
             )
         {
-            return Err("-c selects the conversation; omit native resume flags");
+            return Err("clud already selects the conversation; omit native resume flags");
+        }
+        if !joined && NATIVE_VALUE_FLAGS.contains(&flag) {
+            native_args.next();
         }
     }
     Ok(())
 }
 
+fn picks_history(args: &Args) -> bool {
+    args.continue_session || args.resume == Some(None)
+}
+
 fn launch(args: &Args, executable: &str) -> Result<i32, String> {
-    let selected = if args.continue_session {
+    let selected = if picks_history(args) {
         let Some(id) = select_conversation(executable, args.continue_index)? else {
             return Ok(0);
         };
@@ -76,18 +290,51 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, None)
 }
 
+#[derive(Default)]
+pub(crate) struct LaunchOptions<'a> {
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub conversation: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub last: bool,
+}
+
+impl LaunchOptions<'_> {
+    pub(crate) fn argv(&self, executable: &str) -> Vec<String> {
+        let mut argv = vec![executable.to_string()];
+        for (name, value) in [
+            ("--model", self.model),
+            ("--effort", self.effort),
+            ("--conversation", self.conversation),
+        ] {
+            if let Some(value) = value {
+                argv.extend([name.to_string(), value.to_string()]);
+            }
+        }
+        if self.last {
+            argv.push("--continue".into());
+        }
+        if let Some(prompt) = self.prompt {
+            argv.extend([
+                "--print".into(),
+                prompt.into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ]);
+        }
+        argv
+    }
+}
+
 fn launch_argv(args: &Args, executable: &str, conversation: Option<&str>) -> Vec<String> {
-    let mut argv = vec![executable.to_string()];
-    if let Some(model) = &args.model {
-        argv.extend(["--model".to_string(), model.clone()]);
+    let mut argv = LaunchOptions {
+        model: args.model.as_deref(),
+        effort: args.effort.as_deref(),
+        conversation: conversation.or_else(|| args.resume.as_ref()?.as_deref()),
+        prompt: args.prompt.as_deref(),
+        last: args.last,
     }
-    if let Some(conversation) = conversation {
-        argv.extend(["--conversation".to_string(), conversation.to_string()]);
-    }
-    if let Some(prompt) = &args.prompt {
-        argv.extend(["--print".to_string(), prompt.clone()]);
-        argv.extend(["--output-format".to_string(), "stream-json".to_string()]);
-    }
+    .argv(executable);
     argv.extend_from_slice(&args.passthrough);
     argv
 }
@@ -99,6 +346,31 @@ fn select_conversation(executable: &str, index: Option<usize>) -> Result<Option<
             "history selection needs a terminal; use -c N for a non-interactive selection".into(),
         );
     }
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let rows = history::list(executable, &cwd).or_else(|acp_error| {
+        legacy_history(executable).map_err(|legacy_error| format!("{acp_error}; {legacy_error}"))
+    })?;
+    if rows.is_empty() {
+        return Err("no saved conversations found".into());
+    }
+    let index = match index {
+        Some(index) => index,
+        None => match prompt_history(&input, &rows).map_err(|error| error.to_string())? {
+            Some(index) => index,
+            None => return Ok(None),
+        },
+    };
+    rows.get(index)
+        .map(|(id, _)| Some(id.clone()))
+        .ok_or_else(|| {
+            format!(
+                "history choice {index} is out of range (0–{})",
+                rows.len() - 1
+            )
+        })
+}
+
+fn legacy_history(executable: &str) -> Result<Vec<(String, String)>, String> {
     let argv = [
         executable,
         "conversations",
@@ -123,25 +395,10 @@ fn select_conversation(executable: &str, index: Option<usize>) -> Result<Option<
         ));
     }
     let listing = String::from_utf8_lossy(&output.stdout);
-    let rows = history_rows(&listing);
-    if rows.is_empty() {
-        return Err("no saved conversations found".into());
-    }
-    let index = match index {
-        Some(index) => index,
-        None => match prompt_history(&input, &rows).map_err(|error| error.to_string())? {
-            Some(index) => index,
-            None => return Ok(None),
-        },
-    };
-    rows.get(index)
-        .map(|(id, _)| Some((*id).to_string()))
-        .ok_or_else(|| {
-            format!(
-                "history choice {index} is out of range (0–{})",
-                rows.len() - 1
-            )
-        })
+    Ok(history_rows(&listing)
+        .into_iter()
+        .map(|(id, detail)| (id.to_string(), detail.to_string()))
+        .collect())
 }
 
 fn history_rows(listing: &str) -> Vec<(&str, &str)> {
@@ -168,7 +425,7 @@ fn is_conversation_id(id: &str) -> bool {
         })
 }
 
-fn prompt_history(input: &io::Stdin, rows: &[(&str, &str)]) -> io::Result<Option<usize>> {
+fn prompt_history(input: &io::Stdin, rows: &[(String, String)]) -> io::Result<Option<usize>> {
     let mut menu = io::stderr().lock();
     writeln!(menu, "Recent Antigravity conversations (newest first)")?;
     for (index, (id, detail)) in rows.iter().enumerate() {
@@ -192,6 +449,124 @@ fn prompt_history(input: &io::Stdin, rows: &[(&str, &str)]) -> io::Result<Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(argv: &[&str]) -> Args {
+        Args::parse_from_raw(argv.iter().map(|arg| (*arg).to_string()).collect())
+    }
+
+    #[test]
+    fn agy_alias_uses_the_same_history_and_direct_native_options() {
+        let invocation = |flag| parse(&["clud", flag, "-c", "0", "-p", "hello", "--mode", "plan"]);
+        let canonical = invocation("--antigravity");
+        let alias = invocation("--agy");
+        assert!(alias.antigravity);
+        assert!(picks_history(&alias));
+        assert_eq!(alias.continue_index, Some(0));
+        assert!(validate_passthrough(&alias).is_ok());
+        assert_eq!(
+            launch_argv(&alias, "agy", Some("selected")),
+            launch_argv(&canonical, "agy", Some("selected"))
+        );
+    }
+
+    #[test]
+    fn direct_options_preserve_native_values_and_normalize_shared_options() {
+        let args = parse(&[
+            "clud",
+            "--model",
+            "models",
+            "--antigravity",
+            "--mode",
+            "plan",
+            "--add-dir",
+            "--safe",
+            "--add-dir=doctor",
+            "--effort",
+            "high",
+            "--resume",
+            "status",
+            "-p",
+            "update",
+            "--print-timeout=10s",
+        ]);
+        assert!(validate_passthrough(&args).is_ok());
+        assert_eq!(
+            launch_argv(&args, "agy", None),
+            [
+                "agy",
+                "--model",
+                "models",
+                "--effort",
+                "high",
+                "--conversation",
+                "status",
+                "--print",
+                "update",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "plan",
+                "--add-dir",
+                "--safe",
+                "--add-dir=doctor",
+                "--print-timeout=10s"
+            ]
+        );
+    }
+
+    #[test]
+    fn native_commands_keep_their_argv() {
+        let args = parse(&[
+            "clud",
+            "--antigravity",
+            "--dry-run",
+            "acp",
+            "--help",
+            "--mode",
+            "plan",
+        ]);
+        assert!(validate_passthrough(&args).is_ok());
+        assert_eq!(
+            launch_argv(&args, "agy", None),
+            ["agy", "acp", "--help", "--mode", "plan"]
+        );
+    }
+
+    #[test]
+    fn normalizes_resume_forms_and_rejects_clashing_history_or_policy() {
+        assert!(picks_history(&parse(&[
+            "clud",
+            "--resume",
+            "--antigravity"
+        ])));
+        let last = parse(&["clud", "--antigravity", "--last"]);
+        assert_eq!(launch_argv(&last, "agy", None), ["agy", "--continue"]);
+        for tail in [
+            &["--safe", "--sandbox"][..],
+            &["--unsafe"][..],
+            &["--last", "--conversation", "id"][..],
+            &["-c", "0", "--resume=id"][..],
+        ] {
+            let argv: Vec<_> = ["clud", "--antigravity"]
+                .into_iter()
+                .chain(tail.iter().copied())
+                .collect();
+            assert!(validate_passthrough(&parse(&argv)).is_err(), "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn selector_values_do_not_change_the_backend() {
+        for argv in [
+            &["clud", "-p", "--antigravity"][..],
+            &["clud", "-p", "--agy"][..],
+            &["clud", "tool", "run", "--antigravity"][..],
+            &["clud", "--", "--antigravity"][..],
+        ] {
+            let raw: Vec<_> = argv.iter().map(|x| (*x).to_string()).collect();
+            assert_eq!(partition_args(&raw), Ok((raw, Vec::new())));
+        }
+    }
 
     #[test]
     fn history_ignores_headers_and_shows_newest_first() {

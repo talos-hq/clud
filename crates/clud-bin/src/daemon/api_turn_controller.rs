@@ -21,7 +21,7 @@ use crate::win_creation_flags::invisible_helper_creationflags;
 use super::api_sessions::{
     ApiSessionBackend, ApiSessionStore, ApiSessionStoreError, ApiTurnRecord, ApiTurnState,
 };
-use super::headless_adapter::{parse_backend_event, BackendEvent};
+use super::headless_adapter::{parse_backend_event, BackendEvent, ManagedTurnPlan};
 use super::paths::api_turn_log_path;
 use super::types::unix_millis_now;
 
@@ -136,6 +136,7 @@ pub fn launch_captured_turn_with_client_env(
     plan: LaunchPlan,
     client_env: &[(String, String)],
 ) -> Result<Arc<NativeProcess>, ApiTurnLaunchError> {
+    let plan = ManagedTurnPlan::from_launch(plan).map_err(ApiTurnLaunchError::InvalidPlan)?;
     let session = store.get(session_id)?;
     let plan_cwd = plan.cwd.as_ref().map(Path::new).ok_or_else(|| {
         ApiTurnLaunchError::InvalidPlan("headless turn plan omitted cwd".to_string())
@@ -145,10 +146,7 @@ pub fn launch_captured_turn_with_client_env(
             "headless turn plan cwd differs from persisted API session cwd".to_string(),
         ));
     }
-    let backend = match session.backend {
-        ApiSessionBackend::Claude => crate::backend::Backend::Claude,
-        ApiSessionBackend::Codex => crate::backend::Backend::Codex,
-    };
+    let backend = session.backend;
     if plan.backend != backend {
         return Err(ApiTurnLaunchError::InvalidPlan(
             "headless turn backend differs from logical session backend".to_string(),
@@ -169,10 +167,10 @@ pub fn launch_captured_turn_with_client_env(
 ///
 /// Forwards no client environment: [`launch_claimed_turn_with_client_env`]
 /// with an empty slice, i.e. the pre-#1209 daemon-env behaviour.
-pub fn launch_claimed_turn(
+pub(super) fn launch_claimed_turn(
     store: ApiSessionStore,
     session_id: &str,
-    plan: LaunchPlan,
+    plan: ManagedTurnPlan,
     turn: ApiTurnRecord,
 ) -> Result<Arc<NativeProcess>, ApiTurnLaunchError> {
     launch_claimed_turn_with_client_env(store, session_id, plan, turn, &[])
@@ -184,10 +182,10 @@ pub fn launch_claimed_turn(
 /// live wiring waits on #933 adding an env to the durable API session
 /// record, since that record is the only place a client env could come
 /// from once the HTTP request that created it has returned.
-pub fn launch_claimed_turn_with_client_env(
+pub(super) fn launch_claimed_turn_with_client_env(
     store: ApiSessionStore,
     session_id: &str,
-    plan: LaunchPlan,
+    plan: ManagedTurnPlan,
     turn: ApiTurnRecord,
     client_env: &[(String, String)],
 ) -> Result<Arc<NativeProcess>, ApiTurnLaunchError> {
@@ -200,10 +198,7 @@ pub fn launch_claimed_turn_with_client_env(
             "headless turn plan cwd differs from persisted API session cwd".to_string(),
         ));
     }
-    let backend = match session.backend {
-        ApiSessionBackend::Claude => crate::backend::Backend::Claude,
-        ApiSessionBackend::Codex => crate::backend::Backend::Codex,
-    };
+    let backend = session.backend;
     if plan.backend != backend {
         return Err(ApiTurnLaunchError::InvalidPlan(
             "headless turn backend differs from logical session backend".to_string(),
@@ -214,13 +209,17 @@ pub fn launch_claimed_turn_with_client_env(
             "claimed API turn is no longer current".to_string(),
         ));
     }
-    let process = Arc::new(NativeProcess::new(turn_process_config(
+    let mut config = turn_process_config(
         plan.command,
         session.cwd.clone(),
         client_env,
         session_id,
         plan.unsafe_mode,
-    )));
+    );
+    if backend == ApiSessionBackend::Antigravity {
+        config.stderr_mode = StderrMode::Pipe;
+    }
+    let process = Arc::new(NativeProcess::new(config));
     if let Err(error) = process.start() {
         let _ = store.finish_turn(
             session_id,
@@ -258,18 +257,18 @@ pub fn launch_claimed_turn_with_client_env(
     let wait_turn = turn.id;
     thread::spawn(move || {
         let code = wait_process.wait(None).unwrap_or(1);
-        let _ = drain_handle.join();
-        let state = if code == 0 {
-            ApiTurnState::Completed
-        } else {
-            ApiTurnState::Failed
+        let result = drain_handle.join().ok().flatten();
+        let (state, reason) = match (code, backend, result) {
+            (0, ApiSessionBackend::Antigravity, None) => {
+                (ApiTurnState::Failed, "missing_result".into())
+            }
+            (0, ApiSessionBackend::Antigravity, Some(true)) => {
+                (ApiTurnState::Failed, "backend_result_error".into())
+            }
+            (0, _, _) => (ApiTurnState::Completed, "exit_0".into()),
+            (code, _, _) => (ApiTurnState::Failed, format!("exit_{code}")),
         };
-        let _ = wait_store.finish_turn(
-            &wait_session,
-            &wait_turn,
-            state,
-            Some(format!("exit_{code}")),
-        );
+        let _ = wait_store.finish_turn(&wait_session, &wait_turn, state, Some(reason));
     });
     Ok(process)
 }
@@ -279,19 +278,28 @@ fn drain_jsonl(
     store: ApiSessionStore,
     session_id: String,
     turn_id: String,
-    backend: crate::backend::Backend,
+    backend: ApiSessionBackend,
     log_path: std::path::PathBuf,
-) {
+) -> Option<bool> {
+    let mut result = None;
+    let mut observe = |event: running_process::StreamEvent| {
+        let provider_output = backend != ApiSessionBackend::Antigravity
+            || event.stream == running_process::StreamKind::Stdout;
+        if let Some(failed) = observe_line(
+            &store,
+            &session_id,
+            &turn_id,
+            backend,
+            &event.line,
+            &log_path,
+            provider_output,
+        ) {
+            result = Some(failed);
+        }
+    };
     loop {
         match process.read_combined(Some(Duration::from_millis(100))) {
-            ReadStatus::Line(event) => observe_line(
-                &store,
-                &session_id,
-                &turn_id,
-                backend,
-                &event.line,
-                &log_path,
-            ),
+            ReadStatus::Line(event) => observe(event),
             ReadStatus::Timeout => {
                 if process.returncode().is_some() {
                     break;
@@ -304,29 +312,31 @@ fn drain_jsonl(
     // after the exit code on a loaded machine. `wait` runs running-process's
     // bounded capture drain, so the queue is complete once it returns (#2159).
     let _ = process.wait(None);
-    for event in process.drain_combined() {
-        observe_line(
-            &store,
-            &session_id,
-            &turn_id,
-            backend,
-            &event.line,
-            &log_path,
-        );
-    }
+    process.drain_combined().into_iter().for_each(observe);
+    result
 }
 
 fn observe_line(
     store: &ApiSessionStore,
     session_id: &str,
     turn_id: &str,
-    backend: crate::backend::Backend,
+    backend: ApiSessionBackend,
     bytes: &[u8],
     log_path: &Path,
-) {
+    provider_output: bool,
+) -> Option<bool> {
     append_raw_line(log_path, bytes);
     let line = String::from_utf8_lossy(bytes).to_string();
     let raw = truncate(&line);
+    if !provider_output {
+        let _ = store.append_event(
+            session_id,
+            Some(turn_id.to_string()),
+            "backend_diagnostic".to_string(),
+            json!({"line": raw}),
+        );
+        return None;
+    }
     let _ = store.append_event(
         session_id,
         Some(turn_id.to_string()),
@@ -335,13 +345,7 @@ fn observe_line(
     );
     match parse_backend_event(backend, &line) {
         BackendEvent::ProviderSessionId(id) => {
-            let _ = store.set_provider_session_id(session_id, id.clone());
-            let _ = store.append_event(
-                session_id,
-                Some(turn_id.to_string()),
-                "provider_identity".to_string(),
-                json!({"provider_session_id": id}),
-            );
+            observe_identity(store, session_id, turn_id, &id);
         }
         BackendEvent::Opaque(value) => {
             let _ = store.append_event(
@@ -351,6 +355,22 @@ fn observe_line(
                 bounded_value(value),
             );
         }
+        BackendEvent::AntigravityResult {
+            id,
+            payload,
+            failed,
+        } => {
+            if let Some(id) = id {
+                observe_identity(store, session_id, turn_id, &id);
+            }
+            let _ = store.append_event(
+                session_id,
+                Some(turn_id.to_string()),
+                "backend_result".to_string(),
+                bounded_antigravity_result(payload),
+            );
+            return Some(failed);
+        }
         BackendEvent::Malformed { line, error } => {
             let _ = store.append_event(
                 session_id,
@@ -359,6 +379,21 @@ fn observe_line(
                 json!({"line": truncate(&line), "error": error}),
             );
         }
+    }
+    None
+}
+
+fn observe_identity(store: &ApiSessionStore, session_id: &str, turn_id: &str, id: &str) {
+    if matches!(
+        store.observe_provider_session_id(session_id, turn_id, id),
+        Ok(true)
+    ) {
+        let _ = store.append_event(
+            session_id,
+            Some(turn_id.to_string()),
+            "provider_identity".to_string(),
+            json!({"provider_session_id": id}),
+        );
     }
 }
 
@@ -387,6 +422,29 @@ fn bounded_value(value: Value) -> Value {
     } else {
         json!({"truncated": true})
     }
+}
+
+fn bounded_antigravity_result(value: Value) -> Value {
+    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= EVENT_LINE_MAX_BYTES) {
+        return value;
+    }
+    let text = |key: &str, limit: usize| {
+        value[key]
+            .as_str()
+            .map(|text| text.chars().take(limit).collect::<String>())
+    };
+    let usage = &value["usage"];
+    let usage = serde_json::to_vec(usage)
+        .is_ok_and(|bytes| bytes.len() <= 1024)
+        .then_some(usage);
+    json!({
+        "conversation_id": text("conversation_id", 64),
+        "status": text("status", 32),
+        "response": text("response", 700),
+        "error": text("error", 200),
+        "usage": usage,
+        "truncated": true,
+    })
 }
 
 #[cfg(test)]
@@ -423,34 +481,38 @@ mod tests {
             &store,
             &id,
             &turn.id,
-            crate::backend::Backend::Claude,
+            ApiSessionBackend::Claude,
             br#"{"type":"system","subtype":"init","session_id":"provider-a"}"#,
             &log,
+            true,
         );
         observe_line(
             &store,
             &id,
             &turn.id,
-            crate::backend::Backend::Claude,
+            ApiSessionBackend::Claude,
             br#"{"type":"future"}"#,
             &log,
+            true,
         );
         observe_line(
             &store,
             &id,
             &turn.id,
-            crate::backend::Backend::Claude,
+            ApiSessionBackend::Claude,
             b"not json",
             &log,
+            true,
         );
         for _ in 0..600 {
             observe_line(
                 &store,
                 &id,
                 &turn.id,
-                crate::backend::Backend::Claude,
+                ApiSessionBackend::Claude,
                 br#"{"type":"progress"}"#,
                 &log,
+                true,
             );
         }
         let record = store.get(&id).unwrap();
@@ -471,13 +533,96 @@ mod tests {
             &store,
             &id,
             &turn.id,
-            crate::backend::Backend::Codex,
+            ApiSessionBackend::Codex,
             br#"{"type":"thread.started","thread_id":"thread-a"}"#,
             &log,
+            true,
         );
         let record = store.get(&id).unwrap();
         assert_eq!(record.provider_session_id.as_deref(), Some("thread-a"));
         assert_eq!(record.current_turn_id.as_deref(), Some(turn.id.as_str()));
+    }
+
+    #[test]
+    fn antigravity_keeps_result_usage_and_treats_stderr_as_diagnostic() {
+        let (temp, store, id) = store();
+        let turn = store.begin_turn(&id, "turn-agy".into()).unwrap();
+        let log = api_turn_log_path(temp.path(), &id, turn.generation);
+        let result = br#"{"event":"result","result":{"conversation_id":"google-id","status":"ERROR","error":"denied","usage":{"total_tokens":12}}}"#;
+        assert_eq!(
+            observe_line(
+                &store,
+                &id,
+                &turn.id,
+                ApiSessionBackend::Antigravity,
+                result,
+                &log,
+                false
+            ),
+            None
+        );
+        assert!(store.get(&id).unwrap().provider_session_id.is_none());
+        assert_eq!(
+            observe_line(
+                &store,
+                &id,
+                &turn.id,
+                ApiSessionBackend::Antigravity,
+                result,
+                &log,
+                true
+            ),
+            Some(true)
+        );
+        let record = store.get(&id).unwrap();
+        assert_eq!(record.provider_session_id.as_deref(), Some("google-id"));
+        let result = record
+            .events
+            .iter()
+            .find(|event| event.kind == "backend_result")
+            .unwrap();
+        assert_eq!(result.data["error"], "denied");
+        assert_eq!(result.data["usage"]["total_tokens"], 12);
+    }
+
+    #[test]
+    fn late_antigravity_results_cannot_replace_the_current_identity() {
+        let (_temp, store, id) = store();
+        let previous = store.begin_turn(&id, "previous".into()).unwrap();
+        store
+            .finish_turn(&id, &previous.id, ApiTurnState::Interrupted, None)
+            .unwrap();
+        let current = store.begin_turn(&id, "current".into()).unwrap();
+        observe_identity(&store, &id, &current.id, "current-google-id");
+        observe_identity(&store, &id, &previous.id, "stale-google-id");
+        let record = store.get(&id).unwrap();
+        assert_eq!(
+            record.provider_session_id.as_deref(),
+            Some("current-google-id")
+        );
+        assert_eq!(
+            record
+                .events
+                .iter()
+                .filter(|event| event.kind == "provider_identity")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn oversized_antigravity_answers_keep_usage_and_error_evidence() {
+        let result = bounded_antigravity_result(json!({
+            "conversation_id": "google-id",
+            "status": "ERROR",
+            "response": "long".repeat(EVENT_LINE_MAX_BYTES),
+            "error": "provider error",
+            "usage": {"total_tokens": 12},
+        }));
+        assert_eq!(result["usage"]["total_tokens"], 12);
+        assert_eq!(result["error"], "provider error");
+        assert_eq!(result["truncated"], true);
+        assert!(serde_json::to_vec(&result).unwrap().len() <= EVENT_LINE_MAX_BYTES);
     }
 
     #[test]
@@ -491,9 +636,10 @@ mod tests {
             &store,
             &id,
             &turn.id,
-            crate::backend::Backend::Claude,
+            ApiSessionBackend::Claude,
             br#"{"type":"future"}"#,
             &log,
+            true,
         );
         assert!(log.with_extension("jsonl.1").exists());
         assert_eq!(fs::read_to_string(&log).unwrap(), "{\"type\":\"future\"}\n");

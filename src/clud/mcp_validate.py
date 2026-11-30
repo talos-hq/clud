@@ -21,7 +21,7 @@ import shutil
 #: Claude Code rejects a ``/goal`` condition longer than this (#2372, #2522).
 GOAL_CONDITION_LIMIT = 4000
 
-BACKENDS = ("claude", "codex")
+BACKENDS = ("claude", "codex", "antigravity")
 
 #: Model families whose dotted or spaced spellings the harness rejects.
 _FAMILY_TYPO = re.compile(
@@ -63,8 +63,8 @@ def check_backend(backend: str, tool: str) -> ToolError | None:
         return None
     return ToolError(
         "invalid_backend",
-        f"unknown backend '{backend}' (expected 'claude' or 'codex')",
-        f'Call {tool} again with backend="claude" or backend="codex".',
+        f"unknown backend '{backend}' (expected claude, codex, or antigravity)",
+        f'Call {tool} again with backend="claude", backend="codex", or backend="antigravity".',
         list(BACKENDS),
     )
 

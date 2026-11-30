@@ -16,9 +16,9 @@ use super::api_session_lifecycle::{ApiSessionLifecycle, LifecycleError, Lifecycl
 use super::api_sessions::{
     ApiSessionRecord, ApiSessionState, ApiSessionStore, ApiSessionStoreError,
 };
+use super::headless_adapter::ManagedTurnPlan;
 use super::types::unix_millis_now;
 use crate::backend::HarnessSelection;
-use crate::command::LaunchPlan;
 
 /// Upper bound on how long the end-of-turn drain waits for the controller
 /// to seal the turn whose process just exited.
@@ -481,7 +481,7 @@ pub(super) fn next_queued(record: &ApiSessionRecord) -> Option<&ApiInjectionReco
 }
 
 /// Builds the resume (or first) turn plan for a message.
-pub type PlanBuilder = fn(&ApiSessionRecord, String) -> Result<LaunchPlan, String>;
+pub type PlanBuilder = fn(&ApiSessionRecord, String) -> Result<ManagedTurnPlan, String>;
 
 impl ApiSessionLifecycle {
     /// Accept an injection: record it, then deliver now (idle session or
@@ -563,20 +563,22 @@ impl ApiSessionLifecycle {
         let Some(entry) = store.claim_injection(session_id, entry.seq)? else {
             return Ok(current_entry(&store.get(session_id)?, entry.seq));
         };
-        let record = store.get(session_id)?;
-        let plan = match build(&record, entry.message.clone()) {
-            Ok(plan) => plan,
-            Err(error) => return store.settle_injection(session_id, entry.seq, Err(error)),
-        };
         let key = format!("inject-{}", entry.seq);
         let fingerprint = format!("inject:v1:{}:{}", entry.seq, entry.client_msg_id);
-        let settled = match self.submit(session_id, plan, Some(key), fingerprint, replace) {
+        let settled = match self.submit_managed(
+            session_id,
+            |record| build(record, entry.message.clone()).map_err(LifecycleError::Launch),
+            Some(key),
+            fingerprint,
+            replace,
+        ) {
             Ok(LifecycleReply::Started { turn_id, .. } | LifecycleReply::Replayed { turn_id }) => {
                 Ok(turn_id)
             }
             // Someone else's turn is running; its drain delivers this one.
             Ok(_) => return store.release_claim(session_id, entry.seq),
             Err(LifecycleError::Terminated) => Err("session terminated".to_string()),
+            Err(LifecycleError::Launch(error)) => Err(error),
             Err(error) => Err(format!("{error:?}")),
         };
         store.settle_injection(session_id, entry.seq, settled)
@@ -672,7 +674,7 @@ pub(super) fn handle_http(
             request,
             422,
             "harness_not_supported",
-            &format!("harness '{harness}' cannot take injected turns; supported: claude, codex"),
+            &format!("harness '{harness}' cannot take injected turns; supported: claude, codex, antigravity"),
         ),
         Err(InjectError::Conflict) => reply(
             request,
@@ -737,7 +739,7 @@ mod tests {
         }
     }
 
-    fn no_plan(_: &ApiSessionRecord, _: String) -> Result<LaunchPlan, String> {
+    fn no_plan(_: &ApiSessionRecord, _: String) -> Result<ManagedTurnPlan, String> {
         Err("no plan in unit tests".to_string())
     }
 
@@ -1020,7 +1022,7 @@ mod tests {
         assert_eq!(next_queued(&stored).unwrap().client_msg_id, "n-1");
     }
 
-    fn must_not_build(_: &ApiSessionRecord, message: String) -> Result<LaunchPlan, String> {
+    fn must_not_build(_: &ApiSessionRecord, message: String) -> Result<ManagedTurnPlan, String> {
         panic!("a superseded directive reached plan building: {message}");
     }
 

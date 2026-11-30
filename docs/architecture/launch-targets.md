@@ -22,16 +22,35 @@ launch maps to `dsh web`; a prompt-bearing launch maps to
 OpenCode selection, provider configuration and acceptance tests are specified
 in [opencode.md](opencode.md).
 
-`clud --antigravity` opens Google's installed `agy` executable in the current
-terminal. Antigravity owns Google sign-in, workspace trust, settings, and
+`clud --antigravity` and its alias `clud --agy` open Google's installed `agy`
+executable in the current terminal. Antigravity owns Google sign-in, workspace trust, settings, and
 permissions for this standalone launch. `-c` opens a numbered picker for
-Antigravity's saved conversations, with the newest first. Use `-c N` to
+Antigravity's saved conversations for the workspace, with the newest first.
+clud reads structured history over ACP and falls back to the native listing
+for older installations. Use `-c N` to
 select a zero-based history entry directly. `-p PROMPT` streams Antigravity
 conversation events as newline-delimited JSON on stdout. Combine `-c`
 and `-p` to send a turn to a saved conversation. The picker writes to stderr.
-Use `--model` to select a model. Pass other native flags after `--`, for
-example `clud --antigravity -- --version`. Managed clud sessions use the
-provider and harness resolution described below.
+Use `--resume ID` to address a saved conversation by ID and `--last` to
+continue the newest conversation in the workspace. Use `--model` and
+`--effort` to configure the turn. Antigravity flags and commands are accepted
+directly, including `clud --antigravity --mode plan -p "Review this change"`
+and `clud --antigravity conversations list --limit 10`. The legacy `--`
+separator also works. clud rejects `--safe` and `--unsafe` for this launch
+path. Antigravity's own permissions and sandbox settings apply.
+
+Use `clud --antigravity doctor` to print the discovered executable and its
+version. clud searches `PATH` and Google's standard per-user install location.
+If `agy` is missing, `clud --antigravity install` runs Google's installer after
+verifying the reviewed script's checksum. Google handles sign-in when you open
+the CLI.
+
+The daemon API and MCP `session_start` accept `backend="antigravity"` for
+managed headless sessions. clud stores the native conversation ID and uses it
+for subsequent turns on the same clud session. The event stream retains
+Google's final response, status, and token usage. Native diagnostics are
+kept separate from protocol events. A missing final result or a Google error
+marks the turn failed, including when `agy` exits with code zero.
 
 ## Resolution
 

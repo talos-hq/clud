@@ -81,8 +81,8 @@ pub struct Args {
     #[arg(long = "codex", conflicts_with_all = ["claude", "deepseek", "kimi", "openrouter"])]
     pub codex: bool,
 
-    /// Open Google's Antigravity CLI with its native sign-in and terminal UI.
-    #[arg(long, conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "harness", "unified", "mode"])]
+    /// Use Google's Antigravity CLI with native sign-in and direct agy options.
+    #[arg(long, visible_alias = "agy", conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "harness", "unified", "mode"])]
     pub antigravity: bool,
 
     /// Use DeepSeek's Anthropic-compatible API through the Claude harness.
@@ -2499,7 +2499,13 @@ impl Args {
     }
 
     fn parse_from_raw_on_parser_stack(raw: Vec<String>) -> Self {
-        let (normalized, continue_index) = extract_continue_index(&raw);
+        let (clud_argv, native_argv) = match crate::antigravity_cli::partition_args(&raw) {
+            Ok(parts) => parts,
+            Err(message) => parser_command()
+                .error(clap::error::ErrorKind::UnknownArgument, message)
+                .exit(),
+        };
+        let (normalized, continue_index) = extract_continue_index(&clud_argv);
         let normalized = normalize_bare_resume_before_subcommand(&normalized);
         let normalized = split_unicode_space_glued_flags(&normalized);
         let normalized = normalize_known_option_dashes(&normalized);
@@ -2537,6 +2543,7 @@ impl Args {
             args.resume = Some(None);
         }
         args.passthrough.extend(unknown);
+        args.passthrough.extend(native_argv);
         if continue_index.is_some() {
             args.continue_session = true;
             args.continue_index = continue_index;
@@ -2815,6 +2822,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--claude",
     "--codex",
     "--antigravity",
+    "--agy",
     "--deepseek",
     "--kimi",
     "--openrouter",

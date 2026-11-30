@@ -35,6 +35,17 @@ pub const MAX_EVENT_DATA_BYTES: usize = 32 * 1024;
 pub enum ApiSessionBackend {
     Claude,
     Codex,
+    Antigravity,
+}
+
+impl ApiSessionBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +251,20 @@ pub struct ApiSessionStore {
     state_dir: PathBuf,
     event_limit: usize,
     idempotency_limit: usize,
+}
+
+impl ApiSessionRecord {
+    pub(super) fn needs_provider_identity(&self) -> bool {
+        self.generation > 0
+            && self
+                .provider_session_id
+                .as_deref()
+                .is_none_or(str::is_empty)
+            && !(self.backend == ApiSessionBackend::Antigravity
+                && self.turns.last().is_some_and(|turn| {
+                    matches!(turn.state, ApiTurnState::Failed | ApiTurnState::Interrupted)
+                }))
+    }
 }
 
 impl ApiSessionStore {
@@ -449,6 +474,23 @@ impl ApiSessionStore {
         self.mutate(session_id, |record| {
             record.provider_session_id = Some(provider_session_id);
             Ok(record.clone())
+        })
+    }
+
+    pub(super) fn observe_provider_session_id(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        provider_session_id: &str,
+    ) -> Result<bool, ApiSessionStoreError> {
+        self.mutate(session_id, |record| {
+            if record.current_turn_id.as_deref() != Some(turn_id)
+                || record.provider_session_id.as_deref() == Some(provider_session_id)
+            {
+                return Ok(false);
+            }
+            record.provider_session_id = Some(provider_session_id.to_string());
+            Ok(true)
         })
     }
 

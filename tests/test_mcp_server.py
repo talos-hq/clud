@@ -105,6 +105,24 @@ def test_resolve_cwd_expands_and_absolutizes(bridge, monkeypatch, tmp_path: Path
     assert bridge._resolve_cwd(str(tmp_path), "") == str(tmp_path)
 
 
+def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bridge) -> None:
+    assert bridge._build_argv("hi", "antigravity", "gemini", "--mode plan")[1:] == [
+        "-p",
+        "hi",
+        "--antigravity",
+        "--model",
+        "gemini",
+        "--mode",
+        "plan",
+    ]
+    result = {"response": "hello", "status": "SUCCESS", "usage": {"total_tokens": 12}}
+    events = [
+        {"kind": "raw_jsonl", "data": {"line": json.dumps({"event": "result", "result": result})}},
+        {"kind": "backend_result", "data": result},
+    ]
+    assert bridge._extract_text(events) == "hello"
+
+
 def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
     events = [
         {"kind": "raw_jsonl", "data": {"line": json.dumps({"type": "result", "result": "done"})}},
