@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import tomllib
 
-from ci import process, symbols
+from ci import build_ids, process, symbols
 from ci.symbols import ElfTools
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,20 +47,20 @@ def test_split_runs_keep_debug_then_strip_then_debuglink(
     debug = symbols.split_elf_debug(binary, ElfTools(objcopy="objcopy", strip="strip"))
     assert debug == tmp_path / "clud.debug"
     assert calls[0] == ["objcopy", "--only-keep-debug", str(binary), str(debug)]
-    assert calls[1] == ["strip", "--strip-debug", str(binary)]
+    assert calls[1] == ["strip", "--strip-unneeded", str(binary)]
     assert calls[2][0] == "objcopy"
     assert f"--add-gnu-debuglink={debug}" in calls[2]
     assert calls[2][-1] == str(binary)
 
 
-def test_split_falls_back_to_objcopy_strip_debug(
+def test_split_falls_back_to_objcopy_strip_unneeded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[list[str]] = []
     monkeypatch.setattr(symbols, "_run", calls.append)
     binary = tmp_path / "clud"
     symbols.split_elf_debug(binary, ElfTools(objcopy="llvm-objcopy", strip=None))
-    assert calls[1] == ["llvm-objcopy", "--strip-debug", str(binary)]
+    assert calls[1] == ["llvm-objcopy", "--strip-unneeded", str(binary)]
 
 
 def _sections(path: Path) -> str:
@@ -78,7 +78,9 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
     source = tmp_path / "main.c"
     source.write_text("int main(void) { return 0; }\n")
     built = tmp_path / "built"
-    process.run(["cc", "-g", "-o", str(built), str(source)], check=True)
+    process.run(["cc", "-g", "-Wl,--build-id=sha1", "-o", str(built), str(source)], check=True)
+    build_id = build_ids.read_gnu_build_id(built.read_bytes())
+    assert build_id is not None
     assert ".debug_info" in _sections(built)
 
     wheel = tmp_path / "clud-1.0-py3-none-linux_x86_64.whl"
@@ -95,6 +97,8 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
     )
     assert staged == out / "clud-x86_64-unknown-linux-gnu.debug"
     assert ".debug_info" in _sections(staged)
+    assert ".symtab" in _sections(staged)
+    assert build_ids.read_gnu_build_id(staged.read_bytes()) == build_id
 
     with zipfile.ZipFile(wheel) as archive:
         for name in ("clud", "clud-shim"):
@@ -103,6 +107,10 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
             sections = _sections(shipped)
             assert ".debug_" not in sections, name
             assert (".gnu_debuglink" in sections) == (name == "clud"), name
+            if name == "clud":
+                assert ".symtab" not in sections
+                assert ".dynsym" in sections
+                assert build_ids.read_gnu_build_id(shipped.read_bytes()) == build_id
             assert (archive.getinfo(f"clud-1.0.data/scripts/{name}").external_attr >> 16) & 0o111
 
 
