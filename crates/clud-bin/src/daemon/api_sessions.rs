@@ -253,6 +253,20 @@ pub struct ApiSessionStore {
     idempotency_limit: usize,
 }
 
+impl ApiSessionRecord {
+    pub(super) fn needs_provider_identity(&self) -> bool {
+        self.generation > 0
+            && self
+                .provider_session_id
+                .as_deref()
+                .is_none_or(str::is_empty)
+            && !(self.backend == ApiSessionBackend::Antigravity
+                && self.turns.last().is_some_and(|turn| {
+                    matches!(turn.state, ApiTurnState::Failed | ApiTurnState::Interrupted)
+                }))
+    }
+}
+
 impl ApiSessionStore {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {

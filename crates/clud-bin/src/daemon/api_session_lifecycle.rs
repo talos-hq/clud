@@ -89,7 +89,7 @@ impl ApiSessionLifecycle {
         replace: bool,
     ) -> Result<LifecycleReply, LifecycleError> {
         let plan = ManagedTurnPlan::from_launch(plan).map_err(LifecycleError::Launch)?;
-        self.submit_managed(session_id, plan, key, fingerprint, replace)
+        self.submit_managed(session_id, |_| Ok(plan), key, fingerprint, replace)
     }
 
     #[expect(
@@ -99,7 +99,9 @@ impl ApiSessionLifecycle {
     pub(super) fn submit_managed(
         &self,
         session_id: &str,
-        plan: ManagedTurnPlan,
+        build: impl FnOnce(
+            &super::api_sessions::ApiSessionRecord,
+        ) -> Result<ManagedTurnPlan, LifecycleError>,
         key: Option<String>,
         fingerprint: String,
         replace: bool,
@@ -160,9 +162,16 @@ impl ApiSessionLifecycle {
         ) {
             return Ok(LifecycleReply::SessionBusy);
         }
-        if session.generation > 0 && session.provider_session_id.is_none() {
+        // Re-read after stopping a previous turn. The drain can publish its
+        // native identity while the lifecycle waits for the child to exit.
+        let session = self
+            .store
+            .get(session_id)
+            .map_err(|_| LifecycleError::NotFound)?;
+        if session.needs_provider_identity() {
             return Err(LifecycleError::ResumeUnavailable);
         }
+        let plan = build(&session)?;
         let turn_id = format!(
             "turn-{}-{}",
             session.generation.saturating_add(1),
@@ -387,6 +396,57 @@ mod tests {
             &lifecycle.gate_for("one"),
             &lifecycle.gate_for("two")
         ));
+    }
+
+    #[test]
+    fn antigravity_retry_plans_against_the_admitted_record() {
+        use super::super::api_sessions::{
+            ApiSessionBackend, CreateApiSession, ResolvedApiSessionSettings,
+        };
+
+        let temp = TemporaryDirectory::new().unwrap();
+        let store = ApiSessionStore::new(temp.path());
+        let session = store
+            .create(CreateApiSession {
+                backend: ApiSessionBackend::Antigravity,
+                cwd: temp.path().to_owned(),
+                name: None,
+                origin: crate::session_origin::SessionOrigin::Test,
+                resolved_settings: ResolvedApiSessionSettings {
+                    model: None,
+                    safe: false,
+                    model_provider: None,
+                    harness: None,
+                    routing_mode: None,
+                },
+            })
+            .unwrap();
+        let first = store.begin_turn(&session.id, "first".into()).unwrap();
+        store
+            .finish_turn(&session.id, &first.id, ApiTurnState::Failed, None)
+            .unwrap();
+        let lifecycle = ApiSessionLifecycle::new(store.clone());
+        let plan = |current: &super::super::api_sessions::ApiSessionRecord| {
+            Err(LifecycleError::Launch(format!(
+                "observed {:?}",
+                current.provider_session_id
+            )))
+        };
+        assert_eq!(
+            lifecycle
+                .submit_managed(&session.id, plan, None, "retry".into(), false)
+                .unwrap_err(),
+            LifecycleError::Launch("observed None".into())
+        );
+        store
+            .set_provider_session_id(&session.id, "new-google-id".into())
+            .unwrap();
+        assert_eq!(
+            lifecycle
+                .submit_managed(&session.id, plan, None, "retry".into(), false)
+                .unwrap_err(),
+            LifecycleError::Launch("observed Some(\"new-google-id\")".into())
+        );
     }
 
     #[test]

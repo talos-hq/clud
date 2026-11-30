@@ -563,20 +563,22 @@ impl ApiSessionLifecycle {
         let Some(entry) = store.claim_injection(session_id, entry.seq)? else {
             return Ok(current_entry(&store.get(session_id)?, entry.seq));
         };
-        let record = store.get(session_id)?;
-        let plan = match build(&record, entry.message.clone()) {
-            Ok(plan) => plan,
-            Err(error) => return store.settle_injection(session_id, entry.seq, Err(error)),
-        };
         let key = format!("inject-{}", entry.seq);
         let fingerprint = format!("inject:v1:{}:{}", entry.seq, entry.client_msg_id);
-        let settled = match self.submit_managed(session_id, plan, Some(key), fingerprint, replace) {
+        let settled = match self.submit_managed(
+            session_id,
+            |record| build(record, entry.message.clone()).map_err(LifecycleError::Launch),
+            Some(key),
+            fingerprint,
+            replace,
+        ) {
             Ok(LifecycleReply::Started { turn_id, .. } | LifecycleReply::Replayed { turn_id }) => {
                 Ok(turn_id)
             }
             // Someone else's turn is running; its drain delivers this one.
             Ok(_) => return store.release_claim(session_id, entry.seq),
             Err(LifecycleError::Terminated) => Err("session terminated".to_string()),
+            Err(LifecycleError::Launch(error)) => Err(error),
             Err(error) => Err(format!("{error:?}")),
         };
         store.settle_injection(session_id, entry.seq, settled)

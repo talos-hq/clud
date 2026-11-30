@@ -359,22 +359,16 @@ fn managed_antigravity_plan(
     record: &ApiSessionRecord,
     message: String,
 ) -> Result<ManagedTurnPlan, String> {
-    use super::api_sessions::ApiTurnState;
-
     if record.resolved_settings.safe {
         return Err("clud safe mode is unavailable with Antigravity".into());
+    }
+    if record.needs_provider_identity() {
+        return Err("provider identity is required to resume".into());
     }
     let resume = record
         .provider_session_id
         .as_deref()
         .filter(|id| !id.is_empty());
-    let stopped_before_identity = record
-        .turns
-        .last()
-        .is_some_and(|turn| matches!(turn.state, ApiTurnState::Failed | ApiTurnState::Interrupted));
-    if record.generation > 0 && resume.is_none() && !stopped_before_identity {
-        return Err("provider identity is required to resume".into());
-    }
 
     let (executable, test_arguments) = headless_command("agy");
     let executable = if executable == "agy" {
@@ -588,28 +582,17 @@ pub(super) fn handle(
                     );
                 }
             }
-            let plan = match turn_plan(&record, body.message.clone()) {
-                Ok(plan) => plan,
-                Err(message) if message.contains("provider identity") => {
-                    return error(
-                        request,
-                        409,
-                        "resume_unavailable",
-                        "a provider session identity has not been captured",
-                    )
-                }
-                Err(_) => {
-                    return error(
-                        request,
-                        400,
-                        "invalid_request",
-                        "message or stored session settings are invalid",
-                    )
-                }
-            };
+            if body.message.trim().is_empty() || body.message.len() > MAX_MESSAGE_BYTES {
+                return error(
+                    request,
+                    400,
+                    "invalid_request",
+                    "message must be non-empty and at most 64 KiB",
+                );
+            }
             match lifecycle.submit_managed(
                 id,
-                plan,
+                |record| turn_plan(record, body.message).map_err(LifecycleError::Launch),
                 key,
                 request_fingerprint,
                 body.interrupt_running,
