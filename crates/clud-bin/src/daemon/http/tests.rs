@@ -174,7 +174,7 @@ fn api_create_list_get_and_auth_boundary_are_request_level_contracts() {
         port,
         "api-canary",
         &crate::daemon::session_new_client::NewSessionRequest {
-            backend: "claude".to_string(),
+            backend: crate::daemon::api_sessions::ApiSessionBackend::Claude,
             cwd: dir.path().to_path_buf(),
             name: None,
             model: None,

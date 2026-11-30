@@ -46,12 +46,22 @@ from mcp.server.mcpserver.context import Context
 
 from clud import mcp_validate as v
 from clud.backend_protocol import (
+    AgentCard,
+    AgentUpdate,
+    ApiError,
     Backend,
+    BoardPage,
+    BoardPost,
     CollectedEvents,
     CreatedSession,
     CreateSession,
     DaemonEndpoint,
     EventPage,
+    HttpMethod,
+    InjectionKind,
+    InjectionReply,
+    InjectTurn,
+    RepoLocation,
     SessionEvent,
     SessionRecord,
     SubmittedTurn,
@@ -347,16 +357,15 @@ async def _discover_api() -> DaemonEndpoint:
 
 
 def _http_json(
-    base: str,
-    token: str,
-    method: str,
+    endpoint: DaemonEndpoint,
+    method: HttpMethod,
     path: str,
     body=None,
     headers: dict | None = None,
 ):
     """Blocking JSON HTTP call against the loopback daemon API."""
-    req = urllib.request.Request(base + path, method=method)
-    req.add_header("Authorization", "Bearer " + token)
+    req = urllib.request.Request(endpoint.base_url + path, method=method.value)
+    req.add_header("Authorization", "Bearer " + endpoint.token)
     for name, value in (headers or {}).items():
         req.add_header(name, value)
     data = None
@@ -376,50 +385,20 @@ def _http_json(
 
 
 async def _api(
-    base: str, token: str, method: str, path: str, body=None, headers=None
+    endpoint: DaemonEndpoint, method: HttpMethod, path: str, body=None, headers=None
 ) -> tuple[int, object]:
     """Off-loop wrapper around :func:`_http_json`."""
-    return await asyncio.to_thread(_http_json, base, token, method, path, body, headers)
+    return await asyncio.to_thread(_http_json, endpoint, method, path, body, headers)
 
 
-def _extract_text(events: tuple[SessionEvent, ...]) -> str:  # noqa: C901
-    """Best-effort plain-text answer assembled from normalised backend JSONL."""
-    parts: list[str] = []
-    for ev in events:
-        if ev.result and ev.result.response is not None:
-            parts.append(ev.result.response)
-            continue
-        if ev.raw_line is None:
-            continue
-        try:
-            obj = json.loads(ev.raw_line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        kind = obj.get("type")
-        if kind == "result":
-            res = obj.get("result")
-            if isinstance(res, str):
-                parts.append(res)
-            elif isinstance(res, dict):
-                parts.append(res.get("result") or res.get("text") or "")
-        elif kind == "assistant":
-            for item in (obj.get("message") or {}).get("content", []) or []:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    parts.append(item.get("text", ""))
-        elif kind == "item.completed":
-            item = obj.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                message = item.get("text")
-                if isinstance(message, str):
-                    parts.append(message)
+def _extract_text(events: tuple[SessionEvent, ...]) -> str:
+    """Best-effort plain-text answer assembled from normalised backend events."""
     # A headless run's final `result` line echoes the last assistant message, so
     # the raw concatenation duplicates the answer. Collapse adjacent identical
     # blocks (whitespace-insensitive) without touching genuinely repeated prose
     # that is separated by other text.
     deduped: list[str] = []
-    for part in parts:
+    for part in (text for event in events for text in event.text_fragments()):
         if not part:
             continue
         if deduped and deduped[-1].strip() == part.strip():
@@ -438,9 +417,9 @@ def _elapsed_s(record: SessionRecord, turn_id: str = "") -> float:
     return max(0.0, (end_ms - record.created_at_ms) / 1000)
 
 
-async def _session_record(base: str, token: str, session_id: str) -> SessionRecord:
+async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionRecord:
     """GET and decode one session record."""
-    status, record = await _api(base, token, "GET", f"/v1/sessions/{session_id}")
+    status, record = await _api(endpoint, HttpMethod.GET, f"/v1/sessions/{session_id}")
     try:
         if status != 200:
             raise ValueError("unexpected session status")
@@ -452,7 +431,7 @@ async def _session_record(base: str, token: str, session_id: str) -> SessionReco
 
 
 async def _collect_events(
-    base: str, token: str, session_id: str, after: int = 0, turn_id: str = ""
+    endpoint: DaemonEndpoint, session_id: str, after: int = 0, turn_id: str = ""
 ) -> CollectedEvents:
     """Page the cursor-addressable event log and assemble text for a turn.
 
@@ -465,9 +444,8 @@ async def _collect_events(
     retention_gap = False
     while len(events) < _RESULT_EVENT_CAP:
         status, page = await _api(
-            base,
-            token,
-            "GET",
+            endpoint,
+            HttpMethod.GET,
             f"/v1/sessions/{session_id}/events?after={cursor}&limit={_EVENT_PAGE_LIMIT}",
         )
         if status != 200:
@@ -489,8 +467,7 @@ async def _collect_events(
 
 
 async def _start_turn(
-    base: str,
-    token: str,
+    endpoint: DaemonEndpoint,
     *,
     prompt: str,
     backend: str,
@@ -519,7 +496,7 @@ async def _start_turn(
             model=model or None,
             board_parent=_board_identity() or None,
         )
-        status, created = await _api(base, token, "POST", "/v1/sessions", request.to_wire())
+        status, created = await _api(endpoint, HttpMethod.POST, "/v1/sessions", request.to_wire())
         try:
             if status != 201:
                 raise ValueError("unexpected create status")
@@ -528,9 +505,8 @@ async def _start_turn(
             raise SessionError(f"create session failed ({status}): {created}") from exc
 
     status, turn = await _api(
-        base,
-        token,
-        "POST",
+        endpoint,
+        HttpMethod.POST,
         f"/v1/sessions/{session_id}/turns",
         SubmitTurn(prompt).to_wire(),
         {"Idempotency-Key": uuid.uuid4().hex},
@@ -545,7 +521,7 @@ async def _start_turn(
 
 
 async def _wait_for_turn(
-    base: str, token: str, session_id: str, turn_id: str, wait_seconds: float
+    endpoint: DaemonEndpoint, session_id: str, turn_id: str, wait_seconds: float
 ) -> tuple[SessionRecord, float]:
     """Poll a turn until it seals or the wait budget runs out.
 
@@ -556,7 +532,7 @@ async def _wait_for_turn(
     started = time.monotonic()
     deadline = started + max(0.0, float(wait_seconds or 0.0))
     while True:
-        record = await _session_record(base, token, session_id)
+        record = await _session_record(endpoint, session_id)
         if record.turn_done(turn_id):
             return record, time.monotonic() - started
         if time.monotonic() >= deadline:
@@ -568,7 +544,7 @@ _MAX_WAIT_ANY_SESSIONS = 16
 
 
 async def _gather_records(
-    base: str, token: str, session_ids: list[str]
+    endpoint: DaemonEndpoint, session_ids: list[str]
 ) -> list[tuple[str, SessionRecord | UnreadableSession]]:
     """Read a batch of session records concurrently, degrading per session.
 
@@ -577,7 +553,7 @@ async def _gather_records(
     the supervisor still wants to hear about the *other* children.
     """
     results = await asyncio.gather(
-        *(_session_record(base, token, session_id) for session_id in session_ids),
+        *(_session_record(endpoint, session_id) for session_id in session_ids),
         return_exceptions=True,
     )
     records: list[tuple[str, SessionRecord | UnreadableSession]] = []
@@ -590,7 +566,7 @@ async def _gather_records(
 
 
 async def _wait_for_any(
-    base: str, token: str, session_ids: list[str], wait_seconds: float
+    endpoint: DaemonEndpoint, session_ids: list[str], wait_seconds: float
 ) -> tuple[list[tuple[str, SessionRecord | UnreadableSession]], float]:
     """Poll a set of sessions until ONE turn seals, or the budget runs out.
 
@@ -602,7 +578,7 @@ async def _wait_for_any(
     started = time.monotonic()
     deadline = started + max(0.0, float(wait_seconds or 0.0))
     while True:
-        records = await _gather_records(base, token, session_ids)
+        records = await _gather_records(endpoint, session_ids)
         if any(isinstance(record, SessionRecord) and record.turn_done() for _, record in records):
             return records, time.monotonic() - started
         if all(isinstance(record, UnreadableSession) for _, record in records):
@@ -637,8 +613,7 @@ def _wait_any_rows(
 
 
 async def _wait_any_payload(
-    base: str,
-    token: str,
+    endpoint: DaemonEndpoint,
     records: list[tuple[str, SessionRecord | UnreadableSession]],
     waited_s: float,
     include_events: bool,
@@ -661,7 +636,7 @@ async def _wait_any_payload(
     }
     if sealed:
         try:
-            first = await _result_payload(base, token, sealed[0], include_events=include_events)
+            first = await _result_payload(endpoint, sealed[0], include_events=include_events)
         except SessionError as exc:
             unreadable.append({"session_id": sealed[0], "error": str(exc)})
             payload["session_id"] = ""
@@ -713,9 +688,9 @@ async def _wait_any_payload(
     return payload
 
 
-async def _snapshot(base: str, token: str, session_id: str, turn_id: str = "") -> dict:
+async def _snapshot(endpoint: DaemonEndpoint, session_id: str, turn_id: str = "") -> dict:
     """State probe payload shared by status/result/wait."""
-    record = await _session_record(base, token, session_id)
+    record = await _session_record(endpoint, session_id)
     turn = record.turn(turn_id)
     return {
         "session_id": session_id,
@@ -733,8 +708,7 @@ async def _snapshot(base: str, token: str, session_id: str, turn_id: str = "") -
 
 
 async def _result_payload(
-    base: str,
-    token: str,
+    endpoint: DaemonEndpoint,
     session_id: str,
     *,
     turn_id: str = "",
@@ -743,8 +717,8 @@ async def _result_payload(
     waited_s: float | None = None,
 ) -> dict:
     """Assemble the structured result for a session (safe to call mid-run)."""
-    snapshot = await _snapshot(base, token, session_id, turn_id)
-    collected = await _collect_events(base, token, session_id, after=after, turn_id=turn_id)
+    snapshot = await _snapshot(endpoint, session_id, turn_id)
+    collected = await _collect_events(endpoint, session_id, after=after, turn_id=turn_id)
     payload = {
         "session_id": session_id,
         "turn_id": turn_id or snapshot["turn"].get("id") or "",
@@ -768,7 +742,7 @@ async def _result_payload(
         if provider_result:
             if provider_result.conversation_id is not None:
                 payload["conversation_id"] = provider_result.conversation_id
-            if provider_result.usage is not None:
+            if provider_result.has_usage:
                 payload["usage"] = provider_result.usage
         if payload["turn"].get("state") == "failed":
             payload["last_error"] = (
@@ -806,8 +780,8 @@ async def _resolve_and_start(
     name: str,
     resume_session_id: str,
     tool: str = "session_start",
-) -> tuple[str, str, str, str]:
-    """Validate + discover + submit. Returns (base, token, session_id, turn_id).
+) -> tuple[DaemonEndpoint, str, str]:
+    """Validate + discover + submit. Returns (endpoint, session_id, turn_id).
 
     Raises :class:`mcp_validate.ToolError` before any side effect on bad input.
     """
@@ -823,12 +797,11 @@ async def _resolve_and_start(
     if rejected is not None:
         raise rejected
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:  # discovery must never mask a usable handle
         raise v.daemon_unavailable(exc) from exc
     session_id, turn_id = await _start_turn(
-        base,
-        token,
+        endpoint,
         prompt=prompt,
         backend=backend,
         cwd=cwd,
@@ -837,7 +810,7 @@ async def _resolve_and_start(
         name=name,
         resume_session_id=resume_session_id,
     )
-    return base, token, session_id, turn_id
+    return endpoint, session_id, turn_id
 
 
 @server.tool()
@@ -891,7 +864,7 @@ async def session_start(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token, session_id, turn_id = await _resolve_and_start(
+        endpoint, session_id, turn_id = await _resolve_and_start(
             prompt, backend, cwd, model, safe, name, resume_session_id
         )
     except (SessionError, v.ToolError) as exc:
@@ -915,8 +888,8 @@ async def session_start(
         )
 
     try:
-        record, waited_s = await _wait_for_turn(base, token, session_id, turn_id, wait_seconds)
-        payload = await _result_payload(base, token, session_id, turn_id=turn_id, waited_s=waited_s)
+        record, waited_s = await _wait_for_turn(endpoint, session_id, turn_id, wait_seconds)
+        payload = await _result_payload(endpoint, session_id, turn_id=turn_id, waited_s=waited_s)
     except SessionError as exc:
         return _dump(exc.payload())
     del record
@@ -939,8 +912,8 @@ async def session_status(session_id: str, ctx: Context) -> str:
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token = await _discover_api()
-        snapshot = await _snapshot(base, token, session_id)
+        endpoint = await _discover_api()
+        snapshot = await _snapshot(endpoint, session_id)
     except SessionError as exc:
         return _dump(exc.payload())
     except Exception as exc:
@@ -977,10 +950,9 @@ async def session_result(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
         payload = await _result_payload(
-            base,
-            token,
+            endpoint,
             session_id,
             turn_id=turn_id,
             after=after,
@@ -1034,12 +1006,11 @@ async def session_wait(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token = await _discover_api()
-        record, waited_s = await _wait_for_turn(base, token, session_id, turn_id, wait_seconds)
+        endpoint = await _discover_api()
+        record, waited_s = await _wait_for_turn(endpoint, session_id, turn_id, wait_seconds)
         del record
         payload = await _result_payload(
-            base,
-            token,
+            endpoint,
             session_id,
             turn_id=turn_id,
             after=after,
@@ -1110,9 +1081,9 @@ async def session_wait_any(
         return _dump(rejected.payload())
     unique = list(dict.fromkeys(ids))
     try:
-        base, token = await _discover_api()
-        records, waited_s = await _wait_for_any(base, token, unique, wait_seconds)
-        payload = await _wait_any_payload(base, token, records, waited_s, include_events)
+        endpoint = await _discover_api()
+        records, waited_s = await _wait_for_any(endpoint, unique, wait_seconds)
+        payload = await _wait_any_payload(endpoint, records, waited_s, include_events)
     except SessionError as exc:
         return _dump(exc.payload())
     except Exception as exc:
@@ -1131,10 +1102,10 @@ async def session_kill(session_id: str, ctx: Context) -> str:
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    status, payload = await _api(base, token, "DELETE", f"/v1/sessions/{session_id}")
+    status, payload = await _api(endpoint, HttpMethod.DELETE, f"/v1/sessions/{session_id}")
     if status != 200:
         return _dump({"error": f"kill failed ({status}): {payload}", "session_id": session_id})
     return _dump({"session_id": session_id, "status": "terminated"})
@@ -1189,7 +1160,9 @@ async def session_inject(
         ticket: Optional ticket/issue reference recorded with the injection.
         kind: `directive` (replaces earlier directives from this sender) or `note`.
     """
-    if kind not in ("directive", "note"):
+    try:
+        injection_kind = InjectionKind(kind)
+    except ValueError:
         return _dump(
             {
                 "accepted": False,
@@ -1202,7 +1175,7 @@ async def session_inject(
             {"accepted": False, "session_id": session_id, "error": "message must not be empty"}
         )
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:
         return _dump(
             {
@@ -1211,26 +1184,28 @@ async def session_inject(
                 "error": f"could not discover clud daemon API: {exc}",
             }
         )
-    body = {
-        "message": message,
-        "client_msg_id": client_msg_id or _default_client_msg_id(session_id, message),
-        "interrupt": bool(interrupt),
-        "from": _board_identity() or "mcp",
-        "kind": kind,
-    }
-    if ticket:
-        body["ticket"] = ticket
+    request = InjectTurn(
+        message=message,
+        client_msg_id=client_msg_id or _default_client_msg_id(session_id, message),
+        interrupt=bool(interrupt),
+        sender=_board_identity() or "mcp",
+        kind=injection_kind,
+        ticket=ticket or None,
+    )
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/inject"
-    status, payload = await _api(base, token, "POST", path, body)
-    if status == 202 and isinstance(payload, dict):
-        return _dump(payload)
-    detail = payload if isinstance(payload, dict) else {}
+    status, payload = await _api(endpoint, HttpMethod.POST, path, request.to_wire())
+    if status == 202:
+        try:
+            return _dump(InjectionReply.from_wire(payload).to_wire())
+        except ValueError as exc:
+            return _dump({"accepted": False, "session_id": session_id, "error": str(exc)})
+    detail = ApiError.from_wire(payload)
     return _dump(
         {
             "accepted": False,
             "session_id": session_id,
-            "code": detail.get("code", "error"),
-            "error": f"inject failed ({status}): {detail.get('message', payload)}",
+            "code": detail.code,
+            "error": f"inject failed ({status}): {detail.message}",
         }
     )
 
@@ -1352,39 +1327,45 @@ def _origin_slug(config_text: str) -> str:
     return ""
 
 
-def _git_facts(cwd: str) -> dict:
+def _git_facts(cwd: str) -> RepoLocation:
     """``{"repo", "branch"}`` for ``cwd``, read from ``.git`` files directly.
 
     No git process: the bridge may not spawn one (``subprocess`` is banned)
     and these two facts are plain files. Missing facts are omitted.
     """
-    facts: dict = {}
+    branch = None
+    repo = None
     try:
         git_dir = _find_git_dir(cwd)
         if git_dir is None:
-            return facts
+            return RepoLocation(repo, branch)
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
         if head.startswith("ref: refs/heads/"):
-            facts["branch"] = head.removeprefix("ref: refs/heads/")
+            branch = head.removeprefix("ref: refs/heads/")
         common = git_dir
         if (git_dir / "commondir").is_file():
             pointer = (git_dir / "commondir").read_text(encoding="utf-8").strip()
             common = (git_dir / pointer).resolve()
         slug = _origin_slug((common / "config").read_text(encoding="utf-8"))
         if slug:
-            facts["repo"] = slug
+            repo = slug
     except OSError:
         pass
-    return facts
+    return RepoLocation(repo, branch)
 
 
-async def _agent_card(base: str, token: str, identity: str) -> dict:
-    """The daemon's card for ``identity``, or ``{}`` when none is filed."""
+async def _agent_card(endpoint: DaemonEndpoint, identity: str) -> AgentCard:
+    """The daemon's card for an identity, or an empty card."""
     if not identity:
-        return {}
+        return AgentCard()
     path = "/v1/board/agents/" + urllib.parse.quote(identity, safe="")
-    status, payload = await _api(base, token, "GET", path)
-    return payload if status == 200 and isinstance(payload, dict) else {}
+    status, payload = await _api(endpoint, HttpMethod.GET, path)
+    if status != 200:
+        return AgentCard()
+    try:
+        return AgentCard.from_wire(payload)
+    except ValueError:
+        return AgentCard()
 
 
 @server.tool()
@@ -1400,14 +1381,11 @@ async def board_whoami(agent_id: str = "") -> str:
     """
     identity = _caller_identity(agent_id)
     try:
-        base, token = await _discover_api()
-        card = await _agent_card(base, token, identity)
+        endpoint = await _discover_api()
+        card = await _agent_card(endpoint, identity)
     except Exception:
-        card = {}
-    out: dict = {"id": identity}
-    for key in ("parent", "cwd", "kind", "repo", "branch", "working_on"):
-        if card.get(key):
-            out[key] = card[key]
+        card = AgentCard()
+    out = {"id": identity, **card.to_summary()}
     if not identity:
         out["note"] = "no board id: launch through clud or set CLUD_BOARD_ID"
     return _dump(out)
@@ -1431,27 +1409,23 @@ async def board_status(working_on: str, agent_id: str = "", cwd: str = "") -> st
     if not identity:
         return _dump({"error": "no board id: launch through clud or set CLUD_BOARD_ID"})
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    card: dict = {"id": identity, "working_on": working_on}
-    if cwd:
-        card["cwd"] = cwd
+    reported_cwd = cwd or None
+    parent = None
     if _is_sub(identity):
-        # A subagent of this process: its parent is this process's agent.
-        existing = await _agent_card(base, token, identity)
-        if not existing.get("parent") and _board_identity():
-            card["parent"] = _board_identity()
-        if not existing.get("cwd") and not cwd:
-            card["cwd"] = os.getcwd()
+        existing = await _agent_card(endpoint, identity)
+        if not existing.parent:
+            parent = _board_identity() or None
+        if not existing.cwd and not reported_cwd:
+            reported_cwd = os.getcwd()
     else:
-        card.setdefault("cwd", os.getcwd())
-        parent = os.environ.get("CLUD_BOARD_PARENT", "")
-        if parent:
-            card["parent"] = parent
-    # Repo slug and branch of the checkout the agent reports from.
-    card.update(_git_facts(card.get("cwd") or cwd or os.getcwd()))
-    status, payload = await _api(base, token, "POST", "/v1/board/agents", card)
+        reported_cwd = reported_cwd or os.getcwd()
+        parent = os.environ.get("CLUD_BOARD_PARENT") or None
+    facts = _git_facts(reported_cwd or os.getcwd())
+    update = AgentUpdate(identity, working_on, parent, reported_cwd, facts.repo, facts.branch)
+    status, payload = await _api(endpoint, HttpMethod.POST, "/v1/board/agents", update.to_wire())
     if status != 200:
         return _dump({"error": f"status update failed ({status}): {payload}"})
     return _dump(payload)
@@ -1466,13 +1440,13 @@ async def board_agents(parent: str = "") -> str:
             the sub-agents you spawned). Empty lists everyone.
     """
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
     path = "/v1/board/agents"
     if parent:
         path += "?" + urllib.parse.urlencode({"parent": parent})
-    status, payload = await _api(base, token, "GET", path)
+    status, payload = await _api(endpoint, HttpMethod.GET, path)
     if status != 200 or not isinstance(payload, dict):
         return _dump({"error": f"list failed ({status}): {payload}"})
     return _dump_page(payload)
@@ -1490,11 +1464,11 @@ async def board_post(to: str, body: str, agent_id: str = "") -> str:
             in a top-level agent.
     """
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    message = {"to": to, "from": _caller_identity(agent_id), "body": body}
-    status, payload = await _api(base, token, "POST", "/v1/board/messages", message)
+    message = BoardPost(to, _caller_identity(agent_id), body)
+    status, payload = await _api(endpoint, HttpMethod.POST, "/v1/board/messages", message.to_wire())
     if status != 201:
         return _dump({"error": f"post failed ({status}): {payload}"})
     return _dump(payload)
@@ -1512,28 +1486,13 @@ def _first_read_broadcast_cap() -> int:
         return -1
 
 
-def _bound_first_read(payload: dict) -> dict:
-    """Cap the broadcast backlog a fresh process replays on its first read.
-
-    Keeps every message addressed to this agent, plus the newest ``cap``
-    broadcasts; reports how many broadcasts it withheld and how to get them
-    back. Nothing is discarded — the board keeps them and ``after=0`` replays
-    from the start — so the cap is a page size, not a filter.
-    """
-    messages = payload.get("messages")
-    cap = _first_read_broadcast_cap()
-    if cap < 0 or not isinstance(messages, list):
-        return payload
-    rows = [m for m in messages if isinstance(m, dict)]
-    broadcasts = [m for m in rows if m.get("to") == "all"]
-    if len(broadcasts) <= cap:
-        return payload
-    kept_broadcasts = {id(m) for m in (broadcasts[len(broadcasts) - cap :] if cap else [])}
-    kept = [m for m in rows if m.get("to") != "all" or id(m) in kept_broadcasts]
-    skipped = len(broadcasts) - cap
+def _bound_first_read(page: BoardPage) -> dict[str, object]:
+    """Keep direct messages and cap initial broadcast replay."""
+    page, skipped = page.with_broadcast_limit(_first_read_broadcast_cap())
+    if not skipped:
+        return page.wire
     return {
-        **payload,
-        "messages": kept,
+        **page.wire,
         "skipped_broadcasts": skipped,
         "note": (
             f"{skipped} older broadcast message(s) withheld from this first read; "
@@ -1589,7 +1548,7 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token = await _discover_api()
+        endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
     stored_cursor, first_done = _cursor_for(identity)
@@ -1600,16 +1559,19 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
     started = time.monotonic()
     while True:
         query = urllib.parse.urlencode({"to": identity, "after": cursor})
-        status, payload = await _api(base, token, "GET", f"/v1/board/messages?{query}")
-        if status != 200 or not isinstance(payload, dict):
+        status, payload = await _api(endpoint, HttpMethod.GET, f"/v1/board/messages?{query}")
+        if status != 200:
             return _dump({"error": f"read failed ({status}): {payload}"})
-        messages = payload.get("messages") or []
+        try:
+            page = BoardPage.from_wire(payload, cursor)
+        except ValueError as exc:
+            return _dump({"error": f"invalid board page: {exc}"})
+        messages = page.messages
         if messages or not budget or time.monotonic() - started >= budget:
             break
         await asyncio.sleep(_WAIT_TICK_SECONDS)
-    if first_read:
-        payload = _bound_first_read(payload)
-    _store_cursor(identity, int(payload.get("next_cursor", cursor)))
+    payload = _bound_first_read(page) if first_read else page.wire
+    _store_cursor(identity, page.next_cursor)
     waited_s = round(time.monotonic() - started, 1)
     if not messages:
         # An empty read is the one moment the caller is deciding what to do
@@ -1722,10 +1684,10 @@ async def run_json(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
-        base, token, session_id, turn_id = await _resolve_and_start(
+        endpoint, session_id, turn_id = await _resolve_and_start(
             prompt, backend, cwd, model, safe, "", resume_session_id, tool="run_json"
         )
-        record, waited_s = await _wait_for_turn(base, token, session_id, turn_id, timeout)
+        record, waited_s = await _wait_for_turn(endpoint, session_id, turn_id, timeout)
     except (SessionError, v.ToolError) as exc:
         return _dump(exc.payload())
 
@@ -1737,7 +1699,7 @@ async def run_json(
             "session_result instead of relaunching."
         )
 
-    collected = await _collect_events(base, token, session_id, turn_id=turn_id)
+    collected = await _collect_events(endpoint, session_id, turn_id=turn_id)
     result = {
         "session_id": session_id,
         "turn_id": turn_id,

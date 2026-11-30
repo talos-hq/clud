@@ -6,12 +6,43 @@ import asyncio
 import os
 import secrets
 import signal
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import anyio
 
+from clud.backend_protocol import Backend
+
 _STARTUP_TIMEOUT = 30
 _STOP_TIMEOUT = 10
+
+
+@dataclass(frozen=True)
+class GatewaySelection:
+    backend: Backend
+    openrouter: bool
+    port: int
+
+
+@dataclass(frozen=True)
+class GatewayConnection:
+    selection: GatewaySelection
+    base_url: str
+    token: str = field(repr=False)
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            "running": True,
+            "base_url": self.base_url,
+            "protocol": "anthropic_messages",
+            "models_url": f"{self.base_url}/v1/models",
+            "messages_url": f"{self.base_url}/v1/messages",
+            "auth_header": "x-api-key",
+            "client_token": self.token,
+            "backend": self.selection.backend,
+            "openrouter": self.selection.openrouter,
+            "lifetime": "MCP server connection; stopped on disconnect",
+        }
 
 
 class GatewayManager:
@@ -20,45 +51,34 @@ class GatewayManager:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
-        self._token = ""
-        self._url = ""
-        self._selection: tuple[str, bool, int] | None = None
+        self._connection: GatewayConnection | None = None
         self._drains: list[asyncio.Task] = []
 
-    def status(self) -> dict:
-        running = self._process is not None and self._process.returncode is None
-        if not running:
+    def _running(self) -> bool:
+        return self._process is not None and self._process.returncode is None
+
+    def status(self) -> dict[str, object]:
+        if not self._running():
             return {"running": False}
-        if not self._url:
+        if self._connection is None:
             return {"running": False, "starting": True}
-        return {
-            "running": True,
-            "base_url": self._url,
-            "protocol": "anthropic_messages",
-            "models_url": f"{self._url}/v1/models",
-            "messages_url": f"{self._url}/v1/messages",
-            "auth_header": "x-api-key",
-            "client_token": self._token,
-            "backend": self._selection[0],
-            "openrouter": self._selection[1],
-            "lifetime": "MCP server connection; stopped on disconnect",
-        }
+        return self._connection.to_wire()
 
     async def start(self, binary: str, backend: str, openrouter: bool, port: int) -> dict:
-        if backend not in ("claude", "codex"):
+        if backend not in (Backend.CLAUDE, Backend.CODEX):
             return {"error": "backend must be claude or codex"}
         if not 0 <= port <= 65535:
             return {"error": "port must be between 0 and 65535"}
         async with self._lock:
-            selection = (backend, openrouter, port)
-            if self.status()["running"]:
-                if selection != self._selection:
+            selection = GatewaySelection(Backend(backend), openrouter, port)
+            if self._running() and self._connection is not None:
+                if selection != self._connection.selection:
                     return {"error": "stop the existing gateway before changing its configuration"}
                 return self.status()
             await self._stop()
             token = secrets.token_urlsafe(32)
             env = {**os.environ, "CLUD_SERVE_CLIENT_TOKEN": token}
-            argv = [binary, "serve", f"--{backend}", "--port", str(port)]
+            argv = [binary, "serve", f"--{selection.backend.value}", "--port", str(port)]
             if openrouter:
                 argv.append("--openrouter")
             try:
@@ -90,7 +110,7 @@ class GatewayManager:
                     or address.fragment
                 ):
                     raise ValueError("invalid gateway endpoint")
-                self._token, self._url, self._selection = token, url, selection
+                self._connection = GatewayConnection(selection, url, token)
                 self._drains.append(asyncio.create_task(self._discard(self._process.stdout)))
                 return self.status()
             except asyncio.CancelledError:
@@ -145,4 +165,4 @@ class GatewayManager:
             await asyncio.gather(*self._drains, return_exceptions=True)
             self._drains = []
             self._process = None
-            self._url, self._token, self._selection = "", "", None
+            self._connection = None

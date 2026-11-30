@@ -15,16 +15,31 @@ pub(crate) struct ApiDiscovery<'a> {
     pub version: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub struct ApiEndpoint<'a> {
+    pub port: u16,
+    pub token: &'a str,
+}
+
+impl ApiEndpoint<'_> {
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
 impl ApiInfo {
-    pub fn endpoint(&self) -> Option<(u16, &str)> {
-        Some((self.port?, self.token.as_deref()?))
+    pub fn endpoint(&self) -> Option<ApiEndpoint<'_>> {
+        Some(ApiEndpoint {
+            port: self.port?,
+            token: self.token.as_deref()?,
+        })
     }
 
     pub(crate) fn discovery(&self) -> Option<ApiDiscovery<'_>> {
-        let (port, token) = self.endpoint()?;
+        let endpoint = self.endpoint()?;
         Some(ApiDiscovery {
-            base_url: format!("http://127.0.0.1:{port}"),
-            token,
+            base_url: endpoint.base_url(),
+            token: endpoint.token,
             pid: self.pid,
             version: self.version.as_deref(),
         })

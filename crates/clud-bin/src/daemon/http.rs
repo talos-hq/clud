@@ -1219,7 +1219,9 @@ use http_dashboard_state::{build_dashboard_state, send_gc_op};
 mod http_info;
 #[path = "http_proc_reap.rs"]
 mod http_proc_reap;
-pub use http_info::{read_api_info, read_dashboard_info, read_dashboard_port, ApiInfo};
+pub use http_info::{
+    read_api_info, read_dashboard_info, read_dashboard_port, ApiEndpoint, ApiInfo,
+};
 
 /// Public view of `daemon.json` used by the `clud ui` CLI.
 #[derive(Debug, Clone)]

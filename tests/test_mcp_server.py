@@ -148,6 +148,24 @@ def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
     assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == "done\npart1"
 
 
+def test_event_page_keeps_structured_provider_failures_and_unknown_events(bridge) -> None:
+    failure = {"code": "provider_error", "detail": {"retryable": False}}
+    unknown = {"kind": "futureProviderEvent", "data": {"extra": 1}}
+    page = bridge.EventPage.from_wire(
+        {
+            "events": [
+                {"kind": "backend_result", "data": {"error": failure, "response": 17}},
+                unknown,
+            ],
+            "next_cursor": 3,
+        }
+    )
+    result = page.events[0].result
+    assert result.error == failure
+    assert result.response is None
+    assert page.events[1].wire == unknown
+
+
 def test_extract_text_collapses_the_result_echo(bridge) -> None:
     """A headless run repeats its answer in the trailing `result` line."""
     answer = "the final answer"

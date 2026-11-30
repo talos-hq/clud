@@ -1,4 +1,6 @@
 mod activity;
+mod api_http_client;
+mod api_http_types;
 mod api_session_http;
 pub mod api_session_inject;
 pub mod api_session_lifecycle;
@@ -67,7 +69,7 @@ pub(crate) use gc_service::worktree_activity::record_worktree_session;
 pub(crate) use gc_service::{repo_branch, repo_branch_exec, repo_branch_probe};
 pub use http::{
     dashboard_url_from_info, fetch_state_json, read_api_info, read_dashboard_info,
-    read_dashboard_port, ApiInfo, DashboardInfo,
+    read_dashboard_port, ApiEndpoint, ApiInfo, DashboardInfo,
 };
 pub use session_flags::{session_flag_get, session_flag_set, session_loop_event};
 /// `types` is private; re-export just the state-dir env-var name so

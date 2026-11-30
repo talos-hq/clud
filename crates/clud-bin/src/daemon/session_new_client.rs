@@ -6,14 +6,17 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::api_session_http::CreateDto;
+use super::api_http_client::ApiClient;
+use super::api_http_types::CreateSessionRequest;
+use super::api_sessions::ApiSessionBackend;
+use super::http::ApiEndpoint;
 
 use crate::session_origin::SessionOrigin;
 
 /// What the CLI asks the daemon to create.
 #[derive(Debug, Clone)]
 pub struct NewSessionRequest {
-    pub backend: String,
+    pub backend: ApiSessionBackend,
     pub cwd: PathBuf,
     pub name: Option<String>,
     pub model: Option<String>,
@@ -21,26 +24,26 @@ pub struct NewSessionRequest {
 }
 
 /// The `POST /v1/sessions` body. The CLI always declares `origin: cli`.
-fn create_body(request: &NewSessionRequest) -> Result<Value, String> {
-    let body = CreateDto {
-        backend: request.backend.parse().map_err(str::to_owned)?,
+fn create_body(request: &NewSessionRequest) -> CreateSessionRequest {
+    CreateSessionRequest {
+        backend: request.backend,
         cwd: request.cwd.clone(),
         name: request.name.clone(),
         model: request.model.clone(),
         safe: request.safe,
         origin: SessionOrigin::Cli,
         board_parent: None,
-    };
-    serde_json::to_value(body).map_err(|error| error.to_string())
+    }
 }
 
 /// POST the create request; returns the created session record.
 pub fn create(port: u16, token: &str, request: &NewSessionRequest) -> Result<Value, String> {
-    let url = format!("http://127.0.0.1:{port}/v1/sessions");
-    let post = super::inject_client::agent()
-        .post(&url)
-        .set("Authorization", &format!("Bearer {token}"));
-    let (status, value) = super::inject_client::call(post, Some(&create_body(request)?))?;
+    create_at(ApiEndpoint { port, token }, request)
+}
+
+fn create_at(endpoint: ApiEndpoint<'_>, request: &NewSessionRequest) -> Result<Value, String> {
+    let client = ApiClient::new(endpoint);
+    let (status, value) = client.post("/v1/sessions", create_body(request))?;
     if status == 201 {
         Ok(value)
     } else {
@@ -55,14 +58,14 @@ pub fn run(state_dir: &Path, request: &NewSessionRequest, json: bool) -> i32 {
         return 1;
     }
     let info = super::http::read_api_info(state_dir).ok();
-    let (port, token) = match info.as_ref().and_then(super::http::ApiInfo::endpoint) {
+    let endpoint = match info.as_ref().and_then(super::http::ApiInfo::endpoint) {
         Some(endpoint) => endpoint,
         _ => {
             eprintln!("[clud] daemon API listener unavailable; restart the daemon");
             return 1;
         }
     };
-    match create(port, token, request) {
+    match create_at(endpoint, request) {
         Ok(record) if json => {
             println!("{record}");
             0
@@ -97,13 +100,13 @@ mod tests {
     #[test]
     fn create_body_declares_cli_origin() {
         let body = create_body(&NewSessionRequest {
-            backend: "claude".to_string(),
+            backend: ApiSessionBackend::Claude,
             cwd: PathBuf::from("/"),
             name: Some("n".to_string()),
             model: None,
             safe: false,
-        })
-        .unwrap();
+        });
+        let body = serde_json::to_value(body).unwrap();
         assert_eq!(body["origin"], "cli");
         assert_eq!(body["name"], "n");
         assert!(body.get("model").is_none());

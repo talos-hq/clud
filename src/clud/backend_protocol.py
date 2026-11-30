@@ -1,13 +1,15 @@
 """Typed boundary for clud's local backend protocol."""
 
+import json
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import NamedTuple, TypeVar
+from typing import TypeVar
 
 _T = TypeVar("_T")
 
 
-class DaemonEndpoint(NamedTuple):
+@dataclass(frozen=True)
+class DaemonEndpoint:
     base_url: str
     token: str
 
@@ -25,6 +27,12 @@ class DaemonEndpoint(NamedTuple):
 
     def __repr__(self) -> str:
         return f"DaemonEndpoint(base_url={self.base_url!r}, token=<redacted>)"
+
+
+class HttpMethod(str, Enum):
+    GET = "GET"
+    POST = "POST"
+    DELETE = "DELETE"
 
 
 class Backend(str, Enum):
@@ -253,17 +261,21 @@ class EventKind(str, Enum):
 class BackendResult:
     response: str | None
     conversation_id: str | None
-    error: str | None
+    error: object
     usage: object
+    has_usage: bool
 
     @classmethod
     def from_wire(cls, payload: object) -> "BackendResult":
         fields = _fields(payload, "backend result")
+        response = fields.get("response")
+        conversation_id = fields.get("conversation_id")
         return cls(
-            response=_optional(fields, "response", str),
-            conversation_id=_optional(fields, "conversation_id", str),
-            error=_optional(fields, "error", str),
+            response=response if isinstance(response, str) else None,
+            conversation_id=conversation_id if isinstance(conversation_id, str) else None,
+            error=fields.get("error"),
             usage=fields.get("usage"),
+            has_usage="usage" in fields,
         )
 
 
@@ -287,6 +299,57 @@ class SessionEvent:
             elif kind == EventKind.BACKEND_RESULT:
                 result = BackendResult.from_wire(data)
         return cls(_optional(fields, "turn_id", str), raw_line, result, fields)
+
+    def text_fragments(self) -> tuple[str, ...]:
+        if self.result and self.result.response is not None:
+            return (self.result.response,)
+        if self.raw_line is None:
+            return ()
+        return ProviderText.from_line(self.raw_line).fragments
+
+
+class ProviderEventKind(str, Enum):
+    RESULT = "result"
+    ASSISTANT = "assistant"
+    ITEM_COMPLETED = "item.completed"
+
+
+@dataclass(frozen=True)
+class ProviderText:
+    fragments: tuple[str, ...] = ()
+
+    @classmethod
+    def from_line(cls, line: str) -> "ProviderText":
+        try:
+            payload = _fields(json.loads(line), "provider event")
+            kind = ProviderEventKind(payload.get("type"))
+        except (TypeError, ValueError):
+            return cls()
+        if kind is ProviderEventKind.RESULT:
+            result = payload.get("result")
+            if isinstance(result, dict):
+                result = result.get("result") or result.get("text")
+            return cls((result,)) if isinstance(result, str) else cls()
+        if kind is ProviderEventKind.ITEM_COMPLETED:
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str):
+                    return cls((text,))
+            return cls()
+        message = payload.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            return cls()
+        return cls(
+            tuple(
+                block["text"]
+                for block in content
+                if isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -314,3 +377,162 @@ class CollectedEvents:
 
     def to_wire_events(self) -> list[dict[str, object]]:
         return [event.wire for event in self.events]
+
+
+@dataclass(frozen=True)
+class InjectTurn:
+    message: str
+    client_msg_id: str
+    interrupt: bool
+    sender: str
+    kind: InjectionKind
+    ticket: str | None = None
+
+    def to_wire(self) -> dict[str, object]:
+        fields = asdict(self)
+        fields["from"] = fields.pop("sender")
+        return {key: value for key, value in fields.items() if value is not None}
+
+
+@dataclass(frozen=True)
+class InjectionReply:
+    accepted: bool
+    session_id: str
+    seq: int
+    state: InjectionState
+    duplicate: bool
+    turn_id: str | None
+    error: str | None
+
+    @classmethod
+    def from_wire(cls, payload: object) -> "InjectionReply":
+        fields = _fields(payload, "injection reply")
+        accepted = _optional(fields, "accepted", bool)
+        seq = _optional(fields, "seq", int)
+        duplicate = _optional(fields, "duplicate", bool)
+        if accepted is None or seq is None or duplicate is None:
+            raise ValueError("injection reply is missing accepted, seq, or duplicate")
+        return cls(
+            accepted=accepted,
+            session_id=_required_text(fields, "session_id"),
+            seq=seq,
+            state=InjectionState(_required_text(fields, "state")),
+            duplicate=duplicate,
+            turn_id=_optional(fields, "turn_id", str),
+            error=_optional(fields, "error", str),
+        )
+
+    def to_wire(self) -> dict[str, object]:
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
+
+@dataclass(frozen=True)
+class ApiError:
+    code: str
+    message: object
+
+    @classmethod
+    def from_wire(cls, payload: object) -> "ApiError":
+        if not isinstance(payload, dict):
+            return cls("error", payload)
+        code = payload.get("code")
+        return cls(code if isinstance(code, str) else "error", payload.get("message", payload))
+
+
+@dataclass(frozen=True)
+class BoardPost:
+    to: str
+    sender: str
+    body: str
+
+    def to_wire(self) -> dict[str, object]:
+        return {"to": self.to, "from": self.sender, "body": self.body}
+
+
+@dataclass(frozen=True)
+class AgentCard:
+    parent: str | None = None
+    cwd: str | None = None
+    kind: str | None = None
+    repo: str | None = None
+    branch: str | None = None
+    working_on: str | None = None
+
+    @classmethod
+    def from_wire(cls, payload: object) -> "AgentCard":
+        fields = _fields(payload, "agent card")
+        return cls(
+            parent=_optional(fields, "parent", str),
+            cwd=_optional(fields, "cwd", str),
+            kind=_optional(fields, "kind", str),
+            repo=_optional(fields, "repo", str),
+            branch=_optional(fields, "branch", str),
+            working_on=_optional(fields, "working_on", str),
+        )
+
+    def to_summary(self) -> dict[str, object]:
+        return {key: value for key, value in asdict(self).items() if value}
+
+
+@dataclass(frozen=True)
+class AgentUpdate:
+    id: str
+    working_on: str
+    parent: str | None = None
+    cwd: str | None = None
+    repo: str | None = None
+    branch: str | None = None
+
+    def to_wire(self) -> dict[str, object]:
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
+
+@dataclass(frozen=True)
+class RepoLocation:
+    repo: str | None = None
+    branch: str | None = None
+
+
+@dataclass(frozen=True)
+class BoardMessage:
+    to: str | None
+    wire: dict[str, object]
+
+    @classmethod
+    def from_wire(cls, payload: object) -> "BoardMessage":
+        fields = _fields(payload, "board message")
+        return cls(_optional(fields, "to", str), fields)
+
+    @property
+    def broadcast(self) -> bool:
+        return self.to == "all"
+
+
+@dataclass(frozen=True)
+class BoardPage:
+    messages: tuple[BoardMessage, ...]
+    next_cursor: int
+    wire: dict[str, object]
+
+    @classmethod
+    def from_wire(cls, payload: object, cursor: int) -> "BoardPage":
+        fields = _fields(payload, "board page")
+        next_cursor = _optional(fields, "next_cursor", int)
+        messages = tuple(map(BoardMessage.from_wire, _array(fields, "messages")))
+        return cls(messages, cursor if next_cursor is None else next_cursor, fields)
+
+    def with_broadcast_limit(self, cap: int) -> tuple["BoardPage", int]:
+        if cap < 0:
+            return self, 0
+        skipped = sum(message.broadcast for message in self.messages) - cap
+        if skipped <= 0:
+            return self, 0
+        remaining = skipped
+        kept = []
+        for message in self.messages:
+            if message.broadcast and remaining:
+                remaining -= 1
+            else:
+                kept.append(message)
+        wire = {**self.wire, "messages": [message.wire for message in kept]}
+        return BoardPage(tuple(kept), self.next_cursor, wire), skipped

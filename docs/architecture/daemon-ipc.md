@@ -2,6 +2,12 @@
 
 The daemon is a long-lived, single-binary session manager that owns backgrounded `clud` runs and brokers `attach` / `list` / `kill` / `logs` / `--repeat`. Without it, every `clud` invocation would be its own foreground process tied to one terminal; with it, a user can `clud --detach -p ...` to spawn a backend (`claude` or `codex`) that survives terminal close, then later `clud attach <id>` to rejoin its PTY from a different TTY. The IPC layer is three lanes: a `running-process` **broker frame lane** (a named pipe on Windows, a Unix socket elsewhere) that daemon RPCs take by default, a loopback-TCP fallback for the same RPCs, and a loopback-TCP stream per attached client for the worker side. A second loopback listener serves the dashboard over HTTP. State lives under a per-user state directory and the daemon process re-enters the same `clud` binary as hidden `__daemon` and `__worker` subcommands.
 
+The loopback HTTP API keeps JSON as its wire format. Rust CLI clients share
+an authenticated client and deserialize replies before applying session logic.
+The Python MCP bridge uses typed endpoint, request, and record models in
+`src/clud/backend_protocol.py`. Unrecognized provider events remain opaque
+so new event kinds can reach clients before clud interprets them.
+
 ## Component map
 
 Three processes, one binary. All files in `crates/clud-bin/src/daemon/`.

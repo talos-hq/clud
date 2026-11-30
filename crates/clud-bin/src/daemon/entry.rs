@@ -782,8 +782,15 @@ pub fn handle_special_command(args: &Args, interrupted: &AtomicBool) -> Option<i
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
+            let backend = match options.backend.parse() {
+                Ok(backend) => backend,
+                Err(error) => {
+                    eprintln!("[clud] {error}");
+                    return Some(2);
+                }
+            };
             let request = super::session_new_client::NewSessionRequest {
-                backend: options.backend.clone(),
+                backend,
                 cwd,
                 name: options.name.clone(),
                 model: options.model.clone(),
