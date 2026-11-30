@@ -34,10 +34,14 @@ const BRIDGE_MCP_REQUIREMENT: &str = "mcp>=2.1";
 
 /// The bridge's Python package, embedded so a native binary with no wheel can
 /// still run it. `src/clud/` stays the one source of these files.
-const BRIDGE_SOURCES: [(&str, &str); 4] = [
+const BRIDGE_SOURCES: [(&str, &str); 5] = [
     (
         "__init__.py",
         include_str!("../../../../src/clud/__init__.py"),
+    ),
+    (
+        "backend_protocol.py",
+        include_str!("../../../../src/clud/backend_protocol.py"),
     ),
     (
         "mcp_server.py",
@@ -331,6 +335,7 @@ mod tests {
         let root = std::path::PathBuf::from(server["env"]["PYTHONPATH"].as_str().unwrap());
         for name in [
             "__init__.py",
+            "backend_protocol.py",
             "mcp_server.py",
             "mcp_validate.py",
             "serve_mcp.py",
