@@ -59,6 +59,8 @@ fn raw_admin_merges_require_the_shim() {
 
     for (command, refused) in [
         ("/usr/bin/gh pr merge 7 --admin", true),
+        ("/usr/bin/gh --admin=true pr merge 7", true),
+        ("/usr/bin/gh pr --admin=true merge 7", true),
         (
             "/usr/bin/gh -R example/project pr merge 7 --admin=true",
             true,

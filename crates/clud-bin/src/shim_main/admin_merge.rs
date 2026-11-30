@@ -22,6 +22,7 @@ struct Merge<'a> {
     auto: bool,
     help: bool,
     extra_selector: bool,
+    invalid_option_encoding: bool,
 }
 
 // pflag permits interspersed flags, --flag=value and short flag bundles.
@@ -50,39 +51,43 @@ fn parse(args: &[OsString]) -> Option<Merge<'_>> {
     let mut remaining = args.iter();
     for subcommand in ["pr", "merge"] {
         loop {
-            let word = remaining.next()?.to_str()?;
-            if word == subcommand {
+            let arg = remaining.next()?;
+            if arg == subcommand {
                 break;
             }
-            match word {
-                "-R" | "--repo" => merge.repo = flag_value(None, &mut remaining),
-                _ if word.starts_with("--repo=") => merge.repo = Some(OsStr::new(&word[7..])),
-                _ if word.starts_with("-R") => {
-                    let value = &word[2..];
-                    merge.repo = Some(OsStr::new(value.strip_prefix('=').unwrap_or(value)));
-                }
-                _ => return None,
+            // Cobra can dispatch flags written before or between subcommands.
+            if arg == "--" || !merge.option(arg, &mut remaining) {
+                return None;
             }
         }
     }
     while let Some(arg) = remaining.next() {
-        let word = arg.to_str().unwrap_or_default();
-        match word {
-            "--" => {
-                for selector in remaining {
-                    merge.extra_selector |= merge.selector.replace(selector).is_some();
-                }
-                break;
+        if arg == "--" {
+            for selector in remaining {
+                merge.extra_selector |= merge.selector.replace(selector).is_some();
             }
-            _ if word.starts_with("--") => merge.long(arg, word, &mut remaining),
-            _ if word.starts_with('-') && word != "-" => merge.short(arg, word, &mut remaining),
-            _ => merge.extra_selector |= merge.selector.replace(arg).is_some(),
+            break;
+        }
+        if !merge.option(arg, &mut remaining) {
+            merge.extra_selector |= merge.selector.replace(arg).is_some();
         }
     }
     Some(merge)
 }
 
 impl<'a> Merge<'a> {
+    fn option(&mut self, arg: &'a OsStr, remaining: &mut std::slice::Iter<'a, OsString>) -> bool {
+        if arg == "-" || !arg.as_encoded_bytes().starts_with(b"-") {
+            return false;
+        }
+        match arg.to_str() {
+            Some(word) if word.starts_with("--") => self.long(arg, word, remaining),
+            Some(word) => self.short(arg, word, remaining),
+            None => self.invalid_option_encoding = true,
+        }
+        true
+    }
+
     fn long(
         &mut self,
         arg: &'a OsStr,
@@ -340,6 +345,9 @@ pub(super) fn prepare(real: &Path, args: &[OsString]) -> Result<Option<Vec<OsStr
         } else {
             Ok(None)
         };
+    }
+    if merge.invalid_option_encoding {
+        return Err("gh admin merge flags must be UTF-8".into());
     }
     if merge.extra_selector {
         return Err("gh pr merge accepts at most one PR selector".into());

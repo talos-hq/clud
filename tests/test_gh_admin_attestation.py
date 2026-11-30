@@ -61,6 +61,7 @@ def merge_world(
     real.parent.mkdir()
     real.write_text(
         "#!/bin/sh\n"
+        'if [ "$1" = --admin=true ]; then shift; fi\n'
         'case "$1 $2" in\n'
         '  "pr view") printf "%s\\n" "$TEST_PR_JSON" ;;\n'
         '  "api --hostname") printf "%s\\n" "$TEST_POLICY" ;;\n'
@@ -138,7 +139,9 @@ def test_allowed_merge(merge_world: tuple[Path, Path, dict[str, str]], scenario:
     assert ("WARNING" in result.stderr) == (scenario == "skip")
 
 
-@pytest.mark.parametrize("scenario", ["unattested", "wrong_tree", "raced", "stale_pin"])
+@pytest.mark.parametrize(
+    "scenario", ["unattested", "wrong_tree", "raced", "stale_pin", "prefix_admin"]
+)
 def test_refused_merge(merge_world: tuple[Path, Path, dict[str, str]], scenario: str) -> None:
     alias, repo, env = merge_world
     if scenario == "wrong_tree":
@@ -149,6 +152,8 @@ def test_refused_merge(merge_world: tuple[Path, Path, dict[str, str]], scenario:
         assert Repo(repo).verify().valid == (GATE,)
     sha = _publish(repo, env, raced=scenario == "raced")
     args = ["pr", "merge", "7", "--merge", "--admin"]
+    if scenario == "prefix_admin":
+        args = ["--admin=true", *args[:-1]]
     if scenario == "stale_pin":
         args.extend(("--match-head-commit", env["TEST_BASE"]))
 
