@@ -20,7 +20,7 @@ on:
         type: string
         default: ubuntu-24.04
       reserved-runner:
-        description: JSON labels for a runner reserved by the CI caller.
+        description: JSON runner label or label list selected by the CI caller.
         required: false
         type: string
       strategy:
@@ -278,13 +278,13 @@ jobs:
           BUILD_STRATEGY: ${{ inputs.strategy }}
           BUILD_PROFILE: ${{ inputs.profile }}
           WITH_TESTS: ${{ inputs.bundle }}
-          ON_RESERVED_RUNNER: ${{ runner.environment == 'self-hosted' && inputs.reserved-runner != '' }}
+          ON_SELF_HOSTED_RUNNER: ${{ runner.environment == 'self-hosted' && inputs.reserved-runner != '' }}
         run: |
           args=(-m ci.xbuild compile --target "$BUILD_TARGET" --strategy "$BUILD_STRATEGY" --profile "$BUILD_PROFILE")
           if [[ "$WITH_TESTS" == true ]]; then
             args+=(--with-tests)
           fi
-          if [[ "$ON_RESERVED_RUNNER" != true ]]; then
+          if [[ "$ON_SELF_HOSTED_RUNNER" != true ]]; then
             exec "$VENV_PY" "${args[@]}"
           fi
 
@@ -295,7 +295,7 @@ jobs:
           if ! grep -Fq 'lost the connection to the soldr daemon' "$log"; then
             exit 1
           fi
-          echo "::warning::Soldr disconnected on the reserved runner. Retrying compilation once with its compiler cache disabled."
+          echo "::warning::Soldr disconnected on the self-hosted runner. Retrying compilation once with its compiler cache disabled."
           export ZCCACHE_DISABLE=1
           exec "$VENV_PY" "${args[@]}"
 

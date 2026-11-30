@@ -60,15 +60,12 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
     # dispatch for provenance and mode resolution, which selects full.
     mapping = "EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}"
     assert text.count(mapping) == 2
-    jobs = text.split("\njobs:", 1)[1]
-    before_reservation, reservation_and_build = jobs.split("\n  reserve-linux-x64:\n", 1)
-    reservation, after_reservation = reservation_and_build.split("\n  build-linux-x64:\n", 1)
-    direct_dispatch = "github.event_name == 'workflow_dispatch'"
-    # The reservation job may check the raw event for routing, but release
-    # candidates never enter it. Tier selection still uses the mapped event.
-    assert direct_dispatch in reservation
-    assert "!inputs.candidate_sha" in reservation
-    assert direct_dispatch not in before_reservation + after_reservation
+    for job in ("static", "queue-cache-janitor"):
+        block = text.split(f"\n  {job}:\n", 1)[1]
+        selector = block.split("runs-on: >-\n", 1)[1].split("\n    timeout-minutes:", 1)[0]
+        assert "!inputs.candidate_sha" in selector
+        assert "github.ref_type != 'tag'" in selector
+        assert "format('{0}/.github/workflows/ci.yml@', github.repository)" in selector
 
 
 def test_a_release_run_consults_no_attestation_or_reuse() -> None:

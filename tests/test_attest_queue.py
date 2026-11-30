@@ -197,11 +197,11 @@ def test_an_unattested_head_runs_hosted(repo: Path) -> None:
     assert _judge(repo, queue_head=queued).outputs()[CLIPPY] == "false"
 
 
-def test_the_switch_file_parses_and_ships_off() -> None:
+def test_the_switch_file_enables_signed_forwarding() -> None:
     shipped = attest_queue.QueuePolicy.parse(
         (attest.ROOT / attest_queue.QUEUE_POLICY).read_text(encoding="utf-8")
     )
-    assert shipped.mode == "off"
+    assert shipped.mode == "on"
     assert shipped.signers
     assert attest_queue.QueuePolicy.parse(None).mode == "off"
     with pytest.raises(ValueError, match="forward must be"):

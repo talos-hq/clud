@@ -10,11 +10,10 @@
 #            entry is the first of its group, its tree equals the PR head's
 #            tree, and GitHub verified the head's signature by a login below.
 #
-# Turning it on removes the queue's re-run as the backstop against a false
-# trailer: the signer's word replaces it for the forwarded jobs. Dylint still
-# runs hosted on every main push (cache writer) and the nightly runs
-# everything. See docs/DESIGN_DECISIONS.md#dd-227.
-forward = "off"
+# CI consumes queue attestations for Dylint only. Main pushes still run
+# Dylint to write caches, and nightly runs execute every lane.
+# See docs/DESIGN_DECISIONS.md#dd-227.
+forward = "on"
 
 # GitHub logins whose verified commit signature may carry trailers into the
 # queue. The signature covers the commit message, so it binds the trailers.

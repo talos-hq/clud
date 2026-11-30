@@ -5,11 +5,15 @@ name: Dylint
 # of one Linux matrix (#2061). Run back to back they made Dylint the slowest
 # required job once the build's dependency cook went warm.
 # The fourth leg (`crates`) owns lint-library formatting and unit/UI tests.
-# Workspace lint attestations never reduce this hosted-only leg.
+# Workspace lint attestations never reduce this unattested leg.
 
 on:
   workflow_call:
     inputs:
+      runner-labels:
+        description: JSON runner label or label list selected by the CI caller.
+        required: false
+        type: string
       source_ref:
         description: Exact source commit for the full CI run.
         required: false
@@ -44,7 +48,7 @@ env:
 jobs:
   dylint:
     name: Dylint (${{ matrix.pass }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(inputs.runner-labels || '"ubuntu-24.04"') }}
     strategy:
       fail-fast: false
       matrix:
@@ -130,7 +134,7 @@ jobs:
       # 5 GiB threshold (#2605); an earlier ungated copy of it was redundant.
       # Best effort: a local replay without these directories or sudo skips.
       - name: Free runner disk
-        if: steps.skip.outputs.reduced != 'true'
+        if: runner.environment == 'github-hosted' && steps.skip.outputs.reduced != 'true'
         run: |
           df -h / | tail -1
           for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do

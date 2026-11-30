@@ -7,17 +7,16 @@
 # bound to the commit's tree and parents: a changed byte, a rebase or a new
 # merge of main invalidates it. It is an honesty contract, not a signature.
 #
-# Hosted CI reads THIS FILE FROM THE PR BASE (a PR cannot loosen it) through
-# the hash-pinned prooft release in ci.yml's `CI mode` job. Only same-repo
-# `pull_request` runs consult it. A PR that edits this file, .github/,
-# ci.toml or local-gate.toml, a fork, or a `[ci-full]`/`[no-attest]` title
-# tag runs everything. A gate without a valid, fresh (24 h) trailer runs
-# hosted. Merge groups, main pushes, nightlies and releases never consult it.
+# CI reads the policy from the base commit through the hash-pinned prooft
+# release. Same-repository PRs can reduce checks when they have valid, fresh
+# trailers. Trust-surface edits, forks, and [ci-full]/[no-attest] PR titles
+# disable PR reductions. Merge groups consume Dylint proofs through the
+# base-controlled signing and tree checks in ci-attestations-queue.toml.
 #
 # A job entry reduces the matching check in place: it still starts and
 # reports success, but skips its setup and checks. Dylint legs are the
 # `matrix.pass` entries of `_dylint.yml:dylint`, one entry per leg, so a
-# host that cannot run one cross pass still earns the others. The hosted-only
+# host that cannot run one cross pass still earns the others. The
 # `crates` leg formats and tests all dylints/* libraries; no trailer can reduce
 # it. Dylint gates prove workspace linting and library loading, not unit/UI tests.
 version: 1
@@ -30,7 +29,7 @@ mode: shadow
 # every Rust source and manifest, toolchain and lint config, dylints/**, the
 # files the crates include_str!/include_bytes! (tests/test_attest.py checks
 # each include is covered), and ci/** where the lane commands live. A
-# changed input reruns the lane. The merge queue never consumes any of this.
+# changed input reruns the lane.
 lanes:
   clippy:
     inputs: ["**/*.rs", "**/Cargo.toml", Cargo.lock, "rust-toolchain*", "**/rust-toolchain*", "**/.rustfmt.toml", "**/rustfmt.toml", "**/clippy.toml", "**/.clippy.toml", "**/.cargo/**", "crates/**", "testbins/**", "dylints/**", "clud-webterm/**", "proto/**", "src/clud/**", "tests/fixtures/**", "docs/architecture/grind.md", "docs/cli-grammar.md", "models/README.md", "bosn/Dockerfile", ".claude/settings.json", ".codex/hooks.json", "ci/**", pyproject.toml, uv.lock, ci-attestations.yml]
