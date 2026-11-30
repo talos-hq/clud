@@ -49,7 +49,8 @@ Dispatch owns three things:
    chain of aliases only moves later on PATH and cannot loop. Argv, stdio and
    the exit status are the real binary's. Passthrough prints nothing; the
    only failure is `127` with one `<name>: command not found` line when no
-   real binary exists.
+   real binary exists. The [admin merge gate](#admin-merge-attestation)
+   also runs in standalone `gh` passthrough.
 
 A `Native` alias (`safe-rm`, `safe-mktemp`) is a clud command, not a relay. It
 runs its own out-of-session mode: `safe-rm`'s roots fall back to the git
@@ -61,6 +62,40 @@ handler names a session key or `CLUD_EXE`, calls `exit`, returns `127`, or
 re-grows an argv\[0\] chain. It also fails if dispatch or the installers
 hardcode an alias name. `shim_registry`'s own tests keep the key literals in
 that one file and require every deletion-rules safe alias to have a row.
+
+## Admin merge attestation
+
+The `gh` shim checks admin merges in both a clud session and a regular
+shell. It resolves the PR using GitHub CLI and reads the prooft policy
+from the PR base. It fetches the current PR head into a temporary
+repository, checks it with `prooft verify` and `prooft emit`, and requires
+a nonempty bundle of valid trailers for the exact head tree. The shim
+passes the verified SHA as `--match-head-commit`, so GitHub refuses a
+merge if someone updates the PR between verification and the merge.
+
+This requires `git`, authenticated GitHub CLI, and `prooft` on PATH.
+Clud agent sessions already put the shim first. To enable it in a regular
+POSIX shell, create a `gh` alias executable pointing at a current native
+`clud` binary and prepend its directory to PATH:
+
+```sh
+mkdir -p "$HOME/.local/share/clud/gh-bin"
+ln -s "$(command -v clud)" "$HOME/.local/share/clud/gh-bin/gh"
+export PATH="$HOME/.local/share/clud/gh-bin:$PATH"
+```
+
+Persist the PATH line in your shell startup file for future shells. On
+Windows, place a copy of the current native `clud.exe` named `gh.exe` in
+its own PATH directory ahead of GitHub CLI. Keep that copy current when
+upgrading clud.
+
+Use `gh pr merge NUMBER --merge --admin` for an attested head. An explicit
+`--admin --skip-attestation` prints a warning and still pins the resolved
+head. The shim consumes the skip flag before relaying. Ordinary merges
+use the existing GitHub checks. Clud's shell hook refuses direct invocations
+of raw `gh` or `ghd gh` for admin merges. The gate applies to commands
+that use the shim, so GitHub's web UI and direct API clients remain subject
+to GitHub's own rules.
 
 ## A hook that lost its alias
 

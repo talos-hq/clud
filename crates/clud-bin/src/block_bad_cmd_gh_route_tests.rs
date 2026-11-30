@@ -52,3 +52,32 @@ fn other_dialects_are_not_rewritten() {
         None
     );
 }
+
+#[test]
+fn raw_admin_merges_require_the_shim() {
+    use super::super::block_bad_cmd_shell::rule_words;
+
+    for (command, refused) in [
+        ("/usr/bin/gh pr merge 7 --admin", true),
+        (
+            "/usr/bin/gh -R example/project pr merge 7 --admin=true",
+            true,
+        ),
+        ("env \"$CLUD_GH_SHIM_TARGET\" pr merge 7 --admin", true),
+        ("ghd gh pr merge 7 --admin --skip-attestation", true),
+        ("/usr/bin/gh pr merge 7 --admin=false", false),
+        ("/usr/bin/gh pr merge 7 -b --admin", false),
+        ("gh pr merge 7 --admin", false),
+        ("/usr/bin/gh pr merge 7 --merge", false),
+    ] {
+        let script = parse_command_with_home(command, ShellDialect::Posix, None, None);
+        assert_eq!(
+            script
+                .invocations
+                .iter()
+                .any(|inv| admin_merge_refusal(&rule_words(inv)).is_some()),
+            refused,
+            "{command}",
+        );
+    }
+}
