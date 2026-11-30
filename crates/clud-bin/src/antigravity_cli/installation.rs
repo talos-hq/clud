@@ -59,19 +59,7 @@ pub(super) fn install() -> Result<PathBuf, String> {
     };
     let script = temp.path().join(name);
     std::fs::write(&script, source).map_err(|error| error.to_string())?;
-    let (argv, env) = installer_command(platform, &home, &script)?;
-    let process = NativeProcess::new(ProcessConfig {
-        command: CommandSpec::Argv(argv),
-        cwd: Some(home),
-        env: Some(env),
-        capture: false,
-        stderr_mode: StderrMode::Stdout,
-        creationflags: None,
-        create_process_group: false,
-        stdin_mode: StdinMode::Inherit,
-        nice: None,
-        address_space_limit_bytes: None,
-    });
+    let process = NativeProcess::new(installer_config(platform, home, &script)?);
     process.start().map_err(|error| error.to_string())?;
     let exit = process.wait(None).map_err(|error| error.to_string())?;
     if exit != 0 {
@@ -91,13 +79,13 @@ fn require_digest(script: &[u8], expected: &str) -> Result<(), String> {
     }
 }
 
-fn installer_command(
+fn installer_config(
     platform: InstallPlatform,
-    home: &Path,
+    home: PathBuf,
     script: &Path,
-) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+) -> Result<ProcessConfig, String> {
     let script = script.to_string_lossy().into_owned();
-    if platform == InstallPlatform::Windows {
+    let (argv, env) = if platform == InstallPlatform::Windows {
         let root = std::env::var("SystemRoot").map_err(|error| error.to_string())?;
         let system = Path::new(&root).join("System32");
         let shell = system
@@ -114,7 +102,7 @@ fn installer_command(
                 .ok()
                 .map(|value| (key.to_string(), value))
         }));
-        return Ok((
+        (
             vec![
                 shell,
                 "-NoProfile".into(),
@@ -124,17 +112,31 @@ fn installer_command(
                 script,
             ],
             env,
-        ));
-    }
-    let shell = std::env::var("SHELL").ok();
-    let mut env = crate::backend_bootstrap::trusted_codex_update_env(home, None, shell.as_deref());
-    env.retain(|(key, _)| key != "CODEX_NON_INTERACTIVE");
-    let bash = if Path::new("/run/current-system/sw/bin/bash").is_file() {
-        "/run/current-system/sw/bin/bash"
+        )
     } else {
-        "/bin/bash"
+        let shell = std::env::var("SHELL").ok();
+        let mut env =
+            crate::backend_bootstrap::trusted_codex_update_env(&home, None, shell.as_deref());
+        env.retain(|(key, _)| key != "CODEX_NON_INTERACTIVE");
+        let bash = if Path::new("/run/current-system/sw/bin/bash").is_file() {
+            "/run/current-system/sw/bin/bash"
+        } else {
+            "/bin/bash"
+        };
+        (vec![bash.into(), script], env)
     };
-    Ok((vec![bash.into(), script], env))
+    Ok(ProcessConfig {
+        command: CommandSpec::Argv(argv),
+        cwd: Some(home),
+        env: Some(env),
+        capture: false,
+        stderr_mode: StderrMode::Stdout,
+        creationflags: None,
+        create_process_group: false,
+        stdin_mode: StdinMode::Inherit,
+        nice: None,
+        address_space_limit_bytes: None,
+    })
 }
 
 #[cfg(test)]
