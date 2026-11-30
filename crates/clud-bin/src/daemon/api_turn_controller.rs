@@ -367,7 +367,7 @@ fn observe_line(
                 session_id,
                 Some(turn_id.to_string()),
                 "backend_result".to_string(),
-                bounded_value(payload),
+                bounded_antigravity_result(payload),
             );
             return Some(failed);
         }
@@ -422,6 +422,29 @@ fn bounded_value(value: Value) -> Value {
     } else {
         json!({"truncated": true})
     }
+}
+
+fn bounded_antigravity_result(value: Value) -> Value {
+    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= EVENT_LINE_MAX_BYTES) {
+        return value;
+    }
+    let text = |key: &str, limit: usize| {
+        value[key]
+            .as_str()
+            .map(|text| text.chars().take(limit).collect::<String>())
+    };
+    let usage = &value["usage"];
+    let usage = serde_json::to_vec(usage)
+        .is_ok_and(|bytes| bytes.len() <= 1024)
+        .then_some(usage);
+    json!({
+        "conversation_id": text("conversation_id", 64),
+        "status": text("status", 32),
+        "response": text("response", 700),
+        "error": text("error", 200),
+        "usage": usage,
+        "truncated": true,
+    })
 }
 
 #[cfg(test)]
@@ -585,6 +608,21 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn oversized_antigravity_answers_keep_usage_and_error_evidence() {
+        let result = bounded_antigravity_result(json!({
+            "conversation_id": "google-id",
+            "status": "ERROR",
+            "response": "long".repeat(EVENT_LINE_MAX_BYTES),
+            "error": "provider error",
+            "usage": {"total_tokens": 12},
+        }));
+        assert_eq!(result["usage"]["total_tokens"], 12);
+        assert_eq!(result["error"], "provider error");
+        assert_eq!(result["truncated"], true);
+        assert!(serde_json::to_vec(&result).unwrap().len() <= EVENT_LINE_MAX_BYTES);
     }
 
     #[test]
