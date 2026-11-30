@@ -100,6 +100,8 @@ def _build_argv(prompt: str, backend: str, model: str, extra_flags: str) -> list
         argv.append("--codex")
     elif backend == "claude":
         argv.append("--claude")
+    elif backend == "antigravity":
+        argv.append("--antigravity")
     if model:
         argv.extend(("--model", model))
     if extra_flags:
@@ -190,7 +192,7 @@ async def run(
         prompt: The prompt passed to `clud -p`. This is a full autonomous agent
             run: clud launches Claude Code (default) or Codex in YOLO mode and
             lets it work on the prompt (e.g. "write a 4-paragraph song").
-        backend: Which harness clud drives: "claude" (default) or "codex".
+        backend: Which harness clud drives: "claude" (default), "codex", or "antigravity".
         cwd: Working directory for the run (defaults to clud's current dir).
         model: Optional model override passed through as `--model <model>`.
         timeout: Maximum seconds to wait for the run before terminating it.
@@ -373,6 +375,11 @@ def _extract_text(events: list) -> str:  # noqa: C901
     """Best-effort plain-text answer assembled from normalised backend JSONL."""
     parts: list[str] = []
     for ev in events:
+        if ev.get("kind") == "backend_result":
+            result = ev.get("data")
+            if isinstance(result, dict) and isinstance(result.get("response"), str):
+                parts.append(result["response"])
+            continue
         if ev.get("kind") != "raw_jsonl":
             continue
         data = ev.get("data")
@@ -793,6 +800,25 @@ async def _result_payload(
     }
     if waited_s is not None:
         payload["waited_s"] = round(waited_s, 1)
+    if snapshot["_record"].get("backend") == "antigravity":
+        provider_result = next(
+            (
+                event["data"]
+                for event in reversed(collected["events"])
+                if event.get("kind") == "backend_result" and isinstance(event.get("data"), dict)
+            ),
+            None,
+        )
+        if provider_result:
+            for key in ("conversation_id", "usage"):
+                if key in provider_result:
+                    payload[key] = provider_result[key]
+        if payload["turn"].get("state") == "failed":
+            payload["last_error"] = (
+                (provider_result or {}).get("error")
+                or payload["last_error"]
+                or payload["turn"].get("disposition")
+            )
     if include_events:
         payload["events"] = collected["events"]
     if not snapshot["done"]:
@@ -892,12 +918,12 @@ async def session_start(
         prompt: The task prompt. This is a full autonomous agent run under
             `clud` (Claude Code by default, Codex with backend="codex") in YOLO
             mode unless `safe` is set; write it self-contained.
-        backend: "claude" (default) or "codex".
+        backend: "claude" (default), "codex", or "antigravity".
         cwd: Absolute path (or `~`/relative, normalised) to run in. Defaults to
             the bridge's working directory.
         model: Optional model override (`--model`), e.g. "claude-opus-5" or,
             with backend="codex", "gpt-6-astra".
-        safe: Create the session in non-YOLO ("safe") mode.
+        safe: Create the session in non-YOLO ("safe") mode. Antigravity uses Google permissions.
         name: Optional human label for the session.
         resume_session_id: Continue an existing session instead of creating a
             new one (multi-turn). The stored settings/cwd are reused.
@@ -1191,8 +1217,8 @@ async def session_inject(
     Each entry records
     `message_sha256` as provenance.
 
-    Works for daemon sessions (`session_start`) on the claude and codex
-    harnesses. A terminated session returns `session_sealed`. An unsupported
+    Works for daemon sessions (`session_start`) on Claude, Codex, and
+    Antigravity. A terminated session returns `session_sealed`. An unsupported
     harness returns `harness_not_supported` and names the harness.
     Interactive PTY sessions are not daemon sessions; use `board_post` for
     those.
@@ -1666,7 +1692,7 @@ async def dry_run(
 
     Args:
         prompt: The prompt that would be passed to `clud -p`.
-        backend: "claude" (default) or "codex".
+        backend: "claude" (default), "codex", or "antigravity".
         model: Optional `--model` override.
         extra_flags: Optional space-separated extra clud flags.
     """
@@ -1683,6 +1709,8 @@ async def dry_run(
     argv = [clud_bin, "--dry-run", "-p", prompt]
     if backend == "codex":
         argv.append("--codex")
+    elif backend == "antigravity":
+        argv.append("--antigravity")
     if model:
         argv.extend(("--model", model))
     if extra_flags:
@@ -1725,7 +1753,7 @@ async def run_json(
 
     Args:
         prompt: The task message for the turn.
-        backend: "claude" (default) or "codex".
+        backend: "claude" (default), "codex", or "antigravity".
         cwd: Working directory for the run (defaults to the bridge's cwd).
         model: Optional model override persisted on the session.
         safe: If true, create the session in `--safe` (non-YOLO) mode.

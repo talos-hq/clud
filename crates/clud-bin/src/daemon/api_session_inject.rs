@@ -16,9 +16,9 @@ use super::api_session_lifecycle::{ApiSessionLifecycle, LifecycleError, Lifecycl
 use super::api_sessions::{
     ApiSessionRecord, ApiSessionState, ApiSessionStore, ApiSessionStoreError,
 };
+use super::headless_adapter::ManagedTurnPlan;
 use super::types::unix_millis_now;
 use crate::backend::HarnessSelection;
-use crate::command::LaunchPlan;
 
 /// Upper bound on how long the end-of-turn drain waits for the controller
 /// to seal the turn whose process just exited.
@@ -481,7 +481,7 @@ pub(super) fn next_queued(record: &ApiSessionRecord) -> Option<&ApiInjectionReco
 }
 
 /// Builds the resume (or first) turn plan for a message.
-pub type PlanBuilder = fn(&ApiSessionRecord, String) -> Result<LaunchPlan, String>;
+pub type PlanBuilder = fn(&ApiSessionRecord, String) -> Result<ManagedTurnPlan, String>;
 
 impl ApiSessionLifecycle {
     /// Accept an injection: record it, then deliver now (idle session or
@@ -570,7 +570,7 @@ impl ApiSessionLifecycle {
         };
         let key = format!("inject-{}", entry.seq);
         let fingerprint = format!("inject:v1:{}:{}", entry.seq, entry.client_msg_id);
-        let settled = match self.submit(session_id, plan, Some(key), fingerprint, replace) {
+        let settled = match self.submit_managed(session_id, plan, Some(key), fingerprint, replace) {
             Ok(LifecycleReply::Started { turn_id, .. } | LifecycleReply::Replayed { turn_id }) => {
                 Ok(turn_id)
             }
@@ -672,7 +672,7 @@ pub(super) fn handle_http(
             request,
             422,
             "harness_not_supported",
-            &format!("harness '{harness}' cannot take injected turns; supported: claude, codex"),
+            &format!("harness '{harness}' cannot take injected turns; supported: claude, codex, antigravity"),
         ),
         Err(InjectError::Conflict) => reply(
             request,
@@ -737,7 +737,7 @@ mod tests {
         }
     }
 
-    fn no_plan(_: &ApiSessionRecord, _: String) -> Result<LaunchPlan, String> {
+    fn no_plan(_: &ApiSessionRecord, _: String) -> Result<ManagedTurnPlan, String> {
         Err("no plan in unit tests".to_string())
     }
 
@@ -1020,7 +1020,7 @@ mod tests {
         assert_eq!(next_queued(&stored).unwrap().client_msg_id, "n-1");
     }
 
-    fn must_not_build(_: &ApiSessionRecord, message: String) -> Result<LaunchPlan, String> {
+    fn must_not_build(_: &ApiSessionRecord, message: String) -> Result<ManagedTurnPlan, String> {
         panic!("a superseded directive reached plan building: {message}");
     }
 

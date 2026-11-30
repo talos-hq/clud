@@ -37,6 +37,13 @@ and `clud --antigravity conversations list --limit 10`. The legacy `--`
 separator also works. clud rejects `--safe` and `--unsafe` for this launch
 path. Antigravity's own permissions and sandbox settings apply.
 
+The daemon API and MCP `session_start` accept `backend="antigravity"` for
+managed headless sessions. clud stores the native conversation ID and uses it
+for subsequent turns on the same clud session. The event stream retains
+Google's final response, status, and token usage. Native diagnostics are
+kept separate from protocol events. A missing final result or a Google error
+marks the turn failed, including when `agy` exits with code zero.
+
 ## Resolution
 
 `backend::resolve_launch_target` is the single precedence and validation

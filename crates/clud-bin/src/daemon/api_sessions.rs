@@ -35,6 +35,17 @@ pub const MAX_EVENT_DATA_BYTES: usize = 32 * 1024;
 pub enum ApiSessionBackend {
     Claude,
     Codex,
+    Antigravity,
+}
+
+impl ApiSessionBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

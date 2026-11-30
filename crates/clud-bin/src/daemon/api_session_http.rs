@@ -14,14 +14,14 @@ use crate::args::Args;
 use crate::backend::{
     Backend, HarnessSelection, ModelProvider, PreferenceSource, ResolvedLaunchTarget, RoutingMode,
 };
-use crate::command::{HeadlessSession, HeadlessTurnRequest, LaunchPlan};
+use crate::command::{HeadlessSession, HeadlessTurnRequest};
 
 use super::api_session_lifecycle::{ApiSessionLifecycle, LifecycleError, LifecycleReply};
 use super::api_sessions::{
     ApiSessionBackend, ApiSessionEvent, ApiSessionRecord, ApiSessionStore, ApiSessionStoreError,
     CreateApiSession, ResolvedApiSessionSettings, DEFAULT_EVENT_LIMIT,
 };
-use super::headless_adapter::build_turn_plan;
+use super::headless_adapter::{antigravity_turn_plan, build_turn_plan, ManagedTurnPlan};
 use super::http::http_response::{read_body, respond_json};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -53,7 +53,7 @@ impl Drop for TestHeadlessExecutableGuard {
 /// The HTTP DTO never chooses a command line. Production always resolves the
 /// installed backend executable; unit request tests may substitute one
 /// already-built mock executable without widening the HTTP contract.
-fn headless_command(backend: Backend) -> (String, Vec<String>) {
+fn headless_command(executable: &str) -> (String, Vec<String>) {
     #[cfg(test)]
     if let Some(command) = TEST_HEADLESS_EXECUTABLE
         .get_or_init(|| Mutex::new(None))
@@ -63,7 +63,7 @@ fn headless_command(backend: Backend) -> (String, Vec<String>) {
     {
         return command;
     }
-    (backend.executable_name().to_string(), Vec::new())
+    (executable.to_string(), Vec::new())
 }
 
 #[cfg(test)]
@@ -119,13 +119,7 @@ fn register_board_card(record: &super::api_sessions::ApiSessionRecord, parent: O
                 .to_string_lossy()
                 .into_owned(),
         ),
-        kind: Some(
-            match record.backend {
-                super::api_sessions::ApiSessionBackend::Claude => "claude",
-                super::api_sessions::ApiSessionBackend::Codex => "codex",
-            }
-            .to_string(),
-        ),
+        kind: Some(record.backend.as_str().to_string()),
         repo: super::gc_service::repo_branch_probe::origin_github_slug(&record.cwd),
         branch: super::gc_service::repo_branch_probe::current_branch(&record.cwd),
         working_on: None,
@@ -286,13 +280,43 @@ fn new_claude_session_id() -> Result<String, String> {
     crate::session_history::new_session_uuid()
 }
 
-pub(super) fn turn_plan(record: &ApiSessionRecord, message: String) -> Result<LaunchPlan, String> {
+pub(super) fn turn_plan(
+    record: &ApiSessionRecord,
+    message: String,
+) -> Result<ManagedTurnPlan, String> {
     if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
         return Err("message must be non-empty and at most 64 KiB".to_string());
+    }
+    if record.backend == ApiSessionBackend::Antigravity {
+        if record.resolved_settings.safe {
+            return Err("clud safe mode is unavailable with Antigravity".into());
+        }
+        let resume = if record.generation == 0 {
+            None
+        } else {
+            Some(
+                record
+                    .provider_session_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("provider identity is required to resume")?,
+            )
+        };
+        let (executable, test_arguments) = headless_command("agy");
+        let mut plan = antigravity_turn_plan(
+            &executable,
+            &record.cwd,
+            record.resolved_settings.model.as_deref(),
+            resume,
+            message,
+        );
+        plan.command.splice(1..1, test_arguments);
+        return Ok(plan);
     }
     let backend = match record.backend {
         ApiSessionBackend::Claude => Backend::Claude,
         ApiSessionBackend::Codex => Backend::Codex,
+        ApiSessionBackend::Antigravity => unreachable!("Antigravity handled above"),
     };
     let mut argv = vec!["clud".to_string()];
     if record.resolved_settings.safe {
@@ -338,7 +362,7 @@ pub(super) fn turn_plan(record: &ApiSessionRecord, message: String) -> Result<La
         },
         (_, None) => return Err("provider identity is required to resume".to_string()),
     };
-    let (executable, _test_arguments) = headless_command(backend);
+    let (executable, _test_arguments) = headless_command(backend.executable_name());
     let plan = build_turn_plan(
         &args,
         target,
@@ -349,13 +373,8 @@ pub(super) fn turn_plan(record: &ApiSessionRecord, message: String) -> Result<La
             session,
         },
     )?;
-    #[cfg(test)]
-    {
-        let mut plan = plan;
-        plan.command.splice(1..1, _test_arguments);
-        Ok(plan)
-    }
-    #[cfg(not(test))]
+    let mut plan = ManagedTurnPlan::from_launch(plan)?;
+    plan.command.splice(1..1, _test_arguments);
     Ok(plan)
 }
 
@@ -397,6 +416,14 @@ pub(super) fn handle(
                 "expected typed backend and cwd",
             );
         };
+        if body.backend == ApiSessionBackend::Antigravity && body.safe {
+            return error(
+                request,
+                422,
+                "unsupported_policy",
+                "clud safe mode is unavailable with Antigravity",
+            );
+        }
         let board_parent = body.board_parent.clone();
         return match store.create(CreateApiSession {
             backend: body.backend,
@@ -557,7 +584,13 @@ pub(super) fn handle(
                     )
                 }
             };
-            match lifecycle.submit(id, plan, key, request_fingerprint, body.interrupt_running) {
+            match lifecycle.submit_managed(
+                id,
+                plan,
+                key,
+                request_fingerprint,
+                body.interrupt_running,
+            ) {
                 Ok(LifecycleReply::Started {
                     generation,
                     turn_id,
@@ -659,16 +692,46 @@ mod tests {
             claude_plan.cwd.as_deref(),
             Some(claude.cwd.to_string_lossy().as_ref())
         );
-        assert_eq!(claude_plan.backend, Backend::Claude);
+        assert_eq!(claude_plan.backend, ApiSessionBackend::Claude);
         assert!(claude_plan
             .command
             .windows(2)
             .any(|pair| pair[0] == "--session-id"));
         let codex = record(&temp, ApiSessionBackend::Codex);
         let codex_plan = turn_plan(&codex, "hello".to_string()).unwrap();
-        assert_eq!(codex_plan.backend, Backend::Codex);
+        assert_eq!(codex_plan.backend, ApiSessionBackend::Codex);
         assert!(codex_plan.command.iter().any(|part| part == "exec"));
         assert!(turn_plan(&claude, " ".to_string()).is_err());
+    }
+
+    #[test]
+    fn antigravity_turns_use_native_ndjson_and_resume_by_google_id() {
+        let temp = TemporaryDirectory::new().unwrap();
+        let mut session = record(&temp, ApiSessionBackend::Antigravity);
+        assert!(turn_plan(&session, "hello".into()).is_err());
+        session.resolved_settings.safe = false;
+        session.resolved_settings.model = Some("gemini-model".into());
+        let plan = turn_plan(&session, "hello".into()).unwrap();
+        assert_eq!(plan.backend, ApiSessionBackend::Antigravity);
+        assert_eq!(
+            &plan.command[1..],
+            [
+                "--model",
+                "gemini-model",
+                "--print",
+                "hello",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+        session.generation = 1;
+        assert!(turn_plan(&session, "again".into()).is_err());
+        session.provider_session_id = Some("google-id".into());
+        let resumed = turn_plan(&session, "again".into()).unwrap();
+        assert!(resumed
+            .command
+            .windows(2)
+            .any(|args| args == ["--conversation", "google-id"]));
     }
 
     #[test]

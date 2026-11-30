@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use running_process::NativeProcess;
 use sysinfo::Signal;
 
+pub use super::headless_adapter::ManagedTurnPlan;
 use crate::command::LaunchPlan;
 
 use super::activity::DaemonActivity;
@@ -79,14 +80,26 @@ impl ApiSessionLifecycle {
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-    )]
     pub fn submit(
         &self,
         session_id: &str,
         plan: LaunchPlan,
+        key: Option<String>,
+        fingerprint: String,
+        replace: bool,
+    ) -> Result<LifecycleReply, LifecycleError> {
+        let plan = ManagedTurnPlan::from_launch(plan).map_err(LifecycleError::Launch)?;
+        self.submit_managed(session_id, plan, key, fingerprint, replace)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
+    )]
+    pub(super) fn submit_managed(
+        &self,
+        session_id: &str,
+        plan: ManagedTurnPlan,
         key: Option<String>,
         fingerprint: String,
         replace: bool,

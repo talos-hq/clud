@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::api_sessions::{ApiSessionBackend, ApiSessionState, ApiSessionStore};
+use crate::daemon::api_sessions::{ApiSessionState, ApiSessionStore};
 
 pub(super) fn build_dashboard_state(
     state_dir: &Path,
@@ -178,13 +178,7 @@ fn merge_api_sessions(sessions: &mut Vec<SessionView>, state_dir: &Path) {
             id: record.id,
             kind: "api".to_string(),
             source: "api".to_string(),
-            backend: Some(
-                match record.backend {
-                    ApiSessionBackend::Claude => "claude",
-                    ApiSessionBackend::Codex => "codex",
-                }
-                .to_string(),
-            ),
+            backend: Some(record.backend.as_str().to_string()),
             launch_mode: Some("subprocess".to_string()),
             name: record.name,
             cwd: Some(record.cwd.display().to_string()),

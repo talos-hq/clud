@@ -1,13 +1,65 @@
-//! Typed CLI-only adapter for daemon-managed Claude and Codex turns.
+//! Typed CLI adapter for daemon-managed turns.
 //!
 //! Lifecycle code owns persistence and output draining. This module owns only
 //! canonical plan construction and interpretation of individual JSONL lines.
 
 use serde_json::Value;
 
+use super::api_sessions::ApiSessionBackend;
 use crate::args::Args;
 use crate::backend::{Backend, ResolvedLaunchTarget};
 use crate::command::{build_headless_turn_plan, HeadlessTurnRequest, LaunchPlan};
+
+pub struct ManagedTurnPlan {
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    pub backend: ApiSessionBackend,
+    pub unsafe_mode: bool,
+}
+
+impl ManagedTurnPlan {
+    pub fn from_launch(plan: LaunchPlan) -> Result<Self, String> {
+        let backend = match plan.backend {
+            Backend::Claude => ApiSessionBackend::Claude,
+            Backend::Codex => ApiSessionBackend::Codex,
+            _ => return Err("unsupported API turn backend".into()),
+        };
+        Ok(Self {
+            command: plan.command,
+            cwd: plan.cwd,
+            backend,
+            unsafe_mode: plan.unsafe_mode,
+        })
+    }
+}
+
+pub(super) fn antigravity_turn_plan(
+    executable: &str,
+    cwd: &std::path::Path,
+    model: Option<&str>,
+    resume: Option<&str>,
+    message: String,
+) -> ManagedTurnPlan {
+    let mut command = vec![executable.to_string()];
+    if let Some(model) = model {
+        command.extend(["--model".into(), model.into()]);
+    }
+    if let Some(id) = resume {
+        command.extend(["--conversation".into(), id.into()]);
+    }
+    command.extend([
+        "--print".into(),
+        message,
+        "--output-format".into(),
+        "stream-json".into(),
+    ]);
+    ManagedTurnPlan {
+        command,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        backend: ApiSessionBackend::Antigravity,
+        unsafe_mode: false,
+    }
+}
 
 /// Build a captured initial or resumed provider turn. The request surface has
 /// no raw argv or environment fields.
@@ -26,13 +78,21 @@ pub(super) fn build_turn_plan(
 #[allow(dead_code)] // The controller lands in the following lifecycle slice.
 pub(super) enum BackendEvent {
     ProviderSessionId(String),
+    AntigravityResult {
+        id: Option<String>,
+        payload: Value,
+        failed: bool,
+    },
     Opaque(Value),
-    Malformed { line: String, error: String },
+    Malformed {
+        line: String,
+        error: String,
+    },
 }
 
 /// Parse one JSONL record without treating future provider events as errors.
 #[allow(dead_code)] // The worker output observer lands in the following slice.
-pub(super) fn parse_backend_event(backend: Backend, line: &str) -> BackendEvent {
+pub(super) fn parse_backend_event(backend: ApiSessionBackend, line: &str) -> BackendEvent {
     let value = match serde_json::from_str::<Value>(line) {
         Ok(value) => value,
         Err(error) => {
@@ -42,21 +102,41 @@ pub(super) fn parse_backend_event(backend: Backend, line: &str) -> BackendEvent 
             }
         }
     };
+    if backend == ApiSessionBackend::Antigravity {
+        if let Some(payload) = value.get("result").filter(|_| value["event"] == "result") {
+            return BackendEvent::AntigravityResult {
+                id: payload["conversation_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+                failed: payload["status"] != "SUCCESS",
+                payload: payload.clone(),
+            };
+        }
+        if value["event"] == "init" {
+            if let Some(id) = value["conversation_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            {
+                return BackendEvent::ProviderSessionId(id.to_string());
+            }
+        }
+        return BackendEvent::Opaque(value);
+    }
     let identity = match backend {
-        Backend::Claude => value
+        ApiSessionBackend::Claude => value
             .get("type")
             .and_then(Value::as_str)
             .filter(|kind| *kind == "system")
             .and_then(|_| value.get("subtype").and_then(Value::as_str))
             .filter(|kind| *kind == "init")
             .and_then(|_| value.get("session_id").and_then(Value::as_str)),
-        Backend::Codex => value
+        ApiSessionBackend::Codex => value
             .get("type")
             .and_then(Value::as_str)
             .filter(|kind| *kind == "thread.started")
             .and_then(|_| value.get("thread_id").and_then(Value::as_str)),
-        Backend::DeepSeek => None,
-        Backend::OpenCode => value.get("sessionID").and_then(Value::as_str),
+        ApiSessionBackend::Antigravity => unreachable!("Antigravity was handled above"),
     };
     identity
         .filter(|id| !id.is_empty())
@@ -230,24 +310,27 @@ mod tests {
     fn parser_extracts_ids_and_keeps_unknown_and_malformed_records() {
         assert_eq!(
             parse_backend_event(
-                Backend::Claude,
+                ApiSessionBackend::Claude,
                 r#"{"type":"system","subtype":"init","session_id":"claude-uuid"}"#
             ),
             BackendEvent::ProviderSessionId("claude-uuid".to_string())
         );
         assert_eq!(
             parse_backend_event(
-                Backend::Codex,
+                ApiSessionBackend::Codex,
                 r#"{"type":"thread.started","thread_id":"thread-123"}"#
             ),
             BackendEvent::ProviderSessionId("thread-123".to_string())
         );
         assert!(matches!(
-            parse_backend_event(Backend::Codex, r#"{"type":"future.event","data":1}"#),
+            parse_backend_event(
+                ApiSessionBackend::Codex,
+                r#"{"type":"future.event","data":1}"#
+            ),
             BackendEvent::Opaque(_)
         ));
         assert!(matches!(
-            parse_backend_event(Backend::Claude, "not json"),
+            parse_backend_event(ApiSessionBackend::Claude, "not json"),
             BackendEvent::Malformed { .. }
         ));
     }

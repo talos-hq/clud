@@ -11,7 +11,7 @@ Code and Codex backends.
 - [x] Reject clud safety options on the standalone launch with an explicit
   diagnostic. Google owns permission enforcement on this path. Report
   unsupported clud-only options clearly.
-- [ ] Register the backend for managed sessions. Exercise start, send, resume,
+- [x] Register the backend for managed sessions. Exercise start, send, resume,
   cancel, and failure handling. Decode native NDJSON into clud events and
   preserve Google's conversation ID, errors, and usage.
 - [ ] Verify multi-turn JSON from stdin and evaluate ACP for approvals and
@@ -26,3 +26,8 @@ The installed `agy` 1.5.20 responded to sequential ACP `initialize` and
 `session/list` requests for this workspace. The list returns `sessionId`,
 `cwd`, `title`, and `updatedAt`. Wait for the initialize response before
 writing the list request.
+
+The local daemon smoke verified start, a second turn using the same Google
+conversation ID, interruption, and an invalid-model failure. Two JSON stdin
+turns sent through direct clud flags also used one conversation and retained
+context.

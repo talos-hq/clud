@@ -47,21 +47,15 @@ def _fake_clud(tmp_path: Path, stdout_text: str) -> str:
     the launcher only has to be something each platform will exec.
     """
     impl = tmp_path / "fake_clud_impl.py"
-    impl.write_text(
-        f"import sys\nsys.stdout.write({stdout_text!r})\n", encoding="utf-8"
-    )
+    impl.write_text(f"import sys\nsys.stdout.write({stdout_text!r})\n", encoding="utf-8")
     if os.name == "nt":
         # CreateProcess does run `.cmd` (via cmd.exe); it will not run a
         # extension-less script.
         launcher = tmp_path / "fake-clud.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8"
-        )
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8")
     else:
         launcher = tmp_path / "fake-clud"
-        launcher.write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8"
-        )
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8")
         launcher.chmod(0o755)
     return str(launcher)
 
@@ -103,6 +97,24 @@ def test_resolve_cwd_expands_and_absolutizes(bridge, monkeypatch, tmp_path: Path
     assert bridge._resolve_cwd("~/work", "") == str(tmp_path / "work")
     assert bridge._resolve_cwd("rel/dir", "") == str(tmp_path / "rel" / "dir")
     assert bridge._resolve_cwd(str(tmp_path), "") == str(tmp_path)
+
+
+def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bridge) -> None:
+    assert bridge._build_argv("hi", "antigravity", "gemini", "--mode plan")[1:] == [
+        "-p",
+        "hi",
+        "--antigravity",
+        "--model",
+        "gemini",
+        "--mode",
+        "plan",
+    ]
+    result = {"response": "hello", "status": "SUCCESS", "usage": {"total_tokens": 12}}
+    events = [
+        {"kind": "raw_jsonl", "data": {"line": json.dumps({"event": "result", "result": result})}},
+        {"kind": "backend_result", "data": result},
+    ]
+    assert bridge._extract_text(events) == "hello"
 
 
 def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
@@ -174,17 +186,13 @@ def test_extract_text_collapses_the_result_echo(bridge) -> None:
 def test_dry_run_returns_the_launch_plan_json(bridge, tmp_path: Path, monkeypatch) -> None:
     fake = _fake_clud(tmp_path, '{"model_provider":"claude","dry_run":true}\n')
     monkeypatch.setenv("CLUD_BIN", fake)
-    result = asyncio.run(
-        bridge.dry_run("hello", _FakeCtx(), backend="codex", model="terra")
-    )
+    result = asyncio.run(bridge.dry_run("hello", _FakeCtx(), backend="codex", model="terra"))
     plan = json.loads(result)
     assert plan["model_provider"] == "claude"
     assert plan["dry_run"] is True
 
 
-def test_run_streams_output_and_appends_exit_code(
-    bridge, tmp_path: Path, monkeypatch
-) -> None:
+def test_run_streams_output_and_appends_exit_code(bridge, tmp_path: Path, monkeypatch) -> None:
     fake = _fake_clud(tmp_path, "hello-from-clud\n")
     monkeypatch.setenv("CLUD_BIN", fake)
     result = asyncio.run(bridge.run("hello", _FakeCtx()))
@@ -201,9 +209,7 @@ def test_run_drains_output_past_the_log_cap(bridge, tmp_path: Path, monkeypatch)
     assert "[clud exited with code 0]" in result
 
 
-def test_run_keeps_a_character_split_across_reads(
-    bridge, tmp_path: Path, monkeypatch
-) -> None:
+def test_run_keeps_a_character_split_across_reads(bridge, tmp_path: Path, monkeypatch) -> None:
     fake = _fake_clud(tmp_path, "a" * 8191 + "\u00e9\n")
     monkeypatch.setenv("CLUD_BIN", fake)
     result = asyncio.run(bridge.run("hello", _FakeCtx()))
@@ -211,9 +217,7 @@ def test_run_keeps_a_character_split_across_reads(
     assert "\ufffd" not in result
 
 
-def test_run_rejects_unknown_backend(
-    bridge, tmp_path: Path, monkeypatch
-) -> None:
+def test_run_rejects_unknown_backend(bridge, tmp_path: Path, monkeypatch) -> None:
     # Pin CLUD_BIN so the run reaches the backend validation instead of
     # failing earlier on a PATH miss (the exec runners have no `clud` on PATH).
     fake = _fake_clud(tmp_path, "hi\n")
