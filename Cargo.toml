@@ -56,7 +56,7 @@ extra = [["bash", "lint", "--static-only"]]
 libraries = [{ path = "dylints/*" }]
 
 [workspace.package]
-version = "2.8.72"
+version = "2.8.73"
 edition = "2021"
 rust-version = "1.95"
 license-file = "LICENSE"
@@ -88,9 +88,9 @@ debug = "line-tables-only"
 # `off`, not `packed`: on ELF a `.dwp` duplicates DWARF the binary still
 # carries (soldr#3038). Linux instead links one fully-debug binary and
 # ci/symbols.py splits it post-link (`objcopy --only-keep-debug`, then
-# `strip --strip-debug`, then `objcopy --add-gnu-debuglink`), so the wheel
-# binary is as small as the old `strip = "debuginfo"` one while every DWARF
-# byte lands in the sidecar. MSVC always writes a `.pdb` regardless; Apple
+# `strip --strip-unneeded`, then `objcopy --add-gnu-debuglink`), so the wheel
+# binary omits redundant static symbols while the sidecar keeps them and the
+# DWARF. MSVC always writes a `.pdb` regardless; Apple
 # triples get `packed` (a `.dSYM`) from ci/xbuild.py's per-target
 # `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO`, since a profile key cannot differ
 # per target. [profile.dev] keeps everything embedded: a developer's crash

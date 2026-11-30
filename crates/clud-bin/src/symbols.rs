@@ -9,10 +9,9 @@
 //! publishes it as `clud-v<version>-<triple>-symbols.tar.zst`, so the
 //! manylinux wheel fits under PyPI's 100 MB project limit. Releases before
 //! #2995 published a `.dwp` instead, which `install` still fetches for
-//! them. The sidecar carries the line tables and inlined-subroutine DIEs a
-//! release binary no longer has; function names still come from
-//! `.symtab`, so the "fetch sidecars on first unsymbolicated report" path
-//! from the original issue is real work rather than a no-op.
+//! them. The sidecar holds the line tables, inlined-subroutine DIEs and
+//! static function symbols used to resolve frames. The shipped Linux
+//! executable retains the dynamic symbols it needs to run.
 //!
 //! - `clud symbols` (bare) prints a five-line summary of the crash-
 //!   reports directory.

@@ -1337,10 +1337,10 @@ split. `[profile.release]` keeps `debug = "line-tables-only"`, sets
 soldr#3038) and no longer sets `strip = "debuginfo"`, which threw away exactly
 what a sidecar must carry. `ci/symbols.py::split_wheel` then rewrites the final
 wheel's `clud`: `objcopy --only-keep-debug` to `clud.debug`, `strip
---strip-debug`, `objcopy --add-gnu-debuglink=clud.debug`. The shims are only
-stripped. The shipped ELF is as small as before (no `.debug_*`, which
-`verify_no_elf_debug_sections` still asserts), and the release x86_64 Linux
-wheel stays capped at 20 MB, so a regression fails before PyPI upload.
+--strip-unneeded`, `objcopy --add-gnu-debuglink=clud.debug`. The sidecar
+keeps the static symbol table and the shipped ELF keeps its dynamic symbols.
+Shims use `--strip-debug`. The release checks reject shipped `.debug_*`
+sections and enforce a 20 MB cap on the x86_64 Linux wheel before PyPI upload.
 
 MSVC always writes `clud.pdb`. Apple gets `.dSYM` from
 `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` in `ci/xbuild.py::build_env`,

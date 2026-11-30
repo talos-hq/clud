@@ -85,8 +85,8 @@ def elf_tools(target: str | None) -> ElfTools:
 
     `strip` is resolved as the sibling of the chosen objcopy (`llvm-strip`
     beside `llvm-objcopy`, `<prefix>-strip` beside `<prefix>-objcopy`) so the
-    two always read the same object format. With no sibling, `objcopy
-    --strip-debug` performs the identical edit.
+    two always read the same object format. With no sibling, `objcopy`
+    performs the strip operation itself.
     """
     from ci.build_wheel import resolve_elf_objcopy
 
@@ -105,18 +105,18 @@ def _run(argv: list[str]) -> None:
 
 
 def split_elf_debug(binary: Path, tools: ElfTools) -> Path:
-    """Split `binary`'s DWARF into `<dir>/clud.debug`; strip and link `binary`.
+    """Move ELF debug info and static symbols beside `binary`, then link them.
 
     Order matters: the debug file is copied out before anything is stripped,
     and the debuglink is added last because it records the CRC of the debug
-    file, which must already be final.
+    file, which must already be final. The runtime still has its dynamic symbols.
     """
     debug = binary.with_name(ELF_DEBUG_NAME)
     _run([tools.objcopy, "--only-keep-debug", str(binary), str(debug)])
     if tools.strip:
-        _run([tools.strip, "--strip-debug", str(binary)])
+        _run([tools.strip, "--strip-unneeded", str(binary)])
     else:
-        _run([tools.objcopy, "--strip-debug", str(binary)])
+        _run([tools.objcopy, "--strip-unneeded", str(binary)])
     _run(
         [
             tools.objcopy,
