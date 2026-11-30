@@ -283,6 +283,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
 def cmd_standalone(args: argparse.Namespace) -> int:
     """Build one static Linux clud binary without creating a Python wheel."""
+    from ci.build_wheel import strip_elf_debug
     from installer.catalog import verify_static_musl_elf
 
     targets = {"x86_64-unknown-linux-musl": "x86_64", "aarch64-unknown-linux-musl": "aarch64"}
@@ -300,23 +301,28 @@ def cmd_standalone(args: argparse.Namespace) -> int:
         return 1
     profile = "release" if args.profile == "release" else "debug"
     source = cargo_target_dir(env, ROOT / "target") / args.target / profile / "clud"
-    payload = source.read_bytes()
-    verify_static_musl_elf(payload, targets[args.target])
     version = _project_version()
-    if not defer_native_check:
-        result = process.run(
-            [str(source), "--version"], cwd=ROOT, env=env, capture_output=True, text=True
-        )
-        if result.returncode != 0 or result.stdout.strip() != f"clud {version}":
-            raise ValueError(
-                f"standalone clud version check failed: {result.stdout!r} {result.stderr!r}"
-            )
     destination = ROOT / "standalone" / f"clud-{version}-{args.target}"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(payload)
-    if hashlib.sha256(destination.read_bytes()).digest() != hashlib.sha256(payload).digest():
-        raise ValueError("standalone clud changed while staging")
-    destination.chmod(0o755)
+    with tempfile.TemporaryDirectory(prefix="clud-standalone-", dir=destination.parent) as scratch:
+        staged = Path(scratch) / destination.name
+        shutil.copyfile(source, staged)
+        # Release Cargo output retains DWARF for post-link packaging. Strip
+        # the standalone copy before the installer sees its size or digest.
+        if profile == "release":
+            strip_elf_debug(staged, args.target)
+        payload = staged.read_bytes()
+        verify_static_musl_elf(payload, targets[args.target])
+        staged.chmod(0o755)
+        if not defer_native_check:
+            result = process.run(
+                [str(staged), "--version"], cwd=ROOT, env=env, capture_output=True, text=True
+            )
+            if result.returncode != 0 or result.stdout.strip() != f"clud {version}":
+                raise ValueError(
+                    f"standalone clud version check failed: {result.stdout!r} {result.stderr!r}"
+                )
+        staged.replace(destination)
     print(
         f"staged {destination.name}: {len(payload)} bytes "
         f"sha256={hashlib.sha256(payload).hexdigest()}"
