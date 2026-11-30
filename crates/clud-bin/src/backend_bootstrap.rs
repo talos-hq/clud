@@ -857,6 +857,19 @@ fn run_interactive_command_with_env(
     cwd: Option<PathBuf>,
     env: Option<Vec<(String, String)>>,
 ) -> Result<(), String> {
+    let exit_code = interactive_command_status(command, cwd, env)?;
+    if exit_code == 0 {
+        Ok(())
+    } else {
+        Err(format!("command exited with {exit_code}"))
+    }
+}
+
+pub(crate) fn interactive_command_status(
+    command: CommandSpec,
+    cwd: Option<PathBuf>,
+    env: Option<Vec<(String, String)>>,
+) -> Result<i32, String> {
     let process = NativeProcess::new(ProcessConfig {
         command,
         cwd,
@@ -872,14 +885,9 @@ fn run_interactive_command_with_env(
     process
         .start()
         .map_err(|err| format!("failed to start command: {err}"))?;
-    let exit_code = process
+    process
         .wait(None)
-        .map_err(|err| format!("failed to wait for command: {err}"))?;
-    if exit_code == 0 {
-        Ok(())
-    } else {
-        Err(format!("command exited with {exit_code}"))
-    }
+        .map_err(|err| format!("failed to wait for command: {err}"))
 }
 
 fn verify_backend(backend: Backend, path: &Path) -> Result<(), String> {
