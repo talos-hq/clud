@@ -345,13 +345,7 @@ fn observe_line(
     );
     match parse_backend_event(backend, &line) {
         BackendEvent::ProviderSessionId(id) => {
-            let _ = store.set_provider_session_id(session_id, id.clone());
-            let _ = store.append_event(
-                session_id,
-                Some(turn_id.to_string()),
-                "provider_identity".to_string(),
-                json!({"provider_session_id": id}),
-            );
+            observe_identity(store, session_id, turn_id, &id);
         }
         BackendEvent::Opaque(value) => {
             let _ = store.append_event(
@@ -367,13 +361,7 @@ fn observe_line(
             failed,
         } => {
             if let Some(id) = id {
-                let _ = store.set_provider_session_id(session_id, id.clone());
-                let _ = store.append_event(
-                    session_id,
-                    Some(turn_id.to_string()),
-                    "provider_identity".to_string(),
-                    json!({"provider_session_id": id}),
-                );
+                observe_identity(store, session_id, turn_id, &id);
             }
             let _ = store.append_event(
                 session_id,
@@ -393,6 +381,20 @@ fn observe_line(
         }
     }
     None
+}
+
+fn observe_identity(store: &ApiSessionStore, session_id: &str, turn_id: &str, id: &str) {
+    if matches!(
+        store.observe_provider_session_id(session_id, turn_id, id),
+        Ok(true)
+    ) {
+        let _ = store.append_event(
+            session_id,
+            Some(turn_id.to_string()),
+            "provider_identity".to_string(),
+            json!({"provider_session_id": id}),
+        );
+    }
 }
 
 fn append_raw_line(path: &Path, bytes: &[u8]) {
@@ -558,6 +560,31 @@ mod tests {
             .unwrap();
         assert_eq!(result.data["error"], "denied");
         assert_eq!(result.data["usage"]["total_tokens"], 12);
+    }
+
+    #[test]
+    fn late_antigravity_results_cannot_replace_the_current_identity() {
+        let (_temp, store, id) = store();
+        let previous = store.begin_turn(&id, "previous".into()).unwrap();
+        store
+            .finish_turn(&id, &previous.id, ApiTurnState::Interrupted, None)
+            .unwrap();
+        let current = store.begin_turn(&id, "current".into()).unwrap();
+        observe_identity(&store, &id, &current.id, "current-google-id");
+        observe_identity(&store, &id, &previous.id, "stale-google-id");
+        let record = store.get(&id).unwrap();
+        assert_eq!(
+            record.provider_session_id.as_deref(),
+            Some("current-google-id")
+        );
+        assert_eq!(
+            record
+                .events
+                .iter()
+                .filter(|event| event.kind == "provider_identity")
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -7,6 +7,11 @@ use running_process::CommandSpec;
 
 use crate::args::Args;
 
+mod history;
+mod installation;
+
+pub(crate) use installation::locate as locate_installed;
+
 const NATIVE_VALUE_FLAGS: &[&str] = &[
     "--add-dir",
     "--agent",
@@ -30,6 +35,7 @@ const NATIVE_COMMANDS: &[&str] = &[
     "agents",
     "changelog",
     "conversations",
+    "doctor",
     "help",
     "install",
     "mcp",
@@ -151,21 +157,58 @@ pub fn run(args: &Args) -> i32 {
         eprintln!("Antigravity CLI: {error}");
         return 2;
     }
+    let doctor = args.passthrough == ["doctor"];
     if args.dry_run {
+        let command = if doctor {
+            vec!["agy".into(), "--version".into()]
+        } else {
+            launch_argv(args, "agy", None)
+        };
         println!(
             "{}",
             serde_json::json!({
-                "command": launch_argv(args, "agy", None),
+                "command": command,
                 "select_history": picks_history(args),
                 "history_index": args.continue_index,
             })
         );
         return 0;
     }
-    let Ok(executable) = which::which("agy") else {
-        eprintln!("Antigravity CLI (agy) is missing from PATH. Install it from https://antigravity.google/docs/getting-started?tab=cli");
-        return 127;
+    let executable = match installation::locate() {
+        Some(path) => path,
+        None if args.passthrough == ["install"] => match installation::install() {
+            Ok(path) => {
+                println!("Installed Antigravity CLI at {}", path.display());
+                return 0;
+            }
+            Err(error) => {
+                eprintln!("Antigravity CLI: {error}");
+                return 1;
+            }
+        },
+        None => {
+            eprintln!(
+                "Antigravity CLI (agy) was not found. Use `clud --antigravity install` or see {}.",
+                installation::INSTALL_DOCS
+            );
+            return 127;
+        }
     };
+    if doctor {
+        println!("Antigravity CLI at {}", executable.display());
+        return crate::backend_bootstrap::interactive_command_status(
+            CommandSpec::Argv(vec![
+                executable.to_string_lossy().into_owned(),
+                "--version".into(),
+            ]),
+            None,
+            None,
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Antigravity CLI: {error}");
+            1
+        });
+    }
     match launch(args, &executable.to_string_lossy()) {
         Ok(code) => code,
         Err(error) => {
@@ -247,24 +290,51 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, None)
 }
 
+#[derive(Default)]
+pub(crate) struct LaunchOptions<'a> {
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub conversation: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub last: bool,
+}
+
+impl LaunchOptions<'_> {
+    pub(crate) fn argv(&self, executable: &str) -> Vec<String> {
+        let mut argv = vec![executable.to_string()];
+        for (name, value) in [
+            ("--model", self.model),
+            ("--effort", self.effort),
+            ("--conversation", self.conversation),
+        ] {
+            if let Some(value) = value {
+                argv.extend([name.to_string(), value.to_string()]);
+            }
+        }
+        if self.last {
+            argv.push("--continue".into());
+        }
+        if let Some(prompt) = self.prompt {
+            argv.extend([
+                "--print".into(),
+                prompt.into(),
+                "--output-format".into(),
+                "stream-json".into(),
+            ]);
+        }
+        argv
+    }
+}
+
 fn launch_argv(args: &Args, executable: &str, conversation: Option<&str>) -> Vec<String> {
-    let mut argv = vec![executable.to_string()];
-    if let Some(model) = &args.model {
-        argv.extend(["--model".to_string(), model.clone()]);
+    let mut argv = LaunchOptions {
+        model: args.model.as_deref(),
+        effort: args.effort.as_deref(),
+        conversation: conversation.or_else(|| args.resume.as_ref()?.as_deref()),
+        prompt: args.prompt.as_deref(),
+        last: args.last,
     }
-    if let Some(effort) = &args.effort {
-        argv.extend(["--effort".to_string(), effort.clone()]);
-    }
-    if let Some(conversation) = conversation.or_else(|| args.resume.as_ref()?.as_deref()) {
-        argv.extend(["--conversation".to_string(), conversation.to_string()]);
-    }
-    if args.last {
-        argv.push("--continue".to_string());
-    }
-    if let Some(prompt) = &args.prompt {
-        argv.extend(["--print".to_string(), prompt.clone()]);
-        argv.extend(["--output-format".to_string(), "stream-json".to_string()]);
-    }
+    .argv(executable);
     argv.extend_from_slice(&args.passthrough);
     argv
 }
@@ -276,6 +346,31 @@ fn select_conversation(executable: &str, index: Option<usize>) -> Result<Option<
             "history selection needs a terminal; use -c N for a non-interactive selection".into(),
         );
     }
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    let rows = history::list(executable, &cwd).or_else(|acp_error| {
+        legacy_history(executable).map_err(|legacy_error| format!("{acp_error}; {legacy_error}"))
+    })?;
+    if rows.is_empty() {
+        return Err("no saved conversations found".into());
+    }
+    let index = match index {
+        Some(index) => index,
+        None => match prompt_history(&input, &rows).map_err(|error| error.to_string())? {
+            Some(index) => index,
+            None => return Ok(None),
+        },
+    };
+    rows.get(index)
+        .map(|(id, _)| Some(id.clone()))
+        .ok_or_else(|| {
+            format!(
+                "history choice {index} is out of range (0–{})",
+                rows.len() - 1
+            )
+        })
+}
+
+fn legacy_history(executable: &str) -> Result<Vec<(String, String)>, String> {
     let argv = [
         executable,
         "conversations",
@@ -300,25 +395,10 @@ fn select_conversation(executable: &str, index: Option<usize>) -> Result<Option<
         ));
     }
     let listing = String::from_utf8_lossy(&output.stdout);
-    let rows = history_rows(&listing);
-    if rows.is_empty() {
-        return Err("no saved conversations found".into());
-    }
-    let index = match index {
-        Some(index) => index,
-        None => match prompt_history(&input, &rows).map_err(|error| error.to_string())? {
-            Some(index) => index,
-            None => return Ok(None),
-        },
-    };
-    rows.get(index)
-        .map(|(id, _)| Some((*id).to_string()))
-        .ok_or_else(|| {
-            format!(
-                "history choice {index} is out of range (0–{})",
-                rows.len() - 1
-            )
-        })
+    Ok(history_rows(&listing)
+        .into_iter()
+        .map(|(id, detail)| (id.to_string(), detail.to_string()))
+        .collect())
 }
 
 fn history_rows(listing: &str) -> Vec<(&str, &str)> {
@@ -345,7 +425,7 @@ fn is_conversation_id(id: &str) -> bool {
         })
 }
 
-fn prompt_history(input: &io::Stdin, rows: &[(&str, &str)]) -> io::Result<Option<usize>> {
+fn prompt_history(input: &io::Stdin, rows: &[(String, String)]) -> io::Result<Option<usize>> {
     let mut menu = io::stderr().lock();
     writeln!(menu, "Recent Antigravity conversations (newest first)")?;
     for (index, (id, detail)) in rows.iter().enumerate() {

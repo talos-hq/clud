@@ -40,19 +40,13 @@ pub(super) fn antigravity_turn_plan(
     resume: Option<&str>,
     message: String,
 ) -> ManagedTurnPlan {
-    let mut command = vec![executable.to_string()];
-    if let Some(model) = model {
-        command.extend(["--model".into(), model.into()]);
+    let command = crate::antigravity_cli::LaunchOptions {
+        model,
+        conversation: resume,
+        prompt: Some(&message),
+        ..Default::default()
     }
-    if let Some(id) = resume {
-        command.extend(["--conversation".into(), id.into()]);
-    }
-    command.extend([
-        "--print".into(),
-        message,
-        "--output-format".into(),
-        "stream-json".into(),
-    ]);
+    .argv(executable);
     ManagedTurnPlan {
         command,
         cwd: Some(cwd.to_string_lossy().into_owned()),

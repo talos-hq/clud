@@ -288,30 +288,7 @@ pub(super) fn turn_plan(
         return Err("message must be non-empty and at most 64 KiB".to_string());
     }
     if record.backend == ApiSessionBackend::Antigravity {
-        if record.resolved_settings.safe {
-            return Err("clud safe mode is unavailable with Antigravity".into());
-        }
-        let resume = if record.generation == 0 {
-            None
-        } else {
-            Some(
-                record
-                    .provider_session_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("provider identity is required to resume")?,
-            )
-        };
-        let (executable, test_arguments) = headless_command("agy");
-        let mut plan = antigravity_turn_plan(
-            &executable,
-            &record.cwd,
-            record.resolved_settings.model.as_deref(),
-            resume,
-            message,
-        );
-        plan.command.splice(1..1, test_arguments);
-        return Ok(plan);
+        return managed_antigravity_plan(record, message);
     }
     let backend = match record.backend {
         ApiSessionBackend::Claude => Backend::Claude,
@@ -375,6 +352,52 @@ pub(super) fn turn_plan(
     )?;
     let mut plan = ManagedTurnPlan::from_launch(plan)?;
     plan.command.splice(1..1, _test_arguments);
+    Ok(plan)
+}
+
+fn managed_antigravity_plan(
+    record: &ApiSessionRecord,
+    message: String,
+) -> Result<ManagedTurnPlan, String> {
+    use super::api_sessions::ApiTurnState;
+
+    if record.resolved_settings.safe {
+        return Err("clud safe mode is unavailable with Antigravity".into());
+    }
+    let resume = record
+        .provider_session_id
+        .as_deref()
+        .filter(|id| !id.is_empty());
+    let stopped_before_identity = record
+        .turns
+        .last()
+        .is_some_and(|turn| matches!(turn.state, ApiTurnState::Failed | ApiTurnState::Interrupted));
+    if record.generation > 0 && resume.is_none() && !stopped_before_identity {
+        return Err("provider identity is required to resume".into());
+    }
+
+    let (executable, test_arguments) = headless_command("agy");
+    let executable = if executable == "agy" {
+        match crate::antigravity_cli::locate_installed() {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None if cfg!(test) => executable,
+            None => {
+                return Err(
+                    "Antigravity CLI (agy) is missing; use clud --antigravity install".into(),
+                );
+            }
+        }
+    } else {
+        executable
+    };
+    let mut plan = antigravity_turn_plan(
+        &executable,
+        &record.cwd,
+        record.resolved_settings.model.as_deref(),
+        resume,
+        message,
+    );
+    plan.command.splice(1..1, test_arguments);
     Ok(plan)
 }
 
@@ -732,6 +755,25 @@ mod tests {
             .command
             .windows(2)
             .any(|args| args == ["--conversation", "google-id"]));
+    }
+
+    #[test]
+    fn antigravity_retries_when_a_failed_first_turn_has_no_google_id() {
+        use super::super::api_sessions::ApiTurnState;
+
+        let temp = TemporaryDirectory::new().unwrap();
+        let initial = record(&temp, ApiSessionBackend::Antigravity);
+        let store = ApiSessionStore::new(temp.path());
+        let turn = store
+            .begin_turn(&initial.id, "failed-first".into())
+            .unwrap();
+        let mut session = store
+            .finish_turn(&initial.id, &turn.id, ApiTurnState::Failed, None)
+            .unwrap();
+        session.resolved_settings.safe = false;
+        let plan = turn_plan(&session, "retry".into()).unwrap();
+        assert!(session.provider_session_id.is_none());
+        assert!(!plan.command.iter().any(|arg| arg == "--conversation"));
     }
 
     #[test]

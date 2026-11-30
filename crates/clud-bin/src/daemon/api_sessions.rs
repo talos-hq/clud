@@ -463,6 +463,23 @@ impl ApiSessionStore {
         })
     }
 
+    pub(super) fn observe_provider_session_id(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        provider_session_id: &str,
+    ) -> Result<bool, ApiSessionStoreError> {
+        self.mutate(session_id, |record| {
+            if record.current_turn_id.as_deref() != Some(turn_id)
+                || record.provider_session_id.as_deref() == Some(provider_session_id)
+            {
+                return Ok(false);
+            }
+            record.provider_session_id = Some(provider_session_id.to_string());
+            Ok(true)
+        })
+    }
+
     pub fn set_turn_root_identity(
         &self,
         session_id: &str,

@@ -800,7 +800,7 @@ async def _result_payload(
     }
     if waited_s is not None:
         payload["waited_s"] = round(waited_s, 1)
-    if snapshot["_record"].get("backend") == "antigravity":
+    if snapshot.get("_record", {}).get("backend") == "antigravity":
         provider_result = next(
             (
                 event["data"]

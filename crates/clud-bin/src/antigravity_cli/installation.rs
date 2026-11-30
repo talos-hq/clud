@@ -1,0 +1,151 @@
+//! Discovery and explicitly requested bootstrap for Google's native CLI.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use kernal_api::hash::Sha256Hasher;
+use kernal_api::platform::fs::TemporaryDirectory;
+use running_process::{CommandSpec, NativeProcess, ProcessConfig, StderrMode, StdinMode};
+
+use crate::backend_bootstrap::InstallPlatform;
+
+pub(super) const INSTALL_DOCS: &str = "https://antigravity.google/docs/getting-started?tab=cli";
+
+// Google verifies the downloaded executable against its manifest's SHA-512.
+// Pin the bootstrap bytes too, so an upstream script change requires review.
+const UNIX_INSTALLER: (&str, &str) = (
+    "https://antigravity.google/cli/install.sh",
+    "62966c07365423bd4dc209355060744058fb30d60f5323e2d360e39de64e5042",
+);
+const WINDOWS_INSTALLER: (&str, &str) = (
+    "https://antigravity.google/cli/install.ps1",
+    "51c2cb4fada22ce0228da71b9506370383d6544bfebcec85fe7616a52b805344",
+);
+
+pub(crate) fn locate() -> Option<PathBuf> {
+    which::which("agy").ok().or_else(|| {
+        let path = match InstallPlatform::current() {
+            InstallPlatform::Windows => {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agy/bin/agy.exe")
+            }
+            _ => crate::home::user_home()?.join(".local/bin/agy"),
+        };
+        which::which(path).ok()
+    })
+}
+
+pub(super) fn install() -> Result<PathBuf, String> {
+    let platform = InstallPlatform::current();
+    let (url, expected_digest) = match platform {
+        InstallPlatform::Windows => WINDOWS_INSTALLER,
+        _ => UNIX_INSTALLER,
+    };
+    let source = crate::http_client::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .get(url)
+        .call()
+        .map_err(|error| format!("could not fetch Google's installer: {error}"))?
+        .into_string()
+        .map_err(|error| format!("could not read Google's installer: {error}"))?;
+    require_digest(source.as_bytes(), expected_digest)?;
+    let home = crate::home::user_home().ok_or("cannot find the user home directory")?;
+    let temp = TemporaryDirectory::new().map_err(|error| error.to_string())?;
+    let name = if platform == InstallPlatform::Windows {
+        "install.ps1"
+    } else {
+        "install.sh"
+    };
+    let script = temp.path().join(name);
+    std::fs::write(&script, source).map_err(|error| error.to_string())?;
+    let (argv, env) = installer_command(platform, &home, &script)?;
+    let process = NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(argv),
+        cwd: Some(home),
+        env: Some(env),
+        capture: false,
+        stderr_mode: StderrMode::Stdout,
+        creationflags: None,
+        create_process_group: false,
+        stdin_mode: StdinMode::Inherit,
+        nice: None,
+        address_space_limit_bytes: None,
+    });
+    process.start().map_err(|error| error.to_string())?;
+    let exit = process.wait(None).map_err(|error| error.to_string())?;
+    if exit != 0 {
+        return Err(format!("Google's Antigravity installer exited with {exit}"));
+    }
+    locate().ok_or_else(|| format!("agy was not found after installation. See {INSTALL_DOCS}"))
+}
+
+fn require_digest(script: &[u8], expected: &str) -> Result<(), String> {
+    let actual = format!("{:x}", Sha256Hasher::digest(script));
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "Google's Antigravity installer has changed (sha256 {actual}). See {INSTALL_DOCS}"
+        ))
+    }
+}
+
+fn installer_command(
+    platform: InstallPlatform,
+    home: &Path,
+    script: &Path,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let script = script.to_string_lossy().into_owned();
+    if platform == InstallPlatform::Windows {
+        let root = std::env::var("SystemRoot").map_err(|error| error.to_string())?;
+        let system = Path::new(&root).join("System32");
+        let shell = system
+            .join("WindowsPowerShell/v1.0/powershell.exe")
+            .to_string_lossy()
+            .into_owned();
+        let mut env = vec![
+            ("SystemRoot".into(), root),
+            ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
+            ("PATH".into(), system.to_string_lossy().into_owned()),
+        ];
+        env.extend(["LOCALAPPDATA", "TEMP", "TMP"].iter().filter_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|value| (key.to_string(), value))
+        }));
+        return Ok((
+            vec![
+                shell,
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "RemoteSigned".into(),
+                "-File".into(),
+                script,
+            ],
+            env,
+        ));
+    }
+    let shell = std::env::var("SHELL").ok();
+    let mut env = crate::backend_bootstrap::trusted_codex_update_env(home, None, shell.as_deref());
+    env.retain(|(key, _)| key != "CODEX_NON_INTERACTIVE");
+    let bash = if Path::new("/run/current-system/sw/bin/bash").is_file() {
+        "/run/current-system/sw/bin/bash"
+    } else {
+        "/bin/bash"
+    };
+    Ok((vec![bash.into(), script], env))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_changed_bootstrap_bytes() {
+        let approved = b"approved script";
+        let digest = format!("{:x}", Sha256Hasher::digest(approved));
+        assert!(require_digest(approved, &digest).is_ok());
+        assert!(require_digest(b"changed script", &digest).is_err());
+    }
+}
