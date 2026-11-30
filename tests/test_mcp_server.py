@@ -120,7 +120,7 @@ def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bri
         {"kind": "raw_jsonl", "data": {"line": json.dumps({"event": "result", "result": result})}},
         {"kind": "backend_result", "data": result},
     ]
-    assert bridge._extract_text(events) == "hello"
+    assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == "hello"
 
 
 def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
@@ -145,7 +145,7 @@ def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
         {"kind": "raw_jsonl", "data": {"line": "not json"}},
         {"kind": "other", "data": {"line": json.dumps({"type": "result", "result": "skipped"})}},
     ]
-    assert bridge._extract_text(events) == "done\npart1"
+    assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == "done\npart1"
 
 
 def test_extract_text_collapses_the_result_echo(bridge) -> None:
@@ -165,7 +165,7 @@ def test_extract_text_collapses_the_result_echo(bridge) -> None:
         },
         {"kind": "raw_jsonl", "data": {"line": json.dumps({"type": "result", "result": answer})}},
     ]
-    assert bridge._extract_text(events) == answer
+    assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == answer
     # Prose genuinely repeated across turns (separated by other text) survives.
     events.append(
         {
@@ -186,7 +186,8 @@ def test_extract_text_collapses_the_result_echo(bridge) -> None:
             "data": {"line": json.dumps({"type": "result", "result": answer})},
         }
     )
-    assert bridge._extract_text(events) == f"{answer}\nmiddle\n{answer}"
+    parsed = tuple(map(bridge.SessionEvent.from_wire, events))
+    assert bridge._extract_text(parsed) == f"{answer}\nmiddle\n{answer}"
 
 
 def test_dry_run_returns_the_launch_plan_json(bridge, tmp_path: Path, monkeypatch) -> None:
@@ -246,8 +247,17 @@ def test_discover_api_reads_base_url_and_token(bridge, tmp_path: Path, monkeypat
         '{"base_url":"http://127.0.0.1:1","token":"tok"}\n',
     )
     monkeypatch.setenv("CLUD_BIN", fake)
-    base, token = asyncio.run(bridge._discover_api())
-    assert (base, token) == ("http://127.0.0.1:1", "tok")
+    endpoint = asyncio.run(bridge._discover_api())
+    assert endpoint.base_url == "http://127.0.0.1:1"
+    assert endpoint.token == "tok"
+    assert "token=<redacted>" in repr(endpoint)
+
+
+def test_discover_api_rejects_a_non_string_token(bridge, tmp_path: Path, monkeypatch) -> None:
+    fake = _fake_clud(tmp_path, '{"base_url":"http://127.0.0.1:1","token":17}\n')
+    monkeypatch.setenv("CLUD_BIN", fake)
+    with pytest.raises(RuntimeError, match="nonempty token"):
+        asyncio.run(bridge._discover_api())
 
 
 def test_serve_tools_are_discoverable(bridge) -> None:

@@ -86,25 +86,25 @@ pub(super) fn set_test_headless_executable(
     }
 }
 
-#[derive(Deserialize)]
-struct CreateDto {
-    backend: ApiSessionBackend,
-    cwd: PathBuf,
+#[derive(Deserialize, Serialize)]
+pub(super) struct CreateDto {
+    pub(super) backend: ApiSessionBackend,
+    pub(super) cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    safe: bool,
+    pub(super) safe: bool,
     /// The creating client declares its own origin. A request that does not
     /// is created by the daemon's own API entry point: `daemon`. `unknown` is
     /// reserved for records written before origins existed.
     #[serde(default = "daemon_origin")]
-    origin: crate::session_origin::SessionOrigin,
+    pub(super) origin: crate::session_origin::SessionOrigin,
     /// Board id of the creating agent. The daemon files the new session's
     /// card on the bulletin board under it (docs/architecture/agent-board.md).
-    #[serde(default)]
-    board_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) board_parent: Option<String>,
 }
 /// File a new API session's bulletin-board card: its id is the session id
 /// (the turn's `CLUD_BOARD_ID`), pre-populated with cwd, backend and parent.

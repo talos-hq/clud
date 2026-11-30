@@ -45,6 +45,19 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 
 from clud import mcp_validate as v
+from clud.backend_protocol import (
+    Backend,
+    CollectedEvents,
+    CreatedSession,
+    CreateSession,
+    DaemonEndpoint,
+    EventPage,
+    SessionEvent,
+    SessionRecord,
+    SubmittedTurn,
+    SubmitTurn,
+    UnreadableSession,
+)
 from clud.serve_mcp import GatewayManager
 
 #: Upper bound on harness output returned to the client, in characters. Hermes'
@@ -286,7 +299,6 @@ _DEFAULT_WAIT_SECONDS = 540
 #: Session states in which no turn can still be running.
 _TERMINAL_SESSION_STATES = frozenset({"idle", "failed", "terminated"})
 #: Turn states that mean "this turn is over, for good or ill".
-_TERMINAL_TURN_STATES = frozenset({"completed", "failed", "interrupted", "killed"})
 
 
 class SessionError(RuntimeError):
@@ -315,7 +327,7 @@ def _clud_bin() -> str:
     return os.environ.get("CLUD_BIN", "clud")
 
 
-async def _discover_api() -> tuple[str, str]:
+async def _discover_api() -> DaemonEndpoint:
     """Return the daemon's (base_url, bearer_token) from `clud daemon api-info`."""
     proc = await asyncio.create_subprocess_exec(
         _clud_bin(),
@@ -329,9 +341,8 @@ async def _discover_api() -> tuple[str, str]:
     if proc.returncode != 0:
         raise RuntimeError(f"clud daemon api-info failed: {err.decode().strip()}")
     try:
-        doc = json.loads(out.decode())
-        return doc["base_url"], doc["token"]
-    except (KeyError, json.JSONDecodeError) as exc:
+        return DaemonEndpoint.from_discovery(json.loads(out))
+    except (ValueError, UnicodeError) as exc:
         raise RuntimeError(f"unexpected api-info payload: {exc}") from exc
 
 
@@ -371,26 +382,20 @@ async def _api(
     return await asyncio.to_thread(_http_json, base, token, method, path, body, headers)
 
 
-def _extract_text(events: list) -> str:  # noqa: C901
+def _extract_text(events: tuple[SessionEvent, ...]) -> str:  # noqa: C901
     """Best-effort plain-text answer assembled from normalised backend JSONL."""
     parts: list[str] = []
     for ev in events:
-        if ev.get("kind") == "backend_result":
-            result = ev.get("data")
-            if isinstance(result, dict) and isinstance(result.get("response"), str):
-                parts.append(result["response"])
+        if ev.result and ev.result.response is not None:
+            parts.append(ev.result.response)
             continue
-        if ev.get("kind") != "raw_jsonl":
-            continue
-        data = ev.get("data")
-        if not isinstance(data, dict):
-            continue
-        line = data.get("line")
-        if not isinstance(line, str):
+        if ev.raw_line is None:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(ev.raw_line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
             continue
         kind = obj.get("type")
         if kind == "result":
@@ -423,73 +428,32 @@ def _extract_text(events: list) -> str:  # noqa: C901
     return "\n".join(deduped).strip()
 
 
-def _turn_entry(record: dict, turn_id: str = "") -> dict:
-    """The requested turn record, else the session's most recent one."""
-    turns = record.get("turns")
-    if not isinstance(turns, list) or not turns:
-        return {}
-    if turn_id:
-        for entry in turns:
-            if isinstance(entry, dict) and entry.get("id") == turn_id:
-                return entry
-        return {}
-    last = turns[-1]
-    return last if isinstance(last, dict) else {}
-
-
-def _turn_state(record: dict, turn_id: str = "") -> str:
-    """State of the requested (or latest) turn, or "" when not recorded yet."""
-    value = _turn_entry(record, turn_id).get("state")
-    return value if isinstance(value, str) else ""
-
-
-def _turn_done(record: dict, turn_id: str = "") -> bool:
-    """Whether the requested turn has sealed.
-
-    A turn that has not been recorded yet is NOT treated as done while the
-    session is still live: `session_start` submits the turn and returns, so a
-    caller may probe in the window before the daemon registers the turn. Only a
-    dead session (failed/terminated) seals an unrecorded turn.
-    """
-    state = _turn_state(record, turn_id)
-    if state in _TERMINAL_TURN_STATES:
-        return True
-    if state:
-        return False
-    return record.get("state") in ("failed", "terminated")
-
-
-def _turn_summary(record: dict, turn_id: str = "") -> dict:
-    """Small, stable view of a turn record (no transcript embedded)."""
-    entry = _turn_entry(record, turn_id)
-    return {
-        key: entry.get(key)
-        for key in ("id", "state", "disposition", "generation", "completed_at_ms")
-        if key in entry
-    }
-
-
-def _elapsed_s(record: dict, turn_id: str = "") -> float:
+def _elapsed_s(record: SessionRecord, turn_id: str = "") -> float:
     """Seconds from session creation until the requested turn completes."""
-    created = record.get("created_at_ms")
-    if not isinstance(created, (int, float)):
+    if record.created_at_ms is None:
         return 0.0
-    completed = _turn_entry(record, turn_id).get("completed_at_ms")
-    end_ms = completed if isinstance(completed, (int, float)) else time.time() * 1000
-    return max(0.0, (end_ms - created) / 1000)
+    turn = record.turn(turn_id)
+    completed = turn.completed_at_ms if turn else None
+    end_ms = completed if completed is not None else time.time() * 1000
+    return max(0.0, (end_ms - record.created_at_ms) / 1000)
 
 
-async def _session_record(base: str, token: str, session_id: str) -> dict:
-    """GET one session record, or raise :class:`SessionError`."""
+async def _session_record(base: str, token: str, session_id: str) -> SessionRecord:
+    """GET and decode one session record."""
     status, record = await _api(base, token, "GET", f"/v1/sessions/{session_id}")
-    if status != 200 or not isinstance(record, dict):
-        raise SessionError(f"session lookup failed ({status}): {record}", session_id=session_id)
-    return record
+    try:
+        if status != 200:
+            raise ValueError("unexpected session status")
+        return SessionRecord.from_wire(record)
+    except ValueError as exc:
+        raise SessionError(
+            f"session lookup failed ({status}): {record}", session_id=session_id
+        ) from exc
 
 
 async def _collect_events(
     base: str, token: str, session_id: str, after: int = 0, turn_id: str = ""
-) -> dict:
+) -> CollectedEvents:
     """Page the cursor-addressable event log and assemble text for a turn.
 
     Pages with `after=<cursor>` so a caller can continue from `next_cursor`
@@ -497,7 +461,7 @@ async def _collect_events(
     retention, which surfaces as `retention_gap`).
     """
     cursor = max(0, int(after or 0))
-    events: list = []
+    events: list[SessionEvent] = []
     retention_gap = False
     while len(events) < _RESULT_EVENT_CAP:
         status, page = await _api(
@@ -506,24 +470,22 @@ async def _collect_events(
             "GET",
             f"/v1/sessions/{session_id}/events?after={cursor}&limit={_EVENT_PAGE_LIMIT}",
         )
-        if status != 200 or not isinstance(page, dict):
+        if status != 200:
             raise SessionError(f"event fetch failed ({status}): {page}", session_id=session_id)
-        page_events = page.get("events")
-        if not isinstance(page_events, list) or not page_events:
+        try:
+            parsed = EventPage.from_wire(page)
+        except ValueError as exc:
+            raise SessionError(f"invalid event page: {exc}", session_id=session_id) from exc
+        page_events = parsed.events
+        if not page_events:
             break
-        retention_gap = retention_gap or bool(page.get("retention_gap"))
+        retention_gap = retention_gap or parsed.retention_gap
         events.extend(page_events)
-        next_cursor = page.get("next_cursor")
-        cursor = next_cursor if isinstance(next_cursor, int) else cursor + len(page_events)
+        cursor = parsed.next_cursor if parsed.next_cursor is not None else cursor + len(page_events)
         if len(page_events) < _EVENT_PAGE_LIMIT:
             break
-    selected = [ev for ev in events if not turn_id or ev.get("turn_id") == turn_id]
-    return {
-        "events": selected,
-        "text": _extract_text(selected),
-        "next_cursor": cursor,
-        "retention_gap": retention_gap,
-    }
+    selected = tuple(event for event in events if not turn_id or event.turn_id == turn_id)
+    return CollectedEvents(selected, _extract_text(selected), cursor, retention_gap)
 
 
 async def _start_turn(
@@ -549,41 +511,42 @@ async def _start_turn(
 
     session_id = resume_session_id
     if not session_id:
-        body: dict = {
-            "backend": backend,
-            "cwd": workdir,
-            "safe": bool(safe),
-            # SessionOrigin: this entry point declares itself at creation.
-            "origin": "mcp",
-        }
-        if name:
-            body["name"] = name
-        if model:
-            body["model"] = model
-        if _board_identity():
-            # The daemon files the new agent's board card under its creator.
-            body["board_parent"] = _board_identity()
-        status, created = await _api(base, token, "POST", "/v1/sessions", body)
-        if status != 201 or not isinstance(created, dict) or not created.get("id"):
-            raise SessionError(f"create session failed ({status}): {created}")
-        session_id = str(created["id"])
+        request = CreateSession(
+            backend=Backend(backend),
+            cwd=workdir,
+            safe=bool(safe),
+            name=name or None,
+            model=model or None,
+            board_parent=_board_identity() or None,
+        )
+        status, created = await _api(base, token, "POST", "/v1/sessions", request.to_wire())
+        try:
+            if status != 201:
+                raise ValueError("unexpected create status")
+            session_id = CreatedSession.from_wire(created).id
+        except ValueError as exc:
+            raise SessionError(f"create session failed ({status}): {created}") from exc
 
     status, turn = await _api(
         base,
         token,
         "POST",
         f"/v1/sessions/{session_id}/turns",
-        {"message": prompt, "interrupt_running": False},
+        SubmitTurn(prompt).to_wire(),
         {"Idempotency-Key": uuid.uuid4().hex},
     )
-    if status not in (200, 202) or not isinstance(turn, dict) or not turn.get("turn_id"):
-        raise SessionError(f"submit turn failed ({status}): {turn}", session_id=session_id)
-    return session_id, str(turn["turn_id"])
+    try:
+        if status not in (200, 202):
+            raise ValueError("unexpected submit status")
+        return session_id, SubmittedTurn.from_wire(turn).turn_id
+    except ValueError as exc:
+        raise SessionError(f"submit turn failed ({status}): {turn}", session_id=session_id) from exc
+
 
 
 async def _wait_for_turn(
     base: str, token: str, session_id: str, turn_id: str, wait_seconds: float
-) -> tuple[dict, float]:
+) -> tuple[SessionRecord, float]:
     """Poll a turn until it seals or the wait budget runs out.
 
     Returns ``(record, waited_s)``. It NEVER raises for "not finished yet" and
@@ -594,7 +557,7 @@ async def _wait_for_turn(
     deadline = started + max(0.0, float(wait_seconds or 0.0))
     while True:
         record = await _session_record(base, token, session_id)
-        if _turn_done(record, turn_id):
+        if record.turn_done(turn_id):
             return record, time.monotonic() - started
         if time.monotonic() >= deadline:
             return record, time.monotonic() - started
@@ -604,7 +567,9 @@ async def _wait_for_turn(
 _MAX_WAIT_ANY_SESSIONS = 16
 
 
-async def _gather_records(base: str, token: str, session_ids: list[str]) -> list[tuple[str, dict]]:
+async def _gather_records(
+    base: str, token: str, session_ids: list[str]
+) -> list[tuple[str, SessionRecord | UnreadableSession]]:
     """Read a batch of session records concurrently, degrading per session.
 
     A child whose record cannot be read (killed, or the daemon restarted) is
@@ -615,10 +580,10 @@ async def _gather_records(base: str, token: str, session_ids: list[str]) -> list
         *(_session_record(base, token, session_id) for session_id in session_ids),
         return_exceptions=True,
     )
-    records: list[tuple[str, dict]] = []
+    records: list[tuple[str, SessionRecord | UnreadableSession]] = []
     for session_id, result in zip(session_ids, results, strict=True):
         if isinstance(result, BaseException):
-            records.append((session_id, {"state": "unreadable", "error": str(result)}))
+            records.append((session_id, UnreadableSession(str(result))))
         else:
             records.append((session_id, result))
     return records
@@ -626,7 +591,7 @@ async def _gather_records(base: str, token: str, session_ids: list[str]) -> list
 
 async def _wait_for_any(
     base: str, token: str, session_ids: list[str], wait_seconds: float
-) -> tuple[list[tuple[str, dict]], float]:
+) -> tuple[list[tuple[str, SessionRecord | UnreadableSession]], float]:
     """Poll a set of sessions until ONE turn seals, or the budget runs out.
 
     The fan-out counterpart of :func:`_wait_for_turn`: the caller owns several
@@ -638,9 +603,9 @@ async def _wait_for_any(
     deadline = started + max(0.0, float(wait_seconds or 0.0))
     while True:
         records = await _gather_records(base, token, session_ids)
-        if any(_turn_done(record) for _, record in records):
+        if any(isinstance(record, SessionRecord) and record.turn_done() for _, record in records):
             return records, time.monotonic() - started
-        if all(record.get("state") == "unreadable" for _, record in records):
+        if all(isinstance(record, UnreadableSession) for _, record in records):
             return records, time.monotonic() - started
         if time.monotonic() >= deadline:
             return records, time.monotonic() - started
@@ -648,23 +613,23 @@ async def _wait_for_any(
 
 
 def _wait_any_rows(
-    records: list[tuple[str, dict]],
+    records: list[tuple[str, SessionRecord | UnreadableSession]],
 ) -> tuple[list[str], list[dict], list[dict]]:
     """Split a polled fan-out into (sealed ids, still-running rows, unreadable)."""
     sealed: list[str] = []
     still: list[dict] = []
     unreadable: list[dict] = []
     for session_id, record in records:
-        if record.get("state") == "unreadable":
-            unreadable.append({"session_id": session_id, "error": record.get("error")})
-        elif _turn_done(record):
+        if isinstance(record, UnreadableSession):
+            unreadable.append({"session_id": session_id, "error": record.error})
+        elif record.turn_done():
             sealed.append(session_id)
         else:
             still.append(
                 {
                     "session_id": session_id,
-                    "state": record.get("state"),
-                    "current_turn_id": record.get("current_turn_id"),
+                    "state": record.state,
+                    "current_turn_id": record.current_turn_id,
                     "elapsed_s": round(_elapsed_s(record), 1),
                 }
             )
@@ -674,7 +639,7 @@ def _wait_any_rows(
 async def _wait_any_payload(
     base: str,
     token: str,
-    records: list[tuple[str, dict]],
+    records: list[tuple[str, SessionRecord | UnreadableSession]],
     waited_s: float,
     include_events: bool,
 ) -> dict:
@@ -751,22 +716,17 @@ async def _wait_any_payload(
 async def _snapshot(base: str, token: str, session_id: str, turn_id: str = "") -> dict:
     """State probe payload shared by status/result/wait."""
     record = await _session_record(base, token, session_id)
+    turn = record.turn(turn_id)
     return {
         "session_id": session_id,
-        "state": record.get("state"),
-        "current_turn_id": record.get("current_turn_id"),
-        "done": _turn_done(record, turn_id),
+        "state": record.state,
+        "current_turn_id": record.current_turn_id,
+        "done": record.turn_done(turn_id),
         "elapsed_s": round(_elapsed_s(record, turn_id), 1),
-        "turn": _turn_summary(record, turn_id),
-        "last_error": record.get("last_error"),
+        "turn": turn.to_summary() if turn else {},
+        "last_error": record.last_error,
         "directives": [
-            {key: entry.get(key) for key in ("seq", "from", "state", "superseded_by_seq")}
-            for entry in record.get("injections", [])
-            if entry.get("kind", "directive") == "directive"
-            and (
-                entry.get("state") in ("queued", "delivering", "superseded")
-                or entry.get("superseded_by_seq") is not None
-            )
+            entry.to_summary() for entry in record.injections if entry.visible_directive
         ],
         "_record": record,
     }
@@ -792,35 +752,32 @@ async def _result_payload(
         "done": snapshot["done"],
         "elapsed_s": snapshot["elapsed_s"],
         "turn": snapshot["turn"],
-        "text": collected["text"],
-        "next_cursor": collected["next_cursor"],
-        "retention_gap": collected["retention_gap"],
+        "text": collected.text,
+        "next_cursor": collected.next_cursor,
+        "retention_gap": collected.retention_gap,
         "last_error": snapshot["last_error"],
         "directives": snapshot["directives"],
     }
     if waited_s is not None:
         payload["waited_s"] = round(waited_s, 1)
-    if snapshot.get("_record", {}).get("backend") == "antigravity":
+    if (record := snapshot.get("_record")) and record.backend is Backend.ANTIGRAVITY:
         provider_result = next(
-            (
-                event["data"]
-                for event in reversed(collected["events"])
-                if event.get("kind") == "backend_result" and isinstance(event.get("data"), dict)
-            ),
+            (event.result for event in reversed(collected.events) if event.result is not None),
             None,
         )
         if provider_result:
-            for key in ("conversation_id", "usage"):
-                if key in provider_result:
-                    payload[key] = provider_result[key]
+            if provider_result.conversation_id is not None:
+                payload["conversation_id"] = provider_result.conversation_id
+            if provider_result.usage is not None:
+                payload["usage"] = provider_result.usage
         if payload["turn"].get("state") == "failed":
             payload["last_error"] = (
-                (provider_result or {}).get("error")
+                (provider_result.error if provider_result else None)
                 or payload["last_error"]
                 or payload["turn"].get("disposition")
             )
     if include_events:
-        payload["events"] = collected["events"]
+        payload["events"] = collected.to_wire_events()
     if not snapshot["done"]:
         if waited_s is None:
             payload["note"] = (
@@ -1772,10 +1729,10 @@ async def run_json(
     except (SessionError, v.ToolError) as exc:
         return _dump(exc.payload())
 
-    if not _turn_done(record, turn_id):
+    if not record.turn_done(turn_id):
         return (
             f"error: turn did not finish within {timeout}s "
-            f"(last state '{record.get('state')}'); session_id={session_id}, "
+            f"(last state '{record.state.value}'); session_id={session_id}, "
             f"turn_id={turn_id}. The daemon still owns the run - probe it with "
             "session_result instead of relaunching."
         )
@@ -1784,9 +1741,9 @@ async def run_json(
     result = {
         "session_id": session_id,
         "turn_id": turn_id,
-        "state": record.get("state"),
-        "text": collected["text"],
-        "events": collected["events"],
+        "state": record.state,
+        "text": collected.text,
+        "events": collected.to_wire_events(),
     }
     del waited_s
     return json.dumps(result, indent=2)

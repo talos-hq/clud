@@ -86,14 +86,15 @@ pub fn run(state_dir: &Path, options: &InjectOptions) -> i32 {
         eprintln!("[clud] daemon unavailable: {error}");
         return 1;
     }
-    let (port, token) = match super::http::read_api_info(state_dir) {
-        Ok((_, Some(port), Some(token), _)) => (port, token),
+    let info = super::http::read_api_info(state_dir).ok();
+    let (port, token) = match info.as_ref().and_then(super::http::ApiInfo::endpoint) {
+        Some(endpoint) => endpoint,
         _ => {
             eprintln!("[clud] daemon API listener unavailable; restart the daemon");
             return 1;
         }
     };
-    match inject(port, &token, options) {
+    match inject(port, token, options) {
         Ok(result) => report(&result, options.json),
         Err(message) => {
             if options.json {
