@@ -588,7 +588,6 @@ def test_ci_consumes_every_policy_job_output() -> None:
     for job in _policy().jobs:
         name = job.split(":", 1)[1]
         assert f"steps.prooft.outputs['skip_{name}']" in static, job
-    assert "prooft_queue" not in static
 
 
 def test_verifier_is_pinned_base_judged_same_repo_and_fail_open() -> None:
@@ -597,7 +596,7 @@ def test_verifier_is_pinned_base_judged_same_repo_and_fail_open() -> None:
         .split("- name: Judge prooft attestations", 1)[1]
         .split("\n      - name:", 1)[0]
     )
-    assert "if: github.event_name == 'pull_request'" in step
+    assert "github.event_name == 'pull_request'" in step
     assert "github.event.pull_request.head.repo.full_name == github.repository" in step
     assert "continue-on-error: true" in step
     pin = re.search(r"prooft==([0-9.]+) --hash=sha256:([0-9a-f]{64})", step)
@@ -662,8 +661,20 @@ def test_attested_dylint_expression_selects_only_proven_legs(
     assert {leg for leg in DYLINT_PASSES if f",{leg}," in joined} == expected
 
 
-def test_queue_ignores_attestations_and_pass_markers() -> None:
-    assert "Judge merge-queue attestation forwarding" not in _static_block()
+def test_queue_uses_base_owned_dylint_proofs_and_ignores_pass_markers() -> None:
+    static = _static_block()
+    verifier = static.split("id: prooft", 1)[1].split("- name: Resolve CI mode", 1)[0]
+    for expected in (
+        "github.event_name == 'merge_group'",
+        "github.event.merge_group.base_sha",
+        'git archive "$BASE_SHA" ci',
+        "from ci.attest_queue import main",
+        'refs/pull/$pr_number/head',
+        '--queue-head "$QUEUE_HEAD"',
+    ):
+        assert expected in verifier
+    for lane in ("clippy", "rustfmt"):
+        assert f"attested_{lane}: ${{{{ github.event_name == 'pull_request'" in static
     for workflow in (BUILD_YML, DYLINT_YML):
         step = workflow.split("id: pass\n", 1)[1].split("uses:", 1)[0]
         assert "github.event_name != 'merge_group'" in step

@@ -241,7 +241,7 @@ def test_every_build_waits_for_mode_and_full_is_complete():
     assert "mode == 'full'" not in dylint
     assert "- dylint" in text.split("\n  ci-ok:\n", 1)[1]
     dylint_workflow = (CI_YML.parent / "_dylint.yml").read_text(encoding="utf-8")
-    assert "runs-on: ubuntu-24.04" in dylint_workflow
+    assert "|| 'ubuntu-24.04' }}" in dylint_workflow
     # A Linux-only matrix: the host and cross-check passes run in parallel
     # (#2061); #1512 removed native macOS/Windows Dylint runners.
     assert "pass: [host, x86_64-pc-windows-msvc, aarch64-apple-darwin, crates]" in dylint_workflow
@@ -738,35 +738,40 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     assert "--lockfile-changed --max-deletes 50" in maintenance
     for job in ("dylint", "build-linux-x64"):
         block = text.split(f"\n  {job}:\n", 1)[1].split("\n  #", 1)[0]
-        assert re.search(r"needs: \[static, cache-maint(?:, reserve-linux-x64)?\]", block)
+        assert "needs: [static, cache-maint]" in block
         assert "always() && !cancelled()" in block
         assert "needs.static.result == 'success'" in block
         assert "needs.cache-maint.result == 'success'" in block
         assert "needs.cache-maint.result == 'skipped'" in block
 
 
-def test_self_hosted_linux_build_routing_stays_guarded() -> None:
-    """Only CI's trusted Linux x64 build can request a Dell reservation."""
+def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     text = CI_YML.read_text(encoding="utf-8")
-    selector = text.split("\n  reserve-linux-x64:\n", 1)[1].split("\n  build-linux-x64:", 1)[0]
-    assert "vars.CLUD_LINUX_X64_BUILD_RUNNER != ''" in selector
-    assert "!inputs.candidate_sha" in selector
-    assert "format('{0}/.github/workflows/ci.yml@', github.repository)" in selector
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in selector
-    assert "id-token: write" in selector
-    assert "source: lease" in selector
-    assert "lease-class: linux-x64-large" in selector
-    assert "timeout-minutes: 2" in selector
-    assert "fallback: ubuntu-24.04" in selector
-    reservation = "reserved-runner: ${{ needs.reserve-linux-x64.outputs.runs-on }}"
-    assert text.count(reservation) == 1
-    build = text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:", 1)[0]
-    assert reservation in build
-    assert "needs: [static, cache-maint, reserve-linux-x64]" in build
-    assert "always() && !cancelled()" in build
-    assert "needs.reserve-linux-x64.result == 'success'" not in build
+    static = _job_block(text, "static")
+    assert "vars.CLUD_LINUX_X64_BUILD_RUNNER != ''" in static
+    assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in static
+    assert "!inputs.candidate_sha" in static
+    assert "!github.event.repository.fork" in static
+    assert "github.event_name != 'pull_request_target'" in static
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in static
+    assert '["self-hosted","clud-linux-x64"]' in static
+    assert "pool-select" not in text
+    jobs = (
+        "static-checks",
+        "dylint",
+        "lint-linux-x64",
+        "build-linux-x64",
+        "test-linux-x64-unit",
+        "test-linux-x64-integration",
+        "test-linux-x64-harness",
+    )
+    selection = "needs.static.outputs.linux_x64_runner_labels"
+    assert text.count(selection) == len(jobs)
+    for job in jobs:
+        assert selection in _job_block(text, job), job
+
     reusable = BUILD_YML.read_text(encoding="utf-8")
-    assert "runs-on: ${{ fromJSON(inputs.reserved-runner || toJSON(inputs.runs-on)) }}" in reusable
+    assert "runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}" in reusable
     # The reuse gate must resolve the Clippy caller to just the compiler job.
     assert re.findall(r"^  (\w[\w-]*):$", reusable.split("\njobs:\n", 1)[1], re.M) == ["build"]
 
@@ -797,10 +802,10 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
         assert f"- name: {step}\n        {publish_condition}" in reusable
 
 
-def test_reserved_linux_build_uses_local_packages_instead_of_a_remote_venv() -> None:
+def test_dell_linux_build_uses_local_packages_instead_of_a_remote_venv() -> None:
     build = " ".join(BUILD_YML.read_text(encoding="utf-8").split())
     assert (
-        "local-uv-cache: >- ${{ inputs.reserved-runner != '' "
+        "local-uv-cache: >- ${{ inputs.runner-labels != '' "
         "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
         "&& inputs.profile == 'dev' }}" in build
     )
@@ -814,10 +819,10 @@ def test_reserved_linux_build_uses_local_packages_instead_of_a_remote_venv() -> 
         assert "steps.local-uv-cache.outputs.enabled != 'true'" in block
 
 
-def test_only_reserved_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
+def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
     build = " ".join(BUILD_YML.read_text(encoding="utf-8").split())
     assert (
-        "local-cook-peer: >- ${{ inputs.reserved-runner != '' "
+        "local-cook-peer: >- ${{ inputs.runner-labels != '' "
         "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
         "&& inputs.profile == 'dev' && inputs.compile "
         "&& inputs.target == 'x86_64-unknown-linux-gnu' }}" in build

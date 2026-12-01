@@ -364,6 +364,7 @@ def test_the_unit_job_is_a_matrix_over_exactly_the_declared_shards() -> None:
 
 def test_the_reusable_workflow_forwards_the_shard() -> None:
     text = RUN_TESTS.read_text(encoding="utf-8")
-    assert "--shard ${{ inputs.shard }}" in text
+    assert "SHARD: ${{ inputs.shard }}" in text
+    assert '--shard "$SHARD"' in text
     # Matrix shards upload concurrently; a shared artifact name would collide.
     assert "inputs.shard != 'all'" in text

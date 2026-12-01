@@ -20,6 +20,10 @@ on:
         description: Native runner label that can execute this triple.
         required: true
         type: string
+      runner-labels:
+        description: Optional JSON array of Linux x64 runner labels selected by CI.
+        type: string
+        required: false
       suite:
         description: 'unit | integration | harness | wheel-smoke'
         required: true
@@ -43,7 +47,7 @@ on:
 jobs:
   test:
     name: ${{ inputs.target }} ${{ inputs.suite }}
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}
     # Tighter than the old 45: this job only executes prebuilt binaries, and
     # pytest's own per-test `timeout = 90` (pyproject.toml) should catch a
     # hang long before this does. A lower ceiling halves what a wedged job
@@ -150,7 +154,17 @@ jobs:
       - name: Run ${{ inputs.suite }} suite
         if: inputs.suite != 'wheel-smoke'
         shell: bash
-        run: '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite ${{ inputs.suite }} --shard ${{ inputs.shard }}'
+        env:
+          SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
+          SUITE: ${{ inputs.suite }}
+          SHARD: ${{ inputs.shard }}
+        run: |
+          if [[ "$SELF_HOSTED_LINUX" == true && ( "$SHARD" == rust || "$SHARD" == all ) ]]; then
+            # Installer tests exercise user-owned paths under a private home.
+            HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
+            export HOME
+          fi
+          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite "$SUITE" --shard "$SHARD"
 
       - name: Diagnose Linux failure
         if: ${{ failure() && runner.os == 'Linux' }}
