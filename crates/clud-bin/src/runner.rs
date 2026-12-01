@@ -32,6 +32,7 @@ mod runner_exit;
 #[path = "runner_terminal.rs"]
 mod runner_terminal;
 pub use runner_execution::run_plan_pty;
+pub(crate) use runner_exit::normalize_exit_code;
 
 /// Merge two optional byte channels into one. Used by `run_plan_pty`
 /// to combine the drag-drop side channel with the Windows console-input
@@ -42,7 +43,7 @@ pub use runner_execution::run_plan_pty;
 /// Two inputs spawn a small forwarder thread per channel that drains
 /// each input and forwards bytes to a unified output channel. The
 /// forwarders exit when their input closes or the output drops.
-fn merge_extra_rx(
+pub(crate) fn merge_extra_rx(
     a: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     b: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
 ) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {

@@ -3,9 +3,12 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
+use running_process::pty::NativePtyProcess;
 use running_process::CommandSpec;
 
 use crate::args::Args;
+use crate::paste_image::ClipboardPasteFormat;
+use crate::session::{PasteInputOptions, PumpExtras, RawTerminalGuard};
 
 mod history;
 mod installation;
@@ -277,6 +280,35 @@ fn picks_history(args: &Args) -> bool {
     args.continue_session || args.resume == Some(None)
 }
 
+fn is_interactive_session_command(args: &Args) -> bool {
+    if args.prompt.is_some() {
+        return false;
+    }
+    let mut native_args = args.passthrough.iter();
+    while let Some(native_arg) = native_args.next() {
+        let (flag, joined) = native_arg
+            .split_once('=')
+            .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
+        if NATIVE_COMMANDS.contains(&native_arg.as_str()) {
+            return false;
+        }
+        if matches!(
+            flag,
+            "-p" | "--print" | "--prompt" | "-h" | "--help" | "-V" | "--version"
+        ) {
+            return false;
+        }
+        if !joined && NATIVE_VALUE_FLAGS.contains(&flag) {
+            native_args.next();
+        }
+    }
+    true
+}
+
+fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
+    interactive_tty && is_interactive_session_command(args)
+}
+
 fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     let selected = if picks_history(args) {
         let Some(id) = select_conversation(executable, args.continue_index)? else {
@@ -287,7 +319,62 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
         None
     };
     let argv = launch_argv(args, executable, selected.as_deref());
+    let interactive_tty = crate::session::terminals_are_interactive();
+    if uses_interactive_pty(args, interactive_tty) {
+        return launch_interactive_pty(args, argv);
+    }
+    if is_interactive_session_command(args) {
+        crate::session::warn_if_mintty_without_console();
+    }
     crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, None)
+}
+
+fn launch_interactive_pty(args: &Args, argv: Vec<String>) -> Result<i32, String> {
+    let interrupted = crate::startup::install_ctrl_c_flag(args.verbose);
+    let dnd_enabled = crate::startup::should_register_drop_target(args);
+    let (_dnd_guard, dnd_rx) =
+        crate::platform::runner_execution::register_dnd_pty_bracketed(dnd_enabled);
+    let (rows, cols) = crate::runner::get_terminal_size();
+    let process = NativePtyProcess::new(argv, None, None, rows, cols, None)
+        .map_err(|err| format!("failed to create pty: {err}"))?;
+    process.set_echo(false);
+    process
+        .start_impl()
+        .map_err(|err| format!("failed to start pty: {err}"))?;
+
+    // Preserve the Windows console-mode capture invariant (#141, #575):
+    // start the native console reader BEFORE enabling VT input so it snapshots
+    // the original console mode, and drop the guards in strict reverse order.
+    let (console_input_rx, console_input_guard) =
+        crate::platform::runner_execution::spawn_console_input_for_iteration_with_paste_format(
+            ClipboardPasteFormat::BracketedPath,
+        );
+    let console_guard = crate::console_setup::enable_console_vt_input();
+    let raw_guard = crate::session::enter_raw_mode_if_tty();
+    let extra_rx = crate::runner::merge_extra_rx(dnd_rx, console_input_rx);
+    let mut hooks = crate::voice::VoiceMode::from_env();
+    let exit_code = crate::session::run_raw_pty_pump_with_extras(
+        &process,
+        interrupted.as_ref(),
+        &mut hooks,
+        io::stdin(),
+        extra_rx,
+        args.verbose,
+        PumpExtras {
+            keyboard_enhancement_tracker: raw_guard
+                .as_ref()
+                .map(RawTerminalGuard::child_keyboard_enhancement_tracker),
+            paste: PasteInputOptions::antigravity(),
+            ..PumpExtras::default()
+        },
+    );
+    if let Some(guard) = raw_guard.as_ref() {
+        guard.restore_child_terminal_state();
+    }
+    drop(raw_guard);
+    drop(console_guard);
+    crate::platform::runner_execution::end_console_input_iteration(console_input_guard);
+    Ok(crate::runner::normalize_exit_code(exit_code))
 }
 
 #[derive(Default)]
@@ -616,6 +703,51 @@ mod tests {
             };
             let args = Args::parse_from_raw(cli_args.into_iter().map(String::from).collect());
             assert!(validate_passthrough(&args).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn interactive_sessions_use_pty_when_terminal_is_interactive() {
+        for argv in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--agy"][..],
+            &["clud", "--antigravity", "-c"][..],
+            &["clud", "--antigravity", "-c", "0"][..],
+            &["clud", "--antigravity", "--resume", "conv-1"][..],
+            &["clud", "--antigravity", "--last"][..],
+            &["clud", "--antigravity", "--mode", "plan"][..],
+            &["clud", "--antigravity", "-i", "start here"][..],
+            &["clud", "--antigravity", "--add-dir", "--help"][..],
+        ] {
+            let args = parse(argv);
+            assert!(is_interactive_session_command(&args), "{argv:?}");
+            assert!(uses_interactive_pty(&args, true), "{argv:?}");
+            assert!(!uses_interactive_pty(&args, false), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn print_mode_help_version_and_native_subcommands_stay_on_direct_subprocess() {
+        for argv in [
+            &["clud", "--antigravity", "-p", "hello"][..],
+            &["clud", "--antigravity", "--prompt=hello"][..],
+            &["clud", "--antigravity", "--", "--print", "hello"][..],
+            &["clud", "--antigravity", "--", "-p", "hello"][..],
+            &["clud", "--antigravity", "--help"][..],
+            &["clud", "--antigravity", "-h"][..],
+            &["clud", "--antigravity", "--version"][..],
+            &["clud", "--antigravity", "--", "-V"][..],
+            &["clud", "--antigravity", "mcp", "list"][..],
+            &["clud", "--antigravity", "conversations", "list"][..],
+            &["clud", "--antigravity", "acp"][..],
+            &["clud", "--antigravity", "models"][..],
+            &["clud", "--antigravity", "doctor"][..],
+            &["clud", "--antigravity", "install"][..],
+            &["clud", "--antigravity", "update"][..],
+        ] {
+            let args = parse(argv);
+            assert!(!is_interactive_session_command(&args), "{argv:?}");
+            assert!(!uses_interactive_pty(&args, true), "{argv:?}");
         }
     }
 }

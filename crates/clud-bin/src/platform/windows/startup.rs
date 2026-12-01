@@ -31,6 +31,24 @@ pub fn try_register_console_drop_target_pty() -> (
     Option<dnd::console_drop_target::ConsoleDropTargetGuard>,
     Option<std::sync::mpsc::Receiver<Vec<u8>>>,
 ) {
+    try_register_console_drop_target_pty_with(false)
+}
+
+/// PTY-mode IDropTarget registration whose injector wraps each dropped path
+/// in its own bracketed-paste block (for Antigravity CLI `agy`).
+pub fn try_register_console_drop_target_pty_bracketed() -> (
+    Option<dnd::console_drop_target::ConsoleDropTargetGuard>,
+    Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+) {
+    try_register_console_drop_target_pty_with(true)
+}
+
+fn try_register_console_drop_target_pty_with(
+    bracketed: bool,
+) -> (
+    Option<dnd::console_drop_target::ConsoleDropTargetGuard>,
+    Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+) {
     use dnd::console_drop_target::{register_console_drop_target, RefreshConfig};
     use std::sync::{mpsc, Arc, Mutex};
 
@@ -53,7 +71,11 @@ pub fn try_register_console_drop_target_pty() -> (
 
     let writer: Box<dyn std::io::Write + Send> = Box::new(ChannelWriter(tx));
     let master = Arc::new(Mutex::new(writer));
-    let injector = dnd::injectors::pty_master_injector(master);
+    let injector = if bracketed {
+        dnd::injectors::bracketed_pty_master_injector(master)
+    } else {
+        dnd::injectors::pty_master_injector(master)
+    };
 
     match register_console_drop_target(injector, RefreshConfig::default_displacement()) {
         Ok(guard) => (Some(guard), Some(rx)),

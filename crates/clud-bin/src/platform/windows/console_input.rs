@@ -77,9 +77,19 @@ impl Drop for ConsoleInputHandle {
 /// Start the native console reader and bridge each translated key event to
 /// clud's PTY input channel.
 pub fn spawn_console_input_reader() -> io::Result<ConsoleInputHandle> {
+    spawn_console_input_reader_with_paste_format(
+        crate::paste_image::ClipboardPasteFormat::RawPathWithNewline,
+    )
+}
+
+/// Start the native console reader with an explicit clipboard-image paste
+/// format (e.g. bracketed paste for Antigravity CLI).
+pub fn spawn_console_input_reader_with_paste_format(
+    paste_format: crate::paste_image::ClipboardPasteFormat,
+) -> io::Result<ConsoleInputHandle> {
     let core = Arc::new(TerminalInputCore::new());
     start_native_reader(&core)?;
-    spawn_terminal_input_adapter(core)
+    spawn_terminal_input_adapter_with_paste_format(core, paste_format)
 }
 
 /// `TerminalInputCore::start_impl`, but with a reader loop that pairs UTF-16
@@ -292,6 +302,17 @@ fn translate_key_records(
 pub fn spawn_terminal_input_adapter(
     core: Arc<TerminalInputCore>,
 ) -> io::Result<ConsoleInputHandle> {
+    spawn_terminal_input_adapter_with_paste_format(
+        core,
+        crate::paste_image::ClipboardPasteFormat::RawPathWithNewline,
+    )
+}
+
+#[doc(hidden)]
+pub fn spawn_terminal_input_adapter_with_paste_format(
+    core: Arc<TerminalInputCore>,
+    paste_format: crate::paste_image::ClipboardPasteFormat,
+) -> io::Result<ConsoleInputHandle> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let bridge_core = Arc::clone(&core);
     let bridge = thread::Builder::new()
@@ -299,7 +320,7 @@ pub fn spawn_terminal_input_adapter(
         .spawn(move || loop {
             match bridge_core.wait_for_event(Some(0.1)) {
                 Ok(event) => {
-                    let bytes = adapt_event(event);
+                    let bytes = adapt_event(event, paste_format);
                     if !bytes.is_empty() && tx.send(bytes).is_err() {
                         break;
                     }
@@ -320,9 +341,14 @@ pub fn spawn_terminal_input_adapter(
     })
 }
 
-fn adapt_event(event: TerminalInputEventRecord) -> Vec<u8> {
+fn adapt_event(
+    event: TerminalInputEventRecord,
+    paste_format: crate::paste_image::ClipboardPasteFormat,
+) -> Vec<u8> {
     adapt_event_with_clipboard(event, || {
-        crate::paste_image::handle_clipboard().ok().flatten()
+        crate::paste_image::handle_clipboard_with_format(paste_format)
+            .ok()
+            .flatten()
     })
 }
 
@@ -420,6 +446,22 @@ mod tests {
         let upstream = event(&[0x16], VK_V, false, true, false);
         let bytes = adapt_event_with_clipboard(upstream, || Some(b"C:\\tmp\\paste.png\n".to_vec()));
         assert_eq!(bytes, b"C:\\tmp\\paste.png\n");
+    }
+
+    #[test]
+    fn ctrl_v_supports_bracketed_paste_format_for_antigravity() {
+        let upstream = event(&[0x16], VK_V, false, true, false);
+        let path = std::path::Path::new(r"C:\Users\My Name\Temp\paste.png");
+        let bytes = adapt_event_with_clipboard(upstream, || {
+            Some(crate::paste_image::path_to_pty_bytes_with_format(
+                path,
+                crate::paste_image::ClipboardPasteFormat::BracketedPath,
+            ))
+        });
+        assert_eq!(
+            bytes,
+            b"\x1b[200~\"C:\\Users\\My Name\\Temp\\paste.png\"\x1b[201~"
+        );
     }
 
     #[test]

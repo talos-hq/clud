@@ -35,6 +35,8 @@ struct ModeState {
     focus: bool,
     /// `2004` bracketed paste.
     paste: bool,
+    /// xterm `modifyOtherKeys` (`CSI > 4 ; N m` with `N > 0`), reset by `CSI > 4 m`.
+    modify_other_keys: bool,
     /// An SGR attribute is set (colour, bold, …) that `SGR 0` has not cleared.
     sgr: bool,
 }
@@ -64,6 +66,12 @@ impl Perform for ModeState {
                 );
             }
             'm' if intermediates.is_empty() => self.sgr = sgr_left_set(self.sgr, values()),
+            'm' if intermediates == b">" => {
+                let mut it = values();
+                if it.next() == Some(4) {
+                    self.modify_other_keys = it.next().is_some_and(|level| level > 0);
+                }
+            }
             _ => {}
         }
     }
@@ -163,6 +171,9 @@ impl ModeState {
         }
         if self.paste {
             out.extend_from_slice(b"\x1b[?2004l");
+        }
+        if self.modify_other_keys {
+            out.extend_from_slice(b"\x1b[>4m");
         }
         if self.sgr {
             out.extend_from_slice(b"\x1b[0m");
@@ -290,5 +301,21 @@ mod tests {
         assert!(modes.take_reset().is_empty());
         modes.observe(b"\x1b[?25l");
         assert_eq!(modes.take_reset(), b"\x1b[?25h");
+    }
+
+    #[test]
+    fn modify_other_keys_is_reset_only_when_left_enabled() {
+        assert_eq!(reset_after(b"\x1b[>4;2m"), b"\x1b[>4m");
+        assert_eq!(reset_after(b"\x1b[>4;1m"), b"\x1b[>4m");
+        assert!(reset_after(b"\x1b[>4;2m\x1b[>4m").is_empty());
+        assert!(reset_after(b"\x1b[>4;2m\x1b[>4;0m").is_empty());
+
+        let seq = b"\x1b[>4;2m";
+        for split in 1..seq.len() {
+            let mut modes = ChildModes::default();
+            modes.observe(&seq[..split]);
+            modes.observe(&seq[split..]);
+            assert_eq!(modes.take_reset(), b"\x1b[>4m", "split at {split}");
+        }
     }
 }

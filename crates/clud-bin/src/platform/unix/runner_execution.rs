@@ -10,8 +10,24 @@ pub fn register_dnd_pty(dnd_enabled: bool) -> (Option<impl Sized>, Option<Receiv
     (None::<()>, None)
 }
 
+/// No bracketed console IDropTarget off Windows.
+pub fn register_dnd_pty_bracketed(
+    dnd_enabled: bool,
+) -> (Option<impl Sized>, Option<Receiver<Vec<u8>>>) {
+    let _ = dnd_enabled;
+    (None::<()>, None)
+}
+
 /// No native console-input reader off Windows; POSIX uses the byte stream.
 pub fn spawn_console_input_for_iteration() -> (Option<Receiver<Vec<u8>>>, Option<impl Sized>) {
+    (None, None::<()>)
+}
+
+/// No native console-input reader off Windows; POSIX uses the byte stream.
+pub fn spawn_console_input_for_iteration_with_paste_format(
+    paste_format: crate::paste_image::ClipboardPasteFormat,
+) -> (Option<Receiver<Vec<u8>>>, Option<impl Sized>) {
+    let _ = paste_format;
     (None, None::<()>)
 }
 

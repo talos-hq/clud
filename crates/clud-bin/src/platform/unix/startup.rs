@@ -22,6 +22,14 @@ pub fn try_register_console_drop_target_pty() -> (
     (None, None)
 }
 
+/// Bracketed PTY-mode IDropTarget registration: always `(None, None)` off Windows.
+pub fn try_register_console_drop_target_pty_bracketed() -> (
+    Option<dnd::console_drop_target::ConsoleDropTargetGuard>,
+    Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+) {
+    (None, None)
+}
+
 /// Issue #517: install clud's own handler for `SIGTERM` / `SIGHUP` /
 /// `SIGQUIT` — three signals `crate::ctrl_c_handler` never touches.
 /// Without this, `SIGHUP` (controlling terminal closed) and `SIGQUIT`
