@@ -764,14 +764,39 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         "test-linux-x64-unit",
         "test-linux-x64-integration",
         "test-linux-x64-harness",
+        "build-windows-x64",
+        "build-macos-arm",
+        "build-linux-arm",
+        "build-windows-arm",
+        "build-macos-x64",
     )
     selection = "needs.static.outputs.linux_x64_runner_labels"
     assert text.count(selection) == len(jobs)
     for job in jobs:
         assert selection in _job_block(text, job), job
 
+    dylint = " ".join(CI_YML.with_name("_dylint.yml").read_text(encoding="utf-8").split())
+    assert "matrix.pass == 'host' || matrix.pass == 'crates'" not in dylint
+    assert (
+        "(matrix.pass == 'crates' "
+        "|| !contains(inputs.attested_passes, format(',{0},', matrix.pass)))"
+        in dylint
+    )
+    assert "|| 'ubuntu-24.04' }}" in dylint
+    assert (
+        "startsWith(github.workflow_ref, "
+        "format('{0}/.github/workflows/_dylint.yml@', github.repository))"
+        in dylint
+    )
+    assert "!github.event.repository.fork" in dylint
+
     reusable = BUILD_YML.read_text(encoding="utf-8")
     assert "runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}" in reusable
+    # Cross-target bundles stay gzip because non-Linux test runners may lack zstd.
+    assert (
+        "${{ runner.environment == 'self-hosted' && inputs.target == 'x86_64-unknown-linux-gnu' "
+        "&& '--prefer-zstd' || '' }}" in reusable
+    )
     # The reuse gate must resolve the Clippy caller to just the compiler job.
     assert re.findall(r"^  (\w[\w-]*):$", reusable.split("\njobs:\n", 1)[1], re.M) == ["build"]
 

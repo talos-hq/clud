@@ -1188,31 +1188,35 @@ redesign requires; everything else is CI plumbing.
 
 ## Self-hosted Linux x64 CI pool
 
-Static checks, Clippy, the Linux x64 build and test suites, and the Dylint
-host and lint-crate legs queue on the `self-hosted` and `clud-linux-x64`
-labels. GitHub assigns a matching Dell runner as capacity becomes available.
-Fork runs, fork PRs, `pull_request_target`, and release candidate calls
-use hosted runners. Unset `CLUD_LINUX_X64_BUILD_RUNNER` or set
-`CLUD_LINUX_X64_POOL_MODE=hosted` to use hosted runners.
+Static checks, Clippy, all six Linux-hosted build jobs (Linux x64 plus the five
+cross-target builds), the Linux x64 test suites, and all unproven Dylint matrix
+legs (`host`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, and `crates`)
+queue on the `self-hosted` and `clud-linux-x64` labels. GitHub assigns a
+matching Dell runner as capacity becomes available. Fork runs, fork PRs,
+`pull_request_target`, and release candidate calls use hosted runners. Unset
+`CLUD_LINUX_X64_BUILD_RUNNER` or set `CLUD_LINUX_X64_POOL_MODE=hosted` to use
+hosted runners.
 
-The native non-x64-Linux jobs, cross-target builds and Dylint passes, tag
-publication, and CI control jobs use GitHub-hosted runners. A Dylint host
-pass already proven by an attestation uses a hosted runner to report its
-result. Merge groups can use Dylint proofs from a GitHub-verified, allowlisted
-signer when the head and queue trees match and the base-owned policy permits
-forwarding ([DD-227](../DESIGN_DECISIONS.md#dd-227-a-merge-queue-entry-may-inherit-its-pr-heads-attestations-behind-a-base-owned-switch-that-ships-off)).
+The native non-x64-Linux test jobs, tag publication, and CI control jobs use
+GitHub-hosted runners. Any Dylint pass already proven by an attestation uses a
+hosted runner to report its result. Merge groups can use Dylint proofs from a
+GitHub-verified, allowlisted signer when the head and queue trees match and the
+base-owned policy permits forwarding
+([DD-227](../DESIGN_DECISIONS.md#dd-227-a-merge-queue-entry-may-inherit-its-pr-heads-attestations-behind-a-base-owned-switch-that-ships-off)).
 
 The build retries compilation once with the compiler cache disabled if Soldr
 disconnects on a Dell runner. The retry still uses Soldr's toolchain.
 If the build still fails, Linux unit tests skip because they have no bundle.
-The Dell build prefers long-window zstd for its test bundle when the tool is
-available. It reduced a sample bundle from 174.2 MB to 135.9 MB. Hosted Linux
-test runners can unpack either encoding, and other builders keep gzip.
+The Dell Linux x64 build prefers long-window zstd for its test bundle when the
+tool is available. It reduced a sample bundle from 174.2 MB to 135.9 MB. Linux
+x64 test runners can unpack either encoding, while cross-target Dell builds and
+hosted builders keep gzip so non-Linux test runners do not need `zstd`.
 A main run that reuses the queue's unit-test results packs and uploads the
 bundle only in extended or full CI, where integration and harness tests
 still consume it. All modes compile the same inputs to warm the build cache.
 When a Dell Linux x64 build misses its local Rust dependency archive,
-setup-soldr tries the exact key in the other Talos slot on the same Dell.
+setup-soldr tries the exact key in the other Talos slot on the same Dell
+(`local-cook-peer` stays scoped to `x86_64-unknown-linux-gnu`).
 The existing runner cache mount gives both slots access to this archive.
 Soldr loads the peer copy into the build's own workspace. If the peer has no
 usable archive, setup-soldr tries the Actions cache. Each slot keeps its own

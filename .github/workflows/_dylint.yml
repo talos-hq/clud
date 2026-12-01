@@ -48,10 +48,9 @@ env:
 jobs:
   dylint:
     name: Dylint (${{ matrix.pass }})
-    # Cross-target legs stay hosted. A proven host pass only reports its result.
+    # Unproven passes queue on the Dell pool. Proven passes only report their result.
     runs-on: >-
-      ${{ (matrix.pass == 'host' || matrix.pass == 'crates')
-          && !contains(inputs.attested_passes, format(',{0},', matrix.pass))
+      ${{ (matrix.pass == 'crates' || !contains(inputs.attested_passes, format(',{0},', matrix.pass)))
           && fromJSON(inputs.runner-labels || (github.event_name == 'workflow_dispatch'
               && startsWith(github.workflow_ref, format('{0}/.github/workflows/_dylint.yml@', github.repository))
               && !github.event.repository.fork
