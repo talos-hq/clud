@@ -1,10 +1,14 @@
-//! Recognize protected desktop infrastructure without trusting argv[0] alone.
+//! Recognize protected desktop infrastructure, own ancestors, foreign
+//! namespaces, and Yama `ptrace_scope` restrictions without trusting argv[0]
+//! alone (#2802).
 //!
 //! Linux intentionally hides cwd/environ for privilege-bearing desktop
-//! services. Only the verified systemd user-manager lineage and its known
-//! desktop service scopes qualify; every other unreadable process remains
-//! unknown to the temp collector.
+//! services, ancestor processes under `ptrace_scope >= 1`, and processes inside
+//! foreign user/PID namespaces. World-readable `/proc/<pid>/status` (`Tgid`,
+//! `PPid`, `NSpid`) and `/proc/<pid>/uid_map` allow classifying those without
+//! ptrace privileges.
 
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -117,13 +121,18 @@ fn root_controlled_path(
     true
 }
 
-fn program_matches(process: &Process, program: &str, comm: &[&str]) -> bool {
+fn program_matches_any(process: &Process, programs: &[&str], comm: &[&str]) -> bool {
     comm.contains(&process.comm.as_str())
         && process.command.first().is_some_and(|command| {
             Path::new(command)
                 .file_name()
-                .is_some_and(|name| name == program)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| programs.contains(&name))
         })
+}
+
+fn program_matches(process: &Process, program: &str, comm: &[&str]) -> bool {
+    program_matches_any(process, &[program], comm)
 }
 
 fn manager(process: &Process, scope: &str, trusted: &impl Fn(&str) -> bool) -> bool {
@@ -176,6 +185,57 @@ fn portal_helper(
             .is_some_and(|manager_process| manager(&manager_process, scope, trusted))
 }
 
+fn compositor(
+    process: &Process,
+    scope: &str,
+    read: &impl Fn(u32) -> Option<Process>,
+    trusted: &impl Fn(&str) -> bool,
+) -> bool {
+    let matches = process.cgroup == format!("{scope}/session.slice/plasma-kwin_wayland.service")
+        && program_matches(
+            process,
+            "kwin_wayland",
+            &["kwin_wayland", ".kwin_wayland-w"],
+        )
+        && process.command.first().is_some_and(|path| trusted(path));
+    if !matches {
+        return false;
+    }
+    let Some(parent) = read(process.parent) else {
+        return false;
+    };
+    if manager(&parent, scope, trusted) {
+        return true;
+    }
+    // NixOS starts KWin through its root-owned wrapper in the same service.
+    parent.cgroup == process.cgroup
+        && program_matches(
+            &parent,
+            "kwin_wayland_wrapper",
+            &["kwin_wayland_w", ".kwin_wayland_w"],
+        )
+        && parent.command.first().is_some_and(|path| trusted(path))
+        && read(parent.parent)
+            .is_some_and(|manager_process| manager(&manager_process, scope, trusted))
+}
+
+fn screen_locker(
+    process: &Process,
+    parent: &Process,
+    scope: &str,
+    read: &impl Fn(u32) -> Option<Process>,
+    trusted: &impl Fn(&str) -> bool,
+) -> bool {
+    process.cgroup == format!("{scope}/session.slice/plasma-kwin_wayland.service")
+        && program_matches_any(
+            process,
+            &["kscreenlocker_greet", ".kscreenlocker_greet-wrapped"],
+            &["kscreenlocker_g", "kscreenlocker_greet", ".kscreenlocker_"],
+        )
+        && process.command.first().is_some_and(|path| trusted(path))
+        && compositor(parent, scope, read, trusted)
+}
+
 fn verified_service(
     process: &Process,
     uid: u32,
@@ -186,7 +246,7 @@ fn verified_service(
     if !read(1).is_some_and(|init| init.comm == "systemd" && init.parent == 0) {
         return false;
     }
-    if manager(process, &scope, trusted) {
+    if manager(process, &scope, trusted) || compositor(process, &scope, read, trusted) {
         return true;
     }
     let Some(parent) = read(process.parent) else {
@@ -198,15 +258,11 @@ fn verified_service(
     {
         return manager(&parent, &scope, trusted);
     }
-    if portal_helper(process, &parent, &scope, uid, read, trusted) {
+    if portal_helper(process, &parent, &scope, uid, read, trusted)
+        || screen_locker(process, &parent, &scope, read, trusted)
+    {
         return true;
     }
-    let compositor = process.cgroup == format!("{scope}/session.slice/plasma-kwin_wayland.service")
-        && program_matches(
-            process,
-            "kwin_wayland",
-            &["kwin_wayland", ".kwin_wayland-w"],
-        );
     let policy_agent = process.cgroup
         == format!("{scope}/background.slice/plasma-polkit-agent.service")
         && program_matches(
@@ -218,30 +274,171 @@ fn verified_service(
                 ".polkit-kde-aut",
             ],
         );
-    if !(compositor || policy_agent) || !process.command.first().is_some_and(|path| trusted(path)) {
-        return false;
-    }
-    if manager(&parent, &scope, trusted) {
-        return true;
-    }
-    // NixOS starts KWin through its root-owned wrapper in the same service.
-    compositor
-        && parent.cgroup == process.cgroup
-        && program_matches(
-            &parent,
-            "kwin_wayland_wrapper",
-            &["kwin_wayland_w", ".kwin_wayland_w"],
-        )
-        && parent.command.first().is_some_and(|path| trusted(path))
-        && read(parent.parent)
-            .is_some_and(|manager_process| manager(&manager_process, &scope, trusted))
+    policy_agent
+        && process.command.first().is_some_and(|path| trusted(path))
+        && manager(&parent, &scope, trusted)
+}
+
+fn parse_status_u32(status: &str, key: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        line.strip_prefix(key)
+            .and_then(|value| value.trim().parse().ok())
+    })
 }
 
 fn thread_group(status: &str) -> Option<u32> {
+    parse_status_u32(status, "Tgid:")
+}
+
+fn parent_pid(status: &str) -> Option<u32> {
+    parse_status_u32(status, "PPid:")
+}
+
+fn read_status_field(pid: u32, parse: fn(&str) -> Option<u32>) -> Option<u32> {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| parse(&status))
+}
+
+fn read_ppid(pid: u32) -> Option<u32> {
+    read_status_field(pid, parent_pid)
+}
+
+fn read_tgid(pid: u32) -> Option<u32> {
+    read_status_field(pid, thread_group)
+}
+
+fn collect_ancestors(self_pid: u32, read_ppid: &impl Fn(u32) -> Option<u32>) -> HashSet<u32> {
+    let mut ancestors = HashSet::new();
+    let mut current = self_pid;
+    for _ in 0..1024 {
+        let Some(parent) = read_ppid(current) else {
+            break;
+        };
+        if parent == 0 || parent == current || !ancestors.insert(parent) {
+            break;
+        }
+        current = parent;
+    }
+    ancestors
+}
+
+fn pid_or_tgid_in_ancestors(pid: u32, tgid: Option<u32>, ancestors: &HashSet<u32>) -> bool {
+    ancestors.contains(&pid) || tgid.is_some_and(|leader| ancestors.contains(&leader))
+}
+
+fn parse_uid_map(raw: &str) -> Option<Vec<(u32, u32, u32)>> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(inside) = parts.next() else {
+            continue;
+        };
+        let outside = parts.next()?;
+        let length = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        entries.push((
+            inside.parse().ok()?,
+            outside.parse().ok()?,
+            length.parse().ok()?,
+        ));
+    }
+    Some(entries)
+}
+
+fn is_identity_uid_map(entries: &[(u32, u32, u32)]) -> bool {
+    entries == [(0, 0, u32::MAX)]
+}
+
+fn foreign_uid_map(self_raw: Option<&str>, target_raw: &str) -> bool {
+    let Some(target) = parse_uid_map(target_raw) else {
+        return false;
+    };
+    match self_raw.and_then(parse_uid_map) {
+        Some(self_map) if !self_map.is_empty() => target != self_map,
+        _ => !target.is_empty() && !is_identity_uid_map(&target),
+    }
+}
+
+fn nspid_depth(status: &str) -> Option<usize> {
     status.lines().find_map(|line| {
-        line.strip_prefix("Tgid:")
-            .and_then(|value| value.trim().parse().ok())
+        let rest = line.strip_prefix("NSpid:")?;
+        let tokens: Vec<_> = rest.split_whitespace().collect();
+        (!tokens.is_empty() && tokens.iter().all(|token| token.parse::<u32>().is_ok()))
+            .then_some(tokens.len())
     })
+}
+
+fn nested_pid_namespace(self_depth: Option<usize>, target_status: &str) -> bool {
+    let Some(target_depth) = nspid_depth(target_status) else {
+        return false;
+    };
+    target_depth > self_depth.unwrap_or(1)
+}
+
+fn parse_ptrace_scope(raw: &str) -> Option<u32> {
+    raw.trim().parse().ok()
+}
+
+/// Host procfs context captured once per liveness scan.
+#[derive(Debug, Clone, Default)]
+pub struct ScanContext {
+    ancestors: HashSet<u32>,
+    self_uid_map: Option<String>,
+    self_nspid_depth: Option<usize>,
+    ptrace_restricted: bool,
+}
+
+impl ScanContext {
+    pub fn capture() -> Self {
+        if !super::host::LINUX {
+            return Self::default();
+        }
+        let ancestors = collect_ancestors(std::process::id(), &read_ppid);
+        let self_uid_map = fs::read_to_string("/proc/self/uid_map").ok();
+        let self_nspid_depth = fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| nspid_depth(&status));
+        let ptrace_restricted = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .ok()
+            .and_then(|raw| parse_ptrace_scope(&raw))
+            .is_some_and(|scope| scope > 0);
+        Self {
+            ancestors,
+            self_uid_map,
+            self_nspid_depth,
+            ptrace_restricted,
+        }
+    }
+
+    pub fn ptrace_scope_restricted(&self) -> bool {
+        self.ptrace_restricted
+    }
+
+    pub fn is_own_ancestor(&self, pid: u32) -> bool {
+        if self.ancestors.is_empty() {
+            return false;
+        }
+        if self.ancestors.contains(&pid) {
+            return true;
+        }
+        pid_or_tgid_in_ancestors(pid, read_tgid(pid), &self.ancestors)
+    }
+
+    pub fn is_foreign_namespace(&self, pid: u32) -> bool {
+        if !super::host::LINUX {
+            return false;
+        }
+        if fs::read_to_string(format!("/proc/{pid}/uid_map"))
+            .is_ok_and(|raw| foreign_uid_map(self.self_uid_map.as_deref(), &raw))
+        {
+            return true;
+        }
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .is_ok_and(|status| nested_pid_namespace(self.self_nspid_depth, &status))
+    }
 }
 
 fn verified_group(
@@ -262,10 +459,7 @@ pub fn verified_desktop_service(pid: u32) -> bool {
     // Sysinfo includes tasks by default. Their kernel names need not match
     // the program (QDBusConnection, output workers, ...), but the kernel Tgid
     // proves which service owns them. Ordinary agent tasks are never ignored.
-    let group = fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|status| thread_group(&status));
-    verified_group(group, uid, &read_process, &trusted_program)
+    verified_group(read_tgid(pid), uid, &read_process, &trusted_program)
 }
 
 fn full_proc_visibility(mountinfo: &str) -> bool {
@@ -433,6 +627,59 @@ mod tests {
     }
 
     #[test]
+    fn kscreenlocker_threads_are_verified_through_tgid_and_compositor_lineage() {
+        let init = Process {
+            parent: 0,
+            comm: "systemd".into(),
+            cgroup: "/init.scope".into(),
+            command: vec!["/usr/lib/systemd/systemd".into()],
+        };
+        let wrapper = Process {
+            parent: 10,
+            comm: ".kwin_wayland_w".into(),
+            cgroup: service().cgroup,
+            command: vec!["/nix/store/system-kwin/bin/kwin_wayland_wrapper".into()],
+        };
+        let mut compositor = service();
+        compositor.parent = 11;
+        let locker = Process {
+            parent: 20,
+            comm: ".kscreenlocker_".into(),
+            cgroup: service().cgroup,
+            command: vec![
+                "/nix/store/system-kscreenlocker/bin/.kscreenlocker_greet-wrapped".into(),
+            ],
+        };
+        let read = |pid| match pid {
+            1 => Some(init.clone()),
+            10 => Some(manager_process()),
+            11 => Some(wrapper.clone()),
+            20 => Some(compositor.clone()),
+            440_382 => Some(locker.clone()),
+            _ => None,
+        };
+        let thread_status = "Name:\tWaylandEventThr\nTgid:\t440382\nPid:\t443512\n";
+        assert!(verified_group(
+            thread_group(thread_status),
+            1000,
+            &read,
+            &|_| true
+        ));
+        assert!(!verified_group(
+            thread_group(thread_status),
+            1000,
+            &read,
+            &|_| false
+        ));
+        let mut wrong_parent = locker.clone();
+        wrong_parent.parent = 10;
+        assert!(!verified_service(&wrong_parent, 1000, &read, &|_| true));
+        let mut wrong_cgroup = locker.clone();
+        wrong_cgroup.cgroup = "/user.slice/app-claude.scope".into();
+        assert!(!verified_service(&wrong_cgroup, 1000, &read, &|_| true));
+    }
+
+    #[test]
     fn document_portal_fuse_helper_requires_scope_parent_and_fixed_mount() {
         let scope = "/user.slice/user-1000.slice/user@1000.service/session.slice/xdg-document-portal.service";
         let portal = Process {
@@ -585,5 +832,90 @@ mod tests {
             &mut 40,
             &|_| None
         ));
+    }
+
+    #[test]
+    fn ancestor_chain_excludes_self_handles_threads_and_breaks_cycles() {
+        let parents = |pid| match pid {
+            5000 => Some(4000),
+            4000 => Some(1290),
+            1290 => Some(1),
+            1 => Some(0),
+            _ => None,
+        };
+        let ancestors = collect_ancestors(5000, &parents);
+        assert!(ancestors.contains(&4000));
+        assert!(ancestors.contains(&1290));
+        assert!(ancestors.contains(&1));
+        assert!(!ancestors.contains(&5000));
+        assert!(!ancestors.contains(&0));
+        assert!(pid_or_tgid_in_ancestors(1295, Some(1290), &ancestors));
+        assert!(!pid_or_tgid_in_ancestors(6000, Some(6000), &ancestors));
+        assert!(!pid_or_tgid_in_ancestors(5000, Some(5000), &ancestors));
+
+        let cycle = |pid| match pid {
+            20 => Some(30),
+            30 => Some(20),
+            _ => None,
+        };
+        let looped = collect_ancestors(20, &cycle);
+        assert!(looped.contains(&30));
+
+        let live = ScanContext::capture();
+        assert!(!live.is_own_ancestor(std::process::id()));
+        if super::super::host::LINUX {
+            if let Some(ppid) = read_ppid(std::process::id()).filter(|&p| p > 0) {
+                assert!(live.is_own_ancestor(ppid));
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_user_and_nested_pid_namespaces_are_detected() {
+        let host_map = "         0          0 4294967295\n";
+        assert!(!foreign_uid_map(Some(host_map), host_map));
+        assert!(foreign_uid_map(
+            Some(host_map),
+            "         0       1000          1\n"
+        ));
+        assert!(foreign_uid_map(Some(host_map), "1000 1000 1\n"));
+        assert!(foreign_uid_map(
+            Some(host_map),
+            "0 1000 1\n1 100000 65536\n"
+        ));
+        assert!(foreign_uid_map(Some(host_map), ""));
+        // Same non-identity map inside the same rootless container is not foreign.
+        assert!(!foreign_uid_map(Some("0 1000 1\n"), "0 1000 1\n"));
+        assert!(!foreign_uid_map(Some(host_map), "not a uid map\n"));
+        assert!(!foreign_uid_map(None, host_map));
+        assert!(foreign_uid_map(None, "0 1000 1\n"));
+
+        assert!(!nested_pid_namespace(
+            Some(1),
+            "Name:\tclaude\nNSpid:\t12345\n"
+        ));
+        assert!(nested_pid_namespace(
+            Some(1),
+            "Name:\tbrightkb\nNSpid:\t1899043\t26\n"
+        ));
+        assert!(nested_pid_namespace(
+            Some(1),
+            "Name:\ttini\nNSpid:\t4018408\t1\t5\n"
+        ));
+        assert!(!nested_pid_namespace(Some(1), "Name:\tlegacy\n"));
+        assert!(!nested_pid_namespace(Some(1), "NSpid:\tnot-a-pid\n"));
+
+        let live = ScanContext::capture();
+        assert!(!live.is_foreign_namespace(std::process::id()));
+    }
+
+    #[test]
+    fn parse_ptrace_scope_distinguishes_zero_and_restricted_values() {
+        assert_eq!(parse_ptrace_scope("0\n"), Some(0));
+        assert_eq!(parse_ptrace_scope("1\n"), Some(1));
+        assert_eq!(parse_ptrace_scope("2\n"), Some(2));
+        assert_eq!(parse_ptrace_scope("3\n"), Some(3));
+        assert_eq!(parse_ptrace_scope(""), None);
+        assert_eq!(parse_ptrace_scope("invalid"), None);
     }
 }

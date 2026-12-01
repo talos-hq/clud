@@ -83,7 +83,72 @@ fn facts(cwd: Option<&str>, env: &[&str]) -> ProcFacts {
         same_user: true,
         desktop_service: false,
         gone: false,
+        ancestor: false,
+        foreign_namespace: false,
     }
+}
+
+#[test]
+fn unreadable_own_ancestor_does_not_poison_census() {
+    let own = facts(Some("/a"), &["X=1"]);
+    let ancestor = ProcFacts {
+        ancestor: true,
+        ..facts(None, &[])
+    };
+    let readable_ancestor = ProcFacts {
+        ancestor: true,
+        ..facts(Some("/parent-project"), &[])
+    };
+    let agent = facts(Some("/scratch/session"), &["TMPDIR=/scratch/session"]);
+    assert_eq!(
+        paths_from_facts(&own, &[ancestor.clone(), readable_ancestor, agent]),
+        Some(vec![
+            PathBuf::from("/parent-project"),
+            PathBuf::from("/scratch/session"),
+        ])
+    );
+    assert!(paths_from_facts(&own, &[ancestor, facts(None, &[])]).is_none());
+}
+
+#[test]
+fn unreadable_foreign_namespace_process_does_not_poison_census() {
+    let own = facts(Some("/a"), &["X=1"]);
+    let container = ProcFacts {
+        foreign_namespace: true,
+        ..facts(None, &[])
+    };
+    let agent = facts(Some("/scratch/session"), &["TMPDIR=/scratch/session"]);
+    assert_eq!(
+        paths_from_facts(&own, &[container.clone(), agent]),
+        Some(vec![PathBuf::from("/scratch/session")])
+    );
+    assert!(paths_from_facts(&own, &[container, facts(None, &[])]).is_none());
+}
+
+#[test]
+fn restricted_ptrace_scope_skips_unreadable_siblings_but_preserves_own_failsafe() {
+    let own = facts(Some("/a"), &["X=1"]);
+    let sibling = facts(None, &[]);
+    let agent = facts(Some("/scratch/session"), &["TMPDIR=/scratch/session"]);
+    assert!(paths_from_facts_with_policy(
+        &own,
+        &[sibling.clone(), agent.clone()],
+        PtracePolicy::Unrestricted
+    )
+    .is_none());
+    assert_eq!(
+        paths_from_facts_with_policy(&own, &[sibling, agent], PtracePolicy::Restricted),
+        Some(vec![PathBuf::from("/scratch/session")])
+    );
+    // Unreadable own cwd or environ still fails safe even under restricted ptrace_scope.
+    assert!(
+        paths_from_facts_with_policy(&facts(None, &["X=1"]), &[], PtracePolicy::Restricted)
+            .is_none()
+    );
+    assert!(
+        paths_from_facts_with_policy(&facts(Some("/a"), &[]), &[], PtracePolicy::Restricted)
+            .is_none()
+    );
 }
 
 #[test]

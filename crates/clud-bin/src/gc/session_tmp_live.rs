@@ -15,11 +15,15 @@
 //!   non-exited snapshot under `<state>/sessions`, a non-terminated record
 //!   under `<state>/api-sessions`).
 //!
-//! Fail safe: when a source cannot be consulted (the process scan cannot read this process's own cwd or environ, or a
-//! unverified process of ours returned neither, or the session records are unreadable) every
-//! unit counts as live, so the cap simply stays exceeded.
-//! Verified protected desktop services are excluded using their OS service
-//! identity and manager lineage, never their name alone.
+//! Fail safe: when a source cannot be consulted (the process scan cannot read
+//! this process's own cwd or environ, or an unverified live process of ours
+//! returned neither under unrestricted `ptrace_scope`, or the session records
+//! are unreadable) every unit counts as live, so the cap simply stays exceeded.
+//! Verified protected desktop services (via thread-group leader), ancestors of
+//! the scanning process, and processes in foreign user/PID namespaces are
+//! excluded from poisoning the census; under `kernel.yama.ptrace_scope >= 1`,
+//! unreadable unrelated siblings are skipped once our own cwd and environ are
+//! verified readable (#2802).
 
 use std::collections::HashSet;
 use std::fs;
@@ -168,30 +172,65 @@ pub struct ProcFacts {
     pub desktop_service: bool,
     /// Kernel-confirmed disappearance since the process table was captured.
     pub gone: bool,
+    /// Ancestor of the process running this scan (e.g. `systemd --user`).
+    pub ancestor: bool,
+    /// Lives in a foreign user or nested PID namespace (e.g. container).
+    pub foreign_namespace: bool,
+}
+
+/// Host `ptrace_scope` policy for unreadable same-user siblings (#2802).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PtracePolicy {
+    /// Unrestricted (`ptrace_scope == 0` or unsupported host): any unexplained
+    /// unreadable same-user process fails the entire census closed (`None`).
+    #[default]
+    Unrestricted,
+    /// Restricted (`kernel.yama.ptrace_scope >= 1`): when our own cwd and
+    /// environ are readable, unreadable unrelated siblings are skipped rather
+    /// than permanently poisoning the census; unreadable own cwd/environ still
+    /// fails closed (`None`).
+    Restricted,
 }
 
 fn cwd_available(cwd: Option<&Path>) -> bool {
     cwd.is_some_and(|path| !path.as_os_str().is_empty())
 }
 
-/// Turn process facts into in-use paths. `None` (unconsulted, everything
-/// live) when this process cannot read its own cwd or environ, or when an
-/// unverified live process of ours returned neither. A denied read looks
-/// exactly like absence, so it cannot authorize eviction.
+fn is_unexplained_unreadable(process: &ProcFacts) -> bool {
+    process.same_user
+        && !process.zombie
+        && !process.gone
+        && !process.desktop_service
+        && !process.ancestor
+        && !process.foreign_namespace
+        && !cwd_available(process.cwd.as_deref())
+        && process.environ.is_empty()
+}
+
+/// Turn process facts into in-use paths under [`PtracePolicy::Unrestricted`].
+/// `None` (unconsulted, everything live) when this process cannot read its own
+/// cwd or environ, or when an unverified live process of ours returned neither.
 pub fn paths_from_facts(own: &ProcFacts, procs: &[ProcFacts]) -> Option<Vec<PathBuf>> {
+    paths_from_facts_with_policy(own, procs, PtracePolicy::Unrestricted)
+}
+
+/// Turn process facts into in-use paths under the host's [`PtracePolicy`].
+/// Always returns `None` if our own cwd or environ cannot be read.
+pub fn paths_from_facts_with_policy(
+    own: &ProcFacts,
+    procs: &[ProcFacts],
+    policy: PtracePolicy,
+) -> Option<Vec<PathBuf>> {
     if !cwd_available(own.cwd.as_deref()) || own.environ.is_empty() {
         return None;
     }
     let mut paths = Vec::new();
     for process in procs {
-        if process.same_user
-            && !process.zombie
-            && !process.gone
-            && !process.desktop_service
-            && !cwd_available(process.cwd.as_deref())
-            && process.environ.is_empty()
-        {
-            return None;
+        if is_unexplained_unreadable(process) {
+            if policy == PtracePolicy::Unrestricted {
+                return None;
+            }
+            continue;
         }
         if cwd_available(process.cwd.as_deref()) {
             paths.extend(process.cwd.clone());
@@ -206,9 +245,15 @@ pub fn paths_from_facts(own: &ProcFacts, procs: &[ProcFacts]) -> Option<Vec<Path
 }
 
 /// Every process cwd and scratch-env path on the host (see
-/// [`paths_from_facts`] for when this is `None`).
+/// [`paths_from_facts_with_policy`] for when this is `None`).
 fn process_paths() -> Option<Vec<PathBuf>> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+    let scan_ctx = crate::platform::session_tmp_live::ScanContext::capture();
+    let policy = if scan_ctx.ptrace_scope_restricted() {
+        PtracePolicy::Restricted
+    } else {
+        PtracePolicy::Unrestricted
+    };
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -220,19 +265,33 @@ fn process_paths() -> Option<Vec<PathBuf>> {
     );
     let me = system.process(Pid::from_u32(std::process::id()))?;
     let uid = me.user_id().cloned();
-    let facts = |p: &sysinfo::Process| ProcFacts {
-        cwd: p.cwd().map(Path::to_path_buf),
-        environ: p.environ().to_vec(),
-        zombie: p.status() == ProcessStatus::Zombie,
-        same_user: p.user_id().cloned() == uid,
-        desktop_service: !cwd_available(p.cwd())
-            && p.environ().is_empty()
-            && p.user_id().cloned() == uid
-            && p.status() != ProcessStatus::Zombie
-            && crate::platform::session_tmp_live::verified_desktop_service(p.pid().as_u32()),
-        gone: !cwd_available(p.cwd())
-            && p.environ().is_empty()
-            && crate::platform::session_tmp_live::task_has_exited(p.pid().as_u32()),
+    let facts = |p: &sysinfo::Process| {
+        let same_user = p.user_id().cloned() == uid;
+        let zombie = p.status() == ProcessStatus::Zombie;
+        let unreadable = !cwd_available(p.cwd()) && p.environ().is_empty();
+        let pid = p.pid().as_u32();
+        let needs_check = unreadable && same_user && !zombie;
+        let ancestor = needs_check && scan_ctx.is_own_ancestor(pid);
+        let foreign_namespace = needs_check && !ancestor && scan_ctx.is_foreign_namespace(pid);
+        let desktop_service = needs_check
+            && !ancestor
+            && !foreign_namespace
+            && crate::platform::session_tmp_live::verified_desktop_service(pid);
+        let gone = unreadable
+            && !ancestor
+            && !foreign_namespace
+            && !desktop_service
+            && crate::platform::session_tmp_live::task_has_exited(pid);
+        ProcFacts {
+            cwd: p.cwd().map(Path::to_path_buf),
+            environ: p.environ().to_vec(),
+            zombie,
+            same_user,
+            desktop_service,
+            gone,
+            ancestor,
+            foreign_namespace,
+        }
     };
     let mut blocked = Vec::new();
     let procs: Vec<ProcFacts> = system
@@ -240,13 +299,7 @@ fn process_paths() -> Option<Vec<PathBuf>> {
         .values()
         .map(|process| {
             let fact = facts(process);
-            if fact.same_user
-                && !fact.zombie
-                && !fact.gone
-                && !fact.desktop_service
-                && !cwd_available(fact.cwd.as_deref())
-                && fact.environ.is_empty()
-            {
+            if is_unexplained_unreadable(&fact) {
                 blocked.push(format!(
                     "{} ({})",
                     process.pid(),
@@ -257,11 +310,21 @@ fn process_paths() -> Option<Vec<PathBuf>> {
         })
         .collect();
     let own = facts(me);
-    let paths = paths_from_facts(&own, &procs);
+    let paths = paths_from_facts_with_policy(&own, &procs, policy);
     if paths.is_none() {
-        eprintln!("tmp: liveness census unavailable: own cwd={}, own environment={}; {} unreadable process(es): {}",
-            cwd_available(own.cwd.as_deref()), !own.environ.is_empty(), blocked.len(),
-            blocked.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
+        eprintln!(
+            "tmp: liveness census unavailable: own cwd={}, own environment={}; {} unreadable process(es): {}",
+            cwd_available(own.cwd.as_deref()),
+            !own.environ.is_empty(),
+            blocked.len(),
+            blocked.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+        );
+    } else if !blocked.is_empty() {
+        eprintln!(
+            "tmp: liveness census skipped {} unreadable sibling process(es) under restricted ptrace_scope: {}",
+            blocked.len(),
+            blocked.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+        );
     }
     paths
 }
