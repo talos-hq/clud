@@ -130,6 +130,7 @@ def _dylint_context(leg: str, attested_passes: str) -> dict[str, Any]:
             "matrix.pass": leg,
             "github.event_name": "pull_request",
             "github.ref": "refs/pull/1/merge",
+            "runner.environment": "github-hosted",
             "steps.attested.outputs.proven": "true" if proven else "",
             "steps.skip.outputs.reduced": "true" if proven else "",
         }
@@ -154,9 +155,12 @@ def test_unproven_clippy_job_still_checks_out_and_lints() -> None:
 
 
 @pytest.mark.parametrize("leg", DYLINT_PASSES)
-def test_proven_dylint_leg_runs_only_its_decision_steps(leg: str) -> None:
+@pytest.mark.parametrize("event", ["pull_request", "merge_group"])
+def test_proven_dylint_leg_runs_only_its_decision_steps(leg: str, event: str) -> None:
     doc = _load("_dylint.yml")
-    steps = _executed(doc, "dylint", _dylint_context(leg, f",{leg},"))
+    context = _dylint_context(leg, f",{leg},")
+    context["github.event_name"] = event
+    steps = _executed(doc, "dylint", context)
     assert _names(steps) == DECISION_STEPS
     assert not any("uses" in step for step in steps)
     # The decision is the first step: nothing (disk cleanup, checkout) runs

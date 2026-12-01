@@ -510,7 +510,7 @@ containing all ten routine check cells: static checks, three Dylint passes,
 Clippy, build, and four unit shards. A green `merge_group` run on the pushed
 commit itself can also prove reuse when the queue's merged tree differs from
 the PR head. A PR Clippy job reduced by a prooft attestation (DD-225)
-reports success; the merge group's own hosted Clippy run covers the merged
+reports success; the merge group's own Clippy run covers the merged
 tree.
 
 A verified decision skips only Static checks, Clippy and the Linux unit
@@ -1186,27 +1186,24 @@ Fix: a shared `common::bin_path("clud")` helper that prefers a runtime
 `cargo test` is unchanged. This is the only production/test source edit the
 redesign requires; everything else is CI plumbing.
 
-## Self-hosted Linux x64 build pool
+## Self-hosted Linux x64 CI pool
 
-CI can reserve a self-hosted Dell runner for the Linux x64 dev build when
-the repository variable `CLUD_LINUX_X64_BUILD_RUNNER` is set. Its existing
-value, `clud-linux-x64`, enables routing. The selector requests an
-Ubuntu 26.04 runner in the `linux-x64-large` class from the Forge broker.
-The dispatcher reports capacity for the class, so CI does not pin a physical
-Dell. In the November 24 audit, the Dell jobs all ran on `dell-fsx3mn2`.
-See the [JSON audit](dell-ci-audit.json) for the run evidence.
+Static checks, Clippy, the Linux x64 build and test suites, and the Dylint
+host and lint-crate legs queue on the `self-hosted` and `clud-linux-x64`
+labels. GitHub assigns a matching Dell runner as capacity becomes available.
+Fork runs, fork PRs, `pull_request_target`, and release candidate calls
+use hosted runners. Unset `CLUD_LINUX_X64_BUILD_RUNNER` or set
+`CLUD_LINUX_X64_POOL_MODE=hosted` to use hosted runners.
 
-The selector uses GitHub OIDC and runs before the build. It returns the unique
-label only after the reserved runner is online. A broker denial, failed
-selector, or runner that does not come online within 90 seconds selects
-`ubuntu-24.04`. The workflow excludes fork PRs and release candidate calls.
-The broker can further restrict PRs or decline when the fleet is busy. Clippy
-and test execution use GitHub-hosted runners. Keeping the selector outside
-the reusable build workflow leaves Clippy with one job for the main push reuse
-gate to verify.
+The native non-x64-Linux jobs, cross-target builds and Dylint passes, tag
+publication, and CI control jobs use GitHub-hosted runners. A Dylint host
+pass already proven by an attestation uses a hosted runner to report its
+result. Merge groups can use Dylint proofs from a GitHub-verified, allowlisted
+signer when the head and queue trees match and the base-owned policy permits
+forwarding ([DD-227](../DESIGN_DECISIONS.md#dd-227-a-merge-queue-entry-may-inherit-its-pr-heads-attestations-behind-a-base-owned-switch-that-ships-off)).
 
 The build retries compilation once with the compiler cache disabled if Soldr
-disconnects on a reserved runner. The retry still uses Soldr's toolchain.
+disconnects on a Dell runner. The retry still uses Soldr's toolchain.
 If the build still fails, Linux unit tests skip because they have no bundle.
 The Dell build prefers long-window zstd for its test bundle when the tool is
 available. It reduced a sample bundle from 174.2 MB to 135.9 MB. Hosted Linux
@@ -1214,13 +1211,13 @@ test runners can unpack either encoding, and other builders keep gzip.
 A main run that reuses the queue's unit-test results packs and uploads the
 bundle only in extended or full CI, where integration and harness tests
 still consume it. All modes compile the same inputs to warm the build cache.
-When a reserved Linux x64 build misses its local Rust dependency archive,
+When a Dell Linux x64 build misses its local Rust dependency archive,
 setup-soldr tries the exact key in the other Talos slot on the same Dell.
 The existing runner cache mount gives both slots access to this archive.
 Soldr loads the peer copy into the build's own workspace. If the peer has no
 usable archive, setup-soldr tries the Actions cache. Each slot keeps its own
 compiler cache.
-Reserved Dell builds build a fresh Python environment from a repository-scoped
+Dell CI builds a fresh Python environment from a repository-scoped
 uv package cache under the persistent runner tool directory. A warm slot can
 reuse the packages even though every job starts with a clean checkout.
 On a cold slot, Linux builds can use a shared wheelhouse archive on the Dell's
@@ -1230,9 +1227,6 @@ verified archive. Other slots install from it offline and verify the wheel
 hashes against the lock. Verified reads refresh the archive's age for the
 existing assets collector. A cold slot rebuilds an invalid archive under the
 publication lock. If the mirror is unavailable, the build uses regular uv sync.
-To disable Dell routing, delete the repository variable
-`CLUD_LINUX_X64_BUILD_RUNNER`. To run the selector itself on GitHub-hosted
-runners, unset the organization variable `FORGE_QUICK_LABELS`.
 
 ## Release profile containment
 

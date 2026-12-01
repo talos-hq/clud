@@ -5,7 +5,7 @@ name: Dylint
 # of one Linux matrix (#2061). Run back to back they made Dylint the slowest
 # required job once the build's dependency cook went warm.
 # The fourth leg (`crates`) owns lint-library formatting and unit/UI tests.
-# Workspace lint attestations never reduce this hosted-only leg.
+# Workspace lint attestations never reduce this leg.
 
 on:
   workflow_call:
@@ -14,10 +14,14 @@ on:
         description: Exact source commit for the full CI run.
         required: false
         type: string
+      runner-labels:
+        description: Optional JSON array of Linux x64 runner labels selected by CI.
+        type: string
+        required: false
       attested_passes:
         description: >-
           DD-225: comma-delimited legs (`,host,aarch64-apple-darwin,`) that a
-          valid prooft trailer proves on this same-repo PR head. A listed leg
+          valid prooft trailer proves on the PR head or its verified queue entry. A listed leg
           reports success without setting up or running its checks.
         required: false
         type: string
@@ -44,7 +48,17 @@ env:
 jobs:
   dylint:
     name: Dylint (${{ matrix.pass }})
-    runs-on: ubuntu-24.04
+    # Cross-target legs stay hosted. A proven host pass only reports its result.
+    runs-on: >-
+      ${{ (matrix.pass == 'host' || matrix.pass == 'crates')
+          && !contains(inputs.attested_passes, format(',{0},', matrix.pass))
+          && fromJSON(inputs.runner-labels || (github.event_name == 'workflow_dispatch'
+              && startsWith(github.workflow_ref, format('{0}/.github/workflows/_dylint.yml@', github.repository))
+              && !github.event.repository.fork
+              && vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+              && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+              && '["self-hosted","clud-linux-x64"]') || '"ubuntu-24.04"')
+          || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -128,9 +142,9 @@ jobs:
       # This runs before setup-soldr restores any cache, so it also covers
       # the merge_group restore that once left the host leg under soldr's
       # 5 GiB threshold (#2605); an earlier ungated copy of it was redundant.
-      # Best effort: a local replay without these directories or sudo skips.
+      # Hosted images carry SDKs this job can remove to reclaim space.
       - name: Free runner disk
-        if: steps.skip.outputs.reduced != 'true'
+        if: runner.environment == 'github-hosted' && steps.skip.outputs.reduced != 'true'
         run: |
           df -h / | tail -1
           for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do

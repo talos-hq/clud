@@ -19,10 +19,10 @@ on:
         required: false
         type: string
         default: ubuntu-24.04
-      reserved-runner:
-        description: JSON labels for a runner reserved by the CI caller.
-        required: false
+      runner-labels:
+        description: Optional JSON array of Linux x64 runner labels selected by CI.
         type: string
+        required: false
       strategy:
         description: 'native | soldr'
         required: false
@@ -107,7 +107,7 @@ on:
 jobs:
   build:
     name: ${{ inputs.target }}
-    runs-on: ${{ fromJSON(inputs.reserved-runner || toJSON(inputs.runs-on)) }}
+    runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}
     timeout-minutes: 60
     env:
       RUST_BACKTRACE: "1"
@@ -249,10 +249,10 @@ jobs:
           save-cache: ${{ inputs.save-cache }}
           cook: ${{ inputs.compile }}
           local-uv-cache: >-
-            ${{ inputs.reserved-runner != '' && runner.environment == 'self-hosted'
+            ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
                 && runner.os == 'Linux' && inputs.profile == 'dev' }}
           local-cook-peer: >-
-            ${{ inputs.reserved-runner != '' && runner.environment == 'self-hosted'
+            ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
                 && runner.os == 'Linux' && inputs.profile == 'dev' && inputs.compile
                 && inputs.target == 'x86_64-unknown-linux-gnu' }}
 
@@ -278,13 +278,13 @@ jobs:
           BUILD_STRATEGY: ${{ inputs.strategy }}
           BUILD_PROFILE: ${{ inputs.profile }}
           WITH_TESTS: ${{ inputs.bundle }}
-          ON_RESERVED_RUNNER: ${{ runner.environment == 'self-hosted' && inputs.reserved-runner != '' }}
+          ON_DELL_RUNNER: ${{ runner.environment == 'self-hosted' && inputs.runner-labels != '' }}
         run: |
           args=(-m ci.xbuild compile --target "$BUILD_TARGET" --strategy "$BUILD_STRATEGY" --profile "$BUILD_PROFILE")
           if [[ "$WITH_TESTS" == true ]]; then
             args+=(--with-tests)
           fi
-          if [[ "$ON_RESERVED_RUNNER" != true ]]; then
+          if [[ "$ON_DELL_RUNNER" != true ]]; then
             exec "$VENV_PY" "${args[@]}"
           fi
 
@@ -295,7 +295,7 @@ jobs:
           if ! grep -Fq 'lost the connection to the soldr daemon' "$log"; then
             exit 1
           fi
-          echo "::warning::Soldr disconnected on the reserved runner. Retrying compilation once with its compiler cache disabled."
+          echo "::warning::Soldr disconnected on the Dell runner. Retrying compilation once with its compiler cache disabled."
           export ZCCACHE_DISABLE=1
           exec "$VENV_PY" "${args[@]}"
 
