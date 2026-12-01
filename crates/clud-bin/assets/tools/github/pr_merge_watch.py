@@ -41,8 +41,9 @@ Exit codes:
   8  NO_CHECKS: no check will ever report (#1418): the base branch has no
      workflows, the head commit carries a skip marker (`[skip ci]`, ...), or
      the rollup stayed empty for the grace period (`--no-checks-grace`,
-     default 60 s). The final event names the reason and `mergeStateStatus`;
-     a `CLEAN` PR is mergeable as is
+     default 60 s) with no known required checks and no active workflow run
+     on the head commit (#3017). The final event names the reason and
+     `mergeStateStatus`; a `CLEAN` PR is mergeable as is
   9  CONFLICT: `mergeable=CONFLICTING` / `mergeStateStatus=DIRTY`, or
      `mergeable` stayed `UNKNOWN` for too many polls while checks were green
  10  GITHUB_UNREACHABLE: gh failed (auth, rate limit, network) for several
@@ -232,6 +233,9 @@ MERGEABLE_UNKNOWN_MAX_POLLS = 6
 NO_CHECKS_SETTLE_SEC = 5
 SKIP_CI_MARKER = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.I)
 QUEUED_STATUSES = {"queued", "waiting", "pending", "requested"}
+# Actions workflow run states that mean CI is still scheduled or running on
+# the head commit (#3017): never expire `empty_after_grace` while one exists.
+ACTIVE_RUN_STATUSES = QUEUED_STATUSES | {"in_progress"}
 
 CANCEL_ON_CHOICES = {"fail", "review", "timeout", "closed", "always", "never"}
 # A watcher timeout is not a CI failure: CI may be healthy, and the grind lander
@@ -914,9 +918,9 @@ def judge_check_runs(  # noqa: C901
     `workflow_runs` are `actions/runs?head_sha=` items, all pages. See the
     module docstring for the supersession rule this implements.
 
-    `runs_grace_elapsed` says the head commit has had no workflow run for the
-    whole grace period: a missing required check then never reports (#1418)
-    instead of staying pending.
+    `runs_grace_elapsed` is retained for call-site compatibility; since #3017
+    a missing required check with no finished head runs stays `pending` so
+    slow self-hosted queues and `needs:` gates are never cut off early.
     """
 
     def is_required(name: str) -> bool:
@@ -1171,8 +1175,10 @@ def judge_check_runs(  # noqa: C901
     elif any(j.state == "pending" for j in req):
         state = "pending"
     elif missing:
-        no_runs_ever = not head_runs and runs_grace_elapsed
-        state = "never_reported" if all_runs_done or no_runs_ever else "pending"
+        # #3017: a missing required check with no finished head runs yet stays
+        # pending (self-hosted queues and `needs:` gates can register minutes
+        # after the push). Only finished head runs prove it will not report.
+        state = "never_reported" if all_runs_done else "pending"
     elif not judgments:
         # A completed workflow is not evidence that any checks registered on
         # this head. Let the watcher keep waiting within its deadline (#2677).
@@ -1215,6 +1221,39 @@ def paginate(path: str, key: str) -> list[dict] | None:
     return items
 
 
+def _is_head_workflow_run(
+    run: object, head_sha: str, head_branch: str | None = None
+) -> bool:
+    """True when `run` is a non-merge-group Actions run on `head_sha`."""
+    if not isinstance(run, dict):
+        return False
+    if run.get("head_sha") != head_sha or run.get("event") == "merge_group":
+        return False
+    branch = run.get("head_branch")
+    return not (head_branch and branch and branch != head_branch)
+
+
+def has_active_head_workflow_run(
+    workflow_runs: list[dict],
+    head_sha: str,
+    *,
+    head_branch: str | None = None,
+) -> bool:
+    """True when any Actions workflow run on `head_sha` is queued/in-progress (#3017)."""
+    return any(
+        _is_head_workflow_run(run, head_sha, head_branch)
+        and _lower(run.get("status")) in ACTIVE_RUN_STATUSES
+        for run in workflow_runs
+    )
+
+
+def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[dict] | None:
+    """All Actions workflow runs for one commit, every page; None if unreadable."""
+    if not head_sha:
+        return None
+    return paginate(f"repos/{repo}/actions/runs?head_sha={head_sha}", "workflow_runs")
+
+
 def fetch_head_checks(
     repo: str, head_sha: str, statuses: list[dict] | None = None
 ) -> HeadChecks | None:
@@ -1224,7 +1263,7 @@ def fetch_head_checks(
     check_runs = paginate(f"repos/{repo}/commits/{head_sha}/check-runs?filter=all", "check_runs")
     if check_runs is None:
         return None
-    runs = paginate(f"repos/{repo}/actions/runs?head_sha={head_sha}", "workflow_runs")
+    runs = fetch_head_workflow_runs(repo, head_sha)
     if runs is None:
         return None
     return HeadChecks(check_runs, runs, list(statuses or []))
@@ -1258,16 +1297,8 @@ def fetch_checks(pr: int, repo: str | None) -> list[CheckRow] | None:
     ]
 
 
-def fetch_required_check_names(repo: str, base_ref: str) -> set[str] | None:
-    """Read the base branch's required-status-checks protection.
-
-    Returns:
-        - set of required check names if branch protection is configured;
-        - empty set if protection exists but lists no checks;
-        - None if the caller lacks permission OR no protection is set
-          (callers should then fall back to --require allowlist).
-    """
-    data = gh_json("api", f"repos/{repo}/branches/{base_ref}/protection/required_status_checks")
+def _parse_classic_required_checks(data: object) -> set[str] | None:
+    """Extract required check contexts from classic branch protection."""
     if not isinstance(data, dict):
         return None
     contexts = data.get("contexts")
@@ -1280,6 +1311,54 @@ def fetch_required_check_names(repo: str, base_ref: str) -> set[str] | None:
             if isinstance(check, dict) and isinstance(check.get("context"), str)
         )
     return required
+
+
+def _ruleset_rule_contexts(rule: object) -> list[str]:
+    """Extract required status check contexts from one branch-ruleset rule."""
+    if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+        return []
+    params = rule.get("parameters")
+    checks = params.get("required_status_checks") if isinstance(params, dict) else None
+    if not isinstance(checks, list):
+        return []
+    return [
+        entry["context"]
+        for entry in checks
+        if isinstance(entry, dict) and isinstance(entry.get("context"), str) and entry["context"]
+    ]
+
+
+def _parse_ruleset_required_checks(data: object) -> set[str] | None:
+    """Extract required check contexts from `GET /repos/{repo}/rules/branches/{base}`."""
+    if not isinstance(data, list):
+        return None
+    required: set[str] = set()
+    for rule in data:
+        required.update(_ruleset_rule_contexts(rule))
+    return required
+
+
+def fetch_required_check_names(repo: str, base_ref: str) -> set[str] | None:
+    """Read required status checks from classic branch protection and branch rulesets.
+
+    Always queries both `repos/{repo}/branches/{base_ref}/protection/required_status_checks`
+    and `repos/{repo}/rules/branches/{base_ref}` and unions their contexts (#3017).
+
+    Returns:
+        - union of required check names from classic protection and rulesets;
+        - empty set if at least one endpoint is readable and neither lists checks;
+        - None if neither endpoint is readable (404 / permission error / API failure);
+          callers should then fall back to --require allowlist.
+    """
+    classic = _parse_classic_required_checks(
+        gh_json("api", f"repos/{repo}/branches/{base_ref}/protection/required_status_checks")
+    )
+    ruleset = _parse_ruleset_required_checks(
+        gh_json("api", f"repos/{repo}/rules/branches/{base_ref}")
+    )
+    if classic is None and ruleset is None:
+        return None
+    return (classic or set()) | (ruleset or set())
 
 
 # One bounded probe. It runs on the fail-fast path, ahead of cancellation,
@@ -3404,7 +3483,7 @@ def watch(  # noqa: C901
         idle = not gate.checks
         if gate.head_checks is not None:
             idle = idle and not gate.head_checks.statuses and not any(
-                isinstance(r, dict) and r.get("head_sha") == snapshot.head_sha
+                _is_head_workflow_run(r, snapshot.head_sha, snapshot.head_ref or None)
                 for r in gate.head_checks.workflow_runs
             )
         if not idle:
@@ -3447,7 +3526,17 @@ def watch(  # noqa: C901
             if immediate and idle_for < NO_CHECKS_SETTLE_SEC:
                 time.sleep(NO_CHECKS_SETTLE_SEC - idle_for)
                 continue
-            reason = immediate or ("empty_after_grace" if grace_elapsed else None)
+            reason, active_run = _empty_rollup_exit_reason(
+                immediate,
+                grace_elapsed,
+                required_names,
+                require_re,
+                repo_for_protection,
+                snapshot,
+                gate.head_checks,
+            )
+            if active_run:
+                idle_since = None
             if reason:
                 _exit_no_checks(reason, snapshot, required_names, require_re, log)
             _sleep_remaining_interval(poll_started, interval)
@@ -3538,7 +3627,11 @@ def watch(  # noqa: C901
         # CI and review state came from the same GraphQL response. Only when
         # CodeRabbit is active does green make one more request: the head
         # commit's `CodeRabbit` status (#1332).
-        checks_green = verdict.state == "pass" if verdict is not None else not pending
+        checks_green = (
+            verdict.state == "pass"
+            if verdict is not None
+            else _rollup_checks_green(checks, pending, required_names, require_re)
+        )
         # #1973: GitHub reports `mergeable: UNKNOWN` for every queued PR, so
         # the bounded-UNKNOWN conflict rule does not apply to one; the queue
         # decides, and `_exit_green` follows it to the merge or ejection.
@@ -3711,6 +3804,72 @@ def _exit_conflict(
     _finish_exit(EXIT_CONFLICT, "conflict", log, **merge_fields)
 
 
+def _rollup_checks_green(
+    checks: list[CheckRow],
+    pending: list[CheckRow],
+    required: set[str] | None,
+    require_re: re.Pattern[str] | None,
+) -> bool:
+    """Rollup-only fallback greenness check when REST head_checks is unavailable (#3017)."""
+    if pending or not checks:
+        return False
+    if require_re is not None:
+        return any(require_re.search(c.name) for c in checks)
+    if required:
+        reported = {c.name for c in checks}
+        return required.issubset(reported)
+    return True
+
+
+def _has_active_head_run(
+    repo: str,
+    snapshot: PRSnapshot,
+    head_checks: HeadChecks | None,
+) -> bool:
+    """True when any active Actions workflow run exists on `snapshot.head_sha` (#3017)."""
+    head_branch = snapshot.head_ref or None
+    if head_checks is not None:
+        return has_active_head_workflow_run(
+            head_checks.workflow_runs, snapshot.head_sha, head_branch=head_branch
+        )
+    runs = fetch_head_workflow_runs(repo, snapshot.head_sha)
+    if runs is None:
+        return False
+    return has_active_head_workflow_run(runs, snapshot.head_sha, head_branch=head_branch)
+
+
+def _empty_rollup_exit_reason(
+    immediate: str | None,
+    grace_elapsed: bool,
+    required_names: set[str] | None,
+    require_re: re.Pattern[str] | None,
+    repo: str,
+    snapshot: PRSnapshot,
+    head_checks: HeadChecks | None,
+) -> tuple[str | None, bool]:
+    """Return `(exit_reason, active_run_seen)` for an empty check rollup (#3017).
+
+    Deterministic immediate reasons (`no_workflows`, `no_trigger_for_base`,
+    `skip_ci_marker`) end the wait early (as `NEVER_REPORTED` when required
+    checks are known, or `NO_CHECKS` otherwise), unless an active run exists.
+    `empty_after_grace` never fires when required checks are known or when an
+    Actions workflow run on the head SHA is queued or in progress.
+    """
+    if immediate:
+        if head_checks is not None and has_active_head_workflow_run(
+            head_checks.workflow_runs, snapshot.head_sha, head_branch=snapshot.head_ref or None
+        ):
+            return None, True
+        return immediate, False
+    if not grace_elapsed:
+        return None, False
+    if required_names or require_re is not None:
+        return None, False
+    if _has_active_head_run(repo, snapshot, head_checks):
+        return None, True
+    return "empty_after_grace", False
+
+
 def _exit_no_checks(
     reason: str,
     snapshot: PRSnapshot,
@@ -3720,8 +3879,12 @@ def _exit_no_checks(
 ) -> None:
     """Terminal empty rollup: a required check can then never report (exit
     6); otherwise nothing gates the merge but `mergeStateStatus` (exit 8)."""
-    if required and require_re is None:
-        missing = sorted(required)
+    if required or require_re is not None:
+        missing = (
+            sorted(required)
+            if required and require_re is None
+            else [require_re.pattern]  # type: ignore[union-attr]
+        )
         print(f"NEVER-REPORTED  {', '.join(missing)}: required, but no check runs ({reason})")
         if log:
             log.emit("never_reported", checks=missing, reason=reason)
