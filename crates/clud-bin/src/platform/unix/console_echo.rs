@@ -37,6 +37,35 @@ pub fn suppress_stdin_echo() -> io::Result<EchoGuard> {
     suppress_echo_on(io::stdin().as_raw_fd())
 }
 
+/// Discard unread input buffered by the local terminal before showing a
+/// prompt (#3039). A no-op when stdin is not a terminal (e.g. a pipe in tests).
+pub fn flush_stdin() {
+    flush_input_on(io::stdin().as_raw_fd());
+}
+
+/// Whether `fd` is our controlling terminal while we are in a background
+/// process group. Calling `tcflush` on it would stop the whole process group
+/// with `SIGTTOU` (for instance when a test runner runs under a PTY wrapper).
+fn is_background_ctty(fd: libc::c_int) -> bool {
+    // SAFETY: `tcgetpgrp` and `getpgrp` take plain integers and have no
+    // preconditions; a non-controlling fd returns -1.
+    unsafe {
+        let fg = libc::tcgetpgrp(fd);
+        fg > 0 && fg != libc::getpgrp()
+    }
+}
+
+fn flush_input_on(fd: libc::c_int) {
+    if is_background_ctty(fd) {
+        return;
+    }
+    // SAFETY: `tcflush` discards unread terminal input on a valid descriptor
+    // and returns ENOTTY without effect when `fd` is not a terminal.
+    unsafe {
+        libc::tcflush(fd, libc::TCIFLUSH);
+    }
+}
+
 fn suppress_echo_on(fd: libc::c_int) -> io::Result<EchoGuard> {
     // SAFETY: a zeroed `termios` is a valid buffer for `tcgetattr` to fill.
     let mut term: libc::termios = unsafe { std::mem::zeroed() };
@@ -132,5 +161,47 @@ mod tests {
         let file = kernal_api::platform::fs::temporary_file().unwrap();
         let guard = suppress_echo_on(file.as_raw_fd()).unwrap();
         assert!(guard.original.is_none());
+        flush_input_on(file.as_raw_fd());
+    }
+
+    /// #3039: uncommitted bytes typed into a watch-only terminal before a
+    /// prompt (e.g. `sudo` without Enter) must not prepend to `y\r` and turn
+    /// it into `"sudoy\n"`.
+    #[test]
+    fn flush_input_discards_uncommitted_bytes_before_a_prompt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::fd::FromRawFd;
+
+        let pty = open_pty();
+        // SAFETY: `dup` yields an owned fd closed by `File` on drop.
+        let reader_fd = unsafe { libc::dup(pty.slave) };
+        assert!(reader_fd >= 0);
+        // SAFETY: `reader_fd` is a fresh owned fd from `dup`.
+        let reader_file = unsafe { std::fs::File::from_raw_fd(reader_fd) };
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(reader_file).read_line(&mut line).unwrap();
+            line
+        });
+
+        // SAFETY: `dup` yields an owned fd closed by `File` on drop.
+        let writer_fd = unsafe { libc::dup(pty.master) };
+        assert!(writer_fd >= 0);
+        // SAFETY: `writer_fd` is a fresh owned fd from `dup`.
+        let mut master = unsafe { std::fs::File::from_raw_fd(writer_fd) };
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        master.write_all(b"sudo").unwrap();
+        master.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        flush_input_on(pty.slave);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        master.write_all(b"y\r").unwrap();
+        master.flush().unwrap();
+
+        let line = reader.join().unwrap();
+        assert_eq!(line, "y\n");
     }
 }

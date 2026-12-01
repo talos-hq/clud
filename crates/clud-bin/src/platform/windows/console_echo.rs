@@ -15,3 +15,5 @@ pub fn suppress_stdin_echo() -> io::Result<EchoGuard> {
         "hidden input is not implemented on Windows",
     ))
 }
+
+pub fn flush_stdin() {}

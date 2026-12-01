@@ -725,35 +725,76 @@ fn run_posix_installer(
 }
 
 /// Exit 127: the shell could not find a command (curl), not a full home.
-const COMMAND_NOT_FOUND: &str = "command exited with 127";
+const COMMAND_NOT_FOUND: i32 = 127;
+
+/// Parse the numeric exit status from `run_interactive_command_with_env`'s error.
+fn installer_exit_code(error: &str) -> Option<i32> {
+    error
+        .strip_prefix("command exited with ")
+        .and_then(|code| code.parse::<i32>().ok())
+}
+
+/// Signal number when the installer died from a signal: shell-encoded
+/// `128 + sig` (`129..=255`) or running-process's negative `-sig` (`< 0`).
+fn installer_signal(code: i32) -> Option<i32> {
+    if code < 0 {
+        code.checked_neg()
+    } else if (129..=255).contains(&code) {
+        Some(code - 128)
+    } else {
+        None
+    }
+}
 
 /// Whether a POSIX installer failure may be a small or unwritable home, the
-/// only case the temp-home retry fixes. A missing downloader is not (#2766).
+/// only case the temp-home retry fixes. Missing curl (#2766), download/network
+/// failures (#2768), signal deaths like SIGILL/SIGKILL/SIGINT (#3039), and
+/// spawn errors are never fixed by moving `HOME` to `/tmp`.
 fn retries_in_temp_home(error: &str) -> bool {
-    error != COMMAND_NOT_FOUND && curl_download_failure(error).is_none()
+    let Some(code) = installer_exit_code(error) else {
+        return false;
+    };
+    (1..=126).contains(&code) && !CURL_DOWNLOAD_FAILURES.contains(&code)
 }
 
 /// curl's network exit codes (resolve, connect, HTTP error, timeout, TLS,
 /// receive). Under pipefail they surface as the installer's status (#2768).
 const CURL_DOWNLOAD_FAILURES: [i32; 7] = [5, 6, 7, 22, 28, 35, 56];
 
-fn curl_download_failure(error: &str) -> Option<i32> {
-    error
-        .strip_prefix("command exited with ")
-        .and_then(|code| code.parse::<i32>().ok())
-        .filter(|code| CURL_DOWNLOAD_FAILURES.contains(code))
+fn signal_failure_message(sig: i32, code: i32) -> String {
+    match sig {
+        2 => format!("installer was interrupted (SIGINT, exit {code})"),
+        4 => format!(
+            "the native binary crashed with SIGILL (Illegal instruction, exit {code}): \
+             this CPU or VM does not support the required instruction set (e.g. AVX2 on x86_64); \
+             in a VM, enable host CPU passthrough, or use a machine with AVX2 support"
+        ),
+        9 => format!(
+            "installer was killed with SIGKILL (exit {code}); \
+             the system likely ran out of memory — free memory and rerun"
+        ),
+        11 => format!("installer crashed with SIGSEGV (segmentation fault, exit {code})"),
+        15 => format!("installer was terminated (SIGTERM, exit {code})"),
+        _ => format!("installer was killed by signal {sig} (exit {code})"),
+    }
 }
 
 /// The installer failure as the user should read it: name a missing
-/// downloader instead of a bare exit status (#2766).
+/// downloader (#2766), a download error (#2768), or a fatal signal (#3039)
+/// instead of a bare exit status.
 fn posix_installer_failure(error: String) -> String {
-    if error == COMMAND_NOT_FOUND {
+    let Some(code) = installer_exit_code(&error) else {
+        return error;
+    };
+    if code == COMMAND_NOT_FOUND {
         "curl is not installed (the installer downloads with curl); install curl, then rerun"
             .to_string()
-    } else if let Some(code) = curl_download_failure(&error) {
+    } else if CURL_DOWNLOAD_FAILURES.contains(&code) {
         format!(
             "could not download the installer (curl exit {code}); check the network, then rerun"
         )
+    } else if let Some(sig) = installer_signal(code) {
+        signal_failure_message(sig, code)
     } else {
         error
     }
@@ -1172,6 +1213,54 @@ fn drain_until(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    /// #3039: signal deaths (SIGILL on non-AVX2 CPUs/VMs, SIGKILL on OOM,
+    /// SIGINT on Ctrl+C, etc.) and spawn errors are never a full home; they
+    /// skip the temp-home retry and explain the signal instead of raw codes.
+    #[test]
+    fn a_signal_killed_installer_never_retries_in_a_temp_home() {
+        for code in [128, 130, 132, 134, 137, 139, 143, -2, -4, -9, -11, -15] {
+            let error = format!("command exited with {code}");
+            assert!(!retries_in_temp_home(&error), "{code}");
+        }
+        for code in [132, -4] {
+            let msg = posix_installer_failure(format!("command exited with {code}"));
+            assert!(msg.contains("SIGILL"), "{code}: {msg}");
+            assert!(msg.contains("Illegal instruction"), "{code}: {msg}");
+            assert!(msg.contains("AVX2"), "{code}: {msg}");
+            assert!(msg.contains("CPU"), "{code}: {msg}");
+        }
+        for code in [137, -9] {
+            let msg = posix_installer_failure(format!("command exited with {code}"));
+            assert!(msg.contains("SIGKILL"), "{code}: {msg}");
+            assert!(msg.contains("memory"), "{code}: {msg}");
+        }
+        for code in [130, -2] {
+            let msg = posix_installer_failure(format!("command exited with {code}"));
+            assert!(msg.contains("SIGINT"), "{code}: {msg}");
+            assert!(msg.contains("interrupted"), "{code}: {msg}");
+        }
+        assert!(posix_installer_failure("command exited with 139".into()).contains("SIGSEGV"));
+        assert!(posix_installer_failure("command exited with 143".into()).contains("SIGTERM"));
+        let abrt = posix_installer_failure("command exited with 134".into());
+        assert!(abrt.contains("signal 6") && abrt.contains("134"), "{abrt}");
+    }
+
+    /// #3039: a spawn/wait failure cannot be fixed by moving HOME, while
+    /// write/permission/noexec exits (1, 23, 126) still retry in a temp home.
+    #[test]
+    fn spawn_errors_never_retry_in_temp_home_while_space_exits_do() {
+        assert!(!retries_in_temp_home(
+            "failed to start command: No such file or directory"
+        ));
+        assert!(!retries_in_temp_home("failed to wait for command: ECHILD"));
+        for code in [1, 23, 126] {
+            assert!(
+                retries_in_temp_home(&format!("command exited with {code}")),
+                "{code}"
+            );
+        }
+    }
 
     /// #2768: a failed download is not a full home either.
     #[test]
