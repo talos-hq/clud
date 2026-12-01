@@ -75,6 +75,12 @@ pub enum SpareReason {
     /// rather than code — see [`ProcessFacts::spare_listed`].
     #[strum(serialize = "configured_spare_list")]
     ConfiguredSpareList,
+    /// Descendant (via validated parent-PID chain) of a process already spared
+    /// in this sweep (#2999). A spared daemon's children inherit its
+    /// `RUNNING_PROCESS_ORIGINATOR` tag and would otherwise be reaped as
+    /// independent top-level candidates.
+    #[strum(serialize = "spared_ancestor")]
+    SparedAncestor,
 }
 
 impl SpareReason {

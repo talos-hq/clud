@@ -19,7 +19,7 @@
 //! entirely — those descendants are intentionally outliving the foreground
 //! `clud` per (6) in the issue. The caller is responsible for that gate.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::process_identity::ProcessIdentity;
 use crate::process_scan;
@@ -558,6 +558,80 @@ fn spare_list_for(descendants: &[Descendant], daemons: &HashSet<u32>) -> SpareLi
     reaper_facts::build_spare_list(&facts, descendants.iter().map(|d| (d.pid, d.name.clone())))
 }
 
+/// Does `pid`'s parent-PID chain reach any PID already in `spares`?
+///
+/// Walks `parents` (`child -> parent`) upward from `pid`, stopping on missing
+/// parents or any cycle (including self-parenting) so malformed or same-second
+/// cyclic snapshots never loop forever (#2999).
+fn has_spared_ancestor(pid: u32, spares: &SpareList, parents: &HashMap<u32, u32>) -> bool {
+    let mut visited = HashSet::from([pid]);
+    let mut current = pid;
+    while let Some(&parent) = parents.get(&current) {
+        if !visited.insert(parent) {
+            return false;
+        }
+        if spares.contains_key(&parent) {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Propagate spare decisions from skipped processes to their tagged
+/// descendants (#2999).
+///
+/// A daemon started inside a clud session keeps `RUNNING_PROCESS_ORIGINATOR`
+/// after that session exits; its long-lived children (`docker exec`,
+/// `docker start`, helper shells, ...) inherit the same env var and enter the
+/// sweep as independent top-level candidates. Subtree pruning inside
+/// [`process_tree::TopologySnapshot::kill_tree_filtered`] never shields them
+/// because the sweep iterates every candidate directly.
+///
+/// Walking each unspared candidate's parent chain through `parents` (built
+/// from [`process_tree::TopologySnapshot::parent_map`]) protects direct
+/// children and multi-hop descendants — even when intermediate processes are
+/// not tagged — while leaving genuine orphans reparented to PID 1 or a
+/// non-spared process untouched.
+fn extend_spares_to_descendants(
+    spares: &mut SpareList,
+    candidate_pids: &[u32],
+    parents: &HashMap<u32, u32>,
+) {
+    if spares.is_empty() {
+        return;
+    }
+    let inherited: Vec<u32> = candidate_pids
+        .iter()
+        .copied()
+        .filter(|pid| !spares.contains_key(pid) && has_spared_ancestor(*pid, spares, parents))
+        .collect();
+    for pid in inherited {
+        spares.insert(pid, SpareReason::SparedAncestor);
+    }
+}
+
+/// Compute the candidate spare-list (including descendant inheritance, #2999)
+/// and capture the single [`process_tree::TopologySnapshot`] shared with the
+/// kill loop (#673 Phase 8).
+fn spares_with_topology(
+    descendants: &[Descendant],
+    candidate_pids: &[u32],
+    daemons: &HashSet<u32>,
+    need_topology: bool,
+) -> (SpareList, Option<process_tree::TopologySnapshot>) {
+    let mut spares = spare_list_for(descendants, daemons);
+    if !need_topology && spares.is_empty() {
+        return (spares, None);
+    }
+    let topology = process_tree::TopologySnapshot::capture();
+    if !spares.is_empty() {
+        let parents = topology.parent_map();
+        extend_spares_to_descendants(&mut spares, candidate_pids, &parents);
+    }
+    (spares, Some(topology))
+}
+
 /// May the tree walk terminate `pid`?
 ///
 /// Consults *both* sets, for two different jobs. `spares` is the OS verdict
@@ -667,7 +741,8 @@ fn report_and_reap(
         return ReapOutcome::default();
     }
     let candidate_pids: Vec<u32> = descendants.iter().map(|d| d.pid).collect();
-    let spares = spare_list_for(&descendants, daemons);
+    let (spares, topology) =
+        spares_with_topology(&descendants, &candidate_pids, daemons, !opts.keep);
 
     // Group by shape label so the report collapses N identical leaks into
     // a single row with a list of PIDs/ports.
@@ -753,11 +828,12 @@ fn report_and_reap(
         };
     }
 
-    // #673 Phase 8: one host topology walk for the whole sweep. This used to be
-    // a fresh full-host walk *per orphan* — a 20-orphan sweep walked the host
-    // process table 20 times to answer 20 questions it could answer from one —
-    // plus one targeted refresh per orphan for the identity check.
-    let topology = process_tree::TopologySnapshot::capture();
+    // #673 Phase 8: reuse the single host topology walk for the whole sweep.
+    // This used to be a fresh full-host walk *per orphan* — a 20-orphan sweep
+    // walked the host process table 20 times to answer 20 questions it could
+    // answer from one — plus one targeted refresh per orphan for the identity
+    // check.
+    let topology = topology.unwrap_or_else(process_tree::TopologySnapshot::capture);
     let mut reaped = 0usize;
     let mut reaped_pids = Vec::with_capacity(descendants.len());
     let mut skipped_recycled = 0usize;

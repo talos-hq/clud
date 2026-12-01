@@ -862,3 +862,168 @@ fn spare_row_renders_the_name_the_count_and_the_reason() {
         "the per-PID prose line is what this replaced: {line}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #2999: descendants of a skipped daemon must inherit the skip.
+// ---------------------------------------------------------------------------
+
+/// Direct child of a skipped daemon (e.g. `bosn-daemon -> docker exec`) that
+/// inherited the same dead `RUNNING_PROCESS_ORIGINATOR` tag must inherit the
+/// skip rather than being killed as an independent top-level candidate.
+#[test]
+fn direct_child_of_skipped_daemon_inherits_spare() {
+    let mut facts = reaper_facts::FactsSnapshot::default();
+    facts.session_leaders.insert(100);
+    let mut spares = spares_from(&facts, &[(100, "bosn-daemon"), (200, "docker")]);
+    let parents = HashMap::from([(200, 100)]);
+
+    extend_spares_to_descendants(&mut spares, &[100, 200], &parents);
+
+    assert_eq!(spares.get(&100), Some(&SpareReason::SessionLeader));
+    assert_eq!(spares.get(&200), Some(&SpareReason::SparedAncestor));
+    assert!(!may_kill(&spares, &HashSet::new(), 100));
+    assert!(!may_kill(&spares, &HashSet::new(), 200));
+
+    let ds = [
+        descendant(100, "bosn-daemon", "bosn-daemon --serve"),
+        descendant(200, "docker", "docker exec act-job sh"),
+    ];
+    let classified: Vec<(Shape, &Descendant)> = ds
+        .iter()
+        .map(|d| (classify(&d.name, &d.command), d))
+        .collect();
+    let rows = spare_rows(&classified, &spares);
+    assert!(
+        rows.iter()
+            .any(|r| r.reason == SpareReason::SparedAncestor && r.pids == vec![200]),
+        "expected a spared_ancestor row for pid 200: {rows:#?}"
+    );
+}
+
+/// Multi-hop descendants (`skipped daemon -> intermediate -> docker exec`) must
+/// inherit the skip both when intermediates are candidates and when an
+/// intermediate process does not carry the originator tag at all.
+#[test]
+fn multihop_grandchild_of_skipped_daemon_inherits_spare() {
+    let mut facts = reaper_facts::FactsSnapshot::default();
+    facts.listening.insert(100);
+
+    // Case 1: every hop is a tagged candidate.
+    let mut spares = spares_from(
+        &facts,
+        &[
+            (100, "bosn-daemon"),
+            (150, "act"),
+            (200, "docker"),
+            (250, "sh"),
+        ],
+    );
+    let parents = HashMap::from([(150, 100), (200, 150), (250, 200)]);
+
+    extend_spares_to_descendants(&mut spares, &[100, 150, 200, 250], &parents);
+
+    assert_eq!(spares.get(&100), Some(&SpareReason::ListeningEndpoint));
+    for pid in [150, 200, 250] {
+        assert_eq!(
+            spares.get(&pid),
+            Some(&SpareReason::SparedAncestor),
+            "descendant pid {pid} must inherit spare"
+        );
+        assert!(!may_kill(&spares, &HashSet::new(), pid));
+    }
+
+    // Case 2: intermediate pid 150 is NOT in the candidate set, only in host
+    // topology `parents`. Grandchild 200 must still trace back to spared 100.
+    let mut spares_without_middle = spares_from(&facts, &[(100, "bosn-daemon"), (200, "docker")]);
+    extend_spares_to_descendants(&mut spares_without_middle, &[100, 200], &parents);
+    assert_eq!(
+        spares_without_middle.get(&200),
+        Some(&SpareReason::SparedAncestor)
+    );
+    assert!(!may_kill(&spares_without_middle, &HashSet::new(), 200));
+}
+
+/// A genuinely orphaned process reparented to PID 1 (or whose parent is absent
+/// from the snapshot) must still be reaped when a separate skipped daemon is
+/// present in the same sweep.
+#[test]
+fn unrelated_orphan_reparented_to_pid_1_is_still_reaped() {
+    let mut facts = reaper_facts::FactsSnapshot::default();
+    facts.session_leaders.insert(100);
+    let mut spares = spares_from(
+        &facts,
+        &[
+            (100, "bosn-daemon"),
+            (200, "docker"),
+            (300, "node"),
+            (301, "python"),
+        ],
+    );
+    // 200 descends from spared daemon 100; 300 was reparented to PID 1; 301 has
+    // a missing parent 999 that is neither spared nor present in `parents`.
+    let parents = HashMap::from([(200, 100), (300, 1), (301, 999)]);
+
+    extend_spares_to_descendants(&mut spares, &[100, 200, 300, 301], &parents);
+
+    assert_eq!(spares.get(&100), Some(&SpareReason::SessionLeader));
+    assert_eq!(spares.get(&200), Some(&SpareReason::SparedAncestor));
+    assert!(!spares.contains_key(&300));
+    assert!(!spares.contains_key(&301));
+    assert!(may_kill(&spares, &HashSet::new(), 300));
+    assert!(may_kill(&spares, &HashSet::new(), 301));
+}
+
+/// Defensive edge case: cyclic or self-parented PPID chains must terminate
+/// cleanly without infinite-looping and must not falsely spare unrelated PIDs.
+#[test]
+fn cyclic_and_self_parented_ppid_chains_terminate_without_sparing() {
+    let mut facts = reaper_facts::FactsSnapshot::default();
+    facts.declared_daemons.insert(100);
+    let mut spares = spares_from(
+        &facts,
+        &[
+            (100, "soldr-daemon"),
+            (400, "self-parent"),
+            (401, "cycle-a"),
+            (402, "cycle-b"),
+            (403, "lasso"),
+        ],
+    );
+    let parents = HashMap::from([
+        (400, 400), // self-parent
+        (401, 402), // 2-node cycle
+        (402, 401),
+        (403, 401), // leads into 2-node cycle
+    ]);
+
+    extend_spares_to_descendants(&mut spares, &[100, 400, 401, 402, 403], &parents);
+
+    assert_eq!(spares.get(&100), Some(&SpareReason::DeclaredDaemon));
+    for pid in [400, 401, 402, 403] {
+        assert!(
+            !spares.contains_key(&pid),
+            "cyclic pid {pid} must not be falsely spared"
+        );
+        assert!(may_kill(&spares, &HashSet::new(), pid));
+    }
+}
+
+/// A descendant that already carries its own direct daemon signal keeps that
+/// direct reason rather than having it overwritten by `SparedAncestor`.
+#[test]
+fn directly_spared_descendant_keeps_its_own_reason() {
+    let mut facts = reaper_facts::FactsSnapshot::default();
+    facts.session_leaders.insert(100);
+    facts.declared_daemons.insert(150);
+    let mut spares = spares_from(
+        &facts,
+        &[(100, "bosn-daemon"), (150, "zccache"), (200, "cc1plus")],
+    );
+    let parents = HashMap::from([(150, 100), (200, 150)]);
+
+    extend_spares_to_descendants(&mut spares, &[100, 150, 200], &parents);
+
+    assert_eq!(spares.get(&100), Some(&SpareReason::SessionLeader));
+    assert_eq!(spares.get(&150), Some(&SpareReason::DeclaredDaemon));
+    assert_eq!(spares.get(&200), Some(&SpareReason::SparedAncestor));
+}
