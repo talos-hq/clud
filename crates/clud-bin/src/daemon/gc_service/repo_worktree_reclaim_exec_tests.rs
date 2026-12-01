@@ -170,3 +170,203 @@ fn a_kept_path_is_spared_on_the_pool_thread() {
         ReclaimOutcome::Spared(crate::gc::keep_list::KEPT_REASON.to_string())
     );
 }
+
+// ---- #3035: submodule worktree removal escalation ----
+
+#[test]
+fn submodule_remove_helper_succeeds_without_force_on_clean_tree() {
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    let result = remove_worktree_allowing_submodules_with(
+        "/tmp/wt",
+        || panic!("confirm_clean must not run when initial remove succeeds"),
+        &mut |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(String::new())
+        },
+    );
+    assert_eq!(result, Ok(String::new()));
+    assert_eq!(calls, vec![vec!["worktree", "remove", "/tmp/wt"]]);
+}
+
+#[test]
+fn submodule_remove_helper_escalates_once_when_submodule_error_and_clean() {
+    for err_msg in [
+        "git worktree remove /tmp/wt exited 128: fatal: working trees containing submodules cannot be moved or removed",
+        "git worktree remove /tmp/wt exited 128: Fatal: Working Trees Containing Submodules Cannot Be Moved Or Removed",
+    ] {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let result = remove_worktree_allowing_submodules_with("/tmp/wt", || true, &mut |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            if calls.len() == 1 {
+                Err(err_msg.to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+        assert_eq!(result, Ok(String::new()));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["worktree", "remove", "/tmp/wt"],
+                vec!["worktree", "remove", "--force", "--force", "/tmp/wt"],
+            ]
+        );
+    }
+}
+
+#[test]
+fn submodule_remove_helper_does_not_escalate_when_not_clean() {
+    let err_msg = "git worktree remove /tmp/wt exited 128: fatal: working trees containing submodules cannot be moved or removed";
+    let mut calls: Vec<Vec<String>> = Vec::new();
+    let result = remove_worktree_allowing_submodules_with("/tmp/wt", || false, &mut |args| {
+        calls.push(args.iter().map(|s| (*s).to_string()).collect());
+        Err(err_msg.to_string())
+    });
+    assert_eq!(result, Err(err_msg.to_string()));
+    assert_eq!(calls, vec![vec!["worktree", "remove", "/tmp/wt"]]);
+}
+
+#[test]
+fn submodule_remove_helper_never_escalates_on_non_submodule_errors() {
+    for err_msg in [
+        "git worktree remove /tmp/wt exited 128: fatal: '/tmp/wt' contains modified or untracked files, use --force to delete it",
+        "git worktree remove /tmp/wt exited 128: fatal: '/tmp/wt' is a locked working tree",
+        "git worktree remove /tmp/wt timed out or failed to start",
+    ] {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let result = remove_worktree_allowing_submodules_with(
+            "/tmp/wt",
+            || panic!("confirm_clean must not run for non-submodule error: {err_msg}"),
+            &mut |args| {
+                calls.push(args.iter().map(|s| (*s).to_string()).collect());
+                Err(err_msg.to_string())
+            },
+        );
+        assert_eq!(result, Err(err_msg.to_string()));
+        assert_eq!(calls, vec![vec!["worktree", "remove", "/tmp/wt"]]);
+    }
+}
+
+fn run_test_git(cwd: &Path, args: &[&str]) -> String {
+    git(cwd, args, Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("git {} in {} failed: {e}", args.join(" "), cwd.display()))
+}
+
+fn configure_test_repo(root: &Path) {
+    for args in [
+        &["config", "user.email", "t@example.com"][..],
+        &["config", "user.name", "t"],
+        &["config", "commit.gpgsign", "false"],
+        &["config", "core.autocrlf", "false"],
+        &["config", "core.hooksPath", ""],
+        &["config", "maintenance.auto", "false"],
+        &["config", "gc.auto", "0"],
+    ] {
+        run_test_git(root, args);
+    }
+}
+
+/// Issue #3035: a worktree that becomes dirty in the last instant (non-submodule
+/// error) must fail `git worktree remove` without escalating to `--force --force`.
+#[test]
+fn dirty_worktree_fails_safely_without_escalating_to_force() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_test_git(&repo, &["init", "--initial-branch=main"]);
+    configure_test_repo(&repo);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run_test_git(&repo, &["add", "-A"]);
+    run_test_git(&repo, &["commit", "-m", "base"]);
+
+    let wt = tmp.path().join("wt-dirty");
+    run_test_git(
+        &repo,
+        &["worktree", "add", "-b", "feat", &wt.to_string_lossy()],
+    );
+    let tip = run_test_git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Simulate a file edited in the last instant after the probe passed.
+    std::fs::write(wt.join("base.txt"), "unsaved edit\n").unwrap();
+
+    let mut reclaim_job = job(&repo.to_string_lossy(), &wt.to_string_lossy());
+    reclaim_job.row.tip = Some(tip);
+    let outcome = remove_verified_worktree(&reclaim_job, &repo, &wt, reclaim_job.row.clone());
+    assert!(
+        matches!(outcome, ReclaimOutcome::Failed(ref err) if !is_submodule_worktree_remove_error(err)),
+        "dirty worktree must fail without escalating to --force --force, got {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("base.txt")).unwrap(),
+        "unsaved edit\n",
+        "dirty worktree edits must survive untouched"
+    );
+}
+
+/// Issue #3035: even when a worktree contains an initialized submodule, if it
+/// becomes dirty in the last instant before removal, the fresh clean check
+/// vetoes `--force --force` escalation and preserves the uncommitted work.
+#[test]
+fn dirty_submodule_worktree_refuses_force_escalation_in_last_instant() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    run_test_git(&sub, &["init", "--initial-branch=main"]);
+    configure_test_repo(&sub);
+    std::fs::write(sub.join("sub.txt"), "sub\n").unwrap();
+    run_test_git(&sub, &["add", "-A"]);
+    run_test_git(&sub, &["commit", "-m", "sub"]);
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_test_git(&repo, &["init", "--initial-branch=main"]);
+    configure_test_repo(&repo);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run_test_git(&repo, &["add", "-A"]);
+    run_test_git(&repo, &["commit", "-m", "base"]);
+    run_test_git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub.to_string_lossy(),
+            "sub",
+        ],
+    );
+    run_test_git(&repo, &["commit", "-m", "add submodule"]);
+
+    let wt = tmp.path().join("wt-sub-dirty");
+    run_test_git(
+        &repo,
+        &["worktree", "add", "-b", "feat", &wt.to_string_lossy()],
+    );
+    run_test_git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    let tip = run_test_git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Dirty the worktree right before removal (after probe_one would have passed).
+    std::fs::write(wt.join("untracked.txt"), "precious work\n").unwrap();
+
+    let mut reclaim_job = job(&repo.to_string_lossy(), &wt.to_string_lossy());
+    reclaim_job.row.tip = Some(tip);
+    let outcome = remove_verified_worktree(&reclaim_job, &repo, &wt, reclaim_job.row.clone());
+    assert!(
+        matches!(outcome, ReclaimOutcome::Failed(ref err) if is_submodule_worktree_remove_error(err)),
+        "dirty submodule worktree must fail instead of escalating to --force --force, got {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("untracked.txt")).unwrap(),
+        "precious work\n",
+        "untracked file in submodule worktree must survive untouched"
+    );
+}

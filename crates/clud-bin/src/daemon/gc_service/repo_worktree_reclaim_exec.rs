@@ -8,10 +8,14 @@
 //! 1. Re-probe the one worktree from scratch (fresh `git`, fresh PR lookup,
 //!    fresh process table) and require the verdict to be unchanged
 //!    ([`reverify_reclaim`]). Any veto spares and is logged.
-//! 2. `git worktree remove <path>` — never `--force`. git itself refuses a
-//!    worktree that became dirty or untracked in the last instant, which is
-//!    a second, independent guard. Read-only entries are made writable first
-//!    so a clean tree is not half-deleted by a permission error.
+//! 2. `git worktree remove <path>` — never `--force` on the first attempt.
+//!    git itself refuses a worktree that became dirty or untracked in the
+//!    last instant, which is a second, independent guard. Issue #3035: only
+//!    when git refuses specifically because the worktree contains submodules
+//!    AND a fresh clean-worktree check confirms no modified or untracked
+//!    files does it retry once with `--force --force`. Read-only entries are
+//!    made writable first so a clean tree is not half-deleted by a
+//!    permission error.
 //! 3. `git branch -D <branch>` only if the branch still points at the
 //!    verified tip ([`branch_delete_decision`]).
 //! 4. Opt-in only: delete `origin/<branch>` with a lease on the verified tip
@@ -44,6 +48,46 @@ const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// then reads as dirty forever, so the bound is generous.
 const GIT_REMOVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+const SUBMODULE_WORKTREE_REMOVE_ERROR: &str =
+    "working trees containing submodules cannot be moved or removed";
+
+fn is_submodule_worktree_remove_error(err: &str) -> bool {
+    err.to_ascii_lowercase()
+        .contains(SUBMODULE_WORKTREE_REMOVE_ERROR)
+}
+
+/// Remove a git worktree without `--force` first, preserving git's own
+/// dirty-in-the-last-instant guard.
+///
+/// Issue #3035: git refuses `git worktree remove` (and a single `--force`)
+/// whenever a working tree contains initialized submodules, even when the tree
+/// is provably clean. Only if git returns that exact submodule refusal AND
+/// `confirm_clean()` confirms the clean precondition still holds does this
+/// helper retry once with `--force --force`.
+fn remove_worktree_allowing_submodules(
+    repo_root: &Path,
+    path_arg: &str,
+    timeout: Duration,
+    confirm_clean: impl FnOnce() -> bool,
+) -> Result<String, String> {
+    remove_worktree_allowing_submodules_with(path_arg, confirm_clean, &mut |args| {
+        git(repo_root, args, timeout)
+    })
+}
+
+fn remove_worktree_allowing_submodules_with(
+    path_arg: &str,
+    confirm_clean: impl FnOnce() -> bool,
+    run_git: &mut dyn FnMut(&[&str]) -> Result<String, String>,
+) -> Result<String, String> {
+    match run_git(&["worktree", "remove", path_arg]) {
+        Ok(out) => Ok(out),
+        Err(err) if is_submodule_worktree_remove_error(&err) && confirm_clean() => {
+            run_git(&["worktree", "remove", "--force", "--force", path_arg])
+        }
+        Err(err) => Err(err),
+    }
+}
 
 /// One reclaim handed to the purge pool.
 #[derive(Debug, Clone)]
@@ -297,7 +341,8 @@ fn remove_verified_worktree(
         return ReclaimOutcome::Spared("tip unknown".to_string());
     };
 
-    // 2. Persist the evidence before touching source. Never --force.
+    // 2. Persist the evidence before touching source. Escalate to
+    //    --force --force only for verified-clean submodule trees (#3035).
     let reason = fresh.verdict.reason;
     let idle_published = reason == super::repo_worktree::IDLE_PUBLISHED;
     let rule = format!(
@@ -319,11 +364,11 @@ fn remove_verified_worktree(
     });
     clear_readonly(worktree);
     let path_arg = worktree.to_string_lossy().to_string();
-    if let Err(err) = git(
-        repo_root,
-        &["worktree", "remove", &path_arg],
-        GIT_REMOVE_TIMEOUT,
-    ) {
+    if let Err(err) =
+        remove_worktree_allowing_submodules(repo_root, &path_arg, GIT_REMOVE_TIMEOUT, || {
+            super::repo_worktree_probe::work_tree_status(worktree) == (Some(false), Some(false))
+        })
+    {
         if let Some((root, mut receipt)) = receipt {
             receipt.confirm_partial(root);
         }
@@ -409,7 +454,11 @@ pub(super) fn forget_quarantined_registration(repo: &Path, path: &Path) -> Strin
     let Some(path_arg) = path.to_str() else {
         return format!("{reason}, registration path is non-UTF-8");
     };
-    if let Err(error) = git(repo, &["worktree", "remove", path_arg], GIT_QUERY_TIMEOUT) {
+    if let Err(error) =
+        remove_worktree_allowing_submodules(repo, path_arg, GIT_QUERY_TIMEOUT, || {
+            matches!(path.try_exists(), Ok(false))
+        })
+    {
         if super::repo_worktree_probe::git(repo, &["worktree", "list", "--porcelain"]).is_none_or(
             |list| {
                 crate::worktrees::parse_worktree_porcelain(&list)

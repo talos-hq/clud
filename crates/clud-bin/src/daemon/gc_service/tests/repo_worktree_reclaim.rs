@@ -818,3 +818,106 @@ fn spared_and_failed_batches_refresh_before_the_next_reclaim() {
         assert!(state.begin_repo_probe());
     }
 }
+
+fn setup_submodule_repo(root: &Path) -> (PathBuf, PathBuf) {
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    run_git(&sub, &["init", "--initial-branch=main"]);
+    identity(&sub);
+    commit_file(&sub, "sub.txt", "sub\n", "init submodule");
+
+    let origin = root.join("origin");
+    fs::create_dir_all(&origin).unwrap();
+    run_git(&origin, &["init", "--initial-branch=main"]);
+    identity(&origin);
+    commit_file(&origin, "base.txt", "base\n", "base");
+    run_git(
+        &origin,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    run_git(&origin, &["commit", "-m", "add submodule"]);
+
+    let repo = root.join("repo");
+    run_git(
+        root,
+        &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+    );
+    identity(&repo);
+    (origin, repo)
+}
+
+/// Issue #3035: a clean merged worktree in a repository with an initialized
+/// submodule must be reclaimed rather than failing hourly with git's
+/// `working trees containing submodules cannot be moved or removed` error.
+#[test]
+fn clean_merged_worktree_with_submodule_is_reclaimed() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let (origin, repo) = setup_submodule_repo(tmp.path());
+
+    let merged = tmp.path().join("wt-merged");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-merged",
+            merged.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &merged,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+        ],
+    );
+    commit_file(&merged, "feat.txt", "feat\n", "feature commit");
+
+    // Squash-merge the feature onto origin/main and fetch it locally.
+    commit_file(&origin, "feat.txt", "feat\n", "feature (#3035)");
+    run_git(&repo, &["fetch", "origin"]);
+    run_git(&repo, &["remote", "set-head", "origin", "main"]);
+
+    let procs = super::super::repo_worktree_reclaim::ProcessCwdSnapshot {
+        available: true,
+        cwds: Vec::new(),
+    };
+    let row = super::super::repo_worktree_probe::probe_one(&repo, &merged, &[], &procs, None, None)
+        .expect("worktree should be probed");
+    assert_eq!(row.verdict.state, RepoWorktreeState::Reclaimable);
+
+    let job = ReclaimJob {
+        row,
+        delete_remote: false,
+        session_cwds: Vec::new(),
+        wt_root: None,
+    };
+    let outcome =
+        super::super::repo_worktree_reclaim_exec::run_reclaim_with(&job, &|_| None, &|| {
+            procs.clone()
+        });
+    assert!(
+        matches!(outcome, ReclaimOutcome::Removed { .. }),
+        "clean merged worktree with submodule must be reclaimed, got {outcome:?}"
+    );
+    assert!(!merged.exists(), "worktree directory must be removed");
+    assert!(
+        !has_branch(&repo, "feat-merged"),
+        "merged branch must be deleted"
+    );
+    assert!(
+        !run_git(&repo, &["worktree", "list", "--porcelain"]).contains("wt-merged"),
+        "worktree registration must be removed"
+    );
+}
