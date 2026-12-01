@@ -89,7 +89,7 @@ def test_pr_checks_watch_routes_to_bundled_watcher_and_preserves_exit(tmp_path: 
     assert result.returncode == 4, result
     assert not real_gh_log.exists()
     assert clud_log.read_text(encoding="utf-8").splitlines() == [
-        "tool", "run", "github/pr_merge_watch.py", "123", "--cancel-on", "fail",
+        "tool", "run", "github/pr_merge_watch.py", "123",
         "--repo", "zackees/clud", "--interval", "7",
     ]
 
@@ -153,7 +153,6 @@ def test_watch_hands_a_non_numeric_selector_to_the_watcher(
     expected = ["tool", "run", "github/pr_merge_watch.py"]
     if selector:
         expected.append(selector)
-    expected += ["--cancel-on", "fail"]
     if repo:
         expected += ["--repo", "zackees/clud"]
     assert watcher_log.read_text(encoding="utf-8").splitlines() == expected
@@ -282,14 +281,15 @@ def test_shim_reaches_real_bundled_watcher(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result
     assert "DRY-RUN pr=123 repo=zackees/clud" in result.stdout
+    assert "cancel_on=[]" in result.stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell fixture")
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "should_cancel"),
-    # #1742: the upgrade is fail-fast only. A review exit (the FastLED/fbuild#1624
-    # incident: an open CodeRabbit thread) must never cancel the PR's CI.
-    [("fail", 1, True), ("review", 2, False), ("no_checks", 8, False)],
+    # #3008: plain `gh pr checks --watch` only watches and never cancels runs,
+    # even on failure (cancellation is opt-in on `pr_merge_watch.py`).
+    [("fail", 1, False), ("review", 2, False), ("no_checks", 8, False)],
 )
 def test_shim_preserves_real_watcher_outcomes(
     tmp_path: Path, scenario: str, exit_code: int, should_cancel: bool
@@ -343,7 +343,7 @@ def test_windows_gh_alias_dispatches_watch_and_relay(tmp_path: Path) -> None:
     )
     assert watched.returncode == 0, watched
     assert json.loads(recorded.read_text(encoding="utf-8")) == [
-        "tool", "run", "github/pr_merge_watch.py", "123", "--cancel-on", "fail",
+        "tool", "run", "github/pr_merge_watch.py", "123",
     ]
 
 
