@@ -524,7 +524,7 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
     from tests.test_hello import CLUD, _isolated_clud_env
 
     alias = tmp_path / "clud-secret"
-    alias.hardlink_to(Path(CLUD))
+    alias.symlink_to(Path(CLUD).resolve())
     home = tmp_path / "home"
     home.mkdir()
     env = _isolated_clud_env(Path(CLUD), home, tmp_path / "state")
