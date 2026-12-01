@@ -45,6 +45,10 @@ pub struct BracketedPasteNormalizer {
     gate: EscapeSequenceGate,
     /// When input last arrived while bytes are held; the release clock.
     last_input: Option<Instant>,
+    /// Wrap normalized dropped paths containing whitespace in double quotes
+    /// so TUIs that tokenize bracketed paste on spaces (such as Antigravity
+    /// CLI `agy`) still attach them as a single media path.
+    quote_spaced_paths: bool,
 }
 
 /// How long held bytes wait for more input before they are released as they
@@ -60,12 +64,17 @@ pub const SEQUENCE_FLUSH: Duration = Duration::from_millis(250);
 
 impl BracketedPasteNormalizer {
     pub fn new() -> Self {
+        Self::with_quote_spaced_paths(false)
+    }
+
+    pub fn with_quote_spaced_paths(quote_spaced_paths: bool) -> Self {
         Self {
             start_match: 0,
             inside: None,
             end_match: 0,
             gate: EscapeSequenceGate::default(),
             last_input: None,
+            quote_spaced_paths,
         }
     }
 
@@ -83,7 +92,7 @@ impl BracketedPasteNormalizer {
                         let inner = std::mem::take(buf);
                         self.inside = None;
                         self.end_match = 0;
-                        emit_paste_block(&mut out, &inner);
+                        emit_paste_block(&mut out, &inner, self.quote_spaced_paths);
                     }
                     continue;
                 }
@@ -191,7 +200,7 @@ impl Default for BracketedPasteNormalizer {
 /// Helper for `BracketedPasteNormalizer::process` — given a captured
 /// inner paste body, emit the wrapped (and possibly path-normalized)
 /// bracketed-paste block to `out`.
-fn emit_paste_block(out: &mut Vec<u8>, inner: &[u8]) {
+fn emit_paste_block(out: &mut Vec<u8>, inner: &[u8], quote_spaced_paths: bool) {
     out.extend_from_slice(PASTE_START);
     // Decide path-rewrite on the WHOLE buffer, not per-line: a
     // multi-line code paste with a path-shaped first line must remain
@@ -207,7 +216,13 @@ fn emit_paste_block(out: &mut Vec<u8>, inner: &[u8]) {
     };
     if looks_like_dropped_path(s) {
         let normalized = normalize_dropped_path(s);
-        out.extend_from_slice(normalized.as_bytes());
+        if quote_spaced_paths && normalized.chars().any(char::is_whitespace) {
+            out.push(b'"');
+            out.extend_from_slice(normalized.as_bytes());
+            out.push(b'"');
+        } else {
+            out.extend_from_slice(normalized.as_bytes());
+        }
     } else {
         out.extend_from_slice(inner);
     }

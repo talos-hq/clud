@@ -13,11 +13,33 @@ pub fn register_dnd_pty(dnd_enabled: bool) -> (Option<impl Sized>, Option<Receiv
     }
 }
 
+/// Register the console IDropTarget for a bracketed-paste PTY launch (e.g.
+/// Antigravity CLI `agy`), emitting one bracketed-paste block per dropped path.
+pub fn register_dnd_pty_bracketed(
+    dnd_enabled: bool,
+) -> (Option<impl Sized>, Option<Receiver<Vec<u8>>>) {
+    if dnd_enabled {
+        crate::startup::try_register_console_drop_target_pty_bracketed()
+    } else {
+        (None, None)
+    }
+}
+
 /// Start the native console-input reader for one PTY iteration (#141,
 /// #575). The returned guard's Drop retires the reader's channel.
 pub fn spawn_console_input_for_iteration() -> (Option<Receiver<Vec<u8>>>, Option<impl Sized>) {
+    spawn_console_input_for_iteration_with_paste_format(
+        crate::paste_image::ClipboardPasteFormat::RawPathWithNewline,
+    )
+}
+
+/// Start the native console-input reader for one PTY iteration with an
+/// explicit clipboard-image paste format.
+pub fn spawn_console_input_for_iteration_with_paste_format(
+    paste_format: crate::paste_image::ClipboardPasteFormat,
+) -> (Option<Receiver<Vec<u8>>>, Option<impl Sized>) {
     if crate::session::terminals_are_interactive() {
-        match crate::console_input::spawn_console_input_reader() {
+        match crate::console_input::spawn_console_input_reader_with_paste_format(paste_format) {
             Ok(mut handle) => {
                 let rx = handle.take_receiver();
                 (rx, Some(handle))

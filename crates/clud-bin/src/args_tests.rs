@@ -2207,3 +2207,12 @@ fn secret_message_alias_is_owned_by_the_subcommand() {
         assert!(options.dry_run);
     }
 }
+
+#[test]
+fn near_miss_for_visible_alias_suggests_agy() {
+    let error = validate_top_level_unknown("--agv", None).unwrap_err();
+    assert!(
+        error.contains("did you mean '--agy'?"),
+        "expected '--agy' suggestion, got: {error}"
+    );
+}

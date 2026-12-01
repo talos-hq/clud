@@ -28,6 +28,14 @@ fn config_arg(exe: &Path) -> String {
     format!("--mcp-config={config}")
 }
 
+/// Antigravity `mcp_config.json` server entry for `lokr`.
+pub fn antigravity_server_entry(exe: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "command": exe.to_string_lossy(),
+        "args": ["secrets-mcp"],
+    })
+}
+
 /// Runs lokr's MCP server on inherited stdio.
 pub fn serve() -> i32 {
     crate::secret_prompt::catalog("mcp")

@@ -3,6 +3,7 @@
 //! are `pty::<module>::<test_name>`. `ci/run_bundle.py` runs each of them in
 //! its own pseudo-terminal.
 
+mod antigravity_paste;
 mod input_corpus;
 mod loop_console;
 mod platform;

@@ -6,7 +6,7 @@ pub mod do_prompt;
 pub mod goal_compact;
 pub mod grind_scripts;
 mod loop_task;
-mod mcp_config;
+pub(crate) mod mcp_config;
 mod prompts;
 mod types;
 

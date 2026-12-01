@@ -12,8 +12,9 @@ launched with clud's MCP bridge reads its own mail.
 | Agent directory | `crates/clud-bin/src/daemon/board.rs` (`Agents`) | `GET/POST /v1/board/agents`, `GET /v1/board/agents/<id>`: one card per agent |
 | MCP tools | `src/clud/mcp_server.py` | `board_whoami`, `board_post(to, body)`, `board_read(after=-1)`, `board_status(working_on)`, `board_agents(parent?)`; each takes an optional `agent_id` |
 | Subagent identity | `crates/clud-bin/src/board_subagent.rs` | `SubagentStart` hook: mints a Claude Code subagent's board id and hands it over as context |
-| Directive | `crates/clud-bin/src/command/mcp_config.rs` (`BOARD_DIRECTIVE`) | Appended to the system prompt of every Claude launch that registers the bridge, and to `developer_instructions` of every Codex launch |
+| Directive | `crates/clud-bin/src/command/mcp_config.rs` (`BOARD_DIRECTIVE`) & `crates/clud-bin/src/antigravity_cli/mcp.rs` | Appended to the system prompt of every Claude launch that registers the bridge, to `developer_instructions` of every Codex launch, and to `.agents/rules/AGENTS.md` in every Antigravity launch overlay |
 | Codex registration | `mcp_config::codex_bridge_overrides` | The same server entry as `-c mcp_servers.clud.{command,args,env}` overrides, so codex agents (including `session_start` sub-agents) get the board tools. Skipped when codex is a Windows batch wrapper (npm's `codex.cmd`): cmd.exe's 8191-char command-line cap would cut codex's trailing flags |
+| Antigravity registration | `crates/clud-bin/src/antigravity_cli/mcp.rs` | Materializes a temporary `--add-dir` overlay with `.agents/mcp_config.json` (`timeoutSeconds: 600`, `cwd`, `CLUD_BIN`) and `.agents/rules/AGENTS.md` for both foreground `clud --antigravity` launches and daemon `session_start(backend="antigravity")` turns, cleaned up on exit |
 | Registration | `crates/clud-bin/src/command/mcp_config.rs` | A wheel install uses the `python` beside `clud`. A native install (`install.sh`) unpacks the bridge sources embedded in the binary to `~/.clud/state/mcp-bridge/<version>/` and runs them through `uv run --with mcp`; with no `uv` the launch prints how to get one and registers nothing |
 
 ## Addressing

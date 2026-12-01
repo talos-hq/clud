@@ -3,14 +3,20 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
+use running_process::pty::NativePtyProcess;
 use running_process::CommandSpec;
 
 use crate::args::Args;
+use crate::paste_image::ClipboardPasteFormat;
+use crate::session::{PasteInputOptions, PumpExtras, RawTerminalGuard};
 
 mod history;
 mod installation;
+pub(crate) mod mcp;
 
 pub(crate) use installation::locate as locate_installed;
+
+const SKIP_PERMISSIONS_FLAG: &str = "--dangerously-skip-permissions";
 
 const NATIVE_VALUE_FLAGS: &[&str] = &[
     "--add-dir",
@@ -51,17 +57,29 @@ fn clud_value_flag(flag: &str) -> bool {
     matches!(flag, "--model" | "--effort" | "-p" | "--prompt")
 }
 
-pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
-    use crate::args::{
-        SPLITTER_BOOL_FLAGS, SPLITTER_SHORT_BOOL_FLAGS, SPLITTER_SHORT_VALUE_FLAGS,
-        SPLITTER_VALUE_FLAGS, TOP_LEVEL_SUBCOMMANDS,
-    };
+fn clud_bool_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--antigravity"
+            | "--agy"
+            | "--last"
+            | "--dry-run"
+            | "--safe"
+            | "--unsafe"
+            | "--computer-use"
+            | "--no-computer-use"
+            | "--allow-secrets"
+    )
+}
+
+fn has_antigravity_flag(raw: &[String]) -> bool {
+    use crate::args::{SPLITTER_SHORT_VALUE_FLAGS, SPLITTER_VALUE_FLAGS, TOP_LEVEL_SUBCOMMANDS};
     let mut candidates = raw.iter().skip(1).peekable();
-    let selected = loop {
+    loop {
         match candidates.next().map(String::as_str) {
-            Some("--antigravity" | "--agy") => break true,
-            None | Some("--") => break false,
-            Some(flag) if TOP_LEVEL_SUBCOMMANDS.contains(&flag) => break false,
+            Some("--antigravity" | "--agy") => return true,
+            None | Some("--") => return false,
+            Some(flag) if TOP_LEVEL_SUBCOMMANDS.contains(&flag) => return false,
             Some("-r" | "--resume")
                 if candidates.peek().is_none_or(|next| next.starts_with('-')) => {}
             Some(flag)
@@ -73,8 +91,15 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
             }
             _ => {}
         }
+    }
+}
+
+pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    use crate::args::{
+        SPLITTER_BOOL_FLAGS, SPLITTER_SHORT_BOOL_FLAGS, SPLITTER_SHORT_VALUE_FLAGS,
+        SPLITTER_VALUE_FLAGS,
     };
-    if !selected {
+    if !has_antigravity_flag(raw) {
         return Ok((raw.to_vec(), Vec::new()));
     }
 
@@ -123,10 +148,7 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
             }
             continue;
         }
-        if matches!(
-            flag,
-            "--antigravity" | "--agy" | "--last" | "--dry-run" | "--safe" | "--unsafe"
-        ) {
+        if clud_bool_flag(flag) {
             clud.push(arg.clone());
             continue;
         }
@@ -164,14 +186,26 @@ pub fn run(args: &Args) -> i32 {
         } else {
             launch_argv(args, "agy", None)
         };
-        println!(
-            "{}",
-            serde_json::json!({
-                "command": command,
-                "select_history": picks_history(args),
-                "history_index": args.continue_index,
-            })
-        );
+        let mut payload = serde_json::json!({
+            "command": command,
+            "select_history": picks_history(args),
+            "history_index": args.continue_index,
+        });
+        if !doctor
+            && !is_native_subcommand(&args.passthrough)
+            && !is_help_or_version(&args.passthrough)
+        {
+            let cwd = std::env::current_dir().ok();
+            let mcp_plan = mcp::host_plan_for_launch(args, cwd.as_deref());
+            if !mcp_plan.mcp_servers.is_empty() {
+                payload["mcp_servers"] = serde_json::Value::Object(mcp_plan.mcp_servers);
+            }
+            if !mcp_plan.allow_permission_rules.is_empty() {
+                payload["settings_permissions_allow"] =
+                    serde_json::json!(mcp_plan.allow_permission_rules);
+            }
+        }
+        println!("{payload}");
         return 0;
     }
     let executable = match installation::locate() {
@@ -219,9 +253,9 @@ pub fn run(args: &Args) -> i32 {
 }
 
 fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
-    if args.safe || args.unsafe_mode {
+    if args.unsafe_mode {
         return Err(
-            "clud --safe and --unsafe are unavailable for Antigravity; agy owns permissions",
+            "clud --unsafe is unavailable for Antigravity; clud safety hooks do not run on agy",
         );
     }
     if usize::from(args.continue_session)
@@ -237,7 +271,11 @@ fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
             .split_once('=')
             .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
         if NATIVE_COMMANDS.contains(&native_arg.as_str()) {
-            if args.prompt.is_some()
+            if args.safe
+                || args.computer_use
+                || args.no_computer_use
+                || args.allow_secrets
+                || args.prompt.is_some()
                 || args.model.is_some()
                 || args.effort.is_some()
                 || args.continue_session
@@ -247,6 +285,9 @@ fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
                 return Err("use Antigravity subcommand options after the subcommand name");
             }
             break;
+        }
+        if args.safe && flag == SKIP_PERMISSIONS_FLAG {
+            return Err("--safe conflicts with --dangerously-skip-permissions");
         }
         if args.prompt.is_some()
             && matches!(
@@ -277,6 +318,54 @@ fn picks_history(args: &Args) -> bool {
     args.continue_session || args.resume == Some(None)
 }
 
+fn is_help_or_version(passthrough: &[String]) -> bool {
+    let mut native_args = passthrough.iter();
+    while let Some(native_arg) = native_args.next() {
+        let (flag, joined) = native_arg
+            .split_once('=')
+            .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
+        if NATIVE_COMMANDS.contains(&native_arg.as_str()) {
+            return false;
+        }
+        if matches!(flag, "-h" | "--help" | "-V" | "--version") {
+            return true;
+        }
+        if !joined && NATIVE_VALUE_FLAGS.contains(&flag) {
+            native_args.next();
+        }
+    }
+    false
+}
+
+fn is_interactive_session_command(args: &Args) -> bool {
+    if args.prompt.is_some() {
+        return false;
+    }
+    let mut native_args = args.passthrough.iter();
+    while let Some(native_arg) = native_args.next() {
+        let (flag, joined) = native_arg
+            .split_once('=')
+            .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
+        if NATIVE_COMMANDS.contains(&native_arg.as_str()) {
+            return false;
+        }
+        if matches!(
+            flag,
+            "-p" | "--print" | "--prompt" | "-h" | "--help" | "-V" | "--version"
+        ) {
+            return false;
+        }
+        if !joined && NATIVE_VALUE_FLAGS.contains(&flag) {
+            native_args.next();
+        }
+    }
+    true
+}
+
+fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
+    interactive_tty && is_interactive_session_command(args)
+}
+
 fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     let selected = if picks_history(args) {
         let Some(id) = select_conversation(executable, args.continue_index)? else {
@@ -286,8 +375,140 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     } else {
         None
     };
-    let argv = launch_argv(args, executable, selected.as_deref());
-    crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, None)
+    let skip_overlay =
+        is_native_subcommand(&args.passthrough) || is_help_or_version(&args.passthrough);
+    let mut passthrough = args.passthrough.clone();
+    let overlay = if skip_overlay {
+        None
+    } else {
+        if io::stderr().is_terminal() {
+            if let Some(notice) = mcp::host_bridge_missing_notice() {
+                eprintln!("{notice}");
+            }
+        }
+        let cwd = std::env::current_dir().ok();
+        let plan = mcp::host_plan_for_launch(args, cwd.as_deref());
+        mcp::materialize(&plan, &mut passthrough)?
+    };
+    let add_dir = overlay
+        .as_ref()
+        .map(|o| o.add_dir_path().to_string_lossy().into_owned());
+    let settings = overlay
+        .as_ref()
+        .and_then(|o| o.settings_path())
+        .map(|p| p.to_string_lossy().into_owned());
+    let argv = launch_argv_with_overlay(
+        args,
+        executable,
+        selected.as_deref(),
+        &passthrough,
+        add_dir.as_deref(),
+        settings.as_deref(),
+    );
+    let env = (!skip_overlay).then(foreground_env);
+    let interactive_tty = crate::session::terminals_are_interactive();
+    let status = if uses_interactive_pty(args, interactive_tty) {
+        launch_interactive_pty(args, argv, env)
+    } else {
+        if is_interactive_session_command(args) {
+            crate::session::warn_if_mintty_without_console();
+        }
+        crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, env)
+    };
+    drop(overlay);
+    status
+}
+
+fn launch_interactive_pty(
+    args: &Args,
+    argv: Vec<String>,
+    env: Option<Vec<(String, String)>>,
+) -> Result<i32, String> {
+    let interrupted = crate::startup::install_ctrl_c_flag(args.verbose);
+    let dnd_enabled = crate::startup::should_register_drop_target(args);
+    let (_dnd_guard, dnd_rx) =
+        crate::platform::runner_execution::register_dnd_pty_bracketed(dnd_enabled);
+    let (rows, cols) = crate::runner::get_terminal_size();
+    let process = NativePtyProcess::new(argv, None, env, rows, cols, None)
+        .map_err(|err| format!("failed to create pty: {err}"))?;
+    process.set_echo(false);
+    process
+        .start_impl()
+        .map_err(|err| format!("failed to start pty: {err}"))?;
+
+    // Preserve the Windows console-mode capture invariant (#141, #575):
+    // start the native console reader BEFORE enabling VT input so it snapshots
+    // the original console mode, and drop the guards in strict reverse order.
+    let (console_input_rx, console_input_guard) =
+        crate::platform::runner_execution::spawn_console_input_for_iteration_with_paste_format(
+            ClipboardPasteFormat::BracketedPath,
+        );
+    let console_guard = crate::console_setup::enable_console_vt_input();
+    let raw_guard = crate::session::enter_raw_mode_if_tty();
+    let extra_rx = crate::runner::merge_extra_rx(dnd_rx, console_input_rx);
+    let mut hooks = crate::voice::VoiceMode::from_env();
+    let exit_code = crate::session::run_raw_pty_pump_with_extras(
+        &process,
+        interrupted.as_ref(),
+        &mut hooks,
+        io::stdin(),
+        extra_rx,
+        args.verbose,
+        PumpExtras {
+            keyboard_enhancement_tracker: raw_guard
+                .as_ref()
+                .map(RawTerminalGuard::child_keyboard_enhancement_tracker),
+            paste: PasteInputOptions::antigravity(),
+            ..PumpExtras::default()
+        },
+    );
+    if let Some(guard) = raw_guard.as_ref() {
+        guard.restore_child_terminal_state();
+    }
+    drop(raw_guard);
+    drop(console_guard);
+    crate::platform::runner_execution::end_console_input_iteration(console_input_guard);
+    Ok(crate::runner::normalize_exit_code(exit_code))
+}
+
+fn foreground_env() -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    let has_session_id = env.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("CLUD_SESSION_ID") && !value.trim().is_empty()
+    });
+    if !has_session_id {
+        if let Ok(session_id) = crate::session_history::new_session_uuid() {
+            env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_SESSION_ID"));
+            env.push(("CLUD_SESSION_ID".to_string(), session_id));
+        }
+    }
+    env.retain(|(key, _)| {
+        !key.eq_ignore_ascii_case("IN_CLUD") && !key.eq_ignore_ascii_case("CLUD_EXE")
+    });
+    env.push(("IN_CLUD".to_string(), "1".to_string()));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = exe.to_str() {
+            env.push(("CLUD_EXE".to_string(), exe.to_string()));
+        }
+    }
+    env
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PermissionMode {
+    #[default]
+    SkipPermissions,
+    Safe,
+}
+
+impl PermissionMode {
+    pub(crate) const fn from_safe(safe: bool) -> Self {
+        if safe {
+            Self::Safe
+        } else {
+            Self::SkipPermissions
+        }
+    }
 }
 
 #[derive(Default)]
@@ -297,15 +518,23 @@ pub(crate) struct LaunchOptions<'a> {
     pub conversation: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub last: bool,
+    pub permissions: PermissionMode,
+    pub add_dir: Option<&'a str>,
+    pub settings: Option<&'a str>,
 }
 
 impl LaunchOptions<'_> {
     pub(crate) fn argv(&self, executable: &str) -> Vec<String> {
         let mut argv = vec![executable.to_string()];
+        if self.permissions == PermissionMode::SkipPermissions {
+            argv.push(SKIP_PERMISSIONS_FLAG.into());
+        }
         for (name, value) in [
             ("--model", self.model),
             ("--effort", self.effort),
             ("--conversation", self.conversation),
+            ("--add-dir", self.add_dir),
+            ("--settings", self.settings),
         ] {
             if let Some(value) = value {
                 argv.extend([name.to_string(), value.to_string()]);
@@ -326,16 +555,62 @@ impl LaunchOptions<'_> {
     }
 }
 
+fn is_native_subcommand(passthrough: &[String]) -> bool {
+    passthrough
+        .first()
+        .is_some_and(|arg| NATIVE_COMMANDS.contains(&arg.as_str()))
+}
+
+fn passthrough_has_skip_permissions(passthrough: &[String]) -> bool {
+    let mut iter = passthrough.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, joined) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        if flag == SKIP_PERMISSIONS_FLAG {
+            return true;
+        }
+        if !joined && NATIVE_VALUE_FLAGS.contains(&flag) {
+            iter.next();
+        }
+    }
+    false
+}
+
 fn launch_argv(args: &Args, executable: &str, conversation: Option<&str>) -> Vec<String> {
+    launch_argv_with_overlay(
+        args,
+        executable,
+        conversation,
+        &args.passthrough,
+        None,
+        None,
+    )
+}
+
+fn launch_argv_with_overlay(
+    args: &Args,
+    executable: &str,
+    conversation: Option<&str>,
+    passthrough: &[String],
+    add_dir: Option<&str>,
+    settings: Option<&str>,
+) -> Vec<String> {
+    let omit_skip_permissions = args.safe
+        || is_native_subcommand(passthrough)
+        || passthrough_has_skip_permissions(passthrough);
     let mut argv = LaunchOptions {
         model: args.model.as_deref(),
         effort: args.effort.as_deref(),
         conversation: conversation.or_else(|| args.resume.as_ref()?.as_deref()),
         prompt: args.prompt.as_deref(),
         last: args.last,
+        permissions: PermissionMode::from_safe(omit_skip_permissions),
+        add_dir,
+        settings,
     }
     .argv(executable);
-    argv.extend_from_slice(&args.passthrough);
+    argv.extend_from_slice(passthrough);
     argv
 }
 
@@ -494,6 +769,7 @@ mod tests {
             launch_argv(&args, "agy", None),
             [
                 "agy",
+                "--dangerously-skip-permissions",
                 "--model",
                 "models",
                 "--effort",
@@ -540,9 +816,11 @@ mod tests {
             "--antigravity"
         ])));
         let last = parse(&["clud", "--antigravity", "--last"]);
-        assert_eq!(launch_argv(&last, "agy", None), ["agy", "--continue"]);
+        assert_eq!(
+            launch_argv(&last, "agy", None),
+            ["agy", "--dangerously-skip-permissions", "--continue"]
+        );
         for tail in [
-            &["--safe", "--sandbox"][..],
             &["--unsafe"][..],
             &["--last", "--conversation", "id"][..],
             &["-c", "0", "--resume=id"][..],
@@ -591,6 +869,7 @@ mod tests {
             launch_argv(&args, "agy", Some("selected")),
             [
                 "agy",
+                "--dangerously-skip-permissions",
                 "--conversation",
                 "selected",
                 "--print",
@@ -599,6 +878,113 @@ mod tests {
                 "stream-json"
             ]
         );
+    }
+
+    #[test]
+    fn yolo_is_default_and_safe_opts_out_while_preserving_subcommands() {
+        for flag in ["--antigravity", "--agy"] {
+            let default = parse(&["clud", flag]);
+            assert!(validate_passthrough(&default).is_ok());
+            assert_eq!(
+                launch_argv(&default, "agy", None),
+                ["agy", "--dangerously-skip-permissions"]
+            );
+        }
+
+        let safe_sandbox = parse(&["clud", "--antigravity", "--safe", "--sandbox"]);
+        assert!(validate_passthrough(&safe_sandbox).is_ok());
+        assert_eq!(
+            launch_argv(&safe_sandbox, "agy", None),
+            ["agy", "--sandbox"]
+        );
+
+        let dedup = parse(&["clud", "--antigravity", "--dangerously-skip-permissions"]);
+        assert!(validate_passthrough(&dedup).is_ok());
+        assert_eq!(
+            launch_argv(&dedup, "agy", None),
+            ["agy", "--dangerously-skip-permissions"]
+        );
+
+        let subcommand = parse(&["clud", "--antigravity", "conversations", "list"]);
+        assert!(validate_passthrough(&subcommand).is_ok());
+        assert_eq!(
+            launch_argv(&subcommand, "agy", None),
+            ["agy", "conversations", "list"]
+        );
+
+        for invalid in [
+            &[
+                "clud",
+                "--antigravity",
+                "--safe",
+                "--dangerously-skip-permissions",
+            ][..],
+            &[
+                "clud",
+                "--antigravity",
+                "--safe",
+                "--",
+                "--dangerously-skip-permissions",
+            ][..],
+            &["clud", "--antigravity", "--safe", "acp"][..],
+            &["clud", "--antigravity", "--unsafe"][..],
+        ] {
+            assert!(
+                validate_passthrough(&parse(invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_connector_flags_parse_and_reject_before_native_subcommands() {
+        let with_cua = parse(&[
+            "clud",
+            "--antigravity",
+            "--computer-use",
+            "--allow-secrets",
+            "-p",
+            "check",
+        ]);
+        assert!(with_cua.computer_use);
+        assert!(with_cua.allow_secrets);
+        assert!(validate_passthrough(&with_cua).is_ok());
+
+        let without_cua = parse(&["clud", "--antigravity", "--no-computer-use"]);
+        assert!(without_cua.no_computer_use);
+        assert!(validate_passthrough(&without_cua).is_ok());
+
+        for invalid in [
+            &["clud", "--antigravity", "--computer-use", "mcp", "list"][..],
+            &["clud", "--antigravity", "--no-computer-use", "models"][..],
+            &["clud", "--antigravity", "--allow-secrets", "acp"][..],
+        ] {
+            assert!(
+                validate_passthrough(&parse(invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
+
+        let argv = launch_argv_with_overlay(
+            &with_cua,
+            "agy",
+            None,
+            &with_cua.passthrough,
+            Some("/tmp/overlay"),
+            Some("/tmp/overlay/settings.json"),
+        );
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair == ["--add-dir", "/tmp/overlay"]));
+        assert!(argv
+            .windows(2)
+            .any(|pair| pair == ["--settings", "/tmp/overlay/settings.json"]));
+
+        let env = foreground_env();
+        assert!(env.iter().any(|(k, v)| k == "IN_CLUD" && v == "1"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "CLUD_SESSION_ID" && !v.is_empty()));
     }
 
     #[test]
@@ -616,6 +1002,70 @@ mod tests {
             };
             let args = Args::parse_from_raw(cli_args.into_iter().map(String::from).collect());
             assert!(validate_passthrough(&args).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn interactive_sessions_use_pty_when_terminal_is_interactive() {
+        for argv in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--agy"][..],
+            &["clud", "--antigravity", "-c"][..],
+            &["clud", "--antigravity", "-c", "0"][..],
+            &["clud", "--antigravity", "--resume", "conv-1"][..],
+            &["clud", "--antigravity", "--last"][..],
+            &["clud", "--antigravity", "--mode", "plan"][..],
+            &["clud", "--antigravity", "-i", "start here"][..],
+            &["clud", "--antigravity", "--add-dir", "--help"][..],
+        ] {
+            let args = parse(argv);
+            assert!(is_interactive_session_command(&args), "{argv:?}");
+            assert!(uses_interactive_pty(&args, true), "{argv:?}");
+            assert!(!uses_interactive_pty(&args, false), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn print_mode_help_version_and_native_subcommands_stay_on_direct_subprocess() {
+        for argv in [
+            &["clud", "--antigravity", "-p", "hello"][..],
+            &["clud", "--antigravity", "--prompt=hello"][..],
+            &["clud", "--antigravity", "--", "--print", "hello"][..],
+            &["clud", "--antigravity", "--", "-p", "hello"][..],
+            &["clud", "--antigravity", "--help"][..],
+            &["clud", "--antigravity", "-h"][..],
+            &["clud", "--antigravity", "--version"][..],
+            &["clud", "--antigravity", "--", "-V"][..],
+            &["clud", "--antigravity", "mcp", "list"][..],
+            &["clud", "--antigravity", "conversations", "list"][..],
+            &["clud", "--antigravity", "acp"][..],
+            &["clud", "--antigravity", "models"][..],
+            &["clud", "--antigravity", "doctor"][..],
+            &["clud", "--antigravity", "install"][..],
+            &["clud", "--antigravity", "update"][..],
+        ] {
+            let args = parse(argv);
+            assert!(!is_interactive_session_command(&args), "{argv:?}");
+            assert!(!uses_interactive_pty(&args, true), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn help_and_version_skip_mcp_overlay_unless_flag_is_a_value() {
+        for argv in [
+            &["clud", "--antigravity", "--help"][..],
+            &["clud", "--antigravity", "-h"][..],
+            &["clud", "--antigravity", "--version"][..],
+            &["clud", "--antigravity", "--", "-V"][..],
+        ] {
+            assert!(is_help_or_version(&parse(argv).passthrough), "{argv:?}");
+        }
+        for argv in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--antigravity", "--add-dir", "--help"][..],
+            &["clud", "--antigravity", "mcp", "--help"][..],
+        ] {
+            assert!(!is_help_or_version(&parse(argv).passthrough), "{argv:?}");
         }
     }
 }

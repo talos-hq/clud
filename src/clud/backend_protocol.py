@@ -309,6 +309,22 @@ class SessionEvent:
             return ()
         return ProviderText.from_line(self.raw_line).fragments
 
+    def antigravity_text_delta(self) -> str | None:
+        """Streamed text delta from an Antigravity `step_update` agent response."""
+        if self.raw_line is None:
+            return None
+        try:
+            payload = _fields(json.loads(self.raw_line), "provider event")
+        except ValueError:
+            return None
+        if payload.get("event") != "step_update":
+            return None
+        update = payload.get("step_update")
+        if not isinstance(update, dict) or update.get("step_type") != "agent_response":
+            return None
+        delta = update.get("text_delta")
+        return delta if isinstance(delta, str) and delta else None
+
 
 class ProviderEventKind(str, Enum):
     RESULT = "result"

@@ -455,6 +455,26 @@ pub fn active_backends(home: &Path) -> Vec<&'static SkillBackend> {
         .collect()
 }
 
+/// Install a named subset of [`BUNDLED_SKILLS`] into `<root>/skills/` (used by
+/// session-scoped overlays such as Antigravity's `--add-dir` overlay).
+pub(crate) fn install_selected_under(
+    root: &Path,
+    names: &[&str],
+) -> Result<InstallReport, InstallError> {
+    if names.is_empty() {
+        return Ok(InstallReport::default());
+    }
+    let selected: Vec<BundledSkill> = BUNDLED_SKILLS
+        .iter()
+        .filter(|skill| names.contains(&skill.name))
+        .map(|skill| BundledSkill {
+            name: skill.name,
+            skill_md: skill.skill_md,
+        })
+        .collect();
+    install_to(&root.join("skills"), &selected)
+}
+
 /// Install the given skills into `base/<name>/SKILL.md`.
 ///
 /// Four states per skill, and only the third one writes to an existing file:

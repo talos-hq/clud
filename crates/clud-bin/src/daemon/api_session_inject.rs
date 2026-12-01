@@ -191,6 +191,7 @@ pub fn check_harness(record: &ApiSessionRecord) -> Result<(), InjectError> {
         .map(|raw| (raw, HarnessSelection::from_settings_str(raw)))
     {
         None
+        | Some(("antigravity", _))
         | Some((
             _,
             Some(HarnessSelection::Default | HarnessSelection::Claude | HarnessSelection::Codex),
@@ -727,6 +728,13 @@ mod tests {
 
     fn no_plan(_: &ApiSessionRecord, _: String) -> Result<ManagedTurnPlan, String> {
         Err("no plan in unit tests".to_string())
+    }
+
+    #[test]
+    fn check_harness_accepts_antigravity() {
+        let temp = TemporaryDirectory::new().unwrap();
+        let (_, record) = session(&temp, Some("antigravity"));
+        assert!(check_harness(&record).is_ok());
     }
 
     #[test]

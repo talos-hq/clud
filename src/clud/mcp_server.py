@@ -95,20 +95,22 @@ server = MCPServer(
     title="clud — agent harness runner and local model gateway",
     lifespan=_gateway_lifespan,
     instructions=(
-        "To delegate work to a Codex (OpenAI) sub-agent, call session_start with "
-        'backend="codex" and a self-contained prompt and cwd, then session_wait or '
-        "session_result for its result. Use run for short blocking jobs. Pass model "
-        "to pick a specific Codex model. Read the board with board_read — pass "
-        "wait_seconds instead of polling, it blocks until a message arrives — for "
-        "messages from clud, Hermes or other agents, and answer with board_post. To steer a "
-        "running session_start session without restarting it, call session_inject "
-        '(kind="directive" replaces the earlier directive; kind="note" only informs). '
+        "To delegate work to a Codex (OpenAI), Claude, or Antigravity sub-agent, "
+        'call session_start with backend="codex", backend="claude", or '
+        'backend="antigravity" and a self-contained prompt and cwd, then '
+        "session_wait or session_result for its result. Use run for short blocking "
+        "jobs. Pass model to pick a specific model. Read the board with board_read "
+        "— pass wait_seconds instead of polling, it blocks until a message arrives "
+        "— for messages from clud, Hermes or other agents, and answer with "
+        "board_post. To steer a running session_start session without restarting "
+        'it, call session_inject (kind="directive" replaces the earlier directive; '
+        'kind="note" only informs). '
         "When you own more than one child session, prefer session_wait_any with the "
         "whole set of session_ids over one session_wait per child: it returns as soon "
         "as any child seals and reports the rest by id in the same bounded payload."
     ),
     description=(
-        "Run the clud agent harness (Claude Code / Codex in YOLO mode) on a "
+        "Run the clud agent harness (Claude Code / Codex / Antigravity in YOLO mode) on a "
         "prompt — either as a blocking child process, or as a durable session "
         "you can probe, wait on, and collect. Discover and manage local Claude/Codex "
         "Anthropic Messages endpoints with serve_start, serve_status, and serve_stop."
@@ -213,8 +215,8 @@ async def run(
 
     Args:
         prompt: The prompt passed to `clud -p`. This is a full autonomous agent
-            run: clud launches Claude Code (default) or Codex in YOLO mode and
-            lets it work on the prompt (e.g. "write a 4-paragraph song").
+            run: clud launches Claude Code (default), Codex, or Antigravity in
+            YOLO mode and lets it work on the prompt (e.g. "write a 4-paragraph song").
         backend: Which harness clud drives: "claude" (default), "codex", or "antigravity".
         cwd: Working directory for the run (defaults to clud's current dir).
         model: Optional model override passed through as `--model <model>`.
@@ -391,19 +393,47 @@ async def _api(
     return await asyncio.to_thread(_http_json, endpoint, method, path, body, headers)
 
 
+def _append_fragment(deduped: list[str], part: str) -> None:
+    if part and (not deduped or deduped[-1].strip() != part.strip()):
+        deduped.append(part)
+
+
+def _flush_deltas(deduped: list[str], pending: list[str]) -> None:
+    if not pending:
+        return
+    combined = "".join(pending)
+    pending.clear()
+    _append_fragment(deduped, combined)
+
+
 def _extract_text(events: tuple[SessionEvent, ...]) -> str:
     """Best-effort plain-text answer assembled from normalised backend events."""
     # A headless run's final `result` line echoes the last assistant message, so
     # the raw concatenation duplicates the answer. Collapse adjacent identical
     # blocks (whitespace-insensitive) without touching genuinely repeated prose
-    # that is separated by other text.
+    # that is separated by other text. For Antigravity, streamed `step_update`
+    # deltas supply mid-run partial text when a turn has no final
+    # `backend_result` yet.
+    turns_with_result = {
+        event.turn_id
+        for event in events
+        if event.result is not None and event.result.response is not None
+    }
     deduped: list[str] = []
-    for part in (text for event in events for text in event.text_fragments()):
-        if not part:
+    pending_deltas: list[str] = []
+    pending_turn: str | None = None
+    for event in events:
+        delta = None if event.turn_id in turns_with_result else event.antigravity_text_delta()
+        if delta is not None:
+            if pending_deltas and pending_turn != event.turn_id:
+                _flush_deltas(deduped, pending_deltas)
+            pending_turn = event.turn_id
+            pending_deltas.append(delta)
             continue
-        if deduped and deduped[-1].strip() == part.strip():
-            continue
-        deduped.append(part)
+        _flush_deltas(deduped, pending_deltas)
+        for part in event.text_fragments():
+            _append_fragment(deduped, part)
+    _flush_deltas(deduped, pending_deltas)
     return "\n".join(deduped).strip()
 
 
@@ -707,6 +737,33 @@ async def _snapshot(endpoint: DaemonEndpoint, session_id: str, turn_id: str = ""
     }
 
 
+def _attach_antigravity_result(
+    payload: dict,
+    record: SessionRecord | None,
+    collected: CollectedEvents,
+    *,
+    turn_state: str | None = None,
+    turn_disposition: str | None = None,
+) -> None:
+    if not record or record.backend is not Backend.ANTIGRAVITY:
+        return
+    provider_result = next(
+        (event.result for event in reversed(collected.events) if event.result is not None),
+        None,
+    )
+    if provider_result:
+        if provider_result.has_conversation_id:
+            payload["conversation_id"] = provider_result.conversation_id
+        if provider_result.has_usage:
+            payload["usage"] = provider_result.usage
+    if turn_state == "failed":
+        payload["last_error"] = (
+            (provider_result.error if provider_result else None)
+            or payload.get("last_error")
+            or turn_disposition
+        )
+
+
 async def _result_payload(
     endpoint: DaemonEndpoint,
     session_id: str,
@@ -734,22 +791,13 @@ async def _result_payload(
     }
     if waited_s is not None:
         payload["waited_s"] = round(waited_s, 1)
-    if (record := snapshot.get("_record")) and record.backend is Backend.ANTIGRAVITY:
-        provider_result = next(
-            (event.result for event in reversed(collected.events) if event.result is not None),
-            None,
-        )
-        if provider_result:
-            if provider_result.has_conversation_id:
-                payload["conversation_id"] = provider_result.conversation_id
-            if provider_result.has_usage:
-                payload["usage"] = provider_result.usage
-        if payload["turn"].get("state") == "failed":
-            payload["last_error"] = (
-                (provider_result.error if provider_result else None)
-                or payload["last_error"]
-                or payload["turn"].get("disposition")
-            )
+    _attach_antigravity_result(
+        payload,
+        snapshot.get("_record"),
+        collected,
+        turn_state=payload["turn"].get("state"),
+        turn_disposition=payload["turn"].get("disposition"),
+    )
     if include_events:
         payload["events"] = collected.to_wire_events()
     if not snapshot["done"]:
@@ -846,14 +894,16 @@ async def session_start(
 
     Args:
         prompt: The task prompt. This is a full autonomous agent run under
-            `clud` (Claude Code by default, Codex with backend="codex") in YOLO
-            mode unless `safe` is set; write it self-contained.
+            `clud` (Claude Code by default, Codex with backend="codex", or
+            Antigravity with backend="antigravity") in YOLO mode unless `safe`
+            is set; write it self-contained.
         backend: "claude" (default), "codex", or "antigravity".
         cwd: Absolute path (or `~`/relative, normalised) to run in. Defaults to
             the bridge's working directory.
         model: Optional model override (`--model`), e.g. "claude-opus-5" or,
             with backend="codex", "gpt-6-astra".
-        safe: Create the session in non-YOLO ("safe") mode. Antigravity uses Google permissions.
+        safe: Create the session in non-YOLO ("safe") mode (omits the harness's
+            permission-bypass flag).
         name: Optional human label for the session.
         resume_session_id: Continue an existing session instead of creating a
             new one (multi-turn). The stored settings/cwd are reused.
@@ -1707,6 +1757,14 @@ async def run_json(
         "text": collected.text,
         "events": collected.to_wire_events(),
     }
+    turn = record.turn(turn_id)
+    _attach_antigravity_result(
+        result,
+        record,
+        collected,
+        turn_state=turn.state.value if turn else None,
+        turn_disposition=turn.disposition if turn else None,
+    )
     del waited_s
     return json.dumps(result, indent=2)
 
