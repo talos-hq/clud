@@ -140,6 +140,22 @@ impl TopologySnapshot {
         ProcessIdentity::observe_in(&self.system, pid)
     }
 
+    /// Validated `child -> parent` map for this snapshot.
+    ///
+    /// Built from [`children_index`] so stale/recycled parent PIDs (#1738),
+    /// unknown start times, and self-links are excluded using the exact same
+    /// rules as the kill walk.
+    pub fn parent_map(&self) -> HashMap<u32, u32> {
+        let mut parents = HashMap::new();
+        for (parent, children) in children_index(&self.system) {
+            let parent_pid = parent.as_u32();
+            for child in children {
+                parents.insert(child.as_u32(), parent_pid);
+            }
+        }
+        parents
+    }
+
     /// [`kill_tree_filtered`] against this snapshot rather than a fresh walk.
     ///
     /// Selection and termination therefore share one view of the process

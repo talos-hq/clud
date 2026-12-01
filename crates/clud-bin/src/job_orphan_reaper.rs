@@ -148,6 +148,9 @@ pub enum ReapDecisionReason {
     /// rather than code — see [`ProcessFacts::spare_listed`].
     #[strum(serialize = "configured_spare_list")]
     ConfiguredSpareList,
+    /// Descendant of a process already spared in the same sweep (#2999).
+    #[strum(serialize = "spared_ancestor")]
+    SparedAncestor,
     /// Only the Windows listener produces this.
     #[strum(serialize = "candidate_identity_changed")]
     CandidateIdentityChanged,
@@ -199,6 +202,7 @@ impl From<SpareReason> for ReapDecisionReason {
             SpareReason::ActiveDesktopShell => Self::ActiveDesktopShell,
             SpareReason::DockerDesktopProcessFamily => Self::DockerDesktopProcessFamily,
             SpareReason::ConfiguredSpareList => Self::ConfiguredSpareList,
+            SpareReason::SparedAncestor => Self::SparedAncestor,
         }
     }
 }
