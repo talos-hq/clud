@@ -10,17 +10,22 @@
 
 Usage:
   run_watch.py <run-id> [--repo OWNER/REPO] [--timeout SECS]
-               [--interval SECS] [--cancel]
+               [--interval SECS] [--cancel] [--wait-complete]
 
 The sanctioned waiter for a `workflow_dispatch`, `schedule` or `push` run,
 which `pr_merge_watch.py` cannot reach because it takes a PR. Start it once
 in the background and wait for its exit; it reports failed jobs and a job
 count when the run settles.
 
-Fails fast: the first job that concludes failure, cancelled or timed_out ends
-the watch, naming the first three failed jobs, their failed step(s) and the
-tail of each failed-step log (40 lines of at most 300 chars). `--cancel` then
-also cancels the rest of the run.
+Fails fast by default: the first job that concludes failure, cancelled (with
+at least one step run; GitHub concurrency-group cancellations with 0 steps
+run are ignored, #3008) or timed_out ends the watch, naming the first three
+failed jobs, their failed step(s) and the tail of each failed-step log (40
+lines of at most 300 chars). `--cancel` then also cancels the rest of the run.
+Pass `--wait-complete` (alias `--until-completed`) to wait until the run's
+`status` is `completed` even if an individual job failed or was cancelled, so
+an agent can wait for a run to settle and become rerunnable without writing a
+hand-rolled wait loop.
 `--interval` is clamped to at least 30 seconds to spare the API rate limit.
 
 Run through clud's `tool run` subcommand:
@@ -82,24 +87,61 @@ def gh(*args: str) -> tuple[int, str, str]:
     return res.returncode, res.stdout or "", res.stderr or ""
 
 
-def evaluate(run: dict) -> tuple[str, list[dict]]:
+def _step_ran(step: object) -> bool:
+    if not isinstance(step, dict):
+        return False
+    status = str(step.get("status") or "").lower()
+    if status and status != "queued":
+        return True
+    return bool(
+        str(step.get("conclusion") or "").lower()
+        or step.get("started_at")
+        or step.get("startedAt")
+    )
+
+
+def is_zero_step_cancelled(job: dict) -> bool:
+    """True when GitHub cancelled a job before any step ran (#3008)."""
+    if job.get("status") != "completed" or (job.get("conclusion") or "") != "cancelled":
+        return False
+    if "steps" in job:
+        steps = job.get("steps")
+        return steps is None or (isinstance(steps, list) and not any(_step_ran(s) for s in steps))
+    if "started_at" in job or "startedAt" in job:
+        started = job.get("started_at") if "started_at" in job else job.get("startedAt")
+        completed = job.get("completed_at") if "completed_at" in job else job.get("completedAt")
+        return started is None or (
+            isinstance(started, str) and bool(started) and started == completed
+        )
+    return False
+
+
+def is_failed_job(job: dict) -> bool:
+    return (
+        job.get("status") == "completed"
+        and (job.get("conclusion") or "") in FAILED
+        and not is_zero_step_cancelled(job)
+    )
+
+
+def evaluate(run: dict, *, wait_complete: bool = False) -> tuple[str, list[dict]]:
     """Pure: classify one `gh run view --json status,conclusion,jobs` sample.
 
-    Returns `("failed", failed_jobs)` as soon as any job failed, even while
-    others still run; `("success", [])` when the run completed cleanly;
-    `("failed", [])` when the run itself concluded badly with no failed job
-    to name; otherwise `("pending", [])`.
+    Returns `("failed", failed_jobs)` as soon as any real job failed (ignoring
+    0-step GitHub concurrency-group cancellations), even while others still
+    run — unless `wait_complete=True`, which keeps returning `("pending", [])`
+    until `run["status"] == "completed"`; `("success", [])` when the run
+    completed cleanly; `("failed", [])` when the run itself concluded badly
+    with no failed job to name; otherwise `("pending", [])`.
     """
     jobs = run.get("jobs") or []
-    failed = [
-        job
-        for job in jobs
-        if job.get("status") == "completed" and (job.get("conclusion") or "") in FAILED
-    ]
-    if failed:
+    failed = [job for job in jobs if is_failed_job(job)]
+    if not wait_complete and failed:
         return "failed", failed
     if run.get("status") != "completed":
         return "pending", []
+    if failed:
+        return "failed", failed
     conclusion = run.get("conclusion")
     if not isinstance(conclusion, str):
         return "pending", []
@@ -111,11 +153,7 @@ def evaluate(run: dict) -> tuple[str, list[dict]]:
 
 
 def render_jobs(jobs: list[dict]) -> str:
-    failed = [
-        job
-        for job in jobs
-        if job.get("status") == "completed" and (job.get("conclusion") or "") in FAILED
-    ]
+    failed = [job for job in jobs if is_failed_job(job)]
     lines = [f"  {len(jobs)} jobs observed; {len(failed)} failed"]
     for job in failed[:8]:
         raw_name = str(job.get("name") or "?")[:160]
@@ -182,6 +220,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=3300.0)
     p.add_argument("--interval", type=float, default=30.0)
     p.add_argument("--cancel", action="store_true", help="cancel the run on the first failed job")
+    p.add_argument(
+        "--wait-complete",
+        "--until-completed",
+        dest="wait_complete",
+        action="store_true",
+        help="wait until the run status is completed even when a job fails or is cancelled (#3008)",
+    )
     ns = p.parse_args(argv)
     ns.interval = max(MIN_INTERVAL, ns.interval)
     return ns
@@ -280,7 +325,9 @@ def validate_page(data: object, expected: int | None, seen: set[int]) -> tuple[i
     return count, batch
 
 
-def job_pages(repo: str, run_id: int, attempt: int) -> tuple[list[dict] | None, str]:
+def job_pages(
+    repo: str, run_id: int, attempt: int, *, wait_complete: bool = False
+) -> tuple[list[dict] | None, str]:
     """Retrieve every page for one exact attempt; fail closed on partial data."""
     parts = repo.split("/")
     hostname = parts[0] if len(parts) == 3 else None
@@ -303,9 +350,7 @@ def job_pages(repo: str, run_id: int, attempt: int) -> tuple[list[dict] | None, 
         if len(jobs) > expected:
             return None, "job pages exceed the declared count"
         # A confirmed failure is conclusive even when later pages are unavailable.
-        if any(
-            job.get("status") == "completed" and job.get("conclusion") in FAILED for job in batch
-        ):
+        if not wait_complete and any(is_failed_job(job) for job in batch):
             return jobs, ""
         if len(jobs) == expected:
             return jobs, ""
@@ -333,7 +378,7 @@ def resolve_repo() -> str | None:
     return owner_repo if hostname == "github.com" else f"{hostname}/{owner_repo}"
 
 
-def fetch(run_id: int, repo: str | None) -> dict | None:
+def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict | None:
     """Read a complete, internally consistent snapshot of the current attempt."""
     repo = repo or resolve_repo()
     if not repo:
@@ -344,7 +389,10 @@ def fetch(run_id: int, repo: str | None) -> dict | None:
     valid_statuses = {"queued", "in_progress", "completed", "waiting", "pending", "requested"}
     if not isinstance(run.get("status"), str) or run["status"] not in valid_statuses:
         return None
-    jobs, reason = job_pages(repo, run_id, run["attempt"])
+    if wait_complete and run["status"] != "completed":
+        run["jobs"] = []
+        return run
+    jobs, reason = job_pages(repo, run_id, run["attempt"], wait_complete=wait_complete)
     if jobs is None:
         sys.stderr.write(
             f"run_watch: run {run_id} attempt {run['attempt']} "
@@ -359,9 +407,7 @@ def fetch(run_id: int, repo: str | None) -> dict | None:
         or after["status"] not in valid_statuses
     ):
         return None
-    confirmed_failure = any(
-        job["status"] == "completed" and job.get("conclusion") in FAILED for job in jobs
-    )
+    confirmed_failure = not wait_complete and any(is_failed_job(job) for job in jobs)
     if not confirmed_failure:
         if any(after.get(key) != run.get(key) for key in ("status", "conclusion")):
             return None
@@ -371,9 +417,16 @@ def fetch(run_id: int, repo: str | None) -> dict | None:
     return after
 
 
-def report_terminal(run_id: int, repo: str | None, cancel_requested: bool, run: dict) -> int | None:
+def report_terminal(
+    run_id: int,
+    repo: str | None,
+    cancel_requested: bool,
+    run: dict,
+    *,
+    wait_complete: bool = False,
+) -> int | None:
     """Report a conclusive snapshot, optionally cancelling a failed active run."""
-    state, failed = evaluate(run)
+    state, failed = evaluate(run, wait_complete=wait_complete)
     if state == "pending":
         return None
     print(f"run {run_id} ({run.get('event', '?')}) {run.get('url', '')}")
@@ -413,7 +466,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"TIMEOUT run {ns.run_id}: watch deadline reached; re-run with the same arguments"
             )
             return EXIT_TIMEOUT
-        run = fetch(ns.run_id, ns.repo)
+        run = (
+            fetch(ns.run_id, ns.repo, wait_complete=True)
+            if ns.wait_complete
+            else fetch(ns.run_id, ns.repo)
+        )
         if run is None:
             misses += 1
             if misses >= 3 and time.monotonic() < deadline:
@@ -423,7 +480,9 @@ def main(argv: list[str] | None = None) -> int:
                 return EXIT_GH
         else:
             misses = 0
-            verdict = report_terminal(ns.run_id, ns.repo, ns.cancel, run)
+            verdict = report_terminal(
+                ns.run_id, ns.repo, ns.cancel, run, wait_complete=ns.wait_complete
+            )
             if verdict is not None:
                 return verdict
         if time.monotonic() >= deadline:

@@ -10,9 +10,9 @@
 
 Polls a GitHub PR's checks; returns the moment a required check fails,
 new review activity arrives, the PR closes/merges, or the timeout fires.
-On non-success exits (and defensively on success), cancels still-running
-workflow runs on the PR's head SHA so we stop burning matrix minutes on
-results we've already decided to ignore.
+By default it only watches and never cancels CI runs (#3008); pass
+`--cancel-on-failure` or `--cancel-on <events>` to opt into cancelling
+still-running workflow runs on the PR's head SHA.
 
 Invoked via `"$CLUD_EXE" tool run github/pr_merge_watch.py …` so UV_CACHE_DIR
 is pinned to ~/.clud/cache/uv per the three-layer enforcement (see
@@ -238,10 +238,9 @@ QUEUED_STATUSES = {"queued", "waiting", "pending", "requested"}
 ACTIVE_RUN_STATUSES = QUEUED_STATUSES | {"in_progress"}
 
 CANCEL_ON_CHOICES = {"fail", "review", "timeout", "closed", "always", "never"}
-# A watcher timeout is not a CI failure: CI may be healthy, and the grind lander
-# re-watches with `--timeout 540`, which would cancel CI every nine minutes (#1332).
-# `timeout` stays a valid opt-in via `--cancel-on`.
-CANCEL_ON_DEFAULTS = {"fail", "review", "closed"}
+# #3008: cancellation is opt-in only. Watching a PR never cancels CI runs
+# unless the caller explicitly asks via `--cancel-on` or `--cancel-on-failure`.
+CANCEL_ON_DEFAULTS: set[str] = set()
 CANCEL_MODE_CHOICES = {"runs", "jobs", "none"}
 # How often (in polls) a watch that found no CodeRabbit looks again (#1332).
 CODERABBIT_RECHECK_POLLS = 3
@@ -799,6 +798,67 @@ def _is_cancelled(check: dict) -> bool:
     )
 
 
+def _step_ran(step: object) -> bool:
+    if not isinstance(step, dict):
+        return False
+    status = _lower(step.get("status"))
+    if status and status != "queued":
+        return True
+    return bool(_lower(step.get("conclusion")) or step.get("started_at") or step.get("startedAt"))
+
+
+def is_zero_step_cancelled_job(item: dict) -> bool:
+    """True when GitHub cancelled a job before any step ran (#3008).
+
+    Concurrency-group cancellations (e.g. `cancel-in-progress: false` dropping
+    a queued job) conclude `cancelled` with an empty `steps` list (or only
+    unstarted `queued` steps), or with `started_at` null / equal to
+    `completed_at`. Those are not real failures and must never trigger
+    fail-fast exits or run cancellation.
+    """
+    if not _is_cancelled(item):
+        return False
+    if "steps" in item:
+        steps = item.get("steps")
+        return steps is None or (isinstance(steps, list) and not any(_step_ran(s) for s in steps))
+    if "started_at" in item or "startedAt" in item:
+        started = item.get("started_at") if "started_at" in item else item.get("startedAt")
+        completed = item.get("completed_at") if "completed_at" in item else item.get("completedAt")
+        return started is None or (
+            isinstance(started, str) and bool(started) and started == completed
+        )
+    return False
+
+
+def _matching_job(jobs: list[dict], judgment: CheckJudgment) -> dict | None:
+    if judgment.check_run_id is not None:
+        for job in jobs:
+            if _as_int(job.get("id")) == judgment.check_run_id:
+                return job
+    for job in jobs:
+        if job.get("name") == judgment.name:
+            return job
+    return None
+
+
+def _find_zero_step_cancelled_ids(verdict: Verdict, repo: str) -> set[int]:
+    """Inspect jobs for cancelled failures to find 0-step GitHub cancellations (#3008)."""
+    by_run: dict[tuple[int, int], list[CheckJudgment]] = {}
+    for j in verdict.failing:
+        if j.cancelled and j.run_id is not None and j.check_run_id is not None:
+            by_run.setdefault((j.run_id, j.run_attempt or 1), []).append(j)
+    ignored: set[int] = set()
+    for (run_id, attempt), items in by_run.items():
+        jobs = paginate(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+        if not jobs:
+            continue
+        for j in items:
+            job = _matching_job(jobs, j)
+            if job is not None and is_zero_step_cancelled_job(job) and j.check_run_id is not None:
+                ignored.add(j.check_run_id)
+    return ignored
+
+
 def _is_skipped(check: dict) -> bool:
     return _lower(check.get("status")) == "completed" and _lower(check.get("conclusion")) == (
         "skipped"
@@ -911,6 +971,7 @@ def judge_check_runs(  # noqa: C901
     head_branch: str | None = None,
     require_re: re.Pattern[str] | None = None,
     runs_grace_elapsed: bool = False,
+    ignored_check_run_ids: set[int] | frozenset[int] | None = None,
 ) -> Verdict:
     """Judge the head commit's checks. Pure: no network, no clock.
 
@@ -1012,7 +1073,13 @@ def judge_check_runs(  # noqa: C901
         run["id"]
         for entries in groups.values()
         for check, run in entries
-        if run is not None and _is_cancelled(check)
+        if run is not None
+        and _is_cancelled(check)
+        and not is_zero_step_cancelled_job(check)
+        and not (
+            ignored_check_run_ids is not None
+            and _as_int(check.get("id")) in ignored_check_run_ids
+        )
     }
 
     judgments: list[CheckJudgment] = []
@@ -1039,12 +1106,21 @@ def judge_check_runs(  # noqa: C901
         elif conclusion == "stale":
             state = "stale"
         elif conclusion == "cancelled":
-            cancelled = True
-            if run is not None and _lower(run.get("status")) != "completed":
-                state = "pending"  # its own run is re-running
+            check_id = _as_int(check.get("id"))
+            if is_zero_step_cancelled_job(check) or (
+                ignored_check_run_ids is not None
+                and check_id is not None
+                and check_id in ignored_check_run_ids
+            ):
+                state = "superseded"
+                notes.append(f"{name} ({key}) was cancelled by GitHub with 0 steps run; ignored")
             else:
-                replaced = resolve_replaced(key, run_id) if run_id is not None else None
-                state = replaced or "fail"
+                cancelled = True
+                if run is not None and _lower(run.get("status")) != "completed":
+                    state = "pending"  # its own run is re-running
+                else:
+                    replaced = resolve_replaced(key, run_id) if run_id is not None else None
+                    state = replaced or "fail"
         elif _from_older_attempt(check, run):
             state = "pending"  # a re-run attempt has not reported this check yet
         else:
@@ -3324,6 +3400,7 @@ def watch(  # noqa: C901
     unjudged_polls = 0
     unknown_polls = 0
     queue_announced = False
+    ignored_cancelled_ids: set[int] = set()
 
     review_state = ReviewState()
     coderabbit_probe_complete = False
@@ -3428,6 +3505,7 @@ def watch(  # noqa: C901
             unknown_polls = 0
             green_since = None
             last_wait_state = None
+            ignored_cancelled_ids.clear()
         merge_fields = {"mergeable": snapshot.mergeable, "merge_state_status": snapshot.merge_state}
         if snapshot.state != "OPEN":
             print(f"PR-STATE  #{pr} state={snapshot.state}")
@@ -3504,7 +3582,23 @@ def watch(  # noqa: C901
                 head_branch=snapshot.head_ref or None,
                 require_re=require_re,
                 runs_grace_elapsed=grace_elapsed,
+                ignored_check_run_ids=ignored_cancelled_ids,
             )
+            if verdict.state == "fail" and verdict.cancellation_derived and repo_for_protection:
+                newly_ignored = _find_zero_step_cancelled_ids(verdict, repo_for_protection)
+                if newly_ignored:
+                    ignored_cancelled_ids.update(newly_ignored)
+                    verdict = judge_check_runs(
+                        gate.head_checks.check_runs,
+                        gate.head_checks.workflow_runs,
+                        snapshot.head_sha,
+                        required_names,
+                        statuses=ci_statuses,
+                        head_branch=snapshot.head_ref or None,
+                        require_re=require_re,
+                        runs_grace_elapsed=grace_elapsed,
+                        ignored_check_run_ids=ignored_cancelled_ids,
+                    )
             checks = [j.as_check_row() for j in verdict.judgments]
         pending = [c for c in checks if c.bucket == "pending"]
         failing = [c for c in checks if c.bucket in {"fail", "cancel"}]
@@ -5099,12 +5193,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "Without this option, use branch-required checks (all reported checks when "
         "protection is absent or inaccessible)",
     )
-    # Cancellation control
+    # Cancellation control (#3008: opt-in only)
     p.add_argument(
         "--cancel-on",
-        default=",".join(sorted(CANCEL_ON_DEFAULTS)),
+        default=",".join(sorted(CANCEL_ON_DEFAULTS)) or "never",
         help="comma-separated subset of "
-        f"{sorted(CANCEL_ON_CHOICES)} (default: fail,review,closed; a timeout never cancels unless asked)",
+        f"{sorted(CANCEL_ON_CHOICES)} (default: never; cancellation is opt-in)",
+    )
+    p.add_argument(
+        "--cancel-on-failure",
+        action="store_true",
+        help="opt in to cancelling the failing run and older runs of its workflow on failure "
+        "(shortcut for --cancel-on=fail)",
     )
     p.add_argument(
         "--cancel-mode",
@@ -5171,9 +5271,11 @@ def _resolve_cancel_options(ns: argparse.Namespace) -> CancelOptions:
     elif "always" in parts:
         parts = CANCEL_ON_CHOICES - {"never", "always"}
         parts.add("always")
+    if not ns.no_cancel and getattr(ns, "cancel_on_failure", False):
+        parts.add("fail")
     return CancelOptions(
         on=parts,
-        mode="none" if ns.no_cancel else ns.cancel_mode,
+        mode="none" if (ns.no_cancel or not parts) else ns.cancel_mode,
         timeout=ns.cancel_timeout,
         require=ns.require_cancel,
         dry_run=ns.dry_run_cancel,

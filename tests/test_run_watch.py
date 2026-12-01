@@ -456,3 +456,148 @@ def test_a_red_run_reports_at_most_three_failed_jobs(monkeypatch, capsys) -> Non
     run = {"status": "completed", "conclusion": "failure", "jobs": jobs}
     assert run_watch.report_terminal(1, "o/r", False, run) == run_watch.EXIT_FAILED
     assert len(reported) == run_watch.MAX_FAILED_REPORTS
+
+
+def test_zero_step_cancelled_job_is_ignored_while_run_is_in_progress() -> None:
+    run = {
+        "status": "in_progress",
+        "jobs": [
+            {
+                "id": 1,
+                "name": "CI Pre / Cache janitor",
+                "status": "completed",
+                "conclusion": "cancelled",
+                "steps": [],
+            },
+            _job("Cache Budget", "in_progress"),
+        ],
+    }
+    assert run_watch.evaluate(run) == ("pending", [])
+
+
+def test_zero_step_cancelled_job_with_only_queued_steps_is_ignored() -> None:
+    run = {
+        "status": "in_progress",
+        "jobs": [
+            {
+                "id": 1,
+                "name": "CI Pre / Cache janitor",
+                "status": "completed",
+                "conclusion": "cancelled",
+                "steps": [
+                    {"name": "Checkout", "status": "queued", "conclusion": None, "started_at": None}
+                ],
+            },
+            _job("Cache Budget", "in_progress"),
+        ],
+    }
+    assert run_watch.evaluate(run) == ("pending", [])
+
+
+def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_completed(
+    monkeypatch, capsys
+) -> None:
+    in_progress_cancelled = {
+        "status": "in_progress",
+        "conclusion": "",
+        "attempt": 1,
+        "jobs": [
+            {
+                "id": 1,
+                "name": "build",
+                "status": "completed",
+                "conclusion": "cancelled",
+                "steps": [
+                    {
+                        "name": "Compile",
+                        "status": "completed",
+                        "conclusion": "cancelled",
+                        "started_at": "2026-11-29T10:00:01Z",
+                    }
+                ],
+            },
+            _job("slow-sibling", "in_progress"),
+        ],
+    }
+    completed_cancelled = {
+        "status": "completed",
+        "conclusion": "cancelled",
+        "attempt": 1,
+        "jobs": [
+            in_progress_cancelled["jobs"][0],
+            _job("slow-sibling", "completed", "success"),
+        ],
+    }
+    assert run_watch.evaluate(in_progress_cancelled)[0] == "failed"
+    assert run_watch.evaluate(in_progress_cancelled, wait_complete=True) == ("pending", [])
+    assert run_watch.evaluate(completed_cancelled, wait_complete=True)[0] == "failed"
+
+    for flag in ("--wait-complete", "--until-completed"):
+        samples = iter([in_progress_cancelled, in_progress_cancelled, completed_cancelled])
+        seen_polls: list[tuple[tuple, dict]] = []
+
+        def fake_fetch(*args, _samples=samples, _seen=seen_polls, **kwargs):
+            _seen.append((args, kwargs))
+            return next(_samples)
+
+        gh_calls: list[tuple] = []
+        monkeypatch.setattr(run_watch, "fetch", fake_fetch)
+        monkeypatch.setattr(
+            run_watch, "gh", lambda *a, _calls=gh_calls: _calls.append(a) or (0, "", "")
+        )
+        monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
+        assert run_watch.main(["123", "--repo", "o/r", flag]) == run_watch.EXIT_FAILED
+        assert len(seen_polls) == 3
+        assert all(kwargs.get("wait_complete") is True for _, kwargs in seen_polls)
+        assert not any(call[:2] == ("run", "cancel") for call in gh_calls)
+        capsys.readouterr()
+
+
+def test_wait_complete_fetch_waits_for_completed_status_before_reading_jobs(monkeypatch) -> None:
+    metadata_calls = []
+    api_calls = []
+
+    def fake_meta(*_args):
+        metadata_calls.append(True)
+        return {"status": "in_progress", "conclusion": "", "attempt": 1}
+
+    monkeypatch.setattr(run_watch, "run_metadata", fake_meta)
+    monkeypatch.setattr(
+        run_watch, "api_get", lambda *a: api_calls.append(a) or {"total_count": 0, "jobs": []}
+    )
+    result = run_watch.fetch(123, "o/r", wait_complete=True)
+    assert result is not None
+    assert result["status"] == "in_progress"
+    assert run_watch.evaluate(result, wait_complete=True) == ("pending", [])
+    assert api_calls == []
+
+
+def test_wait_complete_returns_ok_when_run_finishes_success_despite_zero_step_cancelled_job(
+    monkeypatch, capsys
+) -> None:
+    samples = iter(
+        [
+            {"status": "in_progress", "conclusion": "", "attempt": 1, "jobs": []},
+            {
+                "status": "completed",
+                "conclusion": "success",
+                "attempt": 1,
+                "jobs": [
+                    {
+                        "id": 1,
+                        "name": "CI Pre / Cache janitor",
+                        "status": "completed",
+                        "conclusion": "cancelled",
+                        "steps": [],
+                    },
+                    _job("Cache Budget", "completed", "success"),
+                ],
+            },
+        ]
+    )
+    monkeypatch.setattr(run_watch, "fetch", lambda *_a, **_k: next(samples))
+    monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
+    assert run_watch.main(["123", "--repo", "o/r", "--wait-complete"]) == run_watch.EXIT_OK
+    assert "GREEN" in capsys.readouterr().out
+
+

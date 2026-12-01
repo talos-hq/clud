@@ -418,7 +418,7 @@ pub(crate) mod gh_shim {
             && positionals(words).starts_with(&["pr", "checks"])
     }
 
-    fn watch(clud: &Path, words: &[&str], recorder: &Recorder) -> i32 {
+    pub(crate) fn pr_watch_argv(words: &[&str]) -> Result<Vec<OsString>, String> {
         let mut selector: Option<&str> = None;
         let mut repo: Option<&str> = None;
         let mut interval: Option<&str> = None;
@@ -433,14 +433,16 @@ pub(crate) mod gh_shim {
                 "--watch" => watch_seen = true,
                 // #2444: the watcher's default scope is already the
                 // branch-required checks, which is what `--required` asks for.
+                // #3008: `--fail-fast` in `gh pr checks` means stop watching on
+                // failure, never cancel CI runs.
                 "--fail-fast" | "--required" => {}
                 "--repo" | "-R" | "--interval" | "-i" => {
                     i += 1;
                     let Some(value) = words.get(i).copied() else {
-                        return invalid(word);
+                        return Err(word.to_string());
                     };
                     if value.is_empty() || value.starts_with('-') {
-                        return invalid(word);
+                        return Err(word.to_string());
                     }
                     if word == "--repo" || word == "-R" {
                         repo = Some(value)
@@ -454,14 +456,14 @@ pub(crate) mod gh_shim {
                     interval = Some(&word[11..])
                 }
                 _ if word.starts_with("-i") && word.len() > 2 => interval = Some(&word[2..]),
-                _ if word.starts_with('-') => return invalid(word),
+                _ if word.starts_with('-') => return Err(word.to_string()),
                 _ if selector.is_none() => selector = Some(word),
-                _ => return invalid(word),
+                _ => return Err(word.to_string()),
             }
             i += 1;
         }
         if command != ["pr", "checks"] || !watch_seen {
-            return invalid("ambiguous gh command");
+            return Err("ambiguous gh command".to_string());
         }
         let mut args: Vec<OsString> = ["tool", "run", "github/pr_merge_watch.py"]
             .map(OsString::from)
@@ -473,18 +475,23 @@ pub(crate) mod gh_shim {
         if let Some(value) = selector.filter(|value| !value.is_empty()) {
             args.push(value.into());
         }
-        // #1742: the upgrade is fail-fast only. The watcher's default also
-        // cancels on review activity and on close, which turned an open
-        // CodeRabbit thread into a cancelled matrix. On a failure the watcher
-        // cancels only the failing run and older runs of its workflow.
-        args.extend(["--cancel-on", "fail"].map(OsString::from));
+        // #3008: plain `gh pr checks --watch` only watches and never passes
+        // cancellation flags; cancelling CI runs is opt-in only on
+        // `pr_merge_watch.py` (`--cancel-on` / `--cancel-on-failure`).
         if let Some(value) = repo {
             args.extend([OsString::from("--repo"), value.into()]);
         }
         if let Some(value) = interval {
             args.extend([OsString::from("--interval"), value.into()]);
         }
-        exec(clud, &args, recorder)
+        Ok(args)
+    }
+
+    fn watch(clud: &Path, words: &[&str], recorder: &Recorder) -> i32 {
+        match pr_watch_argv(words) {
+            Ok(args) => exec(clud, &args, recorder),
+            Err(value) => invalid(&value),
+        }
     }
 
     fn invalid(value: &str) -> i32 {

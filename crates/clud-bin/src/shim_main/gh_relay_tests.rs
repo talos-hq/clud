@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use super::dispatch::GhRoute;
-use super::gh_shim::{plan, run_watch_argv};
+use super::gh_shim::{plan, pr_watch_argv, run_watch_argv};
 
 fn args(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
@@ -160,4 +160,70 @@ fn the_refusal_points_at_the_budget_safe_waiters() {
     assert!(message.contains("github/run_watch.py"), "{message}");
     assert!(message.contains("github/pr_merge_watch.py"), "{message}");
     assert!(message.contains("no run id"), "{message}");
+}
+
+fn pr_watch(words: &[&str]) -> Result<Vec<String>, String> {
+    pr_watch_argv(words).map(|argv| {
+        argv.into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect()
+    })
+}
+
+/// #3008: plain `gh pr checks <N> --watch` must only watch and never inject
+/// cancellation flags into `pr_merge_watch.py`.
+#[test]
+fn plain_pr_checks_watch_passes_no_cancel_flags() {
+    let plain = pr_watch(&[
+        "pr",
+        "checks",
+        "4369",
+        "--repo",
+        "forge-ci/soldr",
+        "--watch",
+    ])
+    .expect("plain pr checks --watch must upgrade");
+    assert_eq!(
+        plain,
+        vec![
+            "tool",
+            "run",
+            "github/pr_merge_watch.py",
+            "4369",
+            "--repo",
+            "forge-ci/soldr",
+        ]
+    );
+    assert!(!plain.iter().any(|arg| arg.contains("cancel")), "{plain:?}");
+
+    let with_flags = pr_watch(&[
+        "--repo",
+        "zackees/clud",
+        "pr",
+        "checks",
+        "123",
+        "--watch",
+        "--fail-fast",
+        "--required",
+        "-i",
+        "7",
+    ])
+    .expect("pr checks --watch with supported flags must upgrade");
+    assert_eq!(
+        with_flags,
+        vec![
+            "tool",
+            "run",
+            "github/pr_merge_watch.py",
+            "123",
+            "--repo",
+            "zackees/clud",
+            "--interval",
+            "7",
+        ]
+    );
+    assert!(
+        !with_flags.iter().any(|arg| arg.contains("cancel")),
+        "{with_flags:?}"
+    );
 }

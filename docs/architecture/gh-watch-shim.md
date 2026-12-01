@@ -19,13 +19,12 @@ names its own repo. The shim does no lookup of its own: a bare
 `gh pr view <branch>` in a fork resolves to the parent repository (#1741).
 The watcher runs through
 the pinned `CLUD_EXE tool run github/pr_merge_watch.py` path; without a
-valid `CLUD_EXE` the watch runs on the real executable unchanged. The
-upgrade is fail-fast only: it passes `--cancel-on fail`, so review activity
-or a closed PR ends the watch without cancelling anything, and a failure
-cancels only the failing run and older runs of its workflow, judged by the
-watcher's supersession rule (#1742). The failing run is spared while any of
-its jobs is still in progress, so sibling jobs keep their results
-(obs-rust/obs-studio#13). Unsupported
+valid `CLUD_EXE` the watch runs on the real executable unchanged. Plain
+`gh pr checks --watch` only watches and passes no cancellation flags (#3008);
+cancelling CI runs is opt-in only on `pr_merge_watch.py` (`--cancel-on` /
+`--cancel-on-failure`), and even when opted in, 0-step GitHub-cancelled jobs
+are ignored and the failing run is spared while any of its jobs is still in
+progress so sibling jobs keep their results (obs-rust/obs-studio#13). Unsupported
 flags fail explicitly so the shim cannot silently change a future CLI's
 output or wait contract.
 
