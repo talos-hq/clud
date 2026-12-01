@@ -24,6 +24,7 @@ watcher.fetch_required_check_names = lambda *_args: None if scenario == "no_chec
 watcher.emit_progress_report = lambda *_args, **_kwargs: None
 watcher.fetch_workflow_presence = lambda *_args: False
 watcher.fetch_head_commit_message = lambda *_args: "feat: shim"
+watcher.fetch_head_workflow_runs = lambda *_args: []
 watcher._build_failure_report = lambda check, *_args: watcher.FailureReport(
     check, None, "boom", "test failure"
 )

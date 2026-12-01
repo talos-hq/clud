@@ -86,6 +86,7 @@ def env(watcher, tmp_path, monkeypatch):
     monkeypatch.setattr(watcher, "fetch_workflow_presence", lambda *a: True)
     monkeypatch.setattr(watcher, "fetch_workflow_texts", lambda *a: None)
     monkeypatch.setattr(watcher, "fetch_head_commit_message", lambda *a: "feat: x")
+    monkeypatch.setattr(watcher, "fetch_head_workflow_runs", lambda *a: [])
     cancels: list[tuple] = []
     monkeypatch.setattr(
         watcher, "cancel_pr_runs", lambda *a, **k: cancels.append((a, k)) or 1
@@ -216,20 +217,29 @@ def test_checks_that_register_late_still_wait_then_go_green(watcher, env) -> Non
     assert run(watcher, env, no_checks_grace=60) == watcher.EXIT_GREEN
 
 
-def test_required_check_with_zero_runs_after_grace_is_never_reported(
+def test_required_check_with_zero_runs_after_grace_stays_pending(
     watcher, env, monkeypatch
 ) -> None:
+    # #3017: a missing required check with no finished head runs stays pending
+    # past the 60 s grace (self-hosted queues and `needs:` gates can register
+    # minutes after the push); only --timeout or deterministic reasons end it.
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *a: {"lint"})
     env["set_gates"](lambda n: gate(watcher, runs=[], check_runs=[]))
-    assert run(watcher, env, no_checks_grace=60) == watcher.EXIT_NEVER_REPORTED
-    assert env["clock"].now - 1000.0 >= 60
-    assert last(env, "never_reported")["checks"] == ["lint"]
+    assert run(watcher, env, timeout=200, no_checks_grace=60) == watcher.EXIT_TIMEOUT
+    assert env["clock"].now - 1000.0 >= 200
 
 
-def test_judge_reports_missing_required_when_run_grace_elapsed(watcher) -> None:
+def test_judge_keeps_missing_required_pending_until_runs_finish(watcher) -> None:
+    # #3017: runs_grace_elapsed alone no longer cuts off a missing required
+    # check; only finished head runs prove it will never report.
     verdict = watcher.judge_check_runs([], [], "aaa111", {"lint"}, runs_grace_elapsed=True)
-    assert verdict.state == "never_reported"
+    assert verdict.state == "pending"
     assert watcher.judge_check_runs([], [], "aaa111", {"lint"}).state == "pending"
+    done_run = {
+        "id": 1, "head_sha": "aaa111", "event": "pull_request",
+        "status": "completed", "conclusion": "success",
+    }
+    assert watcher.judge_check_runs([], [done_run], "aaa111", {"lint"}).state == "never_reported"
 
 
 # ---- mergeability ----
