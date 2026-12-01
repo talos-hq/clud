@@ -209,6 +209,7 @@ pub(super) fn launch_claimed_turn_with_client_env(
             "claimed API turn is no longer current".to_string(),
         ));
     }
+    let overlay = plan.overlay;
     let mut config = turn_process_config(
         plan.command,
         session.cwd.clone(),
@@ -256,6 +257,7 @@ pub(super) fn launch_claimed_turn_with_client_env(
     let wait_session = session_id.to_string();
     let wait_turn = turn.id;
     thread::spawn(move || {
+        let _overlay = overlay;
         let code = wait_process.wait(None).unwrap_or(1);
         let result = drain_handle.join().ok().flatten();
         let (state, reason) = match (code, backend, result) {

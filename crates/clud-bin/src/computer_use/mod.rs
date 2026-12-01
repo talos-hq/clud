@@ -30,6 +30,9 @@ pub const SERVER_NAME: &str = "cua";
 /// Claude Code permission rule allowing every tool of the server.
 pub const ALLOW_RULE: &str = "mcp__cua";
 
+/// Antigravity permission rule allowing every tool of the server.
+pub const ANTIGRAVITY_ALLOW_RULE: &str = "mcp(cua/*)";
+
 /// The `clud` argv that serves the driver over stdio.
 pub const MCP_ARGS: [&str; 2] = ["computer-use", "mcp"];
 
@@ -103,6 +106,17 @@ pub fn claude_mcp_config_arg(exe: &Path, mode: PermissionMode) -> String {
 /// including under `--safe`.
 pub fn claude_allowed_tools_arg() -> String {
     format!("--allowedTools={ALLOW_RULE}")
+}
+
+/// Antigravity `mcp_config.json` server entry for `cua`.
+pub fn antigravity_server_entry(exe: &Path, mode: PermissionMode) -> serde_json::Value {
+    serde_json::json!({
+        "command": exe.to_string_lossy(),
+        "args": MCP_ARGS,
+        "env": { session_env::MODE_ENV: mode.as_str() },
+        // First use provisions the pinned driver before the server answers.
+        "timeoutSeconds": 180,
+    })
 }
 
 /// Codex `-c` overrides registering the same server.

@@ -330,9 +330,6 @@ fn managed_antigravity_plan(
     record: &ApiSessionRecord,
     message: String,
 ) -> Result<ManagedTurnPlan, String> {
-    if record.resolved_settings.safe {
-        return Err("clud safe mode is unavailable with Antigravity".into());
-    }
     if record.needs_provider_identity() {
         return Err("provider identity is required to resume".into());
     }
@@ -355,12 +352,19 @@ fn managed_antigravity_plan(
     } else {
         executable
     };
+    let mcp_plan = crate::antigravity_cli::mcp::host_plan_for_daemon_turn(
+        &record.cwd,
+        record.resolved_settings.safe,
+    );
+    let overlay = crate::antigravity_cli::mcp::materialize_for_daemon_turn(&mcp_plan)?;
     let mut plan = antigravity_turn_plan(
         &executable,
         &record.cwd,
         record.resolved_settings.model.as_deref(),
         resume,
+        crate::antigravity_cli::PermissionMode::from_safe(record.resolved_settings.safe),
         message,
+        overlay,
     );
     plan.command.splice(1..1, test_arguments);
     Ok(plan)
@@ -404,14 +408,6 @@ pub(super) fn handle(
                 "expected typed backend and cwd",
             );
         };
-        if body.backend == ApiSessionBackend::Antigravity && body.safe {
-            return error(
-                request,
-                422,
-                "unsupported_policy",
-                "clud safe mode is unavailable with Antigravity",
-            );
-        }
         let board_parent = body.board_parent.clone();
         return match store.create(CreateApiSession {
             backend: body.backend,
@@ -686,14 +682,27 @@ mod tests {
     fn antigravity_turns_use_native_ndjson_and_resume_by_google_id() {
         let temp = TemporaryDirectory::new().unwrap();
         let mut session = record(&temp, ApiSessionBackend::Antigravity);
-        assert!(turn_plan(&session, "hello".into()).is_err());
-        session.resolved_settings.safe = false;
         session.resolved_settings.model = Some("gemini-model".into());
+        let safe_plan = turn_plan(&session, "hello".into()).unwrap();
+        assert_eq!(safe_plan.backend, ApiSessionBackend::Antigravity);
+        assert_eq!(
+            &safe_plan.command[1..],
+            [
+                "--model",
+                "gemini-model",
+                "--print",
+                "hello",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+        session.resolved_settings.safe = false;
         let plan = turn_plan(&session, "hello".into()).unwrap();
         assert_eq!(plan.backend, ApiSessionBackend::Antigravity);
         assert_eq!(
             &plan.command[1..],
             [
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-model",
                 "--print",

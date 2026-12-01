@@ -16,6 +16,11 @@ On the Claude backend, `command/builder.rs` adds two things to the launch:
 - `--append-system-prompt`, carrying `secrets_catalog::DIRECTIVE`, which names the
   routes and tells the agent to check before concluding that a key is missing.
 
+On the Antigravity backend (`clud --antigravity --allow-secrets`),
+`antigravity_cli/mcp.rs` registers the same `lokr` server (`clud secrets-mcp`),
+its directive, and the `clud-secret` skill inside the session-scoped
+`--add-dir` overlay.
+
 `clud secrets-mcp` runs the resolved `lokr mcp` executable with inherited stdio.
 The lokr server starts its own daemon. It rescans every 60
 seconds on a background thread, writes names and locations to

@@ -3047,7 +3047,13 @@ fn validate_top_level_unknown(token: &str, following: Option<&str>) -> Result<()
     let public_options: std::collections::HashSet<String> = command
         .get_arguments()
         .filter(|argument| !argument.is_hide_set())
-        .filter_map(|argument| argument.get_long().map(|name| format!("--{name}")))
+        .flat_map(|argument| {
+            argument
+                .get_long()
+                .into_iter()
+                .chain(argument.get_visible_aliases().into_iter().flatten())
+                .map(|name| format!("--{name}"))
+        })
         .collect();
     if all_options.contains(&canonical) {
         return Err(format!(

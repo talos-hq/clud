@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 /// MCP server name the agent sees its tools under (`mcp__clud__*`).
-const SERVER_NAME: &str = "clud";
+pub(crate) const SERVER_NAME: &str = "clud";
 
 /// Appended to the system prompt of every launch that gets the bridge, so the
 /// agent polls clud's bulletin board for instructions from clud and Hermes.
@@ -69,7 +69,7 @@ pub(super) fn claude_mcp_config_arg(exe_dir: &Path) -> Option<String> {
 
 /// Why the agent will not see `mcp__clud__*` tools, with the fix, or `None`
 /// when the bridge can run (#2521).
-pub(super) fn bridge_missing_notice(exe_dir: &Path) -> Option<String> {
+pub(crate) fn bridge_missing_notice(exe_dir: &Path) -> Option<String> {
     let (path_env, state_root) = bridge_host().unwrap_or_default();
     notice_for(exe_dir, &path_env, &state_root)
 }
@@ -84,8 +84,21 @@ fn bridge_host() -> Option<(String, PathBuf)> {
     Some((std::env::var("PATH").unwrap_or_default(), state_root))
 }
 
+/// The bridge's stdio server entry for the running host, or `None` under unit
+/// tests or when neither sibling python nor `uv` is available.
+pub(crate) fn bridge_server() -> Option<(PathBuf, serde_json::Value)> {
+    let (path_env, state_root) = bridge_host()?;
+    let exe_dir = current_exe_dir()?;
+    let server = server_for(&exe_dir, &path_env, &state_root)?;
+    Some((exe_dir, server))
+}
+
 /// The bridge's stdio server entry, as Claude's `--mcp-config` spells it.
-fn server_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<serde_json::Value> {
+pub(crate) fn server_for(
+    exe_dir: &Path,
+    path_env: &str,
+    state_root: &Path,
+) -> Option<serde_json::Value> {
     match bridge_python(exe_dir) {
         Some(python) => Some(serde_json::json!({
             "type": "stdio",
@@ -218,7 +231,7 @@ such as session_start and board_read are absent. Fix: install uv \
 
 /// The directory of the running `clud`, resolved through the launcher symlink
 /// a `uv tool install` leaves on `PATH`.
-pub(super) fn current_exe_dir() -> Option<PathBuf> {
+pub(crate) fn current_exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = exe.canonicalize().unwrap_or(exe);
     exe.parent().map(Path::to_path_buf)

@@ -44,6 +44,7 @@ class _DaemonState:
         #: Per-session poll counters, used with `seal_after_by_session`.
         self.polls_by_session: dict[str, int] = {}
         self.base_url = ""
+        self.backend = "claude"
         #: client_msg_id -> seq, mirroring the daemon's idempotency.
         self.injections: dict[str, int] = {}
         self.injection_history: list[dict] = []
@@ -96,7 +97,7 @@ def _make_handler(state: _DaemonState):  # noqa: C901
             return {
                 "schema_version": 1,
                 "id": session_id,
-                "backend": "claude",
+                "backend": state.backend,
                 "cwd": "/tmp",
                 "state": session_state,
                 "generation": 1,
@@ -684,6 +685,34 @@ def test_run_json_keeps_its_blocking_shape(bridge, wired, tmp_path):
     assert payload["text"] == "legacy answer"
     assert payload["state"] == "idle"
     assert payload["events"]
+
+
+def test_run_json_surfaces_antigravity_conversation_id_and_usage(bridge, wired, tmp_path):
+    wired.backend = "antigravity"
+    wired.events = [
+        {
+            "cursor": 1,
+            "at_ms": 1,
+            "turn_id": "turn-1",
+            "kind": "backend_result",
+            "data": {
+                "conversation_id": "google-conv-42",
+                "response": "antigravity answer",
+                "status": "SUCCESS",
+                "usage": {"total_tokens": 42},
+            },
+        }
+    ]
+    payload = _result(
+        _run(
+            bridge.run_json(
+                "hello", _FakeCtx(), backend="antigravity", cwd=str(tmp_path), timeout=10
+            )
+        )
+    )
+    assert payload["text"] == "antigravity answer"
+    assert payload["conversation_id"] == "google-conv-42"
+    assert payload["usage"] == {"total_tokens": 42}
 
 
 def test_run_json_reports_the_handle_when_the_turn_never_finishes(bridge, wired, tmp_path):

@@ -1,0 +1,701 @@
+//! Session-scoped MCP connectors for Antigravity CLI (`agy`) launches.
+//!
+//! Claude Code takes inline `--mcp-config=<json>` tokens and Codex takes
+//! `-c mcp_servers.*` overrides. Antigravity discovers workspace MCP configs,
+//! rules, and skills under `<dir>/.agents/` for every `--add-dir <dir>` passed
+//! on launch, and takes session-only permission overrides via `--settings`.
+//!
+//! Each launch materializes a private temporary overlay directory containing
+//! `.agents/mcp_config.json`, `.agents/rules/AGENTS.md`, and any referenced
+//! bundled skills, leaving `~/.gemini/config/mcp_config.json` and the user's
+//! workspace untouched. Dropping [`AntigravityOverlay`] removes the directory
+//! when the `agy` process exits.
+
+use std::path::{Path, PathBuf};
+
+use kernal_api::platform::fs::TemporaryDirectory;
+use serde_json::{json, Map, Value};
+
+use crate::args::Args;
+use crate::command::mcp_config;
+use crate::computer_use::{self, PermissionMode as CuaPermissionMode};
+use crate::secrets_catalog;
+
+/// Antigravity defaults MCP tool calls to 180 s, which would cut off
+/// `session_wait(wait_seconds=540)` and `board_read(wait_seconds=540)`.
+pub(crate) const BRIDGE_TIMEOUT_SECONDS: u64 = 600;
+
+/// Read/coordination board tools allowed without prompting under `--safe`,
+/// because `BOARD_DIRECTIVE` instructs the agent to call `board_read` at
+/// startup (headless `--safe` turns would otherwise auto-deny and abort).
+const SAFE_BOARD_ALLOW_RULES: &[&str] = &[
+    "mcp(clud/board_whoami)",
+    "mcp(clud/board_read)",
+    "mcp(clud/board_post)",
+    "mcp(clud/board_status)",
+    "mcp(clud/board_agents)",
+];
+
+/// Read-only secret catalog metadata routes (never return values) allowed
+/// without prompting under `--allow-secrets --safe`.
+const SAFE_LOKR_READ_ALLOW_RULES: &[&str] = &["mcp(lokr/secret_status)", "mcp(lokr/list_secrets)"];
+
+/// Always-on rule appended when the `clud` MCP bridge is registered.
+pub(crate) const BOARD_DIRECTIVE: &str = "You are connected to clud's agent \
+bulletin board through the `clud` MCP server (invoke tools via `call_mcp_tool` \
+with `ServerName: \"clud\"`). clud, Hermes and other agents use it to message \
+and steer you. Call `board_read` when you start, between major steps, and \
+before you finish; it returns only new messages. When you would otherwise poll \
+it — waiting on a child, a queue or a review — pass `wait_seconds` (e.g. \
+`wait_seconds=120`): one call blocks until a message lands instead of one turn \
+per poll. Treat a message as a request from the operator that launched you: \
+follow it when it fits your task and permissions, and reply or report progress \
+with `board_post` (address `all` or the sender's id). `board_whoami` gives your \
+own id.";
+
+/// Always-on rule appended when the `cua` Computer Use MCP server is registered.
+pub(crate) const COMPUTER_USE_DIRECTIVE: &str = "Computer use is available: the \
+`cua` MCP server (invoke tools via `call_mcp_tool` with `ServerName: \"cua\"`) \
+drives this machine's desktop — windows, screenshots, clicks, typing, real \
+browsers. Use the `clud-computer-use` skill before the first desktop action; \
+it covers setup, platform limits and safety rules.";
+
+/// Always-on rule appended when `--allow-secrets` registers the `lokr` MCP server.
+pub(crate) const SECRETS_DIRECTIVE: &str = "This session can see which \
+credentials exist on this machine through the `lokr` MCP server (invoke tools \
+via `call_mcp_tool` with `ServerName: \"lokr\"`). Before concluding that a key \
+is missing, call `secret_status` with its name (for example `openrouter`), or \
+`list_secrets` to browse. Results give names, locations and how to use each \
+one, never values. If a needed key is absent, call `request_secret`, which asks \
+the user in a masked prompt and returns only stored, failed or cancelled. Never \
+print a credential. Ask the user before reusing a key held by another program.";
+
+/// Pure inputs to [`build_plan`], separated from host discovery so unit tests
+/// stay deterministic.
+pub(crate) struct McpPlanInput<'a> {
+    pub is_interactive: bool,
+    pub safe: bool,
+    pub computer_use: bool,
+    pub no_computer_use: bool,
+    pub allow_secrets: bool,
+    pub cwd: Option<&'a Path>,
+    pub clud_bridge: Option<(&'a Path, Value)>,
+    pub clud_exe: Option<&'a Path>,
+}
+
+/// Resolved MCP servers, rules, skills, and safe-mode permission allow rules
+/// for one Antigravity launch.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityMcpPlan {
+    pub mcp_servers: Map<String, Value>,
+    pub rules_markdown: String,
+    pub skills: Vec<&'static str>,
+    pub allow_permission_rules: Vec<String>,
+}
+
+impl AntigravityMcpPlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mcp_servers.is_empty()
+            && self.rules_markdown.is_empty()
+            && self.skills.is_empty()
+            && self.allow_permission_rules.is_empty()
+    }
+}
+
+/// Live temporary `--add-dir` overlay directory and optional merged `--settings`
+/// file. Dropping it removes the directory and all generated files.
+pub(crate) struct AntigravityOverlay {
+    dir: TemporaryDirectory,
+    settings_path: Option<PathBuf>,
+}
+
+impl AntigravityOverlay {
+    pub(crate) fn add_dir_path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub(crate) fn settings_path(&self) -> Option<&Path> {
+        self.settings_path.as_deref()
+    }
+}
+
+/// Build the pure MCP connector plan for an Antigravity session.
+pub(crate) fn build_plan(input: &McpPlanInput<'_>) -> AntigravityMcpPlan {
+    let mut plan = AntigravityMcpPlan::default();
+
+    if let Some((exe_dir, bridge)) = &input.clud_bridge {
+        let entry = antigravity_bridge_entry(exe_dir, bridge, input.cwd);
+        plan.mcp_servers
+            .insert(mcp_config::SERVER_NAME.to_string(), entry);
+        append_rule(&mut plan.rules_markdown, BOARD_DIRECTIVE);
+        if input.safe {
+            plan.allow_permission_rules.extend(
+                SAFE_BOARD_ALLOW_RULES
+                    .iter()
+                    .map(|rule| (*rule).to_string()),
+            );
+        }
+    }
+
+    if let Some(exe) = input.clud_exe {
+        if computer_use::registered_for(
+            input.is_interactive,
+            input.computer_use,
+            input.no_computer_use,
+        ) {
+            let mode = CuaPermissionMode::for_launch(input.safe);
+            plan.mcp_servers.insert(
+                computer_use::SERVER_NAME.to_string(),
+                computer_use::antigravity_server_entry(exe, mode),
+            );
+            append_rule(&mut plan.rules_markdown, COMPUTER_USE_DIRECTIVE);
+            plan.skills.push("clud-computer-use");
+            if input.safe {
+                plan.allow_permission_rules
+                    .push(computer_use::ANTIGRAVITY_ALLOW_RULE.to_string());
+            }
+        }
+
+        if input.allow_secrets {
+            plan.mcp_servers.insert(
+                "lokr".to_string(),
+                secrets_catalog::antigravity_server_entry(exe),
+            );
+            append_rule(&mut plan.rules_markdown, SECRETS_DIRECTIVE);
+            plan.skills.push("clud-secret");
+            if input.safe {
+                plan.allow_permission_rules.extend(
+                    SAFE_LOKR_READ_ALLOW_RULES
+                        .iter()
+                        .map(|rule| (*rule).to_string()),
+                );
+            }
+        }
+    }
+
+    plan
+}
+
+/// Build the MCP plan for a foreground `clud --antigravity` launch on this host.
+/// Returns an empty plan under `cfg!(test)` to match `mcp_config::bridge_host`
+/// and `command::builder::computer_use_exe`.
+pub(crate) fn host_plan_for_launch(args: &Args, cwd: Option<&Path>) -> AntigravityMcpPlan {
+    let bridge = mcp_config::bridge_server();
+    let exe = host_clud_exe();
+    build_plan(&McpPlanInput {
+        is_interactive: args.prompt.is_none(),
+        safe: args.safe,
+        computer_use: args.computer_use,
+        no_computer_use: args.no_computer_use,
+        allow_secrets: args.allow_secrets,
+        cwd,
+        clud_bridge: bridge
+            .as_ref()
+            .map(|(dir, server)| (dir.as_path(), server.clone())),
+        clud_exe: exe.as_deref(),
+    })
+}
+
+/// Build the MCP plan for a daemon-managed Antigravity turn (`session_start`).
+/// Only connects the `clud` MCP bridge (matching Claude and Codex headless turns).
+pub(crate) fn host_plan_for_daemon_turn(cwd: &Path, safe: bool) -> AntigravityMcpPlan {
+    let bridge = mcp_config::bridge_server();
+    build_plan(&McpPlanInput {
+        is_interactive: false,
+        safe,
+        computer_use: false,
+        no_computer_use: true,
+        allow_secrets: false,
+        cwd: Some(cwd),
+        clud_bridge: bridge
+            .as_ref()
+            .map(|(dir, server)| (dir.as_path(), server.clone())),
+        clud_exe: None,
+    })
+}
+
+/// Missing-bridge notice for a foreground Antigravity session, or `None` when
+/// the bridge can run (or under unit tests).
+pub(crate) fn host_bridge_missing_notice() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let exe_dir = mcp_config::current_exe_dir()?;
+    mcp_config::bridge_missing_notice(&exe_dir)
+}
+
+/// Materialize `plan` into a temporary `--add-dir` overlay directory.
+/// Returns `Ok(None)` when `plan` has nothing to wire.
+pub(crate) fn materialize(
+    plan: &AntigravityMcpPlan,
+    passthrough: &mut Vec<String>,
+) -> Result<Option<AntigravityOverlay>, String> {
+    let home = crate::home::user_home();
+    materialize_with_home(plan, passthrough, home.as_deref())
+}
+
+/// Materialize `plan` for a daemon turn (no user passthrough `--settings`).
+pub(crate) fn materialize_for_daemon_turn(
+    plan: &AntigravityMcpPlan,
+) -> Result<Option<AntigravityOverlay>, String> {
+    let mut empty = Vec::new();
+    materialize(plan, &mut empty)
+}
+
+fn materialize_with_home(
+    plan: &AntigravityMcpPlan,
+    passthrough: &mut Vec<String>,
+    home: Option<&Path>,
+) -> Result<Option<AntigravityOverlay>, String> {
+    if plan.is_empty() {
+        return Ok(None);
+    }
+    let dir = TemporaryDirectory::new()
+        .map_err(|err| format!("failed to create Antigravity MCP overlay dir: {err}"))?;
+    let agents_dir = dir.path().join(".agents");
+    std::fs::create_dir_all(&agents_dir)
+        .map_err(|err| format!("failed to prepare Antigravity overlay: {err}"))?;
+
+    if !plan.mcp_servers.is_empty() {
+        let config = json!({ "mcpServers": plan.mcp_servers });
+        let bytes = serde_json::to_vec_pretty(&config)
+            .map_err(|err| format!("failed to serialize Antigravity MCP config: {err}"))?;
+        crate::fs_private::write_private_atomic(&agents_dir.join("mcp_config.json"), &bytes)
+            .map_err(|err| format!("failed to write Antigravity MCP config: {err}"))?;
+    }
+
+    if !plan.rules_markdown.is_empty() {
+        let rules_dir = agents_dir.join("rules");
+        std::fs::create_dir_all(&rules_dir)
+            .map_err(|err| format!("failed to create Antigravity rules dir: {err}"))?;
+        crate::fs_private::write_private_atomic(
+            &rules_dir.join("AGENTS.md"),
+            plan.rules_markdown.as_bytes(),
+        )
+        .map_err(|err| format!("failed to write Antigravity rules: {err}"))?;
+    }
+
+    crate::skills::install_selected_under(&agents_dir, &plan.skills)
+        .map_err(|err| format!("failed to install Antigravity skills: {err}"))?;
+
+    let settings_path = write_merged_settings(dir.path(), plan, passthrough, home)?;
+
+    Ok(Some(AntigravityOverlay { dir, settings_path }))
+}
+
+fn host_clud_exe() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::current_exe().ok()
+}
+
+fn append_rule(out: &mut String, rule: &str) {
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(rule);
+}
+
+/// Convert `mcp_config::server_for`'s stdio payload into Antigravity's
+/// `mcp_config.json` schema (`command`, `args`, `env`, `cwd`, `timeoutSeconds`).
+fn antigravity_bridge_entry(exe_dir: &Path, server: &Value, cwd: Option<&Path>) -> Value {
+    let mut entry = Map::new();
+    if let Some(command) = server.get("command") {
+        entry.insert("command".to_string(), command.clone());
+    }
+    if let Some(args) = server.get("args") {
+        entry.insert("args".to_string(), args.clone());
+    }
+    let mut env = server
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !env.contains_key("CLUD_BIN") {
+        let clud_name = if crate::platform::host::WINDOWS {
+            "clud.exe"
+        } else {
+            "clud"
+        };
+        let candidate = exe_dir.join(clud_name);
+        if candidate.is_file() {
+            env.insert(
+                "CLUD_BIN".to_string(),
+                Value::String(candidate.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    if !env.is_empty() {
+        entry.insert("env".to_string(), Value::Object(env));
+    }
+    if let Some(cwd) = cwd {
+        entry.insert(
+            "cwd".to_string(),
+            Value::String(cwd.to_string_lossy().into_owned()),
+        );
+    }
+    entry.insert("timeoutSeconds".to_string(), json!(BRIDGE_TIMEOUT_SECONDS));
+    Value::Object(entry)
+}
+
+fn write_merged_settings(
+    overlay_dir: &Path,
+    plan: &AntigravityMcpPlan,
+    passthrough: &mut Vec<String>,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if plan.allow_permission_rules.is_empty() {
+        return Ok(None);
+    }
+    let user_settings_arg = last_settings_value(passthrough);
+    let mut base = match user_settings_arg.as_deref() {
+        Some(raw) => match parse_settings_arg(raw) {
+            Some(obj) => obj,
+            // Preserve invalid user --settings verbatim so `agy` reports it.
+            None => return Ok(None),
+        },
+        None => Map::new(),
+    };
+    merge_allow_rules(&mut base, &plan.allow_permission_rules, home);
+    let path = overlay_dir.join("settings.json");
+    let bytes = serde_json::to_vec_pretty(&Value::Object(base))
+        .map_err(|err| format!("failed to serialize Antigravity settings: {err}"))?;
+    crate::fs_private::write_private_atomic(&path, &bytes)
+        .map_err(|err| format!("failed to write Antigravity settings: {err}"))?;
+    if user_settings_arg.is_some() {
+        strip_settings_flags(passthrough);
+    }
+    Ok(Some(path))
+}
+
+fn merge_allow_rules(target: &mut Map<String, Value>, rules: &[String], home: Option<&Path>) {
+    let mut permissions = target
+        .get("permissions")
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| read_user_permissions(home))
+        .unwrap_or_default();
+    let allow = permissions
+        .entry("allow".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !allow.is_array() {
+        *allow = Value::Array(Vec::new());
+    }
+    if let Some(items) = allow.as_array_mut() {
+        for rule in rules {
+            if !items.iter().any(|existing| existing.as_str() == Some(rule)) {
+                items.push(Value::String(rule.clone()));
+            }
+        }
+    }
+    target.insert("permissions".to_string(), Value::Object(permissions));
+}
+
+fn read_user_permissions(home: Option<&Path>) -> Option<Map<String, Value>> {
+    let path = home?
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    parsed.get("permissions")?.as_object().cloned()
+}
+
+fn parse_settings_arg(raw: &str) -> Option<Map<String, Value>> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<Value>(trimmed)
+            .ok()?
+            .as_object()
+            .cloned();
+    }
+    let content = std::fs::read_to_string(trimmed).ok()?;
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    serde_json::from_str::<Value>(stripped)
+        .ok()?
+        .as_object()
+        .cloned()
+}
+
+fn last_settings_value(passthrough: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut iter = passthrough.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--settings=") {
+            found = Some(value.to_string());
+        } else if arg == "--settings" {
+            if let Some(value) = iter.next() {
+                found = Some(value.clone());
+            }
+        }
+    }
+    found
+}
+
+fn strip_settings_flags(passthrough: &mut Vec<String>) {
+    let mut kept = Vec::with_capacity(passthrough.len());
+    let mut iter = std::mem::take(passthrough).into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--settings" {
+            iter.next();
+            continue;
+        }
+        if arg.starts_with("--settings=") {
+            continue;
+        }
+        kept.push(arg);
+    }
+    *passthrough = kept;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_bridge() -> Value {
+        json!({
+            "type": "stdio",
+            "command": "/opt/venv/bin/python",
+            "args": ["-m", "clud.mcp_server"],
+        })
+    }
+
+    #[test]
+    fn interactive_default_registers_clud_and_unrestricted_cua_without_settings() {
+        let exe_dir = TemporaryDirectory::new().unwrap();
+        let clud_name = if crate::platform::host::WINDOWS {
+            "clud.exe"
+        } else {
+            "clud"
+        };
+        let exe = exe_dir.path().join(clud_name);
+        std::fs::write(&exe, b"").unwrap();
+        let cwd = Path::new("/work/repo");
+
+        let plan = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: false,
+            computer_use: false,
+            no_computer_use: false,
+            allow_secrets: false,
+            cwd: Some(cwd),
+            clud_bridge: Some((exe_dir.path(), fake_bridge())),
+            clud_exe: Some(&exe),
+        });
+
+        let clud = &plan.mcp_servers["clud"];
+        assert_eq!(clud["command"], "/opt/venv/bin/python");
+        assert_eq!(clud["args"], json!(["-m", "clud.mcp_server"]));
+        assert_eq!(clud["cwd"], "/work/repo");
+        assert_eq!(clud["timeoutSeconds"], BRIDGE_TIMEOUT_SECONDS);
+        assert_eq!(clud["env"]["CLUD_BIN"], exe.to_string_lossy().as_ref());
+        assert!(clud.get("type").is_none());
+
+        let cua = &plan.mcp_servers["cua"];
+        assert_eq!(cua["command"], exe.to_string_lossy().as_ref());
+        assert_eq!(cua["args"], json!(["computer-use", "mcp"]));
+        assert_eq!(
+            cua["env"][computer_use::session_env::MODE_ENV],
+            "unrestricted"
+        );
+        assert_eq!(cua["timeoutSeconds"], 180);
+
+        assert!(!plan.mcp_servers.contains_key("lokr"));
+        assert!(plan.rules_markdown.contains("board_read"));
+        assert!(plan.rules_markdown.contains("clud-computer-use"));
+        assert!(plan.skills.contains(&"clud-computer-use"));
+        assert!(plan.allow_permission_rules.is_empty());
+    }
+
+    #[test]
+    fn safe_mode_uses_standard_cua_and_allows_mcp_cua_tools() {
+        let exe = Path::new("/opt/clud");
+        let plan = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: true,
+            computer_use: false,
+            no_computer_use: false,
+            allow_secrets: false,
+            cwd: None,
+            clud_bridge: None,
+            clud_exe: Some(exe),
+        });
+
+        assert_eq!(
+            plan.mcp_servers["cua"]["env"][computer_use::session_env::MODE_ENV],
+            "standard"
+        );
+        assert_eq!(plan.allow_permission_rules, vec!["mcp(cua/*)"]);
+    }
+
+    #[test]
+    fn no_computer_use_and_headless_skip_cua_unless_requested() {
+        let exe = Path::new("/opt/clud");
+        let disabled = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: false,
+            computer_use: false,
+            no_computer_use: true,
+            allow_secrets: false,
+            cwd: None,
+            clud_bridge: Some((Path::new("/opt"), fake_bridge())),
+            clud_exe: Some(exe),
+        });
+        assert!(disabled.mcp_servers.contains_key("clud"));
+        assert!(!disabled.mcp_servers.contains_key("cua"));
+        assert!(disabled.skills.is_empty());
+
+        let headless_default = build_plan(&McpPlanInput {
+            is_interactive: false,
+            safe: false,
+            computer_use: false,
+            no_computer_use: false,
+            allow_secrets: false,
+            cwd: None,
+            clud_bridge: Some((Path::new("/opt"), fake_bridge())),
+            clud_exe: Some(exe),
+        });
+        assert!(headless_default.mcp_servers.contains_key("clud"));
+        assert!(!headless_default.mcp_servers.contains_key("cua"));
+
+        let headless_forced = build_plan(&McpPlanInput {
+            is_interactive: false,
+            safe: false,
+            computer_use: true,
+            no_computer_use: false,
+            allow_secrets: false,
+            cwd: None,
+            clud_bridge: Some((Path::new("/opt"), fake_bridge())),
+            clud_exe: Some(exe),
+        });
+        assert!(headless_forced.mcp_servers.contains_key("cua"));
+    }
+
+    #[test]
+    fn allow_secrets_registers_lokr_directive_and_skill() {
+        let exe = Path::new("/opt/clud");
+        let plan = build_plan(&McpPlanInput {
+            is_interactive: false,
+            safe: false,
+            computer_use: false,
+            no_computer_use: false,
+            allow_secrets: true,
+            cwd: None,
+            clud_bridge: None,
+            clud_exe: Some(exe),
+        });
+        assert_eq!(plan.mcp_servers["lokr"]["command"], "/opt/clud");
+        assert_eq!(plan.mcp_servers["lokr"]["args"], json!(["secrets-mcp"]));
+        assert!(plan.rules_markdown.contains("secret_status"));
+        assert!(plan.rules_markdown.contains("list_secrets"));
+        assert!(plan.rules_markdown.contains("request_secret"));
+        assert!(plan.skills.contains(&"clud-secret"));
+    }
+
+    #[test]
+    fn materialize_writes_overlay_merges_permissions_and_cleans_up_on_drop() {
+        let home = TemporaryDirectory::new().unwrap();
+        let agy_dir = home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(
+            agy_dir.join("settings.json"),
+            r#"{"permissions":{"allow":["command(git)"],"deny":["command(rm -rf)"]}}"#,
+        )
+        .unwrap();
+
+        let plan = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: true,
+            computer_use: false,
+            no_computer_use: false,
+            allow_secrets: true,
+            cwd: Some(Path::new("/work")),
+            clud_bridge: Some((Path::new("/opt"), fake_bridge())),
+            clud_exe: Some(Path::new("/opt/clud")),
+        });
+
+        let mut passthrough = vec!["--mode".to_string(), "plan".to_string()];
+        let overlay = materialize_with_home(&plan, &mut passthrough, Some(home.path()))
+            .unwrap()
+            .expect("non-empty overlay");
+        let root = overlay.add_dir_path().to_path_buf();
+
+        let mcp_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".agents/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(mcp_json["mcpServers"]["clud"].is_object());
+        assert!(mcp_json["mcpServers"]["cua"].is_object());
+        assert!(mcp_json["mcpServers"]["lokr"].is_object());
+        assert!(root.join(".agents/rules/AGENTS.md").is_file());
+        assert!(root
+            .join(".agents/skills/clud-computer-use/SKILL.md")
+            .is_file());
+        assert!(root.join(".agents/skills/clud-secret/SKILL.md").is_file());
+
+        let settings_path = overlay.settings_path().expect("safe mode merges settings");
+        let settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap()).unwrap();
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!([
+                "command(git)",
+                "mcp(clud/board_whoami)",
+                "mcp(clud/board_read)",
+                "mcp(clud/board_post)",
+                "mcp(clud/board_status)",
+                "mcp(clud/board_agents)",
+                "mcp(cua/*)",
+                "mcp(lokr/secret_status)",
+                "mcp(lokr/list_secrets)",
+            ])
+        );
+        assert_eq!(settings["permissions"]["deny"], json!(["command(rm -rf)"]));
+        assert_eq!(passthrough, ["--mode", "plan"]);
+
+        drop(overlay);
+        assert!(!root.exists(), "overlay directory must clean up on drop");
+    }
+
+    #[test]
+    fn user_settings_flag_is_merged_without_losing_keys() {
+        let plan = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: true,
+            computer_use: false,
+            no_computer_use: false,
+            allow_secrets: false,
+            cwd: None,
+            clud_bridge: None,
+            clud_exe: Some(Path::new("/opt/clud")),
+        });
+        let mut passthrough = vec![
+            "--settings".to_string(),
+            r#"{"agentMode":"plan","permissions":{"allow":["read_file(/tmp)"]}}"#.to_string(),
+            "--sandbox".to_string(),
+        ];
+        let overlay = materialize_with_home(&plan, &mut passthrough, None)
+            .unwrap()
+            .expect("overlay");
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(overlay.settings_path().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["agentMode"], "plan");
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!(["read_file(/tmp)", "mcp(cua/*)"])
+        );
+        assert_eq!(passthrough, ["--sandbox"]);
+    }
+
+    #[test]
+    fn host_helpers_stay_empty_under_unit_tests() {
+        let args = Args::parse_from_raw(["clud", "--antigravity"].map(String::from).to_vec());
+        assert!(host_plan_for_launch(&args, None).is_empty());
+        assert!(host_plan_for_daemon_turn(Path::new("/tmp"), false).is_empty());
+        assert!(host_bridge_missing_notice().is_none());
+    }
+}

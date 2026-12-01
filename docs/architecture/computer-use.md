@@ -33,6 +33,8 @@ directive.
 | the same route, headless one-shot (`clud -p`) | only with `--computer-use` |
 | Gateway providers (OpenRouter, Kimi, unified), Codex/DeepSeek on the Claude harness | only with `--computer-use` |
 | Codex harness | only with `--computer-use` (`-c mcp_servers.cua.*`, `default_tools_approval_mode="approve"`, `startup_timeout_sec=180`) |
+| Antigravity harness (`clud --antigravity`), interactive | yes, by default (via temporary `--add-dir` `.agents/mcp_config.json`, `timeoutSeconds: 180`; `--safe` merges `mcp(cua/*)` into `--settings`) |
+| Antigravity harness, headless one-shot (`-p`) | only with `--computer-use` |
 | any launch with `--no-computer-use` | no |
 
 When Codex registers the server, Clud adds the skill directive to

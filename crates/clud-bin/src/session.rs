@@ -809,8 +809,34 @@ where
             normalize_bare_lf,
             toasts: None,
             keyboard_enhancement_tracker: None,
+            paste: PasteInputOptions::default(),
         },
     )
+}
+
+/// Clipboard-image and dropped-path encoding for the PTY pump.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PasteInputOptions {
+    /// How a saved clipboard image path is encoded on Ctrl+V.
+    pub clipboard_format: crate::paste_image::ClipboardPasteFormat,
+    /// Also expand Kitty CSI-u Ctrl+V press/repeat sequences (e.g.
+    /// `\x1b[118;5u`) when the child enables Kitty `DISAMBIGUATE_ESCAPE_CODES`
+    /// (such as Antigravity CLI `agy`).
+    pub expand_kitty_ctrl_v: bool,
+    /// Double-quote normalized dropped paths containing whitespace inside
+    /// bracketed paste so TUIs that split paste on whitespace attach them.
+    pub quote_spaced_dropped_paths: bool,
+}
+
+impl PasteInputOptions {
+    /// Interactive paste configuration for Antigravity CLI (`agy`).
+    pub const fn antigravity() -> Self {
+        Self {
+            clipboard_format: crate::paste_image::ClipboardPasteFormat::BracketedPath,
+            expand_kitty_ctrl_v: true,
+            quote_spaced_dropped_paths: true,
+        }
+    }
 }
 
 /// Optional pump features, grouped so the entry-point signature stops growing
@@ -827,6 +853,8 @@ pub struct PumpExtras {
     /// protocol frames and terminal modes (#1221, #1704). None outside an
     /// interactive guarded session.
     pub keyboard_enhancement_tracker: Option<Arc<KeyboardEnhancementTracker>>,
+    /// Clipboard-image and dropped-path paste encoding.
+    pub paste: PasteInputOptions,
 }
 
 /// Production pump entry with every optional feature.
@@ -858,6 +886,7 @@ where
             normalize_bare_lf: extras.normalize_bare_lf,
             toasts: extras.toasts,
             keyboard_enhancement_tracker: extras.keyboard_enhancement_tracker,
+            paste: extras.paste,
         },
     )
 }
@@ -1003,6 +1032,7 @@ struct PumpOptions {
     /// module for why the filter must never run for other TUIs.
     normalize_bare_lf: bool,
     keyboard_enhancement_tracker: Option<Arc<KeyboardEnhancementTracker>>,
+    paste: PasteInputOptions,
 }
 
 /// Idle cadence of the pump's main loop (#691).
@@ -1136,23 +1166,46 @@ fn extra_chunk_for_pipeline(chunk: &[u8], normalize_console_stdin: bool) -> Vec<
 }
 
 /// The pure byte transform every user-input chunk goes through before it
-/// reaches the PTY: bracketed-paste normalization, then the toast mouse
-/// filter (#1189) when a toast is armed.
-///
-/// Drag-drop chunks (`dnd::injectors::join_paths_for_injection`) are plain
-/// newline-joined paths with no bracketed-paste markers, so the paste step
-/// passes them through byte-for-byte, as does the mouse filter (no ESC).
+/// reaches the PTY: bracketed-paste normalization, optional Ctrl+V clipboard
+/// image expansion (after `EscapeSequenceGate` has reassembled any split
+/// Kitty CSI-u sequence), then the toast mouse filter (#1189) when armed.
+#[cfg(test)]
 fn filter_user_input_chunk(
     chunk: &[u8],
     paste: &mut BracketedPasteNormalizer,
     mouse: &mut crate::toast::mouse::MouseFilter,
     targets: Option<ToastHitTargets>,
 ) -> crate::toast::mouse::MouseResult {
+    filter_user_input_chunk_with_ctrl_v(
+        chunk,
+        paste,
+        mouse,
+        targets,
+        crate::paste_image::CtrlVExpandOptions::default(),
+        || None,
+    )
+}
+
+fn filter_user_input_chunk_with_ctrl_v<F>(
+    chunk: &[u8],
+    paste: &mut BracketedPasteNormalizer,
+    mouse: &mut crate::toast::mouse::MouseFilter,
+    targets: Option<ToastHitTargets>,
+    ctrl_v: crate::paste_image::CtrlVExpandOptions,
+    handle_clipboard: F,
+) -> crate::toast::mouse::MouseResult
+where
+    F: FnMut() -> Option<Vec<u8>>,
+{
     let outgoing = paste.process(chunk);
+    let expanded =
+        crate::paste_image::expand_ctrl_v_bytes_with_options(&outgoing, ctrl_v, handle_clipboard);
     match targets {
-        Some(t) => mouse.process_with_gear(&outgoing, t.close, t.cpu, t.hover_armed, t.gear),
+        Some(t) => {
+            mouse.process_with_gear(expanded.as_ref(), t.close, t.cpu, t.hover_armed, t.gear)
+        }
         None => crate::toast::mouse::MouseResult {
-            bytes: outgoing,
+            bytes: expanded.into_owned(),
             ..Default::default()
         },
     }
@@ -1218,6 +1271,8 @@ fn forward_user_input<H: InteractiveHooks>(
     toast_hub: Option<&crate::toast::ToastHub>,
     chunk: &[u8],
     source: &str,
+    ctrl_v: crate::paste_image::CtrlVExpandOptions,
+    clipboard_format: crate::paste_image::ClipboardPasteFormat,
 ) {
     let targets = toast_input.map(|input| ToastHitTargets {
         gear: input.gear_rect(),
@@ -1225,7 +1280,11 @@ fn forward_user_input<H: InteractiveHooks>(
         cpu: input.cpu_rect(),
         hover_armed: input.cpu_hover_armed(),
     });
-    let result = filter_user_input_chunk(chunk, paste, mouse, targets);
+    let result = filter_user_input_chunk_with_ctrl_v(chunk, paste, mouse, targets, ctrl_v, || {
+        crate::paste_image::handle_clipboard_with_format(clipboard_format)
+            .ok()
+            .flatten()
+    });
     if result.open_processes {
         crate::ui::open_session_processes();
     }
@@ -1380,6 +1439,7 @@ where
             output_tx.clone(),
             interactive_real_stdin,
             normalize_console_stdin,
+            options.paste,
         );
         let stop_reader = &stop_reader;
         let reader_closed = &reader_closed;
@@ -1681,6 +1741,7 @@ struct PumpInputState {
     interactive_real_stdin: bool,
     normalize_console_stdin: bool,
     interrupt_on_ctrl_c_byte: bool,
+    paste_options: PasteInputOptions,
 }
 
 impl PumpInputState {
@@ -1690,12 +1751,15 @@ impl PumpInputState {
         resize_out: std::sync::mpsc::Sender<OutputMsg>,
         interactive_real_stdin: bool,
         normalize_console_stdin: bool,
+        paste_options: PasteInputOptions,
     ) -> Self {
         Self {
             observer: F3Observer::new(),
             extra_interrupt: InterruptScanner::default(),
             stdin_interrupt: InterruptScanner::default(),
-            paste: BracketedPasteNormalizer::new(),
+            paste: BracketedPasteNormalizer::with_quote_spaced_paths(
+                paste_options.quote_spaced_dropped_paths,
+            ),
             mouse: crate::toast::mouse::MouseFilter::new(),
             toast_input,
             toast_hub,
@@ -1703,6 +1767,7 @@ impl PumpInputState {
             interactive_real_stdin,
             normalize_console_stdin,
             interrupt_on_ctrl_c_byte: interactive_real_stdin,
+            paste_options,
         }
     }
 
@@ -1770,6 +1835,7 @@ impl PumpInputState {
         hooks: &mut H,
         chunk: &[u8],
         source: &str,
+        ctrl_v: crate::paste_image::CtrlVExpandOptions,
     ) {
         forward_user_input(
             process,
@@ -1781,6 +1847,8 @@ impl PumpInputState {
             self.toast_hub.as_deref(),
             chunk,
             source,
+            ctrl_v,
+            self.paste_options.clipboard_format,
         );
     }
 
@@ -1789,7 +1857,11 @@ impl PumpInputState {
     /// is the *only* keyboard source, so it runs the same
     /// `forward_user_input` pipeline as stdin (Backspace
     /// normalization, bracketed paste, toast mouse filter, F3).
-    /// Ctrl+V image expansion stays stdin-only.
+    /// Legacy `0x16` expansion stays off here because `console_input`
+    /// already expanded `VK_V + Ctrl`; Kitty CSI-u Ctrl+V expansion
+    /// still runs when enabled so VT-synthesized sequences arriving
+    /// per-character on `extra_rx` expand after `EscapeSequenceGate`
+    /// reassembles them.
     ///
     /// The 0x03 byte check is required on Windows: when the
     /// `console_input` reader (issue #141 / PR #144) is active,
@@ -1814,7 +1886,11 @@ impl PumpInputState {
         // that skips 0x03 detection on piped stdin.
         let requested_interrupt = self.extra_interrupt.requests_interrupt(chunk);
         let chunk = extra_chunk_for_pipeline(chunk, self.normalize_console_stdin);
-        self.forward(process, hooks, &chunk, "console input");
+        let ctrl_v = crate::paste_image::CtrlVExpandOptions {
+            legacy_byte: false,
+            kitty_csi_u: self.paste_options.expand_kitty_ctrl_v,
+        };
+        self.forward(process, hooks, &chunk, "console input", ctrl_v);
         if !requested_interrupt {
             return None;
         }
@@ -1834,14 +1910,15 @@ impl PumpInputState {
     ) -> Option<i32> {
         let requested_interrupt =
             self.interrupt_on_ctrl_c_byte && self.stdin_interrupt.requests_interrupt(chunk);
-        let chunk = if self.interactive_real_stdin {
-            crate::paste_image::expand_ctrl_v_bytes(chunk, || {
-                crate::paste_image::handle_clipboard().ok().flatten()
-            })
+        let ctrl_v = if self.interactive_real_stdin {
+            crate::paste_image::CtrlVExpandOptions {
+                legacy_byte: true,
+                kitty_csi_u: self.paste_options.expand_kitty_ctrl_v,
+            }
         } else {
-            std::borrow::Cow::Borrowed(chunk)
+            crate::paste_image::CtrlVExpandOptions::default()
         };
-        self.forward(process, hooks, chunk.as_ref(), "stdin");
+        self.forward(process, hooks, chunk, "stdin", ctrl_v);
 
         if !(requested_interrupt || interrupted.load(Ordering::SeqCst)) {
             return None;

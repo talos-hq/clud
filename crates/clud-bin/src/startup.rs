@@ -64,7 +64,9 @@ pub fn try_register_console_drop_target_subprocess(
 /// PTY-mode IDropTarget registration. The injector writes into a
 /// channel; the pump drains it each iteration and forwards into the
 /// PTY master. Always `(None, None)` off Windows.
-pub use crate::platform::startup::try_register_console_drop_target_pty;
+pub use crate::platform::startup::{
+    try_register_console_drop_target_pty, try_register_console_drop_target_pty_bracketed,
+};
 
 /// RAII guard for the session-registry row. On Drop, briefly re-acquires
 /// the cross-process lock, opens the redb file, removes our row, and

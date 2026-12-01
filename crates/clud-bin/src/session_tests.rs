@@ -1068,3 +1068,130 @@ fn cursor_queries_are_answered_only_without_an_interactive_console() {
         crate::platform::host::WINDOWS
     );
 }
+
+#[test]
+fn bracketed_paste_normalizer_quotes_spaced_paths_when_enabled() {
+    let mut p = BracketedPasteNormalizer::with_quote_spaced_paths(true);
+    assert_eq!(
+        p.process(b"\x1b[200~file:///home/me/my%20photo.png\x1b[201~"),
+        b"\x1b[200~\"/home/me/my photo.png\"\x1b[201~"
+    );
+    assert_eq!(
+        p.process(b"\x1b[200~/home/me/plain.png\x1b[201~"),
+        b"\x1b[200~/home/me/plain.png\x1b[201~"
+    );
+    assert_eq!(
+        p.process(b"\x1b[200~plain text with spaces\x1b[201~"),
+        b"\x1b[200~plain text with spaces\x1b[201~"
+    );
+}
+
+#[test]
+fn split_kitty_ctrl_v_expands_once_after_escape_gate_reassembles_it() {
+    let seq = b"\x1b[118:86;5u";
+    let replacement = b"\x1b[200~/tmp/clud-clipboard/paste-1.png\x1b[201~";
+    let opts = crate::paste_image::CtrlVExpandOptions {
+        legacy_byte: true,
+        kitty_csi_u: true,
+    };
+    for split in 1..seq.len() {
+        let mut paste = BracketedPasteNormalizer::with_quote_spaced_paths(true);
+        let mut mouse = crate::toast::mouse::MouseFilter::new();
+        let mut reads = 0;
+        let first = filter_user_input_chunk_with_ctrl_v(
+            &seq[..split],
+            &mut paste,
+            &mut mouse,
+            None,
+            opts,
+            || {
+                reads += 1;
+                Some(replacement.to_vec())
+            },
+        );
+        assert!(
+            first.bytes.is_empty(),
+            "split {split} must hold partial CSI"
+        );
+        assert_eq!(reads, 0, "split {split} must not read clipboard early");
+        let second = filter_user_input_chunk_with_ctrl_v(
+            &seq[split..],
+            &mut paste,
+            &mut mouse,
+            None,
+            opts,
+            || {
+                reads += 1;
+                Some(replacement.to_vec())
+            },
+        );
+        assert_eq!(second.bytes, replacement, "split {split}");
+        assert_eq!(reads, 1, "split {split} must read clipboard exactly once");
+    }
+}
+
+#[test]
+fn split_kitty_ctrl_v_release_reaches_child_whole_without_reading_clipboard() {
+    let seq = b"\x1b[118;5:3u";
+    let opts = crate::paste_image::CtrlVExpandOptions {
+        legacy_byte: false,
+        kitty_csi_u: true,
+    };
+    let mut paste = BracketedPasteNormalizer::with_quote_spaced_paths(true);
+    let mut mouse = crate::toast::mouse::MouseFilter::new();
+    let mut reads = 0;
+    let mut out = Vec::new();
+    for byte in seq {
+        let res = filter_user_input_chunk_with_ctrl_v(
+            std::slice::from_ref(byte),
+            &mut paste,
+            &mut mouse,
+            None,
+            opts,
+            || {
+                reads += 1;
+                Some(b"unexpected".to_vec())
+            },
+        );
+        out.extend_from_slice(&res.bytes);
+    }
+    assert_eq!(out, seq);
+    assert_eq!(reads, 0);
+}
+
+#[test]
+fn extra_rx_expands_kitty_ctrl_v_without_reexpanding_legacy_0x16() {
+    let opts = crate::paste_image::CtrlVExpandOptions {
+        legacy_byte: false,
+        kitty_csi_u: true,
+    };
+    let mut paste = BracketedPasteNormalizer::with_quote_spaced_paths(true);
+    let mut mouse = crate::toast::mouse::MouseFilter::new();
+    let mut reads = 0;
+    let legacy =
+        filter_user_input_chunk_with_ctrl_v(b"\x16", &mut paste, &mut mouse, None, opts, || {
+            reads += 1;
+            Some(b"unexpected".to_vec())
+        });
+    assert_eq!(legacy.bytes, b"\x16");
+    assert_eq!(reads, 0);
+
+    let replacement = b"\x1b[200~\"C:\\My Dir\\paste.png\"\x1b[201~";
+    let mut kitty_out = Vec::new();
+    for byte in b"\x1b[118;5u" {
+        let res = filter_user_input_chunk_with_ctrl_v(
+            std::slice::from_ref(byte),
+            &mut paste,
+            &mut mouse,
+            None,
+            opts,
+            || {
+                reads += 1;
+                Some(replacement.to_vec())
+            },
+        );
+        kitty_out.extend_from_slice(&res.bytes);
+    }
+    assert_eq!(kitty_out, replacement);
+    assert_eq!(reads, 1);
+}

@@ -167,7 +167,35 @@ fn kitty_image_payload_in(
     })
 }
 
+/// How a saved clipboard image path is encoded for the child PTY.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClipboardPasteFormat {
+    /// Legacy raw path followed by `\n` (Claude Code / Codex).
+    #[default]
+    RawPathWithNewline,
+    /// Bracketed paste (`\x1b[200~...\x1b[201~`) without a trailing newline,
+    /// double-quoting paths containing whitespace so Antigravity CLI (`agy`)
+    /// attaches the image as media rather than typing it as text or opening
+    /// the `/` slash-command popup.
+    BracketedPath,
+}
+
+/// Which Ctrl+V encodings should be intercepted for clipboard-image expansion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CtrlVExpandOptions {
+    /// Expand legacy raw `0x16` (Ctrl+V) bytes.
+    pub legacy_byte: bool,
+    /// Expand Kitty keyboard-protocol CSI-u Ctrl+V press/repeat sequences
+    /// (e.g. `\x1b[118;5u`, `\x1b[118;5:1u`, `\x1b[118:86;5u`, `\x1b[118;5:2u`).
+    /// Key-release events (`:3`) are never expanded.
+    pub kitty_csi_u: bool,
+}
+
 pub fn handle_clipboard() -> io::Result<Option<Vec<u8>>> {
+    handle_clipboard_with_format(ClipboardPasteFormat::RawPathWithNewline)
+}
+
+pub fn handle_clipboard_with_format(format: ClipboardPasteFormat) -> io::Result<Option<Vec<u8>>> {
     let mut clipboard = arboard::Clipboard::new()
         .map_err(|err| io::Error::other(format!("open clipboard: {err}")))?;
     let image = match clipboard.get_image() {
@@ -175,29 +203,168 @@ pub fn handle_clipboard() -> io::Result<Option<Vec<u8>>> {
         Err(_) => return Ok(None),
     };
     let path = write_clipboard_png(image.width, image.height, image.bytes.as_ref())?;
-    Ok(Some(path_to_pty_bytes(&path)))
+    Ok(Some(path_to_pty_bytes_with_format(&path, format)))
 }
 
-pub fn expand_ctrl_v_bytes<F>(chunk: &[u8], mut handle_clipboard: F) -> Cow<'_, [u8]>
+pub fn expand_ctrl_v_bytes<F>(chunk: &[u8], handle_clipboard: F) -> Cow<'_, [u8]>
 where
     F: FnMut() -> Option<Vec<u8>>,
 {
-    if !chunk.contains(&CTRL_V) {
+    expand_ctrl_v_bytes_with_options(
+        chunk,
+        CtrlVExpandOptions {
+            legacy_byte: true,
+            kitty_csi_u: false,
+        },
+        handle_clipboard,
+    )
+}
+
+pub fn expand_ctrl_v_bytes_with_options<F>(
+    chunk: &[u8],
+    options: CtrlVExpandOptions,
+    mut handle_clipboard: F,
+) -> Cow<'_, [u8]>
+where
+    F: FnMut() -> Option<Vec<u8>>,
+{
+    let maybe_legacy = options.legacy_byte && chunk.contains(&CTRL_V);
+    let maybe_kitty = options.kitty_csi_u && chunk.contains(&0x1b);
+    if !maybe_legacy && !maybe_kitty {
         return Cow::Borrowed(chunk);
     }
+
     let mut out = Vec::with_capacity(chunk.len());
-    for &byte in chunk {
-        if byte == CTRL_V {
+    let mut i = 0;
+    while i < chunk.len() {
+        if let Some(end) = bracketed_paste_span_end(chunk, i) {
+            out.extend_from_slice(&chunk[i..end]);
+            i = end;
+            continue;
+        }
+        if options.legacy_byte && chunk[i] == CTRL_V {
             if let Some(bytes) = handle_clipboard() {
                 out.extend_from_slice(&bytes);
             } else {
                 out.push(CTRL_V);
             }
-        } else {
-            out.push(byte);
+            i += 1;
+            continue;
         }
+        if options.kitty_csi_u {
+            if let Some(end) = kitty_ctrl_v_span_end(chunk, i) {
+                if let Some(bytes) = handle_clipboard() {
+                    out.extend_from_slice(&bytes);
+                } else {
+                    out.extend_from_slice(&chunk[i..end]);
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(chunk[i]);
+        i += 1;
     }
     Cow::Owned(out)
+}
+
+fn bracketed_paste_span_end(chunk: &[u8], start: usize) -> Option<usize> {
+    if !chunk[start..].starts_with(PASTE_START) {
+        return None;
+    }
+    let body_start = start + PASTE_START.len();
+    let rel_end = chunk[body_start..]
+        .windows(PASTE_END.len())
+        .position(|window| window == PASTE_END)?;
+    Some(body_start + rel_end + PASTE_END.len())
+}
+
+fn kitty_ctrl_v_span_end(chunk: &[u8], start: usize) -> Option<usize> {
+    let params = chunk[start..].strip_prefix(b"\x1b[")?;
+    let rel_end = params
+        .iter()
+        .position(|&byte| matches!(byte, 0x40..=0x7e))?;
+    let matched = match params[rel_end] {
+        b'u' => csi_u_params_are_ctrl_v(&params[..rel_end]),
+        b'~' => modify_other_keys_params_are_ctrl_v(&params[..rel_end]),
+        _ => false,
+    };
+    if !matched {
+        return None;
+    }
+    Some(start + 2 + rel_end + 1)
+}
+
+fn modifier_is_plain_ctrl(encoded: u32) -> bool {
+    const SHIFT_BIT: u32 = 1;
+    const ALT_BIT: u32 = 2;
+    const CTRL_BIT: u32 = 4;
+    const SUPER_BIT: u32 = 8;
+    const HYPER_BIT: u32 = 16;
+    const META_BIT: u32 = 32;
+    const FORBIDDEN_MODS: u32 = SHIFT_BIT | ALT_BIT | SUPER_BIT | HYPER_BIT | META_BIT;
+
+    let Some(modifiers) = encoded.checked_sub(1) else {
+        return false;
+    };
+    (modifiers & CTRL_BIT) != 0 && (modifiers & FORBIDDEN_MODS) == 0
+}
+
+/// Decide whether a Kitty CSI-u parameter payload (e.g. `118;5`, `118;5:1`,
+/// `118:86;5`, `118;133`) is a Ctrl+V press or repeat (never release `:3`).
+fn csi_u_params_are_ctrl_v(params: &[u8]) -> bool {
+    const EVENT_RELEASE: u32 = 3;
+
+    let Ok(payload) = std::str::from_utf8(params) else {
+        return false;
+    };
+    let mut fields = payload.split(';');
+    let Some(key_field) = fields.next() else {
+        return false;
+    };
+    let mut key_parts = key_field.split(':');
+    let key = key_parts.next().and_then(|code| code.parse::<u32>().ok());
+    let _shifted = key_parts.next();
+    let base = key_parts.next().and_then(|code| code.parse::<u32>().ok());
+    if !matches!(key, Some(118) | Some(86)) && base != Some(118) {
+        return false;
+    }
+
+    let Some(modifier_field) = fields.next() else {
+        return false;
+    };
+    let mut modifier_parts = modifier_field.split(':');
+    let Some(encoded_modifiers) = modifier_parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if !modifier_is_plain_ctrl(encoded_modifiers) {
+        return false;
+    }
+
+    let event_type = modifier_parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1);
+    event_type != EVENT_RELEASE
+}
+
+/// Decide whether an xterm `modifyOtherKeys` CSI parameter payload
+/// (`27;<modifier>;<codepoint>~`, e.g. `27;5;118` or `27;5;86`) is Ctrl+V.
+fn modify_other_keys_params_are_ctrl_v(params: &[u8]) -> bool {
+    let Ok(payload) = std::str::from_utf8(params) else {
+        return false;
+    };
+    let mut fields = payload.split(';');
+    let first = fields.next().and_then(|value| value.parse::<u32>().ok());
+    let modifier = fields.next().and_then(|value| value.parse::<u32>().ok());
+    let key = fields.next().and_then(|value| value.parse::<u32>().ok());
+    first == Some(27)
+        && modifier.is_some_and(modifier_is_plain_ctrl)
+        && matches!(key, Some(118) | Some(86))
+        && fields.next().is_none()
 }
 
 pub fn write_clipboard_png(width: usize, height: usize, rgba: &[u8]) -> io::Result<PathBuf> {
@@ -221,6 +388,35 @@ pub fn write_clipboard_png(width: usize, height: usize, rgba: &[u8]) -> io::Resu
     Ok(path)
 }
 
+/// Encode a single filesystem path as a bracketed paste block without a
+/// trailing newline, double-quoting paths that contain whitespace so TUIs
+/// like Antigravity CLI (`agy`) attach them as a single media path.
+pub fn format_path_for_bracketed_paste(path: &str) -> Vec<u8> {
+    let needs_quotes = path.chars().any(char::is_whitespace);
+    let mut bytes = Vec::with_capacity(
+        PASTE_START.len() + path.len() + PASTE_END.len() + if needs_quotes { 2 } else { 0 },
+    );
+    bytes.extend_from_slice(PASTE_START);
+    if needs_quotes {
+        bytes.push(b'"');
+        bytes.extend_from_slice(path.as_bytes());
+        bytes.push(b'"');
+    } else {
+        bytes.extend_from_slice(path.as_bytes());
+    }
+    bytes.extend_from_slice(PASTE_END);
+    bytes
+}
+
+pub fn path_to_pty_bytes_with_format(path: &Path, format: ClipboardPasteFormat) -> Vec<u8> {
+    match format {
+        ClipboardPasteFormat::RawPathWithNewline => path_to_pty_bytes(path),
+        ClipboardPasteFormat::BracketedPath => {
+            format_path_for_bracketed_paste(&path.to_string_lossy())
+        }
+    }
+}
+
 fn path_to_pty_bytes(path: &Path) -> Vec<u8> {
     let mut bytes = path.to_string_lossy().into_owned().into_bytes();
     bytes.push(b'\n');
@@ -237,6 +433,8 @@ fn unique_png_name() -> String {
 }
 
 const CTRL_V: u8 = 0x16;
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[cfg(test)]
 mod tests {
@@ -259,6 +457,122 @@ mod tests {
         let expanded = expand_ctrl_v_bytes(b"abc", || Some(b"unused".to_vec()));
         assert!(matches!(expanded, Cow::Borrowed(_)));
         assert_eq!(expanded.as_ref(), b"abc");
+    }
+
+    #[test]
+    fn format_path_for_bracketed_paste_quotes_only_paths_with_whitespace() {
+        assert_eq!(
+            format_path_for_bracketed_paste("/tmp/clud-clipboard/paste-1.png"),
+            b"\x1b[200~/tmp/clud-clipboard/paste-1.png\x1b[201~"
+        );
+        assert_eq!(
+            format_path_for_bracketed_paste(r"C:\Users\My Name\AppData\Local\Temp\paste-1.png"),
+            b"\x1b[200~\"C:\\Users\\My Name\\AppData\\Local\\Temp\\paste-1.png\"\x1b[201~"
+        );
+        assert!(
+            !format_path_for_bracketed_paste("/tmp/a.png").contains(&b'\n'),
+            "bracketed paste path must not include a trailing newline"
+        );
+    }
+
+    #[test]
+    fn path_to_pty_bytes_with_format_switches_between_raw_and_bracketed() {
+        let path = Path::new("/tmp/clud-clipboard/paste-1.png");
+        assert_eq!(
+            path_to_pty_bytes_with_format(path, ClipboardPasteFormat::RawPathWithNewline),
+            b"/tmp/clud-clipboard/paste-1.png\n"
+        );
+        assert_eq!(
+            path_to_pty_bytes_with_format(path, ClipboardPasteFormat::BracketedPath),
+            b"\x1b[200~/tmp/clud-clipboard/paste-1.png\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn expand_ctrl_v_with_kitty_expands_press_and_repeat_variants() {
+        let opts = CtrlVExpandOptions {
+            legacy_byte: true,
+            kitty_csi_u: true,
+        };
+        let replacement = b"\x1b[200~/tmp/paste.png\x1b[201~";
+        for seq in [
+            b"\x16".as_slice(),
+            b"\x1b[118;5u",
+            b"\x1b[118;5:1u",
+            b"\x1b[118;5:2u",
+            b"\x1b[118:86;5u",
+            b"\x1b[118::118;5u",
+            b"\x1b[1084::118;5u",
+            b"\x1b[86;69u",
+            b"\x1b[118;133u",
+            b"\x1b[27;5;118~",
+            b"\x1b[27;5;86~",
+        ] {
+            let mut input = b"pre".to_vec();
+            input.extend_from_slice(seq);
+            input.extend_from_slice(b"post");
+            let expanded =
+                expand_ctrl_v_bytes_with_options(&input, opts, || Some(replacement.to_vec()));
+            let mut expected = b"pre".to_vec();
+            expected.extend_from_slice(replacement);
+            expected.extend_from_slice(b"post");
+            assert_eq!(expanded.as_ref(), expected.as_slice(), "seq {seq:?}");
+        }
+    }
+
+    #[test]
+    fn expand_ctrl_v_with_kitty_ignores_release_other_modifiers_and_non_v_keys() {
+        let opts = CtrlVExpandOptions {
+            legacy_byte: true,
+            kitty_csi_u: true,
+        };
+        for seq in [
+            b"\x1b[118;5:3u".as_slice(), // release
+            b"\x1b[118;6u",              // Ctrl+Shift+V
+            b"\x1b[86;6u",               // Ctrl+Shift+V
+            b"\x1b[118;7u",              // Ctrl+Alt+V
+            b"\x1b[118;13u",             // Ctrl+Super+V
+            b"\x1b[118u",                // bare v
+            b"\x1b[118;1u",              // unmodified v
+            b"\x1b[99;5u",               // Ctrl+C
+            b"\x1b[118;0u",              // invalid modifier 0
+            b"\x1b[27;6;118~",           // modifyOtherKeys Ctrl+Shift+V
+            b"\x1b[27;5;99~",            // modifyOtherKeys Ctrl+C
+        ] {
+            let mut reads = 0;
+            let expanded = expand_ctrl_v_bytes_with_options(seq, opts, || {
+                reads += 1;
+                Some(b"should-not-paste".to_vec())
+            });
+            assert_eq!(expanded.as_ref(), seq, "seq {seq:?}");
+            assert_eq!(reads, 0, "clipboard must not be read for {seq:?}");
+        }
+    }
+
+    #[test]
+    fn expand_ctrl_v_with_kitty_falls_through_when_clipboard_has_no_image() {
+        let opts = CtrlVExpandOptions {
+            legacy_byte: true,
+            kitty_csi_u: true,
+        };
+        let expanded = expand_ctrl_v_bytes_with_options(b"a\x1b[118;5ub", opts, || None);
+        assert_eq!(expanded.as_ref(), b"a\x1b[118;5ub");
+    }
+
+    #[test]
+    fn expand_ctrl_v_never_mutates_literal_bytes_inside_bracketed_paste() {
+        let opts = CtrlVExpandOptions {
+            legacy_byte: true,
+            kitty_csi_u: true,
+        };
+        let chunk = b"\x1b[200~literal \x16 and \x1b[118;5u\x1b[201~";
+        let mut reads = 0;
+        let expanded = expand_ctrl_v_bytes_with_options(chunk, opts, || {
+            reads += 1;
+            Some(b"unexpected".to_vec())
+        });
+        assert_eq!(expanded.as_ref(), chunk);
+        assert_eq!(reads, 0);
     }
 
     #[test]

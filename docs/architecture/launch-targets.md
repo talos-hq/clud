@@ -24,7 +24,9 @@ in [opencode.md](opencode.md).
 
 `clud --antigravity` and its alias `clud --agy` open Google's installed `agy`
 executable in the current terminal. Antigravity owns Google sign-in, workspace trust, settings, and
-permissions for this standalone launch. `-c` opens a numbered picker for
+sandbox configuration for this standalone launch. Matching DD-002, session launches
+pass `--dangerously-skip-permissions` by default unless `--safe` is given; native
+subcommands (`acp`, `conversations`, `models`, etc.) never receive it. `-c` opens a numbered picker for
 Antigravity's saved conversations for the workspace, with the newest first.
 clud reads structured history over ACP and falls back to the native listing
 for older installations. Use `-c N` to
@@ -36,8 +38,8 @@ continue the newest conversation in the workspace. Use `--model` and
 `--effort` to configure the turn. Antigravity flags and commands are accepted
 directly, including `clud --antigravity --mode plan -p "Review this change"`
 and `clud --antigravity conversations list --limit 10`. The legacy `--`
-separator also works. clud rejects `--safe` and `--unsafe` for this launch
-path. Antigravity's own permissions and sandbox settings apply.
+separator also works. clud rejects `--unsafe` for this launch
+path because clud's command/deletion hooks do not run on `agy`. Antigravity's own sandbox settings apply.
 
 Use `clud --antigravity doctor` to print the discovered executable and its
 version. clud searches `PATH` and Google's standard per-user install location.
@@ -48,9 +50,51 @@ the CLI.
 The daemon API and MCP `session_start` accept `backend="antigravity"` for
 managed headless sessions. clud stores the native conversation ID and uses it
 for subsequent turns on the same clud session. The event stream retains
-Google's final response, status, and token usage. Native diagnostics are
+Google's final response, status, and token usage, and streams mid-run
+`step_update` agent response deltas before completion. Native diagnostics are
 kept separate from protocol events. A missing final result or a Google error
 marks the turn failed, including when `agy` exits with code zero.
+
+Session launches (`clud --antigravity`) and daemon-managed turns materialize a
+private temporary `--add-dir` overlay containing `.agents/mcp_config.json`,
+`.agents/rules/AGENTS.md`, and referenced bundled skills, without editing
+`~/.gemini/config/mcp_config.json` or the workspace:
+
+- **`clud` MCP bridge** (foreground sessions and daemon turns): exposes the
+  `session_*`, `board_*`, `run*`, and `serve_*` tools with a 600 s timeout
+  (`timeoutSeconds: 600`) so `session_wait` and `board_read(wait_seconds=...)`
+  do not hit Antigravity's 180 s default tool timeout. Foreground launches set
+  `CLUD_SESSION_ID`; daemon turns set `CLUD_BOARD_ID` and `CLUD_BOARD_PARENT`.
+- **`cua` Computer Use** (`--computer-use` / `--no-computer-use`): registered
+  by default on interactive launches (Antigravity lazy-loads MCP schemas on
+  disk), opt-in on `-p` one-shots, and omitted under `--no-computer-use`.
+  Under `--safe`, clud sets `CLUD_CUA_PERMISSION_MODE=standard` and merges
+  `mcp(cua/*)` into a session-only `--settings` permissions allow list.
+- **`lokr` Secret Catalog** (`--allow-secrets`): registers `clud secrets-mcp`
+  with its directive and `clud-secret` skill.
+
+Native subcommands (`acp`, `conversations`, `mcp`, `models`, `doctor`, etc.),
+`--help`, and `--version` never receive the MCP overlay or session flags.
+
+Interactive TTY sessions (`clud --antigravity` / `clud --agy` without `-p`,
+`--help`/`--version`, or a native subcommand) run through clud's interactive
+PTY pump rather than raw inherited stdio:
+
+- **Clipboard image paste (`Ctrl+V`)**: intercepts legacy `0x16`, Kitty CSI-u
+  (`\x1b[118;5u` press/repeat variants), xterm `modifyOtherKeys`
+  (`\x1b[27;5;118~`), and Windows native `console_input` `Ctrl+V` events,
+  saves clipboard images as PNGs via `arboard`, and injects them as bracketed
+  paste (`\x1b[200~<path>\x1b[201~`, double-quoted when the path contains
+  whitespace, with no trailing newline) so `agy` attaches them as media.
+- **File drag-and-drop**: normalizes `file://` URIs and shell-escaped paths
+  inside bracketed paste (double-quoting spaced paths) and emits one bracketed
+  block per dropped file on Windows OLE `IDropTarget`.
+- **Terminal cleanup**: tracks and restores `agy`'s alternate screen,
+  bracketed paste, hidden cursor, Kitty keyboard protocol (`\x1b[<1u`), and
+  xterm `modifyOtherKeys` (`\x1b[>4m`) if interrupted with Ctrl+C.
+
+Headless `-p` / `--print` invocations, `--help` / `--version`, native
+subcommands, and non-TTY invocations stay on the direct subprocess path.
 
 ## Resolution
 

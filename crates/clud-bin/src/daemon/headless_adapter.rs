@@ -16,6 +16,7 @@ pub struct ManagedTurnPlan {
     pub cwd: Option<String>,
     pub backend: ApiSessionBackend,
     pub unsafe_mode: bool,
+    pub(crate) overlay: Option<crate::antigravity_cli::mcp::AntigravityOverlay>,
 }
 
 impl ManagedTurnPlan {
@@ -30,6 +31,7 @@ impl ManagedTurnPlan {
             cwd: plan.cwd,
             backend,
             unsafe_mode: plan.unsafe_mode,
+            overlay: None,
         })
     }
 }
@@ -39,12 +41,24 @@ pub(super) fn antigravity_turn_plan(
     cwd: &std::path::Path,
     model: Option<&str>,
     resume: Option<&str>,
+    permissions: crate::antigravity_cli::PermissionMode,
     message: String,
+    overlay: Option<crate::antigravity_cli::mcp::AntigravityOverlay>,
 ) -> ManagedTurnPlan {
+    let add_dir = overlay
+        .as_ref()
+        .map(|o| o.add_dir_path().to_string_lossy().into_owned());
+    let settings = overlay
+        .as_ref()
+        .and_then(|o| o.settings_path())
+        .map(|p| p.to_string_lossy().into_owned());
     let command = crate::antigravity_cli::LaunchOptions {
         model,
         conversation: resume,
         prompt: Some(&message),
+        permissions,
+        add_dir: add_dir.as_deref(),
+        settings: settings.as_deref(),
         ..Default::default()
     }
     .argv(executable);
@@ -53,6 +67,7 @@ pub(super) fn antigravity_turn_plan(
         cwd: Some(cwd.to_string_lossy().into_owned()),
         backend: ApiSessionBackend::Antigravity,
         unsafe_mode: false,
+        overlay,
     }
 }
 
@@ -340,6 +355,49 @@ mod tests {
                 "hello"
             ]
         );
+    }
+
+    #[test]
+    fn antigravity_turn_plan_attaches_overlay_add_dir_and_holds_lifetime() {
+        let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let mcp_plan =
+            crate::antigravity_cli::mcp::build_plan(&crate::antigravity_cli::mcp::McpPlanInput {
+                is_interactive: false,
+                safe: false,
+                computer_use: false,
+                no_computer_use: true,
+                allow_secrets: false,
+                cwd: Some(cwd.path()),
+                clud_bridge: Some((
+                    std::path::Path::new("/opt/clud"),
+                    serde_json::json!({
+                        "type": "stdio",
+                        "command": "/opt/venv/bin/python",
+                        "args": ["-m", "clud.mcp_server"],
+                    }),
+                )),
+                clud_exe: None,
+            });
+        let overlay = crate::antigravity_cli::mcp::materialize_for_daemon_turn(&mcp_plan)
+            .unwrap()
+            .expect("daemon overlay");
+        let overlay_path = overlay.add_dir_path().to_path_buf();
+        let plan = antigravity_turn_plan(
+            "agy",
+            cwd.path(),
+            Some("gemini-model"),
+            None,
+            crate::antigravity_cli::PermissionMode::SkipPermissions,
+            "hello".into(),
+            Some(overlay),
+        );
+        assert!(plan
+            .command
+            .windows(2)
+            .any(|pair| pair == ["--add-dir", overlay_path.to_string_lossy().as_ref()]));
+        assert!(overlay_path.join(".agents/mcp_config.json").is_file());
+        drop(plan);
+        assert!(!overlay_path.exists());
     }
 
     #[test]

@@ -123,6 +123,75 @@ def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bri
     assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == "hello"
 
 
+def test_antigravity_mid_run_step_updates_stream_without_duplicating_final_result(bridge) -> None:
+    chunk1 = json.dumps(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "ACTIVE",
+                "text_delta": "Hello ",
+            },
+        }
+    )
+    chunk2 = json.dumps(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "DONE",
+                "text_delta": "world!",
+            },
+        }
+    )
+    # Mid-run (no backend_result yet): deltas concatenate seamlessly.
+    mid_run = [
+        {"turn_id": "turn-1", "kind": "raw_jsonl", "data": {"line": chunk1}},
+        {"turn_id": "turn-1", "kind": "raw_jsonl", "data": {"line": chunk2}},
+    ]
+    assert (
+        bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, mid_run))) == "Hello world!"
+    )
+
+    # Once backend_result lands for the same turn, final response wins without duplicating deltas.
+    finished = [
+        *mid_run,
+        {
+            "turn_id": "turn-1",
+            "kind": "backend_result",
+            "data": {"response": "Hello world!", "status": "SUCCESS"},
+        },
+    ]
+    assert (
+        bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, finished))) == "Hello world!"
+    )
+
+    # Multi-turn: finished turn-1 uses backend_result, active turn-2 streams deltas.
+    multi = [
+        *finished,
+        {
+            "turn_id": "turn-2",
+            "kind": "raw_jsonl",
+            "data": {
+                "line": json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "state": "ACTIVE",
+                            "text_delta": "Second turn",
+                        },
+                    }
+                )
+            },
+        },
+    ]
+    assert (
+        bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, multi)))
+        == "Hello world!\nSecond turn"
+    )
+
+
 def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
     events = [
         {"kind": "raw_jsonl", "data": {"line": json.dumps({"type": "result", "result": "done"})}},

@@ -421,6 +421,7 @@ pub fn run_plan_pty(
                 keyboard_enhancement_tracker: raw_guard
                     .as_ref()
                     .map(session::RawTerminalGuard::child_keyboard_enhancement_tracker),
+                paste: session::PasteInputOptions::default(),
             },
         );
         // The pump's scoped reader has joined by now. Undo the modes and

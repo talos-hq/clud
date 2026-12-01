@@ -150,6 +150,36 @@ pub fn pty_master_injector(master: Arc<Mutex<Box<dyn Write + Send>>>) -> DropInj
     })
 }
 
+/// Encode dropped paths as one bracketed-paste block per path (double-quoting
+/// paths that contain whitespace). Antigravity CLI (`agy`) attaches each
+/// bracketed image path as media; unbracketed paths or multiple paths inside
+/// one paste block are inserted as text instead.
+pub fn format_paths_for_bracketed_pty_injection(paths: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in paths {
+        if path.is_empty() {
+            continue;
+        }
+        out.extend_from_slice(&crate::paste_image::format_path_for_bracketed_paste(path));
+    }
+    out
+}
+
+/// Build a PTY-mode injector that wraps each dropped path in its own
+/// bracketed-paste block for TUIs like Antigravity CLI (`agy`).
+pub fn bracketed_pty_master_injector(master: Arc<Mutex<Box<dyn Write + Send>>>) -> DropInjector {
+    Box::new(move |paths: &[String]| {
+        let payload = format_paths_for_bracketed_pty_injection(paths);
+        if payload.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = master.lock() {
+            let _ = guard.write_all(&payload);
+            let _ = guard.flush();
+        }
+    })
+}
+
 /// How many whole `INPUT_RECORD`s a buffer of `len` bytes holds.
 /// A length that is not a multiple of [`INPUT_RECORD_SIZE`] is an
 /// error: a partial record cannot be sent.
@@ -366,5 +396,35 @@ mod tests {
         injector(&[]);
 
         assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn bracketed_pty_master_injector_emits_one_bracketed_block_per_path_and_quotes_spaces() {
+        struct VecWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for VecWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let writer: Box<dyn Write + Send> = Box::new(VecWriter(Arc::clone(&captured)));
+        let master = Arc::new(Mutex::new(writer));
+
+        let injector = bracketed_pty_master_injector(master);
+        injector(&[
+            r"C:\pic.png".to_string(),
+            r"C:\My Folder\shot 1.png".to_string(),
+            String::new(),
+        ]);
+
+        let got = captured.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            b"\x1b[200~C:\\pic.png\x1b[201~\x1b[200~\"C:\\My Folder\\shot 1.png\"\x1b[201~"
+        );
     }
 }
