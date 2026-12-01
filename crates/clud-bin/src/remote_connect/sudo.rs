@@ -316,6 +316,9 @@ impl Sudo {
             )),
             (_, Phase::Dropping) => None,
             (Reply::NeedsPassword, Phase::Probing) => {
+                // Discard uncommitted local typing (e.g. `sudo` typed into a
+                // watch-only terminal) before asking `[y/N]` (#3039).
+                console_echo::flush_stdin();
                 let [first, second, question] = consent_lines();
                 console.line(first);
                 console.line(second);
@@ -332,6 +335,7 @@ impl Sudo {
                 Some(self.event(Wire::Active(None)))
             }
             (Reply::Wrong, Phase::Validating(attempt)) if attempt < leader::MAX_ATTEMPTS => {
+                console_echo::flush_stdin();
                 console.line(format!(
                     "Sorry, that password was not accepted ({attempt} of {}).",
                     leader::MAX_ATTEMPTS

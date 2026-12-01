@@ -276,6 +276,75 @@ class LaneResult:
 
 
 LEDGER_DIR = "prooft-ledger"
+REMOTE_SOLDR_LANES = frozenset({"clippy", "dylint", "rustfmt"})
+_REMOTE_SOLDR_ENV = (
+    ("SOLDR_REMOTE_BUILD", "1"),
+    ("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),
+    ("SOLDR_DYLINT_TOOLCHAIN", DYLINT_TOOLCHAIN),
+)
+
+
+def _remote_soldr_env(base: Mapping[str, str]) -> dict[str, str]:
+    dropped = {*HOST_ONLY_ENV, "RUSTUP_TOOLCHAIN"}
+    env = {key: value for key, value in base.items() if key not in dropped}
+    env.update(_REMOTE_SOLDR_ENV)
+    return env
+
+
+def run_remote_soldr_host_lint(
+    todo: Sequence[str], log_dir: Path = LOG_DIR
+) -> tuple[list[LaneResult], list[str]]:
+    """Run host rustfmt, Clippy and Dylint in one paired Forge CI soldr session.
+
+    Returns `(completed, remaining)` where `completed` holds passing or failed
+    results for the covered host lanes and `remaining` holds lanes still to run
+    individually (such as cross Dylint lanes, or a lane whose Dylint evidence
+    guard rejected a hollow pass).
+    """
+    covered = [name for name in todo if name in REMOTE_SOLDR_LANES]
+    if not ({"clippy", "dylint"} & set(covered)):
+        return [], list(todo)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log = log_dir / "remote-soldr.log"
+    started = time.monotonic()
+    argv = ["soldr", "lint", "rust", "--host-only", "--check"]
+    print(
+        f"attest: paired soldr remote lint for {', '.join(covered)}: {' '.join(argv)}",
+        flush=True,
+    )
+    proc = RunningProcess(argv, cwd=ROOT, env=_remote_soldr_env(os.environ))
+    lines: list[str] = []
+    with log.open("w", encoding="utf-8", errors="replace") as handle:
+        for line in proc.line_iter(timeout=None):
+            handle.write(line + "\n")
+            handle.flush()
+            lines.append(line)
+    code = proc.wait()
+    secs = int(time.monotonic() - started)
+    verdict = "passed" if code == 0 else f"FAILED (exit {code})"
+    print(f"attest: remote soldr lint {verdict} in {secs} s; log {log}", flush=True)
+    if code != 0:
+        print("\n".join(f"  [remote-soldr] {line}" for line in lines[-40:]), flush=True)
+        return [LaneResult(name, code, secs) for name in covered], [
+            name for name in todo if name not in REMOTE_SOLDR_LANES
+        ]
+    remaining = [name for name in todo if name not in REMOTE_SOLDR_LANES]
+    completed: list[LaneResult] = []
+    for name in covered:
+        if name == "dylint":
+            # Remote Forge CI sessions emit `Forge CI lint attestation:`; local
+            # fallbacks must pass the Dylint library-load guard.
+            remote_attested = any("Forge CI lint attestation:" in line for line in lines)
+            problem = None if remote_attested else dylint_pass_problem(lines, dylint_libraries())
+            if problem:
+                print(
+                    f"attest: remote-soldr dylint rejected ({problem}); falling back to lane",
+                    flush=True,
+                )
+                remaining.append(name)
+                continue
+        completed.append(LaneResult(name, 0, secs))
+    return completed, remaining
 
 
 def ledger_dir(root: Path = ROOT) -> Path:
@@ -313,6 +382,21 @@ def run_lane_child(name: str, log_dir: Path = LOG_DIR) -> LaneResult:
     return LaneResult(name, code, secs)
 
 
+def _run_todo_lanes(
+    todo: Sequence[str],
+    *,
+    parallel: bool,
+    run: Callable[[str], LaneResult],
+    remote_soldr: bool,
+    root: Path,
+) -> list[LaneResult]:
+    remote_results: list[LaneResult] = []
+    remaining: Sequence[str] = todo
+    if remote_soldr and root == ROOT and todo:
+        remote_results, remaining = run_remote_soldr_host_lint(todo)
+    return [*remote_results, *run_lanes(remaining, parallel=parallel, run=run)]
+
+
 def run_lanes(
     names: Sequence[str],
     *,
@@ -333,6 +417,7 @@ def attest(
     root: Path = ROOT,
     run: Callable[[str], LaneResult] = run_lane_child,
     ledger_root: Path | None = None,
+    remote_soldr: bool = False,
 ) -> int:
     """Run the lanes, then stamp HEAD once per lane that passed.
 
@@ -372,7 +457,10 @@ def attest(
             reused.append(LaneResult(name, 0, 0, reused=True))
         else:
             todo.append(name)
-    results = [*reused, *run_lanes(todo, parallel=parallel, run=run)]
+    todo_results = _run_todo_lanes(
+        todo, parallel=parallel, run=run, remote_soldr=remote_soldr, root=root
+    )
+    results = [*reused, *todo_results]
     if repo.commit().sha != before or not repo.git.is_clean():
         print(
             "attest: a lane moved HEAD or changed tracked files; nothing stamped", file=sys.stderr
@@ -415,7 +503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return exec_lane(args[1], table[args[1]])
     serial = "--serial" in args
-    args = [arg for arg in args if arg != "--serial"]
+    remote_soldr = "--remote-soldr" in args or os.environ.get("CLUD_ATTEST_SOLDR_REMOTE") == "1"
+    args = [arg for arg in args if arg not in ("--serial", "--remote-soldr")]
     unknown = [name for name in args if name not in table]
     if unknown:
         print(
@@ -423,7 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    return attest(args or list(table), parallel=not serial)
+    return attest(args or list(table), parallel=not serial, remote_soldr=remote_soldr)
 
 
 if __name__ == "__main__":

@@ -335,6 +335,10 @@ CLI surface and backend resolution:
 - `cli_grammar.rs` - test-only generator for [`docs/cli-grammar.md`](../../../docs/cli-grammar.md)
   from the clap tree, the splitter tables and the multicall names, plus its
   drift test ([DD-234](../../../docs/DESIGN_DECISIONS.md#dd-234-the-cli-grammar-is-generated-from-clap-and-checked-for-drift-not-hand-written)).
+- `claude_js_fallback.rs` - private Node.js (`v22.23.5`) + pure-JS
+  `@anthropic-ai/claude-code@2.1.112` fallback under `~/.clud/harnesses/claude-js/`
+  when the native Claude Code binary dies with `SIGILL` or `SIGABRT` on a CPU
+  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039).
 - `claude_temp_home_install.rs` - fallback for Claude Code's native installer
   when the home volume is too small or not writable (a live USB such as the
   Arch ISO): `backend_bootstrap.rs` reruns the installer once with `HOME` in

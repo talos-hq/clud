@@ -48,6 +48,31 @@ fn stdin_terminal_check_happens_before_stdin_is_read() {
     );
 }
 
+/// #3039: stale lines typed while watching a TTY session must be drained before
+/// a prompt opens, without eating pre-fed piped stdin or an active prompt's line.
+#[test]
+fn stale_lines_before_a_tty_prompt_are_drained_while_piped_input_is_kept() {
+    let mut state = super::State::new(super::console::Console::with_sink(std::io::sink()));
+    state.inline = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send("sudo\n".into()).unwrap();
+    state.drain_stale_input(&rx);
+    assert!(rx.try_recv().is_err(), "stale TTY line must be drained");
+
+    // Once a prompt is open, queued input belongs to that prompt.
+    state.pending = Some("req-1".into());
+    tx.send("y\n".into()).unwrap();
+    state.drain_stale_input(&rx);
+    assert_eq!(rx.try_recv().unwrap(), "y\n");
+
+    // Piped stdin (`!inline`) is never drained.
+    state.pending = None;
+    state.inline = false;
+    tx.send("y\n".into()).unwrap();
+    state.drain_stale_input(&rx);
+    assert_eq!(rx.try_recv().unwrap(), "y\n");
+}
+
 /// `sudo` is offered only where a session leader can share the ticket (not
 /// Windows) and the password can be typed hidden (a terminal).
 #[test]

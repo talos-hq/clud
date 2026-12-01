@@ -230,6 +230,7 @@ impl Link {
                 Ok(message) => {
                     heard = Instant::now();
                     active = true;
+                    state.drain_stale_input(&self.input);
                     if let Some(outcome) = state.receive(message, socket)? {
                         return Ok(outcome);
                     }
@@ -251,6 +252,7 @@ impl Link {
         socket: &mut transport::Socket,
     ) -> Result<Option<bool>, String> {
         let local = state.read_consent(&self.input);
+        state.drain_stale_input(&self.input);
         let resized = state.local_resize()?;
         let mut active = false;
         for event in local
@@ -281,6 +283,7 @@ impl Link {
                 return Ok(Err(130));
             }
             let local = state.read_consent(&self.input);
+            state.drain_stale_input(&self.input);
             // The PTY follows the local window now; the server hears on resume.
             let resized = state.local_resize()?;
             for event in local
@@ -460,6 +463,14 @@ impl State {
         Some(control_response(&id, allow))
     }
 
+    /// Discard lines typed before any TTY prompt is open (#3039). Never drains
+    /// piped stdin (`!self.inline`), where tests may pre-feed answers.
+    fn drain_stale_input(&self, input: &mpsc::Receiver<String>) {
+        if self.inline && !self.sudo.wants_line() && self.pending.is_none() {
+            while input.try_recv().is_ok() {}
+        }
+    }
+
     fn ask(&mut self, id: &str) {
         self.pending = Some(id.to_owned());
         self.answer = None;
@@ -468,6 +479,7 @@ impl State {
             crate::yes_no::Default::No,
         );
         if self.inline {
+            crate::platform::console_echo::flush_stdin();
             self.console.prompt(question);
         } else {
             self.console.line(question.trim_end());

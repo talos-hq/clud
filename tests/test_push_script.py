@@ -85,3 +85,112 @@ def test_an_existing_pr_is_reused(
 def test_refused_branch_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(push, "_out", lambda argv: (0, "main" if argv[1] == "rev-parse" else ""))
     assert push.main([], run=lambda argv: 0) == 3
+
+
+def test_soldr_pairing_detection_checks_registration_and_credential(tmp_path) -> None:
+    home = tmp_path / "home"
+    soldr_home = tmp_path / "soldr-home"
+    assert not push.soldr_is_paired({}, home=home)
+
+    reg = soldr_home / "forge-ci-registration"
+    reg.parent.mkdir(parents=True)
+    reg.write_text("   \n", encoding="utf-8")
+    assert not push.soldr_is_paired({"SOLDR_HOME": str(soldr_home)}, home=home)
+
+    reg.write_text("tok-123\n", encoding="utf-8")
+    assert push.soldr_is_paired({"SOLDR_HOME": str(soldr_home)}, home=home)
+
+    cred = home / ".soldr" / "forge-ci" / "credential.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text('{"token":"abc"}', encoding="utf-8")
+    assert push.soldr_is_paired({}, home=home)
+
+
+def test_remote_bypass_and_prove_only_plan() -> None:
+    assert push.should_bypass_remote(local=True, dry_run=False, env={})
+    assert push.should_bypass_remote(local=False, dry_run=True, env={})
+    assert push.should_bypass_remote(local=False, dry_run=False, env={"SOLDR_PUSH_LOCAL": "1"})
+    assert push.should_bypass_remote(local=False, dry_run=False, env={"SOLDR_REMOTE_GATE": "1"})
+    assert not push.should_bypass_remote(local=False, dry_run=False, env={})
+
+    steps = push.plan(
+        "feat/x", python="py", cross=False, test=False, pr=True, push=False, remote_soldr=True
+    )
+    assert [s.name for s in steps] == ["attest"]
+    assert _argv(steps)[0] == "py -m ci.attest --remote-soldr clippy dylint rustfmt"
+
+
+def test_paired_soldr_enables_remote_attestation_unless_local(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
+    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(push, "soldr_is_paired", lambda env: True)
+    monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
+
+    seen_remote: list[tuple[str, ...]] = []
+    rc = push.main(
+        ["--prove-only"],
+        run=lambda argv: seen_remote.append(tuple(argv)) or 0,
+        env={},
+        repo_root=tmp_path,
+    )
+    assert rc == 0
+    assert "--remote-soldr" in seen_remote[0]
+
+    seen_local: list[tuple[str, ...]] = []
+    rc = push.main(
+        ["--local", "--prove-only"],
+        run=lambda argv: seen_local.append(tuple(argv)) or 0,
+        env={},
+        repo_root=tmp_path,
+    )
+    assert rc == 0
+    assert "--remote-soldr" not in seen_local[0]
+
+
+def test_remote_gate_offload_falls_back_on_tempfail_and_aborts_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    scripts = tmp_path / "gh-runner" / "scripts"
+    scripts.mkdir(parents=True)
+    gate = scripts / "remote-gate.py"
+    gate.write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    worker = scripts / "remote_gate_worker.py"
+    worker.write_text('PROOFT_ADAPTERS = {"clud": {"repo": "talos-hq/clud"}}\n', encoding="utf-8")
+
+    answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
+    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(push, "soldr_is_paired", lambda env: False)
+
+    env = {"GH_RUNNER_ROOT": str(tmp_path / "gh-runner")}
+    calls: list[list[str]] = []
+
+    def tempfail_then_ok(argv: Sequence[str]) -> int:
+        calls.append(list(argv))
+        return push.EX_TEMPFAIL if str(gate) in argv else 0
+
+    rc = push.main(["--prove-only"], run=tempfail_then_ok, env=env, repo_root=tmp_path)
+    assert rc == 0
+    assert any(str(gate) in c for c in calls)
+    assert any("ci.attest" in c for c in calls)
+
+    calls.clear()
+    rc = push.main(
+        ["--prove-only"],
+        run=lambda argv: calls.append(list(argv)) or 1,
+        env=env,
+        repo_root=tmp_path,
+    )
+    assert rc == 1
+    assert len(calls) == 1
+    assert str(gate) in calls[0]
+
+
+def test_attest_environment_sets_soldr_remote_build_only_when_enabled() -> None:
+    assert "SOLDR_REMOTE_BUILD" not in push.attest_environment({}, use_remote_soldr=False)
+    enabled = push.attest_environment({}, use_remote_soldr=True)
+    assert enabled["SOLDR_REMOTE_BUILD"] == "1"
+    assert enabled["CLUD_ATTEST_SOLDR_REMOTE"] == "1"
+    explicit = push.attest_environment({"SOLDR_REMOTE_BUILD": "0"}, use_remote_soldr=True)
+    assert explicit["SOLDR_REMOTE_BUILD"] == "0"
