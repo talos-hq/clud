@@ -800,6 +800,13 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     # The reuse gate must resolve the Clippy caller to just the compiler job.
     assert re.findall(r"^  (\w[\w-]*):$", reusable.split("\njobs:\n", 1)[1], re.M) == ["build"]
 
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    assert (
+        "(inputs.runner-labels != '' "
+        "&& (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45"
+        in run_tests
+    )
+
 
 def test_linux_x64_unit_shards_require_the_bundle_producer_to_pass() -> None:
     text = CI_YML.read_text(encoding="utf-8")
