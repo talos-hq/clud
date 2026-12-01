@@ -174,12 +174,17 @@ fix what fails ([DD-205](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_
 
 ## Platform coverage selection
 
-Native PR coverage follows the changed platform implementation: native API/FFI
-handling, OS branches, adapters/selectors or native runtime contracts. Shared
-business logic and callers of unchanged platform code use the routine gate.
-Name the implementation and select only affected targets; target inventories,
-helper extraction and local coverage gaps do not justify `ci-full` or
-`ci-windows`. Preserve routine checks and full release validation.
+Default to routine CI (no extra labels) and avoid `ci-full` on casual PRs:
+`ci-full` is very expensive (~200+ runner-minutes and full multi-OS / installer
+acceptance on every push) and must be reserved strictly for changes affecting
+all target platforms or the installer/release pipeline (or explicit user
+requests). Native PR coverage follows the changed platform implementation:
+native API/FFI handling, OS branches, adapters/selectors or native runtime
+contracts. Shared business logic and callers of unchanged platform code use the
+routine gate. Name the implementation and select the narrowest affected tier
+(`ci-windows`, `ci-macos`, `ci-test`); target inventories, helper extraction,
+and local coverage gaps do not justify `ci-full` or `ci-windows`. Preserve
+routine checks and full nightly/release validation.
 
 
 Follow the [shared landing contract](https://github.com/talos-hq/clud/blob/main/docs/architecture/launch-plan.md#landing-preference) when delivering changes. Preserve this role's scope; required checks, review, merge queues, `--safe` and explicit user

@@ -721,27 +721,57 @@ unless the PR carries `ci-full`; see below.
 
 ### When to add native CI labels
 
-`ci-full` is for changes involving platform implementation code, not business
-logic calling platform code. Inspect the diff, not the filename: native
-API/FFI handling, platform adapters/selectors, changed OS branches and
-platform-specific runtime contracts need the affected native lanes. Shared
-orchestration, stream parsing, helper extraction and calls to unchanged
-platform APIs use routine CI. Moving an existing OS branch unchanged into a
-helper is not a platform implementation change.
+**Default to no CI label (routine `minimal` CI) and avoid `ci-full` on casual
+PRs.** `ci-full` is by far the most expensive PR label in this repository: every
+push to a `ci-full` PR triggers **both** the complete 6-target `ci.yml` matrix
+(~200+ runner-minutes across scarce `macos-15`, `macos-15-intel`,
+`windows-11-arm`, `windows-2025`, and `ubuntu-24.04-arm` runners) **and** the
+entire `installer-check.yml` workflow (~20+ additional jobs: 6 standalone builds,
+6 native host installs, 3 distro containers, 4 NixOS QEMU VMs, and 4 harness
+checks). A single follow-up fixup push on a `ci-full` PR pays that entire cost a
+second time.
 
-Before adding a label, identify the changed implementation and the native
-behavior the selected lanes validate in the PR body. Use `ci-windows` for
-Windows-only implementation changes, `ci-macos` for macOS-only ones, and
-`ci-full` for platform changes requiring the complete matrix. An incomplete local test run does
-not justify expanding coverage: routine remote CI supplies that evidence.
+Follow this escalation ladder from cheapest to most expensive:
 
-PR #1769's shared pump helper extraction is the negative example: it called
-existing platform code and preserved OS branches, so it should have used
-routine CI. Changing termios, ConPTY, native console handling or the OS
-contract itself is a positive example. Release/candidate full validation
-is unchanged. The matrix script honors explicit labels and classifies the
-diff for one case only: path-sensitive areas get the Windows lanes
-automatically (below). Every other selection is the author's.
+1. **No label (`minimal`, default):** Use for all casual and routine PRs —
+   shared business logic, CLI flags, bug fixes, refactors, skills, docs, tests,
+   and callers of unchanged platform APIs. Path-sensitive files automatically
+   add Windows x64 via DD-224 without any label.
+2. **`ci-windows` / `ci-macos` / `ci-test`:** Use the narrowest single-platform
+   or integration label only when the diff changes that OS's native
+   implementation (e.g., `platform/windows/` -> `ci-windows`,
+   `platform/unix/` macOS-specific code -> `ci-macos`, Linux integration or
+   harness tests -> `ci-test`).
+3. **`ci-full` (last resort, only when absolutely necessary):** Reserve strictly
+   for PRs that genuinely change all six targets, cross-target CI/packaging
+   wiring, or the native installer/release pipeline — or when explicitly
+   requested by the user. Nightly `schedule` CI and `auto-release.yml` already
+   run full 6-target validation before every release, so individual feature or
+   bug-fix PRs almost never need `ci-full`.
+
+Inspect the diff, not the filename: native API/FFI handling, platform
+adapters/selectors, changed OS branches and platform-specific runtime contracts
+need only the affected native lanes. Shared orchestration, stream parsing,
+TLS/proxy/protocol logic, Unix-only process changes, helper extraction and calls
+to unchanged platform APIs must not carry `ci-full`. Moving an existing OS
+branch unchanged into a helper is not a platform implementation change.
+
+Before adding any native CI label, identify the changed platform implementation
+and the specific native behavior the extra lanes validate in the PR body. An
+incomplete local test run does not justify expanding coverage: routine remote CI
+supplies that evidence. When `ci-full` is genuinely required, complete local
+validation first so you pay for it once rather than across iterative pushes.
+
+PR #1769's shared pump helper extraction is a negative example (it called
+existing platform code and preserved OS branches, so it belonged on routine CI),
+as are historical `ci-full` PRs touching only shared protocol/proxy/flag logic
+(#2501, #2633, #2829, #3026) or Unix-only code (#2928). Changing termios,
+ConPTY, native console handling or the OS contract itself is a positive example
+for the corresponding single-OS label (`ci-windows` or `ci-macos`).
+Release/candidate full validation is unchanged. The matrix script honors
+explicit labels and classifies the diff for one case only: path-sensitive areas
+get the Windows lanes automatically (below). Every other selection is the
+author's.
 
 ### Automatic Windows lanes for path-sensitive changes (DD-224)
 

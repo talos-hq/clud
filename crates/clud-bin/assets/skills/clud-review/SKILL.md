@@ -33,12 +33,17 @@ validation at the local level).
 
 ## Platform coverage selection
 
-Native PR coverage follows the changed platform implementation: native API/FFI
-handling, OS branches, adapters/selectors or native runtime contracts. Shared
-business logic and callers of unchanged platform code use the routine gate.
-Name the implementation and select only affected targets; target inventories,
-helper extraction and local coverage gaps do not justify `ci-full` or
-`ci-windows`. Preserve routine checks and full release validation.
+Default to routine CI (no extra labels) and avoid `ci-full` on casual PRs:
+`ci-full` is very expensive (~200+ runner-minutes and full multi-OS / installer
+acceptance on every push) and must be reserved strictly for changes affecting
+all target platforms or the installer/release pipeline (or explicit user
+requests). Native PR coverage follows the changed platform implementation:
+native API/FFI handling, OS branches, adapters/selectors or native runtime
+contracts. Shared business logic and callers of unchanged platform code use the
+routine gate. Name the implementation and select the narrowest affected tier
+(`ci-windows`, `ci-macos`, `ci-test`); target inventories, helper extraction,
+and local coverage gaps do not justify `ci-full` or `ci-windows`. Preserve
+routine checks and full nightly/release validation.
 
 ## Invocation-wide agent budget (non-negotiable)
 

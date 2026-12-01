@@ -71,12 +71,17 @@ every backend's skills dir on launch. `clud-loop` was retired once
 
 ## Platform coverage selection
 
-Planning, review and integration skills select additional native coverage
-from changed platform implementations, not callers or available target lists.
-The integrator's `git/ci_targets.py` result is an inventory; it does not
-require checking every target for shared business-logic changes. Keep the
-repository's routine checks and complete release validation. Repository-local
-PTY skills follow [the same selection rule](../../../../docs/architecture/ci.md#when-to-add-native-ci-labels).
+Planning, review, git and integration skills default to routine CI (no extra
+labels) and avoid expensive `ci-full` labels on casual PRs. Additional native
+coverage is selected strictly from changed platform implementations — not
+callers, available target lists, or incomplete local test runs — using the
+narrowest affected single-OS tier (`ci-windows`, `ci-macos`, `ci-test`) and
+reserving `ci-full` only when all six targets or the installer/release pipeline
+are directly affected (or explicitly requested by the user). The integrator's
+`git/ci_targets.py` result is an inventory; it does not require checking every
+target for shared business-logic changes. Keep the repository's routine checks
+and complete nightly/release validation. Repository-local PTY skills follow
+[the same selection rule](../../../../docs/architecture/ci.md#when-to-add-native-ci-labels).
 
 Implementation skills follow the [shared landing contract](../../../../docs/architecture/launch-plan.md#landing-preference).
 Filing and build skills offer scoped next steps; their invocation policies are unchanged.
