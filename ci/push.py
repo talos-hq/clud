@@ -3,16 +3,30 @@
     ./push                  attest Clippy, Dylint and rustfmt, push, open or reuse the PR
     ./push --cross          also attest the cross Dylint lanes (Windows, macOS)
     ./push --test           also run `bash test --host` (Tier 0 tests), after the lint lanes pass
+    ./push --local          skip remote offload / paired Forge CI delegation and run locally
+    ./push --prove-only     attest without pushing or opening a PR
     ./push --no-pr          attest and push only
     ./push --dry-run        print the steps and run nothing
 
 The single entrypoint /grind workers and humans use to publish a change
-(talos-hq/clud#2873). `python -m ci.attest` stamps HEAD with prooft
-`Ci-Attestation:` trailers for each lane that passes (DD-225), which amends
-the commit, so the push uses `--force-with-lease`. A failing lane stops the
-push: the gate is red, so fix it. A lane that cannot run on this host is a
-failure too; leave it out (the default host lanes run everywhere soldr does)
-and hosted CI runs that job.
+(talos-hq/clud#2873). When `soldr` is paired with Forge CI
+(`~/.soldr/forge-ci-registration` or `~/.soldr/forge-ci/credential.json`),
+`./push` enables paired remote soldr attestation (`SOLDR_REMOTE_BUILD=1` and
+`ci.attest --remote-soldr`) so host Clippy, Dylint and rustfmt execute on the
+paired Forge CI worker, with automatic local fallback. When `remote-gate.py`
+is available and supports this repository, `./push` also mirrors soldr's Dell
+fleet offload (`remote-gate.py auto <repo> --prooft`), falling back locally on
+exit 75 (`EX_TEMPFAIL`).
+
+Set `SOLDR_PUSH_LOCAL=1` (or pass `--local`) to force local execution, or
+`SOLDR_REMOTE_GATE_HOST=<host>` to target a specific fleet host instead of
+`auto`. `SOLDR_REMOTE_GATE=1` disables offload as a recursion guard inside
+remote gate units.
+
+`python -m ci.attest` stamps HEAD with prooft `Ci-Attestation:` trailers for
+each lane that passes (DD-225), which amends the commit, so the push uses
+`--force-with-lease`. A failing lane stops the push: the gate is red, so fix
+it.
 
 Exit codes: 0 pushed, 1 a step failed, 2 usage, 3 refused (protected or
 detached branch, dirty tree).
@@ -21,17 +35,20 @@ detached branch, dirty tree).
 from __future__ import annotations
 
 import argparse
+import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_SLUG = "talos-hq/clud"
 HOST_LANES = ("clippy", "dylint", "rustfmt")
 CROSS_LANES = ("dylint-x86_64-pc-windows-msvc", "dylint-aarch64-apple-darwin")
 PROTECTED = ("main", "master")
+EX_TEMPFAIL = 75
 
 
 @dataclass(frozen=True)
@@ -40,23 +57,111 @@ class Step:
     argv: tuple[str, ...]
 
 
+def soldr_is_paired(env: Mapping[str, str], *, home: Path | None = None) -> bool:
+    """Whether this host has a Forge CI pairing credential for soldr."""
+    user_home = Path.home() if home is None else home
+    soldr_home = env.get("SOLDR_HOME", "").strip()
+    root = Path(soldr_home) if soldr_home else user_home / ".soldr"
+    candidates = (
+        root / "forge-ci-registration",
+        user_home / ".soldr" / "forge-ci" / "credential.json",
+    )
+    for path in candidates:
+        try:
+            if path.is_file() and path.read_text(encoding="utf-8").strip():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def should_bypass_remote(*, local: bool, dry_run: bool, env: Mapping[str, str]) -> bool:
+    """Mirror soldr's `./push` remote bypass flags and recursion guards."""
+    return (
+        local
+        or dry_run
+        or env.get("SOLDR_PUSH_LOCAL") == "1"
+        or env.get("SOLDR_REMOTE_GATE") == "1"
+    )
+
+
+def find_remote_gate(repo_root: Path, env: Mapping[str, str]) -> Path | None:
+    """Locate `gh-runner/scripts/remote-gate.py` via `GH_RUNNER_ROOT` or sibling checkouts."""
+    candidates: list[Path] = []
+    gh_runner_root = env.get("GH_RUNNER_ROOT", "").strip()
+    if gh_runner_root:
+        candidates.append(Path(gh_runner_root) / "scripts" / "remote-gate.py")
+    candidates.append(repo_root.parent / "gh-runner" / "scripts" / "remote-gate.py")
+    candidates.append(repo_root.parent / "forge-ci" / "gh-runner" / "scripts" / "remote-gate.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def remote_gate_supports_repo(remote_gate: Path, repo_slug: str = REPO_SLUG) -> bool:
+    """Whether `remote-gate.py`'s worker table lists `repo_slug`."""
+    worker = remote_gate.parent / "remote_gate_worker.py"
+    if not worker.is_file():
+        return False
+    try:
+        return f'"{repo_slug}"' in worker.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def remote_gate_argv(remote_gate: Path, repo_root: Path, env: Mapping[str, str]) -> list[str]:
+    host = env.get("SOLDR_REMOTE_GATE_HOST", "").strip() or "auto"
+    return [
+        "uv",
+        "run",
+        "--no-project",
+        "python",
+        str(remote_gate),
+        host,
+        str(repo_root),
+        "--prooft",
+    ]
+
+
+def attest_environment(env: Mapping[str, str], *, use_remote_soldr: bool) -> dict[str, str]:
+    """Environment for child steps: enable paired soldr remote builds when requested."""
+    out = dict(env)
+    if use_remote_soldr:
+        out.setdefault("SOLDR_REMOTE_BUILD", "1")
+        out["CLUD_ATTEST_SOLDR_REMOTE"] = "1"
+    return out
+
+
 def plan(
-    branch: str, *, python: str, cross: bool, test: bool, pr: bool, base: str = "main"
+    branch: str,
+    *,
+    python: str,
+    cross: bool,
+    test: bool,
+    pr: bool,
+    base: str = "main",
+    push: bool = True,
+    remote_soldr: bool = False,
 ) -> list[Step]:
     """The steps `./push` runs, in order. Pure, so tests pin it."""
     # Run the lint lanes before any explicitly requested tests.
     lanes = HOST_LANES + (CROSS_LANES if cross else ())
-    steps: list[Step] = [Step("attest", (python, "-m", "ci.attest", *lanes))]
+    attest_flags = ("--remote-soldr",) if remote_soldr else ()
+    steps: list[Step] = [Step("attest", (python, "-m", "ci.attest", *attest_flags, *lanes))]
     if test:
         steps.append(Step("test", ("bash", "test", "--host")))
-    steps.append(
-        Step(
-            "push",
-            ("git", "push", "--force-with-lease", "-u", "origin", f"HEAD:refs/heads/{branch}"),
+    if push:
+        steps.append(
+            Step(
+                "push",
+                ("git", "push", "--force-with-lease", "-u", "origin", f"HEAD:refs/heads/{branch}"),
+            )
         )
-    )
-    if pr:
-        steps.append(Step("pr", ("gh", "pr", "create", "--fill", "--base", base, "--head", branch)))
+        if pr:
+            steps.append(
+                Step("pr", ("gh", "pr", "create", "--fill", "--base", base, "--head", branch))
+            )
     return steps
 
 
@@ -75,30 +180,90 @@ def _out(argv: Sequence[str]) -> tuple[int, str]:
     return res.returncode, (res.stdout or "").strip()
 
 
-def _step(argv: Sequence[str]) -> int:
+def _step(argv: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
     print(f"./push: $ {' '.join(argv)}", flush=True)
-    return process.run(list(argv), cwd=ROOT, check=False).returncode
+    return process.run(
+        list(argv), cwd=ROOT, env=None if env is None else dict(env), check=False
+    ).returncode
 
 
-def main(argv: Sequence[str] | None = None, *, run: Callable[[Sequence[str]], int] = _step) -> int:
+def _offload_remote_gate(
+    root: Path,
+    environ: Mapping[str, str],
+    runner: Callable[[Sequence[str]], int],
+) -> int | None:
+    remote_gate = find_remote_gate(root, environ)
+    if remote_gate is None or not remote_gate_supports_repo(remote_gate):
+        return None
+    code = runner(remote_gate_argv(remote_gate, root, environ))
+    if code == EX_TEMPFAIL:
+        print("Dells unavailable or draining; falling back to local ./push", file=sys.stderr)
+        return None
+    return code if code != 0 else None
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="./push", description=__doc__.split("\n\n", 1)[0])
     ap.add_argument("--cross", action="store_true", help="also attest the cross Dylint lanes")
     ap.add_argument("--test", action="store_true", help="also run `bash test --host` after lint")
+    ap.add_argument("--local", action="store_true", help="skip remote offload and run locally")
+    ap.add_argument("--prove-only", action="store_true", help="attest without pushing")
     ap.add_argument("--no-pr", action="store_true", help="push without opening a PR")
     ap.add_argument("--base", default="main")
     ap.add_argument("--dry-run", action="store_true")
-    ns = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    run: Callable[[Sequence[str]], int] | None = None,
+    env: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+) -> int:
+    ns = _parse_args(argv)
+    environ = os.environ if env is None else env
+    root = ROOT if repo_root is None else repo_root
     _, branch = _out(["git", "rev-parse", "--abbrev-ref", "HEAD"])
     _, status = _out(["git", "status", "--porcelain", "--untracked-files=no"])
     why = refusal(branch, bool(status))
     if why:
         print(f"./push: {why}", file=sys.stderr)
         return 3
-    steps = plan(
-        branch, python=sys.executable, cross=ns.cross, test=ns.test, pr=not ns.no_pr, base=ns.base
+    bypass = should_bypass_remote(local=ns.local, dry_run=ns.dry_run, env=environ)
+    use_remote_soldr = (not bypass) and soldr_is_paired(environ)
+    child_env = attest_environment(environ, use_remote_soldr=use_remote_soldr)
+    runner: Callable[[Sequence[str]], int] = (
+        (lambda cmd: _step(cmd, env=child_env)) if run is None else run
     )
+    if not bypass:
+        abort = _offload_remote_gate(root, environ, runner)
+        if abort is not None:
+            return abort
+    if use_remote_soldr:
+        print("./push: soldr is paired with Forge CI; using remote soldr attestation", flush=True)
+    steps = plan(
+        branch,
+        python=sys.executable,
+        cross=ns.cross,
+        test=ns.test,
+        pr=not ns.no_pr,
+        base=ns.base,
+        push=not ns.prove_only,
+        remote_soldr=use_remote_soldr,
+    )
+    return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=runner)
+
+
+def _execute_steps(
+    steps: Sequence[Step],
+    *,
+    branch: str,
+    dry_run: bool,
+    run: Callable[[Sequence[str]], int],
+) -> int:
     for step in steps:
-        if ns.dry_run:
+        if dry_run:
             print(f"./push: would run {step.name}: {' '.join(step.argv)}")
             continue
         if step.name == "pr":
