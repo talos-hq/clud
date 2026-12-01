@@ -418,9 +418,10 @@ impl BackendBootstrapHost for ProductionBackendBootstrapHost {
     }
 
     fn temp_install_path(&self, spec: &BackendInstallSpec) -> Option<PathBuf> {
-        (spec.backend == Backend::Claude)
-            .then(crate::claude_temp_home_install::discover)
-            .flatten()
+        if spec.backend != Backend::Claude {
+            return None;
+        }
+        crate::claude_temp_home_install::discover().or_else(crate::claude_js_fallback::discover)
     }
 }
 
@@ -698,14 +699,25 @@ pub(crate) fn run_verified_codex_installer_with_parent_env(
 fn run_backend_installer(spec: &BackendInstallSpec) -> Result<(), String> {
     match spec.installer {
         InstallerPlan::TrustedCodex => trusted_codex_update(),
-        InstallerPlan::PosixShell { command } => match run_posix_installer(command, None) {
-            Err(first) if spec.backend == Backend::Claude && retries_in_temp_home(&first) => {
-                install_claude_in_temp_home(command).map_err(|second| {
-                    format!("{first}; retrying with a temporary install home also failed: {second}")
-                })
+        InstallerPlan::PosixShell { command } => {
+            let missing_cpu = host::missing_x86_features();
+            match run_posix_installer(command, None) {
+                Err(first)
+                    if spec.backend == Backend::Claude
+                        && is_cpu_incompatibility(&first, &missing_cpu) =>
+                {
+                    install_claude_js_fallback(&first, &missing_cpu)
+                }
+                Err(first) if spec.backend == Backend::Claude && retries_in_temp_home(&first) => {
+                    install_claude_in_temp_home(command).map_err(|second| {
+                        format!(
+                            "{first}; retrying with a temporary install home also failed: {second}"
+                        )
+                    })
+                }
+                other => other.map_err(|err| posix_installer_failure_with_cpu(err, &missing_cpu)),
             }
-            other => other.map_err(posix_installer_failure),
-        },
+        }
         InstallerPlan::WindowsPowerShell {
             command,
             cmd_fallback,
@@ -761,13 +773,41 @@ fn retries_in_temp_home(error: &str) -> bool {
 /// receive). Under pipefail they surface as the installer's status (#2768).
 const CURL_DOWNLOAD_FAILURES: [i32; 7] = [5, 6, 7, 22, 28, 35, 56];
 
-fn signal_failure_message(sig: i32, code: i32) -> String {
+/// Whether the installer failure indicates the native binary cannot execute on
+/// this CPU: `SIGILL` (exit 132 / -4) or `SIGABRT` (exit 134 / -6, e.g. Bun's
+/// SSE4.2 abort) on a host missing required x86_64 instruction set features.
+fn is_cpu_incompatibility(error: &str, missing_cpu: &[&str]) -> bool {
+    match installer_exit_code(error).and_then(installer_signal) {
+        Some(4) => true,
+        Some(6) => !missing_cpu.is_empty(),
+        _ => false,
+    }
+}
+
+fn signal_failure_message(sig: i32, code: i32, missing_cpu: &[&str]) -> String {
     match sig {
         2 => format!("installer was interrupted (SIGINT, exit {code})"),
-        4 => format!(
-            "the native binary crashed with SIGILL (Illegal instruction, exit {code}): \
-             this CPU or VM does not support the required instruction set (e.g. AVX2 on x86_64); \
-             in a VM, enable host CPU passthrough, or use a machine with AVX2 support"
+        4 => {
+            if missing_cpu.is_empty() {
+                format!(
+                    "the native binary crashed with SIGILL (Illegal instruction, exit {code}): \
+                     this CPU or VM does not support the required instruction set \
+                     (e.g. SSE4.2/AVX/AVX2 on x86_64); in a VM, enable host CPU passthrough"
+                )
+            } else {
+                format!(
+                    "the native binary crashed with SIGILL (Illegal instruction, exit {code}): \
+                     this CPU is missing x86_64 instruction set features ({}) required by the \
+                     native binary; in a VM, enable host CPU passthrough",
+                    missing_cpu.join(", ")
+                )
+            }
+        }
+        6 if !missing_cpu.is_empty() => format!(
+            "the native binary aborted with SIGABRT (exit {code}): this CPU is missing x86_64 \
+             instruction set features ({}) required by the native binary; in a VM, enable host \
+             CPU passthrough",
+            missing_cpu.join(", ")
         ),
         9 => format!(
             "installer was killed with SIGKILL (exit {code}); \
@@ -782,7 +822,12 @@ fn signal_failure_message(sig: i32, code: i32) -> String {
 /// The installer failure as the user should read it: name a missing
 /// downloader (#2766), a download error (#2768), or a fatal signal (#3039)
 /// instead of a bare exit status.
+#[cfg(test)]
 fn posix_installer_failure(error: String) -> String {
+    posix_installer_failure_with_cpu(error, &[])
+}
+
+fn posix_installer_failure_with_cpu(error: String, missing_cpu: &[&str]) -> String {
     let Some(code) = installer_exit_code(&error) else {
         return error;
     };
@@ -794,9 +839,33 @@ fn posix_installer_failure(error: String) -> String {
             "could not download the installer (curl exit {code}); check the network, then rerun"
         )
     } else if let Some(sig) = installer_signal(code) {
-        signal_failure_message(sig, code)
+        signal_failure_message(sig, code, missing_cpu)
     } else {
         error
+    }
+}
+
+/// When the native Claude Code binary crashes with SIGILL (or SIGABRT on a CPU
+/// missing required x86_64 instructions), print the exact CPU-feature
+/// diagnostic and fall back to clud's private Node.js + pure-JS Claude Code
+/// install (#3039).
+fn install_claude_js_fallback(first: &str, missing_cpu: &[&str]) -> Result<(), String> {
+    use crate::claude_js_fallback as js_fallback;
+    let diag = posix_installer_failure_with_cpu(first.to_string(), missing_cpu);
+    let real_home = crate::home::user_home()
+        .ok_or_else(|| format!("{diag}; home directory unavailable for Node.js fallback"))?;
+    let prefix = js_fallback::managed_prefix(&real_home);
+    eprintln!("{}", js_fallback::engaged_warning(&diag, &prefix));
+    match js_fallback::install(&real_home) {
+        Ok(done) => {
+            eprintln!("{}", js_fallback::installed_warning(&done));
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "{diag}; private Node.js fallback ({}@{}) also failed: {err}",
+            js_fallback::CLAUDE_JS_PACKAGE,
+            js_fallback::CLAUDE_JS_VERSION
+        )),
     }
 }
 
@@ -1244,6 +1313,24 @@ mod tests {
         assert!(posix_installer_failure("command exited with 143".into()).contains("SIGTERM"));
         let abrt = posix_installer_failure("command exited with 134".into());
         assert!(abrt.contains("signal 6") && abrt.contains("134"), "{abrt}");
+
+        // With missing CPU features detected (e.g. qemu64 or non-AVX/SSE4.2 CPU),
+        // both SIGILL (132) and Bun's SIGABRT (134) name the exact missing flags
+        // and trigger the pure-JS fallback classifier.
+        let missing = ["sse4.2", "popcnt", "avx", "avx2"];
+        assert!(is_cpu_incompatibility("command exited with 132", &[]));
+        assert!(is_cpu_incompatibility("command exited with -4", &[]));
+        assert!(is_cpu_incompatibility("command exited with 134", &missing));
+        assert!(!is_cpu_incompatibility("command exited with 134", &[]));
+        assert!(!is_cpu_incompatibility("command exited with 137", &missing));
+        let sigill = posix_installer_failure_with_cpu("command exited with 132".into(), &missing);
+        assert!(sigill.contains("sse4.2, popcnt, avx, avx2"), "{sigill}");
+        assert!(sigill.contains("SIGILL"), "{sigill}");
+        let sigabrt = posix_installer_failure_with_cpu("command exited with 134".into(), &missing);
+        assert!(
+            sigabrt.contains("SIGABRT") && sigabrt.contains("avx2"),
+            "{sigabrt}"
+        );
     }
 
     /// #3039: a spawn/wait failure cannot be fixed by moving HOME, while
