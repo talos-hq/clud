@@ -331,6 +331,51 @@ def test_native_strategy_stays_on_plain_cargo() -> None:
     assert argv == ["cargo", "clippy", "--target", "x86_64-unknown-linux-gnu"]
 
 
+def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(
+        xbuild,
+        "build_env",
+        lambda target, _strategy: {
+            "CARGO_BUILD_TARGET": target,
+            "CARGO_ENCODED_RUSTFLAGS": "-Clinker-flavor=lld-link\x1f-Clink-arg=advapi32.lib",
+            "RUSTFLAGS": "-C debuginfo=0",
+            "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "packed",
+            "SOLDR_PORCELAIN": "1",
+            "RUSTUP_TOOLCHAIN": "1.95",
+        },
+    )
+    monkeypatch.setattr(
+        xbuild, "run", lambda argv, env: (calls.append((argv, dict(env))), 0)[1]
+    )
+
+    host_args = argparse.Namespace(target="x86_64-unknown-linux-gnu", strategy="soldr")
+    assert xbuild.cmd_clippy(host_args) == 0
+    assert calls[-1][0] == ["soldr", "lint", "rust", "--check", "--host-only"]
+    assert calls[-1][1].get("CLUD_LINT_STATIC_DONE") == "1"
+    assert calls[-1][1].get("SOLDR_DYLINT_CONFIGURED_TOOLCHAIN") == "nightly-2026-08-15"
+    assert calls[-1][1].get("SOLDR_DYLINT_CONFIGURED_RUSTC_RELEASE") == "1.99.0-nightly"
+    assert "CARGO_BUILD_TARGET" not in calls[-1][1]
+    assert "SOLDR_DYLINT_TOOLCHAIN" not in calls[-1][1]
+    assert "SOLDR_PORCELAIN" not in calls[-1][1]
+    assert calls[-1][1].get("RUSTUP_TOOLCHAIN") == "1.95"
+
+    win_args = argparse.Namespace(target="x86_64-pc-windows-msvc", strategy="soldr")
+    assert xbuild.cmd_clippy(win_args) == 0
+    assert calls[-1][0] == [
+        "soldr",
+        "lint",
+        "rust",
+        "--check",
+        "--target",
+        "x86_64-pc-windows-msvc",
+    ]
+    assert "CARGO_BUILD_TARGET" not in calls[-1][1]
+    assert "CARGO_ENCODED_RUSTFLAGS" not in calls[-1][1]
+    assert "RUSTFLAGS" not in calls[-1][1]
+    assert "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO" not in calls[-1][1]
+
+
 def test_non_windows_targets_get_the_prepared_env_unchanged() -> None:
     prepared = {"SDKROOT": "/opt/soldr/MacOSX.sdk", "RUSTFLAGS": "-C debuginfo=0"}
     for target in ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu"):
