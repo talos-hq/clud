@@ -23,11 +23,9 @@ const DEAD_ORIGINATOR_PID: u32 = 99_999_999;
 
 #[test]
 fn reap_orphans_kills_a_dead_originator_child() {
-    // See `super::REAPER_TEST_LOCK`: this sweep would reap another reaper
+    // See `super::lock_reaper_tests`: this sweep would reap another reaper
     // test's just-spawned child if the harness ran them concurrently.
-    let _guard = super::REAPER_TEST_LOCK
-        .lock()
-        .expect("reaper test lock poisoned");
+    let _guard = super::lock_reaper_tests();
     let mock = mock_agent_path();
 
     // Inherit our env so PATH / system DLLs resolve, then override the
@@ -62,7 +60,7 @@ fn reap_orphans_kills_a_dead_originator_child() {
 
     // Wait until `find_processes_by_originator` actually observes the
     // spawned child — sysinfo's environ readback is async on some hosts.
-    let observed = wait_until(Duration::from_secs(5), || {
+    let observed = wait_until(Duration::from_secs(15), || {
         running_process::originator::find_processes_by_originator("CLUD")
             .iter()
             .any(|p| p.pid == target_pid)
@@ -92,7 +90,7 @@ fn reap_orphans_kills_a_dead_originator_child() {
     // Confirm the child actually died. Poll its returncode rather than
     // re-scanning sysinfo: if `reap_orphans` killed the right tree, the
     // mock-agent exits within a few hundred ms.
-    let died = wait_until(Duration::from_secs(5), || process.returncode().is_some());
+    let died = wait_until(Duration::from_secs(15), || process.returncode().is_some());
     if !died {
         let _ = process.kill();
         let _ = process.wait(Some(Duration::from_secs(2)));

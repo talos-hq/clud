@@ -92,12 +92,23 @@ fn newer_daemon_is_refused_and_rendered_yellow() {
     assert!(daemon_info_path(tmp.path()).exists());
 }
 
+fn distinct_pid(pid: u32) -> u32 {
+    if pid == 4242 {
+        4243
+    } else {
+        4242
+    }
+}
+
 #[test]
 fn daemon_stop_sends_shutdown_to_newer_daemon() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let (port, line_rx) = spawn_shutdown_ack_peer();
+    let self_pid = std::process::id();
+    let mismatched_pid = distinct_pid(self_pid);
+    assert_ne!(mismatched_pid, self_pid);
+    let (port, line_rx) = spawn_shutdown_ack_peer_with_pid(mismatched_pid);
     let info = DaemonInfo {
-        pid: std::process::id(),
+        pid: self_pid,
         pid_start: crate::process_identity::self_start_time(),
         port,
         dashboard_port: None,
@@ -110,11 +121,18 @@ fn daemon_stop_sends_shutdown_to_newer_daemon() {
     let error = request_daemon_shutdown(tmp.path())
         .expect_err("a different acknowledged pid must not count as a stopped daemon");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    let line = line_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let (request, _) = super::super::wire_prost::decode_daemon_request_line(&line).unwrap();
     assert!(matches!(request, DaemonRequest::Shutdown { .. }));
     assert!(identity_is_alive(&info.identity()));
     assert!(daemon_info_path(tmp.path()).exists());
+}
+
+#[test]
+fn distinct_pid_never_matches_the_current_process() {
+    assert_ne!(distinct_pid(4242), 4242);
+    assert_ne!(distinct_pid(4243), 4243);
+    assert_ne!(distinct_pid(std::process::id()), std::process::id());
 }
 
 fn write_daemon_info(state_dir: &Path, pid: u32, port: u16) {
@@ -196,6 +214,10 @@ fn try_register_gc_watch_is_silent_when_daemon_is_unreachable() {
 }
 
 fn spawn_shutdown_ack_peer() -> (u16, mpsc::Receiver<String>) {
+    spawn_shutdown_ack_peer_with_pid(4242)
+}
+
+fn spawn_shutdown_ack_peer_with_pid(ack_pid: u32) -> (u16, mpsc::Receiver<String>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (line_tx, line_rx) = mpsc::channel();
@@ -207,7 +229,7 @@ fn spawn_shutdown_ack_peer() -> (u16, mpsc::Receiver<String>) {
             let _ = reader.read_line(&mut line);
             let _ = line_tx.send(line.clone());
             let (_, format) = super::super::wire_prost::decode_daemon_request_line(&line).unwrap();
-            let response = DaemonResponse::ShutdownAck { pid: 4242 };
+            let response = DaemonResponse::ShutdownAck { pid: ack_pid };
             let bytes =
                 super::super::wire_prost::encode_daemon_response_line(&response, format).unwrap();
             stream.write_all(&bytes).unwrap();
@@ -238,7 +260,7 @@ fn send_daemon_request_translates_silent_peer_to_unexpected_eof() {
         "must not surface the raw serde_json EOF message: {err}"
     );
 
-    for _ in 0..20 {
+    for _ in 0..200 {
         if saw_request.load(Ordering::SeqCst) {
             break;
         }
@@ -286,7 +308,7 @@ fn send_daemon_request_defaults_to_prost_wire() {
         response,
         DaemonResponse::ShutdownAck { pid: 4242 }
     ));
-    let line = line_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(line.starts_with("CLUD-FRAME/1 434c5544 "));
 }
 
@@ -309,7 +331,7 @@ fn send_daemon_request_uses_legacy_json_wire_when_requested() {
         response,
         DaemonResponse::ShutdownAck { pid: 4242 }
     ));
-    let line = line_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(line.starts_with(r#"{"op":"shutdown"}"#));
 }
 

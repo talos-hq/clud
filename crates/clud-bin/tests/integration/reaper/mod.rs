@@ -19,4 +19,13 @@ mod reaper_orphan_sweep_survival;
 /// from the candidate set (the #994 reaper flake, "candidates=[]" with
 /// `/proc/<pid>/environ` → EACCES). Serialize every test that performs a
 /// host-wide sweep.
-pub(crate) static REAPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REAPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the reaper serialization lock, recovering if a prior test panicked
+/// while holding it so a single failure never cascades into every sibling
+/// reaper test.
+pub(crate) fn lock_reaper_tests() -> std::sync::MutexGuard<'static, ()> {
+    REAPER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

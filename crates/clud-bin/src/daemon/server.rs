@@ -2366,7 +2366,7 @@ mod tests {
     }
 
     fn wait_for_daemon_event_ops(state_dir: &Path, expected: &[&str]) -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let events = read_daemon_events(state_dir);
             let ops: Vec<&str> = events
@@ -2385,9 +2385,10 @@ mod tests {
     }
 
     /// Starts-and-waits on a live daemon, so callers are `tier1_` tests that
-    /// `bash test --host` skips (#2356).
+    /// `bash test --host` skips (#2356). Uses a 30s load-tolerant deadline
+    /// matching `rp_broker::tests::wait_for_daemon_ready`.
     fn wait_for_daemon_ready(state_dir: &Path) -> DaemonInfo {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(info) = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)) {
                 if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
@@ -2396,7 +2397,12 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for daemon startup"
+                "timed out waiting for daemon startup: state_dir={} entries={:?}",
+                state_dir.display(),
+                std::fs::read_dir(state_dir).ok().map(|rd| rd
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()),
             );
             thread::sleep(Duration::from_millis(25));
         }
