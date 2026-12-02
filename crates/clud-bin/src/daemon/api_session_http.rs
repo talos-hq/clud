@@ -88,7 +88,8 @@ pub(super) fn set_test_headless_executable(
 }
 
 /// File a new API session's bulletin-board card: its id is the session id
-/// (the turn's `CLUD_BOARD_ID`), pre-populated with cwd, backend and parent.
+/// (the turn's `CLUD_BOARD_ID`), pre-populated with cwd, worktree, repo,
+/// branch, backend and parent. Starts idle until its first turn launches.
 fn register_board_card(record: &super::api_sessions::ApiSessionRecord, parent: Option<String>) {
     let update = super::board::AgentUpdate {
         id: record.id.clone(),
@@ -101,9 +102,7 @@ fn register_board_card(record: &super::api_sessions::ApiSessionRecord, parent: O
                 .into_owned(),
         ),
         kind: Some(record.backend.as_str().to_string()),
-        repo: super::gc_service::repo_branch_probe::origin_github_slug(&record.cwd),
-        branch: super::gc_service::repo_branch_probe::current_branch(&record.cwd),
-        working_on: None,
+        ..super::board::AgentUpdate::default()
     };
     if let Err(error) = super::board::register_agent(update) {
         eprintln!(

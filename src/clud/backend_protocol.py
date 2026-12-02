@@ -471,10 +471,14 @@ class BoardPost:
 class AgentCard:
     parent: str | None = None
     cwd: str | None = None
+    worktree: str | None = None
     kind: str | None = None
     repo: str | None = None
     branch: str | None = None
     working_on: str | None = None
+    state: str | None = None
+    lease_remaining_ms: int | None = None
+    idle_ms: int | None = None
 
     @classmethod
     def from_wire(cls, payload: object) -> "AgentCard":
@@ -482,14 +486,20 @@ class AgentCard:
         return cls(
             parent=_optional(fields, "parent", str),
             cwd=_optional(fields, "cwd", str),
+            worktree=_optional(fields, "worktree", str),
             kind=_optional(fields, "kind", str),
             repo=_optional(fields, "repo", str),
             branch=_optional(fields, "branch", str),
             working_on=_optional(fields, "working_on", str),
+            state=_optional(fields, "state", str),
+            lease_remaining_ms=_optional(fields, "lease_remaining_ms", int),
+            idle_ms=_optional(fields, "idle_ms", int),
         )
 
     def to_summary(self) -> dict[str, object]:
-        return {key: value for key, value in asdict(self).items() if value}
+        return {
+            key: value for key, value in asdict(self).items() if value is not None and value != ""
+        }
 
 
 @dataclass(frozen=True)
@@ -498,8 +508,10 @@ class AgentUpdate:
     working_on: str
     parent: str | None = None
     cwd: str | None = None
+    worktree: str | None = None
     repo: str | None = None
     branch: str | None = None
+    lease_ttl_ms: int | None = None
 
     def to_wire(self) -> dict[str, object]:
         return {key: value for key, value in asdict(self).items() if value is not None}
@@ -509,6 +521,7 @@ class AgentUpdate:
 class RepoLocation:
     repo: str | None = None
     branch: str | None = None
+    worktree: str | None = None
 
 
 @dataclass(frozen=True)

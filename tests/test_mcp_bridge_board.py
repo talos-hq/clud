@@ -242,12 +242,23 @@ def fake_directory(bridge, fake_api, monkeypatch):
     message_api = bridge._api
 
     async def api(endpoint, method, path, body=None, headers=None):
+        if path.startswith("/v1/board/repos"):
+            fake_api.append((method, path, body))
+            return 200, {"repos": []}
         if path.startswith("/v1/board/agents"):
             fake_api.append((method, path, body))
             if method == "POST":
                 card = {**cards.get(body["id"], {}), **body}
                 cards[body["id"]] = card
-                return 200, card
+                conflicts = [
+                    other
+                    for cid, other in cards.items()
+                    if cid != body["id"]
+                    and other.get("state") == "active"
+                    and other.get("worktree")
+                    and other.get("worktree") == card.get("worktree")
+                ]
+                return 200, ({**card, "conflicts": conflicts} if conflicts else card)
             ident = path.removeprefix("/v1/board/agents").lstrip("/").split("?")[0]
             if ident:
                 found = cards.get(urllib.parse.unquote(ident))
@@ -264,7 +275,7 @@ def fake_directory(bridge, fake_api, monkeypatch):
 def test_new_board_tools_are_discoverable(bridge) -> None:
     async def check() -> None:
         names = {tool.name for tool in await bridge.server.list_tools()}
-        assert {"board_status", "board_agents"} <= names
+        assert {"board_status", "board_agents", "board_repos"} <= names
 
     asyncio.run(check())
 
@@ -309,4 +320,84 @@ def test_git_facts_read_slug_and_branch_without_git(bridge, tmp_path) -> None:
     facts = bridge._git_facts(str(sub))
     assert facts.branch == "feat/board"
     assert facts.repo == "zackees/clud"
+    assert Path(facts.worktree) == tmp_path.resolve()
     assert bridge._github_slug("https://gitlab.com/a/b") == ""
+
+
+def test_board_status_lease_seconds_and_conflict_warning(
+    bridge, fake_api, fake_directory, tmp_path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/talos-hq/clud.git\n'
+    )
+    monkeypatch.chdir(repo)
+
+    # Negative lease_seconds is rejected before contacting the daemon.
+    bad = json.loads(asyncio.run(bridge.board_status("work", lease_seconds=-1)))
+    assert bad["code"] == "invalid_argument"
+    assert fake_api == []
+
+    # Default lease_seconds=0 omits lease_ttl_ms on the wire.
+    asyncio.run(bridge.board_status("step 1"))
+    assert "lease_ttl_ms" not in fake_api[-1][2]
+
+    # Explicit lease_seconds>0 forwards lease_ttl_ms and warns on active peer conflict.
+    fake_directory["other-worker"] = {
+        "id": "other-worker",
+        "worktree": str(repo.resolve()),
+        "state": "active",
+        "working_on": "editing tests",
+    }
+    res = json.loads(asyncio.run(bridge.board_status("step 2", lease_seconds=15)))
+    assert fake_api[-1][2]["lease_ttl_ms"] == 15_000
+    assert [c["id"] for c in res["conflicts"]] == ["other-worker"]
+    assert "other-worker" in res["warning"]
+
+
+def test_subagent_status_preserves_own_worktree_git_facts_without_repeating_cwd(
+    bridge, fake_directory, tmp_path, monkeypatch
+) -> None:
+    parent_repo = tmp_path / "parent-repo"
+    (parent_repo / ".git").mkdir(parents=True)
+    (parent_repo / ".git" / "HEAD").write_text("ref: refs/heads/parent-branch\n")
+    (parent_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/org/parent.git\n'
+    )
+    sub_repo = tmp_path / "sub-repo"
+    (sub_repo / ".git").mkdir(parents=True)
+    (sub_repo / ".git" / "HEAD").write_text("ref: refs/heads/sub-branch\n")
+    (sub_repo / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/org/sub.git\n'
+    )
+    monkeypatch.chdir(parent_repo)
+
+    sub = "sess-1/coder-1234"
+    asyncio.run(bridge.board_status("step 1", agent_id=sub, cwd=str(sub_repo)))
+    # Follow-up status update omitting cwd must keep sub_repo's git facts, not parent_repo's.
+    card = json.loads(asyncio.run(bridge.board_status("step 2", agent_id=sub)))
+    assert card["repo"] == "org/sub"
+    assert card["branch"] == "sub-branch"
+    assert Path(card["worktree"]) == sub_repo.resolve()
+
+
+def test_board_agents_and_repos_forward_filters(bridge, fake_api, fake_directory) -> None:
+    del fake_directory
+    asyncio.run(
+        bridge.board_agents(parent="boss", repo="talos-hq/clud", cwd="/r", active_only=True)
+    )
+    _, agents_path, _ = fake_api[-1]
+    assert agents_path.startswith("/v1/board/agents?")
+    assert "parent=boss" in agents_path
+    assert "repo=talos-hq%2Fclud" in agents_path
+    assert "cwd=%2Fr" in agents_path
+    assert "active_only=true" in agents_path
+
+    asyncio.run(bridge.board_repos(repo="talos-hq/clud", cwd="/r", active_only=True))
+    _, repos_path, _ = fake_api[-1]
+    assert repos_path.startswith("/v1/board/repos?")
+    assert "repo=talos-hq%2Fclud" in repos_path
+    assert "cwd=%2Fr" in repos_path
+    assert "active_only=true" in repos_path

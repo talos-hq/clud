@@ -2696,6 +2696,8 @@ fn run_backend_direct(
     loop_session: Option<&mut loop_artifacts::LoopSession>,
     banners: BannerCfgs,
 ) -> i32 {
+    let _board_presence = (!args.no_daemon && !args.dry_run)
+        .then(|| daemon::start_foreground_board_presence(args.daemon_state_dir.as_deref(), plan));
     match plan.launch_mode {
         backend::LaunchMode::Subprocess => runner::run_plan_subprocess(
             plan,

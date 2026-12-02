@@ -1,5 +1,7 @@
 //! Authenticated loopback transport for the daemon's HTTP API.
 
+use std::time::Duration;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -7,7 +9,7 @@ use crate::http_client::{Agent, AgentBuilder, Error, Request, Response};
 
 use super::http::ApiEndpoint;
 
-pub(super) struct ApiClient {
+pub(crate) struct ApiClient {
     base_url: String,
     authorization: String,
     agent: Agent,
@@ -15,12 +17,22 @@ pub(super) struct ApiClient {
 
 impl ApiClient {
     pub fn new(endpoint: ApiEndpoint<'_>) -> Self {
+        Self::with_timeout(endpoint, None, Duration::from_secs(30))
+    }
+
+    pub(crate) fn with_timeout(
+        endpoint: ApiEndpoint<'_>,
+        connect_timeout: Option<Duration>,
+        overall_timeout: Duration,
+    ) -> Self {
+        let mut builder = AgentBuilder::new().timeout(overall_timeout);
+        if let Some(connect) = connect_timeout {
+            builder = builder.timeout_connect(connect);
+        }
         Self {
             base_url: endpoint.base_url(),
             authorization: format!("Bearer {}", endpoint.token),
-            agent: AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(30))
-                .build(),
+            agent: builder.build(),
         }
     }
 

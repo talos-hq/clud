@@ -1,23 +1,62 @@
-//! `SubagentStart`: give each Claude Code subagent its own bulletin-board
-//! identity (docs/architecture/agent-board.md#sub-agents).
+//! `SubagentStart` / `SubagentStop`: give each Claude Code subagent its own
+//! bulletin-board identity and bounded worktree lease
+//! (docs/architecture/agent-board.md#sub-agents).
 //!
 //! A Claude Code subagent shares its parent's MCP connections, so the `clud`
-//! bridge it calls carries the *parent's* `CLUD_BOARD_ID`. This hook mints a
-//! child id under the parent's and hands it to the subagent as
-//! `additionalContext`, together with its cwd and parent; the subagent passes
-//! it back as the board tools' `agent_id` argument and fills its "working on
-//! now" slot with `board_status`.
+//! bridge it calls carries the *parent's* `CLUD_BOARD_ID`. `SubagentStart`
+//! mints a child id under the parent's, registers an active board card with
+//! the daemon (best-effort, bounded timeout) so peer agents immediately see
+//! the subagent occupying its worktree, and hands the id to the subagent as
+//! `additionalContext` (along with a warning if a sibling or unrelated active
+//! agent is already in that worktree). `SubagentStop` releases the lease
+//! immediately when the subagent exits.
 //!
-//! A `/grind` role holds no board tools, so it gets no board id (#2996): it is
-//! told how a rule added mid-run reaches it instead.
+//! A `/grind` role holds no board tools, so it still gets `grind_context()`
+//! unchanged (#2996), while its card is registered/released on the daemon so
+//! external workers can see it occupying the checkout.
 
 use serde_json::{json, Value};
 
-/// The harness event this module serves.
+/// Harness event fired when a Claude Code subagent starts.
 pub const SUBAGENT_START_EVENT: &str = "SubagentStart";
+
+/// Harness event fired when a Claude Code subagent finishes.
+pub const SUBAGENT_STOP_EVENT: &str = "SubagentStop";
 
 /// Longest slice of the harness's agent id kept in the board id.
 const AGENT_ID_CHARS: usize = 8;
+
+/// Parsed fields shared by `SubagentStart` and `SubagentStop` hook payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubagentPayload {
+    agent_id: String,
+    agent_type: String,
+    cwd: String,
+}
+
+fn parse_payload(stdin: &str) -> Option<SubagentPayload> {
+    let payload: Value = serde_json::from_str(stdin).ok()?;
+    let pick = |snake: &str, camel: &str| {
+        payload
+            .get(snake)
+            .or_else(|| payload.get(camel))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let cwd = match pick("cwd", "cwd") {
+        raw if !raw.trim().is_empty() => raw,
+        _ => std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    Some(SubagentPayload {
+        agent_id: pick("agent_id", "agentId"),
+        agent_type: pick("agent_type", "agentType"),
+        cwd,
+    })
+}
 
 /// The parent's board id: `CLUD_BOARD_ID`, else `CLUD_SESSION_ID`.
 fn parent_board_id() -> String {
@@ -41,6 +80,10 @@ fn slug(raw: &str) -> String {
         .to_string()
 }
 
+fn short_agent_suffix(agent_id: &str) -> String {
+    slug(agent_id).chars().take(AGENT_ID_CHARS).collect()
+}
+
 /// `<parent>/<agent_type>-<agent id prefix>`; a stable function of the
 /// payload, so a re-fired hook names the same agent.
 #[must_use]
@@ -49,7 +92,7 @@ pub fn subagent_board_id(parent: &str, agent_type: &str, agent_id: &str) -> Stri
         kind if kind.is_empty() => "agent".to_string(),
         kind => kind,
     };
-    let short: String = slug(agent_id).chars().take(AGENT_ID_CHARS).collect();
+    let short = short_agent_suffix(agent_id);
     let leaf = if short.is_empty() {
         kind
     } else {
@@ -62,11 +105,47 @@ pub fn subagent_board_id(parent: &str, agent_type: &str, agent_id: &str) -> Stri
     }
 }
 
+/// Format active same-worktree conflicts for `additionalContext`, excluding
+/// the subagent's own parent so a single subagent under its parent gets no
+/// false alarm while sibling subagents or unrelated workers warn immediately.
+fn format_conflict_warning(conflicts: &[Value], parent: &str) -> String {
+    let others: Vec<String> = conflicts
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            if !parent.is_empty() && id == parent {
+                return None;
+            }
+            let work = entry
+                .get("working_on")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if work.is_empty() {
+                Some(format!("`{id}`"))
+            } else {
+                Some(format!("`{id}` ({work})"))
+            }
+        })
+        .collect();
+    if others.is_empty() {
+        return String::new();
+    }
+    format!(
+        " WARNING: active agent(s) already occupy this worktree: {}. Coordinate via `board_post` or use another worktree before editing files.",
+        others.join(", ")
+    )
+}
+
 /// The context handed to a subagent that may hold the board tools. A
 /// subagent's `tools:` line decides whether it has them, and the hook cannot
 /// see that line, so the text is conditional (#2996).
 #[must_use]
 pub fn context(id: &str, parent: &str, cwd: &str) -> String {
+    context_with_warning(id, parent, cwd, "")
+}
+
+fn context_with_warning(id: &str, parent: &str, cwd: &str, warning: &str) -> String {
     let parent_line = if parent.is_empty() {
         "Your parent has no board id.".to_string()
     } else {
@@ -79,8 +158,9 @@ MCP server), your board id is `{id}`; your cwd is `{cwd}`. \
 `agent_id=\"{id}\"` to board_whoami, board_status, board_read and board_post, \
 otherwise you speak as your parent. First call \
 `board_status(agent_id=\"{id}\", cwd=\"{cwd}\", working_on=\"<one line>\")` to fill \
-your \"what I'm working on now\" slot, update it when your step changes, and \
-call `board_read(agent_id=\"{id}\")` between major steps for instructions. \
+your \"what I'm working on now\" slot, update it when your step changes, clear it \
+with `working_on=\"\"` when finished, and call `board_read(agent_id=\"{id}\")` \
+between major steps for instructions.{warning} \
 Without those tools, ignore this; you have no board access."
     )
 }
@@ -98,35 +178,96 @@ is not an error: apply the rule, then repeat the call if it is still correct.",
     )
 }
 
-/// Handle one `SubagentStart` payload; prints the hook output. Always exits 0:
-/// a board identity is a convenience, never a reason to block a subagent.
+fn start_registration_payload(id: &str, parent: &str, parsed: &SubagentPayload) -> Value {
+    let mut payload = json!({
+        "id": id,
+        "cwd": parsed.cwd,
+        "kind": if parsed.agent_type.is_empty() { "subagent" } else { parsed.agent_type.as_str() },
+        "active": true,
+        // Released immediately by SubagentStop on normal exit; 15m cap guards
+        // against long-running subagents losing their lease mid-task.
+        "lease_ttl_ms": crate::daemon::BOARD_MAX_LEASE_TTL_MS,
+    });
+    if !parent.is_empty() {
+        payload["parent"] = json!(parent);
+    }
+    payload
+}
+
+fn stop_release_payload(id: &str, parent: &str, parsed: &SubagentPayload) -> Value {
+    let mut payload = json!({
+        "id": id,
+        "release": true,
+    });
+    if !parent.is_empty() {
+        payload["parent"] = json!(parent);
+    }
+    if parsed.agent_type.trim().is_empty() {
+        let short = short_agent_suffix(&parsed.agent_id);
+        if !short.is_empty() {
+            payload["release_match_suffix"] = json!(format!("-{short}"));
+        }
+    }
+    payload
+}
+
+/// Handle one `SubagentStart` payload: register an active card with the
+/// daemon (best-effort) and print the hook output. Always exits 0: a board
+/// identity is a convenience, never a reason to block a subagent.
 #[must_use]
 pub fn run(stdin: &str) -> i32 {
-    let Some(output) = output_for(stdin, &parent_board_id()) else {
+    let Some(parsed) = parse_payload(stdin) else {
         return 0;
     };
+    let parent = parent_board_id();
+    let id = subagent_board_id(&parent, &parsed.agent_type, &parsed.agent_id);
+    let response =
+        crate::daemon::post_board_agent(None, &start_registration_payload(&id, &parent, &parsed));
+    let conflicts = response
+        .as_ref()
+        .and_then(|body| body.get("conflicts"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let output = build_output(&parsed, &parent, conflicts);
     println!("{output}");
     0
+}
+
+/// Handle one `SubagentStop` payload: best-effort release the subagent's
+/// board lease immediately. Always exits 0.
+#[must_use]
+pub fn run_stop(stdin: &str) -> i32 {
+    let Some(parsed) = parse_payload(stdin) else {
+        return 0;
+    };
+    let parent = parent_board_id();
+    let id = subagent_board_id(&parent, &parsed.agent_type, &parsed.agent_id);
+    let _ = crate::daemon::post_board_agent(None, &stop_release_payload(&id, &parent, &parsed));
+    0
+}
+
+fn build_output(parsed: &SubagentPayload, parent: &str, conflicts: &[Value]) -> Value {
+    let additional = if crate::block_bad_cmd::is_grind_agent(&parsed.agent_type) {
+        grind_context()
+    } else {
+        let id = subagent_board_id(parent, &parsed.agent_type, &parsed.agent_id);
+        let warning = format_conflict_warning(conflicts, parent);
+        context_with_warning(&id, parent, &parsed.cwd, &warning)
+    };
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": SUBAGENT_START_EVENT,
+            "additionalContext": additional,
+        }
+    })
 }
 
 /// The hook's stdout for `stdin`, or `None` when the payload is unusable.
 #[must_use]
 pub fn output_for(stdin: &str, parent: &str) -> Option<Value> {
-    let payload: Value = serde_json::from_str(stdin).ok()?;
-    let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("");
-    let agent_type = text("agent_type");
-    let additional = if crate::block_bad_cmd::is_grind_agent(agent_type) {
-        grind_context()
-    } else {
-        let id = subagent_board_id(parent, agent_type, text("agent_id"));
-        context(&id, parent, text("cwd"))
-    };
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": SUBAGENT_START_EVENT,
-            "additionalContext": additional,
-        }
-    }))
+    let parsed = parse_payload(stdin)?;
+    Some(build_output(&parsed, parent, &[]))
 }
 
 #[cfg(test)]
@@ -162,6 +303,42 @@ mod tests {
         assert!(ctx.contains("`main-7`"));
         assert!(ctx.contains("board_status(agent_id="));
         assert!(output_for("not json", "p").is_none());
+    }
+
+    #[test]
+    fn camel_case_payload_keys_are_accepted() {
+        let stdin = r#"{"hook_event_name":"SubagentStart","agentId":"abcdef0123","agentType":"Explore","cwd":"/repo"}"#;
+        let out = output_for(stdin, "boss").unwrap();
+        let ctx = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("`boss/explore-abcdef01`"));
+    }
+
+    #[test]
+    fn conflict_warning_skips_parent_but_warns_on_sibling_or_unrelated_agent() {
+        let parent_only = vec![json!({"id": "boss", "working_on": "orchestrating"})];
+        assert_eq!(format_conflict_warning(&parent_only, "boss"), "");
+
+        let sibling = vec![
+            json!({"id": "boss", "working_on": "orchestrating"}),
+            json!({"id": "boss/coder-11112222", "working_on": "editing main.rs"}),
+        ];
+        let warning = format_conflict_warning(&sibling, "boss");
+        assert!(warning.contains("WARNING:"));
+        assert!(warning.contains("`boss/coder-11112222` (editing main.rs)"));
+        assert!(!warning.contains("`boss` ("));
+    }
+
+    #[test]
+    fn stop_payload_adds_suffix_fallback_when_agent_type_missing() {
+        let parsed = parse_payload(r#"{"agentId":"deadbeef99","cwd":"/repo"}"#).unwrap();
+        let id = subagent_board_id("boss", &parsed.agent_type, &parsed.agent_id);
+        let body = stop_release_payload(&id, "boss", &parsed);
+        assert_eq!(body["id"], "boss/agent-deadbeef");
+        assert_eq!(body["parent"], "boss");
+        assert_eq!(body["release"], true);
+        assert_eq!(body["release_match_suffix"], "-deadbeef");
     }
 
     fn additional(agent_type: &str) -> String {

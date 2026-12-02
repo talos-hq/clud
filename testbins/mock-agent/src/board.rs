@@ -52,9 +52,9 @@ impl Api {
         serde_json::from_str(payload).ok()
     }
 
-    fn status(&self, id: &str, working_on: &str) {
+    fn status(&self, id: &str, working_on: &str) -> Option<serde_json::Value> {
         let card = serde_json::json!({"id": id, "working_on": working_on});
-        let _ = self.call("POST", "/v1/board/agents", Some(&card));
+        self.call("POST", "/v1/board/agents", Some(&card))
     }
 
     fn post(&self, from: &str, to: &str, body: &str) {
@@ -104,19 +104,37 @@ pub fn run_if_enabled() {
     let card = api
         .call("GET", &format!("/v1/board/agents/{id}"), None)
         .unwrap_or_default();
-    api.status(&id, "mock: waiting for instructions");
+    let status_reply = api
+        .status(&id, "mock: waiting for instructions")
+        .unwrap_or_default();
+    let conflict_ids: Vec<&str> = status_reply["conflicts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    let conflict_suffix = if conflict_ids.is_empty() {
+        String::new()
+    } else {
+        format!(" conflicts=[{}]", conflict_ids.join(","))
+    };
     api.post(
         &id,
         &parent,
-        &format!("ready: {id} in {}", card["cwd"].as_str().unwrap_or("?")),
+        &format!(
+            "ready: {id} in {}{conflict_suffix}",
+            card["cwd"].as_str().unwrap_or("?")
+        ),
     );
     let instruction = api.instruction(&id, &parent, WAIT_FOR_INSTRUCTION);
     match &instruction {
         Some(body) => {
-            api.status(&id, &format!("mock: done with {body}"));
+            let _ = api.status(&id, &format!("mock: done with {body}"));
             api.post(&id, &parent, &format!("ack: {body}"));
         }
-        None => api.status(&id, "mock: gave up waiting"),
+        None => {
+            let _ = api.status(&id, "mock: gave up waiting");
+        }
     }
     println!(
         "{}",
@@ -126,6 +144,7 @@ pub fn run_if_enabled() {
             "state_dir": std::env::var("CLUD_DAEMON_STATE_DIR").ok(),
             "port": api.port,
             "card": card,
+            "conflicts": conflict_ids,
             "instruction": instruction,
         }})
     );

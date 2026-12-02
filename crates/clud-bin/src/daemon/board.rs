@@ -1,26 +1,23 @@
-//! Agent message bulletin board: `/v1/board/messages`.
+//! Agent message bulletin board (`/v1/board/messages`) and worktree-aware
+//! agent occupancy directory (`/v1/board/agents`, `/v1/board/repos`).
 //!
 //! clud, Hermes and other agents post short messages addressed to an agent
-//! (by its `CLUD_SESSION_ID`) or to `all`. An agent connected through the
-//! `clud` MCP bridge reads its mail with a cursor, so each read returns only
-//! what arrived since the last one. The board lives in daemon memory and is
-//! bounded: a daemon restart forgets it, and the oldest messages fall off once
-//! `MAX_MESSAGES` is reached.
-//!
-//! Alongside the messages the board keeps an **agent directory**
-//! (`/v1/board/agents`): one card per agent with its id, the id of the agent
-//! that spawned it, its working directory and a free-text "what I'm working on
-//! now" slot. The daemon writes a card when `session_start` creates a
-//! sub-agent session; agents (main or sub) upsert their own card through the
-//! bridge's `board_status` tool.
+//! (by its `CLUD_BOARD_ID` / `CLUD_SESSION_ID`) or to `all`. Alongside the
+//! messages the board tracks each agent's cwd, canonical `worktree`, git
+//! `repo`/`branch`, and a time-bounded activity lease so agents can see who is
+//! actively working in which checkout and avoid stomping each other.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Method, Request};
 
+pub(crate) use super::board_agents::{
+    AgentCard, AgentCardView, AgentFilter, AgentUpdate, Agents, StateFilter, UpsertResponse,
+    MAX_LEASE_TTL_MS,
+};
 use super::http::http_response::{read_body, respond_json};
 
 /// Recipient that every agent's read includes.
@@ -53,139 +50,14 @@ struct PageDto {
     next_cursor: u64,
 }
 
-/// Most agent cards kept; the least recently updated card is dropped first.
-const MAX_AGENTS: usize = 512;
-const MAX_STATUS_CHARS: usize = 2048;
-const MAX_CWD_CHARS: usize = 4096;
-
-/// One agent's entry in the board's directory.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub(crate) struct AgentCard {
-    pub id: String,
-    /// Board id of the agent that spawned this one; empty for a root agent.
-    #[serde(default)]
-    pub parent: String,
-    #[serde(default)]
-    pub cwd: String,
-    /// `claude`, `codex`, a Claude Code subagent type, ...; informational.
-    #[serde(default)]
-    pub kind: String,
-    /// GitHub `owner/repo` of the agent's checkout, when it has one.
-    #[serde(default)]
-    pub repo: String,
-    /// Branch checked out in the agent's cwd.
-    #[serde(default)]
-    pub branch: String,
-    /// The "what I'm working on now" slot.
-    #[serde(default)]
-    pub working_on: String,
-    #[serde(default)]
-    pub updated_ms: u64,
-}
-
-/// A partial card: absent fields keep their stored value.
-#[derive(Debug, Deserialize, Default)]
-pub(crate) struct AgentUpdate {
-    pub id: String,
-    #[serde(default)]
-    pub parent: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub repo: Option<String>,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub working_on: Option<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct Agents {
-    cards: BTreeMap<String, AgentCard>,
-}
-
-fn too_long(value: Option<&String>, max: usize) -> bool {
-    value.is_some_and(|v| v.chars().count() > max)
-}
-
-impl Agents {
-    /// Create or merge a card; returns the stored result.
-    pub(crate) fn upsert(
-        &mut self,
-        update: AgentUpdate,
-        at_ms: u64,
-    ) -> Result<AgentCard, &'static str> {
-        let id = update.id.trim();
-        if id.is_empty() || id.chars().count() > MAX_NAME_CHARS || id == BROADCAST {
-            return Err("`id` must be a non-empty agent id other than \"all\"");
-        }
-        if too_long(update.parent.as_ref(), MAX_NAME_CHARS)
-            || too_long(update.kind.as_ref(), MAX_NAME_CHARS)
-            || too_long(update.repo.as_ref(), MAX_NAME_CHARS)
-            || too_long(update.branch.as_ref(), MAX_NAME_CHARS)
-            || too_long(update.cwd.as_ref(), MAX_CWD_CHARS)
-            || too_long(update.working_on.as_ref(), MAX_STATUS_CHARS)
-        {
-            return Err("a card field is too long");
-        }
-        if !self.cards.contains_key(id) && self.cards.len() >= MAX_AGENTS {
-            if let Some(stalest) = self
-                .cards
-                .values()
-                .min_by_key(|card| card.updated_ms)
-                .map(|card| card.id.clone())
-            {
-                self.cards.remove(&stalest);
-            }
-        }
-        let card = self
-            .cards
-            .entry(id.to_string())
-            .or_insert_with(|| AgentCard {
-                id: id.to_string(),
-                ..AgentCard::default()
-            });
-        let fields = [
-            (&mut card.parent, update.parent),
-            (&mut card.cwd, update.cwd),
-            (&mut card.kind, update.kind),
-            (&mut card.repo, update.repo),
-            (&mut card.branch, update.branch),
-            (&mut card.working_on, update.working_on),
-        ];
-        for (slot, value) in fields {
-            if let Some(value) = value {
-                *slot = value.trim().to_string();
-            }
-        }
-        card.updated_ms = at_ms;
-        Ok(card.clone())
-    }
-
-    pub(crate) fn get(&self, id: &str) -> Option<AgentCard> {
-        self.cards.get(id).cloned()
-    }
-
-    /// Every card, or only the direct children of `parent` when it is set.
-    pub(crate) fn list(&self, parent: Option<&str>) -> Vec<AgentCard> {
-        self.cards
-            .values()
-            .filter(|card| parent.is_none_or(|p| card.parent == p))
-            .cloned()
-            .collect()
-    }
-}
-
 fn agents() -> &'static Mutex<Agents> {
     static AGENTS: OnceLock<Mutex<Agents>> = OnceLock::new();
     AGENTS.get_or_init(|| Mutex::new(Agents::default()))
 }
 
 /// Record (or merge) an agent's card. Used by the daemon when it creates a
-/// sub-agent session, so the card exists before the agent's first turn.
-pub(crate) fn register_agent(update: AgentUpdate) -> Result<AgentCard, &'static str> {
+/// sub-agent session or handles `POST /v1/board/agents`.
+pub(crate) fn register_agent(update: AgentUpdate) -> Result<UpsertResponse, &'static str> {
     agents()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -198,6 +70,47 @@ pub(crate) fn agent_card(id: &str) -> Option<AgentCard> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(id)
+}
+
+/// Activate (or re-hydrate) a daemon API session's board lease for `turn_id`.
+pub(crate) fn activate_session_turn(record: &super::api_sessions::ApiSessionRecord, turn_id: &str) {
+    let cwd = crate::path_norm::strip_verbatim(&record.cwd)
+        .to_string_lossy()
+        .into_owned();
+    let update = AgentUpdate {
+        id: record.id.clone(),
+        cwd: Some(cwd),
+        kind: Some(record.backend.as_str().to_string()),
+        ..AgentUpdate::default()
+    };
+    let _ = agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .activate_turn(update, turn_id, now_ms());
+}
+
+/// Throttled lease renewal while `turn_id` is streaming output.
+pub(crate) fn touch_session_turn(session_id: &str, turn_id: &str) {
+    let _ = agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .touch_turn(session_id, turn_id, now_ms());
+}
+
+/// Release a daemon session's lease if `turn_id` is still its active turn.
+pub(crate) fn release_session_turn(session_id: &str, turn_id: &str) {
+    let _ = agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .release_turn(session_id, turn_id, now_ms());
+}
+
+/// Unconditionally release an agent's lease (e.g. on `kill` or `interrupt`).
+pub(crate) fn release_lease(id: &str) -> Option<AgentCardView> {
+    agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .release(id, now_ms())
 }
 
 #[derive(Default)]
@@ -277,7 +190,9 @@ pub(super) fn notify(to: &str, body: &str) {
     }
 }
 
-fn now_ms() -> u64 {
+/// Wall-clock epoch ms. Deliberately `SystemTime` (not `Instant`) so laptop
+/// sleep/suspend naturally expires stale leases on wake.
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -290,19 +205,52 @@ fn query_value<'a>(url: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+fn query_decoded(url: &str, name: &str) -> Option<String> {
+    query_value(url, name)
+        .map(|raw| percent_decode(raw, true))
+        .filter(|v| !v.is_empty())
+}
+
+fn query_bool(url: &str, name: &str) -> bool {
+    matches!(
+        query_value(url, name)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn parse_state_filter(url: &str) -> Result<Option<StateFilter>, &'static str> {
+    if query_bool(url, "active_only") {
+        return Ok(Some(StateFilter::Active));
+    }
+    match query_decoded(url, "state") {
+        Some(raw) => StateFilter::parse(&raw)
+            .map(Some)
+            .ok_or("`state` must be \"active\", \"idle\", or \"all\""),
+        None => Ok(None),
+    }
+}
+
 fn error(request: Request, status: u16, code: &str, message: &str) {
     let body = serde_json::json!({"code": code, "message": message});
     respond_json(request, status, body.to_string().as_bytes());
 }
 
-/// Route `/v1/board/messages`; hands the request back when the path is not
-/// the board's.
-pub(super) fn handle(
-    mut request: Request,
-    method: &Method,
-    path: &str,
-    url: &str,
-) -> Option<Request> {
+fn respond_serialized<T: Serialize>(request: Request, status: u16, value: &T) {
+    respond_json(
+        request,
+        status,
+        &serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+    );
+}
+
+/// Route `/v1/board/*`; hands the request back when the path is not the board's.
+pub(super) fn handle(request: Request, method: &Method, path: &str, url: &str) -> Option<Request> {
+    if path == "/v1/board/repos" {
+        handle_repos(request, method, url);
+        return None;
+    }
     if path == "/v1/board/agents" || path.starts_with("/v1/board/agents/") {
         handle_agents(request, method, path, url);
         return None;
@@ -311,90 +259,125 @@ pub(super) fn handle(
         return Some(request);
     }
     match method {
-        Method::Post => {
-            let Some(dto) = read_body(&mut request)
-                .ok()
-                .and_then(|body| serde_json::from_slice::<PostDto>(&body).ok())
-            else {
-                error(
-                    request,
-                    400,
-                    "invalid_request",
-                    "expected {to, body, from?}",
-                );
-                return None;
-            };
-            let posted = board()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .post(&dto.from, &dto.to, &dto.body, now_ms());
-            match posted {
-                Ok(message) => respond_json(
-                    request,
-                    201,
-                    &serde_json::to_vec(&message).unwrap_or_else(|_| b"{}".to_vec()),
-                ),
-                Err(message) => error(request, 400, "invalid_request", message),
-            }
-        }
-        Method::Get => {
-            let to = query_value(url, "to")
-                .map(percent_decode)
-                .unwrap_or_default();
-            let after = query_value(url, "after")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let limit = query_value(url, "limit")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(MAX_PAGE);
-            let (messages, next_cursor) = board()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .read(&to, after, limit);
-            let page = PageDto {
-                messages,
-                next_cursor,
-            };
-            respond_json(
-                request,
-                200,
-                &serde_json::to_vec(&page).unwrap_or_else(|_| b"{}".to_vec()),
-            );
-        }
+        Method::Post => handle_post_message(request),
+        Method::Get => handle_get_messages(request, url),
         _ => error(request, 405, "method_not_allowed", "use GET or POST"),
     }
     None
 }
 
-fn respond_card(request: Request, status: u16, card: &AgentCard) {
-    respond_json(
+fn handle_post_message(mut request: Request) {
+    let Some(dto) = read_body(&mut request)
+        .ok()
+        .and_then(|body| serde_json::from_slice::<PostDto>(&body).ok())
+    else {
+        error(
+            request,
+            400,
+            "invalid_request",
+            "expected {to, body, from?}",
+        );
+        return;
+    };
+    let posted = board()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .post(&dto.from, &dto.to, &dto.body, now_ms());
+    match posted {
+        Ok(message) => respond_serialized(request, 201, &message),
+        Err(message) => error(request, 400, "invalid_request", message),
+    }
+}
+
+fn handle_get_messages(request: Request, url: &str) {
+    let to = query_value(url, "to")
+        .map(|raw| percent_decode(raw, true))
+        .unwrap_or_default();
+    let after = query_value(url, "after")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let limit = query_value(url, "limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(MAX_PAGE);
+    let (messages, next_cursor) = board()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .read(&to, after, limit);
+    respond_serialized(
         request,
-        status,
-        &serde_json::to_vec(card).unwrap_or_else(|_| b"{}".to_vec()),
+        200,
+        &PageDto {
+            messages,
+            next_cursor,
+        },
     );
 }
 
-/// `/v1/board/agents`: `GET` lists cards (`?parent=<id>` narrows to one
-/// agent's children), `POST` upserts one; `GET /v1/board/agents/<id>` reads one.
+fn handle_repos(request: Request, method: &Method, url: &str) {
+    if !matches!(method, Method::Get) {
+        error(request, 405, "method_not_allowed", "use GET");
+        return;
+    }
+    let state = match parse_state_filter(url) {
+        Ok(state) => state,
+        Err(msg) => {
+            error(request, 400, "invalid_request", msg);
+            return;
+        }
+    };
+    let repo = query_decoded(url, "repo");
+    let cwd = query_decoded(url, "cwd");
+    let worktree = query_decoded(url, "worktree");
+    let filter = AgentFilter {
+        parent: None,
+        repo: repo.as_deref(),
+        cwd: cwd.as_deref(),
+        worktree: worktree.as_deref(),
+        state,
+    };
+    let repos = agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .repos(&filter, now_ms());
+    let body = serde_json::json!({ "repos": repos });
+    respond_json(request, 200, body.to_string().as_bytes());
+}
+
+/// Parse `/v1/board/agents/...` into `(raw_id, is_lease_subresource)` BEFORE
+/// percent-decoding so `%2F` inside subagent ids never collides with `/lease`.
+/// Path segments keep literal `+` intact per RFC 3986.
+fn parse_agent_subpath(path: &str) -> Option<(String, bool)> {
+    let tail = path.strip_prefix("/v1/board/agents/")?;
+    if let Some(raw_id) = tail.strip_suffix("/lease") {
+        let id = percent_decode(raw_id, false);
+        return (!id.is_empty()).then_some((id, true));
+    }
+    let id = percent_decode(tail, false);
+    (!id.is_empty()).then_some((id, false))
+}
+
+/// `/v1/board/agents`: `GET` lists cards (filterable by `parent`, `repo`,
+/// `cwd`, `worktree`, `active_only`/`state`), `POST` upserts one and returns
+/// any active same-worktree `conflicts`, `GET /v1/board/agents/<id>` reads
+/// one, and `DELETE /v1/board/agents/<id>/lease` releases an active lease.
 fn handle_agents(mut request: Request, method: &Method, path: &str, url: &str) {
-    let one = path
-        .strip_prefix("/v1/board/agents/")
-        .map(percent_decode)
-        .filter(|id| !id.is_empty());
-    match (method, one) {
-        (Method::Get, Some(id)) => match agent_card(&id) {
-            Some(card) => respond_card(request, 200, &card),
-            None => error(request, 404, "not_found", "no such agent"),
-        },
-        (Method::Get, None) => {
-            let parent = query_value(url, "parent").map(percent_decode);
-            let cards = agents()
+    let sub = parse_agent_subpath(path);
+    match (method, sub) {
+        (Method::Get, Some((id, false))) => {
+            let view = agents()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .list(parent.as_deref());
-            let body = serde_json::json!({ "agents": cards });
-            respond_json(request, 200, body.to_string().as_bytes());
+                .get_view(&id, now_ms());
+            match view {
+                Some(card) => respond_serialized(request, 200, &card),
+                None => error(request, 404, "not_found", "no such agent"),
+            }
         }
+        (Method::Delete, Some((id, true))) => match release_lease(&id) {
+            Some(card) => respond_serialized(request, 200, &card),
+            None => error(request, 404, "not_found", "no such agent"),
+        },
+        (Method::Get, None) => handle_list_agents(request, url),
         (Method::Post, None) => {
             let Some(update) = read_body(&mut request)
                 .ok()
@@ -404,20 +387,56 @@ fn handle_agents(mut request: Request, method: &Method, path: &str, url: &str) {
                     request,
                     400,
                     "invalid_request",
-                    "expected {id, parent?, cwd?, kind?, repo?, branch?, working_on?}",
+                    "expected {id, parent?, cwd?, worktree?, kind?, repo?, branch?, working_on?, lease_ttl_ms?, active?, release?}",
                 );
                 return;
             };
             match register_agent(update) {
-                Ok(card) => respond_card(request, 200, &card),
+                Ok(response) => respond_serialized(request, 200, &response),
                 Err(message) => error(request, 400, "invalid_request", message),
             }
         }
-        _ => error(request, 405, "method_not_allowed", "use GET or POST"),
+        _ => error(
+            request,
+            405,
+            "method_not_allowed",
+            "use GET, POST, or DELETE /v1/board/agents/<id>/lease",
+        ),
     }
 }
 
-fn percent_decode(raw: &str) -> String {
+fn handle_list_agents(request: Request, url: &str) {
+    let state = match parse_state_filter(url) {
+        Ok(state) => state,
+        Err(msg) => {
+            error(request, 400, "invalid_request", msg);
+            return;
+        }
+    };
+    let parent = query_decoded(url, "parent");
+    let repo = query_decoded(url, "repo");
+    let cwd = query_decoded(url, "cwd");
+    let worktree = query_decoded(url, "worktree");
+    let filter = AgentFilter {
+        parent: parent.as_deref(),
+        repo: repo.as_deref(),
+        cwd: cwd.as_deref(),
+        worktree: worktree.as_deref(),
+        state,
+    };
+    let (cards, active_count, idle_count) = agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .list_views(&filter, now_ms());
+    let body = serde_json::json!({
+        "agents": cards,
+        "active_count": active_count,
+        "idle_count": idle_count,
+    });
+    respond_json(request, 200, body.to_string().as_bytes());
+}
+
+fn percent_decode(raw: &str, plus_as_space: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -436,7 +455,7 @@ fn percent_decode(raw: &str) -> String {
                     None => out.push(b'%'),
                 }
             }
-            b'+' => out.push(b' '),
+            b'+' if plus_as_space => out.push(b' '),
             byte => out.push(byte),
         }
         i += 1;
@@ -447,6 +466,7 @@ fn percent_decode(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::board_agents::MAX_AGENTS;
 
     fn update(id: &str) -> AgentUpdate {
         AgentUpdate {
@@ -471,7 +491,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let card = agents
+        let res = agents
             .upsert(
                 AgentUpdate {
                     working_on: Some("fixing the parser".into()),
@@ -480,20 +500,25 @@ mod tests {
                 2,
             )
             .unwrap();
-        assert_eq!(card.parent, "main");
-        assert_eq!(card.cwd, "/repo");
-        assert_eq!(card.working_on, "fixing the parser");
-        assert_eq!(card.repo, "zackees/clud");
-        assert_eq!(card.branch, "feat/x");
-        assert_eq!(card.updated_ms, 2);
+        assert_eq!(res.card.parent, "main");
+        assert_eq!(res.card.working_on, "fixing the parser");
+        assert_eq!(res.card.repo, "zackees/clud");
+        assert_eq!(res.card.branch, "feat/x");
+        assert_eq!(res.card.updated_ms, 2);
+        assert_eq!(res.card.state, "active");
         agents.upsert(update("other"), 3).unwrap();
-        let children: Vec<_> = agents
-            .list(Some("main"))
-            .into_iter()
-            .map(|c| c.id)
-            .collect();
-        assert_eq!(children, ["sub-1"]);
-        assert_eq!(agents.list(None).len(), 2);
+        let (children, _, _) = agents.list_views(
+            &AgentFilter {
+                parent: Some("main"),
+                ..AgentFilter::default()
+            },
+            3,
+        );
+        assert_eq!(
+            children.into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            ["sub-1"]
+        );
+        assert_eq!(agents.list_views(&AgentFilter::default(), 3).0.len(), 2);
     }
 
     #[test]
@@ -507,9 +532,36 @@ mod tests {
                 .unwrap();
         }
         agents.upsert(update("newest"), 10_000).unwrap();
-        assert_eq!(agents.list(None).len(), MAX_AGENTS);
+        assert_eq!(
+            agents.list_views(&AgentFilter::default(), 10_000).0.len(),
+            MAX_AGENTS
+        );
         assert!(agents.get("a0").is_none());
         assert!(agents.get("newest").is_some());
+    }
+
+    #[test]
+    fn subpath_parses_encoded_subagent_ids_and_lease_suffix_before_decoding() {
+        assert_eq!(
+            parse_agent_subpath("/v1/board/agents/boss%2Fexplore-1234/lease"),
+            Some(("boss/explore-1234".to_string(), true))
+        );
+        assert_eq!(
+            parse_agent_subpath("/v1/board/agents/boss%2Flease"),
+            Some(("boss/lease".to_string(), false))
+        );
+        assert_eq!(
+            parse_agent_subpath("/v1/board/agents/boss%2Flease/lease"),
+            Some(("boss/lease".to_string(), true))
+        );
+        assert_eq!(
+            parse_agent_subpath("/v1/board/agents/worker+1"),
+            Some(("worker+1".to_string(), false))
+        );
+        assert_eq!(
+            parse_agent_subpath("/v1/board/agents/worker+1/lease"),
+            Some(("worker+1".to_string(), true))
+        );
     }
 
     #[test]
@@ -569,7 +621,9 @@ mod tests {
     fn query_values_decode() {
         let url = "/v1/board/messages?to=sess%2D1&after=4";
         assert_eq!(
-            query_value(url, "to").map(percent_decode).unwrap(),
+            query_value(url, "to")
+                .map(|raw| percent_decode(raw, true))
+                .unwrap(),
             "sess-1"
         );
         assert_eq!(query_value(url, "after"), Some("4"));

@@ -11,6 +11,9 @@ pub mod api_turn_controller;
 mod attach;
 mod attach_input;
 mod board;
+mod board_agents;
+mod board_client;
+mod board_location;
 mod checkout_claims;
 mod client;
 mod client_compat;
@@ -49,6 +52,9 @@ mod wire_prost;
 mod worker;
 mod worker_shared;
 
+pub(crate) use board::MAX_LEASE_TTL_MS as BOARD_MAX_LEASE_TTL_MS;
+pub(crate) use board_client::{post_board_agent, touch_foreground_board_lease_throttled};
+pub use board_client::{start_foreground_board_presence, ForegroundBoardPresence};
 pub(crate) use checkout_claims::claimed_by_other;
 pub use checkout_claims::{
     foreground_session_id, run_claim_command, start_foreground_presence, ForegroundCheckoutPresence,
