@@ -231,9 +231,11 @@ above. Each name's own argv is that tool's, not clud's.
 | `clud-installer` | native installer |
 | `clud-install` | native installer |
 | `clud-setup` | native installer |
+| `zach-help-me` | remote assistance (`clud.bot/zach-help-me`) |
 
-Installer names also match with a browser download suffix
-(`clud-installer (1)`). Three hidden argv[1] forms reach the same entry
+Download-alias names (`clud-installer`, `clud-install`, `clud-setup`,
+`zach-help-me`) also match with a browser download suffix
+(`clud-installer (1)`, `zach-help-me (1)`). Three hidden argv[1] forms reach the same entry
 points without an alias: `clud __cmd-scan [ARGS]`, `clud __shim <ALIAS> [ARGS]` and
 `clud __link-aliases <DIR>`.
 

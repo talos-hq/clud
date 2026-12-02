@@ -1186,3 +1186,135 @@ fn a_dropped_first_attempt_at_startup_is_retried() {
     client.wait_for("clud.bot has ended a connection");
     assert_eq!(client.wait_exit(), 0);
 }
+
+fn run_zach_help_me_cli(
+    alias_path: &Path,
+    args: &[&str],
+    connect_url: Option<&str>,
+) -> (i32, String) {
+    let mut argv = vec![alias_path.to_string_lossy().into_owned()];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(name, _)| name != "CLUD_CONNECT_URL")
+        .collect();
+    if let Some(url) = connect_url {
+        vars.push(("CLUD_CONNECT_URL".into(), url.into()));
+    }
+    let process = NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(argv),
+        cwd: None,
+        env: Some(vars),
+        capture: true,
+        stderr_mode: StderrMode::Stdout,
+        creationflags: None,
+        create_process_group: false,
+        stdin_mode: StdinMode::Null,
+        nice: None,
+        address_space_limit_bytes: None,
+    });
+    process.start().unwrap();
+    let code = process.wait(Some(WAIT)).unwrap();
+    let mut out = String::new();
+    while let ReadStatus::Line(event) = process.read_combined(Some(Duration::from_millis(50))) {
+        out.push_str(&String::from_utf8_lossy(&event.line));
+        out.push('\n');
+    }
+    (code, out)
+}
+
+fn start_zach_help_me_session(program: &Path, origin: &str) -> Client {
+    let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(name, _)| name != "CLUD_CONNECT_URL")
+        .collect();
+    vars.push(("CLUD_CONNECT_URL".into(), origin.into()));
+    let process = Arc::new(NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(vec![program.to_string_lossy().into_owned()]),
+        cwd: Some(cwd.path().to_path_buf()),
+        env: Some(vars),
+        capture: true,
+        stderr_mode: StderrMode::Stdout,
+        creationflags: None,
+        create_process_group: false,
+        stdin_mode: StdinMode::Piped,
+        nice: None,
+        address_space_limit_bytes: None,
+    }));
+    process.start().unwrap();
+    let output = Arc::new(Mutex::new(String::new()));
+    let (reader, sink) = (Arc::clone(&process), Arc::clone(&output));
+    std::thread::spawn(move || loop {
+        match reader.read_combined(Some(Duration::from_millis(50))) {
+            ReadStatus::Line(event) => {
+                let mut text = sink.lock().unwrap();
+                text.push_str(&String::from_utf8_lossy(&event.line));
+                text.push('\n');
+            }
+            ReadStatus::Eof => break,
+            ReadStatus::Timeout => {}
+        }
+    });
+    Client {
+        process,
+        output,
+        _cwd: cwd,
+    }
+}
+
+/// Invoking the signed `clud` binary under argv[0] = `zach-help-me` (including
+/// browser duplicate download suffixes like `zach-help-me (1)`) connects
+/// directly with zero CLI arguments, keeps explicit terminal consent, and
+/// rejects non-loopback `CLUD_CONNECT_URL` overrides.
+#[test]
+fn zach_help_me_argv0_connects_with_consent_and_guards_origin() {
+    let bin_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let source = exe::bin_path("clud", option_env!("CARGO_BIN_EXE_clud"));
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let alias = bin_dir.path().join(format!("zach-help-me{suffix}"));
+    let duplicate = bin_dir.path().join(format!("zach-help-me (1){suffix}"));
+    clud::alias_link::install_alias(&source, &alias).unwrap();
+    clud::alias_link::install_alias(&source, &duplicate).unwrap();
+
+    // --help and --version never touch the network.
+    let (code, help) = run_zach_help_me_cli(&alias, &["--help"], Some("https://evil.example"));
+    assert_eq!(code, 0, "{help}");
+    assert!(help.contains("clud.bot"), "{help}");
+    let (code, version) = run_zach_help_me_cli(&duplicate, &["--version"], None);
+    assert_eq!(code, 0, "{version}");
+    assert!(version.starts_with("clud "), "{version}");
+
+    // Unexpected args and non-loopback overrides fail closed before any network call.
+    let (code, err) = run_zach_help_me_cli(&alias, &["evil.example"], None);
+    assert_eq!(code, 2, "{err}");
+    let (code, err) = run_zach_help_me_cli(&alias, &[], Some("https://evil.example"));
+    assert_eq!(code, 2, "{err}");
+
+    // Zero-arg launch via both `zach-help-me` and `zach-help-me (1)` opens the
+    // full consent-gated session against the loopback operator server.
+    for program in [&alias, &duplicate] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = start_zach_help_me_session(program, &origin);
+
+        let _ = serve_session_creation(&listener);
+        let (mut operator, _path) = Operator::accept_path(&listener);
+        client.wait_for(KEYWORD);
+        operator.send(json!({"type":"hello", "state":"pending"}));
+        operator.wait_event("caps");
+        operator.send(json!({"type":"state", "state":"accepted"}));
+        client.wait_for("Operator accepted the connection.");
+
+        // Deny first: no PTY opens.
+        assert!(!request_control(&client, &mut operator, "req-deny", "n"));
+
+        // Grant second: PTY opens, command executes, output returns.
+        open_shell(&client, &mut operator);
+        let (command, marker) = print_marker();
+        operator.type_into_shell(command);
+        operator.wait_shell_output(marker);
+
+        operator.send(json!({"type":"disconnect"}));
+        client.wait_for("clud.bot has ended a connection");
+        assert_eq!(client.wait_exit(), 0);
+    }
+}

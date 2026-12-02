@@ -28,6 +28,8 @@ pub const CMD_SCAN: &str = "clud-cmd-scan";
 pub const LEGACY_CMD_SCAN: &str = "clud-block-bad-cmd";
 /// The `--registry` / passthrough personality's own name.
 pub const SHIM: &str = "clud-shim";
+/// The downloaded remote-assistance personality (`clud.bot/zach-help-me`).
+pub const ZACH_HELP_ME: &str = "zach-help-me";
 
 /// `clud __cmd-scan`.
 pub const CMD_SCAN_SUBCOMMAND: &str = "__cmd-scan";
@@ -45,6 +47,8 @@ pub enum Personality {
     /// `clud-remote-shell`: the remote-assistance PTY's session leader.
     RemoteShell,
     Installer,
+    /// `zach-help-me`: downloaded alias that connects directly to `clud.bot`.
+    ZachHelpMe,
 }
 
 /// Every name `clud` answers to besides its own, in materialization order.
@@ -82,6 +86,8 @@ fn personality_for_name(name: &str) -> Option<Personality> {
         .unwrap_or(name);
     if matches!(stem, "clud-installer" | "clud-install" | "clud-setup") {
         Some(Personality::Installer)
+    } else if stem == ZACH_HELP_ME {
+        Some(Personality::ZachHelpMe)
     } else if name == "clud-secret" {
         Some(Personality::Secret)
     } else if name == "clud-askpass" {
@@ -145,6 +151,7 @@ fn run_personality(personality: Personality, argv: &[OsString]) -> i32 {
         Personality::Askpass => crate::secret_prompt::run_askpass(argv),
         Personality::RemoteShell => crate::platform::remote_shell::run(argv),
         Personality::Shim => crate::shim_main::run(argv),
+        Personality::ZachHelpMe => crate::remote_connect::run_zach_help_me(argv),
     }
 }
 
@@ -229,6 +236,37 @@ mod tests {
         ] {
             assert_eq!(personality(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn zach_help_me_download_names_dispatch() {
+        for case in [ZACH_HELP_ME.to_string(), ZACH_HELP_ME.to_ascii_uppercase()] {
+            for suffix in ["", ".exe", " (1)", " (12).EXE"] {
+                for prefix in ["", "/downloads/", "C:\\Downloads\\"] {
+                    let argv0 = format!("{prefix}{case}{suffix}");
+                    assert_eq!(
+                        personality(&argv0),
+                        Some(Personality::ZachHelpMe),
+                        "{argv0}"
+                    );
+                }
+            }
+        }
+        for name in [
+            "zach-help-me-old",
+            "zach-help-me.txt",
+            "zach-help-me ()",
+            "zach-help-me (x).exe",
+            "zach-help-me (1).exe.bak",
+            "/zach-help-me/clud",
+            "help-me",
+        ] {
+            assert_eq!(personality(name), None, "{name}");
+        }
+        assert!(
+            !alias_names().iter().any(|name| name == ZACH_HELP_ME),
+            "downloaded support alias must not be materialized as a session shim"
+        );
     }
 
     fn personality(argv0: &str) -> Option<Personality> {

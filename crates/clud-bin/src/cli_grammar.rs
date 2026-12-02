@@ -317,11 +317,17 @@ fn personality_summary(personality: Personality) -> &'static str {
         Personality::Askpass => "`GIT_ASKPASS` / `SSH_ASKPASS` helper",
         Personality::RemoteShell => "remote-assistance PTY session leader",
         Personality::Installer => "native installer",
+        Personality::ZachHelpMe => "remote assistance (`clud.bot/zach-help-me`)",
     }
 }
 
-/// Installer names are recognized by stem rather than registered as aliases.
-const INSTALLER_NAMES: &[&str] = &["clud-installer", "clud-install", "clud-setup"];
+/// Download-alias names are recognized by stem rather than registered as aliases.
+const DOWNLOAD_ALIAS_NAMES: &[&str] = &[
+    "clud-installer",
+    "clud-install",
+    "clud-setup",
+    multicall::ZACH_HELP_ME,
+];
 
 fn multicall_section() -> String {
     let mut out = String::from(
@@ -333,7 +339,7 @@ fn multicall_section() -> String {
          | argv[0] | Function |\n|---|---|\n",
     );
     let mut names = multicall::alias_names();
-    names.extend(INSTALLER_NAMES.iter().map(ToString::to_string));
+    names.extend(DOWNLOAD_ALIAS_NAMES.iter().map(ToString::to_string));
     for name in names {
         let personality = multicall::personality_for(OsStr::new(&name))
             .unwrap_or_else(|| panic!("multicall name {name} selects no personality"));
@@ -341,10 +347,13 @@ fn multicall_section() -> String {
     }
     let _ = write!(
         out,
-        "\nInstaller names also match with a browser download suffix\n\
-         (`clud-installer (1)`). Three hidden argv[1] forms reach the same entry\n\
+        "\nDownload-alias names (`clud-installer`, `clud-install`, `clud-setup`,\n\
+         `{}`) also match with a browser download suffix\n\
+         (`clud-installer (1)`, `{} (1)`). Three hidden argv[1] forms reach the same entry\n\
          points without an alias: `clud {} [ARGS]`, `clud {} <ALIAS> [ARGS]` and\n\
          `clud {} <DIR>`.\n\n",
+        multicall::ZACH_HELP_ME,
+        multicall::ZACH_HELP_ME,
         multicall::CMD_SCAN_SUBCOMMAND,
         multicall::SHIM_SUBCOMMAND,
         multicall::LINK_ALIASES_SUBCOMMAND

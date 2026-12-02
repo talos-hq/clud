@@ -85,3 +85,63 @@ fn sudo_is_advertised_only_on_a_terminal_off_windows() {
         assert_eq!(caps(true), serde_json::json!(["pty", "resume", "sudo"]));
     }
 }
+
+#[test]
+fn zach_help_me_defaults_to_clud_bot_and_restricts_override_to_loopback() {
+    use super::{resolve_zach_help_me, ZachHelpMeCommand};
+    use std::ffi::OsString;
+
+    let empty: Vec<OsString> = Vec::new();
+    assert_eq!(
+        resolve_zach_help_me(&empty, None),
+        Ok(ZachHelpMeCommand::Connect("clud.bot".into()))
+    );
+    assert_eq!(
+        resolve_zach_help_me(&empty, Some("  ")),
+        Ok(ZachHelpMeCommand::Connect("clud.bot".into()))
+    );
+    assert_eq!(
+        resolve_zach_help_me(&empty, Some("https://clud.bot/")),
+        Ok(ZachHelpMeCommand::Connect("clud.bot".into()))
+    );
+    assert_eq!(
+        resolve_zach_help_me(&empty, Some("http://127.0.0.1:8765")),
+        Ok(ZachHelpMeCommand::Connect("http://127.0.0.1:8765".into()))
+    );
+    assert_eq!(
+        resolve_zach_help_me(&empty, Some("http://127.0.0.1:8765/")),
+        Ok(ZachHelpMeCommand::Connect("http://127.0.0.1:8765".into()))
+    );
+    for rejected in [
+        "https://evil.example",
+        "https://clud.bot.evil.example",
+        "http://127.0.0.1",
+        "http://127.0.0.1:8765/path",
+        "http://127.0.0.1:8765?x=1",
+        "http://localhost:8765",
+        "http://10.0.0.1:8080",
+        "https://user:pass@clud.bot",
+        "clud.bot",
+    ] {
+        assert!(
+            resolve_zach_help_me(&empty, Some(rejected)).is_err(),
+            "must reject {rejected:?}"
+        );
+    }
+    for flag in ["-h", "--help"] {
+        assert_eq!(
+            resolve_zach_help_me(&[OsString::from(flag)], Some("https://evil.example")),
+            Ok(ZachHelpMeCommand::Help)
+        );
+    }
+    for flag in ["-V", "--version"] {
+        assert_eq!(
+            resolve_zach_help_me(&[OsString::from(flag)], Some("https://evil.example")),
+            Ok(ZachHelpMeCommand::Version)
+        );
+    }
+    assert!(resolve_zach_help_me(&[OsString::from("evil.example")], None).is_err());
+    assert!(
+        resolve_zach_help_me(&[OsString::from("--help"), OsString::from("extra")], None).is_err()
+    );
+}
