@@ -215,6 +215,20 @@ pub fn start_foreground_board_presence(
     state_dir: Option<&Path>,
     plan: &crate::command::LaunchPlan,
 ) -> Option<ForegroundBoardPresence> {
+    start_foreground_board_presence_for(
+        state_dir,
+        plan.cwd.as_deref().map(Path::new),
+        plan.backend.executable_name(),
+    )
+}
+
+/// Shared foreground board lease registration for both `run_backend_direct`
+/// and foreground `clud --antigravity` launches (`#3055`).
+pub fn start_foreground_board_presence_for(
+    state_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    kind: &str,
+) -> Option<ForegroundBoardPresence> {
     let resolved_dir = resolve_state_dir(state_dir)?;
     let in_clud = non_empty_env("IN_CLUD").as_deref() == Some("1");
     let env_board_id = non_empty_env("CLUD_BOARD_ID");
@@ -242,9 +256,8 @@ pub fn start_foreground_board_presence(
     }
     std::env::set_var(BOARD_OWNER_ENV, &identity.id);
 
-    let cwd = plan
-        .cwd
-        .clone()
+    let cwd_str = cwd
+        .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| {
             std::env::current_dir()
                 .ok()
@@ -253,8 +266,8 @@ pub fn start_foreground_board_presence(
         .unwrap_or_default();
     let mut payload = json!({
         "id": identity.id,
-        "cwd": cwd,
-        "kind": plan.backend.executable_name(),
+        "cwd": cwd_str,
+        "kind": kind,
         "active": true,
     });
     if let Some(parent) = &identity.parent {
@@ -312,13 +325,20 @@ fn emit_conflict_notice(response: &Value, parent: Option<&str>) {
     }
 }
 
+/// Returns `true` when `now` is still within the throttle window after `last`.
+/// A backward wall-clock jump (`last > now`) is NOT throttled so NTP/VM clock
+/// corrections can never wedge renewals.
+fn should_throttle_touch(last: u64, now: u64, throttle_ms: u64) -> bool {
+    now >= last && now - last < throttle_ms
+}
+
 /// Best-effort throttled lease renewal when a foreground subprocess streams
 /// output lines, so long non-interactive `clud -p` / `clud loop` runs stay
 /// active without blocking the stdout reader or racing with Drop release.
 pub(crate) fn touch_foreground_board_lease_throttled() {
     let now = now_ms();
     let last = LAST_FOREGROUND_TOUCH_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < FOREGROUND_TOUCH_THROTTLE_MS {
+    if should_throttle_touch(last, now, FOREGROUND_TOUCH_THROTTLE_MS) {
         return;
     }
     let active = foreground_slot()
@@ -350,6 +370,167 @@ pub(crate) fn touch_foreground_board_lease_throttled() {
             });
             let _ = post_board_agent(active.state_dir.as_deref(), &payload);
         });
+}
+
+/// Resolved board identity for a centralized/detached daemon worker (`#3055`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerBoardIdentity {
+    pub id: String,
+    pub parent: Option<String>,
+}
+
+fn env_lookup<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolve the board identity for a centralized daemon worker from the
+/// submitting client's environment, reusing [`resolve_foreground_identity`] so
+/// nested launches never steal or release their enclosing parent's lease.
+pub(crate) fn resolve_worker_board_identity(
+    session_id: &str,
+    client_env: &[(String, String)],
+) -> WorkerBoardIdentity {
+    let in_clud = env_lookup(client_env, "IN_CLUD") == Some("1");
+    let resolved = resolve_foreground_identity(
+        in_clud,
+        env_lookup(client_env, "CLUD_BOARD_ID"),
+        env_lookup(client_env, "CLUD_SESSION_ID"),
+        env_lookup(client_env, "CLUD_BOARD_PARENT"),
+        env_lookup(client_env, BOARD_OWNER_ENV),
+        || session_id.to_string(),
+    );
+    WorkerBoardIdentity {
+        id: resolved.id,
+        parent: resolved.parent,
+    }
+}
+
+/// Stamp `CLUD_BOARD_ID`, `CLUD_BOARD_OWNER`, and optional `CLUD_BOARD_PARENT`
+/// onto a centralized worker's child environment so its MCP bridge and hooks
+/// share the exact registered card identity.
+pub(crate) fn apply_worker_board_env(
+    env: &mut Vec<(String, String)>,
+    identity: &WorkerBoardIdentity,
+) {
+    env.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("CLUD_BOARD_ID")
+            && !k.eq_ignore_ascii_case(BOARD_OWNER_ENV)
+            && !k.eq_ignore_ascii_case("CLUD_BOARD_PARENT")
+    });
+    env.push(("CLUD_BOARD_ID".to_string(), identity.id.clone()));
+    env.push((BOARD_OWNER_ENV.to_string(), identity.id.clone()));
+    if let Some(parent) = &identity.parent {
+        env.push(("CLUD_BOARD_PARENT".to_string(), parent.clone()));
+    }
+}
+
+/// Cloneable handle for renewing or releasing a centralized worker's bounded
+/// board lease from reader/waiter threads.
+#[derive(Clone)]
+pub(crate) struct WorkerBoardLeaseHandle {
+    state_dir: PathBuf,
+    id: String,
+    released: Arc<Mutex<bool>>,
+    last_touch_ms: Arc<AtomicU64>,
+}
+
+impl WorkerBoardLeaseHandle {
+    /// Throttled non-blocking renewal while the worker's child streams output.
+    pub(crate) fn touch_throttled(&self) {
+        let now = now_ms();
+        let last = self.last_touch_ms.load(Ordering::Relaxed);
+        if should_throttle_touch(last, now, FOREGROUND_TOUCH_THROTTLE_MS) {
+            return;
+        }
+        if self
+            .last_touch_ms
+            .compare_exchange(last, now, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let handle = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("clud-worker-board-touch".to_string())
+            .spawn(move || {
+                let released = handle
+                    .released
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *released {
+                    return;
+                }
+                let payload = json!({
+                    "id": handle.id,
+                    "active": true,
+                });
+                let _ = post_board_agent(Some(&handle.state_dir), &payload);
+            });
+    }
+
+    /// Idempotently release the worker's board lease immediately.
+    pub(crate) fn release(&self) {
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *released {
+            return;
+        }
+        *released = true;
+        let payload = json!({
+            "id": self.id,
+            "release": true,
+        });
+        let _ = post_board_agent(Some(&self.state_dir), &payload);
+    }
+}
+
+/// RAII board lease guard for centralized/detached daemon workers (`#3055`).
+pub(crate) struct WorkerBoardPresence {
+    handle: WorkerBoardLeaseHandle,
+}
+
+impl WorkerBoardPresence {
+    pub(crate) fn start(
+        state_dir: &Path,
+        identity: &WorkerBoardIdentity,
+        cwd: Option<&str>,
+        kind: &str,
+    ) -> Self {
+        let mut payload = json!({
+            "id": identity.id,
+            "cwd": cwd.unwrap_or(""),
+            "kind": kind,
+            "active": true,
+        });
+        if let Some(parent) = &identity.parent {
+            payload["parent"] = json!(parent);
+        }
+        let _ = post_board_agent(Some(state_dir), &payload);
+        Self {
+            handle: WorkerBoardLeaseHandle {
+                state_dir: state_dir.to_path_buf(),
+                id: identity.id.clone(),
+                released: Arc::new(Mutex::new(false)),
+                last_touch_ms: Arc::new(AtomicU64::new(now_ms())),
+            },
+        }
+    }
+
+    pub(crate) fn handle(&self) -> WorkerBoardLeaseHandle {
+        self.handle.clone()
+    }
+}
+
+impl Drop for WorkerBoardPresence {
+    fn drop(&mut self) {
+        self.handle.release();
+    }
 }
 
 #[cfg(test)]
@@ -412,5 +593,64 @@ mod tests {
         assert!(resolved.export_parent);
         assert!(!resolved.export_session_id);
         assert!(!resolved.export_board_id);
+    }
+
+    #[test]
+    fn worker_board_identity_uses_session_id_and_isolates_nested_launches() {
+        // Top-level centralized session without CLUD_BOARD_ID uses daemon session_id.
+        let top = resolve_worker_board_identity("sess-100", &[]);
+        assert_eq!(top.id, "sess-100");
+        assert_eq!(top.parent, None);
+
+        // Explicit CLUD_BOARD_ID on top-level centralized session is honored.
+        let named = resolve_worker_board_identity(
+            "sess-101",
+            &[("CLUD_BOARD_ID".into(), "worker-alpha".into())],
+        );
+        assert_eq!(named.id, "worker-alpha");
+        assert_eq!(named.parent, None);
+
+        // Nested centralized session inheriting parent's owner mints session_id under parent.
+        let nested = resolve_worker_board_identity(
+            "sess-102",
+            &[
+                ("IN_CLUD".into(), "1".into()),
+                ("CLUD_BOARD_ID".into(), "parent-boss".into()),
+                ("CLUD_BOARD_OWNER".into(), "parent-boss".into()),
+            ],
+        );
+        assert_eq!(nested.id, "sess-102");
+        assert_eq!(nested.parent.as_deref(), Some("parent-boss"));
+
+        let mut env = vec![
+            ("clud_board_id".into(), "stale".into()),
+            ("CLUD_BOARD_OWNER".into(), "parent-boss".into()),
+            ("KEEP".into(), "1".into()),
+        ];
+        apply_worker_board_env(&mut env, &nested);
+        assert_eq!(env_lookup(&env, "CLUD_BOARD_ID"), Some("sess-102"));
+        assert_eq!(env_lookup(&env, BOARD_OWNER_ENV), Some("sess-102"));
+        assert_eq!(env_lookup(&env, "CLUD_BOARD_PARENT"), Some("parent-boss"));
+        assert_eq!(env_lookup(&env, "KEEP"), Some("1"));
+
+        // Stale CLUD_BOARD_PARENT is stripped unconditionally when identity has no parent.
+        let mut stale_env = vec![
+            ("CLUD_BOARD_PARENT".into(), "stale-parent".into()),
+            ("KEEP".into(), "1".into()),
+        ];
+        apply_worker_board_env(&mut stale_env, &top);
+        assert_eq!(env_lookup(&stale_env, "CLUD_BOARD_ID"), Some("sess-100"));
+        assert_eq!(env_lookup(&stale_env, BOARD_OWNER_ENV), Some("sess-100"));
+        assert_eq!(env_lookup(&stale_env, "CLUD_BOARD_PARENT"), None);
+    }
+
+    #[test]
+    fn throttle_helper_handles_window_boundaries_and_clock_backward_jumps() {
+        assert!(should_throttle_touch(100_000, 100_000, 60_000));
+        assert!(should_throttle_touch(100_000, 159_999, 60_000));
+        assert!(!should_throttle_touch(100_000, 160_000, 60_000));
+        assert!(!should_throttle_touch(100_000, 200_000, 60_000));
+        // Wall-clock jumped backward (`last > now`): must not suppress renewal.
+        assert!(!should_throttle_touch(100_000, 50_000, 60_000));
     }
 }

@@ -60,7 +60,9 @@ pub(crate) use board_client::{
     get_board_agents_for_worktree, post_board_agent, resolve_state_dir as resolve_board_state_dir,
     touch_foreground_board_lease_throttled,
 };
-pub use board_client::{start_foreground_board_presence, ForegroundBoardPresence};
+pub use board_client::{
+    start_foreground_board_presence, start_foreground_board_presence_for, ForegroundBoardPresence,
+};
 pub(crate) use board_location::resolve_cwd as resolve_board_location_for_cwd;
 pub(crate) use checkout_claims::claimed_by_other;
 pub use checkout_claims::{

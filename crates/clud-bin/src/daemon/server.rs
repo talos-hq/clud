@@ -1684,6 +1684,15 @@ fn terminate_session_processes(
     }
 }
 
+fn release_worker_board_lease(state_dir: &Path, session_id: &str) {
+    let board_id = read_json_file::<WorkerLaunchSpec>(&spec_path(state_dir, session_id))
+        .map(|spec| {
+            super::board_client::resolve_worker_board_identity(session_id, &spec.client_env).id
+        })
+        .unwrap_or_else(|_| session_id.to_string());
+    let _ = super::board::release_lease(&board_id);
+}
+
 fn daemon_terminate_session(
     state_dir: &Path,
     workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
@@ -1693,6 +1702,7 @@ fn daemon_terminate_session(
     let mut session = read_json_file::<SessionSnapshot>(&path)?;
 
     terminate_session_processes(&session, workers, session_id);
+    release_worker_board_lease(state_dir, session_id);
 
     session.background = false;
     session.exit_code = Some(130);
@@ -1745,6 +1755,7 @@ fn finish_daemon_interrupt_session(
     let _ = write_json_file(&path, &session);
 
     terminate_session_processes(&session, workers, session_id);
+    release_worker_board_lease(state_dir, session_id);
 
     let finished_at_ms = unix_millis_now();
     if let Ok(mut latest) = read_json_file::<SessionSnapshot>(&path) {
