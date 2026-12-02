@@ -440,3 +440,143 @@ fn first_party_claude_gets_it_by_default_others_on_request() {
     assert!(registered_for(false, true, false));
     assert!(!registered_for(true, true, true));
 }
+
+// ---- manifest.json catalog ----------------------------------------------
+
+fn sample_catalog(version: &str, include_thin_darwin: bool) -> Vec<u8> {
+    let sha = "529857b9ebcb1a22e4b7450f2f7e935e96374df2c60385a9d84115e5e15002e8";
+    let base = format!(
+        "https://github.com/talos-hq/computer-use/releases/download/computer-use-v{version}"
+    );
+    let mut platforms = vec![
+        serde_json::json!({
+            "platform": { "os": "linux", "arch": "x86_64", "libc": "glibc" },
+            "asset": {
+                "filename": format!("computer-use-{version}-linux-x86_64.tar.gz"),
+                "media_type": "application/gzip",
+                "size_bytes": 16549799,
+                "sha256": sha,
+                "urls": [format!("{base}/computer-use-{version}-linux-x86_64.tar.gz")]
+            }
+        }),
+        serde_json::json!({
+            "platform": { "os": "darwin", "arch": "universal" },
+            "asset": {
+                "filename": format!("computer-use-{version}-darwin-universal.tar.gz"),
+                "media_type": "application/gzip",
+                "size_bytes": 24863380,
+                "sha256": sha,
+                "urls": [format!("{base}/computer-use-{version}-darwin-universal.tar.gz")]
+            }
+        }),
+        serde_json::json!({
+            "platform": { "os": "windows", "arch": "x86_64" },
+            "asset": {
+                "filename": format!("computer-use-{version}-windows-x86_64.zip"),
+                "media_type": "application/zip",
+                "size_bytes": 26365036,
+                "sha256": sha,
+                "urls": [format!("{base}/computer-use-{version}-windows-x86_64.zip")]
+            }
+        }),
+    ];
+    if include_thin_darwin {
+        platforms.push(serde_json::json!({
+            "platform": { "os": "darwin", "arch": "aarch64" },
+            "asset": {
+                "filename": format!("computer-use-{version}-darwin-arm64.tar.gz"),
+                "media_type": "application/gzip",
+                "size_bytes": 12118522,
+                "sha256": sha,
+                "urls": [format!("{base}/computer-use-{version}-darwin-arm64.tar.gz")]
+            }
+        }));
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "$schema": "https://zackees.github.io/manifest.json/v1/manifest.schema.json",
+        "kind": "Catalog",
+        "schema_version": 1,
+        "tool": "computer-use",
+        "online_url": catalog::ONLINE_URL,
+        "channels": { "latest-stable": version },
+        "releases": [{
+            "version": version,
+            "published_at": "2026-11-22T23:04:40Z",
+            "platforms": platforms
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn catalog_resolves_linux_windows_darwin_and_universal_fallback() {
+    let bytes = sample_catalog("0.58.0", true);
+    let linux = catalog::parse_and_resolve(&bytes, "linux", "x86_64", "linux-x64").unwrap();
+    assert_eq!(linux.version, "0.58.0");
+    assert_eq!(linux.kind, ArchiveKind::TarGz);
+    assert_eq!(linux.binary, "cua-driver");
+
+    let mac_arm = catalog::parse_and_resolve(&bytes, "darwin", "aarch64", "darwin-arm64").unwrap();
+    assert_eq!(mac_arm.asset, "computer-use-0.58.0-darwin-arm64.tar.gz");
+    assert_eq!(mac_arm.binary, "ComputerUse.app/Contents/MacOS/cua-driver");
+
+    // Intel Mac has no thin row in this fixture -> falls back cleanly to universal.
+    let mac_x64 = catalog::parse_and_resolve(&bytes, "darwin", "x86_64", "darwin-x64").unwrap();
+    assert_eq!(mac_x64.asset, "computer-use-0.58.0-darwin-universal.tar.gz");
+
+    let win = catalog::parse_and_resolve(&bytes, "windows", "x86_64", "win32-x64").unwrap();
+    assert_eq!(win.kind, ArchiveKind::Zip);
+    assert_eq!(win.binary, "cua-driver.exe");
+}
+
+#[test]
+fn catalog_rejects_wrong_tool_or_unapproved_download_url() {
+    let bad_tool = String::from_utf8(sample_catalog("0.58.0", false))
+        .unwrap()
+        .replace(r#""tool":"computer-use""#, r#""tool":"other""#);
+    assert!(
+        catalog::parse_and_resolve(bad_tool.as_bytes(), "linux", "x86_64", "linux-x64").is_err()
+    );
+
+    let bad_url = String::from_utf8(sample_catalog("0.58.0", false))
+        .unwrap()
+        .replace(
+            "github.com/talos-hq/computer-use",
+            "evil.invalid/computer-use",
+        );
+    assert!(
+        catalog::parse_and_resolve(bad_url.as_bytes(), "linux", "x86_64", "linux-x64").is_err()
+    );
+}
+
+#[test]
+fn manifest_installed_version_is_reused_offline_via_active_record() {
+    let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let archive = fake_tar(&[("cua-driver", b"#!/bin/sh\necho 0.58.0\n")]);
+    let sha = format!("{:x}", Sha256::digest(&archive));
+    let resolved = catalog::ResolvedArtifact {
+        version: "0.58.0".into(),
+        target: "linux-x64".into(),
+        asset: "computer-use-0.58.0-linux-x86_64.tar.gz".into(),
+        url: "https://github.com/talos-hq/computer-use/releases/download/computer-use-v0.58.0/computer-use-0.58.0-linux-x86_64.tar.gz".into(),
+        sha256: sha,
+        size: archive.len() as u64,
+        kind: ArchiveKind::TarGz,
+        binary: "cua-driver".into(),
+    };
+    let installed =
+        provision::install_resolved(home.path(), &resolved, |_| Ok(archive.clone())).unwrap();
+    assert!(provision::active_state_path(home.path()).is_file());
+
+    // Baseline pin still points at pin::VERSION, yet offline resolve picks the
+    // verified active.json installation.
+    let baseline = &pin::ARTIFACTS[0];
+    let inputs = inputs(home.path(), baseline);
+    match provision::resolve(&inputs) {
+        Resolution::Ready(driver) => {
+            assert_eq!(driver.source, Source::Managed);
+            assert_eq!(driver.path, installed);
+        }
+        other => panic!("expected Ready from active.json, got {other:?}"),
+    }
+}

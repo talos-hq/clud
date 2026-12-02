@@ -24,15 +24,9 @@ fn ensure_driver() -> Result<Driver, String> {
     let (home, artifact) = home_and_artifact()?;
     let inputs = provision::host_inputs(&home, artifact);
     if matches!(provision::resolve(&inputs), Resolution::Missing) {
-        let operation = if provision::embedded_archive_available() {
-            "unpacking bundled"
-        } else {
-            "downloading pinned"
-        };
         eprintln!(
-            "[clud] computer use: {operation} Computer Use {} ({} MB, verified by SHA-256)",
-            pin::VERSION,
-            artifact.size / 1_000_000
+            "[clud] computer use: lazily downloading Computer Use via manifest.json \
+             (verified by SHA-256)"
         );
     }
     provision::ensure(&inputs)
@@ -92,11 +86,18 @@ pub fn mcp() -> i32 {
 }
 
 pub fn install() -> i32 {
-    match ensure_driver() {
-        Ok(driver) => {
+    let (home, artifact) = match home_and_artifact() {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("computer use: {error}");
+            return 1;
+        }
+    };
+    let inputs = provision::host_inputs(&home, artifact);
+    match provision::install_latest(&inputs) {
+        Ok((driver, version)) => {
             println!(
-                "cua-driver {} ready at {} ({})",
-                pin::VERSION,
+                "cua-driver {version} ready at {} ({})",
                 driver.path.display(),
                 source_label(&driver)
             );
@@ -217,6 +218,8 @@ fn source_label(driver: &Driver) -> &'static str {
 #[derive(Debug, serde::Serialize)]
 pub struct Status {
     pub pinned_version: &'static str,
+    pub installed_version: Option<String>,
+    pub manifest_url: &'static str,
     pub target: Option<&'static str>,
     pub driver: Option<String>,
     pub source: Option<provision::Source>,
@@ -240,6 +243,8 @@ pub fn collect_status() -> Status {
         .any(|(key, value)| key == "CUA_DRIVER_RS_ENABLE_WAYLAND" && value == "1");
     let mut status = Status {
         pinned_version: pin::VERSION,
+        installed_version: None,
+        manifest_url: super::catalog::ONLINE_URL,
         target: pin::for_host().map(|artifact| artifact.target),
         driver: None,
         source: None,
@@ -267,6 +272,10 @@ fn fill_resolution(status: &mut Status) {
         Resolution::Ready(driver) => {
             status.driver = Some(driver.path.display().to_string());
             status.source = Some(driver.source);
+            status.installed_version = provision::read_active_record(&home)
+                .filter(|record| record.target == artifact.target)
+                .map(|record| record.version)
+                .or_else(|| Some(pin::VERSION.to_string()));
         }
         Resolution::BadOverride(path) => {
             status.problem = Some(format!(
@@ -335,12 +344,19 @@ pub fn status(json: bool) -> i32 {
 
 fn print_status(status: &Status) {
     println!(
-        "cua-driver pinned: {} ({})",
+        "cua-driver baseline: {} ({}) | manifest: {}",
         status.pinned_version,
-        status.target.unwrap_or("unsupported host")
+        status.target.unwrap_or("unsupported host"),
+        status.manifest_url,
     );
     match (&status.driver, status.source) {
-        (Some(path), Some(source)) => println!("driver: {path} ({source:?})"),
+        (Some(path), Some(source)) => println!(
+            "driver: {path} ({source:?}, version {})",
+            status
+                .installed_version
+                .as_deref()
+                .unwrap_or(status.pinned_version)
+        ),
         _ => println!(
             "driver: {}",
             status.problem.as_deref().unwrap_or("unavailable")

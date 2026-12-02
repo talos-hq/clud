@@ -82,28 +82,41 @@ There are three layers, and none prompts:
 
 1. `CLUD_CUA_DRIVER=<path>`: used as-is; a path that is not a file is an
    error, never silently replaced.
-2. The managed copy `~/.clud/libexec/cua-driver/<version>-<sha16>/`, accepted
-   only when its `.clud-pin` marker names the pinned archive digest and the
-   binary still hashes to the digest recorded at unpack time.
+2. The managed copy `~/.clud/libexec/cua-driver/<version>-<sha16>/` (pointed to
+   by `~/.clud/state/computer-use/active.json` or matching the compiled-in
+   baseline pin), accepted only when its `.clud-pin` marker names the archive
+   digest and the binary still hashes to the digest recorded at unpack time.
 
 Another product's copy, such as one Hermes installed, is never reused: only
 setup and install may read Hermes' tree or environment (the boundary test in
 `setup_command/hermes_tests.rs`, #2609), and this resolution runs on the MCP
 serve path. Point `CLUD_CUA_DRIVER` at it to share one copy deliberately.
 
-Otherwise clud unpacks the archive embedded in its release binary. The Linux
-GNU x64 and Windows x64 wheels use a first-use download to meet release size gates.
-Development builds use the same path. clud first asks its uv runtime for the
-platform wheel from PyPI at the exact `clud-computer-use` version. If uv cannot
-resolve it, clud fetches the same archive from GitHub. The pin defines each
-archive's URL, size, and SHA-256. clud verifies the archive before extraction and publishes
-the installed tree atomically. A concurrent first use verifies the winner.
+Otherwise clud provisions lazily on first use (no archive is embedded in the
+`clud` binary):
 
-The archive is unpacked when the MCP server starts or when the user runs
-`clud computer-use install`. After installing, reconnect the server with
-`/mcp` or restart the session.
+- `computer_use::catalog::fetch_for_host` reads the published
+  `zackees/manifest.json` v1 Catalog through
+  `crate::published_urls::COMPUTER_USE_CATALOG`:
+  1. `https://talos-hq.github.io/computer-use/install/manifest.json` (GitHub Pages release site)
+  2. `https://github.com/talos-hq/computer-use/releases/latest/download/computer-use-manifest.json` (GitHub Release fallback)
+  If neither endpoint is reachable, clud falls back to the compiled-in baseline
+  pin (`computer_use/pin.rs`).
+- clud verifies the archive URL allowlist (`talos-hq/computer-use` GitHub
+  Releases and its CDN), exact byte size, and SHA-256 before extraction, then
+  publishes the unpacked tree atomically and writes `.clud-pin` and
+  `~/.clud/state/computer-use/active.json`. A concurrent first use verifies the
+  winner.
+- The bundled `uv` Python tool `crates/clud-bin/assets/tools/computer_use/ensure.py`
+  (`clud tool run computer_use/ensure.py -- status|path|install|run`) implements
+  the same manifest.json resolution, SHA-256 verification, and on-disk layout so
+  agents can lazily download and invoke `cua-driver` directly when needed.
 
-macOS uses the directory archive: only it carries the signed `ComputerUse.app`
+The archive is downloaded on first MCP start, when running
+`clud computer-use install`, or when invoking `computer_use/ensure.py`. After
+installing, reconnect the server with `/mcp` or restart the session.
+
+macOS uses the signed `.tar.gz` directory archive carrying `ComputerUse.app`
 whose identity (`com.taloshq.computer-use`) holds the TCC grants.
 
 ## Driver environment

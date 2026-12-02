@@ -134,6 +134,8 @@ fn computer_use_skill_names_the_server_the_recovery_commands_and_the_limits() {
         "clud computer-use install",
         "clud computer-use status",
         "clud computer-use grant",
+        "computer_use/ensure.py",
+        "manifest.json",
         "Wayland",
         "XWayland",
         "Accessibility and Screen Recording",

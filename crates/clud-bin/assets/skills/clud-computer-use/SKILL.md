@@ -1,6 +1,6 @@
 ---
 name: clud-computer-use
-description: Drive this machine's desktop through clud's built-in computer use (the `cua` MCP server, tools `mcp__cua__*`, backed by the bundled Talos HQ Computer Use) - list and read windows, take screenshots, click, type, press keys, launch apps and control a real browser. Use when a task needs a GUI app, the user's screen, a desktop window or a browser page that no CLI or API reaches, or when asked for "computer use", "look at my screen" or "click/type in <app>". Covers getting the driver when it is missing, macOS/Windows/Linux X11 and Wayland limits, and the safety rules.
+description: Drive this machine's desktop through clud's built-in computer use (the `cua` MCP server, tools `mcp__cua__*`, backed by Talos HQ Computer Use lazily provisioned from its published manifest.json catalog) - list and read windows, take screenshots, click, type, press keys, launch apps and control a real browser. Use when a task needs a GUI app, the user's screen, a desktop window or a browser page that no CLI or API reaches, or when asked for "computer use", "look at my screen" or "click/type in <app>". Covers lazy download/install via `clud computer-use` or the bundled `uv` Python helper (`computer_use/ensure.py`), macOS/Windows/Linux X11 and Wayland limits, and the safety rules.
 triggers:
   - When a task needs a desktop GUI application, a window, the screen, or a screenshot
   - When asked for computer use, desktop automation, or to click, type or read text in an app
@@ -53,27 +53,44 @@ and `check_permissions` explain a failing route.
 Run, in Bash:
 
 ```bash
-clud computer-use status        # pinned version, driver path, display, notes
-clud computer-use install       # verify and unpack the pinned driver
+clud computer-use status        # baseline/installed version, manifest URL, driver path, display, notes
+clud computer-use install       # resolve manifest.json, SHA-256 verify, and install the latest driver
 clud computer-use doctor        # cua-driver's own diagnostics, clud's environment
+```
+
+Or use the bundled `uv` Python helper directly (useful on first use, in gateway
+sessions like `--openrouter`, or when invoking `cua-driver` CLI commands
+directly without an attached MCP server):
+
+```bash
+"$CLUD_EXE" tool run computer_use/ensure.py -- status          # check local verified copy
+"$CLUD_EXE" tool run computer_use/ensure.py -- install         # lazy download + SHA-256 verify from manifest.json
+"$CLUD_EXE" tool run computer_use/ensure.py -- path            # ensure installed lazily and print binary path
+"$CLUD_EXE" tool run computer_use/ensure.py -- run -- doctor   # lazily install if needed and run cua-driver
 ```
 
 Every `clud computer-use` flag: the [CLI grammar](https://github.com/talos-hq/clud/blob/main/docs/cli-grammar.md#clud-computer-use).
 
-- The release binary carries a checksum-pinned Computer Use archive. First use
-  unpacks it into `~/.clud/libexec/cua-driver/`. Run `clud computer-use install`
-  to provision it ahead of a session, then restart Clud with the desired
-  harness and computer-use flag. The Linux GNU x64 and Windows x64 wheels and development builds fetch that same
-  pinned archive on first use through the `clud-computer-use` PyPI wheel or the
-  GitHub release.
+- Clud does **not** bloat its binary by embedding the driver archive. Instead,
+  first use lazily resolves the host archive from the published
+  `zackees/manifest.json` v1 Catalog at
+  `https://talos-hq.github.io/computer-use/install/manifest.json` (falling back
+  to the latest GitHub Release `computer-use-manifest.json` asset), verifies its
+  exact byte size and SHA-256, and unpacks it into `~/.clud/libexec/cua-driver/`
+  with an active pointer at `~/.clud/state/computer-use/active.json`. Subsequent
+  runs stay completely offline and re-verify the binary digest before launch.
+- Both `clud computer-use` and `"$CLUD_EXE" tool run computer_use/ensure.py` share the
+  exact same managed directory and `.clud-pin` / `active.json` layout.
 - Set `CLUD_CUA_DRIVER=/abs/path/cua-driver` to use another binary.
 - `clud --no-computer-use` disables the server for that launch. Headless one-shot
   runs (`clud -p`), gateway providers (OpenRouter, DeepSeek, Kimi, Codex
-  bridge) and the Codex harness get it only with `clud --computer-use`: a
-  one-shot waits for every MCP server before its first turn, and the others
-  may load all tool schemas (~220 KB) on every request.
+  bridge) and the Codex harness get MCP registration only with
+  `clud --computer-use`: a one-shot waits for every MCP server before its first
+  turn, and the others may load all tool schemas (~220 KB) on every request.
+  Without `--computer-use`, you can still lazily fetch and drive it via
+  `"$CLUD_EXE" tool run computer_use/ensure.py -- run -- <args...>`.
 - Never install cua-driver with `curl | sh`, `cua-driver update`, or
-  `cua-driver skills install`: clud owns the pinned, verified copy.
+  `cua-driver skills install`: clud owns the manifest-verified copy.
 
 ## Platform limits
 

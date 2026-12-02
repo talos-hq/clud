@@ -1,30 +1,33 @@
-//! Find or install the pinned cua-driver.
+//! Find or lazily install Talos HQ Computer Use (`cua-driver`).
 //!
 //! Resolution order, first match wins:
 //!
 //! 1. `CLUD_CUA_DRIVER` names an executable: used as-is, externally owned.
-//! 2. clud's managed copy under `~/.clud/libexec/cua-driver/<version>-<sha>/`,
-//!    re-verified against the digest recorded when it was unpacked.
+//! 2. clud's managed copy under `~/.clud/libexec/cua-driver/<version>-<sha>/`
+//!    (recorded in `~/.clud/state/computer-use/active.json` or matching the
+//!    compiled-in baseline pin), re-verified against the digest recorded when
+//!    it was unpacked.
 //!
 //! Another product's copy (for example one Hermes installed) is never
 //! reused: only setup and install may read Hermes' tree or environment
 //! (`setup_command::hermes`, #2609), and this runs on the MCP serve path.
 //!
-//! Otherwise [`ensure`] uses the embedded archive, the pinned PyPI wheel through
-//! uv, or the GitHub release archive. It
-//! checks its size and SHA-256 before unpacking anything, and publishes the
-//! unpacked tree with one rename so concurrent first uses converge.
+//! Otherwise [`ensure`] resolves the host archive lazily from the published
+//! `zackees/manifest.json` v1 Catalog (falling back to the compiled-in baseline
+//! metadata if the catalog cannot be reached), downloads it, verifies its size
+//! and SHA-256 before unpacking anything, and publishes the unpacked tree with
+//! one rename so concurrent first uses converge.
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use kernal_api::hash::Sha256Hasher as Sha256;
 
+use super::catalog::{self, ResolvedArtifact};
 use super::pin::{self, ArchiveKind, Artifact};
 
 /// Explicit driver override; an absolute path to an executable.
 pub const OVERRIDE_ENV: &str = "CLUD_CUA_DRIVER";
-const ARCHIVE: &[u8] = include_bytes!(env!("CLUD_BUNDLED_COMPUTER_USE_PATH"));
 /// Records the archive digest and the unpacked binary's digest.
 const MARKER: &str = ".clud-pin";
 
@@ -51,6 +54,17 @@ pub enum Resolution {
     Missing,
 }
 
+/// Persisted pointer to the latest verified managed driver installed via
+/// `manifest.json` (shared between `clud computer-use` and the bundled `uv`
+/// helper script `computer_use/ensure.py`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActiveRecord {
+    pub version: String,
+    pub target: String,
+    pub sha256: String,
+    pub binary: String,
+}
+
 /// The inputs to a resolution, so tests can supply every one.
 pub struct Inputs<'a> {
     pub home: &'a Path,
@@ -64,11 +78,23 @@ impl Inputs<'_> {
     }
 }
 
-pub fn managed_dir(home: &Path, artifact: &Artifact) -> PathBuf {
+pub fn active_state_path(home: &Path) -> PathBuf {
+    home.join(".clud")
+        .join("state")
+        .join("computer-use")
+        .join("active.json")
+}
+
+pub fn managed_dir_for(home: &Path, version: &str, sha256: &str) -> PathBuf {
+    let prefix: String = sha256.chars().take(16).collect();
     home.join(".clud")
         .join("libexec")
         .join("cua-driver")
-        .join(format!("{}-{}", pin::VERSION, &artifact.sha256[..16]))
+        .join(format!("{version}-{prefix}"))
+}
+
+pub fn managed_dir(home: &Path, artifact: &Artifact) -> PathBuf {
+    managed_dir_for(home, pin::VERSION, artifact.sha256)
 }
 
 /// Reads the process environment for the override.
@@ -83,6 +109,39 @@ pub fn host_inputs<'a>(home: &'a Path, artifact: &'a Artifact) -> Inputs<'a> {
     }
 }
 
+pub fn read_active_record(home: &Path) -> Option<ActiveRecord> {
+    let text = std::fs::read_to_string(active_state_path(home)).ok()?;
+    let record: ActiveRecord = serde_json::from_str(&text).ok()?;
+    let valid_sha = record.sha256.len() == 64
+        && record
+            .sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let safe_version = !record.version.is_empty()
+        && !record.version.contains('/')
+        && !record.version.contains('\\')
+        && !record.version.contains("..");
+    let safe_binary = !record.binary.is_empty() && !record.binary.contains("..");
+    (valid_sha && safe_version && safe_binary).then_some(record)
+}
+
+fn write_active_record(home: &Path, artifact: &ResolvedArtifact) -> Result<(), String> {
+    let path = active_state_path(home);
+    if let Some(parent) = path.parent() {
+        crate::platform::self_install::create_install_dir(parent)?;
+    }
+    let record = ActiveRecord {
+        version: artifact.version.clone(),
+        target: artifact.target.clone(),
+        sha256: artifact.sha256.clone(),
+        binary: artifact.binary.clone(),
+    };
+    let payload = serde_json::to_string_pretty(&record)
+        .map_err(|error| format!("serialize computer-use active state: {error}"))?;
+    std::fs::write(&path, format!("{payload}\n"))
+        .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
 pub fn resolve(inputs: &Inputs<'_>) -> Resolution {
     if let Some(path) = &inputs.override_path {
         return if path.is_file() {
@@ -94,6 +153,17 @@ pub fn resolve(inputs: &Inputs<'_>) -> Resolution {
             Resolution::BadOverride(path.clone())
         };
     }
+    if let Some(record) = read_active_record(inputs.home) {
+        if record.target == inputs.artifact.target {
+            let dir = managed_dir_for(inputs.home, &record.version, &record.sha256);
+            if let Some(path) = verified_managed_spec(&dir, &record.sha256, &record.binary) {
+                return Resolution::Ready(Driver {
+                    path,
+                    source: Source::Managed,
+                });
+            }
+        }
+    }
     if let Some(path) = verified_managed(&inputs.managed_dir(), inputs.artifact) {
         return Resolution::Ready(Driver {
             path,
@@ -103,19 +173,68 @@ pub fn resolve(inputs: &Inputs<'_>) -> Resolution {
     Resolution::Missing
 }
 
-/// Resolves the driver, installing the pinned archive when it is missing.
-pub fn embedded_archive_available() -> bool {
-    !ARCHIVE.is_empty()
+/// Resolves the driver, lazily installing from the published `manifest.json`
+/// catalog (or the baseline pin if offline) when missing.
+pub fn ensure(inputs: &Inputs<'_>) -> Result<Driver, String> {
+    match resolve(inputs) {
+        Resolution::Ready(driver) => Ok(driver),
+        Resolution::BadOverride(path) => Err(format!(
+            "{OVERRIDE_ENV}={} is not an executable file; fix or unset it",
+            path.display()
+        )),
+        Resolution::Missing => {
+            let resolved = resolve_catalog_or_baseline(inputs.artifact);
+            let path = install_resolved(inputs.home, &resolved, download_resolved)?;
+            Ok(Driver {
+                path,
+                source: Source::Managed,
+            })
+        }
+    }
 }
 
-pub fn ensure(inputs: &Inputs<'_>) -> Result<Driver, String> {
-    ensure_with_fetch(inputs, |artifact| {
-        if embedded_archive_available() {
-            Ok(ARCHIVE.to_vec())
+/// Provisions the latest stable driver advertised by `manifest.json` (falling
+/// back to the compiled-in baseline if the catalog cannot be fetched).
+pub fn install_latest(inputs: &Inputs<'_>) -> Result<(Driver, String), String> {
+    if let Some(path) = &inputs.override_path {
+        return if path.is_file() {
+            Ok((
+                Driver {
+                    path: path.clone(),
+                    source: Source::Override,
+                },
+                pin::VERSION.to_string(),
+            ))
         } else {
-            super::uv_archive::read(inputs.home, artifact).or_else(|_| download(artifact))
+            Err(format!(
+                "{OVERRIDE_ENV}={} is not an executable file; fix or unset it",
+                path.display()
+            ))
+        };
+    }
+    let resolved = resolve_catalog_or_baseline(inputs.artifact);
+    let path = install_resolved(inputs.home, &resolved, download_resolved)?;
+    Ok((
+        Driver {
+            path,
+            source: Source::Managed,
+        },
+        resolved.version,
+    ))
+}
+
+fn resolve_catalog_or_baseline(baseline: &Artifact) -> ResolvedArtifact {
+    match catalog::fetch_for_host() {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            eprintln!(
+                "[clud] computer use: manifest.json lookup failed ({error}); \
+                 falling back to baseline {}",
+                pin::VERSION
+            );
+            ResolvedArtifact::from(baseline)
         }
-    })
+    }
 }
 
 pub fn ensure_with_fetch(
@@ -144,17 +263,46 @@ fn file_sha256(path: &Path) -> Option<String> {
     Some(format!("{digest:x}"))
 }
 
-/// The managed binary, when its marker names this pin and the binary still
-/// hashes to the digest recorded at unpack time.
-fn verified_managed(dir: &Path, artifact: &Artifact) -> Option<PathBuf> {
+fn verified_managed_spec(dir: &Path, archive_sha256: &str, binary_rel: &str) -> Option<PathBuf> {
     let marker = std::fs::read_to_string(dir.join(MARKER)).ok()?;
     let mut lines = marker.lines();
-    if lines.next()? != artifact.sha256 {
+    if lines.next()? != archive_sha256 {
         return None;
     }
     let binary_digest = lines.next()?;
-    let binary = dir.join(artifact.binary);
+    let binary = dir.join(binary_rel);
     (file_sha256(&binary)?.as_str() == binary_digest).then_some(binary)
+}
+
+/// The managed binary, when its marker names this pin and the binary still
+/// hashes to the digest recorded at unpack time.
+fn verified_managed(dir: &Path, artifact: &Artifact) -> Option<PathBuf> {
+    verified_managed_spec(dir, artifact.sha256, artifact.binary)
+}
+
+/// Verifies `fetch`'s bytes against `artifact`, unpacks them into `dir`, and
+/// publishes `active.json` atomically.
+pub fn install_resolved(
+    home: &Path,
+    artifact: &ResolvedArtifact,
+    fetch: impl FnOnce(&ResolvedArtifact) -> Result<Vec<u8>, String>,
+) -> Result<PathBuf, String> {
+    let dir = managed_dir_for(home, &artifact.version, &artifact.sha256);
+    if let Some(path) = verified_managed_spec(&dir, &artifact.sha256, &artifact.binary) {
+        let _ = write_active_record(home, artifact);
+        return Ok(path);
+    }
+    let bytes = fetch(artifact)?;
+    let path = install_bytes(
+        &dir,
+        &bytes,
+        artifact.size,
+        &artifact.sha256,
+        artifact.kind,
+        &artifact.binary,
+    )?;
+    write_active_record(home, artifact)?;
+    Ok(path)
 }
 
 /// Verifies `fetch`'s bytes against the pin, unpacks them and publishes the
@@ -168,42 +316,55 @@ pub fn install(
         return Ok(path);
     }
     let bytes = fetch(artifact)?;
-    if bytes.len() as u64 != artifact.size {
+    install_bytes(
+        dir,
+        &bytes,
+        artifact.size,
+        artifact.sha256,
+        artifact.kind,
+        artifact.binary,
+    )
+}
+
+fn install_bytes(
+    dir: &Path,
+    bytes: &[u8],
+    expected_size: u64,
+    expected_sha256: &str,
+    kind: ArchiveKind,
+    binary_rel: &str,
+) -> Result<PathBuf, String> {
+    if bytes.len() as u64 != expected_size {
         return Err(format!(
-            "cua-driver archive is {} bytes, pinned size is {}",
+            "cua-driver archive is {} bytes, expected size is {}",
             bytes.len(),
-            artifact.size
+            expected_size
         ));
     }
-    if format!("{:x}", Sha256::digest(&bytes)) != artifact.sha256 {
+    if format!("{:x}", Sha256::digest(bytes)) != expected_sha256 {
         return Err("cua-driver archive digest mismatch; refusing to unpack it".into());
     }
     let parent = dir.parent().ok_or("cua-driver install dir has no parent")?;
     crate::platform::self_install::create_install_dir(parent)?;
     if dir.exists() {
-        // An interrupted or tampered tree under the pinned name: it failed
-        // verification above, so replace it rather than fail forever.
         std::fs::remove_dir_all(dir)
             .map_err(|error| format!("remove unverified {}: {error}", dir.display()))?;
     }
     let stage = kernal_api::platform::fs::TemporaryDirectory::in_directory(parent, ".cua-driver-")
         .map_err(|error| format!("create staging dir: {error}"))?;
-    unpack(&bytes, artifact.kind, stage.path())?;
-    let root = unpacked_root(stage.path(), artifact)?;
-    let binary = root.join(artifact.binary);
+    unpack(bytes, kind, stage.path())?;
+    let root = unpacked_root(stage.path(), binary_rel)?;
+    let binary = root.join(binary_rel);
     crate::platform::self_install::make_executable(&binary)?;
     let digest = file_sha256(&binary).ok_or("hash the unpacked cua-driver")?;
-    std::fs::write(
-        root.join(MARKER),
-        format!("{}\n{digest}\n", artifact.sha256),
-    )
-    .map_err(|error| format!("write cua-driver marker: {error}"))?;
+    std::fs::write(root.join(MARKER), format!("{expected_sha256}\n{digest}\n"))
+        .map_err(|error| format!("write cua-driver marker: {error}"))?;
     if let Err(error) = std::fs::rename(&root, dir) {
-        // Another process published first; its tree must verify too.
-        return verified_managed(dir, artifact)
+        return verified_managed_spec(dir, expected_sha256, binary_rel)
             .ok_or_else(|| format!("publish cua-driver at {}: {error}", dir.display()));
     }
-    verified_managed(dir, artifact).ok_or_else(|| "installed cua-driver failed verification".into())
+    verified_managed_spec(dir, expected_sha256, binary_rel)
+        .ok_or_else(|| "installed cua-driver failed verification".into())
 }
 
 fn unpack(bytes: &[u8], kind: ArchiveKind, into: &Path) -> Result<(), String> {
@@ -223,8 +384,8 @@ fn unpack(bytes: &[u8], kind: ArchiveKind, into: &Path) -> Result<(), String> {
 
 /// The directory holding the binary: the staging dir itself, or the single
 /// top-level directory some archives wrap their contents in.
-fn unpacked_root(stage: &Path, artifact: &Artifact) -> Result<PathBuf, String> {
-    if stage.join(artifact.binary).is_file() {
+fn unpacked_root(stage: &Path, binary_rel: &str) -> Result<PathBuf, String> {
+    if stage.join(binary_rel).is_file() {
         return Ok(stage.to_path_buf());
     }
     let entries: Vec<PathBuf> = std::fs::read_dir(stage)
@@ -232,22 +393,22 @@ fn unpacked_root(stage: &Path, artifact: &Artifact) -> Result<PathBuf, String> {
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
     match entries.as_slice() {
-        [only] if only.is_dir() && only.join(artifact.binary).is_file() => Ok(only.clone()),
-        _ => Err(format!(
-            "cua-driver archive has no {} executable",
-            artifact.binary
-        )),
+        [only] if only.is_dir() && only.join(binary_rel).is_file() => Ok(only.clone()),
+        _ => Err(format!("cua-driver archive has no {binary_rel} executable")),
     }
 }
 
-/// Only the pinned release URL may start a download; redirects may stay on
-/// GitHub's release asset CDN.
-pub fn validate_location(value: &str, initial: bool) -> Result<(), String> {
+/// Only a release URL under `talos-hq/computer-use` for `version` may start a
+/// download; redirects may stay on GitHub's release asset CDN.
+pub fn validate_location_for_version(
+    value: &str,
+    version: &str,
+    initial: bool,
+) -> Result<(), String> {
     let parsed = url::Url::parse(value).map_err(|_| "invalid cua-driver download URL")?;
     let release = parsed.host_str() == Some("github.com")
         && parsed.path().starts_with(&format!(
-            "/talos-hq/computer-use/releases/download/computer-use-v{}/",
-            pin::VERSION
+            "/talos-hq/computer-use/releases/download/computer-use-v{version}/"
         ));
     let cdn = matches!(
         parsed.host_str(),
@@ -270,14 +431,18 @@ pub fn validate_location(value: &str, initial: bool) -> Result<(), String> {
     }
 }
 
-fn download(artifact: &Artifact) -> Result<Vec<u8>, String> {
+pub fn validate_location(value: &str, initial: bool) -> Result<(), String> {
+    validate_location_for_version(value, pin::VERSION, initial)
+}
+
+fn download_resolved(artifact: &ResolvedArtifact) -> Result<Vec<u8>, String> {
     let agent = crate::http_client::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(60))
         .build();
-    let mut location = artifact.url();
-    validate_location(&location, true)?;
+    let mut location = artifact.url.clone();
+    validate_location_for_version(&location, &artifact.version, true)?;
     for _ in 0..5 {
         let response = match agent.get(&location).call() {
             Ok(value) | Err(crate::http_client::Error::Status(_, value)) => value,
@@ -287,7 +452,7 @@ fn download(artifact: &Artifact) -> Result<Vec<u8>, String> {
             let next = response
                 .header("Location")
                 .ok_or("cua-driver redirect has no Location")?;
-            validate_location(next, false)?;
+            validate_location_for_version(next, &artifact.version, false)?;
             location = next.to_owned();
             continue;
         }
@@ -306,26 +471,4 @@ fn download(artifact: &Artifact) -> Result<Vec<u8>, String> {
         return Ok(bytes);
     }
     Err("too many cua-driver release redirects".into())
-}
-
-#[cfg(test)]
-mod embedded_tests {
-    use super::*;
-
-    #[test]
-    fn embedded_archive_provisions_without_network() {
-        if ARCHIVE.is_empty() {
-            return;
-        }
-        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let artifact = pin::for_host().expect("embedded archive requires a supported host");
-        let driver = ensure(&Inputs {
-            home: home.path(),
-            artifact,
-            override_path: None,
-        })
-        .unwrap();
-        assert_eq!(driver.source, Source::Managed);
-        assert!(driver.path.is_file());
-    }
 }

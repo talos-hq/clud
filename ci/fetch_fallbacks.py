@@ -26,13 +26,20 @@ from ci.process import check_output
 
 ROOT = Path(__file__).resolve().parents[1]
 
-PUBLISHED_URL = re.compile(r"https://[A-Za-z0-9.-]+/clud/(?:install|models)/manifest\.json")
+PUBLISHED_URL = re.compile(
+    r"https://[A-Za-z0-9.-]+/(?:clud/(?:install|models)|computer-use/install)/manifest\.json"
+)
 GITHUB_OWNED = ("https://github.com/", "https://raw.githubusercontent.com/")
 TEST_MODULE = re.compile(r"^\s*mod tests\b")
 
 #: Registry file -> the names of the ordered URL lists it must define.
 REGISTRIES = {
-    "crates/clud-bin/src/published_urls.rs": ("INSTALL_CATALOG", "MODEL_MANIFEST"),
+    "crates/clud-bin/src/published_urls.rs": (
+        "INSTALL_CATALOG",
+        "MODEL_MANIFEST",
+        "COMPUTER_USE_CATALOG",
+    ),
+    "crates/clud-bin/assets/tools/computer_use/ensure.py": ("CATALOG_URLS",),
     "installer/catalog.py": ("INSTALL_CATALOG_URLS",),
     "models/publish.py": ("MODEL_MANIFEST_URLS",),
 }
@@ -43,6 +50,7 @@ ALLOWED_FILES = frozenset(
         # The catalog's `online_url` identity field, checked against the
         # accepted values; already-installed binaries compare it verbatim.
         "crates/clud-bin/src/self_install/catalog.rs",
+        "crates/clud-bin/src/computer_use/catalog.rs",
         # Publication smoke checks: they verify what Pages serves, so they
         # must read Pages itself, never a fallback.
         ".github/workflows/auto-release.yml",
