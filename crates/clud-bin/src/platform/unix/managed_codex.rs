@@ -52,7 +52,7 @@ fn install_at(
     executable: &Path,
     run: &mut dyn FnMut(&[&str]) -> Result<(), String>,
 ) -> Result<(), String> {
-    use fs4::fs_std::FileExt;
+    use crate::file_lock::FileExt;
 
     let text = unit_text(executable)?;
     let directory = config.join("systemd/user");
@@ -89,7 +89,8 @@ fn write_unit(path: &Path, text: &str) -> Result<(), String> {
     }
     let directory = path.parent().ok_or("unit path has no parent directory")?;
     let mut staged =
-        tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+        kernal_api::platform::fs::TemporaryFile::in_directory(directory, ".clud-codex-unit-")
+            .map_err(|error| error.to_string())?;
     staged
         .write_all(text.as_bytes())
         .map_err(|error| error.to_string())?;
@@ -152,7 +153,7 @@ mod tests {
 
     #[test]
     fn managed_codex_first_install_and_reruns_only_reload_and_enable() {
-        let root = tempfile::tempdir().unwrap();
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let mut calls = Vec::new();
         for _ in 0..2 {
             install_at(root.path(), Path::new("/opt/clud"), &mut |args| {
@@ -202,7 +203,7 @@ mod tests {
 
     #[test]
     fn managed_codex_atomic_write_ignores_the_old_predictable_staging_path() {
-        let root = tempfile::tempdir().unwrap();
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = root.path().join(UNIT);
         let victim = root.path().join("operator-file");
         std::fs::write(&victim, "untouched").unwrap();
@@ -216,7 +217,7 @@ mod tests {
 
     #[test]
     fn managed_codex_install_refuses_unmanaged_units_and_reports_manager_failure() {
-        let root = tempfile::tempdir().unwrap();
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = root.path().join("systemd/user").join(UNIT);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "# operator unit\n").unwrap();

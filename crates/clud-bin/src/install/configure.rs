@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn unsupported_gateway_keeps_migration_successful_with_a_manual_startup_notice() {
-        let home = tempfile::tempdir().unwrap();
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let product = super::super::products::find("hermes").unwrap();
         let mut out = Vec::new();
         let Outcome::Migrated { path, providers } = apply(
