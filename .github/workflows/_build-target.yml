@@ -75,6 +75,15 @@ on:
         required: false
         type: boolean
         default: true
+      run-unit-tests:
+        description: >-
+          Run the full native Linux x64 unit suite inline in this job instead
+          of uploading a bundle for downstream unit shards. Used on the
+          self-hosted Dell pool to eliminate the bundle pack/upload/download/
+          unpack roundtrip over WAN.
+        required: false
+        type: boolean
+        default: false
       wheel-artifact:
         description: If non-empty, upload dist/* under this artifact name.
         required: false
@@ -148,7 +157,7 @@ jobs:
         if: >-
           ${{ inputs.candidate-artifact != '' &&
               (inputs.profile != 'dev' || inputs.standalone-artifact != '' ||
-               inputs.bundle || inputs.wheel-artifact != '' || inputs.include-sdist) }}
+               inputs.bundle || inputs.run-unit-tests || inputs.wheel-artifact != '' || inputs.include-sdist) }}
         run: |
           echo '::error::A PR candidate must be one dev-profile direct executable.'
           exit 1
@@ -162,7 +171,7 @@ jobs:
         shell: bash
         env:
           DOCTEST: ${{ inputs.doctest }}
-          ATTESTED: ${{ inputs.attested && inputs.clippy && !inputs.compile && !inputs.bundle && inputs.wheel-artifact == '' && inputs.standalone-artifact == '' && inputs.candidate-artifact == '' }}
+          ATTESTED: ${{ inputs.attested && inputs.clippy && !inputs.compile && !inputs.bundle && !inputs.run-unit-tests && inputs.wheel-artifact == '' && inputs.standalone-artifact == '' && inputs.candidate-artifact == '' }}
         run: |
           if [ "$ATTESTED" = "true" ]; then
             echo "::notice::Clippy proven by a prooft Ci-Attestation on this head (DD-225); skipping Clippy."
@@ -192,7 +201,7 @@ jobs:
         if: ${{ steps.attested.outputs.proven != 'true' }}
         shell: bash
         env:
-          LINT_ONLY: ${{ inputs.clippy && !inputs.compile && !inputs.bundle && inputs.wheel-artifact == '' && inputs.standalone-artifact == '' && inputs.candidate-artifact == '' }}
+          LINT_ONLY: ${{ inputs.clippy && !inputs.compile && !inputs.bundle && !inputs.run-unit-tests && inputs.wheel-artifact == '' && inputs.standalone-artifact == '' && inputs.candidate-artifact == '' }}
         # Every unproven job computes a key so the lookup below executes, which
         # the local-gate replay proof requires (zackees/ci.yml#415; a replay
         # never carries an attestation). A job that is not lint-only gets a
@@ -315,7 +324,7 @@ jobs:
           name: ${{ inputs.standalone-artifact }}
           path: standalone/clud-*
           if-no-files-found: error
-          compression-level: 0
+          compression-level: 6
 
       - name: Build native PR candidate
         if: ${{ inputs.candidate-artifact != '' }}
@@ -334,7 +343,7 @@ jobs:
           path: candidate/*
           if-no-files-found: error
           retention-days: 3
-          compression-level: 0
+          compression-level: 6
 
       # Doc-tests were covered by the old `cargo test --workspace`
       # (ci/test.py:137) but produce no harness binary, so they cannot ride
@@ -453,6 +462,61 @@ jobs:
           "$VENV_PY" -m ci.check_windows_wheel --dist-dir dist/
           ${{ inputs.profile == 'release' && '--no-debug-symbols' || '' }}
 
+      # Self-hosted Dell Linux x64 fast path: run the entire unit suite inline
+      # right after compiling instead of packing, uploading, queuing 4 shards,
+      # and downloading the bundle over WAN.
+      - name: Set up Linux native window runtime
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        uses: ./.github/actions/setup-linux-gui-runtime
+
+      - name: Install pinned GitLab CLI for secret acceptance
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        run: >-
+          "$VENV_PY" -m ci.install_glab
+          --target "${{ inputs.target }}"
+          --destination "$RUNNER_TEMP/clud-glab"
+          --github-env "$GITHUB_ENV"
+
+      - name: Stage local test bundle
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        run: >-
+          "$VENV_PY" -m ci.bundle stage
+          --target "${{ inputs.target }}"
+          --profile "${{ inputs.profile }}"
+          --dest bundle
+
+      - name: Run unit suite
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+          CLUD_TEST_NO_SECRET_UI: "1"
+          CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
+          SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
+        run: |
+          set -euo pipefail
+          if [[ "$SELF_HOSTED_LINUX" == true ]]; then
+            # Installer tests exercise user-owned paths under a private home.
+            HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
+            export HOME
+          fi
+          # Poison cargo/rustc/soldr for the test subprocesses only; do not
+          # modify GITHUB_PATH or delete the toolchain needed by Post Set up build.
+          shim_dir=$(mktemp -d "$RUNNER_TEMP/no-cargo.XXXXXX")
+          for tool in cargo rustc soldr; do
+            printf '%s\n' \
+              '#!/usr/bin/env bash' \
+              'echo "::error::$(basename "$0") was invoked during inline unit tests. Unit tests' \
+              'must execute prebuilt bundle binaries and never compile." >&2' \
+              'exit 127' > "$shim_dir/$tool"
+            chmod +x "$shim_dir/$tool"
+          done
+          export PATH="$shim_dir:$PATH"
+          unset CLUD_USE_SOLDR_SHIMS CARGO_TERM_COLOR RUSTC_WRAPPER
+          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all
+
       - name: Pack bundle
         if: ${{ inputs.bundle && inputs.publish-bundle }}
         run: >
@@ -511,9 +575,11 @@ jobs:
           echo "::group::Disk snapshot"; df -h; echo "::endgroup::"
 
       - name: Upload failure logs
-        if: ${{ failure() }}
+        if: ${{ always() && (failure() || cancelled()) }}
         uses: actions/upload-artifact@v4
         with:
           name: failure-logs-build-${{ inputs.target }}
-          path: logs/*
+          path: |
+            logs/*
+            bundle/manifest.json
           if-no-files-found: warn
