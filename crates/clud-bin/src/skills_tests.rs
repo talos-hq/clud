@@ -28,16 +28,19 @@ fn parse_frontmatter(skill: &BundledSkill) -> SkillFrontmatter {
         .unwrap_or_else(|err| panic!("skill {} has invalid YAML frontmatter: {err}", skill.name))
 }
 
+fn fake_skill(name: &'static str, skill_md: &'static str) -> BundledSkill {
+    BundledSkill {
+        name,
+        skill_md,
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
+    }
+}
+
 fn fake_skills() -> Vec<BundledSkill> {
     vec![
-        BundledSkill {
-            name: "alpha",
-            skill_md: "alpha body\n",
-        },
-        BundledSkill {
-            name: "beta",
-            skill_md: "beta body\n",
-        },
+        fake_skill("alpha", "alpha body\n"),
+        fake_skill("beta", "beta body\n"),
     ]
 }
 
@@ -46,7 +49,7 @@ fn do_and_grind_skills_install_with_explicit_only_invocation() {
     let dir = TemporaryDirectory::new().unwrap();
     let base = dir.path();
     install_to(base, BUNDLED_SKILLS).unwrap();
-    install_explicit_invocation_policies(base).unwrap();
+    install_explicit_invocation_policies(base, BUNDLED_SKILLS).unwrap();
 
     for name in [
         "do",
@@ -72,7 +75,7 @@ fn do_and_grind_skills_install_with_explicit_only_invocation() {
 
     let user_policy = base.join("grind/agents/openai.yaml");
     std::fs::write(&user_policy, "policy:\n  allow_implicit_invocation: true\n").unwrap();
-    install_explicit_invocation_policies(base).unwrap();
+    install_explicit_invocation_policies(base, BUNDLED_SKILLS).unwrap();
     assert_eq!(
         std::fs::read_to_string(user_policy).unwrap(),
         "policy:\n  allow_implicit_invocation: true\n"
@@ -82,7 +85,7 @@ fn do_and_grind_skills_install_with_explicit_only_invocation() {
     std::fs::write(&user_skill, "user-owned do skill\n").unwrap();
     let do_policy = base.join("do/agents/openai.yaml");
     std::fs::write(&do_policy, "# managed-by: clud\nold policy\n").unwrap();
-    install_explicit_invocation_policies(base).unwrap();
+    install_explicit_invocation_policies(base, BUNDLED_SKILLS).unwrap();
     assert_eq!(
         std::fs::read_to_string(do_policy).unwrap(),
         "# managed-by: clud\nold policy\n"
@@ -93,7 +96,7 @@ fn do_and_grind_skills_install_with_explicit_only_invocation() {
 fn credential_prompt_skill_remains_automatically_discoverable_after_install() {
     let dir = TemporaryDirectory::new().unwrap();
     install_to(dir.path(), BUNDLED_SKILLS).unwrap();
-    install_explicit_invocation_policies(dir.path()).unwrap();
+    install_explicit_invocation_policies(dir.path(), BUNDLED_SKILLS).unwrap();
     let body = std::fs::read_to_string(dir.path().join("clud-secret/SKILL.md")).unwrap();
     assert!(!body.contains("disable-model-invocation: true"));
     assert!(!dir.path().join("clud-secret/agents/openai.yaml").exists());
@@ -105,7 +108,7 @@ fn computer_use_skill_is_automatically_invocable_after_install() {
     // its own, under both Claude and Codex policy files.
     let dir = TemporaryDirectory::new().unwrap();
     install_to(dir.path(), BUNDLED_SKILLS).unwrap();
-    install_explicit_invocation_policies(dir.path()).unwrap();
+    install_explicit_invocation_policies(dir.path(), BUNDLED_SKILLS).unwrap();
     let body = std::fs::read_to_string(dir.path().join("clud-computer-use/SKILL.md")).unwrap();
     assert!(body.contains(MANAGED_BY_CLUD_MARKER));
     assert!(!body.contains("disable-model-invocation"));
@@ -117,15 +120,12 @@ fn computer_use_skill_is_automatically_invocable_after_install() {
 
 #[test]
 fn computer_use_skill_names_the_server_the_recovery_commands_and_the_limits() {
-    let skill = BUNDLED_SKILLS
+    let bundled = BUNDLED_SKILLS
         .iter()
         .find(|s| s.name == "clud-computer-use")
-        .expect("clud-computer-use must be bundled (DD-233)")
-        .skill_md;
-    let parsed = parse_frontmatter(&BundledSkill {
-        name: "clud-computer-use",
-        skill_md: skill,
-    });
+        .expect("clud-computer-use must be bundled (DD-233)");
+    let skill = bundled.skill_md;
+    let parsed = parse_frontmatter(bundled);
     assert_eq!(parsed.name, "clud-computer-use");
     assert!(!parsed.triggers.is_empty());
     let flat = skill.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -200,10 +200,7 @@ fn refreshes_a_stale_clud_managed_copy() {
     // kept the interview-era body forever, because install skipped any
     // existing file. Editing the bundled skill reached nobody.
     let dir = TemporaryDirectory::new().unwrap();
-    let managed = [BundledSkill {
-        name: "alpha",
-        skill_md: "<!-- managed-by: clud -->\nnew body\n",
-    }];
+    let managed = [fake_skill("alpha", "<!-- managed-by: clud -->\nnew body\n")];
     let alpha_dir = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha_dir).unwrap();
     std::fs::write(
@@ -231,10 +228,7 @@ fn refreshes_a_stale_clud_managed_copy() {
 #[test]
 fn refresh_never_touches_a_copy_whose_marker_the_user_removed() {
     let dir = TemporaryDirectory::new().unwrap();
-    let managed = [BundledSkill {
-        name: "alpha",
-        skill_md: "<!-- managed-by: clud -->\nnew body\n",
-    }];
+    let managed = [fake_skill("alpha", "<!-- managed-by: clud -->\nnew body\n")];
     let alpha_dir = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha_dir).unwrap();
     std::fs::write(alpha_dir.join("SKILL.md"), "mine now\n").unwrap();
@@ -253,10 +247,7 @@ fn refresh_never_touches_a_copy_whose_marker_the_user_removed() {
 #[test]
 fn install_never_overwrites_a_non_utf8_user_skill() {
     let dir = TemporaryDirectory::new().unwrap();
-    let managed = [BundledSkill {
-        name: "alpha",
-        skill_md: "<!-- managed-by: clud -->\nnew body\n",
-    }];
+    let managed = [fake_skill("alpha", "<!-- managed-by: clud -->\nnew body\n")];
     let alpha_dir = dir.path().join("alpha");
     std::fs::create_dir_all(&alpha_dir).unwrap();
     std::fs::write(alpha_dir.join("SKILL.md"), b"caf\xe9\n").unwrap();
@@ -573,11 +564,11 @@ fn clud_loop_is_retired() {
 }
 
 #[test]
-fn purge_removes_retired_skill_from_every_backend() {
+fn purge_removes_retired_skill_from_every_target() {
     let home = TemporaryDirectory::new().unwrap();
     let mut dirs = Vec::new();
-    for backend in SKILL_BACKENDS {
-        let dir = backend.skills_dir(home.path()).join("clud-loop");
+    for spec in SKILL_TARGETS {
+        let dir = spec.skills_dir(home.path()).join("clud-loop");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("SKILL.md"),
@@ -589,7 +580,7 @@ fn purge_removes_retired_skill_from_every_backend() {
 
     let report = purge_retired_bundled_skills(home.path(), &["clud-loop"]);
 
-    assert_eq!(report.removed.len(), SKILL_BACKENDS.len());
+    assert_eq!(report.removed.len(), SKILL_TARGETS.len());
     assert!(report.failed.is_empty());
     for dir in dirs {
         assert!(!dir.exists(), "{} should be gone", dir.display());
@@ -599,7 +590,7 @@ fn purge_removes_retired_skill_from_every_backend() {
 #[test]
 fn purge_preserves_a_skill_the_user_owns() {
     let home = TemporaryDirectory::new().unwrap();
-    let dir = SKILL_BACKENDS[0].skills_dir(home.path()).join("clud-loop");
+    let dir = SKILL_TARGETS[0].skills_dir(home.path()).join("clud-loop");
     std::fs::create_dir_all(&dir).unwrap();
     // No `managed-by: clud` marker: the user hand-wrote or edited this.
     std::fs::write(dir.join("SKILL.md"), "---\nname: clud-loop\n---\nmine\n").unwrap();
@@ -657,66 +648,100 @@ fn bundled_skill_names_are_unique() {
 }
 
 #[test]
-fn skill_backends_include_claude_and_codex() {
-    let backends: Vec<(Backend, &str, &str, Option<&str>)> = SKILL_BACKENDS
-        .iter()
-        .map(|b| (b.backend, b.name, b.home_subdir, b.skills_home_subdir))
-        .collect();
-    assert!(backends.contains(&(Backend::Claude, "Claude Code", ".claude", None)));
-    assert!(backends.contains(&(Backend::Codex, "Codex", ".codex", None)));
-}
-
-#[test]
-fn active_backends_returns_all_when_all_roots_exist() {
-    let home = TemporaryDirectory::new().unwrap();
-    for b in SKILL_BACKENDS {
-        std::fs::create_dir_all(home.path().join(b.home_subdir)).unwrap();
+fn skill_targets_cover_all_variants_with_unique_settings_keys() {
+    assert_eq!(SKILL_TARGETS.len(), SkillTarget::ALL.len());
+    let mut seen_targets = std::collections::HashSet::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for spec in SKILL_TARGETS {
+        assert!(
+            seen_targets.insert(spec.target),
+            "duplicate target {:?}",
+            spec.target
+        );
+        let key = spec.target.settings_key();
+        assert!(seen_keys.insert(key), "duplicate settings_key {key}");
+        assert_eq!(SkillTarget::from_settings_key(key), Some(spec.target));
+        assert_eq!(
+            SkillTarget::from_settings_key(&key.to_ascii_uppercase()),
+            Some(spec.target)
+        );
     }
-    let active = active_backends(home.path());
-    assert_eq!(active.len(), SKILL_BACKENDS.len());
+    for target in SkillTarget::ALL {
+        assert!(seen_targets.contains(&target), "missing {target:?}");
+        assert_eq!(target_spec(target).target, target);
+    }
+    assert_eq!(
+        SkillTarget::from_settings_key("agy"),
+        Some(SkillTarget::Antigravity)
+    );
+    assert_eq!(SkillTarget::from_settings_key("unknown"), None);
+    assert_eq!(
+        SkillTarget::from_backend(Backend::Claude),
+        Some(SkillTarget::Claude)
+    );
+    assert_eq!(
+        SkillTarget::from_backend(Backend::Codex),
+        Some(SkillTarget::Codex)
+    );
+    assert_eq!(
+        SkillTarget::from_backend(Backend::Antigravity),
+        Some(SkillTarget::Antigravity)
+    );
+    assert_eq!(SkillTarget::from_backend(Backend::DeepSeek), None);
+    assert_eq!(SkillTarget::from_backend(Backend::OpenCode), None);
 }
 
 #[test]
-fn active_backends_filters_to_existing_roots() {
+fn active_targets_returns_all_when_all_roots_exist() {
     let home = TemporaryDirectory::new().unwrap();
-    // Only the first backend is installed.
-    std::fs::create_dir_all(home.path().join(SKILL_BACKENDS[0].home_subdir)).unwrap();
-    let active = active_backends(home.path());
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+    let active = active_targets(home.path());
+    assert_eq!(active.len(), SKILL_TARGETS.len());
+}
+
+#[test]
+fn active_targets_filters_to_existing_roots() {
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let active = active_targets(home.path());
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].home_subdir, SKILL_BACKENDS[0].home_subdir);
+    assert_eq!(active[0].target, SkillTarget::Claude);
 }
 
 #[test]
-fn active_backends_empty_when_nothing_installed() {
+fn active_targets_empty_when_nothing_installed() {
     let home = TemporaryDirectory::new().unwrap();
-    assert!(active_backends(home.path()).is_empty());
+    assert!(active_targets(home.path()).is_empty());
 }
 
-/// A file (not a directory) at a backend's home path must not register
+/// A file (not a directory) at a target's home path must not register
 /// as installed — `is_dir()` filters it out.
 #[test]
-fn active_backends_ignores_non_directory_at_root() {
+fn active_targets_ignores_non_directory_at_root() {
     let home = TemporaryDirectory::new().unwrap();
-    std::fs::write(
-        home.path().join(SKILL_BACKENDS[0].home_subdir),
-        b"not a dir",
-    )
-    .unwrap();
-    assert!(active_backends(home.path()).is_empty());
+    std::fs::write(home.path().join(".claude"), b"not a dir").unwrap();
+    std::fs::write(home.path().join(".gemini"), b"not a dir").unwrap();
+    assert!(active_targets(home.path()).is_empty());
 }
 
 #[test]
-fn skills_dir_resolves_under_backend_root() {
+fn skills_dir_resolves_under_target_parent() {
     let home = TemporaryDirectory::new().unwrap();
-    let backend = SkillBackend {
-        backend: Backend::Claude,
-        name: "Test",
-        home_subdir: ".testtool",
-        skills_home_subdir: None,
+    let spec = SkillTargetSpec {
+        target: SkillTarget::Claude,
+        display_name: "Test",
+        presence: TargetPresence::Dir(".testtool"),
+        skills_parent_rel: ".testtool",
         skills_subdir: "skills",
+        capabilities: &[],
+        policy_writer: InvocationPolicyWriter::FrontmatterOnly,
+        installs_claude_files: false,
+        purges_legacy_agents_dir: false,
     };
     assert_eq!(
-        backend.skills_dir(home.path()),
+        spec.skills_dir(home.path()),
         home.path().join(".testtool").join("skills")
     );
 }
@@ -878,26 +903,30 @@ fn codex_install_purges_stale_agents_skills() {
     );
 }
 
-/// The `skills_home_subdir` field overrides the default skills root.
-/// Kept as a unit test of `SkillBackend::skills_dir` so the field's
-/// contract stays exercised even when no shipped backend uses it.
+/// Decoupled presence dir vs skills parent dir (as Antigravity uses
+/// `.gemini/antigravity-cli` for presence and `.gemini/config/skills` for
+/// output).
 #[test]
-fn skills_dir_honors_skills_home_subdir_override() {
+fn skills_dir_can_differ_from_presence_root() {
     let home = TemporaryDirectory::new().unwrap();
-    let backend = SkillBackend {
-        backend: Backend::Codex,
-        name: "Test",
-        home_subdir: ".sometool",
-        skills_home_subdir: Some(".agents"),
+    let spec = SkillTargetSpec {
+        target: SkillTarget::Antigravity,
+        display_name: "Test",
+        presence: TargetPresence::AnyDir(&[".sometool-a", ".sometool-b"]),
+        skills_parent_rel: ".someconfig/nested",
         skills_subdir: "skills",
+        capabilities: &[],
+        policy_writer: InvocationPolicyWriter::FrontmatterOnly,
+        installs_claude_files: false,
+        purges_legacy_agents_dir: false,
     };
     assert_eq!(
-        backend.skills_dir(home.path()),
-        home.path().join(".agents").join("skills")
+        spec.skills_dir(home.path()),
+        home.path().join(".someconfig/nested").join("skills")
     );
-    assert!(!backend.root_exists(home.path()));
-    std::fs::create_dir_all(home.path().join(".sometool")).unwrap();
-    assert!(backend.root_exists(home.path()));
+    assert!(!spec.is_present(home.path()));
+    std::fs::create_dir_all(home.path().join(".sometool-b")).unwrap();
+    assert!(spec.is_present(home.path()));
 }
 
 /// Issue #988's four "design questions to settle", pinned in the bodies that
@@ -1285,5 +1314,288 @@ fn grind_assets_wait_for_branch_required_checks_only() {
     assert!(
         violations.is_empty(),
         "grind must omit the pr_merge_watch check override: {violations:?}"
+    );
+}
+
+#[test]
+fn explicit_only_invocation_policy_matches_frontmatter_and_codex_yaml() {
+    for skill in BUNDLED_SKILLS {
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(frontmatter_yaml(skill.name, skill.skill_md)).unwrap();
+        let frontmatter_explicit = parsed["disable-model-invocation"].as_bool() == Some(true);
+        let policy_explicit = matches!(
+            skill.invocation_policy,
+            InvocationPolicy::ExplicitOnly { .. }
+        );
+        assert_eq!(
+            frontmatter_explicit, policy_explicit,
+            "skill {} frontmatter disable-model-invocation ({frontmatter_explicit}) must match InvocationPolicy ({:?})",
+            skill.name, skill.invocation_policy
+        );
+    }
+
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    ensure_installed_for_target_at(home.path(), SkillTarget::Codex)
+        .unwrap()
+        .expect("codex target active");
+
+    let codex_skills = home.path().join(".codex/skills");
+    for expected_policy in ["do", "video-use"] {
+        let yaml = codex_skills
+            .join(expected_policy)
+            .join("agents/openai.yaml");
+        assert!(
+            yaml.is_file(),
+            "Codex must write openai.yaml for {expected_policy}"
+        );
+        assert!(std::fs::read_to_string(&yaml)
+            .unwrap()
+            .contains("allow_implicit_invocation: false"));
+    }
+    for unsupported in ["grind", "grind-intake", "grind-plan", "grind-edit"] {
+        assert!(
+            !codex_skills.join(unsupported).exists(),
+            "Codex must not install Claude-only {unsupported}"
+        );
+    }
+    assert!(
+        !codex_skills.join("clud-issue/agents/openai.yaml").exists(),
+        "AutoDiscoverable skills must not receive agents/openai.yaml"
+    );
+}
+
+#[test]
+fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_idempotent() {
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+    assert!(!home.path().join(".gemini/config").exists());
+
+    let (spec, first) = ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity)
+        .unwrap()
+        .expect("antigravity target active");
+    assert_eq!(spec.target, SkillTarget::Antigravity);
+    assert_eq!(
+        spec.skills_dir(home.path()),
+        home.path().join(".gemini/config/skills")
+    );
+    assert_eq!(first.installed.len(), 23);
+    assert!(first.refreshed.is_empty());
+    assert!(!home.path().join(".gemini/config/skills.json").exists());
+
+    // Supported portable skills + video-use are present.
+    for expected in [
+        "clud-git",
+        "clud-git-diff",
+        "clud-edit",
+        "clud-review",
+        "clud-secret",
+        "video-use",
+    ] {
+        assert!(
+            home.path()
+                .join(".gemini/config/skills")
+                .join(expected)
+                .join("SKILL.md")
+                .is_file(),
+            "expected {expected} under ~/.gemini/config/skills/"
+        );
+    }
+    // Unsupported capability-gated skills are absent.
+    for excluded in ["grind", "grind-plan", "do", "clud-computer-use"] {
+        assert!(
+            !home
+                .path()
+                .join(".gemini/config/skills")
+                .join(excluded)
+                .exists(),
+            "Antigravity must not receive {excluded}"
+        );
+    }
+
+    // Second pass is strictly idempotent.
+    let (_, second) = ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity)
+        .unwrap()
+        .expect("antigravity target active");
+    assert!(second.installed.is_empty());
+    assert!(second.refreshed.is_empty());
+    assert_eq!(second.skipped_existing.len(), 23);
+}
+
+#[test]
+fn antigravity_presence_ignores_bare_gemini_dir() {
+    let home = TemporaryDirectory::new().unwrap();
+    // Empty home: creates nothing.
+    assert!(
+        ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!home.path().join(".gemini").exists());
+
+    // Bare ~/.gemini/ (e.g. Gemini CLI only) must NOT trigger Antigravity install.
+    std::fs::create_dir_all(home.path().join(".gemini")).unwrap();
+    assert!(
+        ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!home.path().join(".gemini/config").exists());
+}
+
+#[test]
+fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
+    let home = TemporaryDirectory::new().unwrap();
+    let skills_root = home.path().join(".gemini/config/skills");
+    let custom_dir = skills_root.join("my-custom-skill");
+    let owned_dir = skills_root.join("clud-git");
+    let retired_dir = skills_root.join("clud-pr");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::create_dir_all(&owned_dir).unwrap();
+    std::fs::create_dir_all(&retired_dir).unwrap();
+    std::fs::write(custom_dir.join("SKILL.md"), "# My custom skill\n").unwrap();
+    std::fs::write(owned_dir.join("SKILL.md"), "# User-owned clud-git\n").unwrap();
+    std::fs::write(
+        retired_dir.join("SKILL.md"),
+        "---\nname: clud-pr\n---\n<!-- managed-by: clud -->\n",
+    )
+    .unwrap();
+
+    let (_, report) = ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity)
+        .unwrap()
+        .expect("antigravity active via .gemini/config");
+
+    assert_eq!(report.installed.len(), 22);
+    assert_eq!(report.skipped_existing, vec!["clud-git"]);
+    assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
+    assert_eq!(
+        std::fs::read_to_string(custom_dir.join("SKILL.md")).unwrap(),
+        "# My custom skill\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(owned_dir.join("SKILL.md")).unwrap(),
+        "# User-owned clud-git\n"
+    );
+    assert!(!retired_dir.exists(), "retired managed skill must be swept");
+}
+
+#[test]
+fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_filtering() {
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/antigravity")).unwrap();
+
+    let reports = ensure_installed_at(home.path()).unwrap();
+    assert_eq!(reports.len(), 3);
+
+    let count_for = |target: SkillTarget| {
+        reports
+            .iter()
+            .find(|(spec, _)| spec.target == target)
+            .unwrap()
+            .1
+            .installed
+            .len()
+    };
+    assert_eq!(count_for(SkillTarget::Claude), 34);
+    assert_eq!(count_for(SkillTarget::Codex), 25);
+    assert_eq!(count_for(SkillTarget::Antigravity), 23);
+
+    assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
+    assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
+    assert!(home
+        .path()
+        .join(".claude/skills/clud-computer-use/SKILL.md")
+        .is_file());
+
+    assert!(!home.path().join(".codex/skills/grind").exists());
+    assert!(home.path().join(".codex/skills/do/SKILL.md").is_file());
+    assert!(home
+        .path()
+        .join(".codex/skills/clud-computer-use/SKILL.md")
+        .is_file());
+
+    assert!(!home.path().join(".gemini/config/skills/grind").exists());
+    assert!(!home.path().join(".gemini/config/skills/do").exists());
+    assert!(!home
+        .path()
+        .join(".gemini/config/skills/clud-computer-use")
+        .exists());
+    assert!(home
+        .path()
+        .join(".gemini/config/skills/clud-git/SKILL.md")
+        .is_file());
+}
+
+#[test]
+fn codex_upgrade_purges_managed_grind_skills_and_openai_yaml_while_preserving_user_owned() {
+    let home = TemporaryDirectory::new().unwrap();
+    let codex_skills = home.path().join(".codex/skills");
+    // Simulate a prior clud install that wrote managed grind + grind-plan to Codex.
+    for name in ["grind", "grind-plan"] {
+        let dir = codex_skills.join(name);
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n---\n<!-- managed-by: clud -->\nold\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agents/openai.yaml"),
+            "# managed-by: clud\npolicy:\n  allow_implicit_invocation: false\n",
+        )
+        .unwrap();
+    }
+    // User stripped the marker from grind-review to keep their own copy.
+    let owned_dir = codex_skills.join("grind-review");
+    std::fs::create_dir_all(owned_dir.join("agents")).unwrap();
+    std::fs::write(owned_dir.join("SKILL.md"), "# User-owned grind-review\n").unwrap();
+    std::fs::write(
+        owned_dir.join("agents/openai.yaml"),
+        "# managed-by: clud\npolicy:\n  allow_implicit_invocation: false\n",
+    )
+    .unwrap();
+
+    let sync = sync_target_at(home.path(), SkillTarget::Codex)
+        .unwrap()
+        .expect("codex active");
+
+    assert!(sync.purged_unsupported.removed.contains(&"grind"));
+    assert!(sync.purged_unsupported.removed.contains(&"grind-plan"));
+    assert_eq!(sync.purged_unsupported.preserved, vec!["grind-review"]);
+    assert!(!codex_skills.join("grind").exists());
+    assert!(!codex_skills.join("grind-plan").exists());
+    assert_eq!(
+        std::fs::read_to_string(owned_dir.join("SKILL.md")).unwrap(),
+        "# User-owned grind-review\n"
+    );
+    assert!(owned_dir.join("agents/openai.yaml").is_file());
+}
+
+#[test]
+fn codex_install_never_purges_antigravity_skills() {
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+    // Install Antigravity skills + a custom Antigravity skill first.
+    ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity).unwrap();
+    let custom = home
+        .path()
+        .join(".gemini/config/skills/agy-custom/SKILL.md");
+    std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    std::fs::write(&custom, "# custom antigravity skill\n").unwrap();
+
+    // Run Codex install (which runs purge_stale_agents_skills).
+    ensure_installed_for_backend_at(home.path(), Backend::Codex).unwrap();
+
+    // Antigravity's skills under ~/.gemini/config/skills/ must remain intact.
+    assert!(home
+        .path()
+        .join(".gemini/config/skills/clud-git/SKILL.md")
+        .is_file());
+    assert_eq!(
+        std::fs::read_to_string(&custom).unwrap(),
+        "# custom antigravity skill\n"
     );
 }

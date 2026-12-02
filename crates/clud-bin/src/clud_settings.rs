@@ -1257,6 +1257,55 @@ pub fn save_web_term_enabled_at(home: &Path, enabled: bool) -> Result<(), Settin
     })
 }
 
+/// Persisted per-target global/session launch-setup scopes from
+/// `~/.clud/settings.json::launch_setup`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchSetupScopes {
+    pub claude: Option<LaunchSetupScope>,
+    pub codex: Option<LaunchSetupScope>,
+    pub antigravity: Option<LaunchSetupScope>,
+}
+
+impl LaunchSetupScopes {
+    pub const fn scope_for(self, target: crate::skills::SkillTarget) -> Option<LaunchSetupScope> {
+        match target {
+            crate::skills::SkillTarget::Claude => self.claude,
+            crate::skills::SkillTarget::Codex => self.codex,
+            crate::skills::SkillTarget::Antigravity => self.antigravity,
+        }
+    }
+
+    pub fn global_targets(self) -> impl Iterator<Item = crate::skills::SkillTarget> {
+        crate::skills::SkillTarget::ALL
+            .into_iter()
+            .filter(move |target| self.scope_for(*target) == Some(LaunchSetupScope::Global))
+    }
+}
+
+/// Read persisted `launch_setup` scopes without creating `~/.clud/` or
+/// `settings.lock`.
+pub fn load_launch_setup_scopes_read_only() -> Result<LaunchSetupScopes, SettingsError> {
+    let home = crate::home::user_home().ok_or(SettingsError::NoHomeDir)?;
+    Ok(load_launch_setup_scopes_read_only_at(&home))
+}
+
+/// Pure, read-only loader for [`LaunchSetupScopes`] under `home`. Never
+/// creates `~/.clud/` or `settings.lock`; missing or unreadable settings return
+/// [`LaunchSetupScopes::default`].
+pub fn load_launch_setup_scopes_read_only_at(home: &Path) -> LaunchSetupScopes {
+    let Ok(document) = read_settings_or_legacy(home) else {
+        return LaunchSetupScopes::default();
+    };
+    LaunchSetupScopes {
+        claude: launch_setup_scope_for_target(&document, crate::skills::SkillTarget::Claude),
+        codex: launch_setup_scope_for_target(&document, crate::skills::SkillTarget::Codex),
+        antigravity: launch_setup_scope_for_target(
+            &document,
+            crate::skills::SkillTarget::Antigravity,
+        ),
+    }
+}
+
 pub fn load_launch_setup_scope(
     backend: Backend,
 ) -> Result<Option<LaunchSetupScope>, SettingsError> {
@@ -1271,15 +1320,7 @@ pub fn load_launch_setup_scope_at(
     let lock_path = home.join(CLUD_DIR_NAME).join(LOCK_FILE_NAME);
     let _lock = acquire_lock(&lock_path)?;
     let document = read_settings_or_legacy(home)?;
-    let Some(scope) = document
-        .get("launch_setup")
-        .and_then(|item| item.get(backend_settings_key(backend)))
-        .and_then(|item| item.get("scope"))
-        .and_then(Value::as_str)
-    else {
-        return Ok(None);
-    };
-    Ok(LaunchSetupScope::from_settings_str(scope))
+    Ok(launch_setup_scope_for_backend(&document, backend))
 }
 
 pub fn save_launch_setup_scope(
@@ -1790,9 +1831,9 @@ fn merge_settings_into(target: &mut Value, source: &Value) {
 #[path = "clud_settings_document.rs"]
 mod clud_settings_document;
 use clud_settings_document::{
-    backend_settings_key, infer_default_backend_from_launch_setup, object_entry, seed_object_entry,
-    set_default_harness, set_default_model_provider, set_launch_setup_scope,
-    set_provider_profile_patch,
+    backend_settings_key, infer_default_backend_from_launch_setup, launch_setup_scope_for_backend,
+    launch_setup_scope_for_target, object_entry, seed_object_entry, set_default_harness,
+    set_default_model_provider, set_launch_setup_scope, set_provider_profile_patch,
 };
 fn acquire_lock(path: &Path) -> io::Result<LockGuard> {
     if let Some(parent) = path.parent() {

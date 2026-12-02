@@ -337,8 +337,8 @@ pub fn render_current(target: &str, kind: &Result<DoKind, String>) -> String {
         .map_err(|error| format!("could not resolve the current directory: {error}"))
         .and_then(|cwd| gather(&cwd));
     let skills = crate::home::user_home().and_then(|home| {
-        crate::skills::backend_for(crate::backend::Backend::Claude)
-            .map(|backend| backend.skills_dir(&home))
+        crate::skills::target_for_backend(crate::backend::Backend::Claude)
+            .map(|spec| spec.skills_dir(&home))
     });
     let context = match skills {
         Some(skills) => format!(

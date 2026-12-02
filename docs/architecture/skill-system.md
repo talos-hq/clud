@@ -7,8 +7,23 @@ launches do not write agent setup files.
 
 Claude skills are written under `~/.claude/skills/`. Codex skills are
 written under `~/.codex/skills/`, mirroring Claude's layout (gated on
-`~/.codex` existing). Clud-managed copies that an older build wrote to
-`~/.agents/skills/` are purged best-effort during Codex global setup.
+`~/.codex` existing); clud-managed copies that an older build wrote to
+`~/.agents/skills/` are purged best-effort during Codex global setup without
+touching Antigravity's skills. Antigravity skills are written under
+`~/.gemini/config/skills/` (Antigravity Priority 3 global discovery, gated on
+any Antigravity directory under `~/.gemini/`); clud never mutates
+`~/.gemini/config/skills.json` (DD-049, DD-242).
+
+Each target in `SKILL_TARGETS` declares a `TargetPresence`, a skills directory,
+an `InvocationPolicyWriter`, and its `HarnessCapability` set
+(`ClaudeGrindRuntime`, `GoalStopHook`, `CuaMcp`). Bundled skills are filtered
+by `required_capabilities` so harness-specific skills (such as `/grind` and its
+8 leaf skills) are only installed on targets that provide the required runtime,
+and previously installed clud-managed copies of now-unsupported skills are
+purged safely on upgrade (`purge_unsupported_bundled_skills`).
+
+Repo-local codebase playbooks in `.claude/skills/` are bridged into
+Antigravity workspace discovery via `.agents/skills.json`.
 
 ## One Source Of Truth
 
@@ -84,15 +99,25 @@ one-shot prompt launches default to session-only. Bare interactive launches can
 opt into global setup; choosing global persists that preference, while choosing
 session-only remains per-launch.
 
-When global setup is selected, `skills::ensure_installed_for_backend()` runs
-for the selected backend — a single pass, which is what keeps the steady state
-silent:
+When global setup is selected, `BundledSkillsAction` runs
+`launch_setup::sync_global_skills_at()` for the selected target plus every
+sibling target already opted into `Global` in `~/.clud/settings.json`'s
+`launch_setup` map — a single pass with deduplicated `[clud] updated /<name>`
+notices, which keeps the steady state silent and eliminates cross-harness
+staleness drift:
 
 - For Codex it first purges stale clud-managed `~/.agents/skills/` copies, then
-  writes missing skills to `~/.codex/skills/`.
-- Either backend sweeps `PURGED_BUNDLED_SKILLS` out of *every* backend's skills
-  dir, so a skill retired while the user was on Codex still goes away for a
-  Claude-only user.
+  purges any unsupported clud-managed skills (such as prior `grind*` copies and
+  their `agents/openai.yaml`), writes missing/stale supported skills to
+  `~/.codex/skills/`, and writes managed `agents/openai.yaml` policies for
+  supported `ExplicitOnly` skills (`do`, `video-use`).
+- For Antigravity it writes the 23 capability-compatible skills into
+  `~/.gemini/config/skills/` when any Antigravity directory is present under
+  `~/.gemini/` (ignoring bare `~/.gemini/`), never writing `skills.json`.
+- For Claude it installs all 34 skills into `~/.claude/skills/` and refreshes
+  `~/.claude/{agents,workflows}/`.
+- Every target sync sweeps `PURGED_BUNDLED_SKILLS` out of *every* target's
+  skills dir, so a retired skill disappears even if the user switched harnesses.
 
 ## Install Contract
 
@@ -132,12 +157,14 @@ prints nothing. `real_bundle_install_is_idempotent` and
 
 ## Key Types / Constants
 
-- `BundledSkill` (`skills.rs`): public struct with `name` and `skill_md`.
-- `SKILL_BACKENDS` (`skills.rs`): per-backend install gates and target
-  directories. Codex uses `.codex` as both the gate and the skills root
-  (`~/.codex/skills/`), mirroring Claude.
-- `InstallReport` and `LegacyPurgeReport` (`skills.rs`): setup and stale
-  cleanup summaries.
+- `SkillTarget`, `SkillTargetSpec`, `SKILL_TARGETS`, `TargetPresence`,
+  `HarnessCapability`, `InvocationPolicy`, `InvocationPolicyWriter`
+  (`skills.rs`): strongly typed target registry and capability-filtering model
+  decoupled from provider-routing `Backend` (DD-242).
+- `BundledSkill` (`skills.rs`): public struct with `name`, `skill_md`,
+  `required_capabilities`, and `invocation_policy`.
+- `InstallReport`, `LegacyPurgeReport`, and `TargetSyncReport` (`skills.rs`):
+  install, stale/retired/unsupported cleanup, and per-target sync summaries.
 - `PURGED_BUNDLED_SKILLS` (`skills.rs`): retired names. Deliberately an
   explicit list rather than "sweep anything not in `BUNDLED_SKILLS`" — an
   orphan sweep would delete still-used skills installed by a since-removed

@@ -37,6 +37,18 @@ def test_rule2_catches_a_new_module_writing_a_skills_path() -> None:
     assert scan_skill_writers(ROGUE, 'let p = home.join(".claude/skills").join(name);')
 
 
+def test_rule2_catches_antigravity_gemini_skills_paths_outside_allowlist() -> None:
+    for line in (
+        'let p = home.join(".gemini/config/skills").join(name);',
+        'let p = home.join(".gemini\\\\config\\\\skills");',
+        'let p = home.join(".gemini/skills").join(name);',
+        'let p = home.join(".gemini\\\\skills");',
+    ):
+        assert scan_skill_writers(ROGUE, line), line
+        assert not scan_skill_writers(Path("skills.rs"), line), line
+        assert not scan_skill_writers(Path("skills_tests.rs"), line), line
+
+
 def test_rule2_catches_the_piecewise_join_form() -> None:
     """`.join(".claude").join("skills")` is the same write, spelled apart."""
     assert scan_skill_writers(ROGUE, 'let p = home.join(".claude").join("skills");')
@@ -60,6 +72,8 @@ def test_rule2_ignores_unrelated_backend_config_paths() -> None:
         'paths.push(home.join(".codex").join("hooks.json"));',
         'let worktrees = temp.path().join(".claude").join("worktrees");',
         'let config = home.join(".codex").join("config.toml");',
+        'let agy = home.join(".gemini/antigravity-cli/settings.json");',
+        'let mcp = home.join(".gemini/config/mcp_config.json");',
     ):
         assert not scan_skill_writers(Path("hook_health.rs"), line), line
 
@@ -86,3 +100,17 @@ def test_rule3_reports_a_resurrected_root_skill_tree(tmp_path, monkeypatch) -> N
 def test_the_repo_itself_has_exactly_one_skill_source_tree() -> None:
     """The invariant, asserted against the real tree rather than a fixture."""
     assert scan_second_source_tree() == []
+
+
+def test_repo_agents_skills_bridge_points_to_claude_skills() -> None:
+    """Antigravity discovers repo-local PTY/control skills via .agents/skills.json."""
+    import json
+
+    from ci.banned_skill_sources import ROOT
+
+    bridge = ROOT / ".agents" / "skills.json"
+    assert bridge.is_file(), ".agents/skills.json must bridge repo-local skills for Antigravity"
+    data = json.loads(bridge.read_text(encoding="utf-8"))
+    entries = data.get("entries", [])
+    assert any(entry.get("path") == ".claude/skills" for entry in entries), data
+    assert (ROOT / ".claude" / "skills").is_dir()

@@ -1,6 +1,7 @@
 //! Direct Antigravity CLI launch and conversation selection.
 
 use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use running_process::pty::NativePtyProcess;
@@ -204,6 +205,13 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
 }
 
 pub fn run(args: &Args) -> i32 {
+    run_with_setup_scope(args, None)
+}
+
+pub fn run_with_setup_scope(
+    args: &Args,
+    setup_scope: Option<crate::launch_setup::LaunchSetupScope>,
+) -> i32 {
     if let Err(error) = validate_passthrough(args) {
         eprintln!("Antigravity CLI: {error}");
         return 2;
@@ -274,7 +282,7 @@ pub fn run(args: &Args) -> i32 {
             1
         });
     }
-    match launch(args, &executable.to_string_lossy()) {
+    match launch(args, &executable.to_string_lossy(), setup_scope) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("Antigravity CLI: {error}");
@@ -405,6 +413,94 @@ pub(crate) fn skips_launch_setup(passthrough: &[String]) -> bool {
     is_native_subcommand(passthrough) || is_help_or_version(passthrough)
 }
 
+/// Typed child-environment overlay exported to `agy` so bundled clud skills
+/// (`"$CLUD_EXE" tool run ...`, `"$CLUD_EXE" trash`, `"$CLUD_EXE" gc`) resolve
+/// the active `clud` binary and detect that they are running inside `clud`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityRuntimeEnv {
+    pub clud_exe: PathBuf,
+    pub in_clud: bool,
+}
+
+impl AntigravityRuntimeEnv {
+    pub fn apply(&self, env: &mut Vec<(String, String)>) {
+        env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("IN_CLUD") && !key.eq_ignore_ascii_case("CLUD_EXE")
+        });
+        if self.in_clud {
+            env.push(("IN_CLUD".to_string(), "1".to_string()));
+        }
+        let exe = self.clud_exe.to_string_lossy();
+        if !exe.is_empty() {
+            env.push(("CLUD_EXE".to_string(), exe.into_owned()));
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AntigravityRuntimePrep {
+    pub ensured_tools: bool,
+    pub ran_global_setup: bool,
+}
+
+pub(crate) fn should_ensure_bundled_tools(args: &Args) -> bool {
+    !args.dry_run && !skips_launch_setup(&args.passthrough)
+}
+
+pub(crate) fn should_run_global_setup(
+    args: &Args,
+    interactive_terminal: bool,
+    scope: Option<crate::launch_setup::LaunchSetupScope>,
+) -> bool {
+    !args.dry_run
+        && interactive_terminal
+        && is_interactive_session_command(args)
+        && !skips_launch_setup(&args.passthrough)
+        && scope == Some(crate::launch_setup::LaunchSetupScope::Global)
+}
+
+pub(crate) fn prepare_launch_runtime_at(
+    home: &Path,
+    args: &Args,
+    interactive_terminal: bool,
+    override_scope: Option<crate::launch_setup::LaunchSetupScope>,
+    out: &mut dyn Write,
+) -> AntigravityRuntimePrep {
+    let mut prep = AntigravityRuntimePrep::default();
+    if should_ensure_bundled_tools(args) {
+        crate::tool_install::ensure_installed_at(home);
+        prep.ensured_tools = true;
+    }
+    let scope = override_scope
+        .or_else(|| crate::clud_settings::load_launch_setup_scopes_read_only_at(home).antigravity);
+    if should_run_global_setup(args, interactive_terminal, scope) {
+        if let Err(error) = crate::launch_setup::run_setup_at(
+            home,
+            crate::launch_setup::LaunchSetupScope::Global,
+            crate::backend::Backend::Antigravity,
+            args.verbose,
+            out,
+        ) {
+            let _ = writeln!(out, "[clud] note: global setup failed: {error}");
+        } else {
+            prep.ran_global_setup = true;
+        }
+    }
+    prep
+}
+
+fn prepare_launch_runtime(
+    args: &Args,
+    override_scope: Option<crate::launch_setup::LaunchSetupScope>,
+) {
+    let Some(home) = crate::home::user_home() else {
+        return;
+    };
+    let interactive_terminal = io::stdin().is_terminal();
+    let mut err = io::stderr().lock();
+    let _ = prepare_launch_runtime_at(&home, args, interactive_terminal, override_scope, &mut err);
+}
+
 fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
     if args.subprocess {
         return false;
@@ -415,7 +511,11 @@ fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
     interactive_tty && is_interactive_session_command(args)
 }
 
-fn launch(args: &Args, executable: &str) -> Result<i32, String> {
+fn launch(
+    args: &Args,
+    executable: &str,
+    setup_scope: Option<crate::launch_setup::LaunchSetupScope>,
+) -> Result<i32, String> {
     let selected = if picks_history(args) {
         let Some(id) = select_conversation(executable, args.continue_index)? else {
             return Ok(0);
@@ -424,6 +524,7 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     } else {
         None
     };
+    prepare_launch_runtime(args, setup_scope);
     let skip_overlay =
         is_native_subcommand(&args.passthrough) || is_help_or_version(&args.passthrough);
     let mut passthrough = args.passthrough.clone();
@@ -590,13 +691,11 @@ fn build_foreground_env(
             env.push(("CLUD_BOARD_OWNER".to_string(), owner));
         }
     }
-    env.retain(|(key, _)| {
-        !key.eq_ignore_ascii_case("IN_CLUD") && !key.eq_ignore_ascii_case("CLUD_EXE")
-    });
-    env.push(("IN_CLUD".to_string(), "1".to_string()));
-    if let Some(exe) = exe {
-        env.push(("CLUD_EXE".to_string(), exe.to_string()));
+    AntigravityRuntimeEnv {
+        clud_exe: exe.map(PathBuf::from).unwrap_or_default(),
+        in_clud: true,
     }
+    .apply(&mut env);
     env
 }
 
@@ -1336,5 +1435,142 @@ mod tests {
         let forced_pty = parse(&["clud", "--antigravity", "--pty"]);
         assert!(forced_pty.pty);
         assert!(uses_interactive_pty(&forced_pty, false));
+    }
+
+    #[test]
+    fn runtime_env_exports_clud_exe_and_in_clud_replacing_stale_values() {
+        let mut env = vec![
+            ("CLUD_EXE".to_string(), "/stale/clud".to_string()),
+            ("in_clud".to_string(), "0".to_string()),
+            ("KEEP_ME".to_string(), "yes".to_string()),
+        ];
+        AntigravityRuntimeEnv {
+            clud_exe: PathBuf::from("/opt/new/clud"),
+            in_clud: true,
+        }
+        .apply(&mut env);
+
+        let clud_exe_entries: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("CLUD_EXE"))
+            .collect();
+        let in_clud_entries: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("IN_CLUD"))
+            .collect();
+        assert_eq!(
+            clud_exe_entries,
+            vec![&("CLUD_EXE".to_string(), "/opt/new/clud".to_string())]
+        );
+        assert_eq!(
+            in_clud_entries,
+            vec![&("IN_CLUD".to_string(), "1".to_string())]
+        );
+        assert!(env.iter().any(|(k, v)| k == "KEEP_ME" && v == "yes"));
+    }
+
+    #[test]
+    fn runtime_prep_ensures_tools_only_on_non_dry_run_session_launches() {
+        for argv in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--antigravity", "-p", "hello"][..],
+        ] {
+            let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            let mut out = Vec::new();
+            let prep = prepare_launch_runtime_at(home.path(), &parse(argv), false, None, &mut out);
+            assert!(prep.ensured_tools, "{argv:?}");
+            assert!(home.path().join(".clud/tools").is_dir(), "{argv:?}");
+        }
+
+        for argv in [
+            &["clud", "--antigravity", "--dry-run"][..],
+            &["clud", "--antigravity", "doctor"][..],
+            &["clud", "--antigravity", "install"][..],
+            &["clud", "--antigravity", "acp"][..],
+            &["clud", "--antigravity", "models"][..],
+            &["clud", "--antigravity", "conversations", "list"][..],
+            &["clud", "--antigravity", "--help"][..],
+            &["clud", "--antigravity", "--version"][..],
+        ] {
+            let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            let mut out = Vec::new();
+            let prep = prepare_launch_runtime_at(home.path(), &parse(argv), true, None, &mut out);
+            assert!(!prep.ensured_tools, "{argv:?}");
+            assert!(!prep.ran_global_setup, "{argv:?}");
+            assert!(!home.path().join(".clud/tools").exists(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn runtime_prep_keeps_dry_run_prompt_piped_and_session_only_launches_read_only_for_skills() {
+        let setup_home = |with_global_scope: bool| {
+            let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+            if with_global_scope {
+                std::fs::create_dir_all(home.path().join(".clud")).unwrap();
+                std::fs::write(
+                    home.path().join(".clud/settings.json"),
+                    r#"{"launch_setup":{"antigravity":{"scope":"global"}}}"#,
+                )
+                .unwrap();
+            }
+            home
+        };
+
+        // --dry-run, -p, piped (non-interactive), and session-only write nothing to ~/.gemini/config/skills/.
+        for (argv, interactive, with_global, override_scope) in [
+            (
+                &["clud", "--antigravity", "--dry-run"][..],
+                true,
+                true,
+                None,
+            ),
+            (
+                &["clud", "--antigravity", "-p", "hello"][..],
+                true,
+                true,
+                None,
+            ),
+            (&["clud", "--antigravity"][..], false, true, None),
+            (&["clud", "--antigravity"][..], true, false, None),
+            (
+                &["clud", "--antigravity"][..],
+                true,
+                true,
+                Some(crate::launch_setup::LaunchSetupScope::SessionOnly),
+            ),
+        ] {
+            let home = setup_home(with_global);
+            let mut out = Vec::new();
+            let prep = prepare_launch_runtime_at(
+                home.path(),
+                &parse(argv),
+                interactive,
+                override_scope,
+                &mut out,
+            );
+            assert!(!prep.ran_global_setup, "{argv:?} interactive={interactive}");
+            assert!(
+                !home.path().join(".gemini/config/skills").exists(), // skill-source-lint: allow (asserts install state, not a writer)
+                "{argv:?} must not write skills"
+            );
+        }
+
+        // Interactive global launch installs Antigravity's 23 supported skills.
+        let home = setup_home(true);
+        let mut out = Vec::new();
+        let prep = prepare_launch_runtime_at(
+            home.path(),
+            &parse(&["clud", "--antigravity"]),
+            true,
+            None,
+            &mut out,
+        );
+        assert!(prep.ensured_tools);
+        assert!(prep.ran_global_setup);
+        assert!(home
+            .path()
+            .join(".gemini/config/skills/clud-git/SKILL.md") // skill-source-lint: allow (asserts install state, not a writer)
+            .is_file());
     }
 }

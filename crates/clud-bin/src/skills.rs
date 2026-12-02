@@ -1,11 +1,9 @@
 //! Bundle slash-command "skills" inside the `clud` binary and install them
-//! into every supported backend's global skills directory on launch.
+//! into every supported harness target's global skills directory on launch.
 //!
-//! Backends are listed in [`SKILL_BACKENDS`] — adding support for a new CLI
-//! (OpenRouter, OpenCode, etc.) is one line: append a new [`SkillBackend`].
-//! Each backend declares the home subdir used to detect that it is installed
-//! (`.claude`, `.codex`, …) and the path under the user's home where its
-//! skills live.
+//! Targets are listed in [`SKILL_TARGETS`] — adding support for a new CLI is
+//! one entry describing its presence check under `$HOME`, its skills path, its
+//! [`HarnessCapability`] set, and its [`InvocationPolicyWriter`].
 //!
 //! This is the *only* skill installer, over the single source tree
 //! `crates/clud-bin/assets/skills/`. It used to share the job with a second
@@ -13,22 +11,25 @@
 //! tree; the two forked, wrote the same paths with different bytes, and fought
 //! on every launch. See DD-039.
 //!
-//! We install only into a backend whose home subdir already exists — that way
-//! users who only run one CLI don't get the other CLIs' skill directories
+//! We install only into a target whose presence check matches under `$HOME` —
+//! that way users who only run one CLI don't get other CLIs' skill directories
 //! created in their home. A skill file the user has taken ownership of (the
 //! `managed-by: clud` marker removed) is never overwritten, so user edits
 //! survive; a clud-managed copy that has gone stale is refreshed in place.
-//! Codex reads skills from `~/.codex/skills/`, mirroring
-//! Claude's `~/.claude/skills/` layout. Clud-managed copies that an older
-//! build wrote to `~/.agents/skills/` are purged best-effort during Codex
-//! global setup.
+//!
+//! - Claude Code: `~/.claude/skills/` (all capabilities)
+//! - Codex: `~/.codex/skills/` (gated on `~/.codex`; legacy clud-managed copies
+//!   under `~/.agents/skills/` are purged best-effort during Codex global setup)
+//! - Antigravity: `~/.gemini/config/skills/` (Priority 3 global discovery,
+//!   gated on any Antigravity directory under `~/.gemini/`; never mutates
+//!   `~/.gemini/config/skills.json`)
 //!
 //! The asset files live under `crates/clud-bin/assets/skills/` and are
 //! embedded at compile time via `include_str!`, so the runtime needs no
 //! filesystem access to read the source content.
 //!
-//! Errors are non-fatal: `main()` calls [`ensure_installed`], logs any
-//! failure to stderr, and proceeds with launch.
+//! Errors are non-fatal: callers log any failure to stderr and proceed with
+//! launch.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,16 +43,206 @@ const MANAGED_BY_CLUD_MARKER: &str = "managed-by: clud";
 /// installed", but it replaced the marker, so no upgrade ever replaced it.
 const PENDING_UPGRADE_NOTE: &str = "preserve until the updated clud binary is installed";
 
+const DO_CODEX_POLICY: &str = include_str!("../assets/skills/do/agents/openai.yaml");
+const GRIND_CODEX_POLICY: &str = include_str!("../assets/skills/grind/agents/openai.yaml");
+const VIDEO_USE_CODEX_POLICY: &str = include_str!("../assets/skills/video-use/agents/openai.yaml");
+
+const ANTIGRAVITY_PRESENCE_DIRS: &[&str] = &[
+    ".gemini/antigravity-cli",
+    ".gemini/antigravity",
+    ".gemini/antigravity-ide",
+    ".gemini/config",
+];
+
 /// Whether clud may refresh this installed copy.
 fn clud_owned(body: &str) -> bool {
     body.contains(MANAGED_BY_CLUD_MARKER) || body.contains(PENDING_UPGRADE_NOTE)
 }
 
-/// One bundled skill: the directory name and the literal `SKILL.md` body.
+/// Every CLI/harness target that receives clud-managed skills.
+/// Decoupled from [`Backend`] so skill targets stay explicit without forcing
+/// dead match arms across provider routing and LaunchPlan builders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SkillTarget {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl SkillTarget {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+
+    pub const fn from_backend(backend: Backend) -> Option<Self> {
+        match backend {
+            Backend::Claude => Some(Self::Claude),
+            Backend::Codex => Some(Self::Codex),
+            Backend::Antigravity => Some(Self::Antigravity),
+            Backend::DeepSeek | Backend::OpenCode => None,
+        }
+    }
+
+    pub const fn settings_key(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn from_settings_key(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+}
+
+/// Capabilities a target provides and a bundled skill may require.
+/// Skill eligibility is a pure predicate: all required capabilities must be
+/// present on the target's [`SkillTargetSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HarnessCapability {
+    /// Claude Code JS Workflow tool, `~/.claude/{agents,workflows}/`, `/loop`,
+    /// and PreToolUse role-cap hooks (`grind` + 8 `grind-*` leaf skills).
+    ClaudeGrindRuntime,
+    /// Harness `/goal` Stop-hook + verified explicit-only invocation (`do`).
+    GoalStopHook,
+    /// `clud`-registered `cua` MCP server (`mcp__cua__*`, DD-233).
+    CuaMcp,
+}
+
+/// Pure filesystem presence check under `$HOME` (never reads PATH so
+/// `clud install-assets --home <dir>` and tempdir tests stay deterministic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPresence {
+    Dir(&'static str),
+    AnyDir(&'static [&'static str]),
+}
+
+impl TargetPresence {
+    pub fn exists_under(self, home: &Path) -> bool {
+        match self {
+            Self::Dir(rel) => home.join(rel).is_dir(),
+            Self::AnyDir(rels) => rels.iter().any(|rel| home.join(rel).is_dir()),
+        }
+    }
+}
+
+/// Per-skill invocation policy, unified onto [`BundledSkill`] instead of a
+/// separate hardcoded list in `install_explicit_invocation_policies`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationPolicy {
+    AutoDiscoverable,
+    ExplicitOnly {
+        /// Optional managed `agents/openai.yaml` body for targets using
+        /// [`InvocationPolicyWriter::CodexOpenAiYaml`].
+        codex_policy_yaml: Option<&'static str>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationPolicyWriter {
+    FrontmatterOnly,
+    CodexOpenAiYaml,
+}
+
+/// Static target registry entry ([`SKILL_TARGETS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillTargetSpec {
+    pub target: SkillTarget,
+    pub display_name: &'static str,
+    pub presence: TargetPresence,
+    /// Home-relative parent of `skills_subdir` (e.g. `.claude`, `.codex`,
+    /// `.gemini/config`).
+    pub skills_parent_rel: &'static str,
+    pub skills_subdir: &'static str,
+    pub capabilities: &'static [HarnessCapability],
+    pub policy_writer: InvocationPolicyWriter,
+    pub installs_claude_files: bool,
+    pub purges_legacy_agents_dir: bool,
+}
+
+impl SkillTargetSpec {
+    /// Resolved skills dir for this target, given a home dir.
+    pub fn skills_dir(&self, home: &Path) -> PathBuf {
+        home.join(self.skills_parent_rel).join(self.skills_subdir)
+    }
+
+    /// True when this target's presence check matches an existing directory
+    /// under `home` — used to gate installs so we don't auto-create a target
+    /// root the user hasn't installed.
+    pub fn is_present(&self, home: &Path) -> bool {
+        self.presence.exists_under(home)
+    }
+
+    /// True when this target provides the requested capability.
+    pub fn has_capability(&self, capability: HarnessCapability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+}
+
+/// Single source of truth for each bundled skill ([`BUNDLED_SKILLS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BundledSkill {
     pub name: &'static str,
     pub skill_md: &'static str,
+    pub required_capabilities: &'static [HarnessCapability],
+    pub invocation_policy: InvocationPolicy,
 }
+
+impl BundledSkill {
+    /// True when `spec` provides every capability this skill requires.
+    pub fn is_supported_by(&self, spec: &SkillTargetSpec) -> bool {
+        self.required_capabilities
+            .iter()
+            .all(|cap| spec.has_capability(*cap))
+    }
+}
+
+/// Targets we install bundled skills into. To support a new CLI: confirm it
+/// loads `SKILL.md`-format playbooks from a per-tool skills dir, then append a
+/// [`SkillTargetSpec`] entry here.
+pub const SKILL_TARGETS: &[SkillTargetSpec] = &[
+    SkillTargetSpec {
+        target: SkillTarget::Claude,
+        display_name: "Claude Code",
+        presence: TargetPresence::Dir(".claude"),
+        skills_parent_rel: ".claude",
+        skills_subdir: "skills",
+        capabilities: &[
+            HarnessCapability::ClaudeGrindRuntime,
+            HarnessCapability::GoalStopHook,
+            HarnessCapability::CuaMcp,
+        ],
+        policy_writer: InvocationPolicyWriter::FrontmatterOnly,
+        installs_claude_files: true,
+        purges_legacy_agents_dir: false,
+    },
+    SkillTargetSpec {
+        target: SkillTarget::Codex,
+        display_name: "Codex",
+        presence: TargetPresence::Dir(".codex"),
+        skills_parent_rel: ".codex",
+        skills_subdir: "skills",
+        capabilities: &[HarnessCapability::GoalStopHook, HarnessCapability::CuaMcp],
+        policy_writer: InvocationPolicyWriter::CodexOpenAiYaml,
+        installs_claude_files: false,
+        purges_legacy_agents_dir: true,
+    },
+    SkillTargetSpec {
+        target: SkillTarget::Antigravity,
+        display_name: "Antigravity",
+        presence: TargetPresence::AnyDir(ANTIGRAVITY_PRESENCE_DIRS),
+        skills_parent_rel: ".gemini/config",
+        skills_subdir: "skills",
+        capabilities: &[],
+        policy_writer: InvocationPolicyWriter::FrontmatterOnly,
+        installs_claude_files: false,
+        purges_legacy_agents_dir: false,
+    },
+];
 
 /// All skills the binary ships with. Add new entries here when you bundle
 /// another `assets/skills/<name>/SKILL.md`.
@@ -59,138 +250,228 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "clud-secret",
         skill_md: include_str!("../assets/skills/clud-secret/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-dell-idrac",
         skill_md: include_str!("../assets/skills/clud-dell-idrac/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "do",
         skill_md: include_str!("../assets/skills/do/SKILL.md"),
+        required_capabilities: &[HarnessCapability::GoalStopHook],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(DO_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind",
         skill_md: include_str!("../assets/skills/grind/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-intake",
         skill_md: include_str!("../assets/skills/grind-intake/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-plan",
         skill_md: include_str!("../assets/skills/grind-plan/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-prework",
         skill_md: include_str!("../assets/skills/grind-prework/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-edit",
         skill_md: include_str!("../assets/skills/grind-edit/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-review",
         skill_md: include_str!("../assets/skills/grind-review/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-integrate",
         skill_md: include_str!("../assets/skills/grind-integrate/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-land",
         skill_md: include_str!("../assets/skills/grind-land/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "grind-cron",
         skill_md: include_str!("../assets/skills/grind-cron/SKILL.md"),
+        required_capabilities: &[HarnessCapability::ClaudeGrindRuntime],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(GRIND_CODEX_POLICY),
+        },
     },
     BundledSkill {
         name: "clud-issue",
         skill_md: include_str!("../assets/skills/clud-issue/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-issue-triage",
         skill_md: include_str!("../assets/skills/clud-issue-triage/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-fix-quick",
         skill_md: include_str!("../assets/skills/clud-fix-quick/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-review",
         skill_md: include_str!("../assets/skills/clud-review/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-git",
         skill_md: include_str!("../assets/skills/clud-git/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-git-diff",
         skill_md: include_str!("../assets/skills/clud-git-diff/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-edit",
         skill_md: include_str!("../assets/skills/clud-edit/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-python-lint-deadcode",
         skill_md: include_str!("../assets/skills/clud-python-lint-deadcode/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-tag-release",
         skill_md: include_str!("../assets/skills/clud-tag-release/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-docker-rust-app-dev",
         skill_md: include_str!("../assets/skills/clud-docker-rust-app-dev/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-windows-trash",
         skill_md: include_str!("../assets/skills/clud-windows-trash/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-extern-repos",
         skill_md: include_str!("../assets/skills/clud-extern-repos/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-bosn",
         skill_md: include_str!("../assets/skills/clud-bosn/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-preloop",
         skill_md: include_str!("../assets/skills/clud-preloop/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-omarchy",
         skill_md: include_str!("../assets/skills/clud-omarchy/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-improve",
         skill_md: include_str!("../assets/skills/clud-improve/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-docker-mac-x86",
         skill_md: include_str!("../assets/skills/clud-docker-mac-x86/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-docker-linux-build",
         skill_md: include_str!("../assets/skills/clud-docker-linux-build/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-docker-recover",
         skill_md: include_str!("../assets/skills/clud-docker-recover/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-os-debug",
         skill_md: include_str!("../assets/skills/clud-os-debug/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "clud-computer-use",
         skill_md: include_str!("../assets/skills/clud-computer-use/SKILL.md"),
+        required_capabilities: &[HarnessCapability::CuaMcp],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
         name: "video-use",
         skill_md: include_str!("../assets/skills/video-use/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(VIDEO_USE_CODEX_POLICY),
+        },
     },
 ];
 
@@ -199,30 +480,6 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
 /// already written into user homes — removing a [`BUNDLED_SKILLS`] entry
 /// alone stops *new* installs but leaves every existing one in place, and a
 /// stale skill keeps being offered to the agent forever.
-///
-/// `clud-loop` was the Codex-facing polyfill for Claude's native `/loop`.
-/// The `--harness claude` cross-route (#622) gives Codex models the real
-/// thing, so the polyfill is redundant. It also mis-fired there: its
-/// triggers key on the word "Codex", so a Codex model driving the *Claude*
-/// harness picked it over the built-in `/loop`.
-///
-/// `clud-docker-rust-app` was superseded by `clud-docker-rust-app-dev` and
-/// dropped from `assets/skills/`, but every home that installed it still has
-/// it — the exact leak this list exists to close.
-///
-/// `clud-pr`, `clud-fix`, `clud-do` and `clud-pr-merge` were retired together:
-/// their orchestration (lock a deliverable in, then drive to it) is what the
-/// harness's `/goal` Stop hook now does natively, so the skills were three
-/// long playbooks re-implementing a built-in. `clud-pr-merge` goes with them
-/// because it only ever existed as `clud-pr`'s merge phase. They may be
-/// restored later; until then this list is what removes them from homes that
-/// already installed them. Note `clud-pr` and `clud-issue` were also the two
-/// skills forked across the old dual source trees, so their removal is what
-/// finally makes one name mean one file.
-///
-/// `clud-meta-work` was folded into the `/grind` DAG: `/grind` routes to
-/// capped `grind-*` agents and the bundled `grind-run` workflow, which do what the
-/// playbook described with enforcement instead of prose.
 ///
 /// This is deliberately an explicit list rather than "sweep any clud-managed
 /// skill dir not in [`BUNDLED_SKILLS`]". An orphan sweep looks tempting and is
@@ -241,70 +498,6 @@ pub const PURGED_BUNDLED_SKILLS: &[&str] = &[
     "clud-meta-work",
 ];
 
-/// One CLI backend that consumes `SKILL.md` files. Adding support for a
-/// new tool is a one-line append to [`SKILL_BACKENDS`] — the on-disk layout
-/// is the same as Claude Code's, just rooted under the tool's home subdir.
-pub struct SkillBackend {
-    /// Backend this install target belongs to.
-    pub backend: Backend,
-    /// Display name for log messages.
-    pub name: &'static str,
-    /// Path under the user's home dir where this backend stores config
-    /// (e.g. `.claude`, `.codex`).
-    pub home_subdir: &'static str,
-    /// Optional override for the home-relative directory that contains
-    /// this backend's skills, when it differs from `home_subdir`. Reserved
-    /// for future backends whose skills live outside their config root.
-    pub skills_home_subdir: Option<&'static str>,
-    /// Path under the skills home dir where skill packages live (almost
-    /// always `skills`, parameterized in case a future tool uses a different
-    /// name).
-    pub skills_subdir: &'static str,
-}
-
-impl SkillBackend {
-    /// Resolved skills dir for this backend, given a home dir.
-    pub fn skills_dir(&self, home: &Path) -> PathBuf {
-        home.join(self.skills_home_subdir.unwrap_or(self.home_subdir))
-            .join(self.skills_subdir)
-    }
-
-    /// True when this backend's home subdir exists as a directory under
-    /// `home` — used to gate installs so we don't auto-create a backend
-    /// root the user hasn't installed.
-    pub fn root_exists(&self, home: &Path) -> bool {
-        home.join(self.home_subdir).is_dir()
-    }
-}
-
-/// Backends we install bundled skills into. To support a new CLI: confirm
-/// it loads `SKILL.md`-format playbooks from a per-tool skills dir, then
-/// append a `SkillBackend { ... }` entry here.
-pub const SKILL_BACKENDS: &[SkillBackend] = &[
-    SkillBackend {
-        backend: Backend::Claude,
-        name: "Claude Code",
-        home_subdir: ".claude",
-        skills_home_subdir: None,
-        skills_subdir: "skills",
-    },
-    SkillBackend {
-        backend: Backend::Codex,
-        name: "Codex",
-        home_subdir: ".codex",
-        skills_home_subdir: None,
-        skills_subdir: "skills",
-    },
-    // To add a new backend (e.g. OpenRouter CLI):
-    // SkillBackend {
-    //     backend: Backend::OpenRouter,
-    //     name: "OpenRouter",
-    //     home_subdir: ".openrouter",
-    //     skills_home_subdir: None,
-    //     skills_subdir: "skills",
-    // },
-];
-
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
     #[error("could not resolve user home directory")]
@@ -319,7 +512,7 @@ impl From<io::Error> for InstallError {
     }
 }
 
-/// Result of an install pass into a single backend's skills dir.
+/// Result of an install pass into a single target's skills dir.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct InstallReport {
     pub installed: Vec<&'static str>,
@@ -332,7 +525,7 @@ pub struct InstallReport {
     pub user_owned_diverged: Vec<&'static str>,
 }
 
-/// Result of the legacy Codex skill cleanup pass.
+/// Result of a legacy/retired/unsupported skill cleanup pass.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LegacyPurgeReport {
     pub removed: Vec<&'static str>,
@@ -340,36 +533,70 @@ pub struct LegacyPurgeReport {
     pub failed: Vec<&'static str>,
 }
 
-/// Compatibility helper that installs bundled skills into every backend whose
-/// home subdir exists. Production launch setup calls
-/// [`ensure_installed_for_backend`] for the selected backend instead. Returns
-/// one `(backend, report)` per backend actually written to. Returns
-/// [`InstallError::NoHomeDir`] only when the home dir itself cannot be
-/// resolved.
-pub fn ensure_installed() -> Result<Vec<(&'static SkillBackend, InstallReport)>, InstallError> {
+/// Full outcome of synchronizing one skill target under a home directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TargetSyncReport {
+    pub target: SkillTarget,
+    pub skills: InstallReport,
+    pub purged_retired: LegacyPurgeReport,
+    pub purged_unsupported: LegacyPurgeReport,
+    pub claude_files: Option<crate::claude_files::InstallReport>,
+}
+
+/// Static spec for a [`SkillTarget`].
+pub fn target_spec(target: SkillTarget) -> &'static SkillTargetSpec {
+    SKILL_TARGETS
+        .iter()
+        .find(|spec| spec.target == target)
+        .expect("SKILL_TARGETS must cover every SkillTarget variant")
+}
+
+/// Static spec for a [`Backend`], or `None` if that backend has no global
+/// skill-discovery target yet.
+pub fn target_for_backend(backend: Backend) -> Option<&'static SkillTargetSpec> {
+    SkillTarget::from_backend(backend).map(target_spec)
+}
+
+/// All [`SkillTargetSpec`]s whose presence check matches under `home`.
+pub fn active_targets(home: &Path) -> Vec<&'static SkillTargetSpec> {
+    SKILL_TARGETS
+        .iter()
+        .filter(|spec| spec.is_present(home))
+        .collect()
+}
+
+/// All bundled skills supported by `spec`.
+pub fn supported_skills(spec: &SkillTargetSpec) -> Vec<BundledSkill> {
+    BUNDLED_SKILLS
+        .iter()
+        .copied()
+        .filter(|skill| skill.is_supported_by(spec))
+        .collect()
+}
+
+/// Install bundled skills into every target whose presence check matches under
+/// `$HOME`. Used by `clud install-assets`.
+pub fn ensure_installed() -> Result<Vec<(&'static SkillTargetSpec, InstallReport)>, InstallError> {
     let home = crate::home::user_home().ok_or(InstallError::NoHomeDir)?;
     ensure_installed_at(&home)
 }
 
 pub fn ensure_installed_at(
     home: &Path,
-) -> Result<Vec<(&'static SkillBackend, InstallReport)>, InstallError> {
+) -> Result<Vec<(&'static SkillTargetSpec, InstallReport)>, InstallError> {
     let _ = purge_stale_agents_skills(home, BUNDLED_SKILLS);
     let _ = purge_retired_bundled_skills(home, PURGED_BUNDLED_SKILLS);
     let mut results = Vec::new();
-    for backend in active_backends(home) {
-        let report = install_to(&backend.skills_dir(home), BUNDLED_SKILLS)?;
-        if backend.backend == Backend::Codex {
-            install_explicit_invocation_policies(&backend.skills_dir(home))?;
-        }
-        results.push((backend, report));
+    for spec in active_targets(home) {
+        let report = install_for_spec(home, spec)?.0;
+        results.push((spec, report));
     }
     Ok(results)
 }
 
 pub fn ensure_installed_for_backend(
     backend: Backend,
-) -> Result<Option<(&'static SkillBackend, InstallReport)>, InstallError> {
+) -> Result<Option<(&'static SkillTargetSpec, InstallReport)>, InstallError> {
     let home = crate::home::user_home().ok_or(InstallError::NoHomeDir)?;
     ensure_installed_for_backend_at(&home, backend)
 }
@@ -377,49 +604,89 @@ pub fn ensure_installed_for_backend(
 pub fn ensure_installed_for_backend_at(
     home: &Path,
     backend: Backend,
-) -> Result<Option<(&'static SkillBackend, InstallReport)>, InstallError> {
-    if matches!(backend, Backend::Codex) {
-        let _ = purge_stale_agents_skills(home, BUNDLED_SKILLS);
-    }
-    // Runs for either backend, and sweeps both backends' dirs: a retired
-    // skill installed under Codex must not survive because the user now
-    // only ever launches Claude.
-    let _ = purge_retired_bundled_skills(home, PURGED_BUNDLED_SKILLS);
-    let Some(skill_backend) = backend_for(backend) else {
+) -> Result<Option<(&'static SkillTargetSpec, InstallReport)>, InstallError> {
+    let Some(target) = SkillTarget::from_backend(backend) else {
+        let _ = purge_retired_bundled_skills(home, PURGED_BUNDLED_SKILLS);
         return Ok(None);
     };
-    if !skill_backend.root_exists(home) {
-        return Ok(None);
-    }
-    let report = install_to(&skill_backend.skills_dir(home), BUNDLED_SKILLS)?;
-    if matches!(backend, Backend::Codex) {
-        install_explicit_invocation_policies(&skill_backend.skills_dir(home))?;
-    }
-    Ok(Some((skill_backend, report)))
+    ensure_installed_for_target_at(home, target)
 }
 
-/// Codex reads invocation policy from agents/openai.yaml, not SKILL.md.
+pub fn ensure_installed_for_target_at(
+    home: &Path,
+    target: SkillTarget,
+) -> Result<Option<(&'static SkillTargetSpec, InstallReport)>, InstallError> {
+    let spec = target_spec(target);
+    if spec.purges_legacy_agents_dir {
+        let _ = purge_stale_agents_skills(home, BUNDLED_SKILLS);
+    }
+    // Sweeps every target's skills dir: a retired skill installed under Codex
+    // or Antigravity must not survive because the user now only launches Claude.
+    let _ = purge_retired_bundled_skills(home, PURGED_BUNDLED_SKILLS);
+    if !spec.is_present(home) {
+        return Ok(None);
+    }
+    let (report, _) = install_for_spec(home, spec)?;
+    Ok(Some((spec, report)))
+}
+
+/// Synchronize one target's managed skills (plus `claude_files` when
+/// `spec.installs_claude_files` is set) and return a full [`TargetSyncReport`].
+pub fn sync_target_at(
+    home: &Path,
+    target: SkillTarget,
+) -> Result<Option<TargetSyncReport>, InstallError> {
+    let spec = target_spec(target);
+    if spec.purges_legacy_agents_dir {
+        let _ = purge_stale_agents_skills(home, BUNDLED_SKILLS);
+    }
+    let purged_retired = purge_retired_bundled_skills(home, PURGED_BUNDLED_SKILLS);
+    if !spec.is_present(home) {
+        return Ok(None);
+    }
+    let (skills, purged_unsupported) = install_for_spec(home, spec)?;
+    let claude_files = if spec.installs_claude_files {
+        crate::claude_files::ensure_installed_at(home)?
+    } else {
+        None
+    };
+    Ok(Some(TargetSyncReport {
+        target,
+        skills,
+        purged_retired,
+        purged_unsupported,
+        claude_files,
+    }))
+}
+
+fn install_for_spec(
+    home: &Path,
+    spec: &SkillTargetSpec,
+) -> Result<(InstallReport, LegacyPurgeReport), InstallError> {
+    let purged_unsupported = purge_unsupported_bundled_skills(home, spec);
+    let supported = supported_skills(spec);
+    let skills_dir = spec.skills_dir(home);
+    let report = install_to(&skills_dir, &supported)?;
+    if spec.policy_writer == InvocationPolicyWriter::CodexOpenAiYaml {
+        install_explicit_invocation_policies(&skills_dir, &supported)?;
+    }
+    Ok((report, purged_unsupported))
+}
+
+/// Codex reads invocation policy from `agents/openai.yaml`, not `SKILL.md`.
 /// Preserve user-owned policy files while refreshing copies installed by clud.
-fn install_explicit_invocation_policies(base: &Path) -> Result<(), InstallError> {
-    const DO_POLICY: &str = include_str!("../assets/skills/do/agents/openai.yaml");
-    const GRIND_POLICY: &str = include_str!("../assets/skills/grind/agents/openai.yaml");
-    const GRIND_SKILLS: &[&str] = &[
-        "grind",
-        "grind-intake",
-        "grind-plan",
-        "grind-prework",
-        "grind-edit",
-        "grind-review",
-        "grind-integrate",
-        "grind-land",
-        "grind-cron",
-    ];
-    const VIDEO_USE_POLICY: &str = include_str!("../assets/skills/video-use/agents/openai.yaml");
-    for (name, policy) in [("do", DO_POLICY), ("video-use", VIDEO_USE_POLICY)]
-        .into_iter()
-        .chain(GRIND_SKILLS.iter().map(|name| (*name, GRIND_POLICY)))
-    {
-        let skill_dir = base.join(name);
+fn install_explicit_invocation_policies(
+    base: &Path,
+    skills: &[BundledSkill],
+) -> Result<(), InstallError> {
+    for skill in skills {
+        let InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(policy),
+        } = skill.invocation_policy
+        else {
+            continue;
+        };
+        let skill_dir = base.join(skill.name);
         let skill_md = skill_dir.join("SKILL.md");
         let Ok(skill_body) = std::fs::read_to_string(&skill_md) else {
             continue;
@@ -442,19 +709,6 @@ fn install_explicit_invocation_policies(base: &Path) -> Result<(), InstallError>
     Ok(())
 }
 
-pub fn backend_for(backend: Backend) -> Option<&'static SkillBackend> {
-    SKILL_BACKENDS.iter().find(|b| b.backend == backend)
-}
-
-/// All `SkillBackend`s whose home subdir currently exists under `home` —
-/// i.e. the backends the user has installed.
-pub fn active_backends(home: &Path) -> Vec<&'static SkillBackend> {
-    SKILL_BACKENDS
-        .iter()
-        .filter(|b| b.root_exists(home))
-        .collect()
-}
-
 /// Install a named subset of [`BUNDLED_SKILLS`] into `<root>/skills/` (used by
 /// session-scoped overlays such as Antigravity's `--add-dir` overlay).
 pub(crate) fn install_selected_under(
@@ -466,11 +720,8 @@ pub(crate) fn install_selected_under(
     }
     let selected: Vec<BundledSkill> = BUNDLED_SKILLS
         .iter()
+        .copied()
         .filter(|skill| names.contains(&skill.name))
-        .map(|skill| BundledSkill {
-            name: skill.name,
-            skill_md: skill.skill_md,
-        })
         .collect();
     install_to(&root.join("skills"), &selected)
 }
@@ -543,6 +794,89 @@ fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Remove clud-managed bundled skills that `spec` does not support (for
+/// example, Claude-only `grind*` copies previously installed under
+/// `~/.codex/skills/`).
+///
+/// Sweeps only skills declared in [`BUNDLED_SKILLS`] where
+/// `!skill.is_supported_by(spec)` — never an orphan sweep. Preserves the
+/// four-state ownership invariant: deletes `<name>/SKILL.md` (and
+/// `<name>/agents/openai.yaml` on [`InvocationPolicyWriter::CodexOpenAiYaml`]
+/// targets) only while each file still carries `managed-by: clud`, and removes
+/// parent directories only when empty.
+pub fn purge_unsupported_bundled_skills(home: &Path, spec: &SkillTargetSpec) -> LegacyPurgeReport {
+    let skills_dir = spec.skills_dir(home);
+    let mut report = LegacyPurgeReport::default();
+    if !skills_dir.is_dir() {
+        return report;
+    }
+    let clean_codex_policy = spec.policy_writer == InvocationPolicyWriter::CodexOpenAiYaml;
+    for skill in BUNDLED_SKILLS
+        .iter()
+        .filter(|skill| !skill.is_supported_by(spec))
+    {
+        let skill_dir = skills_dir.join(skill.name);
+        let skill_md = skill_dir.join("SKILL.md");
+        if skill_md.is_file() {
+            purge_managed_skill_dir(&skill_dir, skill.name, clean_codex_policy, &mut report);
+        } else if clean_codex_policy {
+            let _ = purge_managed_codex_policy(&skill_dir);
+            let _ = std::fs::remove_dir(&skill_dir);
+        }
+    }
+    report
+}
+
+fn purge_managed_skill_dir(
+    skill_dir: &Path,
+    name: &'static str,
+    clean_codex_policy: bool,
+    report: &mut LegacyPurgeReport,
+) {
+    let skill_md = skill_dir.join("SKILL.md");
+    let body = match std::fs::read_to_string(&skill_md) {
+        Ok(body) => body,
+        Err(_) => {
+            report.failed.push(name);
+            return;
+        }
+    };
+    if !body.contains(MANAGED_BY_CLUD_MARKER) {
+        report.preserved.push(name);
+        return;
+    }
+    if clean_codex_policy {
+        let _ = purge_managed_codex_policy(skill_dir);
+    }
+    match std::fs::remove_file(&skill_md) {
+        Ok(()) => {
+            report.removed.push(name);
+            let _ = std::fs::remove_dir(skill_dir);
+        }
+        Err(_) => report.failed.push(name),
+    }
+}
+
+fn purge_managed_codex_policy(skill_dir: &Path) -> bool {
+    let agents_dir = skill_dir.join("agents");
+    let policy_path = agents_dir.join("openai.yaml");
+    if !policy_path.is_file() {
+        return false;
+    }
+    let Ok(body) = std::fs::read_to_string(&policy_path) else {
+        return false;
+    };
+    if !body.contains(MANAGED_BY_CLUD_MARKER) {
+        return false;
+    }
+    if std::fs::remove_file(&policy_path).is_ok() {
+        let _ = std::fs::remove_dir(&agents_dir);
+        true
+    } else {
+        false
+    }
+}
+
 /// Remove stale clud-managed skill copies from `~/.agents/skills/`.
 ///
 /// Clud used to install Codex skills under `~/.agents/skills/` based on an
@@ -551,7 +885,8 @@ fn normalize(s: &str) -> String {
 /// cleanup is deliberately best effort and conservative: it only touches
 /// directories named after currently bundled clud skills, and only removes
 /// a `SKILL.md` that still carries the clud ownership marker. Any unrelated
-/// files in the skill directory are left in place.
+/// files in the skill directory (and Antigravity's `~/.gemini/config/skills/`
+/// or workspace `.agents/skills.json`) are left untouched.
 pub fn purge_stale_agents_skills(home: &Path, skills: &[BundledSkill]) -> LegacyPurgeReport {
     let stale_dir = home.join(".agents").join("skills");
     let mut report = LegacyPurgeReport::default();
@@ -565,31 +900,14 @@ pub fn purge_stale_agents_skills(home: &Path, skills: &[BundledSkill]) -> Legacy
         if !skill_md.is_file() {
             continue;
         }
-        let body = match std::fs::read_to_string(&skill_md) {
-            Ok(body) => body,
-            Err(_) => {
-                report.failed.push(skill.name);
-                continue;
-            }
-        };
-        if !body.contains(MANAGED_BY_CLUD_MARKER) {
-            report.preserved.push(skill.name);
-            continue;
-        }
-        match std::fs::remove_file(&skill_md) {
-            Ok(()) => {
-                report.removed.push(skill.name);
-                let _ = std::fs::remove_dir(&skill_dir);
-            }
-            Err(_) => report.failed.push(skill.name),
-        }
+        purge_managed_skill_dir(&skill_dir, skill.name, false, &mut report);
     }
 
     let _ = std::fs::remove_dir(&stale_dir);
     report
 }
 
-/// Remove retired bundled skills from every backend's skills dir.
+/// Remove retired bundled skills from every target's skills dir.
 ///
 /// Same conservative discipline as [`purge_stale_agents_skills`]: only
 /// directories named in [`PURGED_BUNDLED_SKILLS`] are considered, and only a
@@ -599,8 +917,8 @@ pub fn purge_stale_agents_skills(home: &Path, skills: &[BundledSkill]) -> Legacy
 /// held nothing but our `SKILL.md`.
 pub fn purge_retired_bundled_skills(home: &Path, retired: &[&'static str]) -> LegacyPurgeReport {
     let mut report = LegacyPurgeReport::default();
-    for backend in SKILL_BACKENDS {
-        let skills_dir = backend.skills_dir(home);
+    for spec in SKILL_TARGETS {
+        let skills_dir = spec.skills_dir(home);
         if !skills_dir.is_dir() {
             continue;
         }
@@ -610,24 +928,7 @@ pub fn purge_retired_bundled_skills(home: &Path, retired: &[&'static str]) -> Le
             if !skill_md.is_file() {
                 continue;
             }
-            let body = match std::fs::read_to_string(&skill_md) {
-                Ok(body) => body,
-                Err(_) => {
-                    report.failed.push(name);
-                    continue;
-                }
-            };
-            if !body.contains(MANAGED_BY_CLUD_MARKER) {
-                report.preserved.push(name);
-                continue;
-            }
-            match std::fs::remove_file(&skill_md) {
-                Ok(()) => {
-                    report.removed.push(name);
-                    let _ = std::fs::remove_dir(&skill_dir);
-                }
-                Err(_) => report.failed.push(name),
-            }
+            purge_managed_skill_dir(&skill_dir, name, false, &mut report);
         }
     }
     report

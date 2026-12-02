@@ -79,13 +79,20 @@ replacing divergent managed copies.
 
 ## Global Actions
 
-Global setup runs only the effective harness's registered actions:
+Global setup runs the effective harness's registered actions, and refreshes
+managed skills (plus `~/.claude/{agents,workflows}/` when Claude is opted in)
+for every sibling `SkillTarget` whose persisted scope in
+`~/.clud/settings.json::launch_setup` (`LaunchSetupScopes`) is already
+`global`. Non-skill hook actions remain strictly selected-backend-only, and
+unopted targets stay untouched:
 
 | Effective harness | Action | Persistent paths |
 |---|---|---|
-| Claude | bundled skills | `~/.claude/skills/` |
-| Codex | bundled skills | `~/.codex/skills/` gated by `~/.codex`; stale clud-managed `~/.agents/skills/` copies are purged |
+| Claude | bundled skills (+ opted-in siblings) | `~/.claude/skills/`, `~/.claude/{agents,workflows}/` |
+| Codex | bundled skills (+ opted-in siblings) | `~/.codex/skills/` gated by `~/.codex`; stale clud-managed `~/.agents/skills/` and unsupported `grind*` copies are purged without touching `~/.gemini/config/skills/` |
+| Antigravity | bundled skills (+ opted-in siblings) | `~/.gemini/config/skills/` gated by Antigravity dirs under `~/.gemini/` (interactive global launches only; `--dry-run`, `-p`, and piped launches stay session-only) |
 | Codex | hook timeout normalization | `~/.codex/hooks.json` and `~/.clud/settings.lock` / `settings.json` |
+| Codex | `clud-cmd-scan` hook install | `~/.codex/hooks.json` |
 | All | persisted global setup preference | `~/.clud/settings.lock` / `settings.json` |
 | All | persisted model-provider preference | `~/.clud/settings.lock` / `settings.json` |
 | All | persisted harness preference | `~/.clud/settings.lock` / `settings.json` |
