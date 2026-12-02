@@ -263,7 +263,15 @@ const FRONTEND_SETTINGS_FILES: &[&[&str]] = &[
     &[".claude", "settings.json"],
     &[".claude", "settings.local.json"],
     &[".codex", "hooks.json"],
+    &[".agents", "hooks.json"],
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrontendHookFormat {
+    Claude,
+    Codex,
+    Antigravity,
+}
 
 /// Read a sub-repo's hooks from its frontend settings — the Tier B source
 /// for extern and child roots that have not opted into `.clud/hooks.json`
@@ -275,7 +283,7 @@ const FRONTEND_SETTINGS_FILES: &[&[&str]] = &[
 #[must_use]
 pub fn from_frontend_settings(repo_root: &Path) -> Option<CludHooks> {
     let mut merged = CludHooks::default();
-    for (index, segments) in FRONTEND_SETTINGS_FILES.iter().enumerate() {
+    for segments in FRONTEND_SETTINGS_FILES {
         let mut path = repo_root.to_path_buf();
         for segment in *segments {
             path.push(segment);
@@ -283,10 +291,12 @@ pub fn from_frontend_settings(repo_root: &Path) -> Option<CludHooks> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        // The last file in the list is the codex one, which also accepts the
-        // root-level `<Event>` legacy shape; the Claude files never do.
-        let codex = index == FRONTEND_SETTINGS_FILES.len() - 1;
-        match parse_frontend(&text, codex) {
+        let format = match *segments {
+            [".codex", _] => FrontendHookFormat::Codex,
+            [".agents", _] => FrontendHookFormat::Antigravity,
+            _ => FrontendHookFormat::Claude,
+        };
+        match parse_frontend(&text, format) {
             Ok(hooks) => merged.merge(hooks),
             Err(error) => eprintln!(
                 "clud: failed to parse {}: {error}; ignoring",
@@ -332,7 +342,7 @@ impl CludHooks {
 ///   `{ "matcher": …, "command": … }`).
 /// - root-level `<Event>` — codex's legacy shape, which the codex file holds
 ///   nothing else at the root to confuse with.
-fn parse_frontend(text: &str, codex: bool) -> Result<CludHooks, String> {
+fn parse_frontend(text: &str, format: FrontendHookFormat) -> Result<CludHooks, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(CludHooks::default());
@@ -342,6 +352,7 @@ fn parse_frontend(text: &str, codex: bool) -> Result<CludHooks, String> {
         return Err("frontend settings must contain a JSON object".to_string());
     };
     let mut parsed = CludHooks::default();
+    let codex = format == FrontendHookFormat::Codex;
     if let Some(hooks) = object.get("hooks").and_then(Value::as_object) {
         for (event, entries) in hooks {
             if codex && event == "state" {
@@ -354,6 +365,25 @@ fn parse_frontend(text: &str, codex: bool) -> Result<CludHooks, String> {
     if codex {
         for (event, entries) in object {
             if event != "hooks" {
+                add_frontend_event(&mut parsed, event, entries);
+            }
+        }
+    }
+    if format == FrontendHookFormat::Antigravity {
+        for (name, spec) in object {
+            if name == "hooks" {
+                continue;
+            }
+            let Some(spec) = spec.as_object() else {
+                continue;
+            };
+            if spec.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            for (event, entries) in spec {
+                if event == "enabled" {
+                    continue;
+                }
                 add_frontend_event(&mut parsed, event, entries);
             }
         }

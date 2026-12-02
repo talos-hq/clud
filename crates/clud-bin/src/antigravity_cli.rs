@@ -6,15 +6,61 @@ use std::time::Duration;
 
 use running_process::CommandSpec;
 
-use crate::args::Args;
+use serde::{Deserialize, Serialize};
+
+use crate::args::{Args, Command};
 use crate::command::LaunchPlan;
 
 mod history;
+pub mod hooks;
 mod installation;
 pub(crate) mod mcp;
 
 pub(crate) use installation::install as install_cli;
 pub(crate) use installation::locate as locate_installed;
+
+/// Serializable session-overlay parameters carried on [`LaunchPlan`] so both
+/// direct foreground launches and long-lived daemon workers materialize the
+/// identical session-scoped `--add-dir` overlay (MCP, hooks, soul, video-use)
+/// and hold it for the child process's full lifetime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityOverlaySpec {
+    #[serde(default)]
+    pub is_interactive: bool,
+    #[serde(default)]
+    pub safe: bool,
+    #[serde(default)]
+    pub unsafe_mode: bool,
+    #[serde(default)]
+    pub computer_use: bool,
+    #[serde(default)]
+    pub no_computer_use: bool,
+    #[serde(default)]
+    pub allow_secrets: bool,
+    #[serde(default)]
+    pub no_soul: bool,
+    #[serde(default)]
+    pub video_session: bool,
+}
+
+impl AntigravityOverlaySpec {
+    pub(crate) fn from_args(args: &Args) -> Self {
+        Self {
+            is_interactive: is_interactive_session_command(args),
+            safe: args.safe,
+            unsafe_mode: args.unsafe_mode,
+            computer_use: args.computer_use,
+            no_computer_use: args.no_computer_use,
+            allow_secrets: args.allow_secrets,
+            no_soul: args.no_soul,
+            video_session: matches!(args.command, Some(Command::Video(_))),
+        }
+    }
+}
+
+/// Top-level `clud` workflow subcommands supported with `--antigravity` / `--agy` / `--harness agy`.
+const WORKFLOW_SUBCOMMANDS: &[&str] =
+    &["do", "loop", "grind", "fix", "video", "up", "rebase", "run"];
 
 const SKIP_PERMISSIONS_FLAG: &str = "--dangerously-skip-permissions";
 
@@ -63,6 +109,8 @@ fn clud_value_flag(flag: &str) -> bool {
             | "--prompt"
             | "--daemon-state-dir"
             | "--name"
+            | "--transcript"
+            | "--backlog-size"
             | "--graphics"
             | "--graphics-image"
     )
@@ -77,6 +125,14 @@ fn clud_bool_flag(flag: &str) -> bool {
             | "--dry-run"
             | "--safe"
             | "--unsafe"
+            | "--detach"
+            | "--detachable"
+            | "--experimental-daemon-centralized"
+            | "--no-daemon-centralized"
+            | "--unattended"
+            | "--no-land"
+            | "--no-fix-hooks"
+            | "--fix-hooks"
             | "--computer-use"
             | "--no-computer-use"
             | "--no-soul"
@@ -157,6 +213,17 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
         if NATIVE_COMMANDS.contains(&arg.as_str()) {
             native.push(arg.clone());
             native.extend(args.cloned());
+            break;
+        }
+        if WORKFLOW_SUBCOMMANDS.contains(&arg.as_str()) {
+            clud.push(arg.clone());
+            while let Some(remaining) = args.next() {
+                if remaining == "--" {
+                    native.extend(args.cloned());
+                    break;
+                }
+                clud.push(remaining.clone());
+            }
             break;
         }
         if matches!(flag, "-c" | "--continue") {
@@ -296,27 +363,108 @@ pub fn run_native_utility(args: &Args) -> i32 {
         })
 }
 
+/// Run the interactive history picker when `-c` / bare `--resume` was passed.
+/// Returns `Ok(None)` when the user cancelled selection, `Ok(Some(None))` when
+/// no picker was needed, or `Ok(Some(Some(id)))` when a conversation ID was
+/// chosen (either from the picker or explicit `--resume=<id>`).
+pub fn select_conversation_for_args(
+    args: &Args,
+    executable: &str,
+) -> Result<Option<Option<String>>, String> {
+    if picks_history(args) {
+        let Some(id) = select_conversation(executable, args.continue_index)? else {
+            return Ok(None);
+        };
+        Ok(Some(Some(id)))
+    } else {
+        Ok(Some(args.resume.as_ref().and_then(|id| id.clone())))
+    }
+}
+
+/// Insert `--conversation <id>` into `plan.command` right after argv[0] when
+/// not already present, adjusting `loop_markers.verification.worker_prompt_index`
+/// if present.
+pub fn inject_conversation_into_plan(plan: &mut LaunchPlan, conversation: &str) {
+    if plan
+        .command
+        .iter()
+        .any(|arg| arg == "--conversation" || arg.starts_with("--conversation="))
+    {
+        return;
+    }
+    insert_leading_flags(
+        plan,
+        &["--conversation".to_string(), conversation.to_string()],
+    );
+}
+
+fn insert_leading_flags(plan: &mut LaunchPlan, flags: &[String]) {
+    if flags.is_empty() || plan.command.is_empty() {
+        return;
+    }
+    plan.command.splice(1..1, flags.iter().cloned());
+    if let Some(verification) = plan
+        .loop_markers
+        .as_mut()
+        .and_then(|markers| markers.verification.as_mut())
+    {
+        verification.worker_prompt_index += flags.len();
+    }
+}
+
+/// Materialize the session-scoped Antigravity `--add-dir` overlay (MCP, hooks,
+/// soul, video-use, and merged `--settings`) for a daemon worker and return
+/// both the RAII overlay guard and the final argv to execute.
+pub(crate) fn materialize_worker_overlay(
+    plan: &LaunchPlan,
+) -> Result<(Option<mcp::AntigravityOverlay>, Vec<String>), String> {
+    let Some(spec) = plan.antigravity_overlay.as_ref() else {
+        return Ok((None, plan.command.clone()));
+    };
+    let cwd = plan
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let active_soul = crate::soul::resolve_for_host_launch(cwd.as_deref(), spec.no_soul, false);
+    let mcp_plan = mcp::host_plan_for_overlay_spec(spec, cwd.as_deref(), active_soul.as_ref());
+    let mut command = plan.command.clone();
+    let overlay = mcp::materialize(&mcp_plan, &mut command)?;
+    let mut extra = Vec::new();
+    if let Some(o) = overlay.as_ref() {
+        extra.push("--add-dir".to_string());
+        extra.push(o.add_dir_path().to_string_lossy().into_owned());
+        if let Some(settings) = o.settings_path() {
+            extra.push("--settings".to_string());
+            extra.push(settings.to_string_lossy().into_owned());
+        }
+    }
+    if !extra.is_empty() && !command.is_empty() {
+        command.splice(1..1, extra);
+    }
+    Ok((overlay, command))
+}
+
 /// Prepare a foreground Antigravity session right before `runner` spawns it:
 /// run the interactive history picker when `-c` / bare `--resume` was passed,
-/// materialize the session-scoped MCP/soul `--add-dir` overlay, and rebuild
-/// `plan.command` with the overlay flags. Returns `Ok(None)` when the user
-/// cancelled history selection.
+/// materialize the session-scoped MCP/hooks/soul `--add-dir` overlay, and
+/// inject the overlay flags into `plan.command` without discarding any
+/// subcommand prompts already compiled into the plan. Returns `Ok(None)` when
+/// the user cancelled history selection.
 pub fn prepare_foreground_launch(
     args: &Args,
     plan: &LaunchPlan,
 ) -> Result<Option<PreparedForegroundLaunch>, String> {
     let executable = plan.command.first().map(String::as_str).unwrap_or("agy");
-    let selected_conversation = if picks_history(args) {
-        let Some(id) = select_conversation(executable, args.continue_index)? else {
-            return Ok(None);
-        };
-        Some(id)
-    } else {
-        args.resume.as_ref().and_then(|id| id.clone())
+    let Some(selected_conversation) = select_conversation_for_args(args, executable)? else {
+        return Ok(None);
     };
     let skip_overlay = skips_launch_setup(&args.passthrough);
-    let mut passthrough = args.passthrough.clone();
-    let cwd = plan
+    let mut prepared_plan = plan.clone();
+    if let Some(conversation) = selected_conversation.as_deref() {
+        inject_conversation_into_plan(&mut prepared_plan, conversation);
+    }
+    let cwd = prepared_plan
         .cwd
         .as_deref()
         .map(std::path::PathBuf::from)
@@ -328,24 +476,31 @@ pub fn prepare_foreground_launch(
         None
     } else {
         let mcp_plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
-        mcp::materialize(&mcp_plan, &mut passthrough)?
+        let before_len = prepared_plan.command.len();
+        let overlay = mcp::materialize(&mcp_plan, &mut prepared_plan.command)?;
+        let removed = before_len.saturating_sub(prepared_plan.command.len());
+        if removed > 0 {
+            if let Some(verification) = prepared_plan
+                .loop_markers
+                .as_mut()
+                .and_then(|markers| markers.verification.as_mut())
+            {
+                verification.worker_prompt_index =
+                    verification.worker_prompt_index.saturating_sub(removed);
+            }
+        }
+        overlay
     };
-    let add_dir = overlay
-        .as_ref()
-        .map(|o| o.add_dir_path().to_string_lossy().into_owned());
-    let settings = overlay
-        .as_ref()
-        .and_then(|o| o.settings_path())
-        .map(|p| p.to_string_lossy().into_owned());
-    let mut prepared_plan = plan.clone();
-    prepared_plan.command = launch_argv_with_overlay(
-        args,
-        executable,
-        selected_conversation.as_deref(),
-        &passthrough,
-        add_dir.as_deref(),
-        settings.as_deref(),
-    );
+    let mut extra = Vec::new();
+    if let Some(o) = overlay.as_ref() {
+        extra.push("--add-dir".to_string());
+        extra.push(o.add_dir_path().to_string_lossy().into_owned());
+        if let Some(settings) = o.settings_path() {
+            extra.push("--settings".to_string());
+            extra.push(settings.to_string_lossy().into_owned());
+        }
+    }
+    insert_leading_flags(&mut prepared_plan, &extra);
     Ok(Some(PreparedForegroundLaunch {
         plan: prepared_plan,
         selected_conversation,
@@ -443,11 +598,6 @@ pub fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
     {
         return Err("--antigravity cannot be combined with a different --harness");
     }
-    if args.unsafe_mode {
-        return Err(
-            "clud --unsafe is unavailable for Antigravity; clud safety hooks do not run on agy",
-        );
-    }
     if usize::from(args.continue_session)
         + usize::from(args.resume.is_some())
         + usize::from(args.last)
@@ -462,6 +612,7 @@ pub fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
             .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
         if NATIVE_COMMANDS.contains(&native_arg.as_str()) {
             if args.safe
+                || args.unsafe_mode
                 || args.computer_use
                 || args.no_computer_use
                 || args.no_soul
@@ -531,6 +682,13 @@ fn is_help_or_version(passthrough: &[String]) -> bool {
 pub(crate) fn is_interactive_session_command(args: &Args) -> bool {
     if args.prompt.is_some() {
         return false;
+    }
+    match &args.command {
+        Some(Command::Loop(_) | Command::Fix { .. } | Command::Up { .. } | Command::Rebase) => {
+            return false
+        }
+        Some(Command::Do { .. } | Command::Grind { .. } | Command::Video(_)) => return true,
+        _ => {}
     }
     let mut native_args = args.passthrough.iter();
     while let Some(native_arg) = native_args.next() {
@@ -775,6 +933,7 @@ pub(crate) struct LaunchOptions<'a> {
     pub effort: Option<&'a str>,
     pub conversation: Option<&'a str>,
     pub prompt: Option<&'a str>,
+    pub prompt_interactive: Option<&'a str>,
     pub last: bool,
     pub permissions: PermissionMode,
     pub add_dir: Option<&'a str>,
@@ -800,6 +959,9 @@ impl LaunchOptions<'_> {
         }
         if self.last {
             argv.push("--continue".into());
+        }
+        if let Some(prompt) = self.prompt_interactive {
+            argv.extend(["--prompt-interactive".into(), prompt.into()]);
         }
         if let Some(prompt) = self.prompt {
             argv.extend([
@@ -862,6 +1024,7 @@ fn launch_argv_with_overlay(
         effort: args.effort.as_deref(),
         conversation: conversation.or_else(|| args.resume.as_ref()?.as_deref()),
         prompt: args.prompt.as_deref(),
+        prompt_interactive: None,
         last: args.last,
         permissions: PermissionMode::from_safe(omit_skip_permissions),
         add_dir,
@@ -869,6 +1032,34 @@ fn launch_argv_with_overlay(
     }
     .argv(executable);
     argv.extend_from_slice(passthrough);
+    argv
+}
+
+/// Build base Antigravity argv for a workflow subcommand, supplying either a
+/// headless `--print <prompt> --output-format stream-json` or an interactive
+/// `--prompt-interactive <prompt>`.
+pub(crate) fn launch_argv_with_prompt(
+    args: &Args,
+    executable: &str,
+    prompt: Option<&str>,
+    prompt_interactive: Option<&str>,
+) -> Vec<String> {
+    let omit_skip_permissions = args.safe
+        || is_native_subcommand(&args.passthrough)
+        || passthrough_has_skip_permissions(&args.passthrough);
+    let mut argv = LaunchOptions {
+        model: args.model.as_deref(),
+        effort: args.effort.as_deref(),
+        conversation: args.resume.as_ref().and_then(Option::as_deref),
+        prompt,
+        prompt_interactive,
+        last: args.last,
+        permissions: PermissionMode::from_safe(omit_skip_permissions),
+        add_dir: None,
+        settings: None,
+    }
+    .argv(executable);
+    argv.extend_from_slice(&args.passthrough);
     argv
 }
 
@@ -1079,7 +1270,6 @@ mod tests {
             ["agy", "--dangerously-skip-permissions", "--continue"]
         );
         for tail in [
-            &["--unsafe"][..],
             &["--last", "--conversation", "id"][..],
             &["-c", "0", "--resume=id"][..],
         ] {
@@ -1089,6 +1279,7 @@ mod tests {
                 .collect();
             assert!(validate_passthrough(&parse(&argv)).is_err(), "{tail:?}");
         }
+        assert!(validate_passthrough(&parse(&["clud", "--antigravity", "--unsafe"])).is_ok());
     }
 
     #[test]
@@ -1185,7 +1376,7 @@ mod tests {
                 "--dangerously-skip-permissions",
             ][..],
             &["clud", "--antigravity", "--safe", "acp"][..],
-            &["clud", "--antigravity", "--unsafe"][..],
+            &["clud", "--antigravity", "--unsafe", "acp"][..],
         ] {
             assert!(
                 validate_passthrough(&parse(invalid)).is_err(),
@@ -1733,5 +1924,127 @@ mod tests {
         );
         assert_eq!(entry.model.as_deref(), Some("gemini-2.5-pro"));
         assert_eq!(entry.title.as_deref(), Some("Inspect failing tests"));
+    }
+
+    #[test]
+    fn detach_detachable_transcript_and_centralized_flags_parse_and_route_to_daemon() {
+        for argv in [
+            &["clud", "--antigravity", "--detach"][..],
+            &["clud", "--agy", "--detachable"][..],
+            &["clud", "--harness", "agy", "--transcript", "/tmp/agy.log"][..],
+            &[
+                "clud",
+                "--antigravity",
+                "--experimental-daemon-centralized",
+                "--backlog-size",
+                "512k",
+            ][..],
+        ] {
+            let parsed = parse(argv);
+            assert!(
+                validate_passthrough(&parsed).is_ok(),
+                "flags should be valid: {argv:?}"
+            );
+            assert!(
+                crate::daemon::experimental_enabled(&parsed),
+                "centralized daemon should be enabled for {argv:?}"
+            );
+        }
+
+        let transcript = parse(&[
+            "clud",
+            "--antigravity",
+            "--transcript",
+            "/tmp/out.txt",
+            "-p",
+            "hello",
+        ]);
+        assert_eq!(
+            transcript.transcript.as_deref(),
+            Some(Path::new("/tmp/out.txt"))
+        );
+        assert_eq!(transcript.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn workflow_subcommands_partition_into_clud_and_preserve_passthrough() {
+        let do_args = parse(&["clud", "--antigravity", "do", "fix #42"]);
+        assert!(do_args.antigravity);
+        assert!(matches!(
+            do_args.command,
+            Some(Command::Do {
+                target: Some(ref target)
+            }) if target == "fix #42"
+        ));
+
+        let loop_args = parse(&[
+            "clud",
+            "--harness",
+            "agy",
+            "loop",
+            "--loop-count",
+            "3",
+            "ship phase 4",
+            "--",
+            "--mode",
+            "auto",
+        ]);
+        assert_eq!(
+            loop_args.harness,
+            Some(crate::backend::HarnessSelection::Antigravity)
+        );
+        assert!(matches!(
+            loop_args.command,
+            Some(Command::Loop(ref opts))
+                if opts.loop_count == 3 && opts.task.as_deref() == Some("ship phase 4")
+        ));
+        assert_eq!(loop_args.passthrough, ["--mode", "auto"]);
+
+        let grind_args = parse(&[
+            "clud",
+            "--agy",
+            "grind",
+            "https://github.com/talos-hq/clud/issues",
+        ]);
+        assert!(matches!(
+            grind_args.command,
+            Some(Command::Grind { url: Some(ref u) })
+                if u == "https://github.com/talos-hq/clud/issues"
+        ));
+
+        let fix_args = parse(&["clud", "--antigravity", "fix"]);
+        assert!(matches!(fix_args.command, Some(Command::Fix { url: None })));
+
+        let video_args = parse(&["clud", "--antigravity", "video"]);
+        assert!(matches!(video_args.command, Some(Command::Video(_))));
+    }
+
+    #[test]
+    fn inject_conversation_shifts_loop_verifier_prompt_index() {
+        let args = parse(&["clud", "--antigravity", "loop", "finish task"]);
+        let mut plan =
+            crate::command::build_launch_plan(&args, crate::backend::Backend::Antigravity, "agy");
+        let before_idx = plan
+            .loop_markers
+            .as_ref()
+            .and_then(|m| m.verification.as_ref())
+            .expect("loop verification")
+            .worker_prompt_index;
+        let expected_prompt = plan.command[before_idx].clone();
+
+        inject_conversation_into_plan(&mut plan, "conv-123");
+
+        let after_idx = plan
+            .loop_markers
+            .as_ref()
+            .and_then(|m| m.verification.as_ref())
+            .expect("loop verification")
+            .worker_prompt_index;
+        assert_eq!(after_idx, before_idx + 2);
+        assert_eq!(plan.command[after_idx], expected_prompt);
+        assert!(plan
+            .command
+            .windows(2)
+            .any(|pair| pair == ["--conversation", "conv-123"]));
     }
 }

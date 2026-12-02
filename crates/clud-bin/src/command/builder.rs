@@ -47,8 +47,11 @@ const CLAUDE_MD_PROJECT_DOC_FALLBACK_CONFIG: &str =
 /// drift apart again.
 pub fn grind_launch_error(args: &Args, target: ResolvedLaunchTarget) -> Option<&'static str> {
     if matches!(args.command, Some(Command::Do { .. })) && args.do_meta {
-        if !matches!(target.effective_harness, Backend::Claude) {
-            return Some("meta-issue `clud do` requires the Claude harness, whose Workflow tool and `/loop` the grind router needs; use `--harness claude`");
+        if !matches!(
+            target.effective_harness,
+            Backend::Claude | Backend::Antigravity
+        ) {
+            return Some("meta-issue `clud do` requires the Claude or Antigravity harness; use `--harness claude` or `--harness agy`");
         }
         if args.subprocess || args.detach || args.detachable {
             return Some("meta-issue `clud do` requires a foreground interactive PTY; remove `--subprocess`, `--detach` or `--detachable`");
@@ -61,13 +64,16 @@ pub fn grind_launch_error(args: &Args, target: ResolvedLaunchTarget) -> Option<&
     if crate::args::is_reconcile(url.as_deref()) {
         return None;
     }
-    if !matches!(target.effective_harness, Backend::Claude) {
+    if !matches!(
+        target.effective_harness,
+        Backend::Claude | Backend::Antigravity
+    ) {
         // Name the harness that was actually resolved, and where it came from:
         // a refusal that cannot be diagnosed from the message alone is the
         // failure mode #1803 was reported as.
         return Some(match target.harness_source {
-            crate::backend::PreferenceSource::Cli => "`clud grind` requires the Claude harness, whose Workflow tool and `/loop` the `/grind` skill drives; use `--harness claude`",
-            _ => "`clud grind` requires the Claude harness, whose Workflow tool and `/loop` the `/grind` skill drives, but the resolved harness is not Claude; use `--harness claude`",
+            crate::backend::PreferenceSource::Cli => "`clud grind` requires the Claude or Antigravity harness; use `--harness claude` or `--harness agy`",
+            _ => "`clud grind` requires the Claude or Antigravity harness, but the resolved harness is not supported; use `--harness claude` or `--harness agy`",
         });
     }
     if args.subprocess {
@@ -79,15 +85,18 @@ pub fn grind_launch_error(args: &Args, target: ResolvedLaunchTarget) -> Option<&
     None
 }
 
-/// `clud video` (#1851) loads video-use through Claude Code's session-only
-/// `--plugin-dir`, which no other harness has, and needs an interactive
-/// session for the skill's propose-then-approve flow.
+/// `clud video` (#1851) loads video-use as a session-only skill (Claude Code's
+/// `--plugin-dir`, or Antigravity's temporary `--add-dir` overlay), and needs
+/// an interactive session for the skill's propose-then-approve flow.
 pub fn video_launch_error(args: &Args, target: ResolvedLaunchTarget) -> Option<&'static str> {
     if !matches!(args.command, Some(Command::Video(_))) {
         return None;
     }
-    if !matches!(target.effective_harness, Backend::Claude) {
-        return Some("`clud video` requires the Claude harness, whose `--plugin-dir` loads video-use for this session only; use `--harness claude`");
+    if !matches!(
+        target.effective_harness,
+        Backend::Claude | Backend::Antigravity
+    ) {
+        return Some("`clud video` requires the Claude or Antigravity harness for session-only skill loading; use `--harness claude` or `--harness agy`");
     }
     if args.subprocess {
         return Some("`clud video` requires an interactive PTY; remove `--subprocess`");
@@ -121,7 +130,7 @@ pub fn has_noninteractive_prompt(args: &Args, backend: Backend) -> bool {
     }
     match &args.command {
         Some(Command::Loop(_)) => true,
-        Some(Command::Grind { .. }) => false,
+        Some(Command::Grind { .. }) | Some(Command::Video(_)) => false,
         Some(Command::Do { target }) => {
             target
                 .as_deref()
@@ -130,6 +139,9 @@ pub fn has_noninteractive_prompt(args: &Args, backend: Backend) -> bool {
         }
         Some(Command::Up { .. }) | Some(Command::Rebase) | Some(Command::Fix { .. }) => {
             !matches!(backend, Backend::Codex)
+        }
+        Some(Command::Run) | None if backend == Backend::Antigravity => {
+            !crate::antigravity_cli::is_interactive_session_command(args)
         }
         _ => false,
     }
@@ -384,6 +396,23 @@ fn build_loop_verifier_command(
     judge.computer_use = false;
     judge.no_computer_use = true;
     let mut plan = build_launch_plan_for_target_at(&judge, target, backend_path, cwd);
+    if plan.backend == Backend::Antigravity {
+        // `runner_loop_verification::verify_claim` replaces `command.last_mut()`
+        // when it is empty; place `--output-format stream-json` before `--print ""`
+        // so the empty prompt slot stays at the tail of argv.
+        if let Some(print_pos) = plan.command.iter().position(|arg| arg == "--print") {
+            let prompt_empty = plan
+                .command
+                .get(print_pos + 1)
+                .is_some_and(String::is_empty);
+            if prompt_empty {
+                plan.command.drain(print_pos..print_pos + 2);
+                plan.command.push("--print".to_string());
+                plan.command.push(String::new());
+            }
+        }
+        return plan.command;
+    }
     if !plan.prompt_summary {
         crate::prompt_output::configure_command(&mut plan.command, plan.backend, &[]);
     }
@@ -809,28 +838,169 @@ fn parse_codex_instruction_override(raw: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+struct AntigravityCommandSpec {
+    cmd: Vec<String>,
+    iterations: u32,
+    repeat_schedule: Option<RepeatSchedule>,
+    loop_interval_secs: Option<u64>,
+    task_summary: Option<String>,
+    loop_markers: Option<LoopMarkers>,
+}
+
+fn build_antigravity_loop_spec(
+    args: &Args,
+    options: &crate::args::LoopArgs,
+    backend_path: &str,
+    cwd: &Path,
+) -> AntigravityCommandSpec {
+    let git_root = git_root_from(cwd);
+    let repeat_interval_secs = options
+        .repeat
+        .as_deref()
+        .map(parse_repeat_interval)
+        .transpose()
+        .unwrap_or_else(|err| {
+            eprintln!("error: invalid --repeat value: {err}");
+            std::process::exit(1);
+        });
+    let repeat_schedule =
+        repeat_interval_secs.map(|interval_secs| RepeatSchedule { interval_secs });
+    let loop_interval_secs = crate::loop_interval::parse_or_exit(options.interval.as_deref());
+    let use_done_markers =
+        options.done.is_some() || (!options.no_done && repeat_schedule.is_none());
+    let marker_paths =
+        use_done_markers.then(|| resolve_marker_paths(cwd, &git_root, options.done.as_deref()));
+    let (cmd, task_summary, loop_markers) = if let Some(ref t) = options.task {
+        let prompt_text = resolve_loop_task(t, &git_root, options.refresh);
+        let task_summary = Some(summarize_task_name(&prompt_text, 50));
+        let done_contract = marker_paths.as_ref().map_or_else(String::new, |markers| {
+            marker_contract(markers, options.min_iterations)
+        });
+        let message_contract = if marker_paths.is_some() || repeat_schedule.is_none() {
+            crate::loop_spec::next_message_contract(&crate::loop_artifacts::next_message_path(
+                &git_root,
+            ))
+        } else {
+            String::new()
+        };
+        let pace = crate::loop_interval::contract_for(loop_interval_secs);
+        let final_prompt = format!("{prompt_text}{done_contract}{message_contract}{pace}");
+        let argv = crate::antigravity_cli::launch_argv_with_prompt(
+            args,
+            backend_path,
+            Some(&final_prompt),
+            None,
+        );
+        let prompt_index = argv
+            .iter()
+            .position(|arg| arg == "--print")
+            .map(|idx| idx + 1)
+            .unwrap_or_else(|| argv.len().saturating_sub(1));
+        let loop_markers = marker_paths.map(|paths| {
+            launch_markers(
+                paths,
+                options.min_iterations,
+                prompt_text,
+                git_root,
+                prompt_index,
+            )
+        });
+        (argv, task_summary, loop_markers)
+    } else {
+        (
+            crate::antigravity_cli::launch_argv_for_plan(args, backend_path),
+            None,
+            None,
+        )
+    };
+    AntigravityCommandSpec {
+        cmd,
+        iterations: options.loop_count,
+        repeat_schedule,
+        loop_interval_secs,
+        task_summary,
+        loop_markers,
+    }
+}
+
+fn build_antigravity_command_spec(
+    args: &Args,
+    backend_path: &str,
+    cwd: &Path,
+) -> AntigravityCommandSpec {
+    if let Some(Command::Loop(options)) = &args.command {
+        return build_antigravity_loop_spec(args, options, backend_path, cwd);
+    }
+    let mut task_summary = None;
+    let cmd = match &args.command {
+        Some(Command::Do { target }) if target.is_some() => {
+            let prompt = build_do_prompt(args.do_rendered_prompt.as_deref());
+            crate::antigravity_cli::launch_argv_with_prompt(args, backend_path, None, Some(&prompt))
+        }
+        Some(Command::Grind { url }) => {
+            let url = url.as_deref().unwrap_or("");
+            task_summary = Some(format!("grind {url}"));
+            let prompt = build_grind_prompt(url);
+            crate::antigravity_cli::launch_argv_with_prompt(args, backend_path, None, Some(&prompt))
+        }
+        Some(Command::Fix { url }) => {
+            let prompt = build_fix_prompt(url.as_deref());
+            crate::antigravity_cli::launch_argv_with_prompt(args, backend_path, Some(&prompt), None)
+        }
+        Some(Command::Up { message, publish }) => {
+            let prompt = build_up_prompt(message.as_deref(), *publish);
+            crate::antigravity_cli::launch_argv_with_prompt(args, backend_path, Some(&prompt), None)
+        }
+        Some(Command::Rebase) => crate::antigravity_cli::launch_argv_with_prompt(
+            args,
+            backend_path,
+            Some(REBASE_PROMPT),
+            None,
+        ),
+        Some(Command::Video(_)) => {
+            let home = crate::home::user_home().unwrap_or_default();
+            let checkout = crate::video::checkout_dir(&home);
+            task_summary = Some("video".to_string());
+            let prompt = crate::video::seed_prompt(&checkout);
+            crate::antigravity_cli::launch_argv_with_prompt(args, backend_path, None, Some(&prompt))
+        }
+        _ => crate::antigravity_cli::launch_argv_for_plan(args, backend_path),
+    };
+    AntigravityCommandSpec {
+        cmd,
+        iterations: 1,
+        repeat_schedule: None,
+        loop_interval_secs: None,
+        task_summary,
+        loop_markers: None,
+    }
+}
+
 fn build_antigravity_launch_plan(
     args: &Args,
     target: ResolvedLaunchTarget,
     backend_path: &str,
     cwd: &Path,
 ) -> LaunchPlan {
-    let cmd = crate::antigravity_cli::launch_argv_for_plan(args, backend_path);
-    let headless = !crate::antigravity_cli::is_interactive_session_command(args);
+    let spec = build_antigravity_command_spec(args, backend_path, cwd);
+    let headless = has_noninteractive_prompt(args, Backend::Antigravity);
     let launch_mode = crate::backend::resolve_launch_mode(
         args.pty,
         args.subprocess,
         headless,
         crate::session::terminals_are_interactive(),
     );
-    let active_soul = (!crate::antigravity_cli::skips_launch_setup(&args.passthrough))
+    let skip_setup = crate::antigravity_cli::skips_launch_setup(&args.passthrough);
+    let active_soul = (!skip_setup)
         .then(|| crate::soul::resolve_for_host_launch(Some(cwd), args.no_soul, args.dry_run))
         .flatten();
+    let antigravity_overlay =
+        (!skip_setup).then(|| crate::antigravity_cli::AntigravityOverlaySpec::from_args(args));
     let mut plan = LaunchPlan {
         unsafe_mode: args.unsafe_mode,
         allow_plan_mode: args.allow_plan_mode,
-        command: cmd,
-        iterations: 1,
+        command: spec.cmd,
+        iterations: spec.iterations,
         backend: Backend::Antigravity,
         routing_mode: target.routing_mode,
         model_provider: Some(target.model_provider),
@@ -844,10 +1014,10 @@ fn build_antigravity_launch_plan(
             mode: args.graphics,
             image_path: args.graphics_image.clone(),
         },
-        repeat_schedule: None,
-        loop_interval_secs: None,
-        task_summary: None,
-        loop_markers: None,
+        repeat_schedule: spec.repeat_schedule,
+        loop_interval_secs: spec.loop_interval_secs,
+        task_summary: spec.task_summary,
+        loop_markers: spec.loop_markers,
         stream_json_progress: false,
         prompt_summary: false,
         soul_env: active_soul
@@ -868,6 +1038,7 @@ fn build_antigravity_launch_plan(
         coauthor: crate::attribution::resolve_from_env(args.coauthor.as_deref()),
         pinned_from_previous_selection: false,
         route: None,
+        antigravity_overlay,
     };
     plan.route = Some(crate::route_plan::resolve(
         &plan,
@@ -1573,6 +1744,7 @@ fn build_launch_plan_for_target_at(
         coauthor: crate::attribution::resolve_from_env(args.coauthor.as_deref()),
         pinned_from_previous_selection: args.model_pin_is_from_previous_selection(),
         route: None,
+        antigravity_overlay: None,
     };
     // Resolve once for every runtime renderer and dry run.
     plan.route = Some(crate::route_plan::resolve(

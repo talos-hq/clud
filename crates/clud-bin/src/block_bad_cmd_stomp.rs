@@ -31,7 +31,18 @@ const STATE_PRUNE_MAX_FILES: usize = 256;
 const CACHE_DIR_NAME: &str = "board-stomp-cache";
 const DEDUP_DIR_NAME: &str = "board-stomp-dedup";
 
-const FILE_MUTATING_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"];
+const FILE_MUTATING_TOOLS: &[&str] = &[
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "apply_patch",
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallerIdentity {
@@ -139,9 +150,11 @@ fn extract_target_paths(tool_name: &str, tool_input: Option<&Value>, cwd: &Path)
                 .into_iter()
                 .collect()
         }
-        (_, Some(input)) => first_non_empty_key(input, &["file_path", "path"])
-            .into_iter()
-            .collect(),
+        (_, Some(input)) => {
+            first_non_empty_key(input, &["file_path", "path", "Path", "TargetFile"])
+                .into_iter()
+                .collect()
+        }
         (_, None) => Vec::new(),
     };
     if raw_paths.is_empty() {

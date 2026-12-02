@@ -280,7 +280,7 @@ fn matcher_aliases(tool: &str) -> &'static [&'static str] {
     match tool {
         "apply_patch" => &["Edit", "Write"],
         "spawn_agent" => &["Agent"],
-        "exec_command" | "shell_command" => &["Bash"],
+        "exec_command" | "shell_command" | "run_command" => &["Bash"],
         _ => &[],
     }
 }
@@ -305,21 +305,43 @@ fn runs_scanner(command: &str) -> bool {
 }
 
 /// The PreToolUse matchers in a hook document whose entry runs the scanner.
+/// Supports both Claude/Codex (`{"hooks": {"PreToolUse": [...]}}`) and
+/// Antigravity's named-hook schema (`{"clud-cmd-scan": {"PreToolUse": [...]}}`).
 pub fn scanner_matchers(document: &Value) -> Vec<String> {
-    let Some(entries) = document["hooks"]["PreToolUse"].as_array() else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter(|entry| {
-            entry["hooks"].as_array().is_some_and(|hooks| {
-                hooks
-                    .iter()
-                    .any(|hook| hook["command"].as_str().is_some_and(runs_scanner))
-            })
-        })
-        .map(|entry| entry["matcher"].as_str().unwrap_or_default().to_string())
-        .collect()
+    let mut matchers = Vec::new();
+    if let Some(entries) = document["hooks"]["PreToolUse"].as_array() {
+        collect_scanner_matchers(entries, &mut matchers);
+    }
+    if let Some(root) = document.as_object() {
+        for (name, spec) in root {
+            if name == "hooks" {
+                continue;
+            }
+            let Some(spec) = spec.as_object() else {
+                continue;
+            };
+            if spec.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let Some(entries) = spec.get("PreToolUse").and_then(Value::as_array) {
+                collect_scanner_matchers(entries, &mut matchers);
+            }
+        }
+    }
+    matchers
+}
+
+fn collect_scanner_matchers(entries: &[Value], out: &mut Vec<String>) {
+    for entry in entries {
+        let has_scanner = entry["hooks"].as_array().is_some_and(|hooks| {
+            hooks
+                .iter()
+                .any(|hook| hook["command"].as_str().is_some_and(runs_scanner))
+        });
+        if has_scanner {
+            out.push(entry["matcher"].as_str().unwrap_or_default().to_string());
+        }
+    }
 }
 
 /// Guarded tools none of `matchers` reaches.
@@ -358,6 +380,9 @@ pub fn coverage_report(home: Option<&Path>, repo: Option<&Path>) -> Vec<Coverage
         scanner_matchers(&fragment),
     )];
     let mut files = Vec::new();
+    if let Some(home) = home {
+        files.push(home.join(".gemini/config/hooks.json"));
+    }
     for root in [home, repo].into_iter().flatten() {
         files.push(root.join(".claude/settings.json"));
         files.push(root.join(".codex/hooks.json"));

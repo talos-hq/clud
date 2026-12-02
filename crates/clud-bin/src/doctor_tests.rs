@@ -436,3 +436,21 @@ fn coverage_report_includes_agents_hooks_json_when_scanner_is_registered() {
     );
     assert!(report[1].uncovered.is_empty());
 }
+
+#[test]
+fn coverage_report_parses_native_antigravity_named_hooks_and_global_gemini_config() {
+    let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let repo = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
+    std::fs::create_dir_all(repo.path().join(".agents")).unwrap();
+
+    let compiled = crate::antigravity_cli::hooks::build_hooks_document(false);
+    let json_text = serde_json::to_string_pretty(&compiled).unwrap();
+    std::fs::write(home.path().join(".gemini/config/hooks.json"), &json_text).unwrap();
+    std::fs::write(repo.path().join(".agents/hooks.json"), &json_text).unwrap();
+
+    let report = coverage_report(Some(home.path()), Some(repo.path()));
+    assert_eq!(report.len(), 3, "{report:?}");
+    assert!(report[1].uncovered.is_empty());
+    assert!(report[2].uncovered.is_empty());
+}

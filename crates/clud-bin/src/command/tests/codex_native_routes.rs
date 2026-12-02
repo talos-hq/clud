@@ -282,8 +282,11 @@ fn bare_resume_with_codex_grind_is_refused_by_the_harness_check() {
         provider_source: PreferenceSource::Cli,
         harness_source: PreferenceSource::Cli,
     };
-    let error = grind_launch_error(&args, codex_harness).expect("grind needs the Claude harness");
-    assert!(error.contains("requires the Claude harness"), "{error}");
+    let error = grind_launch_error(&args, codex_harness).expect("grind needs a supported harness");
+    assert!(
+        error.contains("requires the Claude or Antigravity harness"),
+        "{error}"
+    );
     let plan = build_launch_plan(&args, Backend::Codex, "codex");
     assert_eq!(plan.iterations, 1);
     assert!(plan.loop_markers.is_none());
