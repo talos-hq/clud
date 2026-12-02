@@ -81,6 +81,10 @@ restoration, count-only status and the pure one-way hook-log redactor
   per-cwd index of Claude-harness sessions kept by the hidden `session-hook`,
   the picker, and native/portable resume. See
   `docs/architecture/session-history.md`.
+- `soul/` - `clud set-soul` (#3061): remote/local `SOUL.md` personas, org-level
+  auto-attach (including GitHub `<org>/.github`), session-scoped structured
+  skills, immutable revisioned disk cache, and colored stderr launch notices.
+  See [soul.md](../../../docs/architecture/soul.md).
 - [toast/](toast/README.md) - in-terminal toasts (#1189) and the transient
   CPU health HUD (#1359): keyed model and hub, the PTY writer-thread compositor
   (Kitty graphics, alternate-screen text cells, title/status-line fallback),

@@ -75,6 +75,15 @@ pub struct LaunchPlan {
     /// Foreground print turns use compact classified activity and full final stdout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_summary: bool,
+    /// Resolved `CLUD_SOUL_*` env vars to inject into the child process (#3061).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soul_env: Vec<(String, String)>,
+    /// Plain launch notice for dry-run / non-TTY stderr when a soul is active (#3061).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul_notice: Option<String>,
+    /// Colored ANSI launch notice emitted to TTY stderr when a soul is active (#3061).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul_notice_colored: Option<String>,
     /// Legacy Codex model+effort compatibility selection, canonicalized as
     /// `gpt-5.6-terra@high`. New plans use `model_selection` and emit a
     /// harness-facing discovery ID; this field remains for old daemon payloads
@@ -172,6 +181,9 @@ mod tests {
             loop_markers: None,
             stream_json_progress: false,
             prompt_summary: false,
+            soul_env: Vec::new(),
+            soul_notice: None,
+            soul_notice_colored: None,
             codex_model: None,
             model_selection: None,
             failover: None,

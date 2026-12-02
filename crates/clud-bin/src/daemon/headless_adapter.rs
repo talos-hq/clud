@@ -16,6 +16,7 @@ pub struct ManagedTurnPlan {
     pub cwd: Option<String>,
     pub backend: ApiSessionBackend,
     pub unsafe_mode: bool,
+    pub soul_env: Vec<(String, String)>,
     pub(crate) overlay: Option<crate::antigravity_cli::mcp::AntigravityOverlay>,
 }
 
@@ -31,6 +32,7 @@ impl ManagedTurnPlan {
             cwd: plan.cwd,
             backend,
             unsafe_mode: plan.unsafe_mode,
+            soul_env: plan.soul_env,
             overlay: None,
         })
     }
@@ -67,6 +69,7 @@ pub(super) fn antigravity_turn_plan(
         cwd: Some(cwd.to_string_lossy().into_owned()),
         backend: ApiSessionBackend::Antigravity,
         unsafe_mode: false,
+        soul_env: Vec::new(),
         overlay,
     }
 }

@@ -276,11 +276,12 @@ fn start_worker_runtime(
     login_env: &[(String, String)],
     client_env: &[(String, String)],
 ) -> io::Result<ForegroundRuntime> {
-    ForegroundRuntime::start(
-        plan,
-        child_env_from_login_base(login_env.to_vec(), client_env, plan.unsafe_mode),
-    )
-    .map_err(|err| io::Error::other(err.to_string()))
+    let mut env = child_env_from_login_base(login_env.to_vec(), client_env, plan.unsafe_mode);
+    if !plan.soul_env.is_empty() {
+        env.retain(|(key, _)| !crate::soul::is_soul_strip_key(key));
+        env.extend(plan.soul_env.iter().cloned());
+    }
+    ForegroundRuntime::start(plan, env).map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn run_repeat_worker(

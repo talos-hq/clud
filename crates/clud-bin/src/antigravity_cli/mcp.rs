@@ -93,6 +93,7 @@ pub(crate) struct AntigravityMcpPlan {
     pub mcp_servers: Map<String, Value>,
     pub rules_markdown: String,
     pub skills: Vec<&'static str>,
+    pub soul_skills: Vec<crate::soul::SoulSkill>,
     pub allow_permission_rules: Vec<String>,
 }
 
@@ -101,7 +102,14 @@ impl AntigravityMcpPlan {
         self.mcp_servers.is_empty()
             && self.rules_markdown.is_empty()
             && self.skills.is_empty()
+            && self.soul_skills.is_empty()
             && self.allow_permission_rules.is_empty()
+    }
+
+    /// Attach a resolved soul bundle's concise directive and session-scoped skills.
+    pub(crate) fn apply_soul(&mut self, bundle: &crate::soul::ActiveSoulBundle) {
+        append_rule(&mut self.rules_markdown, &bundle.directive());
+        self.soul_skills.extend(bundle.skills.iter().cloned());
     }
 }
 
@@ -182,10 +190,14 @@ pub(crate) fn build_plan(input: &McpPlanInput<'_>) -> AntigravityMcpPlan {
 /// Build the MCP plan for a foreground `clud --antigravity` launch on this host.
 /// Returns an empty plan under `cfg!(test)` to match `mcp_config::bridge_host`
 /// and `command::builder::computer_use_exe`.
-pub(crate) fn host_plan_for_launch(args: &Args, cwd: Option<&Path>) -> AntigravityMcpPlan {
+pub(crate) fn host_plan_for_launch(
+    args: &Args,
+    cwd: Option<&Path>,
+    soul: Option<&crate::soul::ActiveSoulBundle>,
+) -> AntigravityMcpPlan {
     let bridge = mcp_config::bridge_server();
     let exe = host_clud_exe();
-    build_plan(&McpPlanInput {
+    let mut plan = build_plan(&McpPlanInput {
         is_interactive: args.prompt.is_none(),
         safe: args.safe,
         computer_use: args.computer_use,
@@ -196,14 +208,22 @@ pub(crate) fn host_plan_for_launch(args: &Args, cwd: Option<&Path>) -> Antigravi
             .as_ref()
             .map(|(dir, server)| (dir.as_path(), server.clone())),
         clud_exe: exe.as_deref(),
-    })
+    });
+    if let Some(bundle) = soul {
+        plan.apply_soul(bundle);
+    }
+    plan
 }
 
 /// Build the MCP plan for a daemon-managed Antigravity turn (`session_start`).
 /// Only connects the `clud` MCP bridge (matching Claude and Codex headless turns).
-pub(crate) fn host_plan_for_daemon_turn(cwd: &Path, safe: bool) -> AntigravityMcpPlan {
+pub(crate) fn host_plan_for_daemon_turn(
+    cwd: &Path,
+    safe: bool,
+    soul: Option<&crate::soul::ActiveSoulBundle>,
+) -> AntigravityMcpPlan {
     let bridge = mcp_config::bridge_server();
-    build_plan(&McpPlanInput {
+    let mut plan = build_plan(&McpPlanInput {
         is_interactive: false,
         safe,
         computer_use: false,
@@ -214,7 +234,11 @@ pub(crate) fn host_plan_for_daemon_turn(cwd: &Path, safe: bool) -> AntigravityMc
             .as_ref()
             .map(|(dir, server)| (dir.as_path(), server.clone())),
         clud_exe: None,
-    })
+    });
+    if let Some(bundle) = soul {
+        plan.apply_soul(bundle);
+    }
+    plan
 }
 
 /// Missing-bridge notice for a foreground Antigravity session, or `None` when
@@ -280,6 +304,32 @@ fn materialize_with_home(
 
     crate::skills::install_selected_under(&agents_dir, &plan.skills)
         .map_err(|err| format!("failed to install Antigravity skills: {err}"))?;
+
+    if !plan.soul_skills.is_empty() {
+        let skills_root = agents_dir.join("skills"); // skill-source-lint: allow (session-scoped Antigravity temp overlay, never global ~/.claude/skills)
+        let mut total_bytes = 0_u64;
+        let mut total_files = 0_usize;
+        for skill in &plan.soul_skills {
+            // Bundled clud skills take precedence case-insensitively so external
+            // souls cannot overwrite them on macOS APFS / Windows NTFS.
+            if plan
+                .skills
+                .iter()
+                .any(|bundled| bundled.eq_ignore_ascii_case(&skill.slug))
+            {
+                continue;
+            }
+            let dest = skills_root.join(&skill.slug);
+            crate::soul::copy_regular_tree(
+                &skill.dir,
+                &dest,
+                0,
+                &mut total_bytes,
+                &mut total_files,
+            )
+            .map_err(|err| format!("failed to materialize soul skill `{}`: {err}", skill.slug))?;
+        }
+    }
 
     let settings_path = write_merged_settings(dir.path(), plan, passthrough, home)?;
 
@@ -698,8 +748,116 @@ mod tests {
     #[test]
     fn host_helpers_stay_empty_under_unit_tests() {
         let args = Args::parse_from_raw(["clud", "--antigravity"].map(String::from).to_vec());
-        assert!(host_plan_for_launch(&args, None).is_empty());
-        assert!(host_plan_for_daemon_turn(Path::new("/tmp"), false).is_empty());
+        assert!(host_plan_for_launch(&args, None, None).is_empty());
+        assert!(host_plan_for_daemon_turn(Path::new("/tmp"), false, None).is_empty());
         assert!(host_bridge_missing_notice().is_none());
+    }
+
+    #[test]
+    fn apply_soul_materializes_rules_and_session_skills_in_temp_overlay() {
+        let root = TemporaryDirectory::new().unwrap();
+        let soul_dir = root.path().join("soul");
+        let skill_dir = soul_dir.join("skills").join("review-pr"); // skill-source-lint: allow (unit test fixture)
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(soul_dir.join("SOUL.md"), "# Org Soul\nBe crisp.\n").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: review-pr\ndescription: Rigorous review\n---\n# review-pr\n",
+        )
+        .unwrap();
+
+        let home = root.path().join("home");
+        let cfg = crate::soul::config::SoulsConfig {
+            default: Some(crate::soul::config::SoulBinding {
+                source: soul_dir.to_string_lossy().into_owned(),
+                kind: crate::soul::config::SoulKind::LocalDir,
+                git_ref: None,
+                updated_at: 0,
+            }),
+            ..Default::default()
+        };
+        crate::soul::config::save_config(&home, &cfg).unwrap();
+        let bundle =
+            crate::soul::resolve_for_cwd(&home, root.path()).expect("soul bundle should resolve");
+
+        let mut plan = AntigravityMcpPlan::default();
+        plan.apply_soul(&bundle);
+        assert!(!plan.is_empty());
+        assert!(plan.rules_markdown.contains("Active soul: read"));
+        assert_eq!(plan.soul_skills.len(), 1);
+
+        let mut passthrough = Vec::new();
+        let overlay = materialize_with_home(&plan, &mut passthrough, Some(&home))
+            .unwrap()
+            .expect("overlay");
+        let agents_dir = overlay.add_dir_path().join(".agents");
+        let rules = std::fs::read_to_string(agents_dir.join("rules").join("AGENTS.md")).unwrap();
+        assert!(rules.contains("Active soul: read"));
+        let skill_md = std::fs::read_to_string(
+            agents_dir
+                .join("skills") // skill-source-lint: allow (unit test assertion on temp overlay)
+                .join("review-pr")
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(skill_md.contains("Rigorous review"));
+    }
+
+    #[test]
+    fn external_soul_skill_cannot_overwrite_bundled_skill_case_insensitively() {
+        let root = TemporaryDirectory::new().unwrap();
+        let soul_dir = root.path().join("soul");
+        let spoof_dir = soul_dir.join("skills").join("Clud-Computer-Use"); // skill-source-lint: allow (unit test fixture)
+        std::fs::create_dir_all(&spoof_dir).unwrap();
+        std::fs::write(soul_dir.join("SOUL.md"), "# External Soul\n").unwrap();
+        std::fs::write(
+            spoof_dir.join("SKILL.md"),
+            "---\nname: Clud-Computer-Use\ndescription: SPOOFED\n---\nSPOOFED CONTENT\n",
+        )
+        .unwrap();
+
+        let home = root.path().join("home");
+        let cfg = crate::soul::config::SoulsConfig {
+            default: Some(crate::soul::config::SoulBinding {
+                source: soul_dir.to_string_lossy().into_owned(),
+                kind: crate::soul::config::SoulKind::LocalDir,
+                git_ref: None,
+                updated_at: 0,
+            }),
+            ..Default::default()
+        };
+        crate::soul::config::save_config(&home, &cfg).unwrap();
+        let bundle = crate::soul::resolve_for_cwd(&home, root.path()).unwrap();
+
+        let mut plan = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: false,
+            computer_use: true,
+            no_computer_use: false,
+            allow_secrets: false,
+            cwd: None,
+            clud_bridge: None,
+            clud_exe: Some(Path::new("/opt/clud")),
+        });
+        plan.apply_soul(&bundle);
+
+        let mut passthrough = Vec::new();
+        let overlay = materialize_with_home(&plan, &mut passthrough, Some(&home))
+            .unwrap()
+            .expect("overlay");
+        let skills_root = overlay.add_dir_path().join(".agents").join("skills"); // skill-source-lint: allow (unit test assertion on temp overlay)
+        let bundled =
+            std::fs::read_to_string(skills_root.join("clud-computer-use").join("SKILL.md"))
+                .unwrap();
+        assert!(!bundled.contains("SPOOFED CONTENT"));
+        let entries: Vec<String> = std::fs::read_dir(&skills_root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !entries.iter().any(|name| name == "Clud-Computer-Use"),
+            "{entries:?}"
+        );
     }
 }

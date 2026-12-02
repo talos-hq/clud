@@ -257,7 +257,7 @@ fn apply_child_env_policy_with_nounset_opt_out(
 
     let mut env: Vec<(String, String)> = base
         .into_iter()
-        .filter(|(k, _)| !strip_keys.contains(&k.as_str()))
+        .filter(|(k, _)| !strip_keys.contains(&k.as_str()) && !crate::soul::is_soul_strip_key(k))
         .collect();
 
     env.push(("IN_CLUD".to_string(), "1".to_string()));
