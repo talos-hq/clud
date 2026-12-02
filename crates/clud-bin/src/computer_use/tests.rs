@@ -431,6 +431,12 @@ fn codex_overrides_are_valid_toml_and_preapprove_tools() {
         get(&parsed, "default_tools_approval_mode").and_then(as_str),
         Some("approve")
     );
+    assert!(overrides
+        .iter()
+        .any(|o| o.starts_with("mcp_servers.cua.env_vars=[")
+            && o.contains("\"WAYLAND_DISPLAY\"")
+            && o.contains("\"DISPLAY\"")
+            && o.contains("\"XDG_RUNTIME_DIR\"")));
 }
 
 #[test]

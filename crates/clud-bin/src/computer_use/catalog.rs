@@ -72,8 +72,7 @@ fn is_valid_stable_version(version: &str) -> bool {
     let parts: Vec<&str> = version.split('.').collect();
     parts.len() == 3
         && parts.iter().all(|part| {
-            !part.is_empty()
-                && !(part.len() > 1 && part.starts_with('0'))
+            !(part.is_empty() || part.len() > 1 && part.starts_with('0'))
                 && part.bytes().all(|b| b.is_ascii_digit())
         })
 }

@@ -121,10 +121,29 @@ pub fn antigravity_server_entry(exe: &Path, mode: PermissionMode) -> serde_json:
     })
 }
 
+/// Desktop and computer-use environment variables Codex must forward into
+/// `clud computer-use mcp` (Codex scrubs non-allowlisted parent env vars for
+/// stdio MCP servers; see #3071).
+pub const CODEX_FORWARDED_ENV_VARS: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CLUD_CUA_DRIVER",
+    "CLUD_CUA_NATIVE_WAYLAND",
+];
+
 /// Codex `-c` overrides registering the same server.
 pub fn codex_config_overrides(exe: &Path, mode: PermissionMode) -> Vec<String> {
     let exe = kernal_api::config::quote_toml_string(&exe.to_string_lossy());
     let prefix = format!("mcp_servers.{SERVER_NAME}");
+    let env_vars = CODEX_FORWARDED_ENV_VARS
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
     vec![
         format!("{prefix}.command={exe}"),
         format!("{prefix}.args=[\"{}\",\"{}\"]", MCP_ARGS[0], MCP_ARGS[1]),
@@ -133,6 +152,7 @@ pub fn codex_config_overrides(exe: &Path, mode: PermissionMode) -> Vec<String> {
             session_env::MODE_ENV,
             mode.as_str()
         ),
+        format!("{prefix}.env_vars=[{env_vars}]"),
         // First use provisions the pinned driver before the server answers.
         format!("{prefix}.startup_timeout_sec=180"),
         // Codex otherwise asks before each MCP tool call.
