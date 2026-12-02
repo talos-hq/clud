@@ -137,16 +137,16 @@ def _strip_debug(staging: Path, target: str) -> None:
         strip_elf_debug(path, target)
 
 
-def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) -> int:  # noqa: C901
+def stage(target: str, profile: str, dest: Path) -> int:  # noqa: C901
+    """Stage a ready-to-run bundle directory without compressing or uploading it."""
     built = target_dir(target, profile)
     if not built.is_dir():
         print(f"no build output at {built}", file=sys.stderr)
         return 1
 
-    staging = CI_SCRATCH / f"bundle-{target}"
-    if staging.exists():
-        shutil.rmtree(staging)
-    out_bin = staging / "target" / profile_dir(profile)
+    if dest.exists():
+        shutil.rmtree(dest)
+    out_bin = dest / "target" / profile_dir(profile)
     out_bin.mkdir(parents=True)
 
     missing: list[str] = []
@@ -174,7 +174,7 @@ def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) ->
             if not _harness_runs_on(src.stem, target):
                 skipped.append(src.name)
                 continue
-            _copy(src, staging / "tests" / src.name)
+            _copy(src, dest / "tests" / src.name)
             harnesses.append(src.name)
     if skipped:
         # Never silent: a bundle that quietly omits a harness reads as "all
@@ -183,7 +183,7 @@ def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) ->
 
     wheels = sorted(DIST.glob("clud-*.whl"))
     for wheel in wheels:
-        _copy(wheel, staging / "dist" / wheel.name)
+        _copy(wheel, dest / "dist" / wheel.name)
 
     manifest = {
         "target": target,
@@ -194,14 +194,24 @@ def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) ->
         "harnesses": sorted(harnesses),
         "wheels": [wheel.name for wheel in wheels],
     }
-    (staging / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    _strip_debug(staging, target)
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _strip_debug(dest, target)
+    print(f"staged {dest} for {target} ({len(harnesses)} harnesses)")
+    return 0
+
+
+def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) -> int:
+    staging = CI_SCRATCH / f"bundle-{target}"
+    rc = stage(target, profile, staging)
+    if rc != 0:
+        return rc
 
     dest.mkdir(parents=True, exist_ok=True)
     archive = _write_archive(staging, dest, prefer_zstd=prefer_zstd)
 
+    manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
     size_mb = archive.stat().st_size / (1024 * 1024)
-    print(f"packed {archive} ({size_mb:.1f} MiB, {len(harnesses)} harnesses)")
+    print(f"packed {archive} ({size_mb:.1f} MiB, {len(manifest['harnesses'])} harnesses)")
     return 0
 
 
@@ -215,16 +225,24 @@ def _write_archive(staging: Path, dest: Path, *, prefer_zstd: bool) -> Path:
                 tar.add(staging, arcname=".")
             compressed = Path(scratch) / ZSTD_ARCHIVE_NAME
             process.run(
-                ["zstd", "-q", "-8", "--long=27", "-T2", str(raw), "-o", str(compressed)],
+                ["zstd", "-q", "-9", "--long=27", "-T0", str(raw), "-o", str(compressed)],
                 check=True,
             )
             compressed.replace(archive)
         (dest / ARCHIVE_NAME).unlink(missing_ok=True)
         return archive
     archive = dest / ARCHIVE_NAME
-    # Level 1 keeps compression cheap on runners with a fast uplink.
-    with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
-        tar.add(staging, arcname=".")
+    if shutil.which("pigz"):
+        with TemporaryDirectory(dir=dest) as scratch:
+            raw = Path(scratch) / "bundle.tar"
+            with tarfile.open(raw, "w:") as tar:
+                tar.add(staging, arcname=".")
+            process.run(["pigz", "-q", "-6", str(raw)], check=True)
+            Path(f"{raw}.gz").replace(archive)
+    else:
+        # Level 6 shrinks cross-target bundles substantially on bandwidth-bound uplinks.
+        with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
+            tar.add(staging, arcname=".")
     (dest / ZSTD_ARCHIVE_NAME).unlink(missing_ok=True)
     return archive
 
@@ -262,6 +280,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pack/unpack a CI test bundle")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    stage_parser = sub.add_parser("stage")
+    stage_parser.add_argument("--target", required=True)
+    stage_parser.add_argument("--profile", default="dev")
+    stage_parser.add_argument("--dest", type=Path, required=True)
+
     pack_parser = sub.add_parser("pack")
     pack_parser.add_argument("--target", required=True)
     pack_parser.add_argument("--profile", default="dev")
@@ -273,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
     unpack_parser.add_argument("--dest", type=Path, required=True)
 
     args = parser.parse_args(argv)
+    if args.command == "stage":
+        return stage(args.target, args.profile, args.dest)
     if args.command == "pack":
         return pack(args.target, args.profile, args.dest, prefer_zstd=args.prefer_zstd)
     return unpack(args.archive_dir, args.dest)

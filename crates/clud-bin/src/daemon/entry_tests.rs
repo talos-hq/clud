@@ -219,6 +219,7 @@ fn transcript_forces_centralized_daemon() {
     let args = Args {
         antigravity: false,
         no_land: false,
+        no_soul: false,
         unsafe_mode: false,
         web_term: false,
         kitty_term: false,

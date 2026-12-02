@@ -10,6 +10,10 @@ The per-launch `unsafe_mode` field and its prompt behavior are specified in
 [unsafe-mode.md](../../../../docs/architecture/unsafe-mode.md).
 Additive personality references preserve native harness instructions; see
 [optional context](../../../../docs/architecture/optional-context.md).
+`clud set-soul` (`LaunchPlan.soul_env`, `soul_notice`, `soul_notice_colored`)
+resolves default + org-bound `SOUL.md` bundles and session-scoped skills into
+Claude `--plugin-dir`/`--append-system-prompt`, Codex `developer_instructions`,
+and child `CLUD_SOUL_*` env vars; see [soul.md](../../../../docs/architecture/soul.md).
 `grind` is distinct: its intended contract is one normal interactive PTY prompt
 seeded with `/loop`, after which the harness owns repetition. It must not use
 the clud loop marker contract, a headless launch, an iteration ceiling, or

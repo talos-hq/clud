@@ -33,6 +33,9 @@ fn sample_launch_spec() -> WorkerLaunchSpec {
             loop_markers: None,
             stream_json_progress: false,
             prompt_summary: false,
+            soul_env: Vec::new(),
+            soul_notice: None,
+            soul_notice_colored: None,
             codex_model: None,
             model_selection: Some(crate::provider_catalog::ResolvedModelSelection {
                 provider: ModelProvider::Codex,

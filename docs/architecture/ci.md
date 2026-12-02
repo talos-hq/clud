@@ -1219,13 +1219,20 @@ redesign requires; everything else is CI plumbing.
 ## Self-hosted Linux x64 CI pool
 
 Static checks, Clippy, all six Linux-hosted build jobs (Linux x64 plus the five
-cross-target builds), the Linux x64 test suites, and all unproven Dylint matrix
-legs (`host`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, and `crates`)
-queue on the `self-hosted` and `clud-linux-x64` labels. GitHub assigns a
-matching Dell runner as capacity becomes available. Fork runs, fork PRs,
-`pull_request_target`, and release candidate calls use hosted runners. Unset
-`CLUD_LINUX_X64_BUILD_RUNNER` or set `CLUD_LINUX_X64_POOL_MODE=hosted` to use
-hosted runners.
+cross-target builds), the Linux x64 integration/harness test suites, and all
+unproven Dylint matrix legs (`host`, `x86_64-pc-windows-msvc`,
+`aarch64-apple-darwin`, and `crates`) queue on the `self-hosted` and
+`clud-linux-x64` labels. GitHub assigns a matching Dell runner as capacity
+becomes available. On the Dell pool, `Build linux-x64` runs the full unsharded
+Linux x64 unit suite inline (`run-unit-tests: true`, staging `bundle/` locally
+via `ci.bundle stage`) and skips `test-linux-x64-unit`, eliminating the bundle
+pack/upload and four-way shard download/unpack roundtrip over WAN. Outside
+`extended`/`full` mode (where integration and harness tests still consume the
+uploaded bundle), Dell `Build linux-x64` skips packing and uploading the bundle
+entirely. Fork runs, fork PRs, `pull_request_target`, and release candidate
+calls use hosted runners (where `test-linux-x64-unit` keeps its four parallel
+hosted shards). Unset `CLUD_LINUX_X64_BUILD_RUNNER` or set
+`CLUD_LINUX_X64_POOL_MODE=hosted` to use hosted runners.
 
 The native non-x64-Linux test jobs, tag publication, and CI control jobs use
 GitHub-hosted runners. Any Dylint pass already proven by an attestation uses a

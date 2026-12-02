@@ -68,6 +68,7 @@ fn clud_bool_flag(flag: &str) -> bool {
             | "--unsafe"
             | "--computer-use"
             | "--no-computer-use"
+            | "--no-soul"
             | "--allow-secrets"
     )
 }
@@ -196,7 +197,9 @@ pub fn run(args: &Args) -> i32 {
             && !is_help_or_version(&args.passthrough)
         {
             let cwd = std::env::current_dir().ok();
-            let mcp_plan = mcp::host_plan_for_launch(args, cwd.as_deref());
+            let active_soul =
+                crate::soul::resolve_for_host_launch(cwd.as_deref(), args.no_soul, true);
+            let mcp_plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
             if !mcp_plan.mcp_servers.is_empty() {
                 payload["mcp_servers"] = serde_json::Value::Object(mcp_plan.mcp_servers);
             }
@@ -274,6 +277,7 @@ fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
             if args.safe
                 || args.computer_use
                 || args.no_computer_use
+                || args.no_soul
                 || args.allow_secrets
                 || args.prompt.is_some()
                 || args.model.is_some()
@@ -378,6 +382,10 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     let skip_overlay =
         is_native_subcommand(&args.passthrough) || is_help_or_version(&args.passthrough);
     let mut passthrough = args.passthrough.clone();
+    let cwd = std::env::current_dir().ok();
+    let active_soul = (!skip_overlay)
+        .then(|| crate::soul::resolve_for_host_launch(cwd.as_deref(), args.no_soul, args.dry_run))
+        .flatten();
     let overlay = if skip_overlay {
         None
     } else {
@@ -386,10 +394,14 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
                 eprintln!("{notice}");
             }
         }
-        let cwd = std::env::current_dir().ok();
-        let plan = mcp::host_plan_for_launch(args, cwd.as_deref());
+        let plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
         mcp::materialize(&plan, &mut passthrough)?
     };
+    if let Some(ref soul) = active_soul {
+        if !args.dry_run {
+            soul.emit_launch_notice();
+        }
+    }
     let add_dir = overlay
         .as_ref()
         .map(|o| o.add_dir_path().to_string_lossy().into_owned());
@@ -405,7 +417,7 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
         add_dir.as_deref(),
         settings.as_deref(),
     );
-    let env = (!skip_overlay).then(foreground_env);
+    let env = (!skip_overlay).then(|| foreground_env_with_soul(active_soul.as_ref()));
     let interactive_tty = crate::session::terminals_are_interactive();
     let status = if uses_interactive_pty(args, interactive_tty) {
         launch_interactive_pty(args, argv, env)
@@ -469,6 +481,15 @@ fn launch_interactive_pty(
     drop(console_guard);
     crate::platform::runner_execution::end_console_input_iteration(console_input_guard);
     Ok(crate::runner::normalize_exit_code(exit_code))
+}
+
+fn foreground_env_with_soul(soul: Option<&crate::soul::ActiveSoulBundle>) -> Vec<(String, String)> {
+    let mut env = foreground_env();
+    env.retain(|(key, _)| !crate::soul::is_soul_strip_key(key));
+    if let Some(bundle) = soul {
+        env.extend(bundle.env_vars());
+    }
+    env
 }
 
 fn foreground_env() -> Vec<(String, String)> {

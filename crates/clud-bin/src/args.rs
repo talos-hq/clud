@@ -207,6 +207,10 @@ pub struct Args {
     #[arg(long = "no-land")]
     pub no_land: bool,
 
+    /// Skip soul (`SOUL.md` + extra skills) injection for this launch.
+    #[arg(long = "no-soul")]
+    pub no_soul: bool,
+
     /// Disable YOLO mode: do not inject the harness's permission-bypass flag.
     #[arg(long = "safe", conflicts_with = "unsafe_mode")]
     pub safe: bool,
@@ -1079,6 +1083,36 @@ pub struct VideoArgs {
 }
 
 #[derive(clap::Args, Debug, Clone)]
+pub struct SetSoulArgs {
+    /// Git repository URL, raw HTTP(S) SOUL.md URL, or local directory/file path.
+    /// When omitted with `--org <org>`, defaults to `https://github.com/<org>/.github`.
+    #[arg(conflicts_with_all = ["show", "clear", "refresh", "auto_org"])]
+    pub source: Option<String>,
+    /// Bind or target a git repo org/owner (e.g. `talos-hq`) so every repo
+    /// executed from that org automatically attaches this soul.
+    #[arg(long = "org", value_name = "ORG")]
+    pub org: Option<String>,
+    /// Optional git branch or tag to check out for a git soul repository.
+    #[arg(long = "ref", value_name = "REF")]
+    pub git_ref: Option<String>,
+    /// Show configured souls, current-repo org resolution, and cached skills.
+    #[arg(long = "show", conflicts_with_all = ["clear", "refresh", "auto_org"])]
+    pub show: bool,
+    /// Remove the configured default soul (or the `--org` binding when given).
+    #[arg(long = "clear", conflicts_with_all = ["refresh", "auto_org"])]
+    pub clear: bool,
+    /// Force an immediate cache refresh of configured remote soul(s).
+    #[arg(long = "refresh", conflicts_with = "auto_org")]
+    pub refresh: bool,
+    /// Opt in or out (`true`/`false`) of automatic GitHub `<org>/.github` soul discovery.
+    #[arg(long = "auto-org", value_name = "BOOL")]
+    pub auto_org: Option<bool>,
+    /// Emit machine-readable JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Debug, Clone)]
 pub struct WorkflowArgs {
     /// Path to the workflow script (`.js`).
     pub script: String,
@@ -1638,6 +1672,10 @@ pub enum Command {
     /// video-use skill as a plugin for this one Claude session only; ordinary
     /// `clud` sessions never see it.
     Video(Box<VideoArgs>),
+    /// Configure a remote or local `SOUL.md` (and optional extra `skills/`)
+    /// injected on launch, globally or auto-attached per git repo org (#3061).
+    #[command(name = "set-soul")]
+    SetSoul(Box<SetSoulArgs>),
     /// Install clud's bundled skills, agent types and workflows now, the same
     /// files a launch installs. `--home` targets another home directory; the
     /// real-harness tests (#1323) use it to populate an isolated config.
@@ -2293,6 +2331,7 @@ pub(crate) const TOP_LEVEL_SUBCOMMANDS: &[&str] = &[
     "do",
     "grind",
     "video",
+    "set-soul",
     "wasm",
     "workflow",
     "attach",
@@ -2841,6 +2880,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--allow-secrets",
     "--computer-use",
     "--no-computer-use",
+    "--no-soul",
     "--coauthor",
     "--dry-run",
     "--detach",

@@ -72,6 +72,7 @@ fn turn_process_config(
         key != BOARD_ID_ENV
             && key != BOARD_PARENT_ENV
             && key != super::board_client::BOARD_OWNER_ENV
+            && !crate::soul::is_soul_strip_key(key)
     });
     env.push((BOARD_ID_ENV.to_string(), session_id.to_string()));
     env.push((
@@ -225,6 +226,11 @@ pub(super) fn launch_claimed_turn_with_client_env(
         session_id,
         plan.unsafe_mode,
     );
+    if !plan.soul_env.is_empty() {
+        if let Some(ref mut env) = config.env {
+            env.extend(plan.soul_env);
+        }
+    }
     if backend == ApiSessionBackend::Antigravity {
         config.stderr_mode = StderrMode::Pipe;
     }
