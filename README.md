@@ -66,11 +66,13 @@ on native Linux/Windows/macOS runners — see
 curl -fsSL https://raw.githubusercontent.com/zackees/clud/main/install.sh | sh
 ```
 
-**Windows (PowerShell)**
+**Windows (PowerShell — 64-bit Windows 10 or newer)**
 
 ```powershell
 irm https://raw.githubusercontent.com/zackees/clud/main/install.ps1 | iex
 ```
+
+Windows requires **64-bit Windows 10 or newer** (Windows 10/11); Windows 7, 8, and 8.1 are not supported because the native binary imports Windows 8+/10+ APIs from Rust's standard library (including `GetSystemTimePreciseAsFileTime`) and relies on ConPTY.
 
 Both scripts install [`uv`](https://docs.astral.sh/uv) if needed, then `uv tool install clud`, and put `clud` on PATH for new shells. Pin a version with `CLUD_VERSION=2.0.14 curl ... | sh` (POSIX) or `$env:CLUD_VERSION = '2.0.14'; irm ... | iex` (PowerShell). Re-run to upgrade.
 

@@ -212,6 +212,35 @@ def _installer_entries(installer: dict[str, str]) -> tuple[str, str, str]:
     return row, option, instruction
 
 
+def _platform_help(downloads: list[dict[str, str]], installer: dict[str, str] | None) -> str:
+    """Platform compatibility notes shown in the download launch card."""
+    notes: list[str] = []
+    if any(row["os"] == "windows" for row in downloads):
+        notes.append(
+            "<p><strong>Windows requirements:</strong> both <code>clud.exe</code> and "
+            "<code>clud-setup.exe</code> require <strong>64-bit Windows 10 or newer</strong> "
+            "(Windows 10/11). Windows 7, 8, and 8.1 are not supported and will fail to start "
+            "with a missing <code>kernel32.dll</code> entry point (such as "
+            "<code>GetSystemTimePreciseAsFileTime</code>).</p>"
+        )
+    if installer:
+        notes.append(
+            "<p>The macOS disk image is notarized and stapled, so Install clud opens "
+            "without a warning, even offline. If macOS still blocks it, open System "
+            "Settings &gt; Privacy &amp; Security, choose Open Anyway, then confirm Open. "
+            '<a href="https://support.apple.com/en-us/102445">Apple instructions</a>.</p>'
+        )
+    elif any(row["os"] == "darwin" for row in downloads):
+        notes.append(
+            "<p>If macOS blocks the downloaded executable, try the terminal command first. "
+            "If you trust the download, open System Settings &gt; Privacy &amp; Security, "
+            "choose Open Anyway, then confirm Open. "
+            '<a href="https://support.apple.com/en-us/102445">Apple instructions</a>. '
+            "This page does not promise Finder double-click launch.</p>"
+        )
+    return "\n".join(notes)
+
+
 def render_page(catalog: dict, installer: dict[str, str] | None = None) -> str:
     latest = html.escape(catalog["channels"]["latest-stable"])
     downloads = select_native_downloads(catalog)
@@ -248,7 +277,7 @@ def render_page(catalog: dict, installer: dict[str, str] | None = None) -> str:
         if row["os"] == "windows":
             command = f'& "$HOME\\Downloads\\{normal_name}" --installer'
             instructions.append(
-                f"<li>{html.escape(platform)}: open PowerShell and run "
+                f"<li>{html.escape(platform)} (Windows 10+): open PowerShell and run "
                 f"<code>{html.escape(command)}</code>.</li>"
             )
         else:
@@ -270,22 +299,7 @@ def render_page(catalog: dict, installer: dict[str, str] | None = None) -> str:
     else:
         download_section = "<p>No native downloads are available for this stable release.</p>"
         launch_section = ""
-    mac_help = ""
-    if installer:
-        mac_help = (
-            "<p>The macOS disk image is notarized and stapled, so Install clud opens "
-            "without a warning, even offline. If macOS still blocks it, open System "
-            "Settings &gt; Privacy &amp; Security, choose Open Anyway, then confirm Open. "
-            '<a href="https://support.apple.com/en-us/102445">Apple instructions</a>.</p>'
-        )
-    elif any(row["os"] == "darwin" for row in downloads):
-        mac_help = (
-            "<p>If macOS blocks the downloaded executable, try the terminal command first. "
-            "If you trust the download, open System Settings &gt; Privacy &amp; Security, "
-            "choose Open Anyway, then confirm Open. "
-            '<a href="https://support.apple.com/en-us/102445">Apple instructions</a>. '
-            "This page does not promise Finder double-click launch.</p>"
-        )
+    platform_help = _platform_help(downloads, installer)
     one_liner = html.escape(ONE_LINER)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -314,11 +328,12 @@ install</h2>
 release's <code>SHA256SUMS</code>, and installs it to <code>~/.local/bin</code>
 (override with <code>CLUD_INSTALL_DIR</code>). Add <code>sh -s -- --dry-run</code> to see
 what it would do, or <code>--version &lt;tag&gt;</code> to pin a release. Then run
-<code>clud setup</code>. Windows: use the <code>.exe</code> download above.</p>
+<code>clud setup</code>. Windows (64-bit Windows 10 or newer): use the <code>.exe</code>
+download above.</p>
 </section>
 <section class="card" aria-labelledby="run-title"><h2 id="run-title">Run the download</h2>
 {launch_section}
-{mac_help}
+{platform_help}
 <p class="muted">Setup links save the same binary as <code>clud-setup</code>
 (<code>clud-setup.exe</code> on Windows); run that file to open the installer directly.
 Run the normal downloaded program with <code>--installer</code> to choose a release,

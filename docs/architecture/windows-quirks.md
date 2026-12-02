@@ -25,6 +25,27 @@ carve-out was removed along with the `whisper-rs` dependency entirely —
 voice transcription is stubbed on every platform now; see
 `crates/clud-bin/src/voice/README.md`.)
 
+## Minimum supported Windows version (#3027)
+
+Both `clud.exe` and `clud-setup.exe` (identical multicall binary) require
+**64-bit Windows 10 or newer** (Windows 10/11). Windows 7, 8, and 8.1 are
+outside the support floor:
+
+- `rust-toolchain.toml` builds `x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`
+  with a modern Rust toolchain whose `std` targets Windows 10+ minimum.
+- PE import audit of `clud-2.8.77-x86_64-pc-windows-msvc.exe` confirms hard
+  loader imports from Rust `std` that are absent on Windows 7:
+  - `kernel32.dll`: `GetSystemTimePreciseAsFileTime` (Windows 8+; `std::time::SystemTime`)
+  - `api-ms-win-core-synch-l1-2-0.dll`: `WaitOnAddress`, `WakeByAddressAll`,
+    `WakeByAddressSingle` (Windows 8+; `std::sync` futex)
+  - `bcryptprimitives.dll`: `ProcessPrng` (Windows 10+; `std::sys::random`)
+  - `api-ms-win-crt-*-l1-1-0.dll`: Universal CRT (inbox on Windows 10+)
+- Interactive PTY support additionally requires Windows ConPTY (Windows 10 1809+).
+
+The download page (`installer/site.py` + `installer/download.js`) publishes this
+floor in static HTML and warns pre-Windows 10 visitors before they download or
+launch `clud-setup.exe`.
+
 ## Git Bash / mintty
 
 Git Bash's mintty terminal is not a Windows console: without `winpty` a

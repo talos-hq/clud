@@ -154,6 +154,41 @@ DETECTION_TABLE = [
         True,
     ),
     (
+        "windows-7-x64-unsupported",
+        {
+            "platform": "Win32",
+            "userAgent": (
+                "Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"
+            ),
+        },
+        "windows",
+        "x86_64",
+        False,
+    ),
+    (
+        "windows-8-1-x64-unsupported",
+        {
+            "platform": "Win32",
+            "userAgent": (
+                "Mozilla/5.0 (Windows NT 6.3; Win64; x64; rv:115.0) Gecko/20100101 Firefox/115.0"
+            ),
+        },
+        "windows",
+        "x86_64",
+        False,
+    ),
+    (
+        "windows-vista-unsupported",
+        {
+            "platform": "Win32",
+            "userAgent": "Mozilla/5.0 (Windows NT 6.0; WOW64) AppleWebKit/537.36",
+        },
+        "windows",
+        "x86_64",
+        False,
+    ),
+    (
         "android-phone-has-no-binary",
         {
             "platform": "Linux armv8l",
@@ -1100,3 +1135,46 @@ def test_page_offers_the_disk_image_as_the_macos_download() -> None:
     assert "notarized and stapled" in page
     assert "does not promise Finder double-click" not in page
     assert site.root_page(assets_catalog(), installer) == page
+
+
+@pytest.mark.parametrize(
+    ("ua", "expected_os"),
+    [
+        (
+            "Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 Chrome/109.0.0.0",
+            "Windows 7",
+        ),
+        (
+            "Mozilla/5.0 (Windows NT 6.2; Win64; x64) AppleWebKit/537.36",
+            "Windows 8",
+        ),
+        (
+            "Mozilla/5.0 (Windows NT 6.3; Win64; x64; rv:115.0) Gecko/20100101 Firefox/115.0",
+            "Windows 8.1",
+        ),
+        (
+            "Mozilla/5.0 (Windows NT 5.1) AppleWebKit/537.36",
+            "Windows XP",
+        ),
+    ],
+)
+def test_legacy_windows_gets_compatibility_warning_and_no_recommendation(ua, expected_os) -> None:
+    """#3027: pre-Windows 10 visitors see actionable guidance before downloading setup."""
+    facts = {"platform": "Win32", "userAgent": ua}
+    got = run_node(FAKE_DOM, json.dumps(page_rows()), json.dumps(facts))
+    assert got["before"]["href"] is None
+    assert got["before"]["override"] is None
+    status = got["before"]["status"]
+    assert expected_os in status
+    assert "unsupported" in status.lower()
+    assert "Windows 10 or newer" in status
+    assert "clud-setup.exe" in status
+
+
+def test_download_page_publishes_windows_10_support_floor_and_entry_point_guidance() -> None:
+    """#3027: static HTML discloses the Windows 10+ floor even without JavaScript."""
+    page = render_page(assets_catalog())
+    assert "64-bit Windows 10 or newer" in page
+    assert "clud-setup.exe" in page
+    assert "Windows 7, 8, and 8.1 are not supported" in page
+    assert "GetSystemTimePreciseAsFileTime" in page
