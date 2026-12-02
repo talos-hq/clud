@@ -136,6 +136,11 @@ pub struct LaunchPlan {
     /// receives one uses it rather than re-deriving a second copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<crate::route_plan::ResolvedRoute>,
+    /// Session-scoped Antigravity `--add-dir` overlay parameters (#3052),
+    /// carried on the plan so daemon workers materialize the same MCP/hooks/
+    /// soul/video overlay as direct foreground launches and hold its lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_overlay: Option<crate::antigravity_cli::AntigravityOverlaySpec>,
 }
 
 impl LaunchPlan {
@@ -196,6 +201,7 @@ mod tests {
             pinned_from_previous_selection: false,
             coauthor: crate::attribution::Coauthor::default(),
             route: None,
+            antigravity_overlay: None,
         }
     }
 

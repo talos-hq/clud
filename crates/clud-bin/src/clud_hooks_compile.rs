@@ -157,6 +157,7 @@ pub const GUARDED_TOOLS: &[&str] = &[
     "NotebookEdit",
     "exec_command",
     "shell_command",
+    "run_command",
     "apply_patch",
     "spawn_agent",
 ];

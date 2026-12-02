@@ -57,6 +57,7 @@ fn sample_launch_spec() -> WorkerLaunchSpec {
             pinned_from_previous_selection: false,
             coauthor: crate::attribution::Coauthor::default(),
             route: None,
+            antigravity_overlay: None,
         },
         kind: SessionKind::Subprocess,
         name: Some("sample".to_string()),

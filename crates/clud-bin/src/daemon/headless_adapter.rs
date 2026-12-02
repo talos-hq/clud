@@ -380,6 +380,7 @@ mod tests {
                     }),
                 )),
                 clud_exe: None,
+                ..Default::default()
             });
         let overlay = crate::antigravity_cli::mcp::materialize_for_daemon_turn(&mcp_plan)
             .unwrap()

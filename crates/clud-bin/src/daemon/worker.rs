@@ -133,10 +133,10 @@ pub(super) fn run_worker(
         }
     }
 
-    // The worker, rather than the daemon client, owns the bridge and board
-    // lease lifetimes. Keep both values in the worker scope until exit so
-    // `BridgeHandle` closes and `WorkerBoardPresence` releases on every path.
-    let (board_presence, _launch_runtime, runtime) =
+    // The worker, rather than the daemon client, owns the bridge, board lease,
+    // and Antigravity overlay lifetimes. Keep all three values in the worker
+    // scope until exit so resources clean up on every return path.
+    let (board_presence, _launch_runtime, _antigravity_overlay, runtime) =
         match start_worker_session_with_board(state_dir, session_id, &spec, &shared) {
             Ok(started) => started,
             Err(message) => {
@@ -263,12 +263,19 @@ pub(super) fn run_worker(
     0
 }
 
+type StartedWorkerSession = (
+    WorkerBoardPresence,
+    ForegroundRuntime,
+    Option<crate::antigravity_cli::mcp::AntigravityOverlay>,
+    SessionRuntime,
+);
+
 fn start_worker_session_with_board(
     state_dir: &Path,
     session_id: &str,
     spec: &WorkerLaunchSpec,
     shared: &Arc<WorkerShared>,
-) -> Result<(WorkerBoardPresence, ForegroundRuntime, SessionRuntime), String> {
+) -> Result<StartedWorkerSession, String> {
     let board_identity = resolve_worker_board_identity(session_id, &spec.client_env);
     let board_presence = WorkerBoardPresence::start(
         state_dir,
@@ -284,17 +291,32 @@ fn start_worker_session_with_board(
         &board_identity,
     )
     .map_err(|err| format!("[clud] failed to start cross-route runtime: {err}"))?;
+    let (antigravity_overlay, command) =
+        if spec.plan.backend == crate::backend::Backend::Antigravity {
+            crate::antigravity_cli::materialize_worker_overlay(&spec.plan)
+                .map_err(|err| format!("[clud] failed to prepare Antigravity overlay: {err}"))?
+        } else {
+            (None, spec.plan.command.clone())
+        };
     let runtime = match spec.kind {
-        SessionKind::Subprocess => {
-            start_subprocess_session(spec, shared, launch_runtime.env().to_vec(), board_lease)
-                .map_err(|err| format!("[clud] failed to start subprocess session: {err}"))?
-        }
-        SessionKind::Pty => {
-            start_pty_session(spec, shared, launch_runtime.env().to_vec(), board_lease)
-                .map_err(|err| format!("[clud] failed to start PTY session: {err}"))?
-        }
+        SessionKind::Subprocess => start_subprocess_session(
+            spec,
+            command,
+            shared,
+            launch_runtime.env().to_vec(),
+            board_lease,
+        )
+        .map_err(|err| format!("[clud] failed to start subprocess session: {err}"))?,
+        SessionKind::Pty => start_pty_session(
+            spec,
+            command,
+            shared,
+            launch_runtime.env().to_vec(),
+            board_lease,
+        )
+        .map_err(|err| format!("[clud] failed to start PTY session: {err}"))?,
     };
-    Ok((board_presence, launch_runtime, runtime))
+    Ok((board_presence, launch_runtime, antigravity_overlay, runtime))
 }
 
 fn start_worker_runtime(
@@ -550,12 +572,13 @@ fn run_repeat_once(
 
 fn start_subprocess_session(
     spec: &WorkerLaunchSpec,
+    command: Vec<String>,
     shared: &Arc<WorkerShared>,
     env: Vec<(String, String)>,
     board_lease: WorkerBoardLeaseHandle,
 ) -> io::Result<SessionRuntime> {
     let process = Arc::new(NativeProcess::new(ProcessConfig {
-        command: subprocess::command_spec_for_subprocess(spec.plan.command.clone()),
+        command: subprocess::command_spec_for_subprocess(command),
         cwd: spec.plan.cwd.as_ref().map(PathBuf::from),
         env: Some(env),
         capture: true,
@@ -638,13 +661,14 @@ fn start_subprocess_session(
 
 fn start_pty_session(
     spec: &WorkerLaunchSpec,
+    command: Vec<String>,
     shared: &Arc<WorkerShared>,
     env: Vec<(String, String)>,
     board_lease: WorkerBoardLeaseHandle,
 ) -> io::Result<SessionRuntime> {
     let process = Arc::new(
         NativePtyProcess::new(
-            spec.plan.command.clone(),
+            command,
             spec.plan.cwd.clone(),
             Some(env),
             spec.rows,

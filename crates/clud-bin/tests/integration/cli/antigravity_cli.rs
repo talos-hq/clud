@@ -294,3 +294,150 @@ fn clud_doctor_reports_antigravity_and_antigravity_doctor_keeps_working() {
         "unexpected agy doctor output:\n{agy_doc}"
     );
 }
+
+#[test]
+fn phase4_dry_run_covers_transcript_unsafe_do_and_loop() {
+    let fx = fixture(true);
+    let transcript = fx.root.join("agy-session.log");
+    let transcript_str = transcript.to_string_lossy().into_owned();
+
+    // --transcript + --unsafe + -p --dry-run
+    let (exit, out) = run(
+        &fx,
+        &[
+            "--antigravity",
+            "--unsafe",
+            "--transcript",
+            &transcript_str,
+            "-p",
+            "hello",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert_eq!(exit, 0, "{out}");
+    let json: Value = serde_json::from_str(&out).expect("valid dry-run JSON");
+    assert_eq!(json["backend"], "agy");
+    assert_eq!(json["unsafe_mode"], true);
+    assert_eq!(json["transcript"], transcript_str);
+
+    // `clud --antigravity do`
+    let (exit, out) = run(
+        &fx,
+        &["--antigravity", "--dry-run", "do", "implement phase 4"],
+        None,
+    );
+    assert_eq!(exit, 0, "{out}");
+    let json: Value = serde_json::from_str(&out).expect("do dry-run JSON");
+    assert_eq!(json["effective_harness"], "agy");
+    let cmd: Vec<&str> = json["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        cmd.windows(2)
+            .any(|w| w[0] == "--prompt-interactive" && w[1].contains("/goal")),
+        "do should seed --prompt-interactive /goal: {cmd:?}"
+    );
+
+    // `clud --harness agy loop`
+    let (exit, out) = run(
+        &fx,
+        &[
+            "--harness",
+            "agy",
+            "--dry-run",
+            "loop",
+            "--loop-count",
+            "2",
+            "smoke test",
+        ],
+        None,
+    );
+    assert_eq!(exit, 0, "{out}");
+    let json: Value = serde_json::from_str(&out).expect("loop dry-run JSON");
+    assert_eq!(json["effective_harness"], "agy");
+    assert_eq!(json["iterations"], 2);
+    assert!(json["loop_markers"].is_object(), "{json}");
+}
+
+#[test]
+fn phase4_dry_run_covers_grind_fix_and_video() {
+    let fx = fixture(true);
+
+    // `clud --agy grind`
+    let (exit, out) = run(
+        &fx,
+        &[
+            "--agy",
+            "--dry-run",
+            "grind",
+            "https://github.com/talos-hq/clud/issues",
+        ],
+        None,
+    );
+    assert_eq!(exit, 0, "{out}");
+    let json: Value = serde_json::from_str(&out).expect("grind dry-run JSON");
+    assert_eq!(json["effective_harness"], "agy");
+    assert_eq!(json["iterations"], 1);
+    assert!(json["loop_markers"].is_null(), "{json}");
+    let cmd: Vec<&str> = json["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        cmd.windows(2).any(|w| {
+            w == [
+                "--prompt-interactive",
+                "/grind https://github.com/talos-hq/clud/issues",
+            ]
+        }),
+        "grind should seed --prompt-interactive /grind: {cmd:?}"
+    );
+
+    // `clud --antigravity fix`
+    let (exit, out) = run(&fx, &["--antigravity", "--dry-run", "fix"], None);
+    assert_eq!(exit, 0, "{out}");
+    let json: Value = serde_json::from_str(&out).expect("fix dry-run JSON");
+    assert_eq!(json["effective_harness"], "agy");
+    assert_eq!(json["launch_mode"], "subprocess");
+
+    // `clud --agy video`
+    let (exit, out) = run(&fx, &["--agy", "--dry-run", "video"], None);
+    assert_eq!(exit, 0, "{out}");
+    let json: Value = serde_json::from_str(&out).expect("video dry-run JSON");
+    assert_eq!(json["effective_harness"], "agy");
+    let cmd: Vec<&str> = json["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        cmd.windows(2)
+            .any(|w| w[0] == "--prompt-interactive" && w[1].contains("/video-use")),
+        "video should seed --prompt-interactive /video-use: {cmd:?}"
+    );
+}
+
+#[test]
+fn saved_antigravity_default_harness_allows_daemon_session_commands() {
+    let fx = fixture(true);
+    let clud_dir = fx.home.join(".clud");
+    fs::create_dir_all(&clud_dir).unwrap();
+    fs::write(
+        clud_dir.join("settings.json"),
+        r#"{"harness":"antigravity"}"#,
+    )
+    .unwrap();
+    let state_dir = fx.state_dir.to_string_lossy().into_owned();
+    let (exit, out) = run(&fx, &["--daemon-state-dir", &state_dir, "list"], None);
+    assert_eq!(
+        exit, 0,
+        "clud list must succeed when global harness is antigravity:\n{out}"
+    );
+}

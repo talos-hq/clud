@@ -729,3 +729,56 @@ fn daemon_dry_run_does_not_create_state_directory() {
         assert!(!missing.exists(), "dry-run created state for {command}");
     }
 }
+
+#[test]
+fn antigravity_centralized_session_kind_and_repeat_command() {
+    let interactive_detach = parse_args(&["clud", "--antigravity", "--detach"]);
+    assert!(experimental_enabled(&interactive_detach));
+    let mut plan = crate::command::build_launch_plan(
+        &interactive_detach,
+        crate::backend::Backend::Antigravity,
+        "agy",
+    );
+    plan.launch_mode = LaunchMode::Subprocess;
+    assert!(matches!(
+        select_session_kind_for_plan(&interactive_detach, &plan, false),
+        SessionKind::Pty
+    ));
+
+    let headless_detach = parse_args(&["clud", "--agy", "--detach", "-p", "check"]);
+    assert!(experimental_enabled(&headless_detach));
+    let headless_plan = crate::command::build_launch_plan(
+        &headless_detach,
+        crate::backend::Backend::Antigravity,
+        "agy",
+    );
+    assert!(matches!(
+        select_session_kind_for_plan(&headless_detach, &headless_plan, false),
+        SessionKind::Subprocess
+    ));
+
+    let repeat_args = parse_args(&[
+        "clud",
+        "--antigravity",
+        "loop",
+        "--repeat",
+        "5m",
+        "check status",
+    ]);
+    assert!(experimental_enabled(&repeat_args));
+    let repeat_plan = crate::command::build_launch_plan(
+        &repeat_args,
+        crate::backend::Backend::Antigravity,
+        "agy",
+    );
+    let repeat_cmd = build_repeat_once_command(&repeat_args, &repeat_plan).unwrap();
+    assert!(
+        repeat_cmd.iter().any(|arg| arg == "--antigravity"),
+        "{repeat_cmd:?}"
+    );
+    assert!(
+        !repeat_cmd.iter().any(|arg| arg == "--claude"),
+        "antigravity repeat must not inject --claude: {repeat_cmd:?}"
+    );
+    assert!(repeat_cmd.iter().any(|arg| arg == "loop"), "{repeat_cmd:?}");
+}

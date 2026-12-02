@@ -17,7 +17,7 @@ fn meta_do_requires_grind_capabilities_but_single_do_does_not() {
         args.do_meta = true;
         assert!(grind_launch_error(&args, target)
             .unwrap()
-            .contains("requires the Claude harness"));
+            .contains("requires the Claude or Antigravity harness"));
         args.do_meta = false;
     }
     args.do_meta = true;
@@ -81,7 +81,7 @@ fn grind_reconcile_exemption_does_not_open_the_interactive_launch() {
     assert_eq!(
         grind_launch_error(&args, deepseek_harness_target()),
         Some(
-            "`clud grind` requires the Claude harness, whose Workflow tool and `/loop` the `/grind` skill drives; use `--harness claude`"
+            "`clud grind` requires the Claude or Antigravity harness; use `--harness claude` or `--harness agy`"
         )
     );
 }

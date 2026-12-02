@@ -75,25 +75,31 @@ print a credential. Ask the user before reusing a key held by another program.";
 
 /// Pure inputs to [`build_plan`], separated from host discovery so unit tests
 /// stay deterministic.
+#[derive(Default)]
 pub(crate) struct McpPlanInput<'a> {
     pub is_interactive: bool,
     pub safe: bool,
+    pub unsafe_mode: bool,
+    pub hooks_enabled: bool,
     pub computer_use: bool,
     pub no_computer_use: bool,
     pub allow_secrets: bool,
     pub cwd: Option<&'a Path>,
     pub clud_bridge: Option<(&'a Path, Value)>,
     pub clud_exe: Option<&'a Path>,
+    pub video_checkout: Option<&'a Path>,
 }
 
-/// Resolved MCP servers, rules, skills, and safe-mode permission allow rules
-/// for one Antigravity launch.
+/// Resolved MCP servers, rules, hooks, skills, and safe-mode permission allow
+/// rules for one Antigravity launch.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct AntigravityMcpPlan {
     pub mcp_servers: Map<String, Value>,
     pub rules_markdown: String,
+    pub hooks: Option<Value>,
     pub skills: Vec<&'static str>,
     pub soul_skills: Vec<crate::soul::SoulSkill>,
+    pub video_checkout: Option<PathBuf>,
     pub allow_permission_rules: Vec<String>,
 }
 
@@ -101,8 +107,10 @@ impl AntigravityMcpPlan {
     pub(crate) fn is_empty(&self) -> bool {
         self.mcp_servers.is_empty()
             && self.rules_markdown.is_empty()
+            && self.hooks.is_none()
             && self.skills.is_empty()
             && self.soul_skills.is_empty()
+            && self.video_checkout.is_none()
             && self.allow_permission_rules.is_empty()
     }
 
@@ -184,30 +192,56 @@ pub(crate) fn build_plan(input: &McpPlanInput<'_>) -> AntigravityMcpPlan {
         }
     }
 
+    if input.hooks_enabled {
+        plan.hooks = Some(super::hooks::build_hooks_document(input.unsafe_mode));
+    }
+
+    if let Some(checkout) = input.video_checkout {
+        plan.video_checkout = Some(checkout.to_path_buf());
+    }
+
     plan
 }
 
-/// Build the MCP plan for a foreground `clud --antigravity` launch on this host.
-/// Returns an empty plan under `cfg!(test)` to match `mcp_config::bridge_host`
-/// and `command::builder::computer_use_exe`.
+/// Build the MCP/hook/skill plan for a foreground `clud --antigravity` launch
+/// on this host. Returns an empty plan under `cfg!(test)` to match
+/// `mcp_config::bridge_host` and `command::builder::computer_use_exe`.
 pub(crate) fn host_plan_for_launch(
     args: &Args,
     cwd: Option<&Path>,
     soul: Option<&crate::soul::ActiveSoulBundle>,
 ) -> AntigravityMcpPlan {
+    let spec = super::AntigravityOverlaySpec::from_args(args);
+    host_plan_for_overlay_spec(&spec, cwd, soul)
+}
+
+/// Build the MCP/hook/skill plan from a serializable [`super::AntigravityOverlaySpec`],
+/// shared by foreground direct launches and daemon-managed workers.
+pub(crate) fn host_plan_for_overlay_spec(
+    spec: &super::AntigravityOverlaySpec,
+    cwd: Option<&Path>,
+    soul: Option<&crate::soul::ActiveSoulBundle>,
+) -> AntigravityMcpPlan {
     let bridge = mcp_config::bridge_server();
     let exe = host_clud_exe();
+    let video_checkout = (spec.video_session && !cfg!(test))
+        .then(|| crate::home::user_home().map(|home| crate::video::checkout_dir(&home)))
+        .flatten()
+        .filter(|path| path.is_dir());
     let mut plan = build_plan(&McpPlanInput {
-        is_interactive: args.prompt.is_none(),
-        safe: args.safe,
-        computer_use: args.computer_use,
-        no_computer_use: args.no_computer_use,
-        allow_secrets: args.allow_secrets,
+        is_interactive: spec.is_interactive,
+        safe: spec.safe,
+        unsafe_mode: spec.unsafe_mode,
+        hooks_enabled: exe.is_some(),
+        computer_use: spec.computer_use,
+        no_computer_use: spec.no_computer_use,
+        allow_secrets: spec.allow_secrets,
         cwd,
         clud_bridge: bridge
             .as_ref()
             .map(|(dir, server)| (dir.as_path(), server.clone())),
         clud_exe: exe.as_deref(),
+        video_checkout: video_checkout.as_deref(),
     });
     if let Some(bundle) = soul {
         plan.apply_soul(bundle);
@@ -226,6 +260,8 @@ pub(crate) fn host_plan_for_daemon_turn(
     let mut plan = build_plan(&McpPlanInput {
         is_interactive: false,
         safe,
+        unsafe_mode: false,
+        hooks_enabled: !cfg!(test),
         computer_use: false,
         no_computer_use: true,
         allow_secrets: false,
@@ -234,6 +270,7 @@ pub(crate) fn host_plan_for_daemon_turn(
             .as_ref()
             .map(|(dir, server)| (dir.as_path(), server.clone())),
         clud_exe: None,
+        video_checkout: None,
     });
     if let Some(bundle) = soul {
         plan.apply_soul(bundle);
@@ -302,8 +339,28 @@ fn materialize_with_home(
         .map_err(|err| format!("failed to write Antigravity rules: {err}"))?;
     }
 
+    if let Some(hooks) = &plan.hooks {
+        let bytes = serde_json::to_vec_pretty(hooks)
+            .map_err(|err| format!("failed to serialize Antigravity hooks config: {err}"))?;
+        crate::fs_private::write_private_atomic(&agents_dir.join("hooks.json"), &bytes)
+            .map_err(|err| format!("failed to write Antigravity hooks config: {err}"))?;
+    }
+
     crate::skills::install_selected_under(&agents_dir, &plan.skills)
         .map_err(|err| format!("failed to install Antigravity skills: {err}"))?;
+
+    if let Some(checkout) = &plan.video_checkout {
+        let skills_root = agents_dir.join("skills"); // skill-source-lint: allow (session-scoped Antigravity temp overlay, never global ~/.claude/skills)
+        std::fs::create_dir_all(&skills_root)
+            .map_err(|err| format!("failed to prepare Antigravity video skill dir: {err}"))?;
+        let dest = skills_root.join(crate::video::SKILL_NAME);
+        if crate::platform::video::link_dir(checkout, &dest).is_err() {
+            let mut total_bytes = 0_u64;
+            let mut total_files = 0_usize;
+            crate::soul::copy_regular_tree(checkout, &dest, 0, &mut total_bytes, &mut total_files)
+                .map_err(|err| format!("failed to materialize video-use skill: {err}"))?;
+        }
+    }
 
     if !plan.soul_skills.is_empty() {
         let skills_root = agents_dir.join("skills"); // skill-source-lint: allow (session-scoped Antigravity temp overlay, never global ~/.claude/skills)
@@ -536,6 +593,7 @@ mod tests {
             cwd: Some(cwd),
             clud_bridge: Some((exe_dir.path(), fake_bridge())),
             clud_exe: Some(&exe),
+            ..Default::default()
         });
 
         let clud = &plan.mcp_servers["clud"];
@@ -574,6 +632,7 @@ mod tests {
             cwd: None,
             clud_bridge: None,
             clud_exe: Some(exe),
+            ..Default::default()
         });
 
         assert_eq!(
@@ -595,6 +654,7 @@ mod tests {
             cwd: None,
             clud_bridge: Some((Path::new("/opt"), fake_bridge())),
             clud_exe: Some(exe),
+            ..Default::default()
         });
         assert!(disabled.mcp_servers.contains_key("clud"));
         assert!(!disabled.mcp_servers.contains_key("cua"));
@@ -609,6 +669,7 @@ mod tests {
             cwd: None,
             clud_bridge: Some((Path::new("/opt"), fake_bridge())),
             clud_exe: Some(exe),
+            ..Default::default()
         });
         assert!(headless_default.mcp_servers.contains_key("clud"));
         assert!(!headless_default.mcp_servers.contains_key("cua"));
@@ -622,6 +683,7 @@ mod tests {
             cwd: None,
             clud_bridge: Some((Path::new("/opt"), fake_bridge())),
             clud_exe: Some(exe),
+            ..Default::default()
         });
         assert!(headless_forced.mcp_servers.contains_key("cua"));
     }
@@ -638,6 +700,7 @@ mod tests {
             cwd: None,
             clud_bridge: None,
             clud_exe: Some(exe),
+            ..Default::default()
         });
         assert_eq!(plan.mcp_servers["lokr"]["command"], "/opt/clud");
         assert_eq!(plan.mcp_servers["lokr"]["args"], json!(["secrets-mcp"]));
@@ -661,12 +724,14 @@ mod tests {
         let plan = build_plan(&McpPlanInput {
             is_interactive: true,
             safe: true,
+            hooks_enabled: true,
             computer_use: false,
             no_computer_use: false,
             allow_secrets: true,
             cwd: Some(Path::new("/work")),
             clud_bridge: Some((Path::new("/opt"), fake_bridge())),
             clud_exe: Some(Path::new("/opt/clud")),
+            ..Default::default()
         });
 
         let mut passthrough = vec!["--mode".to_string(), "plan".to_string()];
@@ -724,6 +789,7 @@ mod tests {
             cwd: None,
             clud_bridge: None,
             clud_exe: Some(Path::new("/opt/clud")),
+            ..Default::default()
         });
         let mut passthrough = vec![
             "--settings".to_string(),
@@ -838,6 +904,7 @@ mod tests {
             cwd: None,
             clud_bridge: None,
             clud_exe: Some(Path::new("/opt/clud")),
+            ..Default::default()
         });
         plan.apply_soul(&bundle);
 
@@ -859,5 +926,48 @@ mod tests {
             !entries.iter().any(|name| name == "Clud-Computer-Use"),
             "{entries:?}"
         );
+    }
+
+    #[test]
+    fn materialize_writes_hooks_json_and_video_skill_in_session_overlay() {
+        let video_src = TemporaryDirectory::new().unwrap();
+        std::fs::write(
+            video_src.path().join("SKILL.md"),
+            "---\nname: video-use\ndescription: edit videos\n---\n# video-use\n",
+        )
+        .unwrap();
+
+        let plan = build_plan(&McpPlanInput {
+            is_interactive: true,
+            safe: false,
+            unsafe_mode: false,
+            hooks_enabled: true,
+            video_checkout: Some(video_src.path()),
+            ..Default::default()
+        });
+        let mut passthrough = Vec::new();
+        let overlay = materialize_with_home(&plan, &mut passthrough, None)
+            .unwrap()
+            .expect("overlay");
+        let root = overlay.add_dir_path().to_path_buf();
+
+        let hooks_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".agents/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(hooks_json["clud-cmd-scan"]["PreToolUse"].is_array());
+        assert!(hooks_json["clud-cmd-scan"]["PostToolUse"].is_array());
+        assert!(hooks_json["clud-cmd-scan"]["PreInvocation"].is_array());
+        assert!(hooks_json["clud-cmd-scan"]["Stop"].is_array());
+
+        let video_skill = root
+            .join(".agents")
+            .join("skills") // skill-source-lint: allow (unit test assertion on temp overlay)
+            .join("video-use")
+            .join("SKILL.md");
+        assert!(video_skill.is_file());
+
+        drop(overlay);
+        assert!(!root.exists());
     }
 }

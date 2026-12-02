@@ -399,3 +399,44 @@ fn frontend_source_none_when_nothing_declared() {
         "a broken file is reported and treated as absent, never fatal"
     );
 }
+
+#[test]
+fn frontend_source_parses_antigravity_agents_hooks_json_and_respects_enabled_false() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    write_settings(
+        tmp.path(),
+        &[".agents", "hooks.json"],
+        r#"{
+          "active-guard": {
+            "PreToolUse": [
+              {
+                "matcher": "run_command",
+                "hooks": [{ "type": "command", "command": "./check.sh", "timeout": 15 }]
+              }
+            ],
+            "Stop": [
+              { "type": "command", "command": "./on-stop.sh" }
+            ]
+          },
+          "disabled-guard": {
+            "enabled": false,
+            "PreToolUse": [
+              {
+                "matcher": "*",
+                "hooks": [{ "type": "command", "command": "./disabled.sh" }]
+              }
+            ]
+          }
+        }"#,
+    );
+
+    let hooks = from_frontend_settings(tmp.path()).expect("declares antigravity hooks");
+    let pre = hooks.for_event("PreToolUse");
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0].matcher.as_deref(), Some("run_command"));
+    assert_eq!(pre[0].command, "./check.sh");
+    assert_eq!(pre[0].timeout_secs, 15);
+    let stop = hooks.for_event("Stop");
+    assert_eq!(stop.len(), 1);
+    assert_eq!(stop[0].command, "./on-stop.sh");
+}

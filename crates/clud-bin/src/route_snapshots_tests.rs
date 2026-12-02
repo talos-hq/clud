@@ -86,6 +86,7 @@ fn plan(provider: ModelProvider, harness: Backend) -> LaunchPlan {
         pinned_from_previous_selection: false,
         coauthor: crate::attribution::Coauthor::default(),
         route: None,
+        antigravity_overlay: None,
     }
 }
 
