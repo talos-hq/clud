@@ -14,6 +14,7 @@ mod history;
 mod installation;
 pub(crate) mod mcp;
 
+pub(crate) use installation::install as install_cli;
 pub(crate) use installation::locate as locate_installed;
 
 const SKIP_PERMISSIONS_FLAG: &str = "--dangerously-skip-permissions";
@@ -54,7 +55,10 @@ const NATIVE_COMMANDS: &[&str] = &[
 ];
 
 fn clud_value_flag(flag: &str) -> bool {
-    matches!(flag, "--model" | "--effort" | "-p" | "--prompt")
+    matches!(
+        flag,
+        "--harness" | "--model" | "--effort" | "-p" | "--prompt" | "--daemon-state-dir"
+    )
 }
 
 fn clud_bool_flag(flag: &str) -> bool {
@@ -70,7 +74,18 @@ fn clud_bool_flag(flag: &str) -> bool {
             | "--no-computer-use"
             | "--no-soul"
             | "--allow-secrets"
+            | "--verbose"
+            | "-v"
+            | "--no-dnd"
+            | "--no-drag-drop"
+            | "--no-daemon"
+            | "--subprocess"
+            | "--pty"
     )
+}
+
+fn is_antigravity_harness_value(value: &str) -> bool {
+    value.eq_ignore_ascii_case("antigravity") || value.eq_ignore_ascii_case("agy")
 }
 
 fn has_antigravity_flag(raw: &[String]) -> bool {
@@ -79,6 +94,22 @@ fn has_antigravity_flag(raw: &[String]) -> bool {
     loop {
         match candidates.next().map(String::as_str) {
             Some("--antigravity" | "--agy") => return true,
+            Some("--harness") => {
+                if candidates
+                    .next()
+                    .is_some_and(|value| is_antigravity_harness_value(value))
+                {
+                    return true;
+                }
+            }
+            Some(arg) if arg.starts_with("--harness=") => {
+                if arg
+                    .split_once('=')
+                    .is_some_and(|(_, value)| is_antigravity_harness_value(value))
+                {
+                    return true;
+                }
+            }
             None | Some("--") => return false,
             Some(flag) if TOP_LEVEL_SUBCOMMANDS.contains(&flag) => return false,
             Some("-r" | "--resume")
@@ -256,6 +287,13 @@ pub fn run(args: &Args) -> i32 {
 }
 
 fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
+    if args.antigravity
+        && args
+            .harness
+            .is_some_and(|harness| harness != crate::backend::HarnessSelection::Antigravity)
+    {
+        return Err("--antigravity cannot be combined with a different --harness");
+    }
     if args.unsafe_mode {
         return Err(
             "clud --unsafe is unavailable for Antigravity; clud safety hooks do not run on agy",
@@ -366,7 +404,17 @@ fn is_interactive_session_command(args: &Args) -> bool {
     true
 }
 
+pub(crate) fn skips_launch_setup(passthrough: &[String]) -> bool {
+    is_native_subcommand(passthrough) || is_help_or_version(passthrough)
+}
+
 fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
+    if args.subprocess {
+        return false;
+    }
+    if args.pty {
+        return true;
+    }
     interactive_tty && is_interactive_session_command(args)
 }
 
@@ -1168,5 +1216,128 @@ mod tests {
             lookup(&env_named, "CLUD_BOARD_OWNER").as_deref(),
             Some("agy-named")
         );
+    }
+
+    #[test]
+    fn harness_antigravity_and_agy_route_like_antigravity_shorthand() {
+        let canonical = parse(&[
+            "clud",
+            "--antigravity",
+            "-c",
+            "0",
+            "-p",
+            "hello",
+            "--mode",
+            "plan",
+        ]);
+        for argv in [
+            &[
+                "clud",
+                "--harness",
+                "antigravity",
+                "-c",
+                "0",
+                "-p",
+                "hello",
+                "--mode",
+                "plan",
+            ][..],
+            &[
+                "clud",
+                "--harness",
+                "agy",
+                "-c",
+                "0",
+                "-p",
+                "hello",
+                "--mode",
+                "plan",
+            ][..],
+            &[
+                "clud",
+                "--harness=antigravity",
+                "-c",
+                "0",
+                "-p",
+                "hello",
+                "--mode",
+                "plan",
+            ][..],
+            &[
+                "clud",
+                "--harness=agy",
+                "-c",
+                "0",
+                "-p",
+                "hello",
+                "--mode",
+                "plan",
+            ][..],
+            &[
+                "clud",
+                "--antigravity",
+                "--harness",
+                "agy",
+                "-c",
+                "0",
+                "-p",
+                "hello",
+                "--mode",
+                "plan",
+            ][..],
+        ] {
+            let parsed = parse(argv);
+            assert!(parsed.targets_antigravity(), "{argv:?}");
+            assert_eq!(
+                parsed.harness,
+                Some(crate::backend::HarnessSelection::Antigravity),
+                "{argv:?}"
+            );
+            assert!(validate_passthrough(&parsed).is_ok(), "{argv:?}");
+            assert_eq!(
+                launch_argv(&parsed, "agy", Some("selected")),
+                launch_argv(&canonical, "agy", Some("selected")),
+                "{argv:?}"
+            );
+        }
+
+        let conflicting = parse(&["clud", "--antigravity", "--harness", "codex"]);
+        assert!(validate_passthrough(&conflicting).is_err());
+
+        for non_antigravity in [
+            &["clud", "-p", "--harness=agy"][..],
+            &["clud", "tool", "run", "--harness", "agy"][..],
+            &["clud", "--", "--harness", "antigravity"][..],
+        ] {
+            let raw: Vec<_> = non_antigravity.iter().map(|x| (*x).to_string()).collect();
+            assert_eq!(partition_args(&raw), Ok((raw, Vec::new())));
+        }
+    }
+
+    #[test]
+    fn verbose_dnd_and_launch_mode_flags_parse_with_antigravity() {
+        let args = parse(&[
+            "clud",
+            "--antigravity",
+            "--verbose",
+            "--no-dnd",
+            "--no-daemon",
+        ]);
+        assert!(args.verbose);
+        assert!(args.no_dnd);
+        assert!(args.no_daemon);
+        assert!(validate_passthrough(&args).is_ok());
+
+        let alias_dnd = parse(&["clud", "--antigravity", "--no-drag-drop"]);
+        assert!(alias_dnd.no_dnd);
+        assert!(validate_passthrough(&alias_dnd).is_ok());
+
+        let forced_sub = parse(&["clud", "--antigravity", "--subprocess"]);
+        assert!(forced_sub.subprocess);
+        assert!(!uses_interactive_pty(&forced_sub, true));
+
+        let forced_pty = parse(&["clud", "--antigravity", "--pty"]);
+        assert!(forced_pty.pty);
+        assert!(uses_interactive_pty(&forced_pty, false));
     }
 }

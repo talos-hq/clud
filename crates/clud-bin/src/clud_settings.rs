@@ -387,7 +387,8 @@ pub fn load_or_init_codex_config_overrides_at(
 }
 
 pub fn load_default_backend() -> Result<Option<Backend>, SettingsError> {
-    Ok(load_default_model_provider()?.map(ModelProvider::native_harness))
+    let home = crate::home::user_home().ok_or(SettingsError::NoHomeDir)?;
+    load_default_backend_at(&home)
 }
 
 /// Last harness chosen by the bare-launch picker. This is interaction history,
@@ -417,15 +418,7 @@ pub fn save_last_launcher_harness_at(home: &Path, backend: Backend) -> Result<()
         let launcher = object_entry(document, "launcher");
         launcher.insert(
             "last_harness".to_string(),
-            Value::String(
-                match backend {
-                    Backend::Claude => "claude",
-                    Backend::Codex => "codex",
-                    Backend::DeepSeek => "deepseek",
-                    Backend::OpenCode => "opencode",
-                }
-                .to_string(),
-            ),
+            Value::String(backend.settings_name().to_string()),
         );
     })
 }
@@ -459,7 +452,11 @@ pub fn load_default_model_provider() -> Result<Option<ModelProvider>, SettingsEr
 }
 
 pub fn load_default_backend_at(home: &Path) -> Result<Option<Backend>, SettingsError> {
-    Ok(load_default_model_provider_at(home)?.map(ModelProvider::native_harness))
+    let prefs = load_global_launch_preferences_at(home)?;
+    if prefs.harness == Some(HarnessSelection::Antigravity) {
+        return Ok(Some(Backend::Antigravity));
+    }
+    Ok(prefs.model_provider.map(ModelProvider::native_harness))
 }
 
 pub fn load_default_model_provider_at(home: &Path) -> Result<Option<ModelProvider>, SettingsError> {
@@ -580,7 +577,7 @@ fn provider_profile_from_document(
                 invalid_provider_profile(
                     provider,
                     format!(
-                        "harness '{value}' must be default, claude, codex, deepseek, or opencode"
+                        "harness '{value}' must be default, claude, codex, deepseek, opencode, or antigravity"
                     ),
                 )
             })
@@ -610,12 +607,7 @@ fn provider_profile_from_document(
         context_window.as_deref(),
     )
     .map_err(|error| invalid_provider_profile(provider, error.to_string()))?;
-    if harness == Some(HarnessSelection::Codex) && provider != ModelProvider::Codex {
-        return Err(invalid_provider_profile(
-            provider,
-            "the Codex harness cannot run this provider",
-        ));
-    }
+    validate_provider_profile_harness(provider, harness)?;
     Ok(Some(ProviderProfile {
         provider,
         model,
@@ -623,6 +615,25 @@ fn provider_profile_from_document(
         effort,
         context_window,
     }))
+}
+
+fn validate_provider_profile_harness(
+    provider: ModelProvider,
+    harness: Option<HarnessSelection>,
+) -> Result<(), SettingsError> {
+    if harness == Some(HarnessSelection::Codex) && provider != ModelProvider::Codex {
+        return Err(invalid_provider_profile(
+            provider,
+            "the Codex harness cannot run this provider",
+        ));
+    }
+    if harness == Some(HarnessSelection::Antigravity) {
+        return Err(invalid_provider_profile(
+            provider,
+            "the Antigravity harness uses its own Google sign-in and cannot run this provider",
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_provider_profile(provider: ModelProvider, error: impl Into<String>) -> SettingsError {
@@ -654,7 +665,16 @@ fn global_launch_preferences_from_document(document: &Value) -> GlobalLaunchPref
         .get("harness")
         .and_then(|item| item.get("default"))
         .and_then(Value::as_str)
-        .and_then(HarnessSelection::from_settings_str);
+        .and_then(HarnessSelection::from_settings_str)
+        .or_else(|| {
+            document
+                .get("backend")
+                .and_then(|item| item.get("default"))
+                .and_then(Value::as_str)
+                .and_then(Backend::from_settings_str)
+                .filter(|backend| *backend == Backend::Antigravity)
+                .map(HarnessSelection::for_backend)
+        });
     GlobalLaunchPreferences {
         model_provider,
         harness,
@@ -667,13 +687,18 @@ pub fn save_default_backend(backend: Backend) -> Result<(), SettingsError> {
 }
 
 pub fn save_default_backend_at(home: &Path, backend: Backend) -> Result<(), SettingsError> {
-    save_settings_patch_at(
-        home,
+    let patch = if backend == Backend::Antigravity {
+        GlobalSettingsPatch {
+            harness: Some(HarnessSelection::Antigravity),
+            ..GlobalSettingsPatch::default()
+        }
+    } else {
         GlobalSettingsPatch {
             model_provider: Some(backend.as_model_provider()),
             ..GlobalSettingsPatch::default()
-        },
-    )
+        }
+    };
+    save_settings_patch_at(home, patch)
 }
 
 pub fn save_global_launch_setup_selection(
@@ -689,14 +714,18 @@ pub fn save_global_launch_setup_selection_at(
     backend: Backend,
     scope: LaunchSetupScope,
 ) -> Result<(), SettingsError> {
-    save_settings_transaction_at(
-        home,
+    let patch = if backend == Backend::Antigravity {
+        GlobalSettingsPatch {
+            harness: Some(HarnessSelection::Antigravity),
+            ..GlobalSettingsPatch::default()
+        }
+    } else {
         GlobalSettingsPatch {
             model_provider: Some(backend.as_model_provider()),
             ..GlobalSettingsPatch::default()
-        },
-        Some(scope),
-    )
+        }
+    };
+    save_settings_transaction_at(home, patch, Some(scope))
 }
 
 pub fn save_global_launch_preferences(

@@ -19,8 +19,8 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
-use crate::backend::ModelProvider;
-use crate::self_install::setup as provider_setup;
+use crate::backend::{HarnessSelection, ModelProvider};
+use crate::self_install::setup::{self as provider_setup, SetupTarget};
 use crate::shim_install;
 
 mod frontend;
@@ -37,14 +37,28 @@ pub const EXIT_USAGE: i32 = 2;
 /// `clud setup --check`: setup has not been run, or left no usable credential.
 pub const EXIT_NEEDS_SETUP: i32 = 3;
 
-/// Whether a machine still needs `clud setup`: no saved provider, or OpenRouter
+/// Saved setup target from global launch preferences.
+fn saved_setup_target(prefs: crate::clud_settings::GlobalLaunchPreferences) -> Option<SetupTarget> {
+    if prefs.harness == Some(HarnessSelection::Antigravity) {
+        Some(SetupTarget::Antigravity)
+    } else {
+        prefs.model_provider.map(SetupTarget::Provider)
+    }
+}
+
+/// Whether a machine still needs `clud setup`: no saved target, or OpenRouter
 /// (the only provider whose key clud stores) with no key stored or exported.
-fn needs_setup(provider: Option<ModelProvider>, openrouter_key: bool) -> bool {
-    match provider {
+fn needs_setup_target(target: Option<SetupTarget>, openrouter_key: bool) -> bool {
+    match target {
         None => true,
-        Some(ModelProvider::OpenRouter) => !openrouter_key,
+        Some(SetupTarget::Provider(ModelProvider::OpenRouter)) => !openrouter_key,
         Some(_) => false,
     }
+}
+
+#[cfg(test)]
+fn needs_setup(provider: Option<ModelProvider>, openrouter_key: bool) -> bool {
+    needs_setup_target(provider.map(SetupTarget::Provider), openrouter_key)
 }
 
 /// `clud setup --check`: report whether setup is needed; change nothing.
@@ -53,22 +67,22 @@ pub fn check() -> i32 {
         eprintln!("clud setup: cannot resolve the home directory");
         return 1;
     };
-    let provider = crate::clud_settings::load_launch_preferences_read_only_at(&home)
+    let target = crate::clud_settings::load_launch_preferences_read_only_at(&home)
         .ok()
-        .and_then(|snapshot| snapshot.global.model_provider);
-    if needs_setup(provider, openrouter_key_available()) {
+        .and_then(|snapshot| saved_setup_target(snapshot.global));
+    if needs_setup_target(target, openrouter_key_available()) {
         println!("clud setup: not set up yet; run `clud setup`");
         EXIT_NEEDS_SETUP
-    } else if let Some(missing) = provider.filter(|provider| {
-        !frontend::frontend_installed(
-            *provider,
+    } else if let Some(missing) = target.filter(|target| {
+        !frontend::target_frontend_installed(
+            *target,
             &mut crate::backend_bootstrap::ProductionBackendBootstrapHost,
         )
     }) {
         println!(
             "clud setup: {} launches need {}, which is not installed; run `clud setup`",
             missing.as_str(),
-            frontend::frontend_for(missing).executable_name()
+            frontend::frontend_for_target(missing).executable_name()
         );
         EXIT_NEEDS_SETUP
     } else {
@@ -81,7 +95,7 @@ pub fn check() -> i32 {
 pub struct Options {
     pub dry_run: bool,
     pub yes: bool,
-    pub provider: Option<ModelProvider>,
+    pub provider: Option<SetupTarget>,
     pub write_profile: bool,
     /// Import Hermes' OpenRouter settings (required under `--yes`).
     pub import_hermes: bool,
@@ -124,11 +138,11 @@ fn run_at<H: crate::backend_bootstrap::BackendBootstrapHost>(
     host: &mut H,
     out: &mut dyn Write,
 ) -> i32 {
-    if let Some(provider) = options.provider {
-        if !provider_setup::OFFERED.contains(&provider) {
+    if let Some(target) = options.provider {
+        if !target.is_offered() {
             eprintln!(
-                "clud setup: --provider must be one of claude, codex, openrouter (got {})",
-                provider.as_str()
+                "clud setup: --provider must be one of claude, codex, openrouter, antigravity (got {})",
+                target.as_str()
             );
             return EXIT_USAGE;
         }
@@ -136,7 +150,7 @@ fn run_at<H: crate::backend_bootstrap::BackendBootstrapHost>(
     if !options.dry_run && !options.yes && !interactive {
         eprintln!(
             "clud setup: no interactive terminal; rerun with --yes \
-             (optionally --provider claude|codex|openrouter), or --dry-run to preview"
+             (optionally --provider claude|codex|openrouter|antigravity), or --dry-run to preview"
         );
         return EXIT_USAGE;
     }
@@ -153,17 +167,18 @@ fn run_at<H: crate::backend_bootstrap::BackendBootstrapHost>(
     if code != 0 {
         return code;
     }
-    let provider = if imported {
+    let target = if imported {
         let current = crate::clud_settings::load_launch_preferences_read_only_at(home)
             .ok()
-            .and_then(|snapshot| snapshot.global.model_provider);
-        match save_default(home, ModelProvider::OpenRouter, current, false, out) {
-            0 => ModelProvider::OpenRouter,
+            .and_then(|snapshot| saved_setup_target(snapshot.global));
+        let openrouter = SetupTarget::Provider(ModelProvider::OpenRouter);
+        match save_default_target(home, openrouter, current, false, out) {
+            0 => openrouter,
             code => return code,
         }
     } else {
-        match configure_provider(home, options, prompt, out) {
-            Ok(provider) => provider,
+        match configure_target(home, options, prompt, out) {
+            Ok(target) => target,
             Err(code) => return code,
         }
     };
@@ -173,7 +188,7 @@ fn run_at<H: crate::backend_bootstrap::BackendBootstrapHost>(
         (false, false) => frontend::Mode::Yes,
     };
     let mut stdin = std::io::stdin().lock();
-    let code = frontend::ensure_frontend(provider, mode, &mut stdin, host, out);
+    let code = frontend::ensure_target_frontend(target, mode, &mut stdin, host, out);
     if code != 0 {
         return code;
     }
@@ -281,7 +296,7 @@ pub fn run_provider_step_interactive() -> i32 {
     let mut stdout = std::io::stdout().lock();
     // No frontend step here: the installer's first interactive launch offers
     // the frontend install itself, and the installer UI owns this terminal.
-    let code = match configure_provider(&home, &Options::default(), true, &mut stdout) {
+    let code = match configure_target(&home, &Options::default(), true, &mut stdout) {
         Ok(_) => 0,
         Err(code) => code,
     };
@@ -289,46 +304,63 @@ pub fn run_provider_step_interactive() -> i32 {
     code
 }
 
-fn configure_provider(
+fn configure_target(
     home: &Path,
     options: &Options,
     prompt: bool,
     out: &mut dyn Write,
-) -> Result<ModelProvider, i32> {
+) -> Result<SetupTarget, i32> {
     let current = crate::clud_settings::load_launch_preferences_read_only_at(home)
         .ok()
-        .and_then(|snapshot| snapshot.global.model_provider);
-    let provider = match (options.provider, prompt) {
-        (Some(provider), _) => provider,
-        (None, true) => provider_setup::choose_provider()?,
-        (None, false) => scripted_provider(current, openrouter_key_available()),
+        .and_then(|snapshot| saved_setup_target(snapshot.global));
+    let target = match (options.provider, prompt) {
+        (Some(target), _) => target,
+        (None, true) => provider_setup::choose_target()?,
+        (None, false) => scripted_target(current, openrouter_key_available()),
     };
-    if provider == ModelProvider::OpenRouter {
-        let code = configure_openrouter(home, options.dry_run, prompt, out);
-        if code != 0 {
-            return Err(code);
+    match target {
+        SetupTarget::Provider(ModelProvider::OpenRouter) => {
+            let code = configure_openrouter(home, options.dry_run, prompt, out);
+            if code != 0 {
+                return Err(code);
+            }
         }
-    } else {
-        let _ = writeln!(
-            out,
-            "credentials: {} signs in through its own subscription login; nothing stored by clud",
-            provider.as_str()
-        );
+        SetupTarget::Provider(provider) => {
+            let _ = writeln!(
+                out,
+                "credentials: {} signs in through its own subscription login; nothing stored by clud",
+                provider.as_str()
+            );
+        }
+        SetupTarget::Antigravity => {
+            let _ = writeln!(
+                out,
+                "credentials: antigravity signs in through its own Google login; nothing stored by clud"
+            );
+        }
     }
-    match save_default(home, provider, current, options.dry_run, out) {
-        0 => Ok(provider),
+    match save_default_target(home, target, current, options.dry_run, out) {
+        0 => Ok(target),
         code => Err(code),
     }
 }
 
-/// The provider a scripted setup (`--yes`, `--dry-run`) picks without
+/// The target a scripted setup (`--yes`, `--dry-run`) picks without
 /// `--provider`: the saved one when setup offers it, else OpenRouter when its
 /// key is available (setup prefers OpenRouter, #2752), else Claude.
-fn scripted_provider(current: Option<ModelProvider>, openrouter_key: bool) -> ModelProvider {
-    match current.filter(|provider| provider_setup::OFFERED.contains(provider)) {
+fn scripted_target(current: Option<SetupTarget>, openrouter_key: bool) -> SetupTarget {
+    match current.filter(|target| target.is_offered()) {
         Some(saved) => saved,
-        None if openrouter_key => ModelProvider::OpenRouter,
-        None => ModelProvider::Claude,
+        None if openrouter_key => SetupTarget::Provider(ModelProvider::OpenRouter),
+        None => SetupTarget::Provider(ModelProvider::Claude),
+    }
+}
+
+#[cfg(test)]
+fn scripted_provider(current: Option<ModelProvider>, openrouter_key: bool) -> ModelProvider {
+    match scripted_target(current.map(SetupTarget::Provider), openrouter_key) {
+        SetupTarget::Provider(provider) => provider,
+        SetupTarget::Antigravity => ModelProvider::Claude,
     }
 }
 
@@ -340,29 +372,33 @@ fn openrouter_key_available() -> bool {
         || std::env::var(descriptor.api_key_env).is_ok_and(|key| !key.trim().is_empty())
 }
 
-fn save_default(
+fn save_default_target(
     home: &Path,
-    provider: ModelProvider,
-    current: Option<ModelProvider>,
+    target: SetupTarget,
+    current: Option<SetupTarget>,
     dry_run: bool,
     out: &mut dyn Write,
 ) -> i32 {
-    let name = provider.as_str();
-    if current == Some(provider) {
-        let _ = writeln!(out, "provider: already {name}");
+    let name = target.as_str();
+    let label = match target {
+        SetupTarget::Provider(_) => "provider",
+        SetupTarget::Antigravity => "harness",
+    };
+    if current == Some(target) {
+        let _ = writeln!(out, "{label}: already {name}");
         return 0;
     }
     if dry_run {
-        let _ = writeln!(out, "provider: would set the default provider to {name}");
+        let _ = writeln!(out, "{label}: would set the default {label} to {name}");
         return 0;
     }
-    match provider_setup::save_provider(home, provider) {
+    match provider_setup::save_target(home, target) {
         Ok(()) => {
-            let _ = writeln!(out, "provider: default set to {name}");
+            let _ = writeln!(out, "{label}: default set to {name}");
             0
         }
         Err(error) => {
-            eprintln!("clud setup: could not save provider: {error}");
+            eprintln!("clud setup: could not save {label}: {error}");
             1
         }
     }
@@ -480,7 +516,7 @@ mod tests {
         Options {
             dry_run,
             yes,
-            provider,
+            provider: provider.map(SetupTarget::Provider),
             write_profile: false,
             import_hermes: false,
         }
@@ -667,5 +703,52 @@ mod tests {
             );
             assert_eq!(code, EXIT_USAGE, "{provider:?}");
         }
+    }
+
+    #[test]
+    fn antigravity_setup_is_idempotent_and_satisfies_check() {
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let source = fake_clud(root.path());
+        let home = root.path().join("home");
+        let options = Options {
+            dry_run: false,
+            yes: true,
+            provider: Some(SetupTarget::Antigravity),
+            write_profile: false,
+            import_hermes: false,
+        };
+        let (code, first) = run_capture(&home, &source, &options, false);
+        assert_eq!(code, 0, "{first}");
+        assert!(
+            first.contains("harness: default set to antigravity"),
+            "{first}"
+        );
+        assert!(first.contains("frontend: agy found"), "{first}");
+
+        let prefs = crate::clud_settings::load_global_launch_preferences_at(&home).unwrap();
+        assert_eq!(prefs.harness, Some(HarnessSelection::Antigravity));
+        assert_eq!(saved_setup_target(prefs), Some(SetupTarget::Antigravity));
+        assert!(!needs_setup_target(Some(SetupTarget::Antigravity), false));
+        assert_eq!(
+            scripted_target(Some(SetupTarget::Antigravity), true),
+            SetupTarget::Antigravity
+        );
+
+        let (code, second) = run_capture(&home, &source, &options, false);
+        assert_eq!(code, 0, "{second}");
+        assert!(second.contains("harness: already antigravity"), "{second}");
+
+        let dry_home = root.path().join("dry-home");
+        let dry_options = Options {
+            dry_run: true,
+            ..options
+        };
+        let (code, dry) = run_capture(&dry_home, &source, &dry_options, false);
+        assert_eq!(code, 0, "{dry}");
+        assert!(
+            dry.contains("harness: would set the default harness to antigravity"),
+            "{dry}"
+        );
+        assert!(!dry_home.exists());
     }
 }

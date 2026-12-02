@@ -1407,7 +1407,7 @@ fn provider_profile_invalid_harness_lists_all_supported_harnesses() {
     assert!(
         error
             .to_string()
-            .contains("must be default, claude, codex, deepseek, or opencode"),
+            .contains("must be default, claude, codex, deepseek, opencode, or antigravity"),
         "{error}"
     );
 }
@@ -1521,4 +1521,65 @@ fn land_bias_reads_saved_preference() {
     assert_eq!(load_land_bias_at(home.path()).unwrap().as_deref(), Some(""));
     fs::write(&path, r#"{"launch":{"land_bias":42}}"#).unwrap();
     assert_eq!(load_land_bias_at(home.path()).unwrap().as_deref(), Some(""));
+}
+
+#[test]
+fn antigravity_default_backend_harness_and_last_launcher_round_trip() {
+    let home = TemporaryDirectory::new().unwrap();
+
+    save_default_backend_at(home.path(), Backend::Antigravity).unwrap();
+    assert_eq!(
+        load_default_backend_at(home.path()).unwrap(),
+        Some(Backend::Antigravity)
+    );
+    assert_eq!(
+        load_global_launch_preferences_at(home.path())
+            .unwrap()
+            .harness,
+        Some(HarnessSelection::Antigravity)
+    );
+
+    save_last_launcher_harness_at(home.path(), Backend::Antigravity).unwrap();
+    assert_eq!(
+        load_last_launcher_harness_at(home.path()).unwrap(),
+        Some(Backend::Antigravity)
+    );
+    let doc = read_settings_json_file(&settings_path_at(home.path())).unwrap();
+    assert_eq!(doc["launcher"]["last_harness"], "antigravity");
+    assert_eq!(doc["harness"]["default"], "antigravity");
+
+    for raw in [
+        r#"{"backend":{"default":"antigravity"}}"#,
+        r#"{"backend":{"default":"agy"}}"#,
+        r#"{"harness":{"default":"antigravity"}}"#,
+        r#"{"harness":{"default":"agy"}}"#,
+    ] {
+        let dir = TemporaryDirectory::new().unwrap();
+        write_provider_settings(dir.path(), raw);
+        assert_eq!(
+            load_default_backend_at(dir.path()).unwrap(),
+            Some(Backend::Antigravity),
+            "{raw}"
+        );
+        assert_eq!(
+            load_global_launch_preferences_at(dir.path())
+                .unwrap()
+                .harness,
+            Some(HarnessSelection::Antigravity),
+            "{raw}"
+        );
+    }
+
+    let invalid = TemporaryDirectory::new().unwrap();
+    write_provider_settings(
+        invalid.path(),
+        r#"{"providers":{"claude":{"harness":"antigravity"}}}"#,
+    );
+    assert!(matches!(
+        load_launch_preferences_read_only_at(invalid.path()),
+        Err(SettingsError::InvalidProviderProfile {
+            provider: ModelProvider::Claude,
+            ..
+        })
+    ));
 }

@@ -114,3 +114,46 @@ fn installed_check_follows_the_provider_frontend() {
     };
     assert!(frontend_installed(ModelProvider::Codex, &mut host));
 }
+
+#[test]
+fn antigravity_setup_target_checks_and_bootstraps_agy_frontend() {
+    assert_eq!(
+        frontend_for_target(SetupTarget::Antigravity),
+        Backend::Antigravity
+    );
+
+    let mut missing_host = Host::default();
+    assert!(!target_frontend_installed(
+        SetupTarget::Antigravity,
+        &mut missing_host
+    ));
+    let mut input = b"".as_slice();
+    let mut out = Vec::new();
+    let code = ensure_target_frontend(
+        SetupTarget::Antigravity,
+        Mode::DryRun,
+        &mut input,
+        &mut missing_host,
+        &mut out,
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0);
+    assert!(text.contains("would install Antigravity CLI"), "{text}");
+
+    let mut out = Vec::new();
+    let code = ensure_target_frontend(
+        SetupTarget::Antigravity,
+        Mode::Yes,
+        &mut input,
+        &mut missing_host,
+        &mut out,
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(missing_host.installer_runs, 1);
+    assert!(text.contains("frontend: agy installed"), "{text}");
+    assert!(target_frontend_installed(
+        SetupTarget::Antigravity,
+        &mut missing_host
+    ));
+}

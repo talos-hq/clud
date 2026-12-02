@@ -510,3 +510,50 @@ fn setup_yes_reports_an_installed_frontend() {
     assert_eq!(exit, 0, "{output}");
     assert!(output.contains("frontend: claude found"), "{output}");
 }
+
+#[test]
+fn setup_antigravity_persists_default_harness_and_routes_bare_dry_run_to_agy() {
+    let fx = bare_fixture();
+    let bin = fx.home.join(".local").join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("agy"), b"fake agy").unwrap();
+    let win_bin = fx.home.join("agy").join("bin");
+    fs::create_dir_all(&win_bin).unwrap();
+    fs::write(win_bin.join("agy.exe"), b"fake agy").unwrap();
+    let local_app_data = fx.home.to_string_lossy().into_owned();
+    let extra_env = [("LOCALAPPDATA", local_app_data.as_str())];
+
+    let (exit, output) = run(&fx, &extra_env, &["setup", "--yes", "--provider", "agy"]);
+    assert_eq!(exit, 0, "{output}");
+    assert!(
+        output.contains("harness: default set to antigravity"),
+        "{output}"
+    );
+    assert!(output.contains("frontend: agy found"), "{output}");
+
+    let (exit, check_output) = run(&fx, &extra_env, &["setup", "--check"]);
+    assert_eq!(exit, 0, "{check_output}");
+    assert!(
+        check_output.contains("clud setup: set up"),
+        "{check_output}"
+    );
+
+    // Bare `clud --dry-run` now routes to Antigravity via the persisted default harness.
+    let (exit, dry_output) = run(&fx, &extra_env, &["--dry-run"]);
+    assert_eq!(exit, 0, "{dry_output}");
+    assert!(
+        dry_output.contains("\"agy\"") && dry_output.contains("--dangerously-skip-permissions"),
+        "{dry_output}"
+    );
+
+    // Explicit `--harness agy` and `--harness antigravity` route cleanly too.
+    for value in ["antigravity", "agy"] {
+        let (exit, harness_out) = run(&fx, &extra_env, &["--harness", value, "--dry-run"]);
+        assert_eq!(exit, 0, "{harness_out}");
+        assert!(
+            harness_out.contains("\"agy\"")
+                && harness_out.contains("--dangerously-skip-permissions"),
+            "{harness_out}"
+        );
+    }
+}

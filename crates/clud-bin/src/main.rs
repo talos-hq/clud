@@ -85,6 +85,25 @@ fn run(mut args: args::Args) {
     enter_video_command(&args);
 
     let launch = resolve_launch(&mut args);
+    if launch.target.effective_harness == backend::Backend::Antigravity {
+        if args.command.is_some() {
+            eprintln!("Antigravity cannot be combined with a clud subcommand");
+            std::process::exit(2);
+        }
+        if piped_prompt.is_some() {
+            args.prompt = piped_prompt;
+        }
+        if !args.dry_run {
+            if let Some(notice) = backend::saved_harness_override_notice(
+                launch.target,
+                io::stderr().is_terminal(),
+                false,
+            ) {
+                eprintln!("{notice}");
+            }
+        }
+        std::process::exit(clud::antigravity_cli::run(&args));
+    }
     let auto_fix_hooks = resolve_auto_fix_hooks(&args, launch);
     if piped_prompt.is_some() {
         args.prompt = piped_prompt;
@@ -572,15 +591,70 @@ fn run_meta_device_login_seam(cmd: Option<&args::Command>) -> i32 {
     })
 }
 
+fn run_explicit_antigravity(args: &args::Args) -> i32 {
+    if args.command.is_some() {
+        eprintln!("--antigravity cannot be combined with a clud subcommand");
+        return 2;
+    }
+    if args.routing_mode() == backend::RoutingMode::Unified {
+        eprintln!(
+            "{}",
+            backend::LaunchTargetError::UnifiedViaAntigravityUnsupported
+        );
+        return 2;
+    }
+    if args.explicit_model_provider().is_some() {
+        eprintln!(
+            "{}",
+            backend::LaunchTargetError::ProviderViaAntigravityUnsupported
+        );
+        return 2;
+    }
+    configure_antigravity_launch_setup(args);
+    clud::antigravity_cli::run(args)
+}
+
+fn configure_antigravity_launch_setup(args: &args::Args) {
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    if !launch_setup::should_prompt_for_scope(args, interactive) {
+        return;
+    }
+    let global = clud_settings::load_global_launch_preferences_read_only()
+        .ok()
+        .unwrap_or_default();
+    let configured_scope = clud_settings::load_launch_setup_scope(backend::Backend::Antigravity)
+        .ok()
+        .flatten();
+    if launch_setup::scope_for_launch_selection(
+        args,
+        interactive,
+        configured_scope,
+        global.model_provider,
+        backend::ModelProvider::Claude,
+        global.harness,
+        backend::HarnessSelection::Antigravity,
+    )
+    .is_some()
+    {
+        return;
+    }
+    let scope = prompt_launch_setup_scope();
+    if launch_setup::should_persist_prompted_default_backend(args, scope) {
+        if let Err(error) = clud_settings::save_global_launch_preferences(
+            None,
+            Some(backend::HarnessSelection::Antigravity),
+            scope,
+        ) {
+            eprintln!("[clud] note: could not save global setup preference: {error}");
+        }
+    }
+}
+
 /// Codex updates, credential management and catalog queries: self-contained,
 /// and none of them may resolve a backend or start a daemon.
 fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
-    if args.antigravity {
-        if args.command.is_some() {
-            eprintln!("--antigravity cannot be combined with a clud subcommand");
-            return Some(2);
-        }
-        return Some(clud::antigravity_cli::run(args));
+    if args.targets_antigravity() {
+        return Some(run_explicit_antigravity(args));
     }
     let code = match args.command.as_ref()? {
         args::Command::Remote { action } => clud::remote_connect::run(action),
@@ -1030,7 +1104,7 @@ fn resolve_launch(args: &mut args::Args) -> LaunchResolution {
             io::stderr().is_terminal(),
             global_launch_preferences.model_provider,
         ) {
-        pick_installed_harness(args)
+        pick_installed_harness(args, global_launch_preferences.harness)
     } else {
         None
     };
@@ -1041,6 +1115,12 @@ fn resolve_launch(args: &mut args::Args) -> LaunchResolution {
         deepseek_credential_fallback,
         &env_policy,
     );
+    if launch_target.effective_harness == backend::Backend::Antigravity {
+        return LaunchResolution {
+            target: launch_target,
+            global: global_launch_preferences,
+        };
+    }
     if let Err(error) =
         clud::metered_policy::enforce_resolved(&env_policy, args.failover_allow_metered)
     {
@@ -1105,7 +1185,10 @@ fn apply_session_history_picker(
 }
 
 /// The launcher's installed-harness picker, remembering the choice.
-fn pick_installed_harness(args: &args::Args) -> Option<backend::Backend> {
+fn pick_installed_harness(
+    args: &args::Args,
+    global_harness: Option<backend::HarnessSelection>,
+) -> Option<backend::Backend> {
     let installed = harness_picker::discover_installed_with(|candidate| {
         backend_bootstrap::locate_installed_backend(candidate).is_some()
     });
@@ -1116,7 +1199,15 @@ fn pick_installed_harness(args: &args::Args) -> Option<backend::Backend> {
             }
         })
         .ok()
-        .flatten();
+        .flatten()
+        .or(match global_harness {
+            Some(backend::HarnessSelection::Claude) => Some(backend::Backend::Claude),
+            Some(backend::HarnessSelection::Codex) => Some(backend::Backend::Codex),
+            Some(backend::HarnessSelection::DeepSeek) => Some(backend::Backend::DeepSeek),
+            Some(backend::HarnessSelection::OpenCode) => Some(backend::Backend::OpenCode),
+            Some(backend::HarnessSelection::Antigravity) => Some(backend::Backend::Antigravity),
+            None | Some(backend::HarnessSelection::Default) => None,
+        });
     let selected = match harness_picker::selection_flow(&installed, saved) {
         harness_picker::SelectionFlow::NoneInstalled => None,
         harness_picker::SelectionFlow::Immediate(backend) => Some(backend),
@@ -1234,11 +1325,14 @@ fn resolve_launch_target<'a>(
     // Routing is resolved from a read-only snapshot after the separate
     // launcher-history write above. No provider preference is mutated merely
     // because the user chose an installed harness from the launcher.
-    let cli_provider = args
-        .explicit_model_provider()
-        .or_else(|| auto_selected_harness.map(backend::Backend::as_model_provider))
-        .or(env_policy.selected)
-        .or(deepseek_credential_fallback.then_some(backend::ModelProvider::DeepSeek));
+    let cli_provider = if auto_selected_harness == Some(backend::Backend::Antigravity) {
+        None
+    } else {
+        args.explicit_model_provider()
+            .or_else(|| auto_selected_harness.map(backend::Backend::as_model_provider))
+            .or(env_policy.selected)
+            .or(deepseek_credential_fallback.then_some(backend::ModelProvider::DeepSeek))
+    };
     // CLUD_SUBSCRIPTION_PROVIDER replaces the built-in Claude default.
     let global_provider = global_launch_preferences.model_provider.or((env_policy
         .subscription_default

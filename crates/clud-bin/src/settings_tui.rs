@@ -32,7 +32,7 @@ fn model_options() -> Vec<ChoiceOption<ModelProvider>> {
         .collect()
 }
 
-const HARNESS_OPTIONS: [ChoiceOption<HarnessSelection>; 5] = [
+const HARNESS_OPTIONS: [ChoiceOption<HarnessSelection>; 6] = [
     ChoiceOption {
         value: HarnessSelection::Default,
         label: "default",
@@ -56,6 +56,11 @@ const HARNESS_OPTIONS: [ChoiceOption<HarnessSelection>; 5] = [
     ChoiceOption {
         value: HarnessSelection::OpenCode,
         label: "opencode",
+        note: "",
+    },
+    ChoiceOption {
+        value: HarnessSelection::Antigravity,
+        label: "antigravity",
         note: "",
     },
 ];
@@ -701,7 +706,27 @@ mod tests {
         harness.cycle();
         assert_eq!(harness, SettingValue::Harness(HarnessSelection::OpenCode));
         harness.cycle();
+        assert_eq!(
+            harness,
+            SettingValue::Harness(HarnessSelection::Antigravity)
+        );
+        harness.cycle();
         assert_eq!(harness, SettingValue::Harness(HarnessSelection::Default));
+    }
+
+    #[test]
+    fn settings_menu_builds_antigravity_harness_patch() {
+        let mut menu = Menu::new(vec![SettingItem {
+            key: "harness.default",
+            label: "Agent harness",
+            note: "",
+            value: SettingValue::Harness(HarnessSelection::Default),
+        }]);
+        menu.items[0].value = SettingValue::Harness(HarnessSelection::Antigravity);
+        assert_eq!(
+            patch_from_menu(&menu).harness,
+            Some(HarnessSelection::Antigravity)
+        );
     }
 
     #[test]
