@@ -231,8 +231,14 @@ def _write_terminated(stream: TextIO, text: str) -> None:
 def cmd_clippy(args: argparse.Namespace) -> int:
     env = build_env(args.target, args.strategy)
     if args.strategy == "soldr":
-        lint_env = {**env, "CLUD_LINT_STATIC_DONE": "1"}
+        lint_env = {
+            **env,
+            "CLUD_LINT_STATIC_DONE": "1",
+            "SOLDR_DYLINT_TOOLCHAIN": "nightly-2026-08-15",
+            "SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS": "1",
+        }
         lint_env.pop("SOLDR_PORCELAIN", None)
+        lint_env.pop("RUSTUP_TOOLCHAIN", None)
         target_args = (
             ["--host-only"]
             if args.target == "x86_64-unknown-linux-gnu"

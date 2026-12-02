@@ -333,16 +333,33 @@ def test_native_strategy_stays_on_plain_cargo() -> None:
 
 def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
     calls: list[tuple[list[str], dict[str, str]]] = []
-    monkeypatch.setattr(xbuild, "build_env", lambda *_args: {"SOLDR_PORCELAIN": "1"})
-    monkeypatch.setattr(xbuild, "run", lambda argv, env: (calls.append((argv, dict(env))), 0)[1])
+    monkeypatch.setattr(
+        xbuild,
+        "build_env",
+        lambda *_args: {"SOLDR_PORCELAIN": "1", "RUSTUP_TOOLCHAIN": "1.95"},
+    )
+    monkeypatch.setattr(
+        xbuild, "run", lambda argv, env: (calls.append((argv, dict(env))), 0)[1]
+    )
 
-    assert xbuild.cmd_clippy(argparse.Namespace(target="x86_64-unknown-linux-gnu", strategy="soldr")) == 0
+    host_args = argparse.Namespace(target="x86_64-unknown-linux-gnu", strategy="soldr")
+    assert xbuild.cmd_clippy(host_args) == 0
     assert calls[-1][0] == ["soldr", "lint", "rust", "--check", "--host-only"]
     assert calls[-1][1].get("CLUD_LINT_STATIC_DONE") == "1"
+    assert calls[-1][1].get("SOLDR_DYLINT_TOOLCHAIN") == "nightly-2026-08-15"
     assert "SOLDR_PORCELAIN" not in calls[-1][1]
+    assert "RUSTUP_TOOLCHAIN" not in calls[-1][1]
 
-    assert xbuild.cmd_clippy(argparse.Namespace(target="x86_64-pc-windows-msvc", strategy="soldr")) == 0
-    assert calls[-1][0] == ["soldr", "lint", "rust", "--check", "--target", "x86_64-pc-windows-msvc"]
+    win_args = argparse.Namespace(target="x86_64-pc-windows-msvc", strategy="soldr")
+    assert xbuild.cmd_clippy(win_args) == 0
+    assert calls[-1][0] == [
+        "soldr",
+        "lint",
+        "rust",
+        "--check",
+        "--target",
+        "x86_64-pc-windows-msvc",
+    ]
 
 
 def test_non_windows_targets_get_the_prepared_env_unchanged() -> None:
