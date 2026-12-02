@@ -309,6 +309,22 @@ Every `push_output` chunk goes to three sinks (`worker_shared.rs:299`-`331`): th
 
 **Repeat-job worker tries to accept attach.** `attachable: false` is set in the spec for repeat jobs (`entry.rs:204`); `run_attach` rejects with `session ... is a repeat job and cannot be attached`; `list_attachable_sessions` filters them out of the auto-attach single-session shortcut.
 
+## External MCP bridge (`clud mcp serve --stdio`)
+
+External MCP hosts (Hermes, Claude Desktop, Cursor, etc.) configure one stable command:
+
+```text
+clud mcp serve --stdio
+```
+
+instead of pinning a separate `<venv>/bin/python -m clud.mcp_server` environment that breaks after every `clud` upgrade (#2981).
+
+- **Self-aligned delegation (`crates/clud-bin/src/mcp_serve.rs`).** Before starting the Python bridge, `clud mcp serve` probes the live daemon (`daemon::probe_live_daemon_binary`) without starting or replacing it. Each daemon records its own `executable` path (typically `~/.clud/state/versions/v<version>-<hash>/image/clud`) in `daemon.json`, and older `daemon.json` files fall back to locating the newest `v<version>-*/image/clud` via `version_dir::find_image_for_version`.
+  - When a **newer** live daemon is active, `clud mcp serve` delegates `mcp serve --stdio` to that daemon's binary (with `CLUD_MCP_SERVE_DELEGATED=1` as a loop guard and `CLUD_BIN` pinned to the daemon binary), so the bridge and daemon always run the exact same version without restarting or downgrading the daemon.
+  - When the daemon matches, is older, or is not running, `clud mcp serve` runs this binary's matching bridge — preferring a sibling PEP 405 venv `python` (`pyvenv.cfg`), otherwise unpacking the embedded `src/clud/*.py` sources into `~/.clud/state/mcp-bridge/<version>` and launching them through `uv` with `CLUD_BIN` pinned to the running `clud` executable.
+  - Stdout is strictly reserved for MCP JSON-RPC frames; all notices and errors go to stderr. `--dry-run` emits the resolved launch plan as JSON without writing files or spawning processes.
+- **Version-gate safety.** The one-directional version gate in `daemon/client.rs` remains unchanged: an older `clud` binary never restarts or downgrades a newer live daemon. If a newer daemon's binary cannot be resolved on disk (or `CLUD_MCP_SERVE_DELEGATED=1` is already set), `clud mcp serve` exits non-zero with remediation naming `clud mcp serve --stdio` and warning against restarting the daemon.
+
 ## See also
 
 - `../../crates/clud-bin/src/daemon/README.md` — per-file directory README with the full `file:line` index of public items.

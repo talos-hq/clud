@@ -972,6 +972,9 @@ For a subcommand's syntax and flags, see the generated [CLI grammar](../../../do
   adds `--plugin-dir` and the seed prompt (#1851).
 - `clud computer-use {status,install,doctor,grant,mcp}` -> `computer_use::run`
   (`computer_use/serve.rs`); [computer-use.md](../../../docs/architecture/computer-use.md).
+- `clud mcp serve [--stdio]` -> `mcp_serve::run_command` (stable external stdio MCP
+  bridge that delegates to a newer running daemon's pinned binary to prevent version
+  skew, #2981); [daemon-ipc.md](../../../docs/architecture/daemon-ipc.md#external-mcp-bridge-clud-mcp-serve---stdio).
 - `clud --detach`, `clud attach`, `clud list`, `clud kill`, `clud logs` -> all
   in `daemon/` (dispatched from `daemon::handle_special_command`).
 - `clud gc branches [--retire]` -> `gc/branches.rs` (report, retire, `SessionStart` nudge; DD-230) over `daemon/gc_service/repo_branch*.rs`.

@@ -33,7 +33,7 @@ gives your own id.";
 
 /// The `mcp` requirement of a native launch; `pyproject.toml` owns the wheel's
 /// copy (a test holds the two together).
-const BRIDGE_MCP_REQUIREMENT: &str = "mcp>=2.1";
+pub(crate) const BRIDGE_MCP_REQUIREMENT: &str = "mcp>=2.1";
 
 /// The bridge's Python package, embedded so a native binary with no wheel can
 /// still run it. `src/clud/` stays the one source of these files.
@@ -204,7 +204,7 @@ fn native_server(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<se
 
 /// Writes any embedded source that is missing or differs, under a per-version
 /// directory, and returns the directory to put on `PYTHONPATH`.
-fn unpack_bridge(state_root: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn unpack_bridge(state_root: &Path) -> std::io::Result<PathBuf> {
     let root = state_root
         .join("mcp-bridge")
         .join(env!("CARGO_PKG_VERSION"));
@@ -240,7 +240,7 @@ pub(crate) fn current_exe_dir() -> Option<PathBuf> {
     exe.parent().map(Path::to_path_buf)
 }
 
-fn bridge_python(exe_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn bridge_python(exe_dir: &Path) -> Option<PathBuf> {
     let name = if crate::platform::host::WINDOWS {
         "python.exe"
     } else {

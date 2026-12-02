@@ -1022,6 +1022,7 @@ fn dashboard_state_does_not_wait_for_a_silent_daemon_snapshot_peer() {
         dashboard_token: None,
         api_token: None,
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        executable: None,
     };
     std::fs::write(
         dir.path().join("daemon.json"),
@@ -1073,6 +1074,7 @@ fn dashboard_state_does_not_wait_for_a_trickling_daemon_snapshot_peer() {
         dashboard_token: None,
         api_token: None,
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        executable: None,
     };
     std::fs::write(
         dir.path().join("daemon.json"),

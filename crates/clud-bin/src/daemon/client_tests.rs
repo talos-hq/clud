@@ -16,6 +16,7 @@ fn daemon_version_matches_current_binary() {
         dashboard_token: None,
         api_token: None,
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        executable: None,
     };
     assert!(daemon_version_matches(&info));
 }
@@ -33,6 +34,7 @@ fn daemon_version_mismatch_when_versions_differ() {
         dashboard_token: None,
         api_token: None,
         version: Some("0.0.0-not-the-current".to_string()),
+        executable: None,
     };
     assert!(!daemon_version_matches(&info));
 }
@@ -51,6 +53,7 @@ fn daemon_version_mismatch_when_field_absent() {
         dashboard_token: None,
         api_token: None,
         version: None,
+        executable: None,
     };
     assert!(!daemon_version_matches(&info));
 }
@@ -78,6 +81,7 @@ fn newer_daemon_is_refused_and_rendered_yellow() {
         dashboard_token: None,
         api_token: None,
         version: Some(version_newer_than_current()),
+        executable: None,
     };
     super::super::io_helpers::write_json_file(&daemon_info_path(tmp.path()), &info).unwrap();
 
@@ -93,6 +97,50 @@ fn newer_daemon_is_refused_and_rendered_yellow() {
 }
 
 #[test]
+fn probe_live_daemon_binary_resolves_recorded_executable_and_versions_fallback() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded_exe = tmp.path().join("recorded-clud");
+    fs::write(&recorded_exe, b"bin").unwrap();
+
+    let info = DaemonInfo {
+        pid: std::process::id(),
+        pid_start: crate::process_identity::self_start_time(),
+        port,
+        dashboard_port: None,
+        dashboard_token: None,
+        api_token: None,
+        version: Some("2.9.0".to_string()),
+        executable: Some(recorded_exe.to_string_lossy().into_owned()),
+    };
+    super::super::io_helpers::write_json_file(&daemon_info_path(tmp.path()), &info).unwrap();
+
+    let found = probe_live_daemon_binary(tmp.path(), None).expect("live daemon");
+    assert_eq!(found.pid, info.pid);
+    assert_eq!(found.version.as_deref(), Some("2.9.0"));
+    assert_eq!(found.executable.as_deref(), Some(recorded_exe.as_path()));
+
+    // Older daemon.json without `executable` falls back to versions_root.
+    let versions_root = tmp.path().join("versions");
+    let exe_name = crate::shim_registry::file_name("clud");
+    let image = versions_root
+        .join("v2.9.0-abcd1234")
+        .join("image")
+        .join(&exe_name);
+    fs::create_dir_all(image.parent().unwrap()).unwrap();
+    fs::write(&image, b"pinned").unwrap();
+    let legacy = DaemonInfo {
+        executable: None,
+        ..info
+    };
+    super::super::io_helpers::write_json_file(&daemon_info_path(tmp.path()), &legacy).unwrap();
+    let fallback =
+        probe_live_daemon_binary(tmp.path(), Some(&versions_root)).expect("live legacy daemon");
+    assert_eq!(fallback.executable.as_deref(), Some(image.as_path()));
+}
+
+#[test]
 fn daemon_stop_sends_shutdown_to_newer_daemon() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let (port, line_rx) = spawn_shutdown_ack_peer();
@@ -104,6 +152,7 @@ fn daemon_stop_sends_shutdown_to_newer_daemon() {
         dashboard_token: None,
         api_token: None,
         version: Some(version_newer_than_current()),
+        executable: None,
     };
     super::super::io_helpers::write_json_file(&daemon_info_path(tmp.path()), &info).unwrap();
 
@@ -127,6 +176,7 @@ fn write_daemon_info(state_dir: &Path, pid: u32, port: u16) {
         dashboard_token: None,
         api_token: None,
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        executable: None,
     };
     super::super::io_helpers::write_json_file(&daemon_info_path(state_dir), &info).unwrap();
 }
