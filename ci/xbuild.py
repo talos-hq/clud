@@ -238,7 +238,6 @@ def cmd_clippy(args: argparse.Namespace) -> int:
             "SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS": "1",
         }
         lint_env.pop("SOLDR_PORCELAIN", None)
-        lint_env.pop("RUSTUP_TOOLCHAIN", None)
         target_args = (
             ["--host-only"]
             if args.target == "x86_64-unknown-linux-gnu"

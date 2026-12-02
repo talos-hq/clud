@@ -348,7 +348,7 @@ def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
     assert calls[-1][1].get("CLUD_LINT_STATIC_DONE") == "1"
     assert calls[-1][1].get("SOLDR_DYLINT_TOOLCHAIN") == "nightly-2026-08-15"
     assert "SOLDR_PORCELAIN" not in calls[-1][1]
-    assert "RUSTUP_TOOLCHAIN" not in calls[-1][1]
+    assert calls[-1][1].get("RUSTUP_TOOLCHAIN") == "1.95"
 
     win_args = argparse.Namespace(target="x86_64-pc-windows-msvc", strategy="soldr")
     assert xbuild.cmd_clippy(win_args) == 0
