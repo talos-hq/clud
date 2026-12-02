@@ -131,7 +131,7 @@ runs:
       if: >-
         runner.os == 'Linux'
         && steps.gui-debs.outputs.cache-hit != 'true'
-        && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         && steps.gui-install.outputs.debs == 'true'
       uses: actions/cache/save@v4
       with:

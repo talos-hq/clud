@@ -801,11 +801,13 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     reusable = BUILD_YML.read_text(encoding="utf-8")
     assert "runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}" in reusable
-    # Cross-target bundles stay gzip because non-Linux test runners may lack zstd.
-    assert (
-        "${{ runner.environment == 'self-hosted' && inputs.target == 'x86_64-unknown-linux-gnu' "
-        "&& '--prefer-zstd' || '' }}" in reusable
-    )
+    # Every self-hosted build prefers zstd; setup-exec ensures zstd on Linux, macOS, and Windows.
+    assert "${{ runner.environment == 'self-hosted' && '--prefer-zstd' || '' }}" in reusable
+    # Full-history checkouts that only need commit/tree metadata avoid downloading historical blobs.
+    for job_name in ("static-checks", "ci-ok"):
+        job_block = _job_block(text, job_name)
+        assert "fetch-depth: 0" in job_block, job_name
+        assert "filter: blob:none" in job_block, job_name
     # The reuse gate must resolve the Clippy caller to just the compiler job.
     assert re.findall(r"^  (\w[\w-]*):$", reusable.split("\njobs:\n", 1)[1], re.M) == ["build"]
 

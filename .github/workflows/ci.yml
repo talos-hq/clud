@@ -382,6 +382,7 @@ jobs:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
           fetch-depth: 0
+          filter: blob:none
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -400,7 +401,7 @@ jobs:
       - name: Sync
         run: uv sync --frozen --group dev --no-install-project --python 3.11
       - name: Setup soldr
-        uses: forge-ci/setup-soldr@v0
+        uses: forge-ci/setup-soldr@df6d448b989fcf2af574eb936e902c085b47c093 # main
         env:
           SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Remote S3 build cache credentials; absent secrets disable it.
@@ -929,6 +930,7 @@ jobs:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Set up uv
         if: steps.superseded.outputs.superseded != 'true'

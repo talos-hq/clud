@@ -524,7 +524,7 @@ jobs:
           --target ${{ inputs.target }}
           --profile ${{ inputs.profile }}
           --dest bundle-archive
-          ${{ runner.environment == 'self-hosted' && inputs.target == 'x86_64-unknown-linux-gnu' && '--prefer-zstd' || '' }}
+          ${{ runner.environment == 'self-hosted' && '--prefer-zstd' || '' }}
 
       - name: Upload bundle
         if: ${{ inputs.bundle && inputs.publish-bundle }}
