@@ -331,6 +331,20 @@ def test_native_strategy_stays_on_plain_cargo() -> None:
     assert argv == ["cargo", "clippy", "--target", "x86_64-unknown-linux-gnu"]
 
 
+def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(xbuild, "build_env", lambda *_args: {"SOLDR_PORCELAIN": "1"})
+    monkeypatch.setattr(xbuild, "run", lambda argv, env: (calls.append((argv, dict(env))), 0)[1])
+
+    assert xbuild.cmd_clippy(argparse.Namespace(target="x86_64-unknown-linux-gnu", strategy="soldr")) == 0
+    assert calls[-1][0] == ["soldr", "lint", "rust", "--check", "--host-only"]
+    assert calls[-1][1].get("CLUD_LINT_STATIC_DONE") == "1"
+    assert "SOLDR_PORCELAIN" not in calls[-1][1]
+
+    assert xbuild.cmd_clippy(argparse.Namespace(target="x86_64-pc-windows-msvc", strategy="soldr")) == 0
+    assert calls[-1][0] == ["soldr", "lint", "rust", "--check", "--target", "x86_64-pc-windows-msvc"]
+
+
 def test_non_windows_targets_get_the_prepared_env_unchanged() -> None:
     prepared = {"SDKROOT": "/opt/soldr/MacOSX.sdk", "RUSTFLAGS": "-C debuginfo=0"}
     for target in ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu"):

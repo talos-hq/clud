@@ -230,6 +230,15 @@ def _write_terminated(stream: TextIO, text: str) -> None:
 
 def cmd_clippy(args: argparse.Namespace) -> int:
     env = build_env(args.target, args.strategy)
+    if args.strategy == "soldr":
+        lint_env = {**env, "CLUD_LINT_STATIC_DONE": "1"}
+        lint_env.pop("SOLDR_PORCELAIN", None)
+        target_args = (
+            ["--host-only"]
+            if args.target == "x86_64-unknown-linux-gnu"
+            else ["--target", args.target]
+        )
+        return run(["soldr", "lint", "rust", "--check", *target_args], lint_env)
     base = cargo_argv(["clippy", "--workspace", "--all-targets"], args.target, args.strategy)
     return run([*base, "--", "-D", "warnings"], env)
 
