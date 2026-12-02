@@ -1069,6 +1069,9 @@ async def session_wait(
             include_events=include_events,
             waited_s=waited_s,
         )
+        board_unread = await _peek_unread_board_hint(endpoint)
+        if board_unread is not None:
+            payload["board_unread"] = board_unread
     except SessionError as exc:
         return _dump(exc.payload())
     except Exception as exc:
@@ -1136,6 +1139,9 @@ async def session_wait_any(
         endpoint = await _discover_api()
         records, waited_s = await _wait_for_any(endpoint, unique, wait_seconds)
         payload = await _wait_any_payload(endpoint, records, waited_s, include_events)
+        board_unread = await _peek_unread_board_hint(endpoint)
+        if board_unread is not None:
+            payload["board_unread"] = board_unread
     except SessionError as exc:
         return _dump(exc.payload())
     except Exception as exc:
@@ -1742,9 +1748,134 @@ def _dump_page(payload: dict) -> str:
         return json.dumps({"error": "result was not JSON-serializable"})
 
 
+_BOARD_LONG_POLL_SLICE_SECONDS = 15.0
+
+
 def _board_wait_budget(wait_seconds: int) -> float:
     """Seconds this call may block: ``wait_seconds`` capped for the client."""
     return min(float(wait_seconds), float(BOARD_MAX_WAIT_SECONDS))
+
+
+async def _peek_unread_board_hint(endpoint: DaemonEndpoint) -> dict[str, object] | None:
+    """Non-destructive unread direct-mail hint piggybacked on wait results (#2955)."""
+    identity = _board_identity()
+    if not identity:
+        return None
+    stored_cursor, _ = _cursor_for(identity)
+    query = urllib.parse.urlencode(
+        {
+            "to": identity,
+            "direct_only": "true",
+            "dedup_direct": "true",
+            "peek": "true",
+            "limit": 8,
+            "after": stored_cursor,
+        }
+    )
+    try:
+        status, payload = await _api(endpoint, HttpMethod.GET, f"/v1/board/messages?{query}")
+    except Exception:
+        return None
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list):
+        return None
+    # Filter client-side as well so an older daemon that ignores `direct_only`
+    # never triggers false-positive unread hints from broadcasts.
+    messages = [m for m in raw_messages if isinstance(m, dict) and m.get("to") == identity]
+    if not messages:
+        return None
+    senders = list(dict.fromkeys(str(m.get("from") or "unknown") for m in messages))
+    latest_cursor = max(
+        (int(m["cursor"]) for m in messages if isinstance(m.get("cursor"), int)),
+        default=stored_cursor,
+    )
+    return {
+        "count": len(messages),
+        "senders": senders,
+        "latest_cursor": latest_cursor,
+        "note": (
+            f"{len(messages)} unread direct board message(s) waiting for `{identity}`; "
+            "call `board_read` to read them."
+        ),
+    }
+
+
+async def _board_read_poll(
+    endpoint: DaemonEndpoint,
+    identity: str,
+    cursor: int,
+    *,
+    dedup_direct: bool,
+    budget: float,
+) -> tuple[BoardPage | None, dict[str, object] | None]:
+    """Read (and optionally long-poll) `/v1/board/messages` via daemon `wait_ms`."""
+    started = time.monotonic()
+    attempt = 0
+    while True:
+        remaining = max(0.0, budget - (time.monotonic() - started)) if budget else 0.0
+        if attempt > 0 and remaining < 0.001:
+            empty = BoardPage(
+                wire={"messages": [], "next_cursor": cursor},
+                messages=[],
+                next_cursor=cursor,
+            )
+            return empty, None
+        wait_ms = (
+            max(1, int(min(remaining, _BOARD_LONG_POLL_SLICE_SECONDS) * 1000))
+            if remaining >= 0.001
+            else 0
+        )
+        params: dict[str, object] = {"to": identity}
+        if dedup_direct:
+            params["dedup_direct"] = "true"
+        if wait_ms > 0:
+            params["wait_ms"] = wait_ms
+        params["after"] = cursor
+        req_started = time.monotonic()
+        status, payload = await _api(
+            endpoint, HttpMethod.GET, f"/v1/board/messages?{urllib.parse.urlencode(params)}"
+        )
+        if status != 200:
+            return None, {"error": f"read failed ({status}): {payload}"}
+        try:
+            page = BoardPage.from_wire(payload, cursor)
+        except ValueError as exc:
+            return None, {"error": f"invalid board page: {exc}"}
+        attempt += 1
+        elapsed = time.monotonic() - started
+        if page.messages or not budget or elapsed >= budget or (budget - elapsed) < 0.001:
+            return page, None
+        # Fallback for older daemons or unit-test fakes that ignore `wait_ms`:
+        # sleep one tick so we never busy-spin.
+        if wait_ms > 0 and (time.monotonic() - req_started) < min(0.25, wait_ms / 2000.0):
+            await asyncio.sleep(min(_WAIT_TICK_SECONDS, max(0.0, budget - elapsed)))
+
+
+def _format_empty_board_read(
+    payload: dict[str, object], waited_s: float, budget: float, capped: bool
+) -> dict[str, object]:
+    """Annotate an empty `board_read` page with wait/re-arm guidance."""
+    note = (
+        f"nothing on the board; waited {waited_s:.0f}s. "
+        + (
+            "Call board_read with wait_seconds instead of polling again: "
+            f"wait_seconds={int(budget)} blocks until a message arrives."
+            if budget
+            else "If you are polling, call board_read(wait_seconds="
+            f"{BOARD_POLL_REARM_SECONDS}) so one call covers the wait."
+        )
+    )
+    out: dict[str, object] = {
+        **payload,
+        "waited_s": waited_s,
+        "next_wait_seconds": BOARD_POLL_REARM_SECONDS if not budget else int(budget),
+        "note": note,
+    }
+    if capped:
+        out["wait_seconds_capped_to"] = int(budget)
+    return out
 
 
 @server.tool()
@@ -1784,43 +1915,16 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
     budget = _board_wait_budget(wait_seconds)
     capped = budget < float(wait_seconds)
     started = time.monotonic()
-    while True:
-        query = urllib.parse.urlencode({"to": identity, "after": cursor})
-        status, payload = await _api(endpoint, HttpMethod.GET, f"/v1/board/messages?{query}")
-        if status != 200:
-            return _dump({"error": f"read failed ({status}): {payload}"})
-        try:
-            page = BoardPage.from_wire(payload, cursor)
-        except ValueError as exc:
-            return _dump({"error": f"invalid board page: {exc}"})
-        messages = page.messages
-        if messages or not budget or time.monotonic() - started >= budget:
-            break
-        await asyncio.sleep(_WAIT_TICK_SECONDS)
+    page, err = await _board_read_poll(
+        endpoint, identity, cursor, dedup_direct=(after < 0), budget=budget
+    )
+    if err is not None or page is None:
+        return _dump(err or {"error": "board read failed"})
     payload = _bound_first_read(page) if first_read else page.wire
     _store_cursor(identity, page.next_cursor)
     waited_s = round(time.monotonic() - started, 1)
-    if not messages:
-        # An empty read is the one moment the caller is deciding what to do
-        # next: say plainly that waiting is free, and how long to wait. When the
-        # budget was already spent this is the re-arm instruction, not a hint.
-        payload = {
-            **payload,
-            "waited_s": waited_s,
-            "next_wait_seconds": BOARD_POLL_REARM_SECONDS if not budget else int(budget),
-            "note": (
-                f"nothing on the board; waited {waited_s:.0f}s. "
-                + (
-                    "Call board_read with wait_seconds instead of polling again: "
-                    f"wait_seconds={int(budget)} blocks until a message arrives."
-                    if budget
-                    else "If you are polling, call board_read(wait_seconds="
-                    f"{BOARD_POLL_REARM_SECONDS}) so one call covers the wait."
-                )
-            ),
-        }
-        if capped:
-            payload["wait_seconds_capped_to"] = int(budget)
+    if not page.messages:
+        payload = _format_empty_board_read(payload, waited_s, budget, capped)
     elif waited_s >= _WAIT_TICK_SECONDS:
         payload = {**payload, "waited_s": waited_s}
     return _dump_page(payload)

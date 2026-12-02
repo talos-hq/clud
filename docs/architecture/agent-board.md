@@ -149,7 +149,19 @@ workers (including `clud kill` release) against an isolated daemon.
   `{"messages", "next_cursor"}`: messages to `<id>` or `all`, oldest first.
   Pass `next_cursor` back as `after`. A short page advances the cursor past
   other agents' messages; a full page stops at its last message so nothing
-  is skipped.
+  is skipped. Optional event-delivery parameters (#2955):
+  - `wait_ms=<0..60000>`: parks an empty read off the HTTP loop on a daemon
+    `Condvar` (capped at 64 concurrent waiters) and wakes immediately on
+    `POST /v1/board/messages`.
+  - `direct_only=true`: excludes broadcasts (`all`), returning only messages
+    directly addressed to `to`.
+  - `claim=true` (with optional `allow_from=<csv>`): atomically claims
+    attributed non-self direct messages into the daemon's per-recipient
+    `delivered_direct` set so racing hooks never double-deliver.
+  - `dedup_direct=true` (sent by `board_read` when `after < 0`): skips
+    direct messages already claimed by hooks while preserving broadcasts and
+    records returned direct messages so later hooks never duplicate them.
+  - `peek=true`: read-only check that never advances `delivered_direct`.
 - `POST /v1/board/agents` with
   `{"id", "parent"?, "cwd"?, "worktree"?, "kind"?, "repo"?, "branch"?, "working_on"?, "lease_ttl_ms"?, "active"?, "release"?}`
   returns `200` with the flat `AgentCardView` (`state`, `lease_remaining_ms`,
@@ -179,18 +191,51 @@ replay the full backlog on the first read (the pre-cap behaviour); `0` means
 "no broadcasts on the first read". Board pages are serialized without
 indentation — they are parsed, not read (10.2% measured on a 39-message page).
 
+## Event-driven delivery & fewer model polls (#2955)
+
+Three coordinated mechanisms reduce empty `board_read` polls while keeping
+steering timely and duplicate-free (verified end-to-end in
+`tests/integration/test_board_event_delivery.py`):
+
+1. **Daemon `Condvar` long-polling (`?wait_ms=`):** `board_read(wait_seconds=N)`
+   passes `wait_ms` in 15 s slices (safely under the 20 s HTTP timeout) instead
+   of sleeping 1 s between polls, falling back to a 1 s tick only if an older
+   daemon ignores `wait_ms`. Measured across 10 trials against the local daemon:
+   **1.10 ms median** (1.55 ms max) from `POST` to wakeup (vs ~500 ms average /
+   1000 ms worst-case with 1 s polling), and a 120 s idle wait drops from **120
+   HTTP polls to 8** (15x fewer polls).
+2. **Opt-in `PostToolUse` direct delivery (`CLUD_BOARD_HOOK_DELIVER=1`):**
+   `crates/clud-bin/src/block_bad_cmd_board_deliver.rs` atomically claims unread
+   attributed direct messages (optionally restricted by
+   `CLUD_BOARD_HOOK_SENDERS=<csv>`) at tool completion and injects them into
+   `hookSpecificOutput.additionalContext` on the existing model turn (0 added
+   model requests vs 1 extra `board_read` turn in the baseline). Measured across
+   10 trials: **16.6 ms median** with **0 stdout bytes** when empty, **10.8 ms
+   median** when delivering pending mail, and **0 duplicates / 0 drops** across
+   6 parallel `PostToolUse` hooks racing with a simultaneous manual
+   `board_read()`. Broadcasts and unlisted senders remain explicitly readable
+   via `board_read()`, untyped subagents never claim their parent's mail, and
+   hook delivery requires daemon `claimed: true` acknowledgement (so rolling
+   upgrades against an older daemon safely no-op). `PostToolUse` hooks are
+   compiled on standard safe launches (and `--unsafe` launches declaring
+   `PostToolUse` project hooks); `board_read` remains the fallback whenever no
+   `PostToolUse` hook is registered.
+3. **Piggybacked unread hint on `session_wait` / `session_wait_any`:** when a
+   child wait finishes, the bridge performs a non-destructive `peek=true` direct
+   check and attaches `"board_unread"` (`count`, `senders`, `latest_cursor`)
+   only when direct mail is waiting (omitted when empty).
+
 ## Limits
 
 In daemon memory only: a restart forgets the board, the same as session
 flags. At most 1024 messages are kept (oldest dropped); bodies are capped at
-16 KiB. There is no push, but `board_read(wait_seconds=N)` long-polls: the
-bridge re-reads the page once a second and returns the moment a message
-arrives, so an idle supervisor spends one turn per N seconds instead of one
-turn per poll. Measured 2026-11-08: 173 of 352 `board_read` calls in 24 h
-returned `messages: []`, each one a full model turn. The wait defaults to 0
-(return immediately, the old behaviour) and is capped at 540 s, below the
-client's tool-call deadline; an empty result carries `next_wait_seconds` so
-the caller re-arms with a wait instead of spinning.
+16 KiB. `board_read(wait_seconds=N)` uses server-side `Condvar` long-polling
+(15 s slices up to 540 s, below the client's tool-call deadline) and wakes the
+moment a message arrives, so an idle supervisor spends one turn per N seconds
+instead of one turn per poll. Measured 2026-11-08: 173 of 352 `board_read`
+calls in 24 h returned `messages: []`, each one a full model turn. The wait
+defaults to 0 (return immediately) and an empty result carries
+`next_wait_seconds` so the caller re-arms with a wait instead of spinning.
 
 The board is the soft channel: the agent reads it only when it polls. To
 put a message in front of a daemon session as a user turn it cannot skip,

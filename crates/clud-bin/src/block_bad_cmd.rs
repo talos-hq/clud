@@ -513,9 +513,11 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         return 0;
     };
     block_bad_cmd_grind_gate::observe(event, raw_payload, &payload);
-    // #2122: a finished Bash call's wall time, for the verify-ratio share.
+    // #2122/#2955: PostToolUse / PostToolUseFailure never enter PreToolUse
+    // command policy, rewrites, or denies — handle them in one dedicated path.
     if matches!(event, "PostToolUse" | "PostToolUseFailure") {
         block_bad_cmd_verify_ratio::record_finish(raw_payload, payload.session_id.as_deref());
+        return run_post_tool_use(invocation, event, &payload, &stdin.text, owner_bypass);
     }
     append_log(&format!(
         "tool_name={:?} cwd={:?} command={:?}",
@@ -4287,19 +4289,60 @@ pub fn session_stats(session_id: &str) -> Option<String> {
     block_bad_cmd_verify_ratio::stats_at(&state_dir, session_id)
 }
 
+/// Dedicated handler for `PostToolUse` / `PostToolUseFailure` (#2955):
+/// runs declared repo hooks (unless opted out), then emits any project-hook
+/// notice and/or opt-in board direct mail at most once without ever entering
+/// `PreToolUse` command policy, rewrites, or denies.
+fn run_post_tool_use(
+    invocation: &HookInvocation,
+    event: &str,
+    payload: &HookPayloadView,
+    stdin_text: &str,
+    owner_bypass: bool,
+) -> i32 {
+    append_log(&format!(
+        "event={event} tool_name={:?} cwd={:?} command={:?}",
+        payload.tool_name,
+        payload.cwd.to_string_lossy(),
+        payload.command
+    ));
+    let opted_out = owner_bypass
+        || (command_opts_out(&payload.command)
+            && !payload
+                .agent_type
+                .as_deref()
+                .is_some_and(block_bad_cmd_grind_caps::is_grind_role));
+    if !opted_out && serves_declared_hooks(invocation) {
+        if let Some(code) = run_declared_hook_checks(event, payload, stdin_text) {
+            return code;
+        }
+    }
+    let _ = print_hook_notice(event, payload);
+    0
+}
+
+#[path = "block_bad_cmd_board_deliver.rs"]
+mod block_bad_cmd_board_deliver;
+
 #[path = "block_bad_cmd_hook_notice.rs"]
 mod block_bad_cmd_hook_notice;
 
-/// Print this call's pending project-hook failure notice as the call's only
-/// output (#1739); whether there was one.
+/// Print this call's pending project-hook failure notice and/or opt-in
+/// `PostToolUse` direct board mail as the call's only output (#1739, #2955).
 fn print_hook_notice(event: &str, payload: &HookPayloadView) -> bool {
-    let Some(notice) = block_bad_cmd_hook_notice::take(payload.session_id.as_deref()) else {
+    let project_notice = block_bad_cmd_hook_notice::take(payload.session_id.as_deref());
+    let board_mail = block_bad_cmd_board_deliver::check_and_claim(event, payload);
+    let mut output = Value::Null;
+    if let Some(notice) = project_notice {
+        output = block_bad_cmd_hook_notice::merge(output, event, &notice);
+    }
+    if let Some(mail) = board_mail {
+        output = block_bad_cmd_hook_notice::merge(output, event, &mail);
+    }
+    if output.is_null() {
         return false;
-    };
-    println!(
-        "{}",
-        block_bad_cmd_hook_notice::merge(Value::Null, event, &notice)
-    );
+    }
+    println!("{output}");
     true
 }
 

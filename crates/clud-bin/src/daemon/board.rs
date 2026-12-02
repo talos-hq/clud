@@ -7,9 +7,9 @@
 //! `repo`/`branch`, and a time-bounded activity lease so agents can see who is
 //! actively working in which checkout and avoid stomping each other.
 
-use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Method, Request};
@@ -26,6 +26,12 @@ const MAX_MESSAGES: usize = 1024;
 const MAX_BODY_CHARS: usize = 16 * 1024;
 const MAX_NAME_CHARS: usize = 256;
 const MAX_PAGE: usize = 128;
+const MAX_DELIVERY_RECIPIENTS: usize = 2048;
+/// Maximum server-side event-wait budget for one `GET /v1/board/messages?wait_ms=...`.
+const MAX_WAIT_MS: u64 = 60_000;
+/// Cap concurrent long-polling waiter threads so `run_dashboard_loop` never blocks
+/// and a burst of clients cannot exhaust OS threads.
+const MAX_BOARD_WAITERS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct BoardMessage {
@@ -48,6 +54,8 @@ struct PostDto {
 struct PageDto {
     messages: Vec<BoardMessage>,
     next_cursor: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claimed: Option<bool>,
 }
 
 fn agents() -> &'static Mutex<Agents> {
@@ -113,13 +121,72 @@ pub(crate) fn release_lease(id: &str) -> Option<AgentCardView> {
         .release(id, now_ms())
 }
 
+/// Options governing event-driven hook delivery, deduplicated reads, and peeks (#2955).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ReadOptions {
+    /// Return only messages directly addressed to `to` (excluding broadcasts).
+    pub direct_only: bool,
+    /// Atomically claim attributed non-self direct messages so racing hooks
+    /// and subsequent manual `board_read` calls never double-deliver them.
+    pub claim: bool,
+    /// Coordinate direct-message deduplication with automatic hook delivery:
+    /// skips already-delivered direct messages (while preserving broadcasts)
+    /// and marks newly returned direct messages as delivered unless `peek` is set.
+    pub dedup_direct: bool,
+    /// Read-only inspection: never advances `delivered_direct`.
+    pub peek: bool,
+    /// Optional exact-match sender allowlist for automatic delivery (`claim`).
+    pub allow_from: Option<Vec<String>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Board {
     messages: VecDeque<BoardMessage>,
     last_cursor: u64,
+    /// Per-recipient cursors of direct messages already delivered via hook or
+    /// `board_read(dedup_direct=true)`. Pruned against the oldest retained
+    /// message cursor so memory stays bounded by `MAX_MESSAGES`.
+    delivered_direct: HashMap<String, BTreeSet<u64>>,
 }
 
 impl Board {
+    fn oldest_cursor(&self) -> u64 {
+        self.messages.front().map_or(u64::MAX, |m| m.cursor)
+    }
+
+    fn prune_delivered(&mut self) {
+        let floor = self.oldest_cursor();
+        self.delivered_direct.retain(|_, set| {
+            set.retain(|&cursor| cursor >= floor);
+            !set.is_empty()
+        });
+    }
+
+    fn record_delivered(&mut self, recipient: &str, cursors: &[u64]) {
+        if recipient.is_empty() || cursors.is_empty() {
+            return;
+        }
+        if !self.delivered_direct.contains_key(recipient)
+            && self.delivered_direct.len() >= MAX_DELIVERY_RECIPIENTS
+        {
+            self.prune_delivered();
+            if self.delivered_direct.len() >= MAX_DELIVERY_RECIPIENTS {
+                if let Some(evict) = self
+                    .delivered_direct
+                    .iter()
+                    .min_by_key(|(_, set)| set.iter().next_back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.delivered_direct.remove(&evict);
+                }
+            }
+        }
+        self.delivered_direct
+            .entry(recipient.to_string())
+            .or_default()
+            .extend(cursors.iter().copied());
+    }
+
     /// Append a message and return it with its assigned cursor.
     pub(crate) fn post(
         &mut self,
@@ -146,10 +213,14 @@ impl Board {
             to: to.to_string(),
             body: body.to_string(),
         };
-        if self.messages.len() == MAX_MESSAGES {
+        let evicted = self.messages.len() == MAX_MESSAGES;
+        if evicted {
             self.messages.pop_front();
         }
         self.messages.push_back(message.clone());
+        if evicted {
+            self.prune_delivered();
+        }
         Ok(message)
     }
 
@@ -173,20 +244,137 @@ impl Board {
         };
         (page, next)
     }
+
+    /// Read messages with optional direct-only filtering, sender allowlist,
+    /// non-destructive peek, and atomic per-recipient direct-message dedup (#2955).
+    pub(crate) fn read_with_options(
+        &mut self,
+        to: &str,
+        after: u64,
+        limit: usize,
+        opts: &ReadOptions,
+    ) -> (Vec<BoardMessage>, u64) {
+        let direct_only = opts.direct_only || opts.claim;
+        if !direct_only && !opts.dedup_direct && opts.allow_from.is_none() {
+            return self.read(to, after, limit);
+        }
+        if direct_only && (to.is_empty() || to == BROADCAST) {
+            return (Vec::new(), after.max(self.last_cursor));
+        }
+        let limit = limit.clamp(1, MAX_PAGE);
+        let check_delivered = !to.is_empty() && (opts.claim || opts.dedup_direct);
+        let delivered = if check_delivered {
+            self.delivered_direct.get(to)
+        } else {
+            None
+        };
+
+        let page: Vec<BoardMessage> = self
+            .messages
+            .iter()
+            .filter(|m| m.cursor > after)
+            .filter(|m| message_matches_read_options(m, to, direct_only, opts, delivered))
+            .take(limit)
+            .cloned()
+            .collect();
+
+        let next = match page.last() {
+            Some(last) if page.len() == limit => last.cursor,
+            _ => after.max(self.last_cursor),
+        };
+
+        if !opts.peek && !to.is_empty() && (opts.claim || opts.dedup_direct) {
+            let direct_cursors: Vec<u64> = page
+                .iter()
+                .filter(|m| m.to == to && m.to != BROADCAST)
+                .map(|m| m.cursor)
+                .collect();
+            self.record_delivered(to, &direct_cursors);
+        }
+
+        (page, next)
+    }
 }
 
-fn board() -> &'static Mutex<Board> {
-    static BOARD: OnceLock<Mutex<Board>> = OnceLock::new();
-    BOARD.get_or_init(|| Mutex::new(Board::default()))
+fn message_matches_read_options(
+    message: &BoardMessage,
+    to: &str,
+    direct_only: bool,
+    opts: &ReadOptions,
+    delivered: Option<&BTreeSet<u64>>,
+) -> bool {
+    let addressed = if direct_only {
+        message.to == to
+    } else {
+        to.is_empty() || message.to == to || message.to == BROADCAST
+    };
+    if !addressed {
+        return false;
+    }
+    if opts.claim && (message.from.is_empty() || message.from == to) {
+        return false;
+    }
+    if let Some(allowed) = opts.allow_from.as_ref() {
+        if !allowed.iter().any(|sender| sender == &message.from) {
+            return false;
+        }
+    }
+    if message.to == to && message.to != BROADCAST {
+        if let Some(seen) = delivered {
+            if seen.contains(&message.cursor) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn board_signal() -> &'static (Mutex<Board>, Condvar) {
+    static BOARD: OnceLock<(Mutex<Board>, Condvar)> = OnceLock::new();
+    BOARD.get_or_init(|| (Mutex::new(Board::default()), Condvar::new()))
+}
+
+fn waiter_count() -> &'static Mutex<usize> {
+    static COUNT: OnceLock<Mutex<usize>> = OnceLock::new();
+    COUNT.get_or_init(|| Mutex::new(0))
+}
+
+struct BoardWaiterSlot;
+
+impl BoardWaiterSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut count = waiter_count()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *count >= MAX_BOARD_WAITERS {
+            return None;
+        }
+        *count += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for BoardWaiterSlot {
+    fn drop(&mut self) {
+        let mut count = waiter_count()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+    }
 }
 
 /// Best-effort system notice to one board address, never a broadcast.
 pub(super) fn notify(to: &str, body: &str) {
     if to.trim() != "all" {
-        let _ = board()
+        let (lock, cv) = board_signal();
+        let posted = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .post("clud", to, body, now_ms());
+            .post("clud", to, body, now_ms())
+            .is_ok();
+        if posted {
+            cv.notify_all();
+        }
     }
 }
 
@@ -279,14 +467,29 @@ fn handle_post_message(mut request: Request) {
         );
         return;
     };
-    let posted = board()
+    let (lock, cv) = board_signal();
+    let posted = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .post(&dto.from, &dto.to, &dto.body, now_ms());
     match posted {
-        Ok(message) => respond_serialized(request, 201, &message),
+        Ok(message) => {
+            cv.notify_all();
+            respond_serialized(request, 201, &message);
+        }
         Err(message) => error(request, 400, "invalid_request", message),
     }
+}
+
+fn parse_allow_from(url: &str) -> Option<Vec<String>> {
+    let raw = query_decoded(url, "allow_from")?;
+    let senders: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!senders.is_empty()).then_some(senders)
 }
 
 fn handle_get_messages(request: Request, url: &str) {
@@ -299,18 +502,122 @@ fn handle_get_messages(request: Request, url: &str) {
     let limit = query_value(url, "limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(MAX_PAGE);
-    let (messages, next_cursor) = board()
+    let wait_ms = query_value(url, "wait_ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(MAX_WAIT_MS);
+    let opts = ReadOptions {
+        direct_only: query_bool(url, "direct_only"),
+        claim: query_bool(url, "claim"),
+        dedup_direct: query_bool(url, "dedup_direct"),
+        peek: query_bool(url, "peek"),
+        allow_from: parse_allow_from(url),
+    };
+
+    let claimed = (opts.claim && !opts.peek).then_some(true);
+    let (lock, _) = board_signal();
+    let (messages, next_cursor) = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .read(&to, after, limit);
-    respond_serialized(
-        request,
-        200,
-        &PageDto {
-            messages,
-            next_cursor,
-        },
-    );
+        .read_with_options(&to, after, limit, &opts);
+    if !messages.is_empty() || wait_ms == 0 {
+        respond_serialized(
+            request,
+            200,
+            &PageDto {
+                messages,
+                next_cursor,
+                claimed,
+            },
+        );
+        return;
+    }
+
+    let Some(slot) = BoardWaiterSlot::try_acquire() else {
+        respond_serialized(
+            request,
+            200,
+            &PageDto {
+                messages,
+                next_cursor,
+                claimed,
+            },
+        );
+        return;
+    };
+
+    let spawn = std::thread::Builder::new()
+        .name("clud-board-wait".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            wait_for_messages_and_respond(request, to, after, limit, opts, wait_ms);
+        });
+    if spawn.is_err() {
+        // Thread creation failed; slot was already moved/dropped on error.
+    }
+}
+
+fn wait_for_messages_and_respond(
+    request: Request,
+    to: String,
+    after: u64,
+    limit: usize,
+    opts: ReadOptions,
+    wait_ms: u64,
+) {
+    let claimed = (opts.claim && !opts.peek).then_some(true);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let (lock, cv) = board_signal();
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        let (messages, next_cursor) = guard.read_with_options(&to, after, limit, &opts);
+        if !messages.is_empty() {
+            drop(guard);
+            respond_serialized(
+                request,
+                200,
+                &PageDto {
+                    messages,
+                    next_cursor,
+                    claimed,
+                },
+            );
+            return;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            drop(guard);
+            respond_serialized(
+                request,
+                200,
+                &PageDto {
+                    messages,
+                    next_cursor,
+                    claimed,
+                },
+            );
+            return;
+        };
+        let (next_guard, wait_res) = cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next_guard;
+        if wait_res.timed_out() {
+            let (messages, next_cursor) = guard.read_with_options(&to, after, limit, &opts);
+            drop(guard);
+            respond_serialized(
+                request,
+                200,
+                &PageDto {
+                    messages,
+                    next_cursor,
+                    claimed,
+                },
+            );
+            return;
+        }
+    }
 }
 
 /// Snapshot live worktree occupancy directly from the in-memory board directory
@@ -637,5 +944,151 @@ mod tests {
         );
         assert_eq!(query_value(url, "after"), Some("4"));
         assert_eq!(query_value(url, "limit"), None);
+    }
+
+    #[test]
+    fn claim_and_dedup_direct_prevent_duplicates_while_preserving_broadcasts() {
+        let mut board = Board::default();
+        board.post("clud", BROADCAST, "everyone-1", 1).unwrap();
+        board.post("clud", "a", "direct-1", 2).unwrap();
+        board.post("rogue", "a", "unlisted-1", 3).unwrap();
+        board.post("", "a", "anonymous-1", 4).unwrap();
+        board.post("a", "a", "self-note", 5).unwrap();
+
+        let hook_opts = ReadOptions {
+            direct_only: true,
+            claim: true,
+            allow_from: Some(vec!["clud".to_string()]),
+            ..ReadOptions::default()
+        };
+        // First hook claim gets only the authorized non-self direct message.
+        let (claimed, _) = board.read_with_options("a", 0, 10, &hook_opts);
+        assert_eq!(
+            claimed.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["direct-1"]
+        );
+        // Second racing hook sees nothing.
+        let (claimed_again, _) = board.read_with_options("a", 0, 10, &hook_opts);
+        assert!(claimed_again.is_empty());
+
+        // Non-destructive peek sees remaining unread direct messages without consuming them.
+        let peek_opts = ReadOptions {
+            direct_only: true,
+            dedup_direct: true,
+            peek: true,
+            ..ReadOptions::default()
+        };
+        let (peeked, _) = board.read_with_options("a", 0, 10, &peek_opts);
+        assert_eq!(
+            peeked.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["unlisted-1", "anonymous-1", "self-note"]
+        );
+
+        // Manual board_read(after=-1 -> dedup_direct=true) gets broadcasts + unclaimed direct
+        // mail, and never duplicates `direct-1`.
+        let manual_opts = ReadOptions {
+            dedup_direct: true,
+            ..ReadOptions::default()
+        };
+        let (manual, next) = board.read_with_options("a", 0, 10, &manual_opts);
+        assert_eq!(
+            manual.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["everyone-1", "unlisted-1", "anonymous-1", "self-note"]
+        );
+        assert_eq!(next, 5);
+
+        // A later hook claim with no allowlist still sees zero duplicates for messages
+        // already returned by manual board_read.
+        let any_sender_hook = ReadOptions {
+            direct_only: true,
+            claim: true,
+            ..ReadOptions::default()
+        };
+        let (after_manual, _) = board.read_with_options("a", 0, 10, &any_sender_hook);
+        assert!(after_manual.is_empty());
+
+        // Explicit history replay (no dedup_direct/claim) still returns the full backlog.
+        let (replay, _) = board.read_with_options("a", 0, 10, &ReadOptions::default());
+        assert_eq!(replay.len(), 5);
+    }
+
+    #[test]
+    fn claim_without_direct_only_still_enforces_direct_sender_and_allowlist() {
+        let mut board = Board::default();
+        board.post("clud", BROADCAST, "broadcast", 1).unwrap();
+        board.post("", "a", "anon", 2).unwrap();
+        board.post("a", "a", "self", 3).unwrap();
+        board.post("rogue", "a", "unlisted", 4).unwrap();
+        board.post("clud", "a", "allowed", 5).unwrap();
+
+        // Even if a caller omits `direct_only`, `claim=true` must still imply
+        // direct-only and reject broadcasts, anonymous, self, and unlisted senders.
+        let claim_only = ReadOptions {
+            claim: true,
+            allow_from: Some(vec!["clud".to_string()]),
+            ..ReadOptions::default()
+        };
+        let (claimed, _) = board.read_with_options("a", 0, 10, &claim_only);
+        assert_eq!(
+            claimed.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["allowed"]
+        );
+        // Empty/broadcast recipient under claim=true must return nothing.
+        assert!(board.read_with_options("", 0, 10, &claim_only).0.is_empty());
+        assert!(board
+            .read_with_options(BROADCAST, 0, 10, &claim_only)
+            .0
+            .is_empty());
+
+        // Standalone `allow_from` without `claim` or `direct_only` still filters by sender.
+        let sender_only = ReadOptions {
+            allow_from: Some(vec!["rogue".to_string()]),
+            ..ReadOptions::default()
+        };
+        let (filtered, _) = board.read_with_options("a", 0, 10, &sender_only);
+        assert_eq!(
+            filtered.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["unlisted"]
+        );
+    }
+
+    #[test]
+    fn board_condvar_wakes_waiter_immediately_on_post() {
+        let pair = std::sync::Arc::new((Mutex::new(Board::default()), Condvar::new()));
+        let poster = std::sync::Arc::clone(&pair);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            let (lock, cv) = &*poster;
+            lock.lock()
+                .unwrap()
+                .post("clud", "waiter", "ping", 10)
+                .unwrap();
+            cv.notify_all();
+        });
+
+        let started = Instant::now();
+        let (lock, cv) = &*pair;
+        let mut guard = lock.lock().unwrap();
+        let deadline = started + Duration::from_secs(5);
+        let received = loop {
+            let (msgs, _) = guard.read("waiter", 0, 10);
+            if !msgs.is_empty() {
+                break msgs;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for board wakeup");
+            let (next_guard, _) = cv.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+        };
+        drop(guard);
+        handle.join().unwrap();
+
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].body, "ping");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected prompt wakeup, took {:?}",
+            started.elapsed()
+        );
     }
 }
