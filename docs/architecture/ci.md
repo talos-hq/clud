@@ -1262,6 +1262,36 @@ hashes against the lock. Verified reads refresh the archive's age for the
 existing assets collector. A cold slot rebuilds an invalid archive under the
 publication lock. If the mirror is unavailable, the build uses regular uv sync.
 
+### Artifact upload compression on self-hosted runners
+
+`actions/upload-artifact` with `compression-level: 0` was originally adopted
+for GitHub-hosted Azure runners, which sit on multi-Gbps Azure-to-Azure links
+where single-threaded Node.js zlib compression costs more wall-clock time than
+transferring raw bytes. Self-hosted Dell runners sit behind a shared ~30–35 Mbps
+site WAN uplink, so uploading raw uncompressed binaries inside a
+`compression-level: 0` zip turns every build job into a severe WAN bottleneck.
+
+Rule for every build/test bundle and binary artifact uploaded from CI:
+
+1. **Pre-compress before upload.** Never upload uncompressed binaries with
+   `compression-level: 0`.
+2. **Prefer `soldr archive` when `soldr` is installed** — it streams a staging
+   directory through soldr's in-process multithreaded `tar` + `zstd` encoder
+   across all available cores at near-theoretical speed (and extracts in-process
+   without requiring external `tar`/`zstd` binaries):
+   - Pack: `soldr archive --stage-dir <DIR> --output <FILE.tar.zst>`
+   - Extract: `soldr archive --input <FILE.tar.zst> --extract-dir <DIR>`
+   (`soldr archive` writes deterministic GNU tar headers at zstd level 19 and
+   sets executable mode `0o755` on binaries while keeping `manifest.json` and
+   `.pdb` at `0o644`.)
+3. **Otherwise compress with `zstd` level 9** (e.g. `zstd -9 -T0` or
+   `tar -cf - <DIR> | zstd -9 -T0 -o <FILE.tar.zst>`), when `soldr` is not
+   present on the runner or when explicit level-9 / long-window tuning is
+   needed.
+4. **Keep `compression-level: 0` on `actions/upload-artifact` once
+   pre-compressed.** That avoids wasting single-threaded Node.js CPU trying to
+   re-compress an already-compressed `.zst` payload.
+
 ## Release profile containment
 
 Installer acceptance on a PR runs only while it has the `ci-full` label
