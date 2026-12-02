@@ -383,21 +383,29 @@ def test_subagent_status_preserves_own_worktree_git_facts_without_repeating_cwd(
     assert Path(card["worktree"]) == sub_repo.resolve()
 
 
-def test_board_agents_and_repos_forward_filters(bridge, fake_api, fake_directory) -> None:
+def test_board_agents_and_repos_forward_filters(
+    bridge, fake_api, fake_directory, tmp_path
+) -> None:
     del fake_directory
+    target = tmp_path / "repo"
+    target.mkdir()
     asyncio.run(
-        bridge.board_agents(parent="boss", repo="talos-hq/clud", cwd="/r", active_only=True)
+        bridge.board_agents(
+            parent="boss", repo="talos-hq/clud", cwd=str(target), active_only=True
+        )
     )
     _, agents_path, _ = fake_api[-1]
     assert agents_path.startswith("/v1/board/agents?")
-    assert "parent=boss" in agents_path
-    assert "repo=talos-hq%2Fclud" in agents_path
-    assert "cwd=%2Fr" in agents_path
-    assert "active_only=true" in agents_path
+    agents_qs = urllib.parse.parse_qs(urllib.parse.urlparse(agents_path).query)
+    assert agents_qs["parent"] == ["boss"]
+    assert agents_qs["repo"] == ["talos-hq/clud"]
+    assert Path(agents_qs["cwd"][0]) == target.resolve()
+    assert agents_qs["active_only"] == ["true"]
 
-    asyncio.run(bridge.board_repos(repo="talos-hq/clud", cwd="/r", active_only=True))
+    asyncio.run(bridge.board_repos(repo="talos-hq/clud", cwd=str(target), active_only=True))
     _, repos_path, _ = fake_api[-1]
     assert repos_path.startswith("/v1/board/repos?")
-    assert "repo=talos-hq%2Fclud" in repos_path
-    assert "cwd=%2Fr" in repos_path
-    assert "active_only=true" in repos_path
+    repos_qs = urllib.parse.parse_qs(urllib.parse.urlparse(repos_path).query)
+    assert repos_qs["repo"] == ["talos-hq/clud"]
+    assert Path(repos_qs["cwd"][0]) == target.resolve()
+    assert repos_qs["active_only"] == ["true"]
