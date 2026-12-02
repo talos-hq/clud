@@ -28,6 +28,10 @@ pub const CMD_SCAN: &str = "clud-cmd-scan";
 pub const LEGACY_CMD_SCAN: &str = "clud-block-bad-cmd";
 /// The `--registry` / passthrough personality's own name.
 pub const SHIM: &str = "clud-shim";
+/// The downloaded remote-assistance personality (`clud.bot/clud-remote`).
+pub const CLUD_REMOTE: &str = "clud-remote";
+/// Harmonized remote-assistance download alias (`clud.bot/zach-help-me`, PR #3050).
+pub const ZACH_HELP_ME: &str = "zach-help-me";
 
 /// `clud __cmd-scan`.
 pub const CMD_SCAN_SUBCOMMAND: &str = "__cmd-scan";
@@ -45,6 +49,8 @@ pub enum Personality {
     /// `clud-remote-shell`: the remote-assistance PTY's session leader.
     RemoteShell,
     Installer,
+    /// `clud-remote` (and `zach-help-me`): downloaded aliases that connect directly to `clud.bot`.
+    RemoteConnect,
 }
 
 /// Every name `clud` answers to besides its own, in materialization order.
@@ -72,16 +78,28 @@ pub fn personality_for(argv0: &OsStr) -> Option<Personality> {
     personality_for_name(&name)
 }
 
-fn personality_for_name(name: &str) -> Option<Personality> {
-    let stem = name
-        .strip_suffix(')')
+/// Strip an optional browser download duplicate suffix (`" (1)"`, `" (12)"`).
+fn download_stem(name: &str) -> &str {
+    name.strip_suffix(')')
         .and_then(|name| {
             let (stem, number) = name.rsplit_once(" (")?;
             (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(stem)
         })
-        .unwrap_or(name);
+        .unwrap_or(name)
+}
+
+/// Invoked download-alias stem (`clud-remote`, `zach-help-me`, ...), normalized.
+pub(crate) fn download_alias_stem(argv0: &OsStr) -> Option<String> {
+    let name = shim_registry::invoked_name(argv0)?.to_ascii_lowercase();
+    Some(download_stem(&name).to_string())
+}
+
+fn personality_for_name(name: &str) -> Option<Personality> {
+    let stem = download_stem(name);
     if matches!(stem, "clud-installer" | "clud-install" | "clud-setup") {
         Some(Personality::Installer)
+    } else if matches!(stem, CLUD_REMOTE | ZACH_HELP_ME) {
+        Some(Personality::RemoteConnect)
     } else if name == "clud-secret" {
         Some(Personality::Secret)
     } else if name == "clud-askpass" {
@@ -145,6 +163,7 @@ fn run_personality(personality: Personality, argv: &[OsString]) -> i32 {
         Personality::Askpass => crate::secret_prompt::run_askpass(argv),
         Personality::RemoteShell => crate::platform::remote_shell::run(argv),
         Personality::Shim => crate::shim_main::run(argv),
+        Personality::RemoteConnect => crate::remote_connect::run_download_alias(argv),
     }
 }
 
@@ -229,6 +248,48 @@ mod tests {
         ] {
             assert_eq!(personality(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn remote_connect_download_names_dispatch() {
+        for alias in [CLUD_REMOTE, ZACH_HELP_ME] {
+            for case in [alias.to_string(), alias.to_ascii_uppercase()] {
+                for suffix in ["", ".exe", " (1)", " (12).EXE"] {
+                    for prefix in ["", "/downloads/", "C:\\Downloads\\"] {
+                        let argv0 = format!("{prefix}{case}{suffix}");
+                        assert_eq!(
+                            personality(&argv0),
+                            Some(Personality::RemoteConnect),
+                            "{argv0}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            personality("clud-remote-shell"),
+            Some(Personality::RemoteShell)
+        );
+        for name in [
+            "clud-remote-old",
+            "clud-remote.txt",
+            "clud-remote ()",
+            "clud-remote (x).exe",
+            "clud-remote (1).exe.bak",
+            "/clud-remote/clud",
+            "zach-help-me-old",
+            "zach-help-me.txt",
+            "remote",
+            "help-me",
+        ] {
+            assert_eq!(personality(name), None, "{name}");
+        }
+        assert!(
+            !alias_names()
+                .iter()
+                .any(|name| name == CLUD_REMOTE || name == ZACH_HELP_ME),
+            "downloaded support aliases must not be materialized as session shims"
+        );
     }
 
     fn personality(argv0: &str) -> Option<Personality> {
