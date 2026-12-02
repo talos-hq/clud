@@ -409,3 +409,60 @@ def test_board_agents_and_repos_forward_filters(
     assert repos_qs["repo"] == ["talos-hq/clud"]
     assert Path(repos_qs["cwd"][0]) == target.resolve()
     assert repos_qs["active_only"] == ["true"]
+
+
+def test_fallback_mcp_identity_when_env_vars_unset_and_shutdown_release(
+    bridge, fake_api, fake_directory, tmp_path, monkeypatch
+) -> None:
+    del fake_directory
+    monkeypatch.setenv("CLUD_BOARD_ID", "   ")
+    monkeypatch.setenv("CLUD_SESSION_ID", "")
+    monkeypatch.setattr(bridge, "_fallback_board_id", None)
+    monkeypatch.setattr(bridge, "_fallback_lease_claimed", False)
+    monkeypatch.setattr(bridge, "_fallback_lease_endpoint", None)
+
+    # Fallback id is stable within the process even when env vars are whitespace-only.
+    first_id = bridge._board_identity()
+    second_id = bridge._board_identity()
+    assert first_id == second_id
+    assert first_id.startswith("mcp-")
+
+    # board_post carries non-empty `from`.
+    posted = json.loads(asyncio.run(bridge.board_post("all", "standalone ping")))
+    assert posted["from"] == first_id
+
+    # Clearing via board_status("") clears fallback tracking -> lifespan sends no extra POST.
+    monkeypatch.chdir(tmp_path)
+    asyncio.run(bridge.board_status("investigating logs"))
+    assert bridge._fallback_lease_claimed is True
+    assert bridge._fallback_lease_endpoint is not None
+    asyncio.run(bridge.board_status(""))
+    assert bridge._fallback_lease_claimed is False
+    assert bridge._fallback_lease_endpoint is None
+
+    async def _run_lifespan() -> None:
+        async with bridge._gateway_lifespan(bridge.server):
+            pass
+
+    calls_before = len(fake_api)
+    asyncio.run(_run_lifespan())
+    assert len(fake_api) == calls_before
+
+    # Re-claiming under fallback id and exiting lifespan releases via cached
+    # endpoint WITHOUT calling _discover_api() again (never respawns daemon).
+    asyncio.run(bridge.board_status("holding worktree"))
+
+    async def _fail_discover():
+        raise AssertionError("_discover_api must not be called during shutdown release")
+
+    monkeypatch.setattr(bridge, "_discover_api", _fail_discover)
+    asyncio.run(_run_lifespan())
+    assert fake_api[-1] == ("POST", "/v1/board/agents", {"id": first_id, "release": True})
+    assert bridge._fallback_lease_claimed is False
+    assert bridge._fallback_lease_endpoint is None
+
+    # Explicit CLUD_SESSION_ID / CLUD_BOARD_ID override fallback immediately.
+    monkeypatch.setenv("CLUD_SESSION_ID", "explicit-sess")
+    assert bridge._board_identity() == "explicit-sess"
+    monkeypatch.setenv("CLUD_BOARD_ID", "explicit-board")
+    assert bridge._board_identity() == "explicit-board"

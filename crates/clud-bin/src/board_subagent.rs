@@ -80,7 +80,7 @@ fn slug(raw: &str) -> String {
         .to_string()
 }
 
-fn short_agent_suffix(agent_id: &str) -> String {
+pub(crate) fn short_agent_suffix(agent_id: &str) -> String {
     slug(agent_id).chars().take(AGENT_ID_CHARS).collect()
 }
 

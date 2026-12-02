@@ -21,8 +21,11 @@ launched with clud's MCP bridge reads its own mail.
 ## Addressing
 
 An agent's board id is `CLUD_BOARD_ID` when set, otherwise the
-`CLUD_SESSION_ID` clud mints for every launch. A spawner that wants a stable
-name sets `CLUD_BOARD_ID` in the child's environment. A turn the daemon
+`CLUD_SESSION_ID` clud mints for every launch, otherwise (for standalone MCP
+clients like Hermes launched outside `clud`, `#3056`) a stable per-process
+fallback `mcp-<pid>-<hex>` whose lease is released on bridge shutdown via the
+cached daemon endpoint without spawning a stopped daemon. A spawner that wants
+a stable name sets `CLUD_BOARD_ID` in the child's environment. A turn the daemon
 runs for an API session (the bridge's `session_start`) gets `CLUD_BOARD_ID`
 set to that session's id, so the creator can steer the agent with
 `board_post(to=session_id, ...)`. The recipient `all`
@@ -66,6 +69,16 @@ lease fields (`state`: `"active"` | `"idle"`, `lease_remaining_ms`, `idle_ms`).
     `CLUD_SESSION_ID` (minting a child id + `CLUD_BOARD_PARENT` when nested
     under `IN_CLUD=1`), register a bounded 5 m lease on start, renew throttled
     while streaming output in non-interactive runs, and release on exit.
+- **Pre-edit advisory stomp warning (`#3056`):** `block_bad_cmd_stomp.rs`
+  inspects `PreToolUse` on file-mutating tools (`Write`, `Edit`, `MultiEdit`,
+  `NotebookEdit`, `apply_patch`), resolves target file path(s) to their
+  canonical worktree, and queries
+  `GET /v1/board/agents?cwd=<worktree>&active_only=true` (150ms connect / 300ms
+  timeout, 10s per-worktree cache, bounded cache/dedup pruning). When another
+  active unrelated agent (excluding self and own `parent`) occupies that
+  worktree, it emits a single deduplicated `additionalContext` notice per
+  `(session, worktree, peer_ids)` — strictly advisory (always exits 0, even in
+  `--unsafe` mode).
 - **Relationship to [checkout claims](checkout-claims.md):** `checkout_claims`
   (`clud claim`, `clud grind/do/fix`) remains the hard exclusive git-mutation
   lock for foreground `clud` sessions; board leases provide the advisory

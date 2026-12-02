@@ -56,10 +56,11 @@ mod worker_shared;
 pub(crate) use api_http_client::ApiClient;
 pub(crate) use board::MAX_LEASE_TTL_MS as BOARD_MAX_LEASE_TTL_MS;
 pub(crate) use board_client::{
-    post_board_agent, resolve_state_dir as resolve_board_state_dir,
+    get_board_agents_for_worktree, post_board_agent, resolve_state_dir as resolve_board_state_dir,
     touch_foreground_board_lease_throttled,
 };
 pub use board_client::{start_foreground_board_presence, ForegroundBoardPresence};
+pub(crate) use board_location::resolve_cwd as resolve_board_location_for_cwd;
 pub(crate) use checkout_claims::claimed_by_other;
 pub use checkout_claims::{
     foreground_session_id, run_claim_command, start_foreground_presence, ForegroundCheckoutPresence,
