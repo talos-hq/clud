@@ -466,3 +466,87 @@ def test_fallback_mcp_identity_when_env_vars_unset_and_shutdown_release(
     assert bridge._board_identity() == "explicit-sess"
     monkeypatch.setenv("CLUD_BOARD_ID", "explicit-board")
     assert bridge._board_identity() == "explicit-board"
+
+
+def test_board_read_sends_dedup_direct_and_wait_ms_for_default_cursor_only(
+    bridge, fake_api
+) -> None:
+    asyncio.run(bridge.board_post("sess-1", "hi"))
+    asyncio.run(bridge.board_read())
+    _, default_path, _ = fake_api[-1]
+    default_qs = urllib.parse.parse_qs(urllib.parse.urlparse(default_path).query)
+    assert default_qs["dedup_direct"] == ["true"]
+    assert "wait_ms" not in default_qs
+
+    # Explicit after=0 replay omits dedup_direct so history replay stays intact.
+    asyncio.run(bridge.board_read(after=0))
+    _, replay_path, _ = fake_api[-1]
+    replay_qs = urllib.parse.parse_qs(urllib.parse.urlparse(replay_path).query)
+    assert "dedup_direct" not in replay_qs
+
+    # Blocking wait passes server-side wait_ms bounded by the slice cap.
+    asyncio.run(bridge.board_post("sess-1", "wake"))
+    asyncio.run(bridge.board_read(wait_seconds=30))
+    _, wait_path, _ = fake_api[-1]
+    wait_qs = urllib.parse.parse_qs(urllib.parse.urlparse(wait_path).query)
+    assert wait_qs["dedup_direct"] == ["true"]
+    assert int(wait_qs["wait_ms"][0]) <= int(bridge._BOARD_LONG_POLL_SLICE_SECONDS * 1000)
+
+
+def test_peek_unread_board_hint_reports_unread_without_consuming(
+    bridge, monkeypatch
+) -> None:
+    seen_paths: list[str] = []
+
+    async def api(endpoint, method, path, body=None, headers=None):
+        del endpoint, method, body, headers
+        seen_paths.append(path)
+        return 200, {
+            "messages": [
+                {"cursor": 4, "from": "hermes", "to": "sess-1", "body": "pivot"},
+                {"cursor": 7, "from": "clud", "to": "sess-1", "body": "status?"},
+            ],
+            "next_cursor": 7,
+        }
+
+    monkeypatch.setattr(bridge, "_api", api)
+    monkeypatch.setattr(bridge, "_board_cursor", 2)
+    monkeypatch.setenv("CLUD_SESSION_ID", "sess-1")
+    monkeypatch.delenv("CLUD_BOARD_ID", raising=False)
+
+    hint = asyncio.run(
+        bridge._peek_unread_board_hint(bridge.DaemonEndpoint("http://127.0.0.1:1", "tok"))
+    )
+    assert hint is not None
+    assert hint["count"] == 2
+    assert hint["senders"] == ["hermes", "clud"]
+    assert hint["latest_cursor"] == 7
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(seen_paths[0]).query)
+    assert qs["direct_only"] == ["true"]
+    assert qs["dedup_direct"] == ["true"]
+    assert qs["peek"] == ["true"]
+    assert qs["after"] == ["2"]
+    # Cursor must remain untouched after a peek.
+    assert bridge._board_cursor == 2
+
+
+def test_peek_unread_board_hint_ignores_broadcasts_from_older_daemon(
+    bridge, monkeypatch
+) -> None:
+    async def api(endpoint, method, path, body=None, headers=None):
+        del endpoint, method, path, body, headers
+        return 200, {
+            "messages": [
+                {"cursor": 1, "from": "clud", "to": "all", "body": "broadcast only"},
+            ],
+            "next_cursor": 1,
+        }
+
+    monkeypatch.setattr(bridge, "_api", api)
+    monkeypatch.setenv("CLUD_SESSION_ID", "sess-1")
+    monkeypatch.delenv("CLUD_BOARD_ID", raising=False)
+
+    hint = asyncio.run(
+        bridge._peek_unread_board_hint(bridge.DaemonEndpoint("http://127.0.0.1:1", "tok"))
+    )
+    assert hint is None
