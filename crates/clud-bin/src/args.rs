@@ -1533,8 +1533,6 @@ pub struct GcBranchesArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
-    /// Compare backend latency with isolated, validated samples.
-    Ab(crate::ab::AbArgs),
     /// Connect to an operator for consent-gated remote assistance.
     Remote {
         #[command(subcommand)]
@@ -2373,7 +2371,6 @@ pub enum GcSubcommand {
 }
 
 pub(crate) const TOP_LEVEL_SUBCOMMANDS: &[&str] = &[
-    "ab",
     "remote",
     "clud.bot",
     "connect",
@@ -2853,10 +2850,6 @@ fn split_inline_key_assignments(raw: &[String]) -> Result<Vec<String>, String> {
 }
 
 pub(crate) const SPLITTER_VALUE_FLAGS: &[&str] = &[
-    "--backends",
-    "--prompt-file",
-    "--runs",
-    "--model-map",
     "--shell",
     "--repo",
     "--install-version",
@@ -3248,16 +3241,6 @@ mod arg_parser_stack_tests {
                     ],
                     vec!["clud", "auth", "status", "--json"],
                     vec!["clud", "tool", "log", "--grep", "needle"],
-                    vec![
-                        "clud",
-                        "ab",
-                        "--backends",
-                        "claude,codex",
-                        "--prompt-file",
-                        "prompt.txt",
-                        "--runs",
-                        "1",
-                    ],
                 ] {
                     eprintln!("parse {argv:?}");
                     let result = <Args as Parser>::try_parse_from(argv.clone());

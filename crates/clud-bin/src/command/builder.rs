@@ -1385,7 +1385,6 @@ fn build_launch_plan_for_target_at(
             }
         }
         Some(Command::SetSoul(_))
-        | Some(Command::Ab(_))
         | Some(Command::Remote { .. } | Command::CludBot)
         | Some(Command::Connect { .. })
         | Some(Command::Serve(_))
