@@ -25,6 +25,22 @@ pub fn register_dnd_pty_bracketed(
     }
 }
 
+/// Register the console IDropTarget for a PTY launch, choosing bracketed-paste
+/// path injection for harnesses like Antigravity CLI (`agy`) that require it.
+pub fn register_dnd_pty_for_mode(
+    dnd_enabled: bool,
+    bracketed: bool,
+) -> (Option<impl Sized>, Option<Receiver<Vec<u8>>>) {
+    if !dnd_enabled {
+        return (None, None);
+    }
+    if bracketed {
+        crate::startup::try_register_console_drop_target_pty_bracketed()
+    } else {
+        crate::startup::try_register_console_drop_target_pty()
+    }
+}
+
 /// Start the native console-input reader for one PTY iteration (#141,
 /// #575). The returned guard's Drop retires the reader's channel.
 pub fn spawn_console_input_for_iteration() -> (Option<Receiver<Vec<u8>>>, Option<impl Sized>) {

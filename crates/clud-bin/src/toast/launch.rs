@@ -185,6 +185,10 @@ mod tests {
             fallback_for_harness(Backend::Codex, None),
             Fallback::Title
         ));
+        assert!(matches!(
+            fallback_for_harness(Backend::Antigravity, None),
+            Fallback::Title
+        ));
     }
 
     #[test]

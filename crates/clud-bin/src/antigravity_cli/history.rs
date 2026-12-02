@@ -25,7 +25,34 @@ struct Page {
     next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LatestSession {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 pub(super) fn list(executable: &str, cwd: &Path) -> Result<Vec<(String, String)>, String> {
+    let sessions = fetch_sessions(executable, cwd, Duration::from_secs(15))?;
+    Ok(format_sessions(sessions))
+}
+
+pub(super) fn latest_for_cwd(
+    executable: &str,
+    cwd: &Path,
+) -> Result<Option<LatestSession>, String> {
+    let sessions = fetch_sessions(executable, cwd, Duration::from_secs(3))?;
+    Ok(newest_unique_sessions(sessions)
+        .into_iter()
+        .next()
+        .map(|session| LatestSession {
+            session_id: session.session_id,
+            title: session.title,
+            updated_at: session.updated_at,
+        }))
+}
+
+fn fetch_sessions(executable: &str, cwd: &Path, timeout: Duration) -> Result<Vec<Session>, String> {
     let process = NativeProcess::new(ProcessConfig {
         command: crate::subprocess::command_spec_for_subprocess(vec![
             executable.to_string(),
@@ -42,7 +69,7 @@ pub(super) fn list(executable: &str, cwd: &Path) -> Result<Vec<(String, String)>
         address_space_limit_bytes: None,
     });
     process.start().map_err(|error| error.to_string())?;
-    let result = read_history(&process, cwd, Instant::now() + Duration::from_secs(15));
+    let result = read_history(&process, cwd, Instant::now() + timeout);
     let _ = process.close_stdin();
     if process.wait(Some(Duration::from_millis(500))).is_err() {
         let _ = process.kill();
@@ -55,7 +82,7 @@ fn read_history(
     process: &NativeProcess,
     cwd: &Path,
     deadline: Instant,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<Session>, String> {
     let initialized = request(
         process,
         1,
@@ -78,7 +105,7 @@ fn read_history(
         let page: Page = serde_json::from_value(value).map_err(|error| error.to_string())?;
         sessions.extend(page.sessions);
         match page.next_cursor {
-            None => return Ok(format_sessions(sessions)),
+            None => return Ok(sessions),
             Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
             Some(_) => return Err("Antigravity repeated an ACP history cursor".into()),
         }
@@ -120,7 +147,7 @@ fn request(
     }
 }
 
-fn format_sessions(mut sessions: Vec<Session>) -> Vec<(String, String)> {
+fn newest_unique_sessions(mut sessions: Vec<Session>) -> Vec<Session> {
     // Antigravity emits updatedAt in UTC ISO 8601. Preserve the server's
     // order for equal values and place sessions without a timestamp last.
     fn utc_order(session: &Session) -> Option<&str> {
@@ -137,6 +164,12 @@ fn format_sessions(mut sessions: Vec<Session>) -> Vec<(String, String)> {
             super::is_conversation_id(&session.session_id)
                 && seen.insert(session.session_id.clone())
         })
+        .collect()
+}
+
+fn format_sessions(sessions: Vec<Session>) -> Vec<(String, String)> {
+    newest_unique_sessions(sessions)
+        .into_iter()
         .map(|session| {
             let title = session
                 .title
