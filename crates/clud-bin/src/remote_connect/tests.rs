@@ -85,3 +85,84 @@ fn sudo_is_advertised_only_on_a_terminal_off_windows() {
         assert_eq!(caps(true), serde_json::json!(["pty", "resume", "sudo"]));
     }
 }
+
+#[test]
+fn clud_remote_defaults_to_clud_bot_and_restricts_override_to_loopback() {
+    use super::{invoked_remote_alias_name, resolve_remote_alias, RemoteAliasCommand};
+    use std::ffi::OsString;
+
+    let empty: Vec<OsString> = Vec::new();
+    assert_eq!(
+        invoked_remote_alias_name(&[OsString::from("C:\\Downloads\\CLUD-REMOTE (1).EXE")]),
+        "clud-remote"
+    );
+    assert_eq!(
+        invoked_remote_alias_name(&[OsString::from("/tmp/zach-help-me (2)")]),
+        "zach-help-me"
+    );
+    assert_eq!(
+        resolve_remote_alias("clud-remote", &empty, None),
+        Ok(RemoteAliasCommand::Connect("clud.bot".into()))
+    );
+    assert_eq!(
+        resolve_remote_alias("clud-remote", &empty, Some("  ")),
+        Ok(RemoteAliasCommand::Connect("clud.bot".into()))
+    );
+    assert_eq!(
+        resolve_remote_alias("clud-remote", &empty, Some("https://clud.bot/")),
+        Ok(RemoteAliasCommand::Connect("clud.bot".into()))
+    );
+    assert_eq!(
+        resolve_remote_alias("clud-remote", &empty, Some("http://127.0.0.1:8765")),
+        Ok(RemoteAliasCommand::Connect("http://127.0.0.1:8765".into()))
+    );
+    assert_eq!(
+        resolve_remote_alias("clud-remote", &empty, Some("http://127.0.0.1:8765/")),
+        Ok(RemoteAliasCommand::Connect("http://127.0.0.1:8765".into()))
+    );
+    for rejected in [
+        "https://evil.example",
+        "https://clud.bot.evil.example",
+        "http://127.0.0.1",
+        "http://127.0.0.1:8765/path",
+        "http://127.0.0.1:8765?x=1",
+        "http://localhost:8765",
+        "http://10.0.0.1:8080",
+        "https://user:pass@clud.bot",
+        "clud.bot",
+    ] {
+        assert!(
+            resolve_remote_alias("clud-remote", &empty, Some(rejected)).is_err(),
+            "must reject {rejected:?}"
+        );
+    }
+    for flag in ["-h", "--help"] {
+        assert_eq!(
+            resolve_remote_alias(
+                "clud-remote",
+                &[OsString::from(flag)],
+                Some("https://evil.example"),
+            ),
+            Ok(RemoteAliasCommand::Help)
+        );
+    }
+    for flag in ["-V", "--version"] {
+        assert_eq!(
+            resolve_remote_alias(
+                "clud-remote",
+                &[OsString::from(flag)],
+                Some("https://evil.example"),
+            ),
+            Ok(RemoteAliasCommand::Version)
+        );
+    }
+    let unexpected = resolve_remote_alias("clud-remote", &[OsString::from("evil.example")], None)
+        .expect_err("unexpected arg must fail");
+    assert!(unexpected.contains("clud-remote --help"), "{unexpected}");
+    assert!(resolve_remote_alias(
+        "clud-remote",
+        &[OsString::from("--help"), OsString::from("extra")],
+        None,
+    )
+    .is_err());
+}

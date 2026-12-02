@@ -26,6 +26,7 @@ mod tls;
 mod transport;
 
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -33,6 +34,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tungstenite::Message;
+
+/// Reserved for local integration tests: `https://clud.bot` or `http://127.0.0.1:PORT`.
+const REMOTE_ALIAS_CONNECT_URL_ENV: &str = "CLUD_CONNECT_URL";
 
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum Action {
@@ -42,6 +46,93 @@ pub enum Action {
         #[arg(default_value = "clud.bot")]
         host: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteAliasCommand {
+    Help,
+    Version,
+    Connect(String),
+}
+
+fn parse_remote_alias_origin(raw: Option<&str>) -> Result<String, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok("clud.bot".into());
+    };
+    let origin = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if origin.eq_ignore_ascii_case("https://clud.bot") {
+        return Ok("clud.bot".into());
+    }
+    let parsed = transport::base_url(origin)
+        .map_err(|_| "CLUD_CONNECT_URL must be https://clud.bot or http://127.0.0.1:PORT")?;
+    if parsed.scheme() == "http"
+        && parsed.host_str() == Some("127.0.0.1")
+        && parsed.port().is_some()
+    {
+        return Ok(origin.to_owned());
+    }
+    Err("CLUD_CONNECT_URL must be https://clud.bot or http://127.0.0.1:PORT".into())
+}
+
+fn invoked_remote_alias_name(argv: &[OsString]) -> &'static str {
+    let stem = argv
+        .first()
+        .and_then(|arg0| crate::multicall::download_alias_stem(arg0.as_os_str()));
+    match stem.as_deref() {
+        Some(crate::multicall::ZACH_HELP_ME) => crate::multicall::ZACH_HELP_ME,
+        _ => crate::multicall::CLUD_REMOTE,
+    }
+}
+
+fn resolve_remote_alias(
+    program: &str,
+    args: &[OsString],
+    connect_url: Option<&str>,
+) -> Result<RemoteAliasCommand, String> {
+    match args {
+        [] => Ok(RemoteAliasCommand::Connect(parse_remote_alias_origin(
+            connect_url,
+        )?)),
+        [flag] if flag == "-h" || flag == "--help" => Ok(RemoteAliasCommand::Help),
+        [flag] if flag == "-V" || flag == "--version" => Ok(RemoteAliasCommand::Version),
+        [unexpected, ..] => Err(format!(
+            "unexpected argument '{}'; run {program} --help",
+            unexpected.to_string_lossy()
+        )),
+    }
+}
+
+/// Entry point when the signed `clud` executable is invoked via argv[0] as
+/// `clud-remote` (or `zach-help-me`), delivered by `https://clud.bot/clud-remote`.
+pub fn run_download_alias(argv: &[OsString]) -> i32 {
+    let program = invoked_remote_alias_name(argv);
+    let args = argv.get(1..).unwrap_or_default();
+    let connect_url = std::env::var(REMOTE_ALIAS_CONNECT_URL_ENV).ok();
+    match resolve_remote_alias(program, args, connect_url.as_deref()) {
+        Ok(RemoteAliasCommand::Help) => {
+            println!(
+                "usage: {program} [--help | --version]\n\n\
+                 Connects to clud.bot so Zach Vorhies can help in clud.bot/admin.\n\
+                 Remote control still requires your explicit 'y' approval in this terminal.\n\
+                 Press Ctrl+C at any time to disconnect."
+            );
+            0
+        }
+        Ok(RemoteAliasCommand::Version) => {
+            println!("clud {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Ok(RemoteAliasCommand::Connect(host)) => {
+            // Multicall dispatch runs before `main`'s startup setup, so enable
+            // VT output here for Windows legacy conhost.exe double-click launches.
+            crate::console_setup::enable_console_vt_output();
+            run(&Action::Connect { host })
+        }
+        Err(error) => {
+            eprintln!("{program}: {error}");
+            2
+        }
+    }
 }
 
 pub fn run(action: &Action) -> i32 {

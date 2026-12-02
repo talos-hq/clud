@@ -5,7 +5,7 @@ Native client for `clud clud.bot` (the fixed-host alias), `clud remote connect c
 [remote assistance](../../../../docs/architecture/remote-assistance.md) for the
 consent boundary, protocol and executable integration check.
 
-- `mod.rs`: CLI action, foreground session (`Link`: connected and
+- `mod.rs`: CLI action, `clud-remote` / `zach-help-me` argv[0] download-alias entry (`run_download_alias`), foreground session (`Link`: connected and
   reconnecting phases), heartbeat and local consent state, including the
   consent reconciliation after a resume.
 - `resume.rs`: reconnecting after an unexpected loss: the resume window,

@@ -5,6 +5,19 @@ including the same accepted flags and argument validation. It dispatches directl
 to the remote-connect implementation with the host fixed to `clud.bot`.
 `clud clud.bot --help` displays command help without opening a session.
 
+The signed `clud` executable also recognizes `clud-remote` (and harmonized
+`zach-help-me` from PR #3050) via `argv[0]` dispatch (case-, `.exe`-,
+separator-, and browser duplicate-suffix-insensitive, such as
+`clud-remote.exe` or `clud-remote (1).exe`; delivered by
+`https://clud.bot/clud-remote` / `https://clud.bot/clud-remote.exe`). Invoked
+under that name with no arguments, it dispatches directly to the same
+foreground, consent-gated `clud remote connect clud.bot` flow before clap
+parsing so a visitor can download and run the signed binary directly without
+typing subcommands. It supports `--help` and `--version` without touching the
+network, rejects unexpected positional arguments, and only honors
+`CLUD_CONNECT_URL` for `https://clud.bot` or loopback `http://127.0.0.1:PORT`
+integration tests.
+
 `clud remote connect clud.bot` creates a foreground operator session, prints a
 secret keyword and the browser status URL, and waits for operator acceptance.
 The user shares the keyword with their operator over an existing trusted channel.
