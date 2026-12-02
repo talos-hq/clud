@@ -57,7 +57,8 @@ pub(crate) use api_http_client::ApiClient;
 pub(crate) use board::MAX_LEASE_TTL_MS as BOARD_MAX_LEASE_TTL_MS;
 pub use board_agents::{AgentCardView as BoardAgentView, RepoOccupancy as BoardRepoOccupancy};
 pub(crate) use board_client::{
-    get_board_agents_for_worktree, post_board_agent, resolve_state_dir as resolve_board_state_dir,
+    emit_conflict_notice as emit_board_conflict_notice, get_board_agents_for_worktree,
+    post_board_agent, resolve_state_dir as resolve_board_state_dir,
     touch_foreground_board_lease_throttled,
 };
 pub use board_client::{

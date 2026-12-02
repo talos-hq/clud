@@ -62,6 +62,7 @@ pub fn handle_cwd_changed(raw_payload: &str, parent: Option<&Path>) -> i32 {
         "cwd_changed_event cwd={:?}",
         new_cwd.to_string_lossy()
     ));
+    crate::board_hooks::on_cwd_changed(&value, &new_cwd);
 
     if let Some(parent) = parent {
         let config =

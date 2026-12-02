@@ -15,6 +15,7 @@ launched with clud's MCP bridge reads its own mail.
 | Dashboard view | `crates/clud-bin/src/daemon/http_dashboard_state.rs` & `assets/dashboard/index.html` | Additive `board_repos` snapshot in `DashboardState` (`/state.json`, zero extra I/O) rendered in the `Repos` tab with active/idle badges, lease countdowns, sub-agent nesting, and conflict highlights |
 | MCP tools | `src/clud/mcp_server.py` | `board_whoami`, `board_post(to, body)`, `board_read(after=-1)`, `board_status(working_on, lease_seconds?)`, `board_agents(parent?, repo?, cwd?, active_only?)`, `board_repos(repo?, cwd?, active_only?)` |
 | Subagent lifecycle | `crates/clud-bin/src/board_subagent.rs` | `SubagentStart` / `SubagentStop` hooks: mint a Claude Code subagent's board id, register/release its worktree lease, and warn when a sibling or unrelated agent already occupies the worktree |
+| Interactive PTY hooks | `crates/clud-bin/src/board_hooks.rs` | `UserPromptSubmit`, throttled `PostToolUse`/`PostToolUseFailure` (60s per-session stamp), `Stop`/`SessionEnd` immediate release, and `CwdChanged` worktree move + advisory conflict notice (#3054) |
 | Directive | `crates/clud-bin/src/command/mcp_config.rs` (`BOARD_DIRECTIVE`) & `crates/clud-bin/src/antigravity_cli/mcp.rs` | Appended to the system prompt of every Claude launch that registers the bridge, to `developer_instructions` of every Codex launch, and to `.agents/rules/AGENTS.md` in every Antigravity launch overlay |
 | Codex registration | `mcp_config::codex_bridge_overrides` | The same server entry as `-c mcp_servers.clud.{command,args,env}` overrides, so codex agents (including `session_start` sub-agents) get the board tools. Skipped when codex is a Windows batch wrapper (npm's `codex.cmd`): cmd.exe's 8191-char command-line cap would cut codex's trailing flags |
 | Antigravity registration | `crates/clud-bin/src/antigravity_cli/mcp.rs` | Materializes a temporary `--add-dir` overlay with `.agents/mcp_config.json` (`timeoutSeconds: 600`, `cwd`, `CLUD_BIN`) and `.agents/rules/AGENTS.md` for both foreground `clud --antigravity` launches and daemon `session_start(backend="antigravity")` turns, cleaned up on exit |
@@ -78,6 +79,16 @@ lease fields (`state`: `"active"` | `"idle"`, `lease_remaining_ms`, `idle_ms`).
     `CLUD_BOARD_OWNER` / `CLUD_BOARD_PARENT` onto the worker child env, renews
     throttled on output, and releases immediately on child exit, Ctrl+C
     interrupt, daemon-gone shutdown, or `clud kill` (`server.rs`).
+  - **Interactive PTY turn hooks (`#3054`):** `board_hooks.rs` keeps interactive
+    terminals accurate across long turns and idle prompts — `UserPromptSubmit`
+    renews the lease and refreshes `cwd`; `PostToolUse` / `PostToolUseFailure`
+    renew at most once per 60 s via a per-session stamp (fast-path no-op when
+    `daemon.json` is absent); `Stop` / `SessionEnd` release immediately while
+    preserving `working_on`; and `CwdChanged` (registered unconditionally on
+    supported Claude Code versions) updates `cwd`/`worktree` with
+    `LeaseIntent::Preserve` and emits an advisory stderr notice if another
+    unrelated active agent occupies the newly entered worktree. Subagent
+    payloads resolve to their own subagent board id (never touching the parent).
 - **Pre-edit advisory stomp warning (`#3056`):** `block_bad_cmd_stomp.rs`
   inspects `PreToolUse` on file-mutating tools (`Write`, `Edit`, `MultiEdit`,
   `NotebookEdit`, `apply_patch`), resolves target file path(s) to their

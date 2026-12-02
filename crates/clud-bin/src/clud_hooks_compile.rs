@@ -113,7 +113,7 @@ pub fn deletion_safety_fragment() -> Value {
                 }]
             }],
             "PostToolUse": [{
-                "matcher": "Bash|Workflow|CronCreate|CronDelete|ScheduleWakeup",
+                "matcher": "Bash|Workflow|CronCreate|CronDelete|ScheduleWakeup|Write|Edit|MultiEdit|NotebookEdit",
                 "hooks": [{ "type": "command", "command": dispatcher_command("PostToolUse") }]
             }],
             "PostToolUseFailure": [{
@@ -230,6 +230,18 @@ pub fn claude_settings_fragment(hooks: &CludHooks, cwd_changed_supported: bool) 
         return None;
     }
     Some(json!({ "hooks": Value::Object(events) }))
+}
+
+/// Standalone `CwdChanged` hook registration fragment so supported Claude Code
+/// launches receive clud's `CwdChanged` board-occupancy + drift handler even in
+/// repositories that do not declare `.clud/hooks.json` (#3054).
+#[must_use]
+pub fn cwd_changed_hooks_fragment() -> Value {
+    json!({
+        "hooks": {
+            CWD_CHANGED_EVENT: cwd_changed_registration(),
+        }
+    })
 }
 
 /// The registration for clud's own `CwdChanged` backstop line.

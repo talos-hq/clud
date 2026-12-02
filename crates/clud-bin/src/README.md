@@ -98,6 +98,7 @@ restoration, count-only status and the pure one-way hook-log redactor
 
 `stop_repeat.rs` tells the user once when consecutive Stop-hook continuations end with the same message (#1597, [hook-dispatch.md](../../../docs/architecture/hook-dispatch.md#repeated-stop-hook-continuations)); detection only, never blocks.
 `block_bad_cmd_stomp.rs` is the `PreToolUse` advisory stomp-warning hook for file-mutating tools (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `apply_patch`), deduplicated per `(session, worktree, peer_ids)` with a 10s worktree cache and 150ms/300ms timeouts (#3056, [agent-board.md](../../../docs/architecture/agent-board.md)).
+`board_hooks.rs` drives interactive PTY board lease lifecycle (`UserPromptSubmit`, throttled `PostToolUse`/`PostToolUseFailure`, `Stop`/`SessionEnd` immediate release, and `CwdChanged` worktree move + conflict notice; #3054, [agent-board.md](../../../docs/architecture/agent-board.md)).
 `loop_plan_mode.rs` tracks native `/loop` and scheduler activity through
 daemon session flags and prevents automatic `EnterPlanMode` while it is
 active (#1844). See [hook-dispatch.md](../../../docs/architecture/hook-dispatch.md#loop-scoped-plan-mode).

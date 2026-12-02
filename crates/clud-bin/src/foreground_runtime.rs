@@ -1647,6 +1647,16 @@ fn claude_takes_worktree_hooks(plan: &LaunchPlan) -> bool {
         })
 }
 
+/// Whether this launch's client supports Claude Code's `CwdChanged` hook
+/// event (#3054 / DD-064), independent of `.clud/hooks.json`.
+fn claude_takes_cwd_changed_hooks(plan: &LaunchPlan) -> bool {
+    !cfg!(test)
+        && plan.effective_harness().settings_surface().accepts_hooks()
+        && plan.command.first().is_some_and(|binary| {
+            crate::backend_bootstrap::probe_claude_cwd_changed_support(binary.as_ref())
+        })
+}
+
 /// Hand `generated` to Claude as a launch-scoped `--settings` source.
 ///
 /// When the user supplied their own `--settings`, clud merges into *their*
@@ -1666,6 +1676,11 @@ fn compose_launch_settings_document(
 ) -> Result<(serde_json::Value, bool), BridgeError> {
     let (mut settings, replaces) =
         compose_launch_settings_document_with(plan, settings, claude_takes_worktree_hooks(plan))?;
+    if claude_takes_cwd_changed_hooks(plan) {
+        let cwd_changed = crate::clud_hooks_compile::cwd_changed_hooks_fragment();
+        crate::clud_hooks_compile::merge_hook_settings(&mut settings, &cwd_changed)
+            .map_err(BridgeError::Settings)?;
+    }
     crate::clud_hooks_compile::consolidate_scanner_hooks(&mut settings);
     let cwd = plan
         .cwd

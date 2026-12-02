@@ -243,6 +243,7 @@ pub fn run_stop(stdin: &str) -> i32 {
     };
     let parent = parent_board_id();
     let id = subagent_board_id(&parent, &parsed.agent_type, &parsed.agent_id);
+    crate::board_hooks::clear_throttle_stamp_for_id(&id);
     let _ = crate::daemon::post_board_agent(None, &stop_release_payload(&id, &parent, &parsed));
     0
 }

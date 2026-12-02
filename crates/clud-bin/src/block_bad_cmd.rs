@@ -419,6 +419,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         let stdin = read_stdin_bounded();
         let _ = crate::worktree_consent::handle_prompt(&stdin.text);
         crate::loop_plan_mode::observe(event, &stdin.text);
+        crate::board_hooks::observe(event, &stdin.text);
         if serves_declared_hooks(invocation) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Some(payload) = parse_payload(&stdin.text, &cwd) {
@@ -454,6 +455,8 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     crate::loop_plan_mode::observe(event, &stdin.text);
     // #1597: tell the user once when Stop-hook continuations repeat.
     crate::stop_repeat::observe(event, &stdin.text);
+    // #3054: keep interactive PTY board leases aligned with turn lifecycle.
+    crate::board_hooks::observe(event, &stdin.text);
     for message in &stdin.log_messages {
         append_log(message);
     }
