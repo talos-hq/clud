@@ -266,7 +266,7 @@ fn emit_skill_sync_notices(
     report: &TargetSyncReport,
     announced_refreshed: &mut HashSet<&'static str>,
     announced_diverged: &mut HashSet<&'static str>,
-    out: &mut dyn Write,
+    writer: &mut dyn Write,
 ) {
     // Only a genuine refresh is announced. `installed` is silent (a first
     // install is not news) and `skipped_existing` is the steady state. If
@@ -274,13 +274,13 @@ fn emit_skill_sync_notices(
     // in `skills::install_to` is wrong — that was issue #844.
     for name in &report.skills.refreshed {
         if announced_refreshed.insert(*name) {
-            let _ = writeln!(out, "\x1b[32m[clud] updated /{name}\x1b[0m");
+            let _ = writeln!(writer, "\x1b[32m[clud] updated /{name}\x1b[0m");
         }
     }
     for name in &report.skills.user_owned_diverged {
         if announced_diverged.insert(*name) {
             let _ = writeln!(
-                out,
+                writer,
                 "\x1b[33m[clud] /{name} is user-owned and differs from this clud's bundled \
                  copy, so it is not updated; restore the `managed-by: clud` marker or \
                  delete its SKILL.md to get updates\x1b[0m"
@@ -289,10 +289,10 @@ fn emit_skill_sync_notices(
     }
     if let Some(claude_files) = &report.claude_files {
         for path in &claude_files.refreshed {
-            let _ = writeln!(out, "\x1b[32m[clud] updated ~/.claude/{path}\x1b[0m");
+            let _ = writeln!(writer, "\x1b[32m[clud] updated ~/.claude/{path}\x1b[0m");
         }
         for path in &claude_files.purged {
-            let _ = writeln!(out, "\x1b[32m[clud] removed ~/.claude/{path}\x1b[0m");
+            let _ = writeln!(writer, "\x1b[32m[clud] removed ~/.claude/{path}\x1b[0m");
         }
     }
 }
