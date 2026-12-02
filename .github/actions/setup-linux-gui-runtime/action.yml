@@ -1,0 +1,139 @@
+name: Setup Linux native window runtime
+description: >
+  Install the Linux graphics packages needed by the native-window unit tests
+  (xvfb, weston, mesa, xkbcommon) using the distro-scoped gui-debs cache and
+  a preinstalled dpkg-query fast-path. Used when running Linux x64 unit tests
+  inline inside _build-target.yml on self-hosted Dell runners.
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve runner image
+      id: runner-image
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        os_release="${OS_RELEASE_PATH:-/etc/os-release}"
+        os_id=""
+        os_version=""
+        if [ -r "$os_release" ]; then
+          while IFS='=' read -r k v || [ -n "$k" ]; do
+            v="${v%$'\r'}"
+            v="${v%\"}"
+            v="${v#\"}"
+            v="${v%\'}"
+            v="${v#\'}"
+            case "$k" in
+              ID) os_id="$v" ;;
+              VERSION_ID) os_version="$v" ;;
+            esac
+          done < "$os_release"
+        fi
+        if [ -n "$os_id" ]; then
+          distro="${os_id}${os_version}"
+        else
+          distro="${ImageOS:-unknown}"
+        fi
+        distro="${distro//[[:space:],]/}"
+        distro="${distro:-unknown}"
+        image_id="${distro}-${ImageOS:-selfhosted}-${ImageVersion:-unknown}"
+        echo "distro=${distro}" >> "$GITHUB_OUTPUT"
+        echo "id=${image_id}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Linux native window runtime packages
+      id: gui-debs
+      if: runner.os == 'Linux'
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/gui-runtime-debs
+        key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v2
+        restore-keys: |
+          gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.distro }}-
+
+    - name: Install Linux native window runtime
+      id: gui-install
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                  -o APT::Keep-Downloaded-Packages=true -o Dpkg::Options::=--force-unsafe-io)
+        pkgs=(xvfb xauth xfonts-base xdotool weston libgl1-mesa-dri libegl1 libgles2
+              libxkbcommon-x11-0 libxi6 libxcursor1 libxinerama1)
+        debs="$HOME/gui-runtime-debs"
+        mkdir -p "$debs"
+
+        all_installed() {
+          local statuses line count=0
+          statuses="$(dpkg-query -W -f='${Status}\n' "${pkgs[@]}" 2>/dev/null)" || return 1
+          while IFS= read -r line; do
+            [ "$line" = "install ok installed" ] || return 1
+            count=$((count + 1))
+          done <<< "$statuses"
+          [ "$count" -eq "${#pkgs[@]}" ]
+        }
+
+        if all_installed; then
+          echo "gui-apt-phase: preinstalled-check exit=0 elapsed=0s (all ${#pkgs[@]} GUI runtime packages already preinstalled; skipping apt)"
+          exit 0
+        fi
+
+        run_phase() {
+          local phase="$1"
+          shift
+          local start_s end_s elapsed rc
+          start_s="$SECONDS"
+          echo "gui-apt-phase: ${phase} start t=${start_s}s"
+          if "$@"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          end_s="$SECONDS"
+          elapsed=$((end_s - start_s))
+          echo "gui-apt-phase: ${phase} exit=${rc} elapsed=${elapsed}s (start=${start_s}s end=${end_s}s)"
+          return "$rc"
+        }
+
+        install_local() {
+          local phase="$1"
+          run_phase "$phase" sudo timeout 300 apt-get "${apt_opts[@]}" install -y --no-install-recommends --no-download "${pkgs[@]}"
+        }
+
+        if compgen -G "$debs/*.deb" >/dev/null; then
+          sudo cp "$debs"/*.deb /var/cache/apt/archives/
+          if install_local offline-install-cached; then
+            exit 0
+          fi
+          echo "::warning::cached GUI runtime packages were incomplete or incompatible; clearing stale .debs and using the mirror"
+          sudo rm -f /var/cache/apt/archives/*.deb
+          rm -f "$debs"/*.deb
+        fi
+
+        fetch() {
+          run_phase apt-acquire sudo timeout 300 apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}"
+        }
+
+        if ! compgen -G "/var/lib/apt/lists/*_Packages*" >/dev/null || ! fetch; then
+          echo "::warning::package lists missing or stale; refreshing them"
+          run_phase apt-index-refresh sudo timeout 240 apt-get "${apt_opts[@]}" update -qq
+          fetch
+        fi
+
+        install_local offline-install-fetched
+        cp /var/cache/apt/archives/*.deb "$debs"/ 2>/dev/null || true
+        if compgen -G "$debs/*.deb" >/dev/null; then
+          echo "debs=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save Linux native window runtime packages
+      if: >-
+        runner.os == 'Linux'
+        && steps.gui-debs.outputs.cache-hit != 'true'
+        && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        && steps.gui-install.outputs.debs == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/gui-runtime-debs
+        key: ${{ steps.gui-debs.outputs.cache-primary-key }}

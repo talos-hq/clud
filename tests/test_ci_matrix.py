@@ -756,12 +756,11 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
     assert '["self-hosted","clud-linux-x64"]' in static
     assert "pool-select" not in text
-    jobs = (
+    routed_jobs = (
         "static-checks",
         "dylint",
         "lint-linux-x64",
         "build-linux-x64",
-        "test-linux-x64-unit",
         "test-linux-x64-integration",
         "test-linux-x64-harness",
         "build-windows-x64",
@@ -771,9 +770,19 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         "build-macos-x64",
     )
     selection = "needs.static.outputs.linux_x64_runner_labels"
-    assert text.count(selection) == len(jobs)
-    for job in jobs:
-        assert selection in _job_block(text, job), job
+    for job in routed_jobs:
+        block = _job_block(text, job)
+        if job == "static-checks":
+            assert f"runs-on: ${{{{ fromJSON({selection}" in block
+        else:
+            assert f"runner-labels: ${{{{ {selection} }}}}" in block, job
+    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == len(routed_jobs) - 1
+
+    # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
+    # suite inline and test-linux-x64-unit stays hosted-only.
+    unit_block = _job_block(text, "test-linux-x64-unit")
+    assert f"{selection} == ''" in unit_block
+    assert "runner-labels:" not in unit_block
 
     dylint = " ".join(CI_YML.with_name("_dylint.yml").read_text(encoding="utf-8").split())
     assert "matrix.pass == 'host' || matrix.pass == 'crates'" not in dylint
@@ -818,17 +827,43 @@ def test_linux_x64_unit_shards_require_the_bundle_producer_to_pass() -> None:
 
 def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
     text = CI_YML.read_text(encoding="utf-8")
-    build = text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:", 1)[0]
+    build = " ".join(
+        text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:", 1)[0].split()
+    )
     assert (
-        "publish-bundle: >- ${{ needs.static.outputs.skip_test-linux-x64-unit != 'true' "
+        "run-unit-tests: >- ${{ needs.static.outputs.linux_x64_runner_labels != '' "
+        "&& needs.static.outputs.skip_test-linux-x64-unit != 'true' }}" in build
+    )
+    assert (
+        "publish-bundle: >- ${{ (needs.static.outputs.linux_x64_runner_labels == '' "
+        "&& needs.static.outputs.skip_test-linux-x64-unit != 'true') "
         "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' }}"
-        in " ".join(build.split())
+        in build
     )
     reusable = BUILD_YML.read_text(encoding="utf-8")
     publish_input = reusable.split("\n      publish-bundle:\n", 1)[1].split(
-        "\n      wheel-artifact:", 1
+        "\n      run-unit-tests:", 1
     )[0]
     assert "default: true" in publish_input
+    inline_input = reusable.split("\n      run-unit-tests:\n", 1)[1].split(
+        "\n      wheel-artifact:", 1
+    )[0]
+    assert "default: false" in inline_input
+    inline_condition = (
+        "if: ${{ inputs.run-unit-tests && inputs.bundle "
+        "&& inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}"
+    )
+    for step in (
+        "Set up Linux native window runtime",
+        "Install pinned GitLab CLI for secret acceptance",
+        "Stage local test bundle",
+        "Run unit suite",
+    ):
+        assert f"- name: {step}\n        {inline_condition}" in reusable
+    assert '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all' in reusable
+    assert 'CLUD_TEST_NO_SECRET_UI: "1"' in reusable
+    assert 'CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"' in reusable
+    assert reusable.index("- name: Run unit suite") < reusable.index("- name: Pack bundle")
     publish_condition = "if: ${{ inputs.bundle && inputs.publish-bundle }}"
     for step in ("Pack bundle", "Upload bundle"):
         assert f"- name: {step}\n        {publish_condition}" in reusable
