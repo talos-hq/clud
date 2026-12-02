@@ -261,6 +261,13 @@ impl ForegroundRuntime {
             model_pin_notices(plan, std::io::IsTerminal::is_terminal(&std::io::stderr()));
         if plan.effective_harness() == Backend::Antigravity {
             crate::antigravity_cli::align_board_owner_env(&mut env);
+            if !plan.unsafe_mode {
+                env.retain(|(key, _)| !env_key_eq(key, crate::clud_hooks_compile::DISPATCH_ENV));
+                env.push((
+                    crate::clud_hooks_compile::DISPATCH_ENV.to_string(),
+                    "1".to_string(),
+                ));
+            }
             return Ok(Self {
                 env,
                 bridge: None,
@@ -2261,6 +2268,7 @@ pub(crate) mod tests {
             pinned_from_previous_selection: false,
             coauthor: crate::attribution::Coauthor::default(),
             route: None,
+            antigravity_overlay: None,
         }
     }
 
