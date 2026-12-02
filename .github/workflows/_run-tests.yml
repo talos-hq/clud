@@ -127,11 +127,11 @@ jobs:
           mkdir -p "$prefix"
           pkg="@anthropic-ai/claude-code@2.1.306"
           if ! npm install --global --prefix "$prefix" "$pkg"; then
-            upstream="https://registry.npmjs.org"
-            current="${npm_config_registry:-}"
-            if [[ -n "$current" && "${current%/}" != "$upstream" ]]; then
-              echo "::warning::npm install failed via npm_config_registry=$current; retrying against $upstream (#3059)"
-              npm_config_registry="$upstream" npm install --global --prefix "$prefix" --registry="$upstream" "$pkg"
+            current="${npm_config_registry:-${NPM_CONFIG_REGISTRY:-}}"
+            if [[ -n "$current" ]]; then
+              echo "::warning::npm install failed via configured registry ($current); retrying with npm default registry (#3059)"
+              env -u npm_config_registry -u NPM_CONFIG_REGISTRY \
+                npm install --global --prefix "$prefix" --userconfig=/dev/null --globalconfig=/dev/null "$pkg"
             else
               exit 1
             fi

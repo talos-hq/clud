@@ -1020,8 +1020,9 @@ def test_harness_claude_install_falls_back_from_broken_npm_mirror(tmp_path: Path
     calls = log.read_text(encoding="utf-8").splitlines()
     assert len(calls) == 2
     assert calls[0].startswith("http://172.17.0.1:7879/npm/|")
-    assert calls[1].startswith("https://registry.npmjs.org|")
-    assert "--registry=https://registry.npmjs.org" in calls[1]
+    assert calls[1].startswith("|")
+    assert "--userconfig=/dev/null" in calls[1]
+    assert "--globalconfig=/dev/null" in calls[1]
     assert str(runner_temp / "clud-npm-global" / "bin") in gh_path.read_text(encoding="utf-8")
 
 
