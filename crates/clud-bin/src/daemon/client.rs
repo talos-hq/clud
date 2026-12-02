@@ -371,6 +371,50 @@ fn spawn_preferring_image(
     spawn(install)
 }
 
+/// Metadata for a live daemon resolved without starting or replacing it (#2981).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveDaemonBinary {
+    pub pid: u32,
+    pub version: Option<String>,
+    pub executable: Option<PathBuf>,
+}
+
+/// Probe a live daemon in `state_dir` without starting or replacing it,
+/// returning its PID, version, and resolved executable (from `daemon.json`'s
+/// `executable` field or `<versions_root>/v<version>-*/image/clud`).
+pub fn probe_live_daemon_binary(
+    state_dir: &Path,
+    versions_root: Option<&Path>,
+) -> Option<LiveDaemonBinary> {
+    let info = probe_existing(state_dir)?;
+    let executable = resolve_daemon_executable(&info, versions_root);
+    Some(LiveDaemonBinary {
+        pid: info.pid,
+        version: info.version,
+        executable,
+    })
+}
+
+pub(super) fn resolve_daemon_executable(
+    info: &DaemonInfo,
+    versions_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(exe) = info.executable.as_deref() {
+        let path = PathBuf::from(exe);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let version = info.version.as_deref()?;
+    let root = versions_root?;
+    crate::version_dir::find_image_for_version(root, version)
+}
+
+/// Compare two SemVer version strings using the daemon's compatibility comparator.
+pub fn compare_versions_pair(left: &str, right: &str) -> Option<Ordering> {
+    compare_versions(left, right)
+}
+
 pub(super) fn probe_existing(state_dir: &Path) -> Option<DaemonInfo> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)).ok()?;
     if !identity_is_alive(&info.identity()) {

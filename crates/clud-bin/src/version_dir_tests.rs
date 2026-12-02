@@ -93,6 +93,34 @@ fn a_rebuilt_binary_is_hashed_again_despite_the_memo() {
 }
 
 #[test]
+fn find_image_for_version_prefers_most_recently_used_matching_build() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let root = tmp.path();
+    let exe_name = crate::shim_registry::file_name("clud");
+
+    let older = root.join("v2.8.71-aaaa0001");
+    fs::create_dir_all(older.join("image")).unwrap();
+    fs::write(older.join("image").join(&exe_name), b"older").unwrap();
+    write_last_used(&older, 100).unwrap();
+
+    let newer = root.join("v2.8.71-bbbb0002");
+    fs::create_dir_all(newer.join("image")).unwrap();
+    fs::write(newer.join("image").join(&exe_name), b"newer").unwrap();
+    write_last_used(&newer, 200).unwrap();
+
+    let other_version = root.join("v2.8.72-cccc0003");
+    fs::create_dir_all(other_version.join("image")).unwrap();
+    fs::write(other_version.join("image").join(&exe_name), b"other").unwrap();
+    write_last_used(&other_version, 300).unwrap();
+
+    assert_eq!(
+        find_image_for_version(root, "2.8.71"),
+        Some(newer.join("image").join(&exe_name))
+    );
+    assert_eq!(find_image_for_version(root, "2.8.99"), None);
+}
+
+#[test]
 fn sweep_removes_only_a_stale_unleased_build() {
     let tmp = TemporaryDirectory::new().unwrap();
     let root = tmp.path();

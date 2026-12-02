@@ -1434,6 +1434,37 @@ fn test_session_show_parses() {
 }
 
 #[test]
+fn test_mcp_serve_parses_with_and_without_stdio_and_dry_run() {
+    let plain = parse(&["clud", "mcp", "serve"]);
+    assert!(plain.passthrough.is_empty());
+    assert!(matches!(
+        plain.command,
+        Some(Command::Mcp {
+            subcommand: crate::args::McpSubcommand::Serve { stdio: false },
+        })
+    ));
+
+    let stdio = parse(&["clud", "mcp", "serve", "--stdio"]);
+    assert!(stdio.passthrough.is_empty());
+    assert!(matches!(
+        stdio.command,
+        Some(Command::Mcp {
+            subcommand: crate::args::McpSubcommand::Serve { stdio: true },
+        })
+    ));
+
+    let dry = parse(&["clud", "mcp", "serve", "--stdio", "--dry-run"]);
+    assert!(dry.dry_run);
+    assert!(dry.passthrough.is_empty());
+    assert!(matches!(
+        dry.command,
+        Some(Command::Mcp {
+            subcommand: crate::args::McpSubcommand::Serve { stdio: true },
+        })
+    ));
+}
+
+#[test]
 fn test_logs_with_session_id() {
     let args = parse(&["clud", "logs", "sess-abc"]);
     match args.command {

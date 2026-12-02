@@ -348,6 +348,9 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
         dashboard_token: dashboard_port.map(|_| dashboard_token),
         api_token: dashboard_port.map(|_| api_token),
         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        executable: std::env::current_exe()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned()),
     };
     if let Err(code) = publish_daemon_info(state_dir, &info, &phases) {
         return code;

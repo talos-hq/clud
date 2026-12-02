@@ -939,6 +939,7 @@ mod tests {
             dashboard_token: None,
             api_token: None,
             version: Some(format!("{}.0.0", major + 1)),
+            executable: None,
         }
     }
 
