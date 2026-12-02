@@ -115,7 +115,11 @@ impl AgentCard {
             updated_ms: self.updated_ms,
             last_active_ms: self.last_active_ms,
             lease_expires_ms: self.lease_expires_ms,
-            state: if active { "active" } else { "idle" },
+            state: if active {
+                "active".to_string()
+            } else {
+                "idle".to_string()
+            },
             lease_remaining_ms,
             idle_ms: self.idle_ms(now_ms),
         }
@@ -123,21 +127,34 @@ impl AgentCard {
 }
 
 /// Wire view of an [`AgentCard`] with server-computed activity & lease fields.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct AgentCardView {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AgentCardView {
     pub id: String,
+    #[serde(default)]
     pub parent: String,
+    #[serde(default)]
     pub cwd: String,
+    #[serde(default)]
     pub worktree: String,
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub repo: String,
+    #[serde(default)]
     pub branch: String,
+    #[serde(default)]
     pub working_on: String,
+    #[serde(default)]
     pub updated_ms: u64,
+    #[serde(default)]
     pub last_active_ms: u64,
+    #[serde(default)]
     pub lease_expires_ms: u64,
-    pub state: &'static str,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
     pub lease_remaining_ms: u64,
+    #[serde(default)]
     pub idle_ms: u64,
 }
 
@@ -152,13 +169,19 @@ pub(crate) struct UpsertResponse {
 }
 
 /// Worktree-grouped occupancy row returned by `GET /v1/board/repos`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub(crate) struct RepoOccupancy {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RepoOccupancy {
+    #[serde(default)]
     pub repo: String,
+    #[serde(default)]
     pub worktree: String,
+    #[serde(default)]
     pub occupied: bool,
+    #[serde(default)]
     pub active_count: usize,
+    #[serde(default)]
     pub idle_count: usize,
+    #[serde(default)]
     pub agents: Vec<AgentCardView>,
 }
 

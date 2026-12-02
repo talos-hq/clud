@@ -415,6 +415,9 @@ pub struct DashboardState {
     /// Cached daemon process sample, consumed by the Processes dashboard tab.
     #[serde(default)]
     pub process_tree: serde_json::Value,
+    /// Live A2A board worktree occupancy snapshot (in-memory, zero extra I/O).
+    #[serde(default)]
+    pub board_repos: Vec<super::board_agents::RepoOccupancy>,
 }
 
 /// Meta about the daemon serving this dashboard.

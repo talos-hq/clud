@@ -1881,3 +1881,59 @@ fn tier1_injection_mid_turn_is_delivered_once_as_the_next_user_turn() {
     assert_status(&status, "409");
     assert_eq!(sealed["code"], "session_sealed");
 }
+
+#[test]
+fn dashboard_state_serializes_board_repos_and_deserializes_legacy_json() {
+    use crate::daemon::board_agents::AgentUpdate;
+
+    let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let wt = temp.path().join("board-dashboard-wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let agent_id = format!("dashboard-board-test-{}", std::process::id());
+    crate::daemon::board::register_agent(AgentUpdate {
+        id: agent_id.clone(),
+        cwd: Some(wt.to_string_lossy().into_owned()),
+        kind: Some("claude".to_string()),
+        repo: Some("talos-hq/clud".to_string()),
+        branch: Some("feat/3057".to_string()),
+        working_on: Some("testing dashboard board snapshot".to_string()),
+        active: Some(true),
+        ..AgentUpdate::default()
+    })
+    .expect("register board agent");
+
+    let state = build_dashboard_state(temp.path(), None, 9999, 100, Vec::new())
+        .expect("build dashboard state");
+    let active_row = state
+        .board_repos
+        .iter()
+        .find(|row| row.agents.iter().any(|a| a.id == agent_id))
+        .expect("board_repos should include registered worktree");
+    assert!(active_row.occupied);
+    assert_eq!(active_row.active_count, 1);
+    let active_agent = active_row.agents.iter().find(|a| a.id == agent_id).unwrap();
+    assert_eq!(active_agent.state, "active");
+
+    let serialized = serde_json::to_value(&state).expect("serialize DashboardState");
+    assert!(serialized["board_repos"].is_array());
+
+    // Legacy `clud ui --json` documents without `board_repos` must deserialize cleanly.
+    let mut legacy = serialized;
+    legacy.as_object_mut().unwrap().remove("board_repos");
+    let parsed: DashboardState =
+        serde_json::from_value(legacy).expect("deserialize legacy DashboardState");
+    assert!(parsed.board_repos.is_empty());
+
+    // Releasing the lease transitions the same worktree row from active to idle.
+    crate::daemon::board::release_lease(&agent_id).expect("release lease");
+    let after = build_dashboard_state(temp.path(), None, 9999, 100, Vec::new())
+        .expect("build dashboard state after release");
+    let idle_row = after
+        .board_repos
+        .iter()
+        .find(|row| row.agents.iter().any(|a| a.id == agent_id))
+        .expect("released worktree remains visible as idle");
+    assert!(!idle_row.occupied);
+    assert_eq!(idle_row.active_count, 0);
+    assert_eq!(idle_row.idle_count, 1);
+}

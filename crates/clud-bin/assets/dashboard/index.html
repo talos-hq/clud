@@ -130,6 +130,9 @@
     .process-children { margin-left: 22px; padding-left: 14px; border-left: 1px dashed var(--border); }
     .process-title { display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-weight:600; }
     .process-meta { color:var(--muted); font:12px ui-monospace, monospace; margin-top:4px; word-break:break-all; }
+    .board-repo { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 7px; }
+    .board-repo.conflict { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 6%, var(--card)); }
+    .board-repo-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
   </style>
 </head>
 <body>
@@ -165,6 +168,10 @@
   </section>
 
   <section id="repos">
+    <div class="card">
+      <h2>Live board occupancy <span id="board-repos-count" class="meta"></span></h2>
+      <div id="board-repos-body"><p class="empty">loading…</p></div>
+    </div>
     <div class="card">
       <h2>Repos visited <span id="repos-count" class="meta"></span></h2>
       <div id="repos-body"><p class="empty">loading…</p></div>
@@ -483,7 +490,121 @@
         </table>`;
     }
 
+    function orderBoardAgents(agents) {
+      const byId = new Set(agents.map(a => a.id));
+      const children = new Map();
+      const roots = [];
+      for (const a of agents) {
+        if (a.parent && byId.has(a.parent)) {
+          if (!children.has(a.parent)) children.set(a.parent, []);
+          children.get(a.parent).push(a);
+        } else {
+          roots.push(a);
+        }
+      }
+      const ordered = [];
+      const visited = new Set();
+      function walk(node, depth) {
+        if (visited.has(node.id)) return;
+        visited.add(node.id);
+        ordered.push({ agent: node, depth });
+        for (const child of children.get(node.id) || []) {
+          walk(child, depth + 1);
+        }
+      }
+      for (const root of roots) walk(root, 0);
+      for (const a of agents) {
+        if (!visited.has(a.id)) walk(a, 0);
+      }
+      return ordered;
+    }
+
+    function hasBoardConflict(agents) {
+      const all = agents || [];
+      const active = all.filter(a => a.state === 'active');
+      if (active.length <= 1) return false;
+      const byId = new Map(all.map(a => [a.id, a]));
+      const rootOf = (agent) => {
+        let cur = agent;
+        const seen = new Set();
+        while (cur.parent && !seen.has(cur.id)) {
+          seen.add(cur.id);
+          if (byId.has(cur.parent)) cur = byId.get(cur.parent);
+          else return cur.parent;
+        }
+        return cur.id;
+      };
+      return new Set(active.map(rootOf)).size > 1;
+    }
+
+    function renderBoardRepos(state) {
+      const boardRepos = state.board_repos || [];
+      const totalActive = boardRepos.reduce((sum, r) => sum + (r.active_count || 0), 0);
+      const countEl = document.getElementById('board-repos-count');
+      const bodyEl = document.getElementById('board-repos-body');
+      countEl.textContent = boardRepos.length
+        ? `(${boardRepos.length} worktree${boardRepos.length === 1 ? '' : 's'}, ${totalActive} active)`
+        : '';
+      if (!boardRepos.length) {
+        bodyEl.innerHTML = '<p class="empty">no agents registered on the board.</p>';
+        return;
+      }
+      bodyEl.innerHTML = boardRepos.map(r => {
+        const conflict = hasBoardConflict(r.agents);
+        const statusBadge = conflict
+          ? `<span class="badge warn">conflict (${esc(r.active_count)} active)</span>`
+          : r.occupied
+            ? `<span class="badge live">${esc(r.active_count)} active</span>`
+            : `<span class="badge gone">idle</span>`;
+        const idleBadge = r.idle_count
+          ? `<span class="badge gone">${esc(r.idle_count)} idle</span>`
+          : '';
+        const repoLabel = r.repo ? `<b>${esc(r.repo)}</b>` : '<b>(no git repo)</b>';
+        const ordered = orderBoardAgents(r.agents || []);
+        const agentRows = ordered.map(({ agent: a, depth }) => {
+          const isActive = a.state === 'active';
+          const stateBadge = isActive
+            ? '<span class="badge live">active</span>'
+            : '<span class="badge gone">idle</span>';
+          const leaseText = isActive
+            ? `${fmtUptime(Math.max(1, Math.ceil((a.lease_remaining_ms || 0) / 1000)))} left`
+            : `idle ${fmtUptime(Math.floor((a.idle_ms || 0) / 1000))}`;
+          const kindBadge = a.kind ? `<span class="badge kind">${esc(a.kind)}</span>` : '';
+          const indentStyle = depth > 0 ? ` style="padding-left:${depth * 18}px"` : '';
+          const prefix = depth > 0 ? '↳ ' : '';
+          const externalParent = depth === 0 && a.parent
+            ? ` <span class="meta">(parent: ${esc(a.parent)})</span>`
+            : '';
+          return `
+            <tr>
+              <td class="id"${indentStyle}>${prefix}${esc(a.id)}${externalParent}</td>
+              <td>${stateBadge}</td>
+              <td>${kindBadge}</td>
+              <td class="id">${esc(a.branch || '-')}</td>
+              <td class="metric">${esc(leaseText)}</td>
+              <td>${esc(a.working_on || '-')}</td>
+            </tr>`;
+        }).join('');
+        return `
+          <div class="board-repo${conflict ? ' conflict' : ''}">
+            <div class="board-repo-head">
+              ${repoLabel}
+              <span class="meta">${esc(r.worktree || '-')}</span>
+              ${statusBadge}
+              ${idleBadge}
+            </div>
+            <table>
+              <thead><tr>
+                <th>agent</th><th>state</th><th>kind</th><th>branch</th><th>lease / idle</th><th>working on</th>
+              </tr></thead>
+              <tbody>${agentRows}</tbody>
+            </table>
+          </div>`;
+      }).join('');
+    }
+
     function renderRepos(state) {
+      renderBoardRepos(state);
       const repos = state.repos || [];
       document.getElementById('repos-count').textContent = repos.length ? `(${repos.length})` : '';
       if (!repos.length) {

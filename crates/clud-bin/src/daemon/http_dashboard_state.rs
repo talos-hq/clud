@@ -109,6 +109,7 @@ pub(super) fn build_dashboard_state(
         ctrl_c_events,
         stats,
         process_tree,
+        board_repos: crate::daemon::board::snapshot_repos(),
     })
 }
 
