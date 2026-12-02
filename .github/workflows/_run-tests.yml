@@ -125,7 +125,17 @@ jobs:
         run: |
           prefix="$RUNNER_TEMP/clud-npm-global"
           mkdir -p "$prefix"
-          npm install --global --prefix "$prefix" @anthropic-ai/claude-code@2.1.306
+          pkg="@anthropic-ai/claude-code@2.1.306"
+          if ! npm install --global --prefix "$prefix" "$pkg"; then
+            upstream="https://registry.npmjs.org"
+            current="${npm_config_registry:-}"
+            if [[ -n "$current" && "${current%/}" != "$upstream" ]]; then
+              echo "::warning::npm install failed via npm_config_registry=$current; retrying against $upstream (#3059)"
+              npm_config_registry="$upstream" npm install --global --prefix "$prefix" --registry="$upstream" "$pkg"
+            else
+              exit 1
+            fi
+          fi
           echo "$prefix/bin" >> "$GITHUB_PATH"
           "$prefix/bin/claude" --version
 
