@@ -31,6 +31,7 @@ import codecs
 import hashlib
 import json
 import os
+import secrets
 import shlex
 import time
 import urllib.error
@@ -87,6 +88,7 @@ async def _gateway_lifespan(app):
         yield {}
     finally:
         with anyio.CancelScope(shield=True):
+            await _release_fallback_board_lease()
             await _gateway.stop()
 
 
@@ -1302,9 +1304,56 @@ BOARD_MAX_WAIT_SECONDS = _DEFAULT_WAIT_SECONDS
 BOARD_POLL_REARM_SECONDS = 120
 
 
+#: Stable per-process fallback board identity minted when neither
+#: ``CLUD_BOARD_ID`` nor ``CLUD_SESSION_ID`` is set (e.g. Hermes or standalone
+#: MCP clients, #3056). Released automatically on bridge shutdown if claimed,
+#: using the cached endpoint directly (never spawning a stopped daemon).
+_fallback_board_id: str | None = None
+_fallback_lease_claimed: bool = False
+_fallback_lease_endpoint: DaemonEndpoint | None = None
+_FALLBACK_RELEASE_TIMEOUT_SECONDS = 2.0
+
+
 def _board_identity() -> str:
-    """This agent's bulletin-board address: ``CLUD_BOARD_ID`` or the session id."""
-    return os.environ.get("CLUD_BOARD_ID") or os.environ.get("CLUD_SESSION_ID", "")
+    """This agent's bulletin-board address: ``CLUD_BOARD_ID``, ``CLUD_SESSION_ID``,
+    or a stable per-process fallback ``mcp-<pid>-<hex>`` when both are unset.
+    """
+    explicit = (
+        os.environ.get("CLUD_BOARD_ID", "").strip()
+        or os.environ.get("CLUD_SESSION_ID", "").strip()
+    )
+    if explicit:
+        return explicit
+    global _fallback_board_id
+    if _fallback_board_id is None:
+        _fallback_board_id = f"mcp-{os.getpid()}-{secrets.token_hex(4)}"
+    return _fallback_board_id
+
+
+async def _release_fallback_board_lease() -> None:
+    """Best-effort release of any board lease claimed under the fallback id.
+
+    Uses the cached endpoint recorded when the lease was acquired rather than
+    calling ``_discover_api()`` (which would spawn a stopped daemon via
+    ``ensure_daemon``), bounded by a tight shutdown timeout.
+    """
+    global _fallback_lease_claimed, _fallback_lease_endpoint
+    if not _fallback_lease_claimed or not _fallback_board_id or _fallback_lease_endpoint is None:
+        return
+    fallback_id = _fallback_board_id
+    endpoint = _fallback_lease_endpoint
+    _fallback_lease_claimed = False
+    _fallback_lease_endpoint = None
+    try:
+        with anyio.move_on_after(_FALLBACK_RELEASE_TIMEOUT_SECONDS):
+            await _api(
+                endpoint,
+                HttpMethod.POST,
+                "/v1/board/agents",
+                {"id": fallback_id, "release": True},
+            )
+    except Exception:
+        pass
 
 
 #: Per-subagent read state. Claude Code's subagents share their parent's
@@ -1566,6 +1615,11 @@ async def board_status(
     status, payload = await _api(endpoint, HttpMethod.POST, "/v1/board/agents", update.to_wire())
     if status != 200:
         return _dump({"error": f"status update failed ({status}): {payload}"})
+    global _fallback_lease_claimed, _fallback_lease_endpoint
+    if _fallback_board_id and identity == _fallback_board_id:
+        active = bool(working_on.strip())
+        _fallback_lease_claimed = active
+        _fallback_lease_endpoint = endpoint if active else None
     return _format_status_result(payload)
 
 

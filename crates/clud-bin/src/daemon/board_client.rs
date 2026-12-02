@@ -24,6 +24,8 @@ pub(crate) const BOARD_OWNER_ENV: &str = "CLUD_BOARD_OWNER";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+const STOMP_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+const STOMP_REQUEST_TIMEOUT: Duration = Duration::from_millis(300);
 const FOREGROUND_TOUCH_THROTTLE_MS: u64 = 60_000;
 
 /// Resolve the daemon state directory for best-effort board calls.
@@ -50,6 +52,22 @@ pub(crate) fn post_board_agent(state_dir: Option<&Path>, payload: &Value) -> Opt
     let endpoint = info.endpoint()?;
     let client = ApiClient::with_timeout(endpoint, Some(CONNECT_TIMEOUT), REQUEST_TIMEOUT);
     let (status, body) = client.post("/v1/board/agents", payload).ok()?;
+    (status == 200).then_some(body)
+}
+
+/// Best-effort `GET /v1/board/agents?cwd=<worktree>&active_only=true` with
+/// tight PreToolUse hook timeouts (150ms connect / 300ms overall) (`#3056`).
+pub(crate) fn get_board_agents_for_worktree(state_dir: &Path, worktree: &str) -> Option<Value> {
+    let info = read_api_info(state_dir).ok()?;
+    let endpoint = info.endpoint()?;
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("cwd", worktree)
+        .append_pair("active_only", "true")
+        .finish();
+    let path = format!("/v1/board/agents?{query}");
+    let client =
+        ApiClient::with_timeout(endpoint, Some(STOMP_CONNECT_TIMEOUT), STOMP_REQUEST_TIMEOUT);
+    let (status, body) = client.get(&path).ok()?;
     (status == 200).then_some(body)
 }
 

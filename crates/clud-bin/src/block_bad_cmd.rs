@@ -539,6 +539,12 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         append_log(&format!(
             "{ALLOW_ALL_CMDS_ENV}=1: command policy bypassed, settings authority retained"
         ));
+        if event == PRE_TOOL_USE_EVENT {
+            if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
+                let output = block_bad_cmd_verify_ratio::context_json(&note);
+                println!("{}", with_hook_notice(output, event, &payload));
+            }
+        }
         return 0;
     }
 
@@ -547,10 +553,18 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             if let Some(code) = run_declared_hook_checks(event, &payload, &stdin.text) {
                 return code;
             }
-            print_hook_notice(event, &payload);
         }
         if event == PRE_TOOL_USE_EVENT {
             capture_git_paths_without_policy(&payload);
+            if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
+                let output = block_bad_cmd_verify_ratio::context_json(&note);
+                println!("{}", with_hook_notice(output, event, &payload));
+                append_log("unsafe mode: clud command policy bypassed (stomp advisory emitted)");
+                return 0;
+            }
+        }
+        if serves_declared_hooks(invocation) {
+            print_hook_notice(event, &payload);
         }
         append_log("unsafe mode: clud command policy bypassed");
         return 0;
@@ -569,6 +583,12 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         append_log(&format!(
             "{ALLOW_ALL_CMDS_ENV}=1 in command: all command checks bypassed"
         ));
+        if event == PRE_TOOL_USE_EVENT {
+            if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
+                let output = block_bad_cmd_verify_ratio::context_json(&note);
+                println!("{}", with_hook_notice(output, event, &payload));
+            }
+        }
         return 0;
     }
 
@@ -1286,9 +1306,15 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         return 0;
     }
 
+    let stomp_note = (event == PRE_TOOL_USE_EVENT)
+        .then(|| block_bad_cmd_stomp::advisory_note(raw_payload, &payload))
+        .flatten();
     if let Some(note) = merge_notes(
-        merge_notes(merge_notes(verify_note, image_note), ci_log_note),
-        poll_note,
+        merge_notes(
+            merge_notes(merge_notes(verify_note, image_note), ci_log_note),
+            poll_note,
+        ),
+        stomp_note,
     ) {
         append_log("allowed with an advisory note");
         let output = block_bad_cmd_verify_ratio::context_json(&note);
@@ -4250,6 +4276,8 @@ mod block_bad_cmd_sudo;
 #[path = "block_bad_cmd_cilog.rs"]
 mod block_bad_cmd_cilog;
 
+#[path = "block_bad_cmd_stomp.rs"]
+mod block_bad_cmd_stomp;
 #[path = "block_bad_cmd_verify_ratio.rs"]
 mod block_bad_cmd_verify_ratio;
 
