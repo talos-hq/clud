@@ -610,22 +610,22 @@ fn run_explicit_antigravity(args: &args::Args) -> i32 {
         );
         return 2;
     }
-    configure_antigravity_launch_setup(args);
-    clud::antigravity_cli::run(args)
+    let setup_scope = configure_antigravity_launch_setup(args);
+    clud::antigravity_cli::run_with_setup_scope(args, setup_scope)
 }
 
-fn configure_antigravity_launch_setup(args: &args::Args) {
+fn configure_antigravity_launch_setup(args: &args::Args) -> Option<launch_setup::LaunchSetupScope> {
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
     if !launch_setup::should_prompt_for_scope(args, interactive) {
-        return;
+        return None;
     }
     let global = clud_settings::load_global_launch_preferences_read_only()
         .ok()
         .unwrap_or_default();
-    let configured_scope = clud_settings::load_launch_setup_scope(backend::Backend::Antigravity)
+    let configured_scope = clud_settings::load_launch_setup_scopes_read_only()
         .ok()
-        .flatten();
-    if launch_setup::scope_for_launch_selection(
+        .and_then(|scopes| scopes.antigravity);
+    if let Some(scope) = launch_setup::scope_for_launch_selection(
         args,
         interactive,
         configured_scope,
@@ -633,10 +633,8 @@ fn configure_antigravity_launch_setup(args: &args::Args) {
         backend::ModelProvider::Claude,
         global.harness,
         backend::HarnessSelection::Antigravity,
-    )
-    .is_some()
-    {
-        return;
+    ) {
+        return Some(scope);
     }
     let scope = prompt_launch_setup_scope();
     if launch_setup::should_persist_prompted_default_backend(args, scope) {
@@ -648,6 +646,7 @@ fn configure_antigravity_launch_setup(args: &args::Args) {
             eprintln!("[clud] note: could not save global setup preference: {error}");
         }
     }
+    Some(scope)
 }
 
 /// Codex updates, credential management and catalog queries: self-contained,

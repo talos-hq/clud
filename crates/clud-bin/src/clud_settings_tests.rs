@@ -1583,3 +1583,53 @@ fn antigravity_default_backend_harness_and_last_launcher_round_trip() {
         })
     ));
 }
+
+#[test]
+fn load_launch_setup_scopes_read_only_never_creates_clud_dir_and_reads_antigravity_aliases() {
+    let empty = TemporaryDirectory::new().unwrap();
+    assert_eq!(
+        load_launch_setup_scopes_read_only_at(empty.path()),
+        LaunchSetupScopes::default()
+    );
+    assert!(
+        !empty.path().join(".clud").exists(),
+        "read-only scope loader must never create ~/.clud or settings.lock"
+    );
+
+    let saved = TemporaryDirectory::new().unwrap();
+    save_launch_setup_scope_at(saved.path(), Backend::Claude, LaunchSetupScope::Global).unwrap();
+    save_launch_setup_scope_at(saved.path(), Backend::Antigravity, LaunchSetupScope::Global)
+        .unwrap();
+    let doc = read_settings_json_file(&settings_path_at(saved.path())).unwrap();
+    assert_eq!(doc["launch_setup"]["antigravity"]["scope"], "global");
+    assert_eq!(
+        load_launch_setup_scope_at(saved.path(), Backend::Antigravity).unwrap(),
+        Some(LaunchSetupScope::Global)
+    );
+    assert_eq!(
+        load_launch_setup_scopes_read_only_at(saved.path()),
+        LaunchSetupScopes {
+            claude: Some(LaunchSetupScope::Global),
+            codex: None,
+            antigravity: Some(LaunchSetupScope::Global),
+        }
+    );
+
+    let legacy_alias = TemporaryDirectory::new().unwrap();
+    write_provider_settings(
+        legacy_alias.path(),
+        r#"{"launch_setup":{"agy":{"scope":"global"},"codex":{"scope":"session-only"}}}"#,
+    );
+    assert_eq!(
+        load_launch_setup_scopes_read_only_at(legacy_alias.path()),
+        LaunchSetupScopes {
+            claude: None,
+            codex: Some(LaunchSetupScope::SessionOnly),
+            antigravity: Some(LaunchSetupScope::Global),
+        }
+    );
+    assert_eq!(
+        load_launch_setup_scope_at(legacy_alias.path(), Backend::Antigravity).unwrap(),
+        Some(LaunchSetupScope::Global)
+    );
+}

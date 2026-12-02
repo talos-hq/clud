@@ -62,7 +62,7 @@ pub(super) fn set_launch_setup_scope(
 ) {
     let launch_setup = object_entry(document, "launch_setup");
     let entry = launch_setup
-        .entry(backend_settings_key(backend).to_string())
+        .entry(launch_setup_settings_key(backend).to_string())
         .or_insert_with(|| json!({}));
     if !entry.is_object() {
         *entry = json!({});
@@ -73,16 +73,41 @@ pub(super) fn set_launch_setup_scope(
     );
 }
 
+fn launch_setup_scope_by_key(document: &Value, key: &str) -> Option<LaunchSetupScope> {
+    document
+        .get("launch_setup")
+        .and_then(|item| item.get(key))
+        .and_then(|item| item.get("scope"))
+        .and_then(Value::as_str)
+        .and_then(LaunchSetupScope::from_settings_str)
+}
+
+pub(super) fn launch_setup_scope_for_target(
+    document: &Value,
+    target: crate::skills::SkillTarget,
+) -> Option<LaunchSetupScope> {
+    launch_setup_scope_by_key(document, target.settings_key()).or_else(|| {
+        (target == crate::skills::SkillTarget::Antigravity)
+            .then(|| launch_setup_scope_by_key(document, "agy"))
+            .flatten()
+    })
+}
+
+pub(super) fn launch_setup_scope_for_backend(
+    document: &Value,
+    backend: Backend,
+) -> Option<LaunchSetupScope> {
+    match crate::skills::SkillTarget::from_backend(backend) {
+        Some(target) => launch_setup_scope_for_target(document, target),
+        None => launch_setup_scope_by_key(document, backend_settings_key(backend)),
+    }
+}
+
 pub(super) fn infer_default_backend_from_launch_setup(document: &Value) -> Option<Backend> {
     let mut inferred = None;
     for backend in [Backend::Claude, Backend::Codex] {
-        let is_global = document
-            .get("launch_setup")
-            .and_then(|item| item.get(backend_settings_key(backend)))
-            .and_then(|item| item.get("scope"))
-            .and_then(Value::as_str)
-            .and_then(LaunchSetupScope::from_settings_str)
-            == Some(LaunchSetupScope::Global);
+        let is_global =
+            launch_setup_scope_for_backend(document, backend) == Some(LaunchSetupScope::Global);
         if is_global {
             if inferred.is_some() {
                 return None;
@@ -91,6 +116,13 @@ pub(super) fn infer_default_backend_from_launch_setup(document: &Value) -> Optio
         }
     }
     inferred
+}
+
+pub(super) fn launch_setup_settings_key(backend: Backend) -> &'static str {
+    match crate::skills::SkillTarget::from_backend(backend) {
+        Some(target) => target.settings_key(),
+        None => backend_settings_key(backend),
+    }
 }
 
 pub(super) fn object_entry<'a>(document: &'a mut Value, key: &str) -> &'a mut Map<String, Value> {

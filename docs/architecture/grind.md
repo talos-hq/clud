@@ -153,7 +153,7 @@ The sections below follow that order: [routing](#input-routing), the
 
 | Asset | Source | Installed to |
 |---|---|---|
-| Skills `grind`, `grind-intake`, `grind-prework`, `grind-plan`, `grind-edit`, `grind-review`, `grind-integrate`, `grind-land`, `grind-cron` | `crates/clud-bin/assets/skills/` (`skills.rs::BUNDLED_SKILLS`) | `~/.claude/skills/`, `~/.codex/skills/` |
+| Skills `grind`, `grind-intake`, `grind-prework`, `grind-plan`, `grind-edit`, `grind-review`, `grind-integrate`, `grind-land`, `grind-cron` | `crates/clud-bin/assets/skills/` (`skills.rs::BUNDLED_SKILLS`) | `~/.claude/skills/` (Claude-only via `HarnessCapability::ClaudeGrindRuntime`) |
 | Agents `grind-orchestrator`, `grind-gate`, `grind-prework`, `grind-worker`, `grind-planner`, `grind-editor`, `grind-reviewer`, `grind-integrator`, `grind-chaperone`, `grind-lander` (final feature PR only) | `crates/clud-bin/assets/agents/` (`claude_files.rs`) | `~/.claude/agents/` |
 | Workflow `grind-run` | `crates/clud-bin/assets/workflows/grind-run.js` (`claude_files.rs`) | `~/.claude/workflows/` |
 

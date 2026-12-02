@@ -9102,6 +9102,44 @@ documented in [session-lifecycle.md](architecture/session-lifecycle.md#cpu-sched
   can do so with `chrt -o -p 0 <pid>` when `RLIMIT_NICE` permits it, or adjust
   the host priority service's rules directly.
 
+## DD-243: typed cross-harness skill targets, capability filtering, and global sibling sync
+
+**Status:** Accepted.
+
+**Context:** Prior to #3029, `skills.rs` coupled skill installation to
+`Backend` with only Claude and Codex targets, installed all 34 bundled skills
+into every backend (leaking 9 Claude-only `grind*` skills and their generated
+`agents/openai.yaml` policies into Codex), never installed bundled skills into
+Antigravity's `~/.gemini/config/skills/` global discovery path, and refreshed
+only the currently launched backend's skills on global launch — leaving
+globally opted-in sibling harnesses stale after upgrades.
+
+**Decision:**
+- Model skill targets with a dedicated `SkillTarget` / `SkillTargetSpec`
+  registry (`SKILL_TARGETS`) decoupled from provider routing, adding
+  `SkillTarget::Antigravity` targeting `~/.gemini/config/skills/` (Antigravity
+  Priority 3 global discovery) without ever mutating user-owned
+  `~/.gemini/config/skills.json` (DD-049).
+- Gate Antigravity installation on `TargetPresence::AnyDir(&[".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide", ".gemini/config"])`
+  so fresh `agy` installs qualify while Gemini CLI-only `~/.gemini/` homes are
+  untouched.
+- Filter bundled skills through typed `HarnessCapability` requirements
+  (`ClaudeGrindRuntime`, `GoalStopHook`, `CuaMcp`) and unify explicit-only
+  invocation metadata onto `BundledSkill::invocation_policy`, purging
+  previously installed clud-managed unsupported copies (`purge_unsupported_bundled_skills`)
+  on upgrade while preserving any user-owned copy whose `managed-by: clud`
+  marker was removed.
+- On any `LaunchSetupScope::Global` launch, refresh managed skills (and
+  `claude_files` for Claude) for every sibling target already opted into
+  `Global` in `LaunchSetupScopes` via a read-only no-create settings loader,
+  deduplicating `[clud] updated /<name>` notices while keeping non-skill hook
+  actions selected-backend-only and session-only launches strictly no-write.
+- Export `CLUD_EXE` and `IN_CLUD=1` via `AntigravityRuntimeEnv` and ensure
+  bundled tools (`~/.clud/tools/`) on non-`--dry-run` Antigravity session
+  launches so bundled CLI skills work under `clud --antigravity`.
+- Bridge repo-local `.claude/skills/` to Antigravity via `.agents/skills.json`
+  and extend `ci/banned_skill_sources.py` to guard `.gemini/config/skills` and
+  `.gemini/skills` outside `skills.rs` / `skills_tests.rs`.
 ## DD-244: `clud sudo` remembers authorization per session through a leader process, never the password
 
 **Context.** Without a terminal, sudo keys its ticket on the parent process,
