@@ -119,13 +119,20 @@ jobs:
       # Node toolcache. The toolcache is shared, read-only state that a job
       # need not own (non-root local runners get EACCES there); a
       # $RUNNER_TEMP prefix behaves identically on every runner.
+      # #3059: self-hosted runners may inject an npm_config_registry proxy that
+      # rejects scoped package lookups (HTTP 405); retry directly against the
+      # public npm registry if the runner-configured registry fails.
       - name: Install pinned Claude Code
         if: inputs.suite == 'harness'
         shell: bash
         run: |
           prefix="$RUNNER_TEMP/clud-npm-global"
+          pkg="@anthropic-ai/claude-code@2.1.306"
           mkdir -p "$prefix"
-          npm install --global --prefix "$prefix" @anthropic-ai/claude-code@2.1.306
+          if ! npm install --global --prefix "$prefix" "$pkg"; then
+            echo "::warning::npm install failed with configured registry (${npm_config_registry:-default}); retrying with https://registry.npmjs.org"
+            npm_config_registry=https://registry.npmjs.org npm install --global --prefix "$prefix" "$pkg"
+          fi
           echo "$prefix/bin" >> "$GITHUB_PATH"
           "$prefix/bin/claude" --version
 

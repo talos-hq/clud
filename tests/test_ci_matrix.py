@@ -186,6 +186,71 @@ def test_pinned_claude_code_never_installs_into_the_node_toolcache():
     assert "RUNNER_ENVIRONMENT" not in step
 
 
+def test_pinned_claude_code_retries_public_npm_registry_on_proxy_failure(
+    tmp_path: Path,
+) -> None:
+    """#3059: self-hosted npm proxies can 405 scoped installs; fall back to npmjs."""
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    step = run_tests.split("- name: Install pinned Claude Code\n", 1)[1]
+    step = step.split("\n      - name:", 1)[0]
+    assert "::warning::" in step
+    assert "npm_config_registry=https://registry.npmjs.org" in step
+    if sys.platform != "linux":
+        return
+
+    shell = dedent(step.split("run: |\n", 1)[1])
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    log = tmp_path / "npm.log"
+    npm_stub = stub_bin / "npm"
+    npm_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s|%s\\n" "${{npm_config_registry:-}}" "$*" >> "{log}"\n'
+        'if [[ "${npm_config_registry:-}" != "https://registry.npmjs.org" ]]; then\n'
+        '  echo "npm error 405 Method Not Allowed" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'prefix=""\n'
+        'while [[ $# -gt 0 ]]; do\n'
+        '  if [[ "$1" == "--prefix" ]]; then prefix="$2"; shift 2; continue; fi\n'
+        "  shift\n"
+        "done\n"
+        'mkdir -p "$prefix/bin"\n'
+        'printf "#!/usr/bin/env bash\\necho claude 2.1.306\\n" > "$prefix/bin/claude"\n'
+        'chmod +x "$prefix/bin/claude"\n',
+        encoding="utf-8",
+    )
+    npm_stub.chmod(0o755)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    github_path = tmp_path / "github-path"
+    github_path.touch()
+
+    result = process.run(
+        ["bash", "-euo", "pipefail", "-c", shell],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=os.environ
+        | {
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_PATH": str(github_path),
+            "npm_config_registry": "http://172.17.0.1:7879/npm/",
+        },
+    )
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2
+    assert calls[0].startswith("http://172.17.0.1:7879/npm/|install --global --prefix ")
+    assert calls[1].startswith("https://registry.npmjs.org|install --global --prefix ")
+    assert "::warning::" in result.stdout
+    assert "claude 2.1.306" in result.stdout
+    assert github_path.read_text(encoding="utf-8").strip() == str(
+        runner_temp / "clud-npm-global" / "bin"
+    )
+
+
 def test_each_target_executes_both_test_suites_and_gate_checks_every_target():
     text = CI_YML.read_text(encoding="utf-8")
     gate = text.split("\n  ci-ok:\n", 1)[1]
