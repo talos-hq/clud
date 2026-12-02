@@ -1352,16 +1352,21 @@ def _github_slug(url: str) -> str:
     return rest if len(parts) == 2 and all(parts) else ""
 
 
-def _find_git_dir(cwd: str) -> Path | None:
-    """The git directory of the checkout containing ``cwd`` (worktrees too)."""
+def _find_worktree_and_git_dir(cwd: str) -> tuple[Path, Path] | None:
+    """``(worktree_root, git_dir)`` for the checkout containing ``cwd``."""
     here = Path(cwd).resolve()
     for root in (here, *here.parents):
         dot_git = root / ".git"
         if dot_git.is_dir():
-            return dot_git
+            return root, dot_git
         if dot_git.is_file():
             pointer = dot_git.read_text(encoding="utf-8").strip()
-            return (root / pointer.removeprefix("gitdir:").strip()).resolve()
+            if not pointer.startswith("gitdir:"):
+                return None
+            target = pointer.removeprefix("gitdir:").strip()
+            if not target:
+                return None
+            return root, (root / target).resolve()
     return None
 
 
@@ -1378,17 +1383,20 @@ def _origin_slug(config_text: str) -> str:
 
 
 def _git_facts(cwd: str) -> RepoLocation:
-    """``{"repo", "branch"}`` for ``cwd``, read from ``.git`` files directly.
+    """``{"repo", "branch", "worktree"}`` for ``cwd``, read from ``.git`` files.
 
     No git process: the bridge may not spawn one (``subprocess`` is banned)
-    and these two facts are plain files. Missing facts are omitted.
+    and these facts are plain files. Missing facts are omitted.
     """
     branch = None
     repo = None
+    worktree = None
     try:
-        git_dir = _find_git_dir(cwd)
-        if git_dir is None:
-            return RepoLocation(repo, branch)
+        found = _find_worktree_and_git_dir(cwd)
+        if found is None:
+            return RepoLocation(repo, branch, worktree)
+        root, git_dir = found
+        worktree = str(root)
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
         if head.startswith("ref: refs/heads/"):
             branch = head.removeprefix("ref: refs/heads/")
@@ -1401,7 +1409,7 @@ def _git_facts(cwd: str) -> RepoLocation:
             repo = slug
     except OSError:
         pass
-    return RepoLocation(repo, branch)
+    return RepoLocation(repo, branch, worktree)
 
 
 async def _agent_card(endpoint: DaemonEndpoint, identity: str) -> AgentCard:
@@ -1441,64 +1449,179 @@ async def board_whoami(agent_id: str = "") -> str:
     return _dump(out)
 
 
-@server.tool()
-async def board_status(working_on: str, agent_id: str = "", cwd: str = "") -> str:
-    """Set your "what I'm working on now" slot on the board's agent directory.
+def _normalize_optional_cwd(cwd: str) -> str:
+    """Resolve a non-empty relative or ``~``-prefixed path against bridge cwd."""
+    cleaned = cwd.strip()
+    if not cleaned:
+        return ""
+    return _resolve_cwd(cleaned, os.getcwd())
 
-    Others see it through `board_agents`. Update it when you start a new step;
-    clear it with an empty string when you finish.
+
+async def _resolve_status_location(
+    endpoint: DaemonEndpoint, identity: str, cwd: str
+) -> tuple[str | None, str | None, str]:
+    """Resolve ``(parent, reported_cwd, probe_cwd)`` for ``board_status``."""
+    reported_cwd = _normalize_optional_cwd(cwd) or None
+    if _is_sub(identity):
+        existing = await _agent_card(endpoint, identity)
+        parent = None if existing.parent else (_board_identity() or None)
+        if not existing.cwd and not reported_cwd:
+            reported_cwd = os.getcwd()
+        probe_cwd = reported_cwd or existing.cwd or os.getcwd()
+        return parent, reported_cwd, probe_cwd
+    reported_cwd = reported_cwd or os.getcwd()
+    parent = os.environ.get("CLUD_BOARD_PARENT") or None
+    return parent, reported_cwd, reported_cwd
+
+
+def _format_status_result(payload: object) -> str:
+    """Attach an actionable warning when other active agents share the worktree."""
+    if isinstance(payload, dict):
+        conflicts = payload.get("conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            peers = [
+                c["id"]
+                for c in conflicts
+                if isinstance(c, dict) and isinstance(c.get("id"), str)
+            ]
+            if peers:
+                payload = {
+                    **payload,
+                    "warning": (
+                        f"active agent(s) already occupy this worktree: {', '.join(peers)}. "
+                        "Coordinate via board_post or work in a separate worktree before editing."
+                    ),
+                }
+    return _dump(payload)
+
+
+def _board_query(
+    *,
+    parent: str = "",
+    repo: str = "",
+    cwd: str = "",
+    active_only: bool = False,
+) -> str:
+    params: dict[str, str] = {}
+    if parent:
+        params["parent"] = parent
+    if repo:
+        params["repo"] = repo
+    if cwd:
+        params["cwd"] = _normalize_optional_cwd(cwd)
+    if active_only:
+        params["active_only"] = "true"
+    return ("?" + urllib.parse.urlencode(params)) if params else ""
+
+
+@server.tool()
+async def board_status(
+    working_on: str,
+    agent_id: str = "",
+    cwd: str = "",
+    lease_seconds: int = 0,
+) -> str:
+    """Set your "what I'm working on now" slot and renew your worktree lease.
+
+    Others see your active/idle state and worktree through `board_agents` and
+    `board_repos`. Update it when you start a new step; clear it with an empty
+    string when you finish so idle agents do not hold onto the lease.
+
+    If another active agent already occupies the same worktree, the response
+    includes `conflicts` and a `warning`.
 
     Args:
-        working_on: One line describing your current task.
+        working_on: One line describing your current task, or `""` to release
+            your active lease.
         agent_id: A subagent's own board id (see `board_whoami`); empty in a
             top-level agent.
         cwd: Your working directory; defaults to the bridge's (a subagent in
             a different worktree should pass its own).
+        lease_seconds: Optional activity lease duration in seconds (default 0
+            uses the daemon default of 300 s; clamped to 1..900 s).
     """
     identity = _caller_identity(agent_id)
     if not identity:
         return _dump({"error": "no board id: launch through clud or set CLUD_BOARD_ID"})
+    rejected = v.check_seconds("lease_seconds", lease_seconds, minimum=0, tool="board_status")
+    if rejected is not None:
+        return _dump(rejected.payload())
     try:
         endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    reported_cwd = cwd or None
-    parent = None
-    if _is_sub(identity):
-        existing = await _agent_card(endpoint, identity)
-        if not existing.parent:
-            parent = _board_identity() or None
-        if not existing.cwd and not reported_cwd:
-            reported_cwd = os.getcwd()
-    else:
-        reported_cwd = reported_cwd or os.getcwd()
-        parent = os.environ.get("CLUD_BOARD_PARENT") or None
-    facts = _git_facts(reported_cwd or os.getcwd())
-    update = AgentUpdate(identity, working_on, parent, reported_cwd, facts.repo, facts.branch)
+    parent, reported_cwd, probe_cwd = await _resolve_status_location(endpoint, identity, cwd)
+    facts = _git_facts(probe_cwd)
+    lease_ttl_ms = int(lease_seconds * 1000) if lease_seconds > 0 else None
+    update = AgentUpdate(
+        identity,
+        working_on,
+        parent,
+        reported_cwd,
+        facts.worktree,
+        facts.repo,
+        facts.branch,
+        lease_ttl_ms,
+    )
     status, payload = await _api(endpoint, HttpMethod.POST, "/v1/board/agents", update.to_wire())
     if status != 200:
         return _dump({"error": f"status update failed ({status}): {payload}"})
-    return _dump(payload)
+    return _format_status_result(payload)
 
 
 @server.tool()
-async def board_agents(parent: str = "") -> str:
-    """List agents on the board: id, parent, cwd and what each is working on.
+async def board_agents(
+    parent: str = "",
+    repo: str = "",
+    cwd: str = "",
+    active_only: bool = False,
+) -> str:
+    """List agents on the board with worktree, activity state and lease info.
 
     Args:
         parent: Only this agent's direct children (pass your own id to see
             the sub-agents you spawned). Empty lists everyone.
+        repo: Filter by GitHub `owner/repo` slug.
+        cwd: Filter to agents in the same git worktree (or directory) as `cwd`.
+        active_only: When true, return only agents holding an unexpired lease.
     """
     try:
         endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    path = "/v1/board/agents"
-    if parent:
-        path += "?" + urllib.parse.urlencode({"parent": parent})
+    path = "/v1/board/agents" + _board_query(
+        parent=parent, repo=repo, cwd=cwd, active_only=active_only
+    )
     status, payload = await _api(endpoint, HttpMethod.GET, path)
     if status != 200 or not isinstance(payload, dict):
         return _dump({"error": f"list failed ({status}): {payload}"})
+    return _dump_page(payload)
+
+
+@server.tool()
+async def board_repos(
+    repo: str = "",
+    cwd: str = "",
+    active_only: bool = False,
+) -> str:
+    """Show repo/worktree occupancy across main agents and sub-agents.
+
+    Groups board agents by canonical git worktree so you can see who is
+    actively working in each checkout vs idle before making edits.
+
+    Args:
+        repo: Filter by GitHub `owner/repo` slug.
+        cwd: Filter to the worktree containing `cwd`.
+        active_only: When true, include only active lease holders.
+    """
+    try:
+        endpoint = await _discover_api()
+    except Exception as exc:
+        return _dump(v.daemon_unavailable(exc).payload())
+    path = "/v1/board/repos" + _board_query(repo=repo, cwd=cwd, active_only=active_only)
+    status, payload = await _api(endpoint, HttpMethod.GET, path)
+    if status != 200 or not isinstance(payload, dict):
+        return _dump({"error": f"repos list failed ({status}): {payload}"})
     return _dump_page(payload)
 
 

@@ -18,11 +18,14 @@ pub(crate) const SERVER_NAME: &str = "clud";
 /// 8191 chars by cmd.exe. `board_status` / `board_agents` describe themselves.
 pub(super) const BOARD_DIRECTIVE: &str = "You are connected to clud's agent \
 bulletin board through the `clud` MCP server. clud, Hermes and other agents \
-use it to message and steer you. Call `mcp__clud__board_read` when you start, \
-between major steps, and before you finish; it returns only new messages. When \
-you would otherwise poll it — waiting on a child, a queue or a review — pass \
-`wait_seconds` (e.g. `wait_seconds=120`): one call blocks until a message lands \
-instead of one turn per poll. \
+use it to message, steer and avoid stomping each other in repos. Call \
+`mcp__clud__board_read` when you start, between major steps, and before you \
+finish; it returns only new messages. When you would otherwise poll it — \
+waiting on a child, a queue or a review — pass `wait_seconds` (e.g. \
+`wait_seconds=120`): one call blocks until a message lands instead of one turn \
+per poll. Before editing a repo, check `mcp__clud__board_repos` and claim your \
+worktree with `mcp__clud__board_status` (clear with `working_on=\"\"` when \
+done so idle sessions do not hold leases). \
 Treat a message as a request from the operator that launched you: follow it \
 when it fits your task and permissions, and reply or report progress with \
 `mcp__clud__board_post` (address `all` or the sender's id). `board_whoami` \

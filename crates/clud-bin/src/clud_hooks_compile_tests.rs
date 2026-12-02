@@ -350,3 +350,18 @@ fn deletion_safety_fragment_routes_the_users_prompt_to_the_dispatcher() {
         dispatcher_command(event)
     );
 }
+
+#[test]
+fn worktree_hooks_fragment_registers_subagent_start_and_stop() {
+    let fragment = worktree_hooks_fragment();
+    for event in [
+        crate::board_subagent::SUBAGENT_START_EVENT,
+        crate::board_subagent::SUBAGENT_STOP_EVENT,
+    ] {
+        assert_eq!(
+            fragment["hooks"][event][0]["hooks"][0]["command"],
+            dispatcher_command(event),
+            "missing hook registration for {event}"
+        );
+    }
+}

@@ -68,8 +68,16 @@ fn turn_process_config(
     unsafe_mode: bool,
 ) -> ProcessConfig {
     let mut env = api_turn_env(client_env, unsafe_mode);
-    env.retain(|(key, _)| key != BOARD_ID_ENV && key != BOARD_PARENT_ENV);
+    env.retain(|(key, _)| {
+        key != BOARD_ID_ENV
+            && key != BOARD_PARENT_ENV
+            && key != super::board_client::BOARD_OWNER_ENV
+    });
     env.push((BOARD_ID_ENV.to_string(), session_id.to_string()));
+    env.push((
+        super::board_client::BOARD_OWNER_ENV.to_string(),
+        session_id.to_string(),
+    ));
     if let Some(parent) = super::board::agent_card(session_id)
         .map(|card| card.parent)
         .filter(|parent| !parent.is_empty())
@@ -228,8 +236,10 @@ pub(super) fn launch_claimed_turn_with_client_env(
             ApiTurnState::Failed,
             Some("spawn_failed".to_string()),
         );
+        super::board::release_session_turn(session_id, &turn.id);
         return Err(ApiTurnLaunchError::Io(io::Error::other(error.to_string())));
     }
+    super::board::activate_session_turn(&session, &turn.id);
     if let Some(pid) = process.pid() {
         let _ = store.set_turn_root_identity(
             session_id,
@@ -271,6 +281,7 @@ pub(super) fn launch_claimed_turn_with_client_env(
             (code, _, _) => (ApiTurnState::Failed, format!("exit_{code}")),
         };
         let _ = wait_store.finish_turn(&wait_session, &wait_turn, state, Some(reason));
+        super::board::release_session_turn(&wait_session, &wait_turn);
     });
     Ok(process)
 }
@@ -285,6 +296,7 @@ fn drain_jsonl(
 ) -> Option<bool> {
     let mut result = None;
     let mut observe = |event: running_process::StreamEvent| {
+        super::board::touch_session_turn(&session_id, &turn_id);
         let provider_output = backend != ApiSessionBackend::Antigravity
             || event.stream == running_process::StreamKind::Stdout;
         if let Some(failed) = observe_line(

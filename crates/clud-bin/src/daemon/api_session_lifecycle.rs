@@ -200,6 +200,7 @@ impl ApiSessionLifecycle {
                     ApiTurnState::Failed,
                     Some("launch_failed".to_string()),
                 );
+                super::board::release_session_turn(session_id, &turn.id);
                 return Err(LifecycleError::Launch(error.to_string()));
             }
         };
@@ -266,6 +267,7 @@ impl ApiSessionLifecycle {
             .store
             .begin_terminal_kill(session_id)
             .map_err(|_| LifecycleError::NotFound)?;
+        let _ = super::board::release_lease(session_id);
         let process = {
             let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
             active.remove(session_id)
@@ -353,6 +355,7 @@ impl ApiSessionLifecycle {
             ApiTurnState::Interrupted,
             Some(disposition.to_string()),
         );
+        let _ = super::board::release_lease(session_id);
         forced
     }
 }

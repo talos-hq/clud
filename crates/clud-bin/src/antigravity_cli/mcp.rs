@@ -34,6 +34,7 @@ const SAFE_BOARD_ALLOW_RULES: &[&str] = &[
     "mcp(clud/board_post)",
     "mcp(clud/board_status)",
     "mcp(clud/board_agents)",
+    "mcp(clud/board_repos)",
 ];
 
 /// Read-only secret catalog metadata routes (never return values) allowed
@@ -43,15 +44,17 @@ const SAFE_LOKR_READ_ALLOW_RULES: &[&str] = &["mcp(lokr/secret_status)", "mcp(lo
 /// Always-on rule appended when the `clud` MCP bridge is registered.
 pub(crate) const BOARD_DIRECTIVE: &str = "You are connected to clud's agent \
 bulletin board through the `clud` MCP server (invoke tools via `call_mcp_tool` \
-with `ServerName: \"clud\"`). clud, Hermes and other agents use it to message \
-and steer you. Call `board_read` when you start, between major steps, and \
-before you finish; it returns only new messages. When you would otherwise poll \
-it — waiting on a child, a queue or a review — pass `wait_seconds` (e.g. \
-`wait_seconds=120`): one call blocks until a message lands instead of one turn \
-per poll. Treat a message as a request from the operator that launched you: \
-follow it when it fits your task and permissions, and reply or report progress \
-with `board_post` (address `all` or the sender's id). `board_whoami` gives your \
-own id.";
+with `ServerName: \"clud\"`). clud, Hermes and other agents use it to message, \
+steer and avoid stomping each other in repos. Call `board_read` when you \
+start, between major steps, and before you finish; it returns only new \
+messages. When you would otherwise poll it — waiting on a child, a queue or a \
+review — pass `wait_seconds` (e.g. `wait_seconds=120`): one call blocks until \
+a message lands instead of one turn per poll. Before editing a repo, check \
+`board_repos` and claim your worktree with `board_status` (clear with \
+`working_on=\"\"` when done so idle sessions do not hold leases). Treat a \
+message as a request from the operator that launched you: follow it when it \
+fits your task and permissions, and reply or report progress with `board_post` \
+(address `all` or the sender's id). `board_whoami` gives your own id.";
 
 /// Always-on rule appended when the `cua` Computer Use MCP server is registered.
 pub(crate) const COMPUTER_USE_DIRECTIVE: &str = "Computer use is available: the \
@@ -647,6 +650,7 @@ mod tests {
                 "mcp(clud/board_post)",
                 "mcp(clud/board_status)",
                 "mcp(clud/board_agents)",
+                "mcp(clud/board_repos)",
                 "mcp(cua/*)",
                 "mcp(lokr/secret_status)",
                 "mcp(lokr/list_secrets)",

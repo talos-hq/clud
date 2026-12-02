@@ -8,10 +8,11 @@ launched with clud's MCP bridge reads its own mail.
 
 | Piece | Where | Role |
 | --- | --- | --- |
-| Board store + routes | `crates/clud-bin/src/daemon/board.rs` | `POST/GET /v1/board/messages`, bearer-authenticated like `/v1/sessions` |
-| Agent directory | `crates/clud-bin/src/daemon/board.rs` (`Agents`) | `GET/POST /v1/board/agents`, `GET /v1/board/agents/<id>`: one card per agent |
-| MCP tools | `src/clud/mcp_server.py` | `board_whoami`, `board_post(to, body)`, `board_read(after=-1)`, `board_status(working_on)`, `board_agents(parent?)`; each takes an optional `agent_id` |
-| Subagent identity | `crates/clud-bin/src/board_subagent.rs` | `SubagentStart` hook: mints a Claude Code subagent's board id and hands it over as context |
+| Board store + routes | `crates/clud-bin/src/daemon/board.rs` | `POST/GET /v1/board/messages`, `GET/POST /v1/board/agents`, `DELETE /v1/board/agents/<id>/lease`, `GET /v1/board/repos`, bearer-authenticated like `/v1/sessions` |
+| Agent directory & leases | `crates/clud-bin/src/daemon/board_agents.rs` & `board_location.rs` | Worktree-scoped occupancy, pure-filesystem `.git` metadata probe, time-bounded activity leases, and daemon turn fencing |
+| Foreground & hook client | `crates/clud-bin/src/daemon/board_client.rs` | Bounded-timeout HTTP registration/release for foreground `clud` sessions and `SubagentStart`/`SubagentStop` hooks |
+| MCP tools | `src/clud/mcp_server.py` | `board_whoami`, `board_post(to, body)`, `board_read(after=-1)`, `board_status(working_on, lease_seconds?)`, `board_agents(parent?, repo?, cwd?, active_only?)`, `board_repos(repo?, cwd?, active_only?)` |
+| Subagent lifecycle | `crates/clud-bin/src/board_subagent.rs` | `SubagentStart` / `SubagentStop` hooks: mint a Claude Code subagent's board id, register/release its worktree lease, and warn when a sibling or unrelated agent already occupies the worktree |
 | Directive | `crates/clud-bin/src/command/mcp_config.rs` (`BOARD_DIRECTIVE`) & `crates/clud-bin/src/antigravity_cli/mcp.rs` | Appended to the system prompt of every Claude launch that registers the bridge, to `developer_instructions` of every Codex launch, and to `.agents/rules/AGENTS.md` in every Antigravity launch overlay |
 | Codex registration | `mcp_config::codex_bridge_overrides` | The same server entry as `-c mcp_servers.clud.{command,args,env}` overrides, so codex agents (including `session_start` sub-agents) get the board tools. Skipped when codex is a Windows batch wrapper (npm's `codex.cmd`): cmd.exe's 8191-char command-line cap would cut codex's trailing flags |
 | Antigravity registration | `crates/clud-bin/src/antigravity_cli/mcp.rs` | Materializes a temporary `--add-dir` overlay with `.agents/mcp_config.json` (`timeoutSeconds: 600`, `cwd`, `CLUD_BIN`) and `.agents/rules/AGENTS.md` for both foreground `clud --antigravity` launches and daemon `session_start(backend="antigravity")` turns, cleaned up on exit |
@@ -26,6 +27,50 @@ runs for an API session (the bridge's `session_start`) gets `CLUD_BOARD_ID`
 set to that session's id, so the creator can steer the agent with
 `board_post(to=session_id, ...)`. The recipient `all`
 reaches every reader.
+
+## Repo occupancy, leases and anti-stomping (#3049)
+
+Every agent card carries `cwd`, canonical `worktree` (git worktree top-level,
+else normalized `cwd`), `repo`, `branch`, `working_on`, and server-computed
+lease fields (`state`: `"active"` | `"idle"`, `lease_remaining_ms`, `idle_ms`).
+
+- **Conflict boundary is `worktree`:** two active agents in subdirectories of
+  the same git checkout share one `worktree` and trigger `conflicts` on
+  `POST /v1/board/agents` / `board_status`. Sibling git worktrees of the same
+  `repo` have distinct `worktree` values (zero conflict), while both appear
+  under `board_repos(repo=...)`.
+- **Bounded leases — idle agents never hold a checkout forever:**
+  - Default TTL is 5 minutes (`DEFAULT_LEASE_TTL_MS = 300_000`), clamped to
+    `1 s .. 15 m` (`MAX_LEASE_TTL_MS = 900_000`).
+  - `board_status(working_on=<non-empty>)` acquires or renews the lease;
+    `board_status(working_on="")`, `release: true`, or
+    `DELETE /v1/board/agents/<id>/lease` releases immediately. Passive release
+    (`release: true` / turn end / `DELETE .../lease`) preserves `working_on` as
+    last-task context without holding occupancy.
+  - `board_read` (including long-polling `wait_seconds`) and `board_post`
+    **never** renew a lease.
+  - Idle cards are lazily pruned after 4 hours (`IDLE_RETENTION_MS`), and
+    eviction at `MAX_AGENTS = 512` always drops the stalest `idle` card before
+    any `active` card.
+- **Automatic lifecycle across main agents and sub-agents:**
+  - **Daemon sessions (`session_start`):** created `idle`, activated with a
+    turn-fenced lease on turn launch (re-hydrating metadata if pruned),
+    throttled-renewed while streaming output, and released immediately on turn
+    completion, `interrupt`, or `kill`.
+  - **Claude Code subagents:** `SubagentStart` registers an active lease (15 m
+    cap) and warns in `additionalContext` if another active agent (excluding
+    the subagent's own `parent`) already occupies the worktree; `SubagentStop`
+    releases the lease immediately on exit. `/grind` subagents are also
+    registered/released for visibility while keeping `grind_context()`.
+  - **Foreground `clud` sessions:** direct foreground launches align
+    `CLUD_SESSION_ID` (minting a child id + `CLUD_BOARD_PARENT` when nested
+    under `IN_CLUD=1`), register a bounded 5 m lease on start, renew throttled
+    while streaming output in non-interactive runs, and release on exit.
+- **Relationship to [checkout claims](checkout-claims.md):** `checkout_claims`
+  (`clud claim`, `clud grind/do/fix`) remains the hard exclusive git-mutation
+  lock for foreground `clud` sessions; board leases provide the advisory
+  cross-harness activity map across Claude, Codex, Antigravity, Hermes, and
+  subagents.
 
 ## Sub-agents and the agent directory
 
@@ -55,18 +100,22 @@ Two kinds of sub-agent get a pre-populated identity:
 `/grind` agents are the exception: their `tools:` lines hold no board tools,
 so they are not steered through the board. A rule the user adds mid-run
 reaches them as a [run directive](grind.md#mid-run-directives-2996). The
-`SubagentStart` hook mints no board id for them and tells them that instead.
+`SubagentStart`/`SubagentStop` hooks still register and release a board card
+for worktree visibility, while `additionalContext` omits board-tool
+instructions and delivers `grind_context()` instead.
 For every other subagent the hook's text is conditional on the agent holding
 the `mcp__clud__board_*` tools, because the hook cannot see a subagent's
 `tools:` line.
 
-The bridge reads `repo`/`branch` from `.git` files directly (no git process).
-Cards live in daemon memory like messages; at most 512 are kept, the least
-recently updated dropped first.
+Both the daemon (`board_location.rs`) and bridge read `repo`/`branch`/`worktree`
+from `.git` files directly (no git process). Cards live in daemon memory like
+messages: idle cards are lazily pruned after 4 hours, and at most 512 cards are
+kept (evicting stalest `idle` cards before ever evicting an `active` card).
 
 `tests/integration/test_board_subagent_a2a.py` demonstrates the round trip:
-the real bridge as the main agent, `session_start(backend="codex")`, and the
-mock agent (`MOCK_AGENT_BOARD=1`) as a board-aware codex sub-agent.
+the real bridge as the main agent, `session_start(backend="codex")`, the mock
+agent (`MOCK_AGENT_BOARD=1`), real `SubagentStart`/`SubagentStop` hooks, and
+foreground `clud` presence against an isolated daemon.
 
 ## Wire
 
@@ -77,6 +126,20 @@ mock agent (`MOCK_AGENT_BOARD=1`) as a board-aware codex sub-agent.
   Pass `next_cursor` back as `after`. A short page advances the cursor past
   other agents' messages; a full page stops at its last message so nothing
   is skipped.
+- `POST /v1/board/agents` with
+  `{"id", "parent"?, "cwd"?, "worktree"?, "kind"?, "repo"?, "branch"?, "working_on"?, "lease_ttl_ms"?, "active"?, "release"?}`
+  returns `200` with the flat `AgentCardView` (`state`, `lease_remaining_ms`,
+  `idle_ms`, `worktree`, ...) plus `"conflicts"` when other active agents
+  occupy the same worktree.
+- `GET /v1/board/agents?parent=&repo=&cwd=&worktree=&active_only=&state=`
+  returns `{"agents", "active_count", "idle_count"}` sorted active-first.
+- `GET /v1/board/agents/<id>` returns `200` with the flat `AgentCardView` or
+  `404`.
+- `DELETE /v1/board/agents/<id>/lease` releases an active lease without wiping
+  `working_on` (returns `200` with the idle view or `404`).
+- `GET /v1/board/repos?repo=&cwd=&worktree=&active_only=&state=` returns
+  `{"repos": [{"repo", "worktree", "occupied", "active_count", "idle_count", "agents"}]}`
+  grouped by canonical worktree, occupied-first.
 
 The bridge keeps the cursor per process, so `board_read()` returns only what
 arrived since the previous call.

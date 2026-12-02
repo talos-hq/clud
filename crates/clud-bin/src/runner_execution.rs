@@ -117,6 +117,7 @@ fn emit_rendered_line(
     console: Option<&mut crate::loop_console::LoopConsole>,
 ) {
     let line = String::from_utf8_lossy(bytes);
+    crate::daemon::touch_foreground_board_lease_throttled();
     let trimmed = line.trim_end_matches(['\r', '\n']);
     // Issue #95: keep the raw text around so we can scan for the
     // `<<<CLUD_LOOP_DONE: ...>>>` token fallback after the iteration ends.
@@ -536,6 +537,7 @@ pub(super) fn run_with_prompt_summary(
         }
         match process.read_stdout(Some(Duration::from_millis(100))) {
             ReadStatus::Line(bytes) => {
+                crate::daemon::touch_foreground_board_lease_throttled();
                 if emit(renderer.observe(&String::from_utf8_lossy(&bytes))).is_err() {
                     teardown_interrupted_child(process, batch_wrapped);
                     return ProcessOutcome::Error;
