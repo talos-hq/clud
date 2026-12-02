@@ -336,7 +336,14 @@ def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
     monkeypatch.setattr(
         xbuild,
         "build_env",
-        lambda *_args: {"SOLDR_PORCELAIN": "1", "RUSTUP_TOOLCHAIN": "1.95"},
+        lambda target, _strategy: {
+            "CARGO_BUILD_TARGET": target,
+            "CARGO_ENCODED_RUSTFLAGS": "-Clinker-flavor=lld-link\x1f-Clink-arg=advapi32.lib",
+            "RUSTFLAGS": "-C debuginfo=0",
+            "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "packed",
+            "SOLDR_PORCELAIN": "1",
+            "RUSTUP_TOOLCHAIN": "1.95",
+        },
     )
     monkeypatch.setattr(
         xbuild, "run", lambda argv, env: (calls.append((argv, dict(env))), 0)[1]
@@ -348,6 +355,7 @@ def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
     assert calls[-1][1].get("CLUD_LINT_STATIC_DONE") == "1"
     assert calls[-1][1].get("SOLDR_DYLINT_CONFIGURED_TOOLCHAIN") == "nightly-2026-08-15"
     assert calls[-1][1].get("SOLDR_DYLINT_CONFIGURED_RUSTC_RELEASE") == "1.99.0-nightly"
+    assert "CARGO_BUILD_TARGET" not in calls[-1][1]
     assert "SOLDR_DYLINT_TOOLCHAIN" not in calls[-1][1]
     assert "SOLDR_PORCELAIN" not in calls[-1][1]
     assert calls[-1][1].get("RUSTUP_TOOLCHAIN") == "1.95"
@@ -362,6 +370,10 @@ def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
         "--target",
         "x86_64-pc-windows-msvc",
     ]
+    assert "CARGO_BUILD_TARGET" not in calls[-1][1]
+    assert "CARGO_ENCODED_RUSTFLAGS" not in calls[-1][1]
+    assert "RUSTFLAGS" not in calls[-1][1]
+    assert "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO" not in calls[-1][1]
 
 
 def test_non_windows_targets_get_the_prepared_env_unchanged() -> None:
