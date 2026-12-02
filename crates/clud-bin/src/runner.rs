@@ -164,7 +164,12 @@ pub fn unsafe_mode_enabled() -> bool {
 /// on Windows). `PATH` is deliberately absent — `activate_rm` prepends to
 /// whatever the base carried rather than owning the value.
 pub fn child_env_policy_keys() -> Vec<&'static str> {
-    let mut keys = vec!["IN_CLUD", "CLUD_EXE", running_process::ORIGINATOR_ENV_VAR];
+    let mut keys = vec![
+        "IN_CLUD",
+        "CLUD_EXE",
+        running_process::ORIGINATOR_ENV_VAR,
+        running_process::DAEMON_MARKER_ENV_VAR,
+    ];
     keys.push(UNSAFE_MODE_ENV);
     keys.extend(crate::gc::session_tmp::OVERRIDDEN_KEYS.iter().copied());
     keys.push(crate::shell::completion_guard::SUPPRESS_KEY);
@@ -250,14 +255,26 @@ fn apply_child_env_policy_with_nounset_opt_out(
         .iter()
         .any(|(key, value)| key == UNSAFE_MODE_ENV && value == "1");
 
-    let mut strip_keys: Vec<&str> = vec!["IN_CLUD", "CLUD_EXE", originator_key, UNSAFE_MODE_ENV];
+    // #3063: strip inherited `RUNNING_PROCESS_IS_DAEMON` so a daemon-spawned
+    // `__worker` (whose parent `clud __daemon` carries the daemon marker) does
+    // not stamp every ordinary agent subprocess as a declared daemon.
+    let mut strip_keys: Vec<&str> = vec![
+        "IN_CLUD",
+        "CLUD_EXE",
+        originator_key,
+        running_process::DAEMON_MARKER_ENV_VAR,
+        UNSAFE_MODE_ENV,
+    ];
     if windows_stdio {
         strip_keys.extend(WINDOWS_STDIO_KEYS.iter().copied());
     }
 
     let mut env: Vec<(String, String)> = base
         .into_iter()
-        .filter(|(k, _)| !strip_keys.contains(&k.as_str()) && !crate::soul::is_soul_strip_key(k))
+        .filter(|(k, _)| {
+            !strip_keys.iter().any(|strip| strip.eq_ignore_ascii_case(k))
+                && !crate::soul::is_soul_strip_key(k)
+        })
         .collect();
 
     env.push(("IN_CLUD".to_string(), "1".to_string()));
