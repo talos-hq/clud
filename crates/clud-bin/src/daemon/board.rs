@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use tiny_http::{Method, Request};
 
 pub(crate) use super::board_agents::{
-    AgentCard, AgentCardView, AgentFilter, AgentUpdate, Agents, StateFilter, UpsertResponse,
-    MAX_LEASE_TTL_MS,
+    AgentCard, AgentCardView, AgentFilter, AgentUpdate, Agents, RepoOccupancy, StateFilter,
+    UpsertResponse, MAX_LEASE_TTL_MS,
 };
 use super::http::http_response::{read_body, respond_json};
 
@@ -311,6 +311,15 @@ fn handle_get_messages(request: Request, url: &str) {
             next_cursor,
         },
     );
+}
+
+/// Snapshot live worktree occupancy directly from the in-memory board directory
+/// for `DashboardState` (`/state.json`) without doing any extra I/O.
+pub(super) fn snapshot_repos() -> Vec<RepoOccupancy> {
+    agents()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .repos(&AgentFilter::default(), now_ms())
 }
 
 fn handle_repos(request: Request, method: &Method, url: &str) {

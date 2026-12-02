@@ -235,6 +235,12 @@ fn dispatch_before_startup(args: &args::Args) -> Option<i32> {
     if let Some(args::Command::SetSoul(options)) = &args.command {
         return Some(clud::soul::run_set_soul(options));
     }
+    if let Some(args::Command::Board(options)) = &args.command {
+        return Some(clud::board_cli::run(
+            args.daemon_state_dir.as_deref(),
+            options,
+        ));
+    }
     if let Some(args::Command::Setup(options)) = &args.command {
         let args::SetupArgs {
             product,

@@ -1755,6 +1755,8 @@ pub enum Command {
         #[command(subcommand)]
         action: ClaimSubcommand,
     },
+    /// Inspect live A2A board repo occupancy, agents, and release leases.
+    Board(Box<BoardArgs>),
     /// Inspect daemon-sampled CPU/RSS process trees.
     Top(Box<TopArgs>),
     /// pm2-style log viewer: dump or tail a session's captured output.
@@ -1977,6 +1979,58 @@ pub enum ClaimSubcommand {
         checkout: std::path::PathBuf,
         #[arg(long)]
         yes: bool,
+    },
+}
+
+/// Inspect live A2A board occupancy and manage agent leases.
+#[derive(clap::Args, Debug, Clone)]
+pub struct BoardArgs {
+    #[command(subcommand)]
+    pub action: BoardSubcommand,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BoardSubcommand {
+    /// List occupied and idle git worktrees on the A2A board.
+    Repos {
+        /// Filter by repository slug (e.g. `owner/repo`).
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Filter by working directory or worktree path.
+        #[arg(long = "cwd")]
+        cwd: Option<String>,
+        /// Show only actively leased worktrees and agents.
+        #[arg(long = "active")]
+        active: bool,
+        /// Emit raw daemon JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// List agents registered on the A2A board.
+    Agents {
+        /// Filter by parent agent id.
+        #[arg(long = "parent")]
+        parent: Option<String>,
+        /// Filter by repository slug (e.g. `owner/repo`).
+        #[arg(long = "repo")]
+        repo: Option<String>,
+        /// Filter by working directory or worktree path.
+        #[arg(long = "cwd")]
+        cwd: Option<String>,
+        /// Show only agents with an active lease.
+        #[arg(long = "active")]
+        active: bool,
+        /// Emit raw daemon JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Release an agent's active board lease (marks the agent idle).
+    Release {
+        /// Board agent id to release.
+        id: String,
+        /// Emit raw daemon JSON.
+        #[arg(long = "json")]
+        json: bool,
     },
 }
 
@@ -2339,6 +2393,7 @@ pub(crate) const TOP_LEVEL_SUBCOMMANDS: &[&str] = &[
     "slay",
     "list",
     "claim",
+    "board",
     "top",
     "logs",
     "log",
