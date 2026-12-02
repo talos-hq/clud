@@ -561,6 +561,34 @@ fn main() {
     }
 
     // Output JSON report of what we received
+    let mut env_report = serde_json::json!({
+        "IN_CLUD": in_clud,
+        "UV_CACHE_DIR": std::env::var("UV_CACHE_DIR").ok(),
+        "CLUD_EXE": clud_exe,
+        "RUNNING_PROCESS_ORIGINATOR": originator,
+        "ANTHROPIC_BASE_URL_PRESENT": anthropic_base_url_present,
+        "ANTHROPIC_AUTH_TOKEN_PRESENT": anthropic_auth_token_present,
+        "ANTHROPIC_API_KEY_PRESENT": anthropic_api_key_present,
+        "API_TIMEOUT_MS": api_timeout_ms,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": disable_nonessential_traffic,
+        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": enable_gateway_model_discovery,
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": max_context_tokens,
+        "WEZTERM_UNIX_SOCKET": wezterm_unix_socket,
+    });
+    if let Some(env_map) = env_report.as_object_mut() {
+        for key in [
+            "CLUD_SOUL_PATH",
+            "CLUD_SOUL_PATHS",
+            "CLUD_SOUL_SKILLS_DIR",
+            "CLUD_SOUL_URL",
+            "CLUD_SOUL_ORG",
+            "CLUD_SOUL_SCOPE",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env_map.insert(key.to_string(), serde_json::Value::String(value));
+            }
+        }
+    }
     let report = serde_json::json!({
         "program": args[0],
         "args": filtered_args,
@@ -569,26 +597,7 @@ fn main() {
         "stdin_is_terminal": stdin_is_terminal,
         "exit_code": exit_code,
         "sleep_ms": sleep_ms,
-        "env": {
-            "IN_CLUD": in_clud,
-            "UV_CACHE_DIR": std::env::var("UV_CACHE_DIR").ok(),
-            "CLUD_EXE": clud_exe,
-            "RUNNING_PROCESS_ORIGINATOR": originator,
-            "ANTHROPIC_BASE_URL_PRESENT": anthropic_base_url_present,
-            "ANTHROPIC_AUTH_TOKEN_PRESENT": anthropic_auth_token_present,
-            "ANTHROPIC_API_KEY_PRESENT": anthropic_api_key_present,
-            "API_TIMEOUT_MS": api_timeout_ms,
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": disable_nonessential_traffic,
-            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": enable_gateway_model_discovery,
-            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": max_context_tokens,
-            "WEZTERM_UNIX_SOCKET": wezterm_unix_socket,
-            "CLUD_SOUL_PATH": std::env::var("CLUD_SOUL_PATH").ok(),
-            "CLUD_SOUL_PATHS": std::env::var("CLUD_SOUL_PATHS").ok(),
-            "CLUD_SOUL_SKILLS_DIR": std::env::var("CLUD_SOUL_SKILLS_DIR").ok(),
-            "CLUD_SOUL_URL": std::env::var("CLUD_SOUL_URL").ok(),
-            "CLUD_SOUL_ORG": std::env::var("CLUD_SOUL_ORG").ok(),
-            "CLUD_SOUL_SCOPE": std::env::var("CLUD_SOUL_SCOPE").ok(),
-        },
+        "env": env_report,
         "codex_bridge_probe": bridge_probe,
         "codex_cache_identity_probe": cache_identity_probe,
         "unified_route_probe": unified_route_probe,
