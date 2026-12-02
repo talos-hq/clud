@@ -19,6 +19,10 @@ use crate::subprocess;
 use crate::terminal_queries::TerminalQueryScanner;
 use crate::win_creation_flags::invisible_helper_creationflags;
 
+use super::board_client::{
+    apply_worker_board_env, resolve_worker_board_identity, WorkerBoardIdentity,
+    WorkerBoardLeaseHandle, WorkerBoardPresence,
+};
 use super::io_helpers::{child_env_from_login_base, read_json_file};
 use super::paths::spec_path;
 use super::process_utils::identity_is_alive;
@@ -129,38 +133,18 @@ pub(super) fn run_worker(
         }
     }
 
-    // The worker, rather than the daemon client, owns the bridge lifetime.
-    // Keep this value in the worker scope until the session exits: its
-    // environment is handed only to the harness child and BridgeHandle drops
-    // (closing its listener and discarding its bearer) on every exit path.
-    let launch_runtime = match start_worker_runtime(&spec.plan, &spec.login_env, &spec.client_env) {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("[clud] failed to start cross-route runtime: {}", err);
-            return 1;
-        }
-    };
-
-    let runtime = match spec.kind {
-        SessionKind::Subprocess => {
-            match start_subprocess_session(&spec, &shared, launch_runtime.env().to_vec()) {
-                Ok(runtime) => runtime,
-                Err(err) => {
-                    eprintln!("[clud] failed to start subprocess session: {}", err);
-                    return 1;
-                }
+    // The worker, rather than the daemon client, owns the bridge and board
+    // lease lifetimes. Keep both values in the worker scope until exit so
+    // `BridgeHandle` closes and `WorkerBoardPresence` releases on every path.
+    let (board_presence, _launch_runtime, runtime) =
+        match start_worker_session_with_board(state_dir, session_id, &spec, &shared) {
+            Ok(started) => started,
+            Err(message) => {
+                eprintln!("{message}");
+                return 1;
             }
-        }
-        SessionKind::Pty => {
-            match start_pty_session(&spec, &shared, launch_runtime.env().to_vec()) {
-                Ok(runtime) => runtime,
-                Err(err) => {
-                    eprintln!("[clud] failed to start PTY session: {}", err);
-                    return 1;
-                }
-            }
-        }
-    };
+        };
+    let board_lease = board_presence.handle();
 
     shared.set_root_pid(runtime.root_pid());
     if let Err(err) = persist_snapshot(state_dir, session_id, &shared) {
@@ -179,6 +163,7 @@ pub(super) fn run_worker(
         let state_dir = state_dir.to_path_buf();
         let session_id = session_id.to_string();
         let daemon_gone = Arc::clone(&daemon_gone);
+        let board_lease = board_lease.clone();
         // Issue #558: watch the daemon *process*. Polling a bare PID would
         // keep this worker alive forever if an unrelated process inherited
         // the daemon's number after it died.
@@ -189,6 +174,7 @@ pub(super) fn run_worker(
             }
             if !identity_is_alive(&daemon) {
                 runtime.cleanup_tree();
+                board_lease.release();
                 shared.broadcast_exit(137);
                 let _ = persist_snapshot(&state_dir, &session_id, &shared);
                 let _ = fs::remove_file(spec_path(&state_dir, &session_id));
@@ -251,11 +237,17 @@ pub(super) fn run_worker(
                 let runtime = runtime.clone();
                 let graphics = spec.plan.graphics.clone();
                 let kind = spec.kind.clone();
-                let rows = spec.rows;
-                let cols = spec.cols;
+                let dims = (spec.rows, spec.cols);
+                let board_lease = board_lease.clone();
                 thread::spawn(move || {
                     let _ = handle_worker_client(
-                        stream, &shared, &runtime, &graphics, kind, rows, cols,
+                        stream,
+                        &shared,
+                        &runtime,
+                        &graphics,
+                        kind,
+                        dims,
+                        Some(board_lease),
                     );
                 });
             }
@@ -271,12 +263,48 @@ pub(super) fn run_worker(
     0
 }
 
+fn start_worker_session_with_board(
+    state_dir: &Path,
+    session_id: &str,
+    spec: &WorkerLaunchSpec,
+    shared: &Arc<WorkerShared>,
+) -> Result<(WorkerBoardPresence, ForegroundRuntime, SessionRuntime), String> {
+    let board_identity = resolve_worker_board_identity(session_id, &spec.client_env);
+    let board_presence = WorkerBoardPresence::start(
+        state_dir,
+        &board_identity,
+        spec.plan.cwd.as_deref(),
+        spec.plan.backend.executable_name(),
+    );
+    let board_lease = board_presence.handle();
+    let launch_runtime = start_worker_runtime(
+        &spec.plan,
+        &spec.login_env,
+        &spec.client_env,
+        &board_identity,
+    )
+    .map_err(|err| format!("[clud] failed to start cross-route runtime: {err}"))?;
+    let runtime = match spec.kind {
+        SessionKind::Subprocess => {
+            start_subprocess_session(spec, shared, launch_runtime.env().to_vec(), board_lease)
+                .map_err(|err| format!("[clud] failed to start subprocess session: {err}"))?
+        }
+        SessionKind::Pty => {
+            start_pty_session(spec, shared, launch_runtime.env().to_vec(), board_lease)
+                .map_err(|err| format!("[clud] failed to start PTY session: {err}"))?
+        }
+    };
+    Ok((board_presence, launch_runtime, runtime))
+}
+
 fn start_worker_runtime(
     plan: &crate::command::LaunchPlan,
     login_env: &[(String, String)],
     client_env: &[(String, String)],
+    board_identity: &WorkerBoardIdentity,
 ) -> io::Result<ForegroundRuntime> {
     let mut env = child_env_from_login_base(login_env.to_vec(), client_env, plan.unsafe_mode);
+    apply_worker_board_env(&mut env, board_identity);
     if !plan.soul_env.is_empty() {
         env.retain(|(key, _)| !crate::soul::is_soul_strip_key(key));
         env.extend(plan.soul_env.iter().cloned());
@@ -524,6 +552,7 @@ fn start_subprocess_session(
     spec: &WorkerLaunchSpec,
     shared: &Arc<WorkerShared>,
     env: Vec<(String, String)>,
+    board_lease: WorkerBoardLeaseHandle,
 ) -> io::Result<SessionRuntime> {
     let process = Arc::new(NativeProcess::new(ProcessConfig {
         command: subprocess::command_spec_for_subprocess(spec.plan.command.clone()),
@@ -556,12 +585,14 @@ fn start_subprocess_session(
     let read_handle = {
         let process = Arc::clone(&process);
         let shared = Arc::clone(shared);
+        let board_lease = board_lease.clone();
         thread::spawn(move || loop {
             match process.read_combined(Some(Duration::from_millis(100))) {
                 ReadStatus::Line(event) => {
                     let mut chunk = event.line;
                     chunk.push(b'\n');
                     shared.push_output(chunk);
+                    board_lease.touch_throttled();
                 }
                 ReadStatus::Timeout => {
                     if process.returncode().is_some() {
@@ -579,7 +610,10 @@ fn start_subprocess_session(
         thread::spawn(move || {
             let code = match process.wait(None) {
                 Ok(code) => code,
-                Err(_) => return,
+                Err(_) => {
+                    board_lease.release();
+                    return;
+                }
             };
             // Wait for the stdout drain to finish so every `push_output`
             // call has landed before we enqueue `Exited`. `read_combined`
@@ -594,6 +628,7 @@ fn start_subprocess_session(
                 chunk.push(b'\n');
                 shared.push_output(chunk);
             }
+            board_lease.release();
             shared.broadcast_exit(code);
         });
     }
@@ -605,6 +640,7 @@ fn start_pty_session(
     spec: &WorkerLaunchSpec,
     shared: &Arc<WorkerShared>,
     env: Vec<(String, String)>,
+    board_lease: WorkerBoardLeaseHandle,
 ) -> io::Result<SessionRuntime> {
     let process = Arc::new(
         NativePtyProcess::new(
@@ -633,6 +669,7 @@ fn start_pty_session(
     let read_handle = {
         let process = Arc::clone(&process);
         let shared = Arc::clone(shared);
+        let board_lease = board_lease.clone();
         let mut queries = TerminalQueryScanner::default();
         thread::spawn(move || loop {
             match process.read_chunk_impl(Some(0.1)) {
@@ -644,6 +681,7 @@ fn start_pty_session(
                     // while nobody is attached.
                     let replies = detached_query_replies(&mut queries, &chunk, shared.has_client());
                     shared.push_output(chunk);
+                    board_lease.touch_throttled();
                     if !replies.is_empty() {
                         let _ = process.write_impl(&replies, false);
                     }
@@ -664,7 +702,10 @@ fn start_pty_session(
         thread::spawn(move || {
             let code = match process.wait_impl(None) {
                 Ok(code) => code,
-                Err(_) => return,
+                Err(_) => {
+                    board_lease.release();
+                    return;
+                }
             };
             // #1354: release the ConPTY after the reader drains, or conhost leaks.
             let closer = Arc::clone(&process);
@@ -676,7 +717,10 @@ fn start_pty_session(
                 || {
                     let _ = closer.close_impl();
                 },
-                |code| shared.broadcast_exit(code),
+                |code| {
+                    board_lease.release();
+                    shared.broadcast_exit(code);
+                },
             );
         });
     }
@@ -725,8 +769,8 @@ fn handle_worker_client(
     runtime: &SessionRuntime,
     graphics: &GraphicsConfig,
     kind: SessionKind,
-    default_rows: u16,
-    default_cols: u16,
+    (default_rows, default_cols): (u16, u16),
+    board_lease: Option<WorkerBoardLeaseHandle>,
 ) -> io::Result<()> {
     let reader_stream = stream.try_clone()?;
     reader_stream.set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -917,7 +961,7 @@ fn handle_worker_client(
                         shared.resize_capture(effective_rows, cols);
                     }
                     WorkerClientMessage::Interrupt { profile } => {
-                        start_interrupt_fast_path(shared, runtime, profile);
+                        start_interrupt_fast_path(shared, runtime, profile, board_lease.clone());
                         break;
                     }
                 }
@@ -948,6 +992,7 @@ fn start_interrupt_fast_path(
     shared: &Arc<WorkerShared>,
     runtime: &SessionRuntime,
     profile: Option<CtrlCProfile>,
+    board_lease: Option<WorkerBoardLeaseHandle>,
 ) {
     shared.record_ctrl_c_handoff(profile.unwrap_or_default());
     let shared = Arc::clone(shared);
@@ -955,6 +1000,9 @@ fn start_interrupt_fast_path(
     thread::spawn(move || {
         let started_at_ms = shared.record_ctrl_c_kill_started();
         runtime.cleanup_tree();
+        if let Some(lease) = board_lease {
+            lease.release();
+        }
         shared.record_ctrl_c_kill_finished(started_at_ms);
         shared.broadcast_exit(130);
     });

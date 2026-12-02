@@ -383,6 +383,13 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
         is_native_subcommand(&args.passthrough) || is_help_or_version(&args.passthrough);
     let mut passthrough = args.passthrough.clone();
     let cwd = std::env::current_dir().ok();
+    let _board_presence = (!args.no_daemon && !args.dry_run && !skip_overlay).then(|| {
+        crate::daemon::start_foreground_board_presence_for(
+            args.daemon_state_dir.as_deref(),
+            cwd.as_deref(),
+            "antigravity",
+        )
+    });
     let active_soul = (!skip_overlay)
         .then(|| crate::soul::resolve_for_host_launch(cwd.as_deref(), args.no_soul, args.dry_run))
         .flatten();
@@ -493,24 +500,57 @@ fn foreground_env_with_soul(soul: Option<&crate::soul::ActiveSoulBundle>) -> Vec
 }
 
 fn foreground_env() -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
-    let has_session_id = env.iter().any(|(key, value)| {
-        key.eq_ignore_ascii_case("CLUD_SESSION_ID") && !value.trim().is_empty()
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string));
+    build_foreground_env(std::env::vars().collect(), exe.as_deref(), || {
+        crate::session_history::new_session_uuid().ok()
+    })
+}
+
+fn build_foreground_env(
+    mut env: Vec<(String, String)>,
+    exe: Option<&str>,
+    mint_session_id: impl FnOnce() -> Option<String>,
+) -> Vec<(String, String)> {
+    let existing_session = env
+        .iter()
+        .rev()
+        .find(|(key, value)| {
+            key.eq_ignore_ascii_case("CLUD_SESSION_ID") && !value.trim().is_empty()
+        })
+        .map(|(_, value)| value.trim().to_string());
+    let session_id = match existing_session {
+        Some(id) => Some(id),
+        None => {
+            let minted = mint_session_id();
+            if let Some(ref id) = minted {
+                env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_SESSION_ID"));
+                env.push(("CLUD_SESSION_ID".to_string(), id.clone()));
+            }
+            minted
+        }
+    };
+    let existing_board_id = env
+        .iter()
+        .rev()
+        .find(|(key, value)| key.eq_ignore_ascii_case("CLUD_BOARD_ID") && !value.trim().is_empty())
+        .map(|(_, value)| value.trim().to_string());
+    let has_owner = env.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("CLUD_BOARD_OWNER") && !value.trim().is_empty()
     });
-    if !has_session_id {
-        if let Ok(session_id) = crate::session_history::new_session_uuid() {
-            env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_SESSION_ID"));
-            env.push(("CLUD_SESSION_ID".to_string(), session_id));
+    if !has_owner {
+        if let Some(owner) = existing_board_id.or(session_id) {
+            env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_BOARD_OWNER"));
+            env.push(("CLUD_BOARD_OWNER".to_string(), owner));
         }
     }
     env.retain(|(key, _)| {
         !key.eq_ignore_ascii_case("IN_CLUD") && !key.eq_ignore_ascii_case("CLUD_EXE")
     });
     env.push(("IN_CLUD".to_string(), "1".to_string()));
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe) = exe.to_str() {
-            env.push(("CLUD_EXE".to_string(), exe.to_string()));
-        }
+    if let Some(exe) = exe {
+        env.push(("CLUD_EXE".to_string(), exe.to_string()));
     }
     env
 }
@@ -1088,5 +1128,45 @@ mod tests {
         ] {
             assert!(!is_help_or_version(&parse(argv).passthrough), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn foreground_env_aligns_session_id_and_board_owner() {
+        let lookup = |env: &[(String, String)], key: &str| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.clone())
+        };
+
+        // When neither CLUD_SESSION_ID nor CLUD_BOARD_ID is present, mints a
+        // session id and aligns CLUD_BOARD_OWNER to it.
+        let env = build_foreground_env(Vec::new(), Some("/opt/clud"), || {
+            Some("agy-sess-1".to_string())
+        });
+        assert_eq!(
+            lookup(&env, "CLUD_SESSION_ID").as_deref(),
+            Some("agy-sess-1")
+        );
+        assert_eq!(
+            lookup(&env, "CLUD_BOARD_OWNER").as_deref(),
+            Some("agy-sess-1")
+        );
+        assert_eq!(lookup(&env, "IN_CLUD").as_deref(), Some("1"));
+        assert_eq!(lookup(&env, "CLUD_EXE").as_deref(), Some("/opt/clud"));
+
+        // Explicit CLUD_BOARD_ID takes precedence for CLUD_BOARD_OWNER.
+        let env_named = build_foreground_env(
+            vec![
+                ("CLUD_SESSION_ID".into(), "sess-x".into()),
+                ("CLUD_BOARD_ID".into(), "agy-named".into()),
+            ],
+            None,
+            || Some("unused".to_string()),
+        );
+        assert_eq!(
+            lookup(&env_named, "CLUD_BOARD_OWNER").as_deref(),
+            Some("agy-named")
+        );
     }
 }

@@ -10,7 +10,7 @@ launched with clud's MCP bridge reads its own mail.
 | --- | --- | --- |
 | Board store + routes | `crates/clud-bin/src/daemon/board.rs` | `POST/GET /v1/board/messages`, `GET/POST /v1/board/agents`, `DELETE /v1/board/agents/<id>/lease`, `GET /v1/board/repos`, bearer-authenticated like `/v1/sessions` |
 | Agent directory & leases | `crates/clud-bin/src/daemon/board_agents.rs` & `board_location.rs` | Worktree-scoped occupancy, pure-filesystem `.git` metadata probe, time-bounded activity leases, and daemon turn fencing |
-| Foreground & hook client | `crates/clud-bin/src/daemon/board_client.rs` | Bounded-timeout HTTP registration/release for foreground `clud` sessions and `SubagentStart`/`SubagentStop` hooks |
+| Foreground & hook client | `crates/clud-bin/src/daemon/board_client.rs` | Bounded-timeout HTTP registration/release for foreground `clud` / Antigravity sessions (`antigravity_cli.rs`), centralized/detached daemon workers (`worker.rs` / `WorkerBoardPresence` + `server.rs` kill release, #3055), and `SubagentStart`/`SubagentStop` hooks |
 | Operator CLI | `crates/clud-bin/src/board_cli.rs` | `clud board repos`, `clud board agents`, and `clud board release <id>` backed by `daemon::ApiClient` |
 | Dashboard view | `crates/clud-bin/src/daemon/http_dashboard_state.rs` & `assets/dashboard/index.html` | Additive `board_repos` snapshot in `DashboardState` (`/state.json`, zero extra I/O) rendered in the `Repos` tab with active/idle badges, lease countdowns, sub-agent nesting, and conflict highlights |
 | MCP tools | `src/clud/mcp_server.py` | `board_whoami`, `board_post(to, body)`, `board_read(after=-1)`, `board_status(working_on, lease_seconds?)`, `board_agents(parent?, repo?, cwd?, active_only?)`, `board_repos(repo?, cwd?, active_only?)` |
@@ -67,10 +67,17 @@ lease fields (`state`: `"active"` | `"idle"`, `lease_remaining_ms`, `idle_ms`).
     the subagent's own `parent`) already occupies the worktree; `SubagentStop`
     releases the lease immediately on exit. `/grind` subagents are also
     registered/released for visibility while keeping `grind_context()`.
-  - **Foreground `clud` sessions:** direct foreground launches align
-    `CLUD_SESSION_ID` (minting a child id + `CLUD_BOARD_PARENT` when nested
-    under `IN_CLUD=1`), register a bounded 5 m lease on start, renew throttled
-    while streaming output in non-interactive runs, and release on exit.
+  - **Foreground `clud` & Antigravity sessions (`#3055`):** direct foreground
+    launches (including `clud --antigravity` in `antigravity_cli.rs`) align
+    `CLUD_SESSION_ID` and `CLUD_BOARD_OWNER` (minting a child id +
+    `CLUD_BOARD_PARENT` when nested under `IN_CLUD=1`), register a bounded 5 m
+    lease on start, renew throttled while streaming output in non-interactive
+    runs, and release on exit.
+  - **Centralized / detached daemon workers (`#3055`):** `worker.rs` registers a
+    bounded lease (`WorkerBoardPresence`), stamps `CLUD_BOARD_ID` /
+    `CLUD_BOARD_OWNER` / `CLUD_BOARD_PARENT` onto the worker child env, renews
+    throttled on output, and releases immediately on child exit, Ctrl+C
+    interrupt, daemon-gone shutdown, or `clud kill` (`server.rs`).
 - **Pre-edit advisory stomp warning (`#3056`):** `block_bad_cmd_stomp.rs`
   inspects `PreToolUse` on file-mutating tools (`Write`, `Edit`, `MultiEdit`,
   `NotebookEdit`, `apply_patch`), resolves target file path(s) to their
@@ -127,10 +134,12 @@ from `.git` files directly (no git process). Cards live in daemon memory like
 messages: idle cards are lazily pruned after 4 hours, and at most 512 cards are
 kept (evicting stalest `idle` cards before ever evicting an `active` card).
 
-`tests/integration/test_board_subagent_a2a.py` demonstrates the round trip:
-the real bridge as the main agent, `session_start(backend="codex")`, the mock
-agent (`MOCK_AGENT_BOARD=1`), real `SubagentStart`/`SubagentStop` hooks, and
-foreground `clud` presence against an isolated daemon.
+`tests/integration/test_board_subagent_a2a.py` and
+`tests/integration/test_board_antigravity_daemon.py` demonstrate the round
+trips: the real bridge as the main agent, `session_start(backend="codex")`, the
+mock agent (`MOCK_AGENT_BOARD=1`), real `SubagentStart`/`SubagentStop` hooks,
+foreground `clud` / Antigravity presence, and centralized/detached daemon
+workers (including `clud kill` release) against an isolated daemon.
 
 ## Wire
 

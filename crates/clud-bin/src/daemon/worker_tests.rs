@@ -53,11 +53,21 @@ fn cross_route_plan() -> LaunchPlan {
 
 #[test]
 fn worker_cross_route_runtime_exposes_bridge_only_to_the_child_environment() {
-    let runtime = start_worker_runtime(&cross_route_plan(), &[], &[]).unwrap();
+    let identity = WorkerBoardIdentity {
+        id: "worker-test-id".to_string(),
+        parent: None,
+    };
+    let runtime = start_worker_runtime(&cross_route_plan(), &[], &[], &identity).unwrap();
     let env = runtime.env();
     assert!(env.iter().any(|(key, _)| key == "ANTHROPIC_BASE_URL"));
     assert!(env.iter().any(|(key, _)| key == "ANTHROPIC_AUTH_TOKEN"));
     assert!(!env.iter().any(|(key, _)| key == "ANTHROPIC_API_KEY"));
+    assert!(env
+        .iter()
+        .any(|(key, val)| key == "CLUD_BOARD_ID" && val == "worker-test-id"));
+    assert!(env
+        .iter()
+        .any(|(key, val)| key == "CLUD_BOARD_OWNER" && val == "worker-test-id"));
 }
 
 fn test_shared(tmp: &TemporaryDirectory) -> Arc<WorkerShared> {
@@ -143,8 +153,8 @@ fn spawn_worker_handler(
             &test_runtime(),
             &GraphicsConfig::default(),
             SessionKind::Subprocess,
-            24,
-            80,
+            (24, 80),
+            None,
         )
     });
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
