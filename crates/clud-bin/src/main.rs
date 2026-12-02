@@ -232,6 +232,9 @@ fn dispatch_before_startup(args: &args::Args) -> Option<i32> {
     if let Some(code) = clud_settings::authorized::handle(args) {
         return Some(code);
     }
+    if let Some(args::Command::SetSoul(options)) = &args.command {
+        return Some(clud::soul::run_set_soul(options));
+    }
     if let Some(args::Command::Setup(options)) = &args.command {
         let args::SetupArgs {
             product,
@@ -2457,6 +2460,7 @@ fn launch_and_clean_up(
             plan.cwd.as_deref(),
             plan.iterations,
         );
+        emit_plan_soul_notice(plan);
     }
 
     // #1168: the same trace file the exit stages below write to was empty on
@@ -2686,6 +2690,21 @@ fn start_launch_log(
 struct BannerCfgs {
     cpu_banner: cpu_banner::CpuBannerCfg,
     toast: toast::ToastLaunchCfg,
+}
+
+fn emit_plan_soul_notice(plan: &command::LaunchPlan) {
+    use std::io::IsTerminal;
+    let use_color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
+    let msg = if use_color {
+        plan.soul_notice_colored
+            .as_deref()
+            .or(plan.soul_notice.as_deref())
+    } else {
+        plan.soul_notice.as_deref()
+    };
+    if let Some(line) = msg {
+        eprintln!("{line}");
+    }
 }
 
 fn run_backend_direct(

@@ -709,6 +709,10 @@ fn run_dashboard_loop(
                     let Some(request) = super::board::handle(request, &method, &path, &url) else {
                         continue;
                     };
+                    let Some(request) = super::souls_http::handle(request, &method, &path, &url)
+                    else {
+                        continue;
+                    };
                     let Some(request) = super::api_session_inject::handle_http(
                         request,
                         &method,

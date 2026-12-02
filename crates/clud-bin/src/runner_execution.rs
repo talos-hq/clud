@@ -187,9 +187,11 @@ pub fn run_plan_pty(
                 .and_then(crate::toast::launch::injection_for)
         })
         .flatten();
+    let mut pty_env = child_env_for_backend(plan.backend, plan.unsafe_mode);
+    apply_soul_env(&mut pty_env, &plan.soul_env);
     let (runtime, statusline_injected) = match ForegroundRuntime::start_with_statusline(
         plan,
-        child_env_for_backend(plan.backend, plan.unsafe_mode),
+        pty_env,
         statusline.as_ref(),
         status_writer.as_ref(),
     ) {
@@ -677,14 +679,19 @@ pub(super) fn start_subprocess_runtime(
     } else {
         None
     };
-    ForegroundRuntime::start_with_statusline(
-        plan,
-        child_env_for_backend(plan.backend, plan.unsafe_mode),
-        injection.as_ref(),
-        writer,
-    )
-    .map(|(runtime, _)| runtime)
-    .map_err(|error| error.to_string())
+    let mut sub_env = child_env_for_backend(plan.backend, plan.unsafe_mode);
+    apply_soul_env(&mut sub_env, &plan.soul_env);
+    ForegroundRuntime::start_with_statusline(plan, sub_env, injection.as_ref(), writer)
+        .map(|(runtime, _)| runtime)
+        .map_err(|error| error.to_string())
+}
+
+fn apply_soul_env(env: &mut Vec<(String, String)>, soul_env: &[(String, String)]) {
+    if soul_env.is_empty() {
+        return;
+    }
+    env.retain(|(key, _)| !crate::soul::is_soul_strip_key(key));
+    env.extend(soul_env.iter().cloned());
 }
 
 /// Add this iteration's summary to the dashboard's chat stream.

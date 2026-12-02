@@ -351,9 +351,11 @@ fn managed_antigravity_plan(
     } else {
         executable
     };
+    let active_soul = crate::soul::resolve_for_host_launch(Some(&record.cwd), false, false);
     let mcp_plan = crate::antigravity_cli::mcp::host_plan_for_daemon_turn(
         &record.cwd,
         record.resolved_settings.safe,
+        active_soul.as_ref(),
     );
     let overlay = crate::antigravity_cli::mcp::materialize_for_daemon_turn(&mcp_plan)?;
     let mut plan = antigravity_turn_plan(
@@ -365,6 +367,9 @@ fn managed_antigravity_plan(
         message,
         overlay,
     );
+    if let Some(soul) = active_soul {
+        plan.soul_env = soul.env_vars();
+    }
     plan.command.splice(1..1, test_arguments);
     Ok(plan)
 }

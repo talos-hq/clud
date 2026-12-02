@@ -927,10 +927,18 @@ fn build_launch_plan_for_target_at(
     }
 
     let mcp_servers = claude_mcp_servers(args, target, &mut deletion_instructions);
+    let active_soul = crate::soul::resolve_for_host_launch(Some(cwd), args.no_soul, args.dry_run);
+    let soul_directive = active_soul
+        .as_ref()
+        .map(crate::soul::ActiveSoulBundle::directive);
 
-    if matches!(backend, Backend::Claude) && !deletion_instructions.is_empty() {
-        cmd.push("--append-system-prompt".into());
-        cmd.push(deletion_instructions);
+    if matches!(backend, Backend::Claude) {
+        apply_claude_soul_and_instructions(
+            &mut cmd,
+            &mut deletion_instructions,
+            active_soul.as_ref(),
+            soul_directive.as_deref(),
+        );
     }
 
     if codex_uses_exec {
@@ -966,6 +974,9 @@ fn build_launch_plan_for_target_at(
         cmd.extend(board_bridge);
         if board_registered {
             append_instructions(&mut instructions, super::mcp_config::BOARD_DIRECTIVE);
+        }
+        if let Some(ref directive) = soul_directive {
+            append_instructions(&mut instructions, directive);
         }
         if !args.unsafe_mode {
             if !instructions.is_empty() {
@@ -1298,7 +1309,8 @@ fn build_launch_plan_for_target_at(
                 push_prompt_interactive(&mut cmd, crate::video::seed_prompt(&checkout));
             }
         }
-        Some(Command::Ab(_))
+        Some(Command::SetSoul(_))
+        | Some(Command::Ab(_))
         | Some(Command::Remote { .. } | Command::CludBot)
         | Some(Command::Connect { .. })
         | Some(Command::Serve(_))
@@ -1441,6 +1453,12 @@ fn build_launch_plan_for_target_at(
         loop_markers,
         stream_json_progress,
         prompt_summary,
+        soul_env: active_soul
+            .as_ref()
+            .map(crate::soul::ActiveSoulBundle::env_vars)
+            .unwrap_or_default(),
+        soul_notice: active_soul.as_ref().map(|s| s.format_notice(false)),
+        soul_notice_colored: active_soul.as_ref().map(|s| s.format_notice(true)),
         codex_model,
         model_selection,
         failover: args.failover.clone(),
@@ -1460,6 +1478,25 @@ fn build_launch_plan_for_target_at(
         &crate::route_plan::Ambient::from_process(),
     ));
     plan
+}
+
+fn apply_claude_soul_and_instructions(
+    cmd: &mut Vec<String>,
+    instructions: &mut String,
+    active_soul: Option<&crate::soul::ActiveSoulBundle>,
+    soul_directive: Option<&str>,
+) {
+    if let Some(directive) = soul_directive {
+        append_instructions(instructions, directive);
+    }
+    if !instructions.is_empty() {
+        cmd.push("--append-system-prompt".into());
+        cmd.push(std::mem::take(instructions));
+    }
+    if let Some(plugin_dir) = active_soul.and_then(|s| s.claude_plugin_dir.as_deref()) {
+        cmd.push("--plugin-dir".into());
+        cmd.push(plugin_dir.to_string_lossy().into_owned());
+    }
 }
 
 /// Codex's session-flag PreToolUse matcher: every tool, as this repo's own

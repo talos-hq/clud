@@ -36,6 +36,7 @@ Start with the CLI grammar: it is generated from clud's argument parser and is t
 ## Optional
 
 - [Skill system](https://raw.githubusercontent.com/talos-hq/clud/main/docs/architecture/skill-system.md): bundled skills and their installer
+- [Soul bundles](https://raw.githubusercontent.com/talos-hq/clud/main/docs/architecture/soul.md): `clud set-soul`, org auto-attach, structured extra skills, and daemon `/v1/souls/*` cache
 - [Hook dispatch](https://raw.githubusercontent.com/talos-hq/clud/main/docs/architecture/hook-dispatch.md): repo hooks run by clud
 - [grind](https://raw.githubusercontent.com/talos-hq/clud/main/docs/architecture/grind.md): `clud grind` and the `/grind` workflow
 - [CI](https://raw.githubusercontent.com/talos-hq/clud/main/docs/architecture/ci.md): build-once CI and labels

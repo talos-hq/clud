@@ -41,6 +41,7 @@ pub mod session_new_client;
 mod session_state_sweep;
 mod session_tmp_sweep;
 mod sessions;
+mod souls_http;
 mod startup_phases;
 mod target_sweep;
 mod top;
@@ -52,8 +53,12 @@ mod wire_prost;
 mod worker;
 mod worker_shared;
 
+pub(crate) use api_http_client::ApiClient;
 pub(crate) use board::MAX_LEASE_TTL_MS as BOARD_MAX_LEASE_TTL_MS;
-pub(crate) use board_client::{post_board_agent, touch_foreground_board_lease_throttled};
+pub(crate) use board_client::{
+    post_board_agent, resolve_state_dir as resolve_board_state_dir,
+    touch_foreground_board_lease_throttled,
+};
 pub use board_client::{start_foreground_board_presence, ForegroundBoardPresence};
 pub(crate) use checkout_claims::claimed_by_other;
 pub use checkout_claims::{

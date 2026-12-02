@@ -1129,6 +1129,9 @@ fn build_repeat_once_command(args: &Args, plan: &LaunchPlan) -> io::Result<Vec<S
     if args.safe {
         command.push("--safe".to_string());
     }
+    if args.no_soul {
+        command.push("--no-soul".to_string());
+    }
     if args.subprocess {
         command.push("--subprocess".to_string());
     }
