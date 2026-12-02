@@ -24,6 +24,14 @@ pub const MODEL_MANIFEST: &[&str] = &[
     "https://github.com/talos-hq/clud/releases/latest/download/models-manifest.json",
 ];
 
+/// The Talos HQ Computer Use catalog (`zackees/manifest.json` v1). GitHub Pages
+/// is primary; the newest stable release's `computer-use-manifest.json` asset
+/// is the GitHub-owned fallback.
+pub const COMPUTER_USE_CATALOG: &[&str] = &[
+    "https://talos-hq.github.io/computer-use/install/manifest.json",
+    "https://github.com/talos-hq/computer-use/releases/latest/download/computer-use-manifest.json",
+];
+
 /// True for a URL served by GitHub itself rather than GitHub Pages.
 pub fn is_github_owned(url: &str) -> bool {
     url.starts_with("https://github.com/") || url.starts_with("https://raw.githubusercontent.com/")
@@ -35,7 +43,7 @@ mod tests {
 
     #[test]
     fn every_published_list_ends_with_a_github_fallback() {
-        for list in [INSTALL_CATALOG, MODEL_MANIFEST] {
+        for list in [INSTALL_CATALOG, MODEL_MANIFEST, COMPUTER_USE_CATALOG] {
             assert!(list.len() >= 2, "{list:?}: primary plus a fallback");
             assert!(!is_github_owned(list[0]), "{list:?}: primary is Pages");
             assert!(is_github_owned(list[list.len() - 1]), "{list:?}");

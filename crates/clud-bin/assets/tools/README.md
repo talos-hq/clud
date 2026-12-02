@@ -156,6 +156,14 @@ uses admin bypass. A successful enqueue is not a merged PR: follow it with
 fails with the ffmpeg command to convert it. See
 [DD-206](../../../../docs/DESIGN_DECISIONS.md#dd-206-voice-transcription-delegates-to-an-external-cli).
 
+`computer_use/ensure.py` lazily resolves Talos HQ Computer Use (`cua-driver`)
+from its published `zackees/manifest.json` v1 Catalog (GitHub Pages primary,
+GitHub Release fallback), verifies exact size and SHA-256 before unpacking into
+`~/.clud/libexec/cua-driver/` with `~/.clud/state/computer-use/active.json`, and
+invokes the driver through `running-process`:
+`clud tool run computer_use/ensure.py -- status|path|install|run -- <args...>`.
+See [computer-use.md](../../../../docs/architecture/computer-use.md).
+
 To get woken when detached work finishes, use `notify/watch.py`. One process
 watches N clud sessions and M PRs (`add-session ID`, `add-pr OWNER/REPO#N`) and
 appends each transition to `~/.clud/state/watch/events.jsonl`. Transitions are

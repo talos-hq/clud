@@ -472,6 +472,16 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
         progress_timeout: Some(Duration::from_secs(120)),
         quiet_ok: false,
     },
+    // Lazily downloads, SHA-256-verifies, and runs Talos HQ Computer Use from
+    // the published zackees/manifest.json v1 Catalog.
+    BundledTool {
+        rel_path: "computer_use/ensure.py",
+        body: include_str!("../assets/tools/computer_use/ensure.py"),
+        kill_semantics: KillSemantics::Killable,
+        command_timeout: Duration::from_secs(60 * 5),
+        progress_timeout: Some(Duration::from_secs(120)),
+        quiet_ok: true,
+    },
 ];
 
 /// The single source of truth for the `UV_CACHE_DIR` value used by every
@@ -1260,6 +1270,18 @@ mod tests {
                 tool.command_timeout,
             );
         }
+    }
+
+    #[test]
+    fn bundled_includes_computer_use_ensure() {
+        let tool = BUNDLED_TOOLS
+            .iter()
+            .find(|t| t.rel_path == "computer_use/ensure.py")
+            .expect("computer_use/ensure.py must stay bundled");
+        assert!(tool
+            .body
+            .contains("https://talos-hq.github.io/computer-use/install/manifest.json"));
+        assert!(tool.body.contains("https://github.com/talos-hq/computer-use/releases/latest/download/computer-use-manifest.json"));
     }
 
     #[test]

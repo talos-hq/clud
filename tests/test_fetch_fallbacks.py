@@ -28,6 +28,8 @@ def test_a_registry_must_end_with_a_github_owned_url() -> None:
         ' "https://github.com/o/r/releases/latest/download/c.json"];\n'
         'pub const MODEL_MANIFEST: &[&str] = &["https://talos-hq.github.io/clud/models/manifest.json",'
         ' "https://raw.githubusercontent.com/o/r/main/m.json"];\n'
+        'pub const COMPUTER_USE_CATALOG: &[&str] = &["https://talos-hq.github.io/computer-use/install/manifest.json",'
+        ' "https://github.com/o/r/releases/latest/download/cu.json"];\n'
     )
     assert guard.registry_problems(RUST, good) == []
     no_fallback = good.replace("https://github.com/o/r/releases/latest/download/c.json",
