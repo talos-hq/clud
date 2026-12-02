@@ -157,7 +157,7 @@ worktree pins it. See
 |---|---|---|---|---|
 | 1 | **Job-object membership** | `IsProcessInJob` — false ⇒ broke away | — | anything using `spawn_daemon_breaking_away_from_job`; cheapest and strongest, we already own the job handle |
 | 2 | **Session / service context** | `ProcessIdToSessionId` == 0 ⇒ service | — | **dockerd** / Docker Desktop |
-| 3 | **Session leader** | — | another session than the reaper's that the candidate itself leads (`getsid(pid) == pid`) | detached session leaders |
+| 3 | **Session leader** | — | another session than the reaper's that the candidate itself leads (`getsid(pid) == pid`); on Linux, additionally requires no controlling terminal (`tty_nr == 0`) and not being trapped in an abandoned private mount namespace (#3063) | detached session leaders |
 | 4 | **Token owner** | process cannot be opened for termination | `euid` differs | services; also cases where the kill would fail anyway |
 | 5 | **Declared daemon** | `RUNNING_PROCESS_IS_DAEMON` | same | **zccache**, **soldr** — everything that opted in |
 | 6 | **Listening endpoint** | `GetExtendedTcpTable` over `AF_INET` **and** `AF_INET6` | `/proc/net/tcp{,6}` + `/proc/net/unix`, matched to `/proc/<pid>/fd` | **sccache**, **FBuildWorker**, language servers |

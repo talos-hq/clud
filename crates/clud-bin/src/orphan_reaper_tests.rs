@@ -1027,3 +1027,65 @@ fn directly_spared_descendant_keeps_its_own_reason() {
     assert_eq!(spares.get(&150), Some(&SpareReason::DeclaredDaemon));
     assert_eq!(spares.get(&200), Some(&SpareReason::SparedAncestor));
 }
+
+#[test]
+fn report_helpers_sort_pids_and_describe_all_spared_and_non_os_verdicts() {
+    assert_eq!(
+        scan_action_word(true, 4, 4),
+        "(--keep-orphans set, leaving alive)"
+    );
+    assert_eq!(scan_action_word(false, 4, 4), "(all spared)");
+    assert_eq!(scan_action_word(false, 4, 2), "(reaping)");
+    assert_eq!(scan_action_word(false, 4, 0), "(reaping)");
+
+    let d1 = descendant(2_229_476, "erofsfuse", "erofsfuse base.img base");
+    let d2 = descendant(2_227_402, "erofsfuse", "erofsfuse base.img base");
+    assert_eq!(sorted_pid_list(&[&d1, &d2]), "2227402, 2229476");
+
+    let os_spared = vec![SparedDescendant {
+        pid: 1,
+        reason: SpareReason::ListeningEndpoint,
+        label: "caddy  run".to_string(),
+    }];
+    let os_rows = vec![SpareRow {
+        label: "caddy  run".to_string(),
+        reason: SpareReason::ListeningEndpoint,
+        pids: vec![1],
+        count: 1,
+    }];
+    assert_eq!(
+        spared_summary_line(&os_spared, &os_rows),
+        "[clud] spared 1 descendant(s) protected by an OS daemon signal: 1x caddy  run"
+    );
+
+    let non_os_spared = vec![
+        SparedDescendant {
+            pid: 1,
+            reason: SpareReason::ListeningEndpoint,
+            label: "caddy  run".to_string(),
+        },
+        SparedDescendant {
+            pid: 2,
+            reason: SpareReason::DeclaredDaemon,
+            label: "zccache".to_string(),
+        },
+    ];
+    let mixed_rows = vec![
+        SpareRow {
+            label: "caddy  run".to_string(),
+            reason: SpareReason::ListeningEndpoint,
+            pids: vec![1],
+            count: 1,
+        },
+        SpareRow {
+            label: "zccache".to_string(),
+            reason: SpareReason::DeclaredDaemon,
+            pids: vec![2],
+            count: 1,
+        },
+    ];
+    assert_eq!(
+        spared_summary_line(&non_os_spared, &mixed_rows),
+        "[clud] spared 2 descendant(s) protected by a daemon spare signal: 1x caddy  run, 1x zccache"
+    );
+}

@@ -66,3 +66,120 @@ fn assert_tagged_session_worker_is_reaped(
     assert_eq!(worker_session as u32, leader.id());
     assert!(!worker_status.success(), "the worker exited normally");
 }
+
+fn unshare_mount_ns_supported() -> bool {
+    Command::new("unshare")
+        .args(["-rm", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// #3063: a `setsid()` session leader (such as `libfuse` / `erofsfuse`) left
+/// alone inside an abandoned private mount namespace (`unshare -rm`) has no
+/// external process able to reach it and must be reaped rather than spared as
+/// `session_leader`.
+#[test]
+fn orphan_sweep_reaps_session_leader_in_abandoned_private_mount_namespace() {
+    if !unshare_mount_ns_supported() {
+        return;
+    }
+    let _guard = crate::reaper::REAPER_TEST_LOCK
+        .lock()
+        .expect("reaper test lock poisoned");
+    let originator = a_dead_originator_pid();
+    let mut launcher = Command::new("unshare")
+        .args([
+            "-rm",
+            "sh",
+            "-c",
+            r#"RUNNING_PROCESS_ORIGINATOR="$1" setsid sh -c 'printf "%s\n" "$$"; exec sleep 30 </dev/null >/dev/null 2>&1' </dev/null &"#,
+            "sh",
+            &format!("CLUD:{originator}"),
+        ])
+        .env_remove(running_process::ORIGINATOR_ENV_VAR)
+        .env_remove(running_process::DAEMON_MARKER_ENV_VAR)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn unshare private mount namespace");
+    let mut line = String::new();
+    BufReader::new(launcher.stdout.take().expect("child PID pipe"))
+        .read_line(&mut line)
+        .expect("read detached child PID");
+    let detached = line.trim().parse::<u32>().expect("parse detached PID");
+    // Wait for `unshare` + `sh` to exit so `detached` is the sole occupant of
+    // the private mount namespace.
+    let status = launcher.wait().expect("wait for unshare launcher");
+    assert!(status.success(), "unshare launcher failed: {status}");
+
+    let outcome = sweep_until_selected(detached, || {
+        orphan_reaper::reap_orphans_filtered(&quiet(), &mut |pid| pid == detached)
+    });
+    if !outcome.reaped_pids.contains(&detached) {
+        clud::process_tree::kill_tree(detached);
+    }
+
+    assert!(
+        outcome.reaped_pids.contains(&detached),
+        "abandoned private mount-ns session leader was not reaped: {outcome:?}"
+    );
+    assert!(
+        outcome.spared.is_empty(),
+        "abandoned private mount-ns session leader must not be spared: {:?}",
+        outcome.spared
+    );
+}
+
+/// #3063 counterweight: if another live non-candidate process still occupies
+/// the private mount namespace, the namespace is active and its detached
+/// session leader stays spared.
+#[test]
+fn orphan_sweep_spares_session_leader_in_active_private_mount_namespace() {
+    if !unshare_mount_ns_supported() {
+        return;
+    }
+    let _guard = crate::reaper::REAPER_TEST_LOCK
+        .lock()
+        .expect("reaper test lock poisoned");
+    let originator = a_dead_originator_pid();
+    let mut holder = Command::new("unshare")
+        .args([
+            "-rm",
+            "sh",
+            "-c",
+            r#"RUNNING_PROCESS_ORIGINATOR="$1" setsid sh -c 'printf "%s\n" "$$"; exec sleep 30 </dev/null >/dev/null 2>&1' </dev/null & sleep 30 >/dev/null 2>&1"#,
+            "sh",
+            &format!("CLUD:{originator}"),
+        ])
+        .env_remove(running_process::ORIGINATOR_ENV_VAR)
+        .env_remove(running_process::DAEMON_MARKER_ENV_VAR)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn active unshare private mount namespace");
+    let mut line = String::new();
+    BufReader::new(holder.stdout.take().expect("child PID pipe"))
+        .read_line(&mut line)
+        .expect("read detached child PID");
+    let detached = line.trim().parse::<u32>().expect("parse detached PID");
+
+    let outcome = sweep_until_selected(detached, || {
+        orphan_reaper::reap_orphans_filtered(&quiet(), &mut |pid| pid == detached)
+    });
+    clud::process_tree::kill_tree(detached);
+    clud::process_tree::kill_tree(holder.id());
+    let _ = holder.wait();
+
+    assert!(
+        !outcome.reaped_pids.contains(&detached),
+        "active private mount-ns session leader must not be reaped: {outcome:?}"
+    );
+    assert!(
+        outcome.spared.iter().any(|s| {
+            s.pid == detached && s.reason == clud::reaper_facts::SpareReason::SessionLeader
+        }),
+        "expected active private mount-ns session leader to be spared as session_leader: {:?}",
+        outcome.spared
+    );
+}

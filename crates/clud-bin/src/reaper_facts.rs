@@ -87,6 +87,21 @@ impl SpareReason {
     pub fn as_str(self) -> &'static str {
         self.into()
     }
+
+    /// Whether this spare verdict came directly from an OS-authoritative
+    /// signal rather than a cooperative env marker, image match, or inherited
+    /// ancestor verdict (#3063).
+    pub fn is_os_signal(self) -> bool {
+        matches!(
+            self,
+            Self::OutsideJobObject
+                | Self::ServiceSession
+                | Self::SessionLeader
+                | Self::ForeignTokenOwner
+                | Self::ListeningEndpoint
+                | Self::ActiveDesktopShell
+        )
+    }
 }
 
 /// Facts about a process that only the OS can answer.
