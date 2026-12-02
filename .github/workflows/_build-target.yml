@@ -275,6 +275,13 @@ jobs:
       # build-backend = "soldr", so `uv run` syncs the project and triggers a
       # full PEP 517 maturin build of a HOST wheel before the TARGET build even
       # starts. See lint:8-24 for the pre-existing workaround this follows.
+      - name: Server-side attestation notice
+        if: ${{ github.event_name == 'pull_request' && inputs.clippy && steps.attested.outputs.clippy != 'true' && steps.skip.outputs.reduced != 'true' }}
+        shell: bash
+        run: |
+          echo "::warning::UNATTESTED: running server-side soldr lint (${{ inputs.target }})"
+          echo "### UNATTESTED: running server-side soldr lint (\`${{ inputs.target }}\`)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Clippy
         if: ${{ inputs.clippy && steps.attested.outputs.clippy != 'true' && steps.skip.outputs.reduced != 'true' }}
         run: '"$VENV_PY" -m ci.xbuild clippy --target ${{ inputs.target }} --strategy ${{ inputs.strategy }}'
