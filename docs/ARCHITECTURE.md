@@ -76,6 +76,7 @@ re-explaining.
 - **"Which environment does a daemon-hosted session inherit?"** -> [daemon-environment.md](architecture/daemon-environment.md)
 - **"How are API conversation IDs, turns, and polling cursors persisted?"** -> [api-session-storage.md](architecture/api-session-storage.md)
 - **"What happens between Ctrl-D and process exit in a PTY session?"** -> [session-lifecycle.md](architecture/session-lifecycle.md)
+- **"Why do agent sessions and daemons they start run at `SCHED_IDLE` / background CPU priority?"** -> [session-lifecycle.md#cpu-scheduling-policy](architecture/session-lifecycle.md#cpu-scheduling-policy)
 - **"When does a bundled skill get written into my home?"** -> [skill-system.md](architecture/skill-system.md)
 - **"When does clud write agent setup files?"** -> [launch-setup.md](architecture/launch-setup.md)
 - **"Why is `~/.clud/data.redb` behind a daemon?"** -> [gc-and-registry.md](architecture/gc-and-registry.md)
