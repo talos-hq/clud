@@ -346,7 +346,9 @@ def test_soldr_clippy_uses_soldr_lint(monkeypatch) -> None:
     assert xbuild.cmd_clippy(host_args) == 0
     assert calls[-1][0] == ["soldr", "lint", "rust", "--check", "--host-only"]
     assert calls[-1][1].get("CLUD_LINT_STATIC_DONE") == "1"
-    assert calls[-1][1].get("SOLDR_DYLINT_TOOLCHAIN") == "nightly-2026-08-15"
+    assert calls[-1][1].get("SOLDR_DYLINT_CONFIGURED_TOOLCHAIN") == "nightly-2026-08-15"
+    assert calls[-1][1].get("SOLDR_DYLINT_CONFIGURED_RUSTC_RELEASE") == "1.99.0-nightly"
+    assert "SOLDR_DYLINT_TOOLCHAIN" not in calls[-1][1]
     assert "SOLDR_PORCELAIN" not in calls[-1][1]
     assert calls[-1][1].get("RUSTUP_TOOLCHAIN") == "1.95"
 
