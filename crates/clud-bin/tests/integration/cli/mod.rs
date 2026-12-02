@@ -2,6 +2,7 @@
 //! preflight and the shell-completion guard. Test IDs are
 //! `cli::<module>::<test_name>`.
 
+mod antigravity_cli;
 mod codex_bridge_preflight_cli;
 mod hook_payload_guard_cli;
 mod install_products_cli;

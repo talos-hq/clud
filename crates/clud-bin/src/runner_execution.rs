@@ -138,6 +138,24 @@ fn emit_rendered_line(
     }
 }
 
+fn clipboard_paste_format_for_backend(
+    backend: Backend,
+) -> crate::paste_image::ClipboardPasteFormat {
+    if backend == Backend::Antigravity {
+        crate::paste_image::ClipboardPasteFormat::BracketedPath
+    } else {
+        crate::paste_image::ClipboardPasteFormat::RawPathWithNewline
+    }
+}
+
+fn paste_options_for_backend(backend: Backend) -> session::PasteInputOptions {
+    if backend == Backend::Antigravity {
+        session::PasteInputOptions::antigravity()
+    } else {
+        session::PasteInputOptions::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::too_many_lines,
@@ -176,7 +194,10 @@ pub fn run_plan_pty(
     // own IDropTarget across iterations. Issue #1360: the receiver is
     // shared across iterations; each iteration leases it through
     // `lease_shared_rx` instead of moving it, so drops reach every child.
-    let (_dnd_pty_guard, dnd_rx) = crate::platform::runner_execution::register_dnd_pty(dnd_enabled);
+    let (_dnd_pty_guard, dnd_rx) = crate::platform::runner_execution::register_dnd_pty_for_mode(
+        dnd_enabled,
+        plan.backend == Backend::Antigravity,
+    );
     let dnd_shared = dnd_rx.map(|rx| std::sync::Arc::new(std::sync::Mutex::new(rx)));
 
     let statusline = toast_cfg
@@ -369,7 +390,9 @@ pub fn run_plan_pty(
         // draining the console after its channel has been retired.
         // Off Windows both halves are `None` stubs.
         let (console_input_rx, _console_input_guard) =
-            crate::platform::runner_execution::spawn_console_input_for_iteration();
+            crate::platform::runner_execution::spawn_console_input_for_iteration_with_paste_format(
+                clipboard_paste_format_for_backend(plan.backend),
+            );
 
         // Start TerminalInputCore first so it snapshots the true original
         // Windows console mode. VT input is layered on afterward and restored
@@ -424,7 +447,7 @@ pub fn run_plan_pty(
                 keyboard_enhancement_tracker: raw_guard
                     .as_ref()
                     .map(session::RawTerminalGuard::child_keyboard_enhancement_tracker),
-                paste: session::PasteInputOptions::default(),
+                paste: paste_options_for_backend(plan.backend),
             },
         );
         // The pump's scoped reader has joined by now. Undo the modes and

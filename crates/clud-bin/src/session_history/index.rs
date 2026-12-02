@@ -32,14 +32,17 @@ pub enum Route {
     /// Another provider driving the Claude harness (Codex, DeepSeek, Kimi,
     /// OpenRouter, unified gateway, ...), by provider name.
     ViaClaude(String),
+    /// Google's native Antigravity CLI (`agy`).
+    Antigravity,
 }
 
 impl Route {
-    /// Picker label: `Claude`, `Codex via Claude`, `DeepSeek via Claude`.
+    /// Picker label: `Claude`, `Codex via Claude`, `DeepSeek via Claude`, `Antigravity`.
     pub fn label(&self) -> String {
         match self {
             Route::Claude => "Claude".to_string(),
             Route::ViaClaude(provider) => format!("{provider} via Claude"),
+            Route::Antigravity => "Antigravity".to_string(),
         }
     }
 }
@@ -123,9 +126,12 @@ impl CwdIndex {
         }
     }
 
-    /// Drop entries whose transcript no longer exists.
+    /// Drop Claude-harness entries whose transcript no longer exists.
+    /// Native Antigravity entries store conversation state in Google's own
+    /// store rather than a Claude JSONL file, so they are preserved.
     pub fn prune_missing(&mut self) {
-        self.sessions.retain(|s| s.transcript_path.is_file());
+        self.sessions
+            .retain(|s| s.route == Route::Antigravity || s.transcript_path.is_file());
     }
 }
 

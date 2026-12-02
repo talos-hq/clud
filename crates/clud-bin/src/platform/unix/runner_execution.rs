@@ -18,6 +18,15 @@ pub fn register_dnd_pty_bracketed(
     (None::<()>, None)
 }
 
+/// No console IDropTarget off Windows.
+pub fn register_dnd_pty_for_mode(
+    dnd_enabled: bool,
+    bracketed: bool,
+) -> (Option<impl Sized>, Option<Receiver<Vec<u8>>>) {
+    let _ = (dnd_enabled, bracketed);
+    (None::<()>, None)
+}
+
 /// No native console-input reader off Windows; POSIX uses the byte stream.
 pub fn spawn_console_input_for_iteration() -> (Option<Receiver<Vec<u8>>>, Option<impl Sized>) {
     (None, None::<()>)
