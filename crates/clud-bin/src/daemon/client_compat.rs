@@ -67,7 +67,7 @@ fn compare_prerelease(left: &Option<Vec<String>>, right: &Option<Vec<String>>) -
 
 /// Compare two SemVer release strings without adding a dependency to the
 /// daemon's startup path. Build metadata is deliberately ignored.
-pub(super) fn compare_versions(left: &str, right: &str) -> Option<Ordering> {
+pub(crate) fn compare_versions(left: &str, right: &str) -> Option<Ordering> {
     let left = parse_version(left)?;
     let right = parse_version(right)?;
     Some(

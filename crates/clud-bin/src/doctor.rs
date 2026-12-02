@@ -30,6 +30,13 @@ pub enum Finding {
     ScriptScanner { path: PathBuf },
     /// This session runs another build's aliases than the running `clud`.
     SessionMismatch { path: PathBuf, active: PathBuf },
+    /// The live daemon runs a different `clud` version than this CLI (#2981).
+    DaemonVersionMismatch {
+        path: PathBuf,
+        pid: u32,
+        running: String,
+        cli: String,
+    },
 }
 
 impl Finding {
@@ -39,7 +46,8 @@ impl Finding {
             Self::Stale { path, .. } | Self::Retired { path } | Self::Missing { path } => path,
             Self::ForeignScanner { path, .. }
             | Self::ScriptScanner { path }
-            | Self::SessionMismatch { path, .. } => path,
+            | Self::SessionMismatch { path, .. }
+            | Self::DaemonVersionMismatch { path, .. } => path,
         }
     }
 
@@ -51,6 +59,7 @@ impl Finding {
             Self::ForeignScanner { .. } => "foreign_scanner",
             Self::ScriptScanner { .. } => "script_scanner",
             Self::SessionMismatch { .. } => "session_mismatch",
+            Self::DaemonVersionMismatch { .. } => "daemon_version_mismatch",
         }
     }
 }
@@ -73,6 +82,27 @@ impl std::fmt::Display for Finding {
                 "this session runs aliases from {path}, not {}; restart it to use this build",
                 active.display()
             ),
+            Self::DaemonVersionMismatch {
+                pid, running, cli, ..
+            } => {
+                if crate::daemon::compare_daemon_versions(running, cli)
+                    == Some(std::cmp::Ordering::Greater)
+                {
+                    write!(
+                        f,
+                        "running daemon pid {pid} is version {running}, newer than this clud \
+                         {cli} ({path}); upgrade this clud (`uv tool upgrade clud`) or point \
+                         callers at the newer binary (do not restart the daemon from an older clud)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "running daemon pid {pid} is version {running}, differs from this clud \
+                         {cli} ({path}); run `clud daemon restart` or start a new session to align \
+                         them"
+                    )
+                }
+            }
             Self::ScriptScanner { .. } => write!(
                 f,
                 "first clud-cmd-scan on PATH, {path}, resolves to a script that loses the alias \
@@ -460,7 +490,9 @@ pub fn repair(exe: &Path, report: &DirReport, home: Option<&Path>) -> Vec<String
         let replace = match finding {
             Finding::Stale { .. } | Finding::Missing { .. } => true,
             Finding::ForeignScanner { .. } | Finding::ScriptScanner { .. } => in_owned_dir(path),
-            Finding::Retired { .. } | Finding::SessionMismatch { .. } => continue,
+            Finding::Retired { .. }
+            | Finding::SessionMismatch { .. }
+            | Finding::DaemonVersionMismatch { .. } => continue,
         };
         if !replace {
             actions.push(format!(
@@ -497,6 +529,22 @@ pub fn session_mismatch(session: Option<&Path>, active: &Path) -> Option<Finding
     })
 }
 
+/// The finding when a live daemon runs a different `clud` version than this
+/// binary (#2981). Reported, never restarted/downgraded by `--fix`.
+pub fn daemon_version_mismatch(state_dir: &Path, cli_version: &str) -> Option<Finding> {
+    let live = crate::daemon::live_daemon_version(state_dir)?;
+    let running = live.version.unwrap_or_else(|| "<unknown>".to_string());
+    if running == cli_version {
+        return None;
+    }
+    Some(Finding::DaemonVersionMismatch {
+        path: live.info_path,
+        pid: live.pid,
+        running,
+        cli: cli_version.to_string(),
+    })
+}
+
 /// `clud doctor`: print the report; exit 1 when an alias is wrong. With
 /// `fix`, repair first and report what remains.
 pub fn run(as_json: bool, fix: bool) -> i32 {
@@ -525,6 +573,12 @@ pub fn run(as_json: bool, fix: bool) -> i32 {
         aliases
             .findings
             .extend(session_mismatch(session.as_deref(), &build.session()));
+    }
+    if let Ok(state_dir) = crate::daemon::default_state_dir() {
+        aliases.findings.extend(daemon_version_mismatch(
+            &state_dir,
+            env!("CARGO_PKG_VERSION"),
+        ));
     }
     let active = build.as_ref().map(|build| build.root.as_path());
     let repo = std::env::current_dir()

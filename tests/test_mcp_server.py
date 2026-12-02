@@ -468,3 +468,252 @@ def test_serve_start_timeout_or_cancellation_reaps_child(
         assert json.loads(await bridge.serve_status()) == {"ok": True, "running": False}
 
     asyncio.run(check())
+
+
+def _failing_clud(tmp_path: Path, stderr_text: str, name: str = "old-clud") -> str:
+    """A stand-in `clud` that writes `stderr_text` to stderr and exits 1."""
+    impl = tmp_path / f"{name}_impl.py"
+    impl.write_text(
+        f"import sys\nsys.stderr.write({stderr_text!r})\nsys.exit(1)\n", encoding="utf-8"
+    )
+    if os.name == "nt":
+        launcher = tmp_path / f"{name}.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8"
+        )
+    else:
+        launcher = tmp_path / name
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8"
+        )
+        launcher.chmod(0o755)
+    return str(launcher)
+
+
+def _health_server(
+    expected_token: str,
+    health_payload: dict | None = None,
+    status_code: int = 200,
+):
+    """In-process loopback HTTP server exposing `/v1/health` with bearer auth."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = (
+        {"status": "ok", "api_version": "v1"} if health_payload is None else health_payload
+    )
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != f"Bearer {expected_token}":
+                body = b'{"code":"unauthorized"}'
+                self.send_response(401)
+            elif self.path == "/v1/health":
+                body = json.dumps(payload).encode()
+                self.send_response(status_code)
+            else:
+                body = b'{"code":"not_found"}'
+                self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def test_discover_api_survives_newer_daemon_version_skew_via_v1_health(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """#2981: older bridge venv talks to a live newer daemon via daemon.json + /v1/health."""
+    server, thread = _health_server("live-daemon-token")
+    try:
+        port = server.server_address[1]
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "daemon.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": 1,
+                    "dashboard_port": port,
+                    "api_token": "live-daemon-token",
+                    "version": "2.8.71",
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_clud = _failing_clud(
+            tmp_path,
+            "[clud] daemon unavailable: daemon pid 982158 runs version 2.8.71, "
+            "newer than this clud 2.8.65; start a new session with the newer clud\n",
+        )
+        monkeypatch.setenv("CLUD_BIN", old_clud)
+        monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state_dir))
+        endpoint = asyncio.run(bridge._discover_api())
+        assert endpoint.base_url == f"http://127.0.0.1:{port}"
+        assert endpoint.token == "live-daemon-token"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_discover_api_rejects_incompatible_future_api_version(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """#2981: bridge must fail fast with upgrade instructions if daemon drops /v1."""
+    server, thread = _health_server(
+        "tok", health_payload={"status": "ok", "api_version": "v2"}
+    )
+    try:
+        port = server.server_address[1]
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "daemon.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": 1,
+                    "dashboard_port": port,
+                    "api_token": "tok",
+                    "version": "3.0.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_clud = _failing_clud(
+            tmp_path,
+            "[clud] daemon unavailable: daemon pid 42 runs version 3.0.0, "
+            "newer than this clud 2.8.65\n",
+        )
+        monkeypatch.setenv("CLUD_BIN", old_clud)
+        monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state_dir))
+        with pytest.raises(RuntimeError, match="incompatible with this MCP bridge") as exc_info:
+            asyncio.run(bridge._discover_api())
+        assert "uv tool upgrade clud" in str(exc_info.value)
+        payload = bridge.v.daemon_unavailable(exc_info.value).payload()
+        assert "uv tool upgrade clud" in payload["fix"]
+        assert "clud doctor" in payload["fix"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_discover_api_rejects_stale_or_unauthorized_daemon_json(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """A stale daemon.json with a wrong token (401) must never be accepted."""
+    server, thread = _health_server("different-token")
+    try:
+        port = server.server_address[1]
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "daemon.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": 1,
+                    "dashboard_port": port,
+                    "api_token": "stale-token",
+                    "version": "2.8.71",
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_clud = _failing_clud(
+            tmp_path,
+            "[clud] daemon unavailable: daemon pid 42 runs version 2.8.71, "
+            "newer than this clud 2.8.65\n",
+        )
+        monkeypatch.setenv("CLUD_BIN", old_clud)
+        monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state_dir))
+        with pytest.raises(RuntimeError, match="newer than this clud"):
+            asyncio.run(bridge._discover_api())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_discover_api_finds_installed_clud_when_path_lacks_it(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """When CLUD_BIN is unset and PATH has no clud, fall back to installed versions."""
+    home = tmp_path / "home"
+    state_dir = home / ".clud" / "state"
+    exe_name = "clud.exe" if os.name == "nt" else "clud"
+    version_image_dir = state_dir / "versions" / "v2.8.77-abcdef0123456789" / "image"
+    version_image_dir.mkdir(parents=True)
+    # Write a fake executable in the versioned image dir (POSIX) or mock via Path.
+    if os.name == "nt":
+        # Windows CreateProcess will not execute a text script named clud.exe;
+        # verify version-ordered candidate ranking instead.
+        (version_image_dir / exe_name).write_bytes(b"")
+        older_dir = state_dir / "versions" / "v2.8.65-0000000000000000" / "image"
+        older_dir.mkdir(parents=True)
+        (older_dir / exe_name).write_bytes(b"")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state_dir))
+        candidates = bridge._candidate_clud_bins("clud")
+        assert candidates[0].endswith(str(Path("v2.8.77-abcdef0123456789") / "image" / exe_name))
+        return
+
+    impl = tmp_path / "newest_impl.py"
+    impl.write_text(
+        'import sys\nsys.stdout.write(\'{"base_url":"http://127.0.0.1:4321","token":"newest-tok"}\\n\')\n',
+        encoding="utf-8",
+    )
+    newest_bin = version_image_dir / exe_name
+    newest_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8")
+    newest_bin.chmod(0o755)
+    monkeypatch.delenv("CLUD_BIN", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state_dir))
+    endpoint = asyncio.run(bridge._discover_api())
+    assert endpoint.base_url == "http://127.0.0.1:4321"
+    assert endpoint.token == "newest-tok"
+
+
+def test_discover_api_explicit_non_skew_failure_does_not_leak_to_ambient_daemon(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """Explicit CLUD_BIN failing without version skew must not read ambient ~/.clud/state."""
+    server, thread = _health_server("ambient-tok")
+    try:
+        port = server.server_address[1]
+        home = tmp_path / "home"
+        state_dir = home / ".clud" / "state"
+        state_dir.mkdir(parents=True)
+        (state_dir / "daemon.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": 1,
+                    "dashboard_port": port,
+                    "api_token": "ambient-tok",
+                    "version": "2.8.71",
+                }
+            ),
+            encoding="utf-8",
+        )
+        broken_clud = _failing_clud(tmp_path, "generic daemon failure\n", name="broken-clud")
+        monkeypatch.setenv("CLUD_BIN", broken_clud)
+        monkeypatch.delenv("CLUD_DAEMON_STATE_DIR", raising=False)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        with pytest.raises(RuntimeError, match="generic daemon failure"):
+            asyncio.run(bridge._discover_api())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

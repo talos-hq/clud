@@ -114,6 +114,8 @@ def _make_handler(state: _DaemonState):  # noqa: C901
         def do_GET(self) -> None:
             path = self._record("GET")
             route, _, query = path.partition("?")
+            if route == "/v1/health":
+                return self._send(200, {"status": "ok", "api_version": "v1"})
             if route.startswith("/v1/sessions/") and route.endswith("/events"):
                 after = 0
                 limit = 128
@@ -720,3 +722,52 @@ def test_run_json_reports_the_handle_when_the_turn_never_finishes(bridge, wired,
     raw = _run(bridge.run_json("hello", _FakeCtx(), cwd=str(tmp_path), timeout=1))
     assert raw.startswith("error: turn did not finish")
     assert "session_id=sess-created-1" in raw
+
+
+def test_older_bridge_drives_newer_daemon_sessions_across_version_skew(
+    bridge, daemon, tmp_path, monkeypatch
+):
+    """#2981 end-to-end: stale-venv CLUD_BIN refuses newer daemon, bridge still drives /v1."""
+    from urllib.parse import urlsplit
+
+    from tests.test_mcp_server import _failing_clud
+
+    port = urlsplit(daemon.base_url).port
+    state_dir = tmp_path / "daemon-state"
+    state_dir.mkdir()
+    (state_dir / "daemon.json").write_text(
+        json.dumps(
+            {
+                "pid": 982158,
+                "port": 1,
+                "dashboard_port": port,
+                "api_token": "newer-daemon-tok",
+                "version": "2.8.71",
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_clud = _failing_clud(
+        tmp_path,
+        "[clud] daemon unavailable: daemon pid 982158 runs version 2.8.71, "
+        "newer than this clud 2.8.65; start a new session with the newer clud "
+        "(do not restart the daemon from this one, which would downgrade it)\n",
+    )
+    monkeypatch.setenv("CLUD_BIN", stale_clud)
+    monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state_dir))
+
+    daemon.events = [_event(1, "turn-1", "completed across version skew")]
+    started = _result(
+        _run(bridge.session_start("hello", _FakeCtx(), cwd=str(tmp_path), wait_seconds=0))
+    )
+    assert started["ok"] is True
+    assert started["session_id"] == "sess-created-1"
+
+    waited = _result(_run(bridge.session_wait(started["session_id"], _FakeCtx(), wait_seconds=5)))
+    assert waited["ok"] is True
+    assert waited["done"] is True
+    assert waited["text"] == "completed across version skew"
+    # Verify Bearer token from daemon.json was sent on every /v1 request.
+    health_reqs = [req for req in daemon.requests if req[1] == "/v1/health"]
+    assert health_reqs, "bridge must verify /v1/health before trusting daemon.json"
+    assert health_reqs[0][2]["authorization"] == "Bearer newer-daemon-tok"

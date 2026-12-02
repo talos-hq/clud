@@ -69,6 +69,7 @@ pub(crate) use checkout_claims::claimed_by_other;
 pub use checkout_claims::{
     foreground_session_id, run_claim_command, start_foreground_presence, ForegroundCheckoutPresence,
 };
+pub(crate) use client::live_daemon_version;
 pub use client::try_register_gc_watch;
 pub use client::{
     acquire_foreground_client_lease, daemon_client_metrics, ensure_daemon, gc_client_insert,
@@ -77,6 +78,7 @@ pub use client::{
     is_incompatible_daemon_error, print_incompatible_daemon_error, try_handoff_kill_to_daemon,
     try_request_orphan_reap, ForegroundClientLease, GcPurgeOutcome, LEDGER_QUERY_TIMEOUT,
 };
+pub(crate) use client_compat::compare_versions as compare_daemon_versions;
 pub use entry::{experimental_enabled, handle_special_command, run_centralized_session};
 /// Issue #1606: `--clean-worktrees` shares the daemon's repo-worktree
 /// verdict, probe and reclaim executor through this one bridge.

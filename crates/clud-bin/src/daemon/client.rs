@@ -371,6 +371,29 @@ fn spawn_preferring_image(
     spawn(install)
 }
 
+/// Version metadata of a currently live daemon recorded in `<state_dir>/daemon.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveDaemonVersion {
+    pub(crate) info_path: PathBuf,
+    pub(crate) pid: u32,
+    pub(crate) version: Option<String>,
+}
+
+/// Inspect `<state_dir>/daemon.json` and return the running daemon's version
+/// when its recorded process identity is still alive. Never spawns a daemon.
+pub(crate) fn live_daemon_version(state_dir: &Path) -> Option<LiveDaemonVersion> {
+    let info_path = daemon_info_path(state_dir);
+    let info = read_json_file::<DaemonInfo>(&info_path).ok()?;
+    if !identity_is_alive(&info.identity()) {
+        return None;
+    }
+    Some(LiveDaemonVersion {
+        info_path,
+        pid: info.pid,
+        version: info.version,
+    })
+}
+
 pub(super) fn probe_existing(state_dir: &Path) -> Option<DaemonInfo> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)).ok()?;
     if !identity_is_alive(&info.identity()) {
