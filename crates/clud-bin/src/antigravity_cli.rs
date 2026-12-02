@@ -95,20 +95,17 @@ fn has_antigravity_flag(raw: &[String]) -> bool {
         match candidates.next().map(String::as_str) {
             Some("--antigravity" | "--agy") => return true,
             Some("--harness") => {
-                if candidates
-                    .next()
-                    .is_some_and(|value| is_antigravity_harness_value(value))
-                {
+                let value = candidates.next().map(String::as_str);
+                if value.is_some_and(is_antigravity_harness_value) {
                     return true;
                 }
             }
-            Some(arg) if arg.starts_with("--harness=") => {
+            Some(arg)
                 if arg
-                    .split_once('=')
-                    .is_some_and(|(_, value)| is_antigravity_harness_value(value))
-                {
-                    return true;
-                }
+                    .strip_prefix("--harness=")
+                    .is_some_and(is_antigravity_harness_value) =>
+            {
+                return true;
             }
             None | Some("--") => return false,
             Some(flag) if TOP_LEVEL_SUBCOMMANDS.contains(&flag) => return false,
