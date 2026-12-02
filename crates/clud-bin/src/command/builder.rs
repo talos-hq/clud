@@ -278,9 +278,12 @@ pub(super) fn computer_use_codex_overrides(
         .collect()
 }
 
-/// The [`super::mcp_config::bridge_missing_notice`] for a Claude launch that
-/// would otherwise register the bridge.
+/// The [`super::mcp_config::bridge_missing_notice`] for a Claude or Antigravity
+/// launch that would otherwise register the bridge.
 pub fn mcp_bridge_missing_notice(backend: Backend, target: ResolvedLaunchTarget) -> Option<String> {
+    if backend == Backend::Antigravity {
+        return crate::antigravity_cli::mcp::host_bridge_missing_notice();
+    }
     if backend != Backend::Claude || is_codex_claude_bridge(target) {
         return None;
     }
@@ -784,6 +787,73 @@ fn parse_codex_instruction_override(raw: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn build_antigravity_launch_plan(
+    args: &Args,
+    target: ResolvedLaunchTarget,
+    backend_path: &str,
+    cwd: &Path,
+) -> LaunchPlan {
+    let cmd = crate::antigravity_cli::launch_argv_for_plan(args, backend_path);
+    let headless = !crate::antigravity_cli::is_interactive_session_command(args);
+    let launch_mode = crate::backend::resolve_launch_mode(
+        args.pty,
+        args.subprocess,
+        headless,
+        crate::session::terminals_are_interactive(),
+    );
+    let active_soul = (!crate::antigravity_cli::skips_launch_setup(&args.passthrough))
+        .then(|| crate::soul::resolve_for_host_launch(Some(cwd), args.no_soul, args.dry_run))
+        .flatten();
+    let mut plan = LaunchPlan {
+        unsafe_mode: args.unsafe_mode,
+        allow_plan_mode: args.allow_plan_mode,
+        command: cmd,
+        iterations: 1,
+        backend: Backend::Antigravity,
+        routing_mode: target.routing_mode,
+        model_provider: Some(target.model_provider),
+        requested_harness: Some(target.requested_harness),
+        effective_harness: Some(target.effective_harness),
+        provider_source: Some(target.provider_source),
+        harness_source: Some(target.harness_source),
+        launch_mode,
+        cwd: Some(cwd.to_string_lossy().to_string()),
+        graphics: GraphicsConfig {
+            mode: args.graphics,
+            image_path: args.graphics_image.clone(),
+        },
+        repeat_schedule: None,
+        loop_interval_secs: None,
+        task_summary: None,
+        loop_markers: None,
+        stream_json_progress: false,
+        prompt_summary: false,
+        soul_env: active_soul
+            .as_ref()
+            .map(crate::soul::ActiveSoulBundle::env_vars)
+            .unwrap_or_default(),
+        soul_notice: active_soul.as_ref().map(|s| s.format_notice(false)),
+        soul_notice_colored: active_soul.as_ref().map(|s| s.format_notice(true)),
+        codex_model: None,
+        model_selection: None,
+        failover: None,
+        failover_allow_metered: false,
+        allowed_models: Vec::new(),
+        provider_only: Vec::new(),
+        zdr: false,
+        no_data_collection: false,
+        redact_secrets: None,
+        coauthor: crate::attribution::resolve_from_env(args.coauthor.as_deref()),
+        pinned_from_previous_selection: false,
+        route: None,
+    };
+    plan.route = Some(crate::route_plan::resolve(
+        &plan,
+        &crate::route_plan::Ambient::from_process(),
+    ));
+    plan
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
@@ -796,6 +866,9 @@ fn build_launch_plan_for_target_at(
     cwd: &Path,
 ) -> LaunchPlan {
     let backend = target.effective_harness;
+    if backend == Backend::Antigravity {
+        return build_antigravity_launch_plan(args, target, backend_path, cwd);
+    }
     let mut cmd = vec![backend_path.to_string()];
     let (mut deletion_instructions, mut passthrough) = if backend == Backend::Claude {
         merge_claude_append_prompt(args)

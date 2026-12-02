@@ -75,6 +75,26 @@ pub fn needs_bridge_private_state(route: &Route) -> bool {
 }
 
 pub fn decide(decision: &Decision) -> Result<ResumePlan, String> {
+    if *decision.source_route == Route::Antigravity {
+        if decision
+            .requested_route
+            .is_some_and(|requested| *requested != Route::Antigravity)
+        {
+            return Err(
+                "Antigravity sessions cannot be resumed on another provider; run `clud -c` without a provider flag or use `clud --antigravity -c`"
+                    .to_string(),
+            );
+        }
+        if decision.mode == ResumeMode::Portable || decision.checkpoint.is_some() {
+            return Err(
+                "Antigravity sessions keep conversation history in Google's native store and only support native resume"
+                    .to_string(),
+            );
+        }
+        return Ok(ResumePlan::Native {
+            session_id: decision.session_id.to_string(),
+        });
+    }
     let switching = decision
         .requested_route
         .is_some_and(|requested| requested != decision.source_route);

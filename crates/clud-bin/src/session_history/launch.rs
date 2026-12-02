@@ -123,6 +123,10 @@ fn launch_on_route(args: &mut Args, route: &Route) {
             args.provider = Some(ModelProvider::Claude);
             args.harness = Some(HarnessSelection::Claude);
         }
+        Route::Antigravity => {
+            args.antigravity = true;
+            args.harness = Some(HarnessSelection::Antigravity);
+        }
         Route::ViaClaude(name) if name == "Unified gateway" => args.unified = true,
         Route::ViaClaude(name) => {
             let provider = ModelProvider::ALL
@@ -141,14 +145,22 @@ fn launch_on_route(args: &mut Args, route: &Route) {
     }
 }
 
-/// Load the newest candidates for the picker, skipping missing transcripts.
+/// Load the newest candidates for the picker, skipping missing Claude transcripts
+/// while preserving native Antigravity entries (whose history lives in Google's store).
 pub fn candidates(state_dir: &Path, cwd: &str) -> Vec<Candidate> {
     index::read(state_dir, cwd)
         .newest_first()
         .into_iter()
-        .filter(|entry| entry.transcript_path.is_file())
+        .filter(|entry| entry.route == Route::Antigravity || entry.transcript_path.is_file())
         .take(MAX_CANDIDATES)
         .filter_map(|entry| {
+            if entry.route == Route::Antigravity {
+                return Some(Candidate {
+                    entry: entry.clone(),
+                    resume_tokens: 0,
+                    checkpoints: Vec::new(),
+                });
+            }
             let transcript = Transcript::load(&entry.transcript_path).ok()?;
             Some(Candidate {
                 entry: entry.clone(),

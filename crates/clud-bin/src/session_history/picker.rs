@@ -113,6 +113,23 @@ impl SessionPicker {
             1 => " · 1 checkpoint".to_string(),
             n => format!(" · {n} checkpoints"),
         };
+        let note_text = if entry.route == super::index::Route::Antigravity
+            && candidate.resume_tokens == 0
+            && compact.is_empty()
+        {
+            format!(
+                "{} · {}",
+                short_time(entry.last_activity.as_deref()),
+                entry.route.label(),
+            )
+        } else {
+            format!(
+                "{} · {} · ~{} tokens{compact}",
+                short_time(entry.last_activity.as_deref()),
+                entry.route.label(),
+                short_tokens(candidate.resume_tokens)
+            )
+        };
         Row {
             current,
             marker: check_marker(current).to_string(),
@@ -120,12 +137,7 @@ impl SessionPicker {
                 .title
                 .clone()
                 .unwrap_or_else(|| "(untitled session)".to_string()),
-            note: Note::Below(format!(
-                "{} · {} · ~{} tokens{compact}",
-                short_time(entry.last_activity.as_deref()),
-                entry.route.label(),
-                short_tokens(candidate.resume_tokens)
-            )),
+            note: Note::Below(note_text),
         }
     }
 }
@@ -345,5 +357,22 @@ mod tests {
         assert_eq!(short_tokens(999), "999");
         assert_eq!(short_tokens(12_345), "12k");
         assert_eq!(short_tokens(1_234_567), "1.2M");
+    }
+
+    #[test]
+    fn antigravity_row_omits_zero_token_placeholder() {
+        let mut e = entry("agy-1", "2026-12-01T08:30:00Z", Route::Antigravity, false);
+        e.title = Some("Antigravity task".into());
+        let picker = SessionPicker::new(vec![Candidate {
+            entry: e,
+            resume_tokens: 0,
+            checkpoints: Vec::new(),
+        }]);
+        let view = picker.view(Duration::ZERO);
+        assert_eq!(view.rows[0].label, "Antigravity task");
+        assert_eq!(
+            view.rows[0].note,
+            Note::Below("2026-12-01 08:30 · Antigravity".into())
+        );
     }
 }

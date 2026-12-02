@@ -32,7 +32,6 @@ mod runner_exit;
 #[path = "runner_terminal.rs"]
 mod runner_terminal;
 pub use runner_execution::run_plan_pty;
-pub(crate) use runner_exit::normalize_exit_code;
 
 /// Merge two optional byte channels into one. Used by `run_plan_pty`
 /// to combine the drag-drop side channel with the Windows console-input

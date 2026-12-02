@@ -215,11 +215,11 @@ pub fn start_foreground_board_presence(
     state_dir: Option<&Path>,
     plan: &crate::command::LaunchPlan,
 ) -> Option<ForegroundBoardPresence> {
-    start_foreground_board_presence_for(
-        state_dir,
-        plan.cwd.as_deref().map(Path::new),
-        plan.backend.executable_name(),
-    )
+    let kind = match plan.backend {
+        crate::backend::Backend::Antigravity => "antigravity",
+        other => other.executable_name(),
+    };
+    start_foreground_board_presence_for(state_dir, plan.cwd.as_deref().map(Path::new), kind)
 }
 
 /// Shared foreground board lease registration for both `run_backend_direct`
