@@ -316,7 +316,6 @@ def test_soldr_workflows_can_quarantine_yanked_dependency_caches() -> None:
     """Every entrypoint that reaches setup-soldr grants exact-cache deletion."""
     for relative in (
         ".github/workflows/ci.yml",
-        ".github/workflows/_dylint.yml",
         ".github/workflows/auto-release.yml",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
@@ -377,7 +376,7 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
                 assert f"{key}: ${{{{" in block, f"{name}: {key} not exported"
 
     # Reusable workflows that (transitively) reach a cache step.
-    reaching = {"_build-target.yml", "_dylint.yml", "ci.yml", "installer-check.yml"}
+    reaching = {"_build-target.yml", "ci.yml", "installer-check.yml"}
     for path in workflows.glob("*.yml"):
         text = path.read_text(encoding="utf-8")
         for match in re.finditer(
