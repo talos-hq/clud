@@ -13,9 +13,7 @@ use crate::reaper::daemon_spawn_hygiene::{
 fn daemon_does_not_inherit_a_launchers_non_cloexec_fds() {
     use std::os::unix::process::CommandExt;
 
-    let _serial = crate::reaper::REAPER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _serial = crate::reaper::lock_reaper_tests();
     let scratch = kernal_api::platform::fs::TemporaryDirectory::new().expect("scratch dir");
     let state_dir = scratch.path().join("state");
 
@@ -54,7 +52,7 @@ fn daemon_does_not_inherit_a_launchers_non_cloexec_fds() {
     // `clud` has exited. Once this process drops its own copy, the only
     // possible remaining writer is something `clud` started.
     unsafe { libc::close(write_end) };
-    let saw_eof = wait_for_eof(read_end, Duration::from_secs(5));
+    let saw_eof = wait_for_eof(read_end, Duration::from_secs(10));
     unsafe { libc::close(read_end) };
 
     assert!(

@@ -26,9 +26,7 @@ fn assert_tagged_session_worker_is_reaped(
     originator: u32,
     mut sweep: impl FnMut(u32) -> orphan_reaper::ReapOutcome,
 ) {
-    let _guard = crate::reaper::REAPER_TEST_LOCK
-        .lock()
-        .expect("reaper test lock poisoned");
+    let _guard = crate::reaper::lock_reaper_tests();
     // Keep the session leader alive and tag only its worker. The shell stays
     // the leader because it waits for the background job.
     let mut leader = Command::new("setsid")
