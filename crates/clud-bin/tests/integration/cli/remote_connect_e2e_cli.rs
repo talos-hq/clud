@@ -99,14 +99,21 @@ impl Client {
 
     /// `program` with exactly `env`, or this process's environment for `None`.
     fn launch(program: &Path, origin: &str, env: Option<Vec<(String, String)>>) -> Self {
-        let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let process = Arc::new(NativeProcess::new(ProcessConfig {
-            command: CommandSpec::Argv(vec![
+        Self::launch_argv(
+            vec![
                 program.to_string_lossy().into_owned(),
                 "remote".into(),
                 "connect".into(),
                 origin.into(),
-            ]),
+            ],
+            env,
+        )
+    }
+
+    fn launch_argv(argv: Vec<String>, env: Option<Vec<(String, String)>>) -> Self {
+        let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let process = Arc::new(NativeProcess::new(ProcessConfig {
+            command: CommandSpec::Argv(argv),
             cwd: Some(cwd.path().to_path_buf()),
             env,
             capture: true,
@@ -256,7 +263,7 @@ impl Operator {
     /// does: the client counts 35 s without a frame as a lost link, and a long
     /// flood (Windows relays about 200 KB/s through ConPTY) outlasts that
     /// while the operator only reads (#2887).
-    fn pump_once(&mut self) {
+    fn try_pump_once(&mut self) -> Result<(), String> {
         match self.socket.read() {
             Ok(Message::Text(text)) => {
                 let event: Value = serde_json::from_str(&text).unwrap();
@@ -265,16 +272,31 @@ impl Operator {
                 } else {
                     self.events.push(event);
                 }
+                Ok(())
             }
             Ok(Message::Binary(frame)) => {
                 assert_eq!(frame.first(), Some(&0), "output must use channel 0");
                 self.shell_output.extend_from_slice(&frame[1..]);
+                Ok(())
             }
-            Ok(_) => {}
+            Ok(Message::Close(frame)) => {
+                eprintln!("[operator] received Close frame: {frame:?}");
+                self.events
+                    .push(json!({"type": "__ws_close", "frame": format!("{frame:?}")}));
+                Ok(())
+            }
+            Ok(_) => Ok(()),
             Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
+                Ok(())
             }
-            Err(error) => panic!("client socket failed: {error}"),
+            Err(error) => Err(format!("client socket failed: {error}")),
+        }
+    }
+
+    fn pump_once(&mut self) {
+        if let Err(err) = self.try_pump_once() {
+            panic!("{err}");
         }
     }
 
@@ -528,6 +550,7 @@ fn system_only_environment(clud_file_name: &std::ffi::OsStr) -> Vec<(String, Str
         vec![
             root.join("System32"),
             root.join("System32").join("Wbem"),
+            root.join("System32").join("WindowsPowerShell").join("v1.0"),
             root,
         ]
     } else {
@@ -625,7 +648,6 @@ struct TtyClient {
 
 impl TtyClient {
     fn start(origin: &str) -> Self {
-        let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let mut env: Vec<(String, String)> = std::env::vars().collect();
         env.push(("TERM".into(), "xterm-256color".into()));
         let argv = vec![
@@ -636,19 +658,26 @@ impl TtyClient {
             "connect".into(),
             origin.into(),
         ];
+        Self::launch(argv, env, 40, 160)
+    }
+
+    fn launch(argv: Vec<String>, env: Vec<(String, String)>, rows: u16, cols: u16) -> Self {
+        let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let cwd_text = cwd.path().to_string_lossy().into_owned();
         let process = Arc::new(
-            NativePtyProcess::new(argv, Some(cwd_text), Some(env), 40, 160, None).unwrap(),
+            NativePtyProcess::new(argv, Some(cwd_text), Some(env), rows, cols, None).unwrap(),
         );
         process.start_impl().unwrap();
         let output = Arc::new(Mutex::new(String::new()));
         let (reader, sink) = (Arc::clone(&process), Arc::clone(&output));
         std::thread::spawn(move || loop {
             match reader.read_chunk_impl(Some(0.05)) {
-                Ok(Some(bytes)) => sink
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&bytes)),
+                Ok(Some(bytes)) => {
+                    let _ = reader.respond_to_queries_impl(&bytes);
+                    sink.lock()
+                        .unwrap()
+                        .push_str(&String::from_utf8_lossy(&bytes));
+                }
                 Ok(None) => {}
                 Err(_) => break,
             }
@@ -1320,4 +1349,268 @@ fn clud_remote_argv0_connects_with_consent_and_guards_origin() {
         client.wait_for("clud.bot has ended a connection");
         assert_eq!(client.wait_exit(), 0);
     }
+}
+
+fn isolated_remote_alias(name: &str) -> (kernal_api::platform::fs::TemporaryDirectory, PathBuf) {
+    let source = exe::bin_path("clud", option_env!("CARGO_BIN_EXE_clud"));
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let downloads = dir.path().join("Downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    let target = downloads.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(&source, &target).unwrap();
+    (dir, target)
+}
+
+fn remote_alias_system_env(origin: &str) -> Vec<(String, String)> {
+    let clud_file = format!("clud{}", std::env::consts::EXE_SUFFIX);
+    let mut env = system_only_environment(std::ffi::OsStr::new(&clud_file));
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case("CLUD_CONNECT_URL"));
+    env.push(("CLUD_CONNECT_URL".into(), origin.into()));
+    env
+}
+
+fn realistic_clud_bot_hello() -> Value {
+    json!({
+        "type": "hello",
+        "state": "pending",
+        "pty_sizing": "client",
+        "proxy_channel": 2,
+        "resume": {"control": "none"},
+    })
+}
+
+/// Launching `clud-remote(.exe)` / `clud-remote (1)(.exe)` / `zach-help-me(.exe)`
+/// from an isolated Downloads folder with no `clud` on PATH must still resolve
+/// `CLUD` / `clud` inside the operator's remote shell without crashing or
+/// dropping the session.
+#[test]
+fn clud_remote_download_alias_resolves_clud_in_operator_shell() {
+    let version = format!("clud {}", env!("CARGO_PKG_VERSION"));
+    for alias_name in ["clud-remote", "clud-remote (1)", "zach-help-me"] {
+        let (_dir, program) = isolated_remote_alias(alias_name);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let env = remote_alias_system_env(&origin);
+        let client = Client::launch_argv(vec![program.to_string_lossy().into_owned()], Some(env));
+
+        let _ = serve_session_creation(&listener);
+        let (mut operator, _) = Operator::accept_path(&listener);
+        client.wait_for(KEYWORD);
+        operator.send(realistic_clud_bot_hello());
+        operator.wait_event("caps");
+        operator.send(json!({"type":"state", "state":"accepted"}));
+        client.wait_for("Operator accepted the connection.");
+        open_shell(&client, &mut operator);
+
+        operator.type_into_shell(if clud::platform::host::WINDOWS {
+            "CLUD --version & echo AFTER_^CLUD"
+        } else {
+            "clud --version; printf 'AFTER_%s\\n' CLUD"
+        });
+        operator.wait_shell_output("AFTER_CLUD");
+        let shown = String::from_utf8_lossy(&operator.shell_output).into_owned();
+        assert!(
+            shown.contains(&version),
+            "{alias_name}: operator shell did not find clud: {shown}\nclient: {}",
+            client.text()
+        );
+        assert_eq!(
+            client.process.returncode(),
+            None,
+            "{alias_name}: client exited unexpectedly: {}",
+            client.text()
+        );
+
+        operator.send(json!({"type":"disconnect"}));
+        client.wait_for("clud.bot has ended a connection");
+        assert_eq!(client.wait_exit(), 0);
+    }
+}
+
+/// Running `clud-remote(.exe)` inside a real interactive terminal (ConPTY on
+/// Windows, PTY on Unix) with realistic `clud.bot` `hello` (`pty_sizing: client`,
+/// `proxy_channel: 2`, `resume`), typing `CLUD`, resizing the terminal, and
+/// reconnecting must keep the session alive and resolve `clud`.
+#[test]
+fn clud_remote_in_real_terminal_resolves_clud_and_survives_resize_and_resume() {
+    let (_dir, program) = isolated_remote_alias("clud-remote");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut env = remote_alias_system_env(&origin);
+    env.push(("TERM".into(), "xterm-256color".into()));
+    let client = TtyClient::launch(vec![program.to_string_lossy().into_owned()], env, 30, 120);
+
+    let _ = serve_session_creation(&listener);
+    let (mut operator, _) = Operator::accept_path(&listener);
+    client.wait_for(KEYWORD);
+    operator.send(realistic_clud_bot_hello());
+    operator.wait_event("caps");
+    operator.send(json!({"type":"state", "state":"accepted"}));
+    client.wait_for("Operator accepted the connection.");
+    open_shell(&client, &mut operator);
+    let initial_size = operator.wait_event("pty_size");
+    assert_eq!(initial_size["rows"], 30, "{initial_size}");
+    assert_eq!(initial_size["cols"], 120, "{initial_size}");
+
+    operator.type_into_shell(if clud::platform::host::WINDOWS {
+        "CLUD --version & echo AFTER_^TTY_CLUD"
+    } else {
+        "clud --version; printf 'AFTER_%s\\n' TTY_CLUD"
+    });
+    operator.wait_shell_output("AFTER_TTY_CLUD");
+    let shown = String::from_utf8_lossy(&operator.shell_output).into_owned();
+    let version = format!("clud {}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        shown.contains(&version),
+        "tty clud-remote shell did not find clud: {shown}\nclient: {}",
+        client.text()
+    );
+
+    // Resize the local terminal and verify the remote PTY follows without crashing.
+    clud::session::resize_pty(&client.process, 36, 110).unwrap();
+    let resized = operator.wait_event("pty_size");
+    assert_eq!(resized["rows"], 36, "{resized}");
+    assert_eq!(resized["cols"], 110, "{resized}");
+
+    // Drop and resume to exercise banner overlay + repaint nudge on a real terminal.
+    drop_connection(operator);
+    let mut operator = resume_with(
+        &listener,
+        json!({"control":"granted", "grant_id":"grant", "control_request":null}),
+    );
+    assert_eq!(operator.wait_event("resume")["pty"]["pty_id"], "shell");
+    let (command, marker) = print_marker();
+    operator.type_into_shell(command);
+    operator.wait_shell_output(marker);
+
+    operator.send(json!({"type":"disconnect"}));
+    client.wait_for("clud.bot has ended a connection");
+    assert_eq!(client.wait_exit(), Some(0));
+}
+
+fn poll_tty_rc(client: &TtyClient) -> Option<i32> {
+    running_process::pty::poll_pty_process(&client.process.handles, &client.process.returncode)
+        .ok()
+        .flatten()
+}
+
+fn wait_shell_or_report(
+    client: &TtyClient,
+    operator: &mut Operator,
+    needles: &[&str],
+    stage: &str,
+) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let shown = String::from_utf8_lossy(&operator.shell_output).into_owned();
+        if needles.iter().any(|needle| shown.contains(needle)) {
+            return;
+        }
+        if let Some(rc) = poll_tty_rc(client) {
+            panic!(
+                "{stage}: clud-remote exited! rc={rc} (0x{:08X})\nevents={:?}\nclient:\n{}\noperator:\n{}",
+                rc as u32,
+                operator.events,
+                client.text(),
+                shown
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{stage}: timed out waiting for {needles:?}\nclient_rc={:?}\nevents={:?}\nclient:\n{}\noperator:\n{}",
+                poll_tty_rc(client),
+                operator.events,
+                client.text(),
+                shown
+            );
+        }
+        if let Err(err) = operator.try_pump_once() {
+            panic!(
+                "{stage}: socket dropped! err={err}\nclient_rc={:?}\nevents={:?}\nclient:\n{}\noperator:\n{}",
+                poll_tty_rc(client),
+                operator.events,
+                client.text(),
+                shown
+            );
+        }
+    }
+}
+
+/// Repro for the reported Windows failure: launch `clud-remote.exe` inside a
+/// real Windows terminal (ConPTY), type `CLUD`, then type `powershell` inside
+/// the remote `cmd.exe` shell and run commands inside PowerShell. The client
+/// must neither crash nor drop the connection.
+#[test]
+fn clud_remote_windows_powershell_stays_connected() {
+    if !clud::platform::host::WINDOWS {
+        return;
+    }
+    let (_dir, program) = isolated_remote_alias("clud-remote");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut env = remote_alias_system_env(&origin);
+    env.push(("TERM".into(), "xterm-256color".into()));
+    let client = TtyClient::launch(vec![program.to_string_lossy().into_owned()], env, 30, 120);
+
+    let _ = serve_session_creation(&listener);
+    let (mut operator, _) = Operator::accept_path(&listener);
+    client.wait_for(KEYWORD);
+    operator.send(realistic_clud_bot_hello());
+    operator.wait_event("caps");
+    operator.send(json!({"type":"state", "state":"accepted"}));
+    client.wait_for("Operator accepted the connection.");
+    open_shell(&client, &mut operator);
+    let _ = operator.wait_event("pty_size");
+
+    // Step 1: operator types `CLUD --version` in cmd.exe (exact download-alias flow).
+    operator.type_into_shell("CLUD --version & echo AFTER_^CLUD_STEP");
+    wait_shell_or_report(&client, &mut operator, &["AFTER_CLUD_STEP"], "after_clud");
+    let cmd_out = String::from_utf8_lossy(&operator.shell_output).into_owned();
+    let version = format!("clud {}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        cmd_out.contains(&version),
+        "cmd.exe remote shell did not find CLUD: {cmd_out}\nclient: {}",
+        client.text()
+    );
+    // Win32 input mode (?9001h) from inner ConPTY must not leak into the client's
+    // local terminal after remote control is granted.
+    let mirrored = client
+        .text()
+        .split_once("Remote control granted")
+        .map_or("", |(_, tail)| tail)
+        .to_owned();
+    assert!(
+        !mirrored.contains("\x1b[?9001h"),
+        "inner ConPTY leaked Win32 input mode (?9001h) to client terminal: {mirrored:?}"
+    );
+
+    // Step 2: operator types `powershell` inside cmd.exe (reported drop trigger),
+    // resizes the terminal while PowerShell is live, and runs `CLUD --version`.
+    operator.type_into_shell("powershell");
+    wait_shell_or_report(
+        &client,
+        &mut operator,
+        &["PS ", "Copyright"],
+        "powershell_start",
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    clud::session::resize_pty(&client.process, 34, 112).unwrap();
+    let _ = operator.wait_event("pty_size");
+    operator.type_into_shell("Write-Output ('PS_' + 'ALIVE')");
+    wait_shell_or_report(&client, &mut operator, &["PS_ALIVE"], "powershell_alive");
+    let before_ps_clud = operator.shell_output.len();
+    operator.type_into_shell("CLUD --version; Write-Output ('PS_' + 'CLUD_DONE')");
+    wait_shell_or_report(&client, &mut operator, &["PS_CLUD_DONE"], "powershell_clud");
+
+    let ps_shown = String::from_utf8_lossy(&operator.shell_output[before_ps_clud..]).into_owned();
+    assert!(
+        ps_shown.contains(&version),
+        "PowerShell remote shell did not find clud: {ps_shown}\nclient: {}",
+        client.text()
+    );
+
+    operator.type_into_shell("exit");
+    operator.send(json!({"type":"disconnect"}));
+    client.wait_for("clud.bot has ended a connection");
+    assert_eq!(client.wait_exit(), Some(0));
 }

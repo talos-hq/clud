@@ -290,7 +290,7 @@ impl Link {
             if socket.pump().is_err() {
                 return lost;
             }
-            if let Some(size) = state.finish_repaint()? {
+            if let Some(size) = state.finish_repaint() {
                 if lost_on(send(socket, size))? {
                     return lost;
                 }
@@ -344,7 +344,7 @@ impl Link {
     ) -> Result<Option<bool>, String> {
         let local = state.read_consent(&self.input);
         state.drain_stale_input(&self.input);
-        let resized = state.local_resize()?;
+        let resized = state.local_resize();
         let mut active = false;
         for event in local
             .into_iter()
@@ -376,7 +376,7 @@ impl Link {
             let local = state.read_consent(&self.input);
             state.drain_stale_input(&self.input);
             // The PTY follows the local window now; the server hears on resume.
-            let resized = state.local_resize()?;
+            let resized = state.local_resize();
             for event in local
                 .into_iter()
                 .chain(state.sudo.poll(&state.console))
@@ -385,7 +385,7 @@ impl Link {
                 state.hold_event(event);
             }
             // The size is announced again on resume.
-            let _ = state.finish_repaint()?;
+            let _ = state.finish_repaint();
             let busy = state.hold_output()?;
             match reconnector.poll() {
                 resume::Poll::Connected(socket) => return Ok(Ok(*socket)),
@@ -644,7 +644,7 @@ impl State {
                 if self.size.governing().is_some() {
                     self.announce_size(socket)?;
                 } else {
-                    self.terminal.resize(event)?;
+                    let _ = self.terminal.resize(event);
                 }
             }
             Some("pty_kill") if self.terminal.matches(event) => {
@@ -670,12 +670,12 @@ impl State {
 
     /// Resize the PTY to the local terminal's new size, when that sets the
     /// session's size; the `pty_size` to announce.
-    fn local_resize(&mut self) -> Result<Option<Value>, String> {
-        let Some(size) = self.size.changed() else {
-            return Ok(None);
-        };
-        self.terminal.resize_to(size)?;
-        Ok(self.terminal.size_event())
+    fn local_resize(&mut self) -> Option<Value> {
+        let size = self.size.changed()?;
+        self.terminal
+            .resize_to(size)
+            .then(|| self.terminal.size_event())
+            .flatten()
     }
 
     /// `sudo_request` / `sudo_drop`; `false` for any other event.
@@ -860,7 +860,7 @@ impl State {
         self.sync_sudo(&record["sudo"], socket)?;
         self.flush_outage(socket)?;
         if self.console.clear_banner(resume::RESUMED_NOTICE) {
-            self.start_repaint()?;
+            self.start_repaint();
         }
         Ok(())
     }
@@ -868,42 +868,40 @@ impl State {
     /// The banner covered part of the remote program's screen: shrink the PTY
     /// by a row now and restore it after [`REPAINT_HOLD`], which makes the
     /// program draw its whole screen again (and ConPTY re-emit it).
-    fn start_repaint(&mut self) -> Result<(), String> {
+    fn start_repaint(&mut self) {
         let Some(before @ (rows, cols)) = self.terminal.size() else {
-            return Ok(());
+            return;
         };
         if rows < 2 {
-            return Ok(());
+            return;
         }
         let nudged = (rows - 1, cols);
-        self.terminal.resize_to(nudged)?;
-        self.repaint = Some(Repaint {
-            due: Instant::now() + REPAINT_HOLD,
-            nudged,
-            before,
-        });
-        Ok(())
+        if self.terminal.resize_to(nudged) {
+            self.repaint = Some(Repaint {
+                due: Instant::now() + REPAINT_HOLD,
+                nudged,
+                before,
+            });
+        }
     }
 
     /// Give the PTY its size back once a repaint nudge has been seen: the
     /// local terminal's current size when it sets the session's, else the
     /// size before the nudge. A resize that arrived meanwhile already set the
     /// size and is kept. The `pty_size` to announce, when this client sets it.
-    fn finish_repaint(&mut self) -> Result<Option<Value>, String> {
-        let Some(repaint) = self
+    fn finish_repaint(&mut self) -> Option<Value> {
+        let repaint = self
             .repaint
-            .take_if(|repaint| Instant::now() >= repaint.due)
-        else {
-            return Ok(None);
-        };
+            .take_if(|repaint| Instant::now() >= repaint.due)?;
         if self.terminal.size() != Some(repaint.nudged) {
-            return Ok(None);
+            return None;
         }
         let governing = self.size.governing();
-        self.terminal
-            .resize_to(governing.unwrap_or(repaint.before))?;
+        if !self.terminal.resize_to(governing.unwrap_or(repaint.before)) {
+            return None;
+        }
         // A size announced during the nudge was the nudged one.
-        Ok(governing.and(self.terminal.size_event()))
+        governing.and(self.terminal.size_event())
     }
 
     fn reconcile_grant(&mut self, grant: Option<&str>) {

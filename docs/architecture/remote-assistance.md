@@ -115,8 +115,13 @@ it is never listed twice. The key is matched case-insensitively, so Windows'
 
 The one-liners make this necessary. `connect.ps1` runs a verified copy from
 `%LOCALAPPDATA%\clud-connect-<guid>\bin`, and `connect.sh` one from
-`.clud-connect.XXXXXX/bin`; neither touches PATH. Without the prepend, `clud`
-in the shell was "not recognized", or resolved to some other install. The
+`.clud-connect.XXXXXX/bin`; neither touches PATH. Download-alias launches
+(`clud-remote.exe`, `clud-remote (1).exe`, `zach-help-me.exe`) sit in a user
+directory such as `Downloads` with no `clud` (`clud.exe`) binary beside them;
+in that case `Terminal` stages a private `clud` (`clud.exe`) alias in a
+session-owned temporary directory (`clud-remote-bin-*`) via `alias_link` and
+prepends that private directory instead of `Downloads`. Without the prepend,
+`clud` in the shell was "not recognized", or resolved to some other install. The
 PTY's environment replaces the client's environment rather than overlaying
 it, in running-process on every host, so the list built here is the shell's
 whole environment.
