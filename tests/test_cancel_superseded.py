@@ -57,5 +57,9 @@ def test_ci_runs_the_canceller_only_for_merge_groups() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     job = workflow.split("\n  cancel-superseded:\n", 1)[1].split("\n  # ---", 1)[0]
     assert "github.event_name == 'merge_group'" in job
-    assert "python -m ci.cancel_superseded" in job
+    # python-name-lint: allow-next-line -- soldrix-quick ships system Python
+    assert "python3 -m ci.cancel_superseded" in job
     assert "actions: write" in job
+    assert "vars.FORGE_QUICK_LABELS" in job
+    assert "timeout-minutes: 2" in job
+    assert "actions/setup-python" not in job
