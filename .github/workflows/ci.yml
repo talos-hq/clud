@@ -532,6 +532,8 @@ jobs:
           prebuild-deps: none
           linker: platform-default
           cache-payload-warn-bytes: 2GiB
+      - name: Install nightly rustfmt for dylint crates
+        run: soldr rustup component add --toolchain nightly-2026-08-15 rustfmt
       - name: Run soldr lint
         run: soldr lint --check --cross-dylint
 
