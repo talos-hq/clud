@@ -528,6 +528,39 @@ jobs:
 
       - name: Upload bundle
         if: ${{ inputs.bundle && inputs.publish-bundle }}
+        id: forge-bundle-upload
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          path_args=()
+          for f in bundle-archive/*; do
+            [ -e "$f" ] || continue
+            path_args+=(--path "$(basename "$f")")
+          done
+          if [ "${#path_args[@]}" -eq 0 ]; then
+            echo "::error::No bundle archive files found in bundle-archive/"
+            exit 1
+          fi
+          key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/bundle-${TARGET}.tar"
+          if "$VENV_PY" .github/scripts/forge_artifact_transfer.py handoff \
+            --oidc \
+            --cache-url https://artifacts.forge-ci.com \
+            --key "$key" \
+            --base-dir bundle-archive \
+            "${path_args[@]}" \
+            --compress auto \
+            --ttl-secs 21600 \
+            --fallback-direct; then
+            echo "uploaded=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Forge artifact cache upload failed for $key; falling back to actions/upload-artifact"
+            echo "uploaded=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload bundle (GitHub Artifacts fallback)
+        if: ${{ inputs.bundle && inputs.publish-bundle && steps.forge-bundle-upload.outputs.uploaded != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ inputs.target }}

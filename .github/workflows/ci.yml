@@ -75,6 +75,8 @@ permissions:
   # setup-soldr's yank audit deletes only the exact poisoned cache keys it
   # restored; without this permission it must fail closed.
   actions: write
+  # GitHub Actions OIDC for ephemeral artifacts.forge-ci.com bundle transfer.
+  id-token: write
 
 jobs:
   # A queue ref carries the base commit (gh-readonly-queue/main/pr-<N>-<sha>),
