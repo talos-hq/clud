@@ -252,15 +252,15 @@ runs:
         if [ -f bundle-archive/bundle.tar.zst ] && ! command -v zstd >/dev/null 2>&1; then
           case "${RUNNER_OS:-$(uname -s)}" in
             Windows|MINGW*|MSYS*|CYGWIN*)
-              for candidate in "/c/ProgramData/chocolatey/bin" "/c/msys64/usr/bin" "/c/Program Files/Git/usr/bin"; do
+              for candidate in "/c/msys64/usr/bin" "/c/Program Files/Git/usr/bin"; do
                 if [ -x "$candidate/zstd.exe" ] || [ -x "$candidate/zstd" ]; then
                   export PATH="$candidate:$PATH"
                   break
                 fi
               done
               if ! command -v zstd >/dev/null 2>&1; then
-                choco install -y --no-progress zstandard
-                export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+                echo "::error::zstd is required to unpack bundle.tar.zst on Windows (not found on PATH, MSYS2, or Git for Windows)"
+                exit 1
               fi
               ;;
             macOS|Darwin)
