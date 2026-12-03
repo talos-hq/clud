@@ -204,7 +204,6 @@ def _rust_lane() -> tuple[Step, ...]:
         Step(
             ("soldr", "lint", "--check", "--cross-dylint"),
             env=_DYLINT_ENV,
-            unset=("RUSTUP_TOOLCHAIN",),
             dylint_guard=True,
         ),
     )
@@ -293,7 +292,7 @@ _REMOTE_SOLDR_ENV = (
 
 
 def _remote_soldr_env(base: Mapping[str, str]) -> dict[str, str]:
-    dropped = {*HOST_ONLY_ENV, "RUSTUP_TOOLCHAIN"}
+    dropped = {*HOST_ONLY_ENV}
     env = {key: value for key, value in base.items() if key not in dropped}
     env.update(_REMOTE_SOLDR_ENV)
     return env

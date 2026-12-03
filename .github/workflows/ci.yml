@@ -533,7 +533,7 @@ jobs:
           linker: platform-default
           cache-payload-warn-bytes: 2GiB
       - name: Run soldr lint
-        run: env -u RUSTUP_TOOLCHAIN soldr lint --check --cross-dylint
+        run: soldr lint --check --cross-dylint
 
   # ----------------------------------------------------------------- core ---
   # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost
