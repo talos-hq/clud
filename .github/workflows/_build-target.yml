@@ -117,7 +117,7 @@ jobs:
   build:
     name: ${{ inputs.target }}
     runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       RUST_BACKTRACE: "1"
       # Incremental buys nothing on a fresh-checkout CI job -- there is no prior

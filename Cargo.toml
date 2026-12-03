@@ -91,6 +91,41 @@ debug = false
 opt-level = 0
 codegen-units = 256
 
+# RUST-031 (zackees/running-process#1232): daemon identity checks hash the
+# running ~170 MB debug/test executable with sha2/blake3; at opt-level = 0 that
+# exceeds daemon startup deadlines in tier1_* and reaper tests. Optimize only
+# the measured hashing leaf crates while keeping package."*" canonical
+# (RUST-035) for cross-repo zccache sharing.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.generic-array]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.cpufeatures]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
+[profile.test.package.blake3]
+opt-level = 3
+[profile.test.package.digest]
+opt-level = 3
+[profile.test.package.block-buffer]
+opt-level = 3
+[profile.test.package.generic-array]
+opt-level = 3
+[profile.test.package.crypto-common]
+opt-level = 3
+[profile.test.package.cpufeatures]
+opt-level = 3
+
 [profile.release]
 # REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as
 # a `<name>-v<version>-<triple>-symbols.tar.zst` sidecar instead of throwing
