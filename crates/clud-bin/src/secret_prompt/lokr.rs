@@ -3,11 +3,22 @@ use super::{Failure, Options};
 use running_process::{CommandSpec, NativeProcess, ProcessConfig, StderrMode, StdinMode};
 use std::path::PathBuf;
 
+fn resolve_dev_binary(
+    cached: Option<PathBuf>,
+    sibling: Option<PathBuf>,
+    on_path: Option<PathBuf>,
+) -> Result<PathBuf, Failure> {
+    cached
+        .or_else(|| sibling.filter(|path| path.is_file()))
+        .or(on_path)
+        .ok_or(Failure::MissingLokr)
+}
+
 fn resolve() -> Result<PathBuf, Failure> {
     if super::test_mode() {
         return std::env::var_os("CLUD_TEST_LOKR_BINARY")
             .map(PathBuf::from)
-            .ok_or(Failure::Unavailable);
+            .ok_or(Failure::MissingLokr);
     }
     if super::real_ui_disabled() {
         return Err(Failure::Unavailable);
@@ -15,9 +26,10 @@ fn resolve() -> Result<PathBuf, Failure> {
     // Native builds embed lokr; wheels fetch the same checksum-pinned release.
     // Prefer it over unrelated or obsolete PATH installations (including 0.0.1).
     if crate::managed_lokr::has_distribution() {
-        return crate::managed_lokr::ensure_installed().map_err(|_| Failure::Unavailable);
+        return crate::managed_lokr::ensure_installed().map_err(|_| Failure::MissingLokr);
     }
-    // Prefer a co-distributed executable, then the user's installed tool on PATH.
+    // Prefer an already-installed, SHA-256-verified pinned lokr in ~/.clud/libexec/lokr/,
+    // then a co-distributed sibling executable, then the user's installed tool on PATH.
     let sibling = std::env::current_exe().ok().and_then(|exe| {
         exe.parent().map(|dir| {
             dir.join(if crate::platform::host::WINDOWS {
@@ -27,10 +39,11 @@ fn resolve() -> Result<PathBuf, Failure> {
             })
         })
     });
-    sibling
-        .filter(|path| path.is_file())
-        .or_else(|| which::which("lokr").ok())
-        .ok_or(Failure::Unavailable)
+    resolve_dev_binary(
+        crate::managed_lokr::find_verified_cached(),
+        sibling,
+        which::which("lokr").ok(),
+    )
 }
 
 fn argv(options: &Options, binary: PathBuf) -> Result<Vec<String>, Failure> {
@@ -102,7 +115,7 @@ pub(super) fn request(options: &Options) -> Result<(), Failure> {
         nice: None,
         address_space_limit_bytes: None,
     });
-    process.start().map_err(|_| Failure::Unavailable)?;
+    process.start().map_err(|_| Failure::MissingLokr)?;
     // lokr reads the controlling terminal, never the agent's stdin.
     process.write_stdin(b"").map_err(|_| Failure::Sink)?;
     match process.wait(None) {
@@ -158,5 +171,44 @@ mod tests {
         assert_eq!(args[sink + 2], "secret");
         assert_eq!(args[sink + 3], "--internal-vault-stdin");
         assert_eq!(&args[args.len() - 2..], ["--vault", "openrouter"]);
+    }
+
+    #[test]
+    fn dev_resolution_prefers_cached_then_sibling_then_path_and_reports_missing_lokr() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cached = dir.path().join("cached-lokr");
+        let sibling = dir.path().join("sibling-lokr");
+        let on_path = dir.path().join("path-lokr");
+        std::fs::write(&sibling, b"sibling").unwrap();
+
+        assert_eq!(
+            resolve_dev_binary(
+                Some(cached.clone()),
+                Some(sibling.clone()),
+                Some(on_path.clone())
+            ),
+            Ok(cached)
+        );
+        assert_eq!(
+            resolve_dev_binary(None, Some(sibling.clone()), Some(on_path.clone())),
+            Ok(sibling)
+        );
+        assert_eq!(
+            resolve_dev_binary(
+                None,
+                Some(dir.path().join("absent-sibling")),
+                Some(on_path.clone())
+            ),
+            Ok(on_path)
+        );
+        assert_eq!(
+            resolve_dev_binary(None, Some(dir.path().join("absent-sibling")), None),
+            Err(Failure::MissingLokr)
+        );
+    }
+
+    #[test]
+    fn unit_test_resolve_fails_closed_as_unavailable_without_opening_ui() {
+        assert_eq!(resolve(), Err(Failure::Unavailable));
     }
 }

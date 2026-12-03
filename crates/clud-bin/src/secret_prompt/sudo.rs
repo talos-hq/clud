@@ -287,7 +287,7 @@ enum Auth {
 fn authenticate(options: &SudoOptions) -> Result<Auth, Failure> {
     let marker = format!("{PASSWORD_REQUEST}\n");
     let process = captured_sudo(&["-S", "-p", &marker, "-v"]);
-    process.start().map_err(|_| Failure::Unavailable)?;
+    process.start().map_err(|_| Failure::Sink)?;
     let mut attempts = 0;
     let mut last: Option<Secret> = None;
     loop {
@@ -426,20 +426,21 @@ fn dry_run(options: &SudoOptions) -> i32 {
     0
 }
 
-fn report_failure(error: Failure) -> i32 {
+fn failure_message(error: Failure) -> &'static str {
     match error {
-        Failure::Cancelled => {
-            eprintln!("clud sudo: cancelled; nothing was run.");
-            3
-        }
-        Failure::Unavailable => {
-            eprintln!("clud sudo: no masked prompt is available (lokr needs a desktop session or a terminal). Do not ask for the password in chat; report that sudo could not be authorized here.");
-            1
-        }
-        _ => {
-            eprintln!("clud sudo: could not acquire the password; nothing was run.");
-            1
-        }
+        Failure::Cancelled => "clud sudo: cancelled; nothing was run.",
+        Failure::MissingLokr => "clud sudo: lokr prompt binary was not found or could not be started (reinstall a published clud build with bundled lokr, or install forge-ci/lokr >=0.1.0 on PATH). Do not ask for the password in chat; report that sudo could not be authorized here.",
+        Failure::Unavailable => "clud sudo: no masked prompt is available (lokr needs a desktop session or a terminal). Do not ask for the password in chat; report that sudo could not be authorized here.",
+        _ => "clud sudo: could not acquire the password; nothing was run.",
+    }
+}
+
+fn report_failure(error: Failure) -> i32 {
+    eprintln!("{}", failure_message(error));
+    if error == Failure::Cancelled {
+        3
+    } else {
+        1
     }
 }
 
@@ -602,5 +603,19 @@ mod tests {
     fn password_reaches_sudo_as_one_stdin_line() {
         let line = password_line(&Zeroizing::new("synthetic".into()));
         assert_eq!(&line[..], b"synthetic\n");
+    }
+
+    #[test]
+    fn missing_lokr_diagnostic_is_distinct_from_missing_desktop_or_tty() {
+        let missing = failure_message(Failure::MissingLokr);
+        assert!(missing.contains("lokr prompt binary was not found"));
+        assert!(missing.contains("forge-ci/lokr"));
+        assert!(!missing.contains("needs a desktop session or a terminal"));
+
+        let unavailable = failure_message(Failure::Unavailable);
+        assert!(unavailable.contains("needs a desktop session or a terminal"));
+        assert_eq!(report_failure(Failure::MissingLokr), 1);
+        assert_eq!(report_failure(Failure::Unavailable), 1);
+        assert_eq!(report_failure(Failure::Cancelled), 3);
     }
 }

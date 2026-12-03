@@ -16,10 +16,12 @@ On the Claude backend, `command/builder.rs` adds two things to the launch:
 - `--append-system-prompt`, carrying `secrets_catalog::DIRECTIVE`, which names the
   routes and tells the agent to check before concluding that a key is missing.
 
-On the Antigravity backend (`clud --antigravity --allow-secrets`),
-`antigravity_cli/mcp.rs` registers the same `lokr` server (`clud secrets-mcp`),
-its directive, and the `clud-secret` skill inside the session-scoped
-`--add-dir` overlay.
+On the Antigravity backend (`antigravity_cli/mcp.rs`), every session launch and
+daemon turn wires the bundled `clud-secret` skill and `CREDENTIAL_DIRECTIVE`
+(`clud sudo -- <cmd>` / `clud secret`) inside the session-scoped `--add-dir`
+overlay by default. Opting into `clud --antigravity --allow-secrets` additionally
+registers the `lokr` MCP server (`clud secrets-mcp`), appends
+`SECRETS_DIRECTIVE`, and allows read-only catalog routes under `--safe`.
 
 `clud secrets-mcp` runs the resolved `lokr mcp` executable with inherited stdio.
 The lokr server starts its own daemon. It rescans every 60
@@ -65,7 +67,8 @@ password. Three places carry the contract to every session:
 
 - the `clud-secret` skill, which loads automatically and leads with the recipe;
 - one sentence of `TOOL_CALL_RULES` in the appended system prompt, for
-  Claude and Codex (`command/builder.rs`);
+  Claude and Codex (`command/builder.rs`), and `CREDENTIAL_DIRECTIVE` in
+  Antigravity's `.agents/rules/AGENTS.md` overlay (`antigravity_cli/mcp.rs`);
 - the `sudo-prompt` hook rule (`block_bad_cmd_sudo.rs`), which refuses any
   `sudo` invocation that would prompt and names the exact `clud sudo` command.
 
