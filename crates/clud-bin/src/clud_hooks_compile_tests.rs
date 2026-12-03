@@ -365,3 +365,44 @@ fn worktree_hooks_fragment_registers_subagent_start_and_stop() {
         );
     }
 }
+
+#[test]
+fn post_tool_use_matcher_covers_mutating_and_shell_tools_not_read_only_tools() {
+    let fragment = deletion_safety_fragment();
+    let matcher = fragment["hooks"]["PostToolUse"][0]["matcher"]
+        .as_str()
+        .expect("PostToolUse matcher");
+    let matched: Vec<&str> = matcher.split('|').collect();
+    for tool in [
+        "Bash",
+        "Workflow",
+        "CronCreate",
+        "CronDelete",
+        "ScheduleWakeup",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+    ] {
+        assert!(matched.contains(&tool), "missing {tool} in {matcher}");
+    }
+    for read_only in ["Read", "Grep", "Glob", "WebFetch", "ToolSearch"] {
+        assert!(
+            !matched.contains(&read_only),
+            "read-only tool {read_only} should not be in PostToolUse matcher: {matcher}"
+        );
+    }
+}
+
+#[test]
+fn cwd_changed_hooks_fragment_registers_and_consolidates_cleanly() {
+    let mut settings = deletion_safety_fragment();
+    let cwd_frag = cwd_changed_hooks_fragment();
+    merge_hook_settings(&mut settings, &cwd_frag).unwrap();
+    merge_hook_settings(&mut settings, &cwd_frag).unwrap();
+    consolidate_scanner_hooks(&mut settings);
+    assert_eq!(
+        commands_for(&settings, CWD_CHANGED_EVENT),
+        vec![dispatcher_command(CWD_CHANGED_EVENT)]
+    );
+}

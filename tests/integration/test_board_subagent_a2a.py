@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -449,3 +450,196 @@ def test_foreground_clud_registers_and_releases_board_lease_on_exit(
         assert len(children) == 1
         assert children[0]["id"] != "fg-parent"
         assert children[0]["state"] == "idle"
+
+
+def _run_hook(
+    clud_binary: Path, event: str, payload: dict[str, object], env: dict[str, str]
+):
+    result = process.run(
+        [str(clud_binary), "__cmd-scan", "--event", event],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=env,
+    )
+    assert result.returncode == 0, f"{event} failed: {result.stderr}"
+    return result
+
+
+def _post_board_agent(state_dir: Path, payload: dict[str, object]) -> dict:
+    info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{info['dashboard_port']}/v1/board/agents",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {info['api_token']}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def _find_card(bridge, agent_id: str) -> dict:
+    listing = json.loads(asyncio.run(bridge.board_agents()))
+    by_id = {c["id"]: c for c in listing["agents"]}
+    assert agent_id in by_id, listing
+    return by_id[agent_id]
+
+
+def test_interactive_pty_hooks_renew_move_warn_and_release_lease(
+    bridge, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path, monkeypatch
+) -> None:
+    repo1 = _make_git_repo(tmp_path / "pty-repo-1")
+    repo2 = _make_git_repo(tmp_path / "pty-repo-2")
+    with _isolated_board_daemon(bridge, clud_binary, mock_env, tmp_path, monkeypatch) as env:
+        hook_env = {**env, "CLUD_BOARD_ID": "pty-interactive-1"}
+        hook_env.pop("CLUD_BOARD_PARENT", None)
+        state_dir = Path(env["CLUD_DAEMON_STATE_DIR"])
+
+        # 1. UserPromptSubmit acquires/renews the lease and records throttle stamp.
+        _run_hook(
+            clud_binary,
+            "UserPromptSubmit",
+            {"cwd": str(repo1), "prompt": "fix the parser"},
+            hook_env,
+        )
+        card = _wait_card_state(bridge, "pty-interactive-1", "active", timeout=5.0)
+        assert Path(card["worktree"]).resolve() == repo1.resolve()
+
+        # Record working_on directly via daemon API (without attaching a parent).
+        _post_board_agent(
+            state_dir,
+            {
+                "id": "pty-interactive-1",
+                "cwd": str(repo1),
+                "working_on": "refactoring parser",
+                "active": True,
+            },
+        )
+
+        # 2. Externally release lease while throttle stamp stays fresh;
+        #    PostToolUse MUST be suppressed and leave the card idle.
+        _post_board_agent(state_dir, {"id": "pty-interactive-1", "release": True})
+        assert (
+            _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)["state"] == "idle"
+        )
+        _run_hook(
+            clud_binary,
+            "PostToolUse",
+            {"tool_name": "Bash", "tool_input": {"command": "echo ok"}, "cwd": str(repo1)},
+            hook_env,
+        )
+        assert _find_card(bridge, "pty-interactive-1")["state"] == "idle"
+
+        # 3. CwdChanged while idle moves worktree WITHOUT activating the lease.
+        _run_hook(clud_binary, "CwdChanged", {"cwd": str(repo2)}, hook_env)
+        moved_idle = _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)
+        assert Path(moved_idle["worktree"]).resolve() == repo2.resolve()
+
+        # 4. Once throttle stamp expires, PostToolUseFailure renews to active.
+        for stamp in (state_dir / "board-hook-throttle").glob("*.ts"):
+            stamp.write_text("1", encoding="utf-8")
+        _run_hook(
+            clud_binary,
+            "PostToolUseFailure",
+            {"tool_name": "Bash", "tool_input": {"command": "false"}, "cwd": str(repo2)},
+            hook_env,
+        )
+        assert (
+            _wait_card_state(bridge, "pty-interactive-1", "active", timeout=5.0)["state"]
+            == "active"
+        )
+
+        # 5. Another active agent occupies repo1; CwdChanged while active moves
+        #    back to repo1, preserves active lease, and warns on stderr.
+        _post_board_agent(
+            state_dir,
+            {
+                "id": "peer-in-repo1",
+                "cwd": str(repo1),
+                "working_on": "editing repo1",
+                "active": True,
+            },
+        )
+        r_cwd = _run_hook(clud_binary, "CwdChanged", {"cwd": str(repo1)}, hook_env)
+        assert "peer-in-repo1" in r_cwd.stderr
+        moved_active = _wait_card_state(bridge, "pty-interactive-1", "active", timeout=5.0)
+        assert Path(moved_active["worktree"]).resolve() == repo1.resolve()
+
+        # 6. Stop releases lease immediately while preserving working_on and clears stamp.
+        _run_hook(clud_binary, "Stop", {"cwd": str(repo1)}, hook_env)
+        stopped = _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)
+        assert stopped["working_on"] == "refactoring parser"
+        assert stopped["lease_remaining_ms"] == 0
+        assert list((state_dir / "board-hook-throttle").glob("*.ts")) == []
+
+        # 7. SessionEnd also releases an active lease and clears the throttle stamp.
+        _run_hook(
+            clud_binary,
+            "UserPromptSubmit",
+            {"cwd": str(repo1), "prompt": "third turn"},
+            hook_env,
+        )
+        assert (
+            _wait_card_state(bridge, "pty-interactive-1", "active", timeout=5.0)["state"]
+            == "active"
+        )
+        _run_hook(clud_binary, "SessionEnd", {"cwd": str(repo1)}, hook_env)
+        assert (
+            _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)["state"] == "idle"
+        )
+        assert list((state_dir / "board-hook-throttle").glob("*.ts")) == []
+
+
+def test_interactive_pty_hooks_subagent_isolation_and_suffix_release(
+    bridge, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path, monkeypatch
+) -> None:
+    repo = _make_git_repo(tmp_path / "sub-iso-repo")
+    with _isolated_board_daemon(bridge, clud_binary, mock_env, tmp_path, monkeypatch) as env:
+        hook_env = {**env, "CLUD_BOARD_ID": "pty-parent"}
+        hook_env.pop("CLUD_BOARD_PARENT", None)
+
+        # Parent is active in repo; register a real Explore subagent via SubagentStart.
+        _run_hook(
+            clud_binary,
+            "UserPromptSubmit",
+            {"cwd": str(repo), "prompt": "delegate"},
+            hook_env,
+        )
+        assert _wait_card_state(bridge, "pty-parent", "active", timeout=5.0)["state"] == "active"
+        _run_hook(
+            clud_binary,
+            "SubagentStart",
+            {"agent_id": "sub12345678", "agent_type": "Explore", "cwd": str(repo)},
+            hook_env,
+        )
+        sub_id = "pty-parent/explore-sub12345"
+        assert _wait_card_state(bridge, sub_id, "active", timeout=5.0)["state"] == "active"
+
+        # Subagent PostToolUse omitting agent_type must NOT create a ghost agent-* card.
+        _run_hook(
+            clud_binary,
+            "PostToolUse",
+            {"agent_id": "sub12345678", "tool_name": "Bash", "cwd": str(repo)},
+            hook_env,
+        )
+        all_ids = [a["id"] for a in json.loads(asyncio.run(bridge.board_agents()))["agents"]]
+        assert "pty-parent/agent-sub12345" not in all_ids
+
+        # Subagent CwdChanged into parent's worktree excludes its own parent from warning.
+        r_sub_cwd = _run_hook(
+            clud_binary,
+            "CwdChanged",
+            {"agent_id": "sub12345678", "agent_type": "Explore", "cwd": str(repo)},
+            hook_env,
+        )
+        assert "pty-parent" not in r_sub_cwd.stderr
+
+        # Subagent Stop omitting agent_type releases the real subagent via suffix
+        # fallback while leaving parent active.
+        _run_hook(clud_binary, "Stop", {"agent_id": "sub12345678"}, hook_env)
+        assert _wait_card_state(bridge, sub_id, "idle", timeout=5.0)["state"] == "idle"
+        assert _find_card(bridge, "pty-parent")["state"] == "active"
