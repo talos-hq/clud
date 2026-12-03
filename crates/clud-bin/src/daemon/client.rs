@@ -271,9 +271,9 @@ pub fn ensure_daemon(state_dir: &Path) -> io::Result<()> {
 /// How long a launch waits for a freshly spawned daemon to publish itself.
 /// A healthy daemon answers in milliseconds; this bound only matters when the
 /// spawn is slow. The first exec of a new binary on macOS goes through
-/// Gatekeeper/XProtect assessment, which made 5 s too short on a slow hosted
-/// runner and would fail a slow machine's first launch after an upgrade (#1730).
-const DAEMON_STARTUP_WAIT: Duration = Duration::from_secs(20);
+/// Gatekeeper/XProtect assessment (#1730), and heavily loaded 4-vCPU CI
+/// runners running parallel integration tests can also push startup past 20 s.
+const DAEMON_STARTUP_WAIT: Duration = Duration::from_secs(30);
 
 fn spawn_and_await_daemon(state_dir: &Path) -> io::Result<()> {
     spawn_detached_daemon(state_dir)?;

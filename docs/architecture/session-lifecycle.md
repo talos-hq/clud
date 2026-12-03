@@ -438,6 +438,33 @@ and on panics, because the workspace unwinds. A forced kill (`kill -9`,
   `\x1b[13;1:3~` fires exactly one event. CSI parameter overrun is bounded
   by `MAX_CSI_LEN = 64` (`session.rs:127`).
 
+## CPU scheduling policy
+
+`clud` itself does not call `sched_setscheduler` or `setpriority` (every
+`running_process::ProcessConfig` passes `nice: None`) and does not try to raise
+its own or its children's priority. Instead, agent sessions and any daemons they
+launch inherit whatever scheduling class and nice value the host environment
+applies ([DD-242](../DESIGN_DECISIONS.md#dd-242-agent-sessions-and-spawned-daemons-inherit-host-background-scheduling-rather-than-overriding-it)).
+
+- **Why sessions run at background priority on oversubscribed hosts (#2902).**
+  On developer workstations where many agent sessions and compilers run
+  concurrently, running agent subtrees and the daemons they auto-start under
+  `SCHED_IDLE` (or `SCHED_BATCH` + `nice 19`) via host policy (for example, a
+  workstation systemd priority guard or cgroup `cpu.idle`) is intentional so
+  interactive desktop UI stays responsive ahead of agent and build load.
+- **Inheritance by shared daemons.** Because `clud` does not reset scheduling
+  attributes on spawn, long-lived daemons auto-started from an agent session
+  (`soldr-broker`, `soldr-daemon`, `zccache-daemon`, `bosn`, etc.) inherit the
+  launching session's scheduling policy and nice value even after re-parenting
+  to `systemd --user`, unless the host policy explicitly re-classifies or
+  exempts them.
+- **Changing or leaving the policy.** On Linux, an unprivileged process can
+  leave `SCHED_IDLE` for `SCHED_OTHER` (`chrt -o -p 0 <pid>`, or `-a` for all
+  threads) when `RLIMIT_NICE` permits it (or via a privileged host service); a
+  host-level priority guard that periodically re-sweeps sessions or build tools
+  must be configured on the host if a service needs to remain outside that
+  class.
+
 ## See also
 
 - [`../../crates/clud-bin/src/dnd/README.md`](../../crates/clud-bin/src/dnd/README.md)

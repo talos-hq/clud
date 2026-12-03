@@ -59,7 +59,7 @@ fn daemon_stub() -> PathBuf {
 }
 
 fn wait_for_pid_file(path: &Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(pid) = text.trim().parse::<u32>() {
@@ -137,7 +137,7 @@ pub(super) fn sweep_until_selected(
     pid: u32,
     mut sweep: impl FnMut() -> orphan_reaper::ReapOutcome,
 ) -> orphan_reaper::ReapOutcome {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut outcome = sweep();
     while !outcome.candidate_pids.contains(&pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
@@ -160,9 +160,7 @@ pub(super) fn sweep_until_selected(
 /// survival-only test while the protection did not exist.
 #[test]
 fn a_tagged_undeclared_listening_daemon_survives_the_orphan_sweep() {
-    let _guard = super::REAPER_TEST_LOCK
-        .lock()
-        .expect("reaper test lock poisoned");
+    let _guard = super::lock_reaper_tests();
     let temp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
     let originator = a_dead_originator_pid();
     let stub = start_tagged_stub(temp.path(), "sweep", "spawn-detached", originator);
@@ -208,9 +206,7 @@ fn a_tagged_undeclared_listening_daemon_survives_the_orphan_sweep() {
 /// separately unprotected.
 #[test]
 fn a_tagged_undeclared_listening_daemon_survives_the_on_exit_scan() {
-    let _guard = super::REAPER_TEST_LOCK
-        .lock()
-        .expect("reaper test lock poisoned");
+    let _guard = super::lock_reaper_tests();
     let temp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
     // This test process stands in for the exiting clud, so the tag points at
     // it and only this test's own stubs can be selected.
@@ -241,9 +237,7 @@ fn a_tagged_undeclared_listening_daemon_survives_the_on_exit_scan() {
 /// reaped by the same sweep.
 #[test]
 fn a_leaked_orphan_with_no_daemon_signal_is_still_reaped() {
-    let _guard = super::REAPER_TEST_LOCK
-        .lock()
-        .expect("reaper test lock poisoned");
+    let _guard = super::lock_reaper_tests();
     let originator = a_dead_originator_pid();
     // An ordinary long-running client: declares nothing, detaches from nothing,
     // listens on nothing.
@@ -289,7 +283,7 @@ fn a_leaked_orphan_with_no_daemon_signal_is_still_reaped() {
     // here until the deadline and report a reaper failure that did not happen.
     // The two survival tests above look up the PID instead because their stub
     // is a *grand*child whose launcher has exited, so init reaps it for us.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match leaked.try_wait() {
             Ok(Some(_)) => break,

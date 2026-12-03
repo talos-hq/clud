@@ -2216,3 +2216,41 @@ fn near_miss_for_visible_alias_suggests_agy() {
         "expected '--agy' suggestion, got: {error}"
     );
 }
+
+#[test]
+fn harness_antigravity_aliases_and_setup_provider_parse() {
+    for raw in ["antigravity", "agy"] {
+        let args = Args::parse_from_raw(
+            ["clud", "--harness", raw, "--dry-run"]
+                .map(String::from)
+                .to_vec(),
+        );
+        assert!(args.targets_antigravity());
+        assert_eq!(args.harness, Some(HarnessSelection::Antigravity));
+        assert!(args.dry_run);
+
+        let setup = Args::parse_from_raw(
+            ["clud", "setup", "--provider", raw, "--dry-run"]
+                .map(String::from)
+                .to_vec(),
+        );
+        match setup.command {
+            Some(Command::Setup(opts)) => {
+                assert_eq!(
+                    opts.provider,
+                    Some(crate::self_install::setup::SetupTarget::Antigravity)
+                );
+                assert!(opts.dry_run);
+            }
+            _ => panic!("expected Setup command for {raw}"),
+        }
+    }
+
+    let combined = Args::parse_from_raw(
+        ["clud", "--antigravity", "--harness", "agy"]
+            .map(String::from)
+            .to_vec(),
+    );
+    assert!(combined.antigravity);
+    assert_eq!(combined.harness, Some(HarnessSelection::Antigravity));
+}

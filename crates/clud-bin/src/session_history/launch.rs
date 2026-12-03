@@ -59,15 +59,26 @@ pub fn applies(args: &Args, default_harness: Option<HarnessSelection>) -> bool {
         return false;
     }
     let explicit_other_harness = args.codex
+        || args.antigravity
         || matches!(
             args.harness,
-            Some(HarnessSelection::Codex | HarnessSelection::DeepSeek | HarnessSelection::OpenCode)
+            Some(
+                HarnessSelection::Codex
+                    | HarnessSelection::DeepSeek
+                    | HarnessSelection::OpenCode
+                    | HarnessSelection::Antigravity
+            )
         );
     let saved_other_harness = args.harness.is_none()
         && !args.claude
         && matches!(
             default_harness,
-            Some(HarnessSelection::Codex | HarnessSelection::DeepSeek | HarnessSelection::OpenCode)
+            Some(
+                HarnessSelection::Codex
+                    | HarnessSelection::DeepSeek
+                    | HarnessSelection::OpenCode
+                    | HarnessSelection::Antigravity
+            )
         );
     !explicit_other_harness && !saved_other_harness
 }

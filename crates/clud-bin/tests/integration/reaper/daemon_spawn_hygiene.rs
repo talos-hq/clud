@@ -42,7 +42,7 @@ pub(crate) fn daemon_command(state_dir: &Path, verb: &str) -> Command {
         .args(["daemon", verb])
         .env("CLUD_DAEMON_STATE_DIR", state_dir)
         .env("CLUD_DAEMON_TEST_MODE", "1")
-        .env("CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS", "20")
+        .env("CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS", "60")
         .env("CLUD_DAEMON_TEST_MAX_LIFETIME_SECS", "120")
         .env_remove("CLUD_DAEMON_TEST_HOST_SCANS")
         .env_remove(running_process::ORIGINATOR_ENV_VAR)
@@ -64,7 +64,7 @@ pub(crate) fn assert_success(output: &Output, what: &str) {
 
 pub(crate) fn read_daemon_pid(state_dir: &Path) -> u32 {
     let path = state_dir.join("daemon.json");
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -75,8 +75,12 @@ pub(crate) fn read_daemon_pid(state_dir: &Path) -> u32 {
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {}",
-            path.display()
+            "timed out waiting for {} (state_dir entries={:?})",
+            path.display(),
+            std::fs::read_dir(state_dir).ok().map(|rd| rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()),
         );
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -95,9 +99,7 @@ impl Drop for DaemonGuard {
 
 #[test]
 fn daemon_declares_itself_and_drops_the_launchers_originator_tag() {
-    let _serial = super::REAPER_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _serial = super::lock_reaper_tests();
     let scratch = kernal_api::platform::fs::TemporaryDirectory::new().expect("scratch dir");
     let state_dir = scratch.path().join("state");
 

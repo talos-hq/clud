@@ -312,7 +312,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `--resume-mode` | `auto|native|portable` | `auto` | How `-c`/`--last` resumes the selected session: `auto` (native when safe, portable recovery otherwise), `native` (Claude's own resume), or `portable` (a new session rebuilt from the transcript) |
 | `--claude` | switch |  | Use Claude as the backend (the default) Conflicts with `--codex`, `--deepseek`, `--kimi`, `--openrouter`. |
 | `--codex` | switch |  | Use Codex as the backend. Conflicts with `--claude`, `--deepseek`, `--kimi`, `--openrouter`. |
-| `--antigravity`, `--agy` | switch |  | Use Google's Antigravity CLI with native sign-in and direct agy options. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--harness`, `--unified`, `--mode`. |
+| `--antigravity`, `--agy` | switch |  | Use Google's Antigravity CLI with native sign-in and direct agy options. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--unified`, `--mode`. |
 | `--deepseek` | switch |  | Use DeepSeek's Anthropic-compatible API through the Claude harness. Conflicts with `--claude`, `--codex`, `--kimi`, `--openrouter`. |
 | `--kimi` | switch |  | Use Kimi's Anthropic-compatible API through the Claude harness. Conflicts with `--claude`, `--codex`, `--deepseek`, `--openrouter`, `--provider`, `--unified`, `--mode`. |
 | `--openrouter` | switch |  | Use OpenRouter's Anthropic-compatible API through the Claude harness. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--provider`, `--unified`, `--mode`. |
@@ -321,7 +321,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `--mode` | `unified` |  | Generic spelling for the launch routing mode. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--unified`. |
 | `--failover` | `<ROUTES>` |  | Ordered fallback routes for `--unified`, tried when the active route is exhausted, drained, or rejects its credential. Comma-separated, in descent order, e.g. `--failover claude-opus-4-1,codex-terra` |
 | `--failover-allow-metered` | switch |  | Allow descending onto a rung billed per token. Without it, metered rungs are listed but never taken, so automatic recovery cannot become an automatic charge. |
-| `--harness` | `default|claude|codex|deepseek|opencode` |  | Select the agent harness independently from the model provider. |
+| `--harness` | `default|claude|codex|deepseek|opencode|antigravity` |  | Select the agent harness independently from the model provider. |
 | `--subprocess` | switch |  | Force subprocess launch mode. Conflicts with `--pty`. |
 | `--pty` | switch |  | Force PTY launch mode. Conflicts with `--subprocess`. |
 | `--graphics` | `auto|off|sixel` | `auto` | Control terminal graphics headers for PTY sessions. |
@@ -713,7 +713,7 @@ clud setup [OPTIONS] [PRODUCT]
 |---|---|---|---|
 | `--dry-run` | switch |  | Print every step and what is already in place; change nothing. |
 | `-y`, `--yes` | switch |  | Run without prompts (required without a terminal). Keeps the saved provider, or Claude, unless --provider is given. |
-| `--provider` | `<PROVIDER>` |  | Provider to configure instead of asking. |
+| `--provider` | `<PROVIDER>` |  | Provider or standalone harness to configure instead of asking. |
 | `--write-profile` | switch |  | Also activate clud in new shells: runs the installer for this version, which owns every shell-profile and PATH edit. |
 | `--import-hermes` | switch |  | Import the OpenRouter settings and key found in Hermes' config. Required for an import under --yes. OpenRouter is pay-per-token and needs no metered overrides (DD-209) |
 | `--check` | switch |  | Change nothing; exit 0 when a provider is set up, 3 when `clud setup` still needs to run (no provider saved, or OpenRouter with no key). The installer uses it to offer setup right after install. Conflicts with `--dry-run`, `-y`, `--yes`, `--provider`, `--write-profile`, `--import-hermes`. |
@@ -2132,7 +2132,7 @@ clud session new [OPTIONS]
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
-| `--backend` | `<BACKEND>` | `claude` | Harness backend: `claude` or `codex` |
+| `--backend` | `<BACKEND>` | `claude` | Harness backend: `claude`, `codex`, or `antigravity` |
 | `--cwd` | `<CWD>` |  | Working directory; defaults to the current directory. |
 | `--name` | `<NAME>` |  | Display name. |
 | `--model` | `<MODEL>` |  | Model to pin. |

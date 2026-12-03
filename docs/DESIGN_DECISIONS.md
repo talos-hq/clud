@@ -9072,3 +9072,32 @@ in both modes of the existing `gh` alias. The hook refuses explicit raw
 GitHub CLI admin merges in agent shell commands so they go through the
 gate. Using the verified head SHA as GitHub's merge precondition closes
 the race between the read and the merge.
+
+## DD-242: agent sessions and spawned daemons inherit host background scheduling rather than overriding it
+
+**Status:** Accepted (#2902).
+
+**Context:** On oversubscribed workstations, host-level scheduling policy (such
+as a NixOS priority guard placing agent subtrees and build daemons under
+`SCHED_IDLE` or `SCHED_BATCH` + `nice 19`) causes `clud`, backend agent workers
+(`claude`, `codex`), and daemons auto-started from inside an agent session
+(`soldr-broker`, `soldr-daemon`, `zccache-daemon`, `bosn`) to run at idle/batch
+priority. Issue #2902 asked whether `clud` was setting `SCHED_IDLE` itself and
+whether shared daemons should be kept out of that class.
+
+**Decision:** Running agent sessions and the daemons they start at background
+priority (`SCHED_IDLE` / host-configured batch priority) is intentional so the
+desktop UI keeps priority on an oversubscribed host. `clud` does not call
+`sched_setscheduler` or `setpriority` itself (`ProcessConfig::nice` stays
+`None`) and does not attempt to promote itself or spawned daemons back to
+`SCHED_OTHER`. Policy ownership stays with the host scheduler configuration,
+documented in [session-lifecycle.md](architecture/session-lifecycle.md#cpu-scheduling-policy).
+
+**Trade-offs:**
+- Shared build daemons auto-started by an agent inherit the host's background
+  scheduling class unless the host policy starts them outside agent sessions or
+  explicitly classifies them (for example, `SCHED_BATCH` + `nice 19` instead of
+  `SCHED_IDLE` so stall watchdogs still observe CPU progress under load).
+- Operators who want to move a specific process back to `SCHED_OTHER` on Linux
+  can do so with `chrt -o -p 0 <pid>` when `RLIMIT_NICE` permits it, or adjust
+  the host priority service's rules directly.

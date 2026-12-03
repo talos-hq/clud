@@ -18,14 +18,15 @@ const MAX_SEQUENCE: usize = 4096;
 
 /// DEC private modes that make the terminal report input: X10/normal/
 /// highlight/button/any-event mouse, focus events, UTF-8/SGR/urxvt/SGR-pixel
-/// mouse encodings, and bracketed paste.
+/// mouse encodings, bracketed paste, and Windows Terminal Win32 input mode
+/// (9001, emitted by Windows ConPTY).
 const INPUT_MODES: &[u32] = &[
-    9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004,
+    9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 9001,
 ];
 
 /// Turns every [`INPUT_MODES`] mode off, for a terminal the filter did not
 /// always guard (an older client, or a session that ended mid-sequence).
-pub(super) const RESET_INPUT_MODES: &[u8] = b"\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l";
+pub(super) const RESET_INPUT_MODES: &[u8] = b"\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?9001l";
 
 #[derive(Debug, Default)]
 pub(super) struct MirrorFilter {
@@ -232,7 +233,10 @@ mod tests {
     #[test]
     fn input_reporting_modes_are_removed_and_display_modes_kept() {
         assert_eq!(shown(&[b"\x1b[?1000;1006h"]), b"");
-        assert_eq!(shown(&[b"\x1b[?1003h\x1b[?1004h\x1b[?2004h"]), b"");
+        assert_eq!(
+            shown(&[b"\x1b[?1003h\x1b[?1004h\x1b[?2004h\x1b[?9001h"]),
+            b""
+        );
         assert_eq!(shown(&[b"\x1b[?1049;1006;25h"]), b"\x1b[?1049;25h");
         assert_eq!(shown(&[b"\x1b[?1000l\x1b[?25h"]), b"\x1b[?25h");
         assert_eq!(shown(&[b"\x1b[>4;1m\x1b[1m"]), b"\x1b[1m");

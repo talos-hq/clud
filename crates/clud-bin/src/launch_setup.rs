@@ -122,13 +122,15 @@ impl Selector for ScopeSelector {
 pub fn should_prompt_for_scope(args: &Args, interactive_terminal: bool) -> bool {
     interactive_terminal
         && !crate::remote_connect::proxy::active()
-        && (args.explicit_model_provider().is_some() || args.harness.is_some())
+        && (args.explicit_model_provider().is_some() || args.harness.is_some() || args.antigravity)
         && !args.dry_run
         && args.prompt.is_none()
         && args.message.is_none()
         && !args.continue_session
         && args.resume.is_none()
         && args.command.is_none()
+        && !(args.targets_antigravity()
+            && crate::antigravity_cli::skips_launch_setup(&args.passthrough))
 }
 
 pub fn scope_for_non_prompting_launch(
@@ -162,7 +164,7 @@ pub fn scope_for_launch_selection(
 ) -> Option<LaunchSetupScope> {
     let explicit_provider_changed = args.explicit_model_provider().is_some()
         && configured_default_provider.is_some_and(|provider| provider != selected_provider);
-    let explicit_harness_changed = args.harness.is_some()
+    let explicit_harness_changed = (args.harness.is_some() || args.antigravity)
         && configured_default_harness.unwrap_or_default() != selected_harness;
     if should_prompt_for_scope(args, interactive_terminal)
         && (explicit_provider_changed || explicit_harness_changed)
@@ -174,7 +176,7 @@ pub fn scope_for_launch_selection(
 
 pub fn should_persist_prompted_default_backend(args: &Args, scope: LaunchSetupScope) -> bool {
     !args.dry_run
-        && (args.explicit_model_provider().is_some() || args.harness.is_some())
+        && (args.explicit_model_provider().is_some() || args.harness.is_some() || args.antigravity)
         && matches!(scope, LaunchSetupScope::Global)
 }
 
@@ -754,5 +756,60 @@ mod tests {
         assert!(!home.path().join(".clud").exists());
         let hooks = fs::read_to_string(home.path().join(".codex/hooks.json")).unwrap();
         assert!(hooks.contains(r#""timeout":5"#), "{hooks}");
+    }
+
+    #[test]
+    fn antigravity_interactive_launch_prompts_for_scope_and_skips_native_subcommands() {
+        for argv in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--agy"][..],
+            &["clud", "--harness", "antigravity"][..],
+            &["clud", "--harness", "agy"][..],
+        ] {
+            let args = parse(argv);
+            assert!(should_prompt_for_scope(&args, true), "{argv:?}");
+            assert!(!should_prompt_for_scope(&args, false), "{argv:?}");
+            assert!(
+                should_persist_prompted_default_backend(&args, LaunchSetupScope::Global),
+                "{argv:?}"
+            );
+            assert_eq!(
+                scope_for_launch_selection(
+                    &args,
+                    true,
+                    Some(LaunchSetupScope::Global),
+                    None,
+                    ModelProvider::Claude,
+                    Some(HarnessSelection::Default),
+                    HarnessSelection::Antigravity,
+                ),
+                None,
+                "{argv:?}"
+            );
+            assert_eq!(
+                scope_for_launch_selection(
+                    &args,
+                    true,
+                    Some(LaunchSetupScope::Global),
+                    None,
+                    ModelProvider::Claude,
+                    Some(HarnessSelection::Antigravity),
+                    HarnessSelection::Antigravity,
+                ),
+                Some(LaunchSetupScope::Global),
+                "{argv:?}"
+            );
+        }
+
+        for argv in [
+            &["clud", "--antigravity", "doctor"][..],
+            &["clud", "--antigravity", "install"][..],
+            &["clud", "--antigravity", "--help"][..],
+            &["clud", "--antigravity", "--dry-run"][..],
+            &["clud", "--antigravity", "-p", "hello"][..],
+            &["clud", "--harness", "agy", "acp"][..],
+        ] {
+            assert!(!should_prompt_for_scope(&parse(argv), true), "{argv:?}");
+        }
     }
 }

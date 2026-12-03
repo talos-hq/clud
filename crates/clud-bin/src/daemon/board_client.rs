@@ -294,7 +294,7 @@ pub fn start_foreground_board_presence_for(
     })
 }
 
-fn emit_conflict_notice(response: &Value, parent: Option<&str>) {
+pub(crate) fn emit_conflict_notice(response: &Value, parent: Option<&str>) {
     let Some(conflicts) = response.get("conflicts").and_then(Value::as_array) else {
         return;
     };

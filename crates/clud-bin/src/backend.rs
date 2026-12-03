@@ -113,6 +113,9 @@ pub enum HarnessSelection {
     DeepSeek,
     #[serde(rename = "opencode")]
     OpenCode,
+    #[serde(rename = "antigravity")]
+    #[value(alias = "agy")]
+    Antigravity,
 }
 
 impl HarnessSelection {
@@ -122,6 +125,7 @@ impl HarnessSelection {
             Backend::Codex => Self::Codex,
             Backend::DeepSeek => Self::DeepSeek,
             Backend::OpenCode => Self::OpenCode,
+            Backend::Antigravity => Self::Antigravity,
         }
     }
 
@@ -132,6 +136,7 @@ impl HarnessSelection {
             Self::Codex => "codex",
             Self::DeepSeek => "deepseek",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -142,6 +147,7 @@ impl HarnessSelection {
             "codex" => Some(Self::Codex),
             "deepseek" | "dsh" => Some(Self::DeepSeek),
             "opencode" => Some(Self::OpenCode),
+            "antigravity" | "agy" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -153,6 +159,7 @@ impl HarnessSelection {
             Self::Codex => Backend::Codex,
             Self::DeepSeek => Backend::DeepSeek,
             Self::OpenCode => Backend::OpenCode,
+            Self::Antigravity => Backend::Antigravity,
         }
     }
 }
@@ -213,6 +220,10 @@ pub enum LaunchTargetError {
     UnifiedViaCodexUnsupported,
     #[error("unsupported launch target: unified routing requires the Claude harness")]
     UnifiedViaDeepSeekUnsupported,
+    #[error("unsupported launch target: unified routing requires the Claude harness")]
+    UnifiedViaAntigravityUnsupported,
+    #[error("unsupported launch target: Antigravity uses its own Google sign-in and cannot run another model provider; pass `--harness default` to use the provider's native harness")]
+    ProviderViaAntigravityUnsupported,
 }
 
 /// A harness's argument surface for launch-scoped configuration (#977).
@@ -249,10 +260,17 @@ pub enum Backend {
     Codex,
     DeepSeek,
     OpenCode,
+    Antigravity,
 }
 
 impl Backend {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::DeepSeek, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::DeepSeek,
+        Self::OpenCode,
+        Self::Antigravity,
+    ];
 
     /// How clud hands this harness launch-scoped configuration (#977).
     /// Call sites ask this instead of matching on the harness.
@@ -260,7 +278,7 @@ impl Backend {
         match self {
             Backend::Claude => SettingsSurface::ClaudeSettingsArg,
             Backend::Codex => SettingsSurface::CodexConfigOverrides,
-            Backend::DeepSeek => SettingsSurface::ProfileOnly,
+            Backend::DeepSeek | Backend::Antigravity => SettingsSurface::ProfileOnly,
             Backend::OpenCode => SettingsSurface::InlineEnvironment,
         }
     }
@@ -272,6 +290,18 @@ impl Backend {
             Backend::Codex => "codex",
             Backend::DeepSeek => "dsh",
             Backend::OpenCode => "opencode",
+            Backend::Antigravity => "agy",
+        }
+    }
+
+    /// Canonical lowercase name serialized into settings files.
+    pub const fn settings_name(self) -> &'static str {
+        match self {
+            Backend::Claude => "claude",
+            Backend::Codex => "codex",
+            Backend::DeepSeek => "deepseek",
+            Backend::OpenCode => "opencode",
+            Backend::Antigravity => "antigravity",
         }
     }
 
@@ -284,6 +314,8 @@ impl Backend {
             Some(Backend::DeepSeek)
         } else if value.eq_ignore_ascii_case("opencode") {
             Some(Backend::OpenCode)
+        } else if value.eq_ignore_ascii_case("antigravity") || value.eq_ignore_ascii_case("agy") {
+            Some(Backend::Antigravity)
         } else {
             None
         }
@@ -294,7 +326,7 @@ impl Backend {
             Self::Claude => ModelProvider::Claude,
             Self::Codex => ModelProvider::Codex,
             Self::DeepSeek => ModelProvider::DeepSeek,
-            Self::OpenCode => ModelProvider::Claude,
+            Self::OpenCode | Self::Antigravity => ModelProvider::Claude,
         }
     }
 }
@@ -420,6 +452,9 @@ pub fn resolve_routed_launch_target(
         if requested_harness == HarnessSelection::OpenCode {
             return Err(LaunchTargetError::UnifiedViaOpenCodeUnsupported);
         }
+        if requested_harness == HarnessSelection::Antigravity {
+            return Err(LaunchTargetError::UnifiedViaAntigravityUnsupported);
+        }
         return Ok(ResolvedLaunchTarget {
             routing_mode,
             model_provider: cli_provider.unwrap_or(ModelProvider::Claude),
@@ -453,6 +488,9 @@ pub fn resolve_routed_launch_target(
         (HarnessSelection::Default, PreferenceSource::BuiltInDefault)
     };
     let effective_harness = requested_harness.resolve(model_provider);
+    if effective_harness == Backend::Antigravity && provider_source == PreferenceSource::Cli {
+        return Err(LaunchTargetError::ProviderViaAntigravityUnsupported);
+    }
     if effective_harness == Backend::OpenCode && model_provider == ModelProvider::Codex {
         return Err(LaunchTargetError::CodexViaOpenCodeUnsupported);
     }
@@ -503,6 +541,7 @@ pub fn saved_harness_override_notice(
         Backend::Codex => "Codex",
         Backend::DeepSeek => "DeepSeek",
         Backend::OpenCode => "OpenCode",
+        Backend::Antigravity => "Antigravity",
     };
     Some(format!(
         "\x1b[32m[clud] Harness override: {name} (global setting)\x1b[0m"
@@ -953,5 +992,98 @@ mod tests {
     fn test_executable_names() {
         assert_eq!(Backend::Claude.executable_name(), "claude");
         assert_eq!(Backend::Codex.executable_name(), "codex");
+        assert_eq!(Backend::Antigravity.executable_name(), "agy");
+    }
+
+    #[test]
+    fn antigravity_backend_and_harness_parse_aliases_case_insensitively() {
+        for raw in ["antigravity", "Antigravity", "ANTIGRAVITY", "agy", "AGY"] {
+            assert_eq!(
+                Backend::from_settings_str(raw),
+                Some(Backend::Antigravity),
+                "Backend::from_settings_str({raw:?})"
+            );
+            assert_eq!(
+                HarnessSelection::from_settings_str(raw),
+                Some(HarnessSelection::Antigravity),
+                "HarnessSelection::from_settings_str({raw:?})"
+            );
+        }
+        assert_eq!(Backend::Antigravity.settings_name(), "antigravity");
+        assert_eq!(
+            Backend::Antigravity.settings_surface(),
+            SettingsSurface::ProfileOnly
+        );
+        assert!(!Backend::Antigravity.settings_surface().accepts_hooks());
+        assert_eq!(
+            HarnessSelection::for_backend(Backend::Antigravity),
+            HarnessSelection::Antigravity
+        );
+        assert_eq!(HarnessSelection::Antigravity.as_str(), "antigravity");
+        assert_eq!(
+            HarnessSelection::Antigravity.resolve(ModelProvider::Claude),
+            Backend::Antigravity
+        );
+    }
+
+    #[test]
+    fn antigravity_routing_allows_saved_provider_and_rejects_cli_provider_and_unified() {
+        let cli_harness = resolve_routed_launch_target(
+            RoutingMode::Direct,
+            None,
+            Some(HarnessSelection::Antigravity),
+            Some(ModelProvider::OpenRouter),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli_harness.effective_harness, Backend::Antigravity);
+        assert_eq!(cli_harness.harness_source, PreferenceSource::Cli);
+
+        let saved_harness = resolve_routed_launch_target(
+            RoutingMode::Direct,
+            None,
+            None,
+            Some(ModelProvider::Codex),
+            Some(HarnessSelection::Antigravity),
+        )
+        .unwrap();
+        assert_eq!(saved_harness.effective_harness, Backend::Antigravity);
+        assert_eq!(
+            saved_harness.harness_source,
+            PreferenceSource::GlobalSetting
+        );
+        let notice = saved_harness_override_notice(saved_harness, true, false).unwrap();
+        assert!(notice.contains("Harness override: Antigravity (global setting)"));
+
+        assert_eq!(
+            resolve_routed_launch_target(
+                RoutingMode::Direct,
+                Some(ModelProvider::Codex),
+                Some(HarnessSelection::Antigravity),
+                None,
+                None,
+            ),
+            Err(LaunchTargetError::ProviderViaAntigravityUnsupported)
+        );
+        assert_eq!(
+            resolve_routed_launch_target(
+                RoutingMode::Direct,
+                Some(ModelProvider::Claude),
+                None,
+                None,
+                Some(HarnessSelection::Antigravity),
+            ),
+            Err(LaunchTargetError::ProviderViaAntigravityUnsupported)
+        );
+        assert_eq!(
+            resolve_routed_launch_target(
+                RoutingMode::Unified,
+                None,
+                Some(HarnessSelection::Antigravity),
+                None,
+                None,
+            ),
+            Err(LaunchTargetError::UnifiedViaAntigravityUnsupported)
+        );
     }
 }

@@ -157,7 +157,7 @@ fn the_shell_sees_the_local_terminal_size_not_the_operators() {
     let first = read_until(&mut terminal, "SIZE_ONE");
     tx.send((33, 111)).unwrap();
     let resized = size.changed().expect("local resize applies");
-    terminal.resize_to(resized).unwrap();
+    assert!(terminal.resize_to(resized));
     let announced = terminal.size_event().unwrap();
     terminal.input(&size_query("SIZE_TWO")).unwrap();
     let second = read_until(&mut terminal, "SIZE_TWO");

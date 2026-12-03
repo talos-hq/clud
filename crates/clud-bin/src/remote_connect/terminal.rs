@@ -35,6 +35,10 @@ pub(super) struct Terminal {
     command: String,
     environment: Option<Vec<(String, String)>>,
     config: Option<kernal_api::platform::fs::TemporaryDirectory>,
+    /// Private directory holding a `clud` (`clud.exe`) alias when the running
+    /// binary was launched under a download alias (`clud-remote.exe`,
+    /// `clud-remote (1).exe`, `zach-help-me.exe`).
+    clud_bin: Option<kernal_api::platform::fs::TemporaryDirectory>,
     /// Start the shell under `clud-remote-shell` so sudo can be shared.
     leader_enabled: bool,
     /// The connected leader, until the sudo flow takes it.
@@ -94,7 +98,12 @@ fn input_pump(
             continue;
         }
         if process.write_impl(&bytes, false).is_err() {
-            if !process.wait_for_reader_closed_impl(Some(0.0)) {
+            let exited =
+                running_process::pty::poll_pty_process(&process.handles, &process.returncode)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if !exited && !process.wait_for_reader_closed_impl(Some(0.0)) {
                 failed.store(true, Ordering::Relaxed);
             }
             break;
@@ -195,10 +204,13 @@ fn output_pump(
     let failure = loop {
         match process.read_chunk_impl(Some(0.1)) {
             Ok(Some(mut bytes)) => {
-                if std::mem::take(&mut awaiting_startup_query) {
+                if awaiting_startup_query {
                     if let Some(rest) = without_startup_query(&bytes) {
+                        awaiting_startup_query = false;
                         bytes = rest;
                         let _ = process.write_impl(CONPTY_STARTUP_REPLY, false);
+                    } else if !bytes.starts_with(b"\x1b") {
+                        awaiting_startup_query = false;
                     }
                 }
                 if !forward(&process, &tx, &mut paste, bytes) {
@@ -271,19 +283,64 @@ fn shell_environment(
     environment
 }
 
-/// The directory of the running clud, the binary serving this session. A
-/// symlink (Homebrew's `bin/clud`) is followed to the real file, so the
-/// directory added holds clud rather than every tool beside the link.
-/// Windows keeps the module path as it is: resolving it can turn a mapped
-/// drive into a UNC path.
-fn running_clud_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = if crate::platform::host::WINDOWS {
-        exe
-    } else {
-        crate::path_norm::canonicalize_plain(&exe).unwrap_or(exe)
+/// True when `exe`'s file name is already `clud` (`clud.exe` on Windows).
+fn is_clud_binary_name(exe: &Path) -> bool {
+    let expected = crate::shim_registry::file_name("clud");
+    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
     };
-    exe.parent().map(Path::to_path_buf)
+    if crate::platform::host::WINDOWS {
+        name.eq_ignore_ascii_case(&expected)
+    } else {
+        name == expected
+    }
+}
+
+/// Directory containing a `clud` (`clud.exe`) executable for `exe`.
+///
+/// When `exe` is already named `clud` (`clud.exe` on Windows), returns its
+/// parent directory directly (following symlinks off Windows, as for
+/// Homebrew's `bin/clud`). When invoked through a download alias such as
+/// `clud-remote.exe`, `clud-remote (1).exe`, or `zach-help-me.exe`, its parent
+/// (often the user's Downloads folder) has no `clud.exe` and must not be
+/// prepended to `PATH`; stage a private session-owned directory with a
+/// `clud` (`clud.exe`) alias pointing to `exe` instead.
+fn clud_dir_for(
+    exe: &Path,
+    slot: &mut Option<kernal_api::platform::fs::TemporaryDirectory>,
+) -> Option<PathBuf> {
+    let resolved = if crate::platform::host::WINDOWS {
+        exe.to_path_buf()
+    } else {
+        crate::path_norm::canonicalize_plain(exe).unwrap_or_else(|_| exe.to_path_buf())
+    };
+    if is_clud_binary_name(&resolved) {
+        return resolved.parent().map(Path::to_path_buf);
+    }
+    if let Some(dir) = slot.as_ref() {
+        return Some(dir.path().to_path_buf());
+    }
+    let dir = kernal_api::platform::fs::TemporaryDirectory::in_directory(
+        &std::env::temp_dir(),
+        "clud-remote-bin-",
+    )
+    .ok()?;
+    let target = dir.path().join(crate::shim_registry::file_name("clud"));
+    if crate::alias_link::install_alias(&resolved, &target).is_err() {
+        return resolved.parent().map(Path::to_path_buf);
+    }
+    let path = dir.path().to_path_buf();
+    *slot = Some(dir);
+    Some(path)
+}
+
+/// The directory providing `clud` for the operator's shell, staging a private
+/// alias in `slot` when the running binary has a download-alias name.
+fn running_clud_dir(
+    slot: &mut Option<kernal_api::platform::fs::TemporaryDirectory>,
+) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    clud_dir_for(&exe, slot)
 }
 
 impl Terminal {
@@ -369,8 +426,8 @@ impl Terminal {
     fn spawn(&mut self, (rows, cols): (u16, u16)) -> Result<Arc<NativePtyProcess>, String> {
         let mut argv = shell_arguments(self.environment.is_some());
         self.command = argv[0].clone();
-        let mut environment =
-            shell_environment(self.environment.clone(), running_clud_dir().as_deref());
+        let clud_dir = running_clud_dir(&mut self.clud_bin);
+        let mut environment = shell_environment(self.environment.clone(), clud_dir.as_deref());
         let listener = if self.leader_enabled {
             let listener = LeaderListener::bind()
                 .map_err(|e| format!("cannot prepare the remote shell leader: {e}"))?;
@@ -426,18 +483,24 @@ impl Terminal {
             .map_or(Delivery::Queued, |queue| queue.push(data)))
     }
 
-    pub fn resize(&mut self, event: &Value) -> Result<(), String> {
+    pub fn resize(&mut self, event: &Value) -> bool {
         self.resize_to(dimensions(event))
     }
 
     /// Resize the open terminal to `(rows, cols)`, within the protocol's bounds.
-    pub fn resize_to(&mut self, (rows, cols): (u16, u16)) -> Result<(), String> {
+    /// Returns `true` when the PTY resized and `self.size` updated; a transient
+    /// OS resize error (such as Windows ConPTY during shell exit or window
+    /// minimization) is ignored rather than tearing down the remote session.
+    pub fn resize_to(&mut self, (rows, cols): (u16, u16)) -> bool {
         let size = dimensions(&json!({"rows":rows, "cols":cols}));
-        if let Some(process) = &self.process {
-            crate::session::resize_pty(process, size.0, size.1).map_err(|e| e.to_string())?;
-            self.size = size;
+        let Some(process) = &self.process else {
+            return false;
+        };
+        if crate::session::resize_pty(process, size.0, size.1).is_err() {
+            return false;
         }
-        Ok(())
+        self.size = size;
+        true
     }
 
     /// `(rows, cols)` of the open terminal.
@@ -457,7 +520,13 @@ impl Terminal {
             return Ok(None);
         }
         if self.failed.load(Ordering::Relaxed) {
-            return Err("remote terminal pump failed".into());
+            // End only the failed PTY so the operator can reopen a shell
+            // without crashing the client or dropping the session socket.
+            if let Some(exit) = self.close_event() {
+                return Ok(Some(Message::Text(exit.to_string().into())));
+            }
+            self.stop();
+            return Ok(None);
         }
         let message = self.output.as_ref().and_then(|rx| rx.try_recv().ok());
         if matches!(message, Some(Message::Text(_))) {
@@ -804,14 +873,68 @@ mod tests {
 
     #[test]
     fn the_running_clud_directory_holds_the_running_binary() {
-        let dir = running_clud_dir().unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap();
-        assert!(dir.join(name).is_file(), "{}", dir.display());
+        let mut slot = None;
+        let dir = running_clud_dir(&mut slot).unwrap();
+        let clud_name = crate::shim_registry::file_name("clud");
+        assert!(dir.join(&clud_name).is_file(), "{}", dir.display());
+    }
+
+    #[test]
+    fn download_alias_stages_private_clud_dir_instead_of_downloads() {
+        let downloads = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        for name in ["clud-remote", "clud-remote (1)", "zach-help-me"] {
+            let alias = downloads.path().join(format!("{name}{suffix}"));
+            std::fs::write(&alias, b"fake clud binary").unwrap();
+            let mut slot = None;
+            let dir = clud_dir_for(&alias, &mut slot).unwrap();
+            assert_ne!(dir, downloads.path(), "must not expose Downloads on PATH");
+            assert!(slot.is_some());
+            let staged = dir.join(crate::shim_registry::file_name("clud"));
+            assert!(
+                staged.is_file(),
+                "missing staged clud at {}",
+                staged.display()
+            );
+            assert_eq!(std::fs::read(&staged).unwrap(), b"fake clud binary");
+            // Calling again reuses the existing staged directory.
+            let dir2 = clud_dir_for(&alias, &mut slot).unwrap();
+            assert_eq!(dir2, dir);
+        }
+
+        // A binary already named `clud` (`clud.exe`) uses its own directory directly.
+        let normal = downloads
+            .path()
+            .join(crate::shim_registry::file_name("clud"));
+        std::fs::write(&normal, b"normal clud").unwrap();
+        let mut slot = None;
+        let dir = clud_dir_for(&normal, &mut slot).unwrap();
+        assert_eq!(
+            crate::path_norm::canonicalize_plain(&dir).unwrap_or(dir),
+            crate::path_norm::canonicalize_plain(downloads.path())
+                .unwrap_or_else(|_| downloads.path().to_path_buf())
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_failed_pty_pump_emits_pty_exit_instead_of_terminating_the_session() {
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let mut terminal = proxied_terminal("pump-fail-test", &config);
+        terminal.failed.store(true, Ordering::Relaxed);
+        let msg = terminal.output().expect("must not fail the whole session");
+        let Some(Message::Text(text)) = msg else {
+            panic!("expected pty_exit text frame, got {msg:?}");
+        };
+        let event: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["type"], "pty_exit");
+        assert_eq!(event["pty_id"], "pump-fail-test");
+        assert!(terminal.id().is_none(), "terminal stopped cleanly");
     }
 
     /// The operator's shell finds the binary serving the session first on
-    /// PATH: connect.ps1/connect.sh run a copy that is on no PATH.
+    /// PATH: connect.ps1/connect.sh run a copy that is on no PATH, and
+    /// download aliases (`clud-remote`) stage a private `clud` alias.
     #[test]
     fn the_operator_shell_has_the_running_clud_first_on_path() {
         if crate::platform::host::WINDOWS {
@@ -824,10 +947,20 @@ mod tests {
             .unwrap();
         // Not in the echoed command, so only the shell's output matches.
         let output = read_until(&mut terminal, "]END");
-        terminal.stop();
+        let first_dir = output
+            .rsplit_once("FIRST[")
+            .and_then(|(_, rest)| rest.split_once("]END"))
+            .map(|(dir, _)| PathBuf::from(dir))
+            .unwrap_or_else(|| panic!("missing FIRST[...]END marker: {output}"));
+        let clud_path = first_dir.join(crate::shim_registry::file_name("clud"));
         let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        let expected = format!("FIRST[{}]END", exe.parent().unwrap().display());
-        assert!(output.contains(&expected), "want {expected}: {output}");
+        assert!(
+            crate::alias_link::is_fresh(&exe, &clud_path),
+            "first PATH dir {} does not provide running binary via {}",
+            first_dir.display(),
+            clud_path.display()
+        );
+        terminal.stop();
     }
 
     #[test]

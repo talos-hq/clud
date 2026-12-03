@@ -30,6 +30,7 @@ const CODEX_TRUSTED_INSTALLER_SHA256: &str =
 const CODEX_WINDOWS_POWERSHELL_INSTALL_COMMAND: &str =
     "irm https://chatgpt.com/codex/install.ps1 | iex";
 const DEEPSEEK_PROMPT: &str = "DeepSeek Harness is not installed.";
+const ANTIGRAVITY_INSTALL_COMMAND: &str = "clud --antigravity install";
 
 const MIN_UNIFIED_CLAUDE_CODE_VERSION: ClaudeCodeVersion = ClaudeCodeVersion {
     major: 2,
@@ -90,6 +91,8 @@ pub enum InstallerPlan {
     },
     /// clud's private npm prefix for DeepSeek Harness (#1829).
     ManagedDsh,
+    /// Google's pinned SHA-256 verified Antigravity CLI installer.
+    TrustedAntigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +104,7 @@ pub enum InstallLocation {
         executable: &'static str,
     },
     LocalAppDataCodexBin,
+    LocalAppDataAgyBin,
     /// The versioned clud-managed dsh prefix (#1829).
     ManagedDsh {
         windows: bool,
@@ -125,6 +129,10 @@ impl InstallLocation {
                     .join("bin")
                     .join("codex.exe")
             }),
+            Self::LocalAppDataAgyBin => env
+                .local_app_data
+                .as_ref()
+                .map(|root| root.join("agy").join("bin").join("agy.exe")),
             Self::ManagedDsh { windows } => crate::home::resolve(
                 *windows,
                 env.user_profile.clone().map(Into::into),
@@ -242,6 +250,7 @@ impl BackendInstallSpec {
                 fallback_location: InstallLocation::LocalAppDataCodexBin,
             },
             (Backend::OpenCode, platform) => Self::for_opencode(platform),
+            (Backend::Antigravity, platform) => Self::for_antigravity(platform),
             (Backend::DeepSeek, platform) => Self {
                 backend,
                 platform,
@@ -280,6 +289,26 @@ impl BackendInstallSpec {
             fallback_location: InstallLocation::HomeLocalBin {
                 executable: "opencode",
             },
+        }
+    }
+
+    fn for_antigravity(platform: InstallPlatform) -> Self {
+        let fallback_location = if platform == InstallPlatform::Windows {
+            InstallLocation::LocalAppDataAgyBin
+        } else {
+            InstallLocation::HomeLocalBin { executable: "agy" }
+        };
+        Self {
+            backend: Backend::Antigravity,
+            platform,
+            product_name: "Antigravity CLI",
+            vendor_name: "Google",
+            installer_kind: "native",
+            prompt_text:
+                "Antigravity CLI (agy) is not installed. Install Google's Antigravity CLI now?",
+            manual_install_command: ANTIGRAVITY_INSTALL_COMMAND,
+            installer: InstallerPlan::TrustedAntigravity,
+            fallback_location,
         }
     }
 
@@ -726,6 +755,7 @@ fn run_backend_installer(spec: &BackendInstallSpec) -> Result<(), String> {
             let home = crate::dsh_harness::managed_home().ok_or("home directory unavailable")?;
             crate::dsh_harness::install(&home).map(|_| ())
         }
+        InstallerPlan::TrustedAntigravity => crate::antigravity_cli::install_cli().map(|_| ()),
     }
 }
 
@@ -2072,5 +2102,52 @@ mod tests {
             text.contains(&absent.display().to_string()),
             "diagnostic must name the fallback path checked, got: {text:?}"
         );
+    }
+
+    #[test]
+    fn antigravity_install_spec_resolves_native_locations_and_discovers_binary() {
+        let unix = BackendInstallSpec::for_backend(Backend::Antigravity, InstallPlatform::Linux);
+        assert_eq!(unix.product_name, "Antigravity CLI");
+        assert_eq!(unix.installer, InstallerPlan::TrustedAntigravity);
+        assert_eq!(
+            unix.fallback_location.resolve(&InstallPathEnv {
+                home: Some(PathBuf::from("/home/tester")),
+                ..Default::default()
+            }),
+            Some(PathBuf::from("/home/tester/.local/bin/agy"))
+        );
+
+        let win = BackendInstallSpec::for_backend(Backend::Antigravity, InstallPlatform::Windows);
+        assert_eq!(win.installer, InstallerPlan::TrustedAntigravity);
+        assert_eq!(
+            win.fallback_location.resolve(&InstallPathEnv {
+                local_app_data: Some(PathBuf::from("C:/Users/tester/AppData/Local")),
+                ..Default::default()
+            }),
+            Some(PathBuf::from(
+                "C:/Users/tester/AppData/Local/agy/bin/agy.exe"
+            ))
+        );
+
+        let temp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
+        let native = temp.path().join("agy");
+        std::fs::write(&native, b"mock agy").expect("write mock agy");
+        let mut host = MockHost {
+            find_results: VecDeque::from([None]),
+            native_path: Some(native.clone()),
+            ..Default::default()
+        };
+        let (path, _) = resolve_with(Backend::Antigravity, false, true, "", &mut host).unwrap();
+        assert_eq!(path, native.to_string_lossy());
+        assert!(host.installer_runs.is_empty());
+
+        let mut install_host = MockHost {
+            find_results: VecDeque::from([None, Some(PathBuf::from("/usr/local/bin/agy"))]),
+            ..Default::default()
+        };
+        let (installed, _) =
+            resolve_with(Backend::Antigravity, false, true, "y\n", &mut install_host).unwrap();
+        assert_eq!(installed, "/usr/local/bin/agy");
+        assert_eq!(install_host.installer_runs, vec![Backend::Antigravity]);
     }
 }

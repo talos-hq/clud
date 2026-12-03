@@ -82,7 +82,7 @@ pub struct Args {
     pub codex: bool,
 
     /// Use Google's Antigravity CLI with native sign-in and direct agy options.
-    #[arg(long, visible_alias = "agy", conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "harness", "unified", "mode"])]
+    #[arg(long, visible_alias = "agy", conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "unified", "mode"])]
     pub antigravity: bool,
 
     /// Use DeepSeek's Anthropic-compatible API through the Claude harness.
@@ -640,6 +640,12 @@ impl Args {
         }
     }
 
+    /// True when the CLI explicitly selects Google's Antigravity harness
+    /// (via `--antigravity`, `--agy`, `--harness antigravity`, or `--harness agy`).
+    pub fn targets_antigravity(&self) -> bool {
+        self.antigravity || self.harness == Some(HarnessSelection::Antigravity)
+    }
+
     pub fn routing_mode(&self) -> RoutingMode {
         if self.unified || self.mode.as_deref() == Some("unified") {
             RoutingMode::Unified
@@ -711,11 +717,11 @@ impl Args {
     }
 }
 
-/// `clud setup --provider`: only the providers setup offers.
-fn parse_setup_provider(value: &str) -> Result<crate::backend::ModelProvider, String> {
-    crate::backend::ModelProvider::from_settings_str(value)
-        .filter(|provider| crate::self_install::setup::OFFERED.contains(provider))
-        .ok_or_else(|| format!("expected one of claude, codex, openrouter (got {value})"))
+/// `clud setup --provider`: only the providers and standalone harnesses setup offers.
+fn parse_setup_provider(value: &str) -> Result<crate::self_install::setup::SetupTarget, String> {
+    crate::self_install::setup::SetupTarget::from_cli_str(value).ok_or_else(|| {
+        format!("expected one of claude, codex, openrouter, antigravity (got {value})")
+    })
 }
 
 /// `clud install <product>` (#2609): install another agent product and offer to
@@ -931,9 +937,9 @@ pub struct SetupArgs {
     /// saved provider, or Claude, unless --provider is given.
     #[arg(long = "yes", short = 'y')]
     pub yes: bool,
-    /// Provider to configure instead of asking.
+    /// Provider or standalone harness to configure instead of asking.
     #[arg(long, value_parser = parse_setup_provider)]
-    pub provider: Option<crate::backend::ModelProvider>,
+    pub provider: Option<crate::self_install::setup::SetupTarget>,
     /// Also activate clud in new shells: runs the installer for this
     /// version, which owns every shell-profile and PATH edit.
     #[arg(long = "write-profile")]
@@ -1401,7 +1407,7 @@ pub struct ExternTrustArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct SessionNewArgs {
-    /// Harness backend: `claude` or `codex`.
+    /// Harness backend: `claude`, `codex`, or `antigravity`.
     #[arg(long = "backend", default_value = "claude")]
     pub backend: String,
     /// Working directory; defaults to the current directory.
