@@ -65,7 +65,6 @@ LANE_ENV: tuple[tuple[str, str], ...] = ()
 _VERDICT_REPLAY = "inputs match a passing run"
 _DYLINT_ENV = (
     ("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),
-    ("SOLDR_DYLINT_TOOLCHAIN", DYLINT_TOOLCHAIN),
 )
 
 
@@ -287,7 +286,6 @@ REMOTE_SOLDR_LANES = frozenset({"rust"})
 _REMOTE_SOLDR_ENV = (
     ("SOLDR_REMOTE_BUILD", "1"),
     ("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),
-    ("SOLDR_DYLINT_TOOLCHAIN", DYLINT_TOOLCHAIN),
 )
 
 

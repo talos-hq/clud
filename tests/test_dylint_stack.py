@@ -47,7 +47,8 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
 
     assert "run: soldr lint --check --cross-dylint" in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
-    assert f"SOLDR_DYLINT_TOOLCHAIN: {DYLINT_NIGHTLY}" in lint_job
+    assert f"dylint-toolchain: {DYLINT_NIGHTLY}" in lint_job
+    assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert "dylint: true" in lint_job
     assert f"cargo-dylint-version: {DYLINT_VERSION}" in lint_job
     assert f"dylint-link-version: {DYLINT_VERSION}" in lint_job

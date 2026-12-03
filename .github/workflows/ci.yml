@@ -83,7 +83,14 @@ jobs:
   cancel-superseded:
     name: Cancel superseded queue runs
     if: ${{ !cancelled() && github.event_name == 'merge_group' }}
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && github.event_name != 'pull_request_target'
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == github.repository)
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -110,13 +117,20 @@ jobs:
   # ahead of them. PRs run the hosted checks without a local Bosn prerequisite.
   static:
     name: CI mode
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !inputs.candidate_sha
+          && !github.event.repository.fork
+          && github.event_name != 'pull_request_target'
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == github.repository)
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
       actions: read
       pull-requests: read
-      id-token: write
     outputs:
       mode: ${{ steps.mode.outputs.tier }}
       source_ref: ${{ steps.source.outputs.ref }}
@@ -130,7 +144,6 @@ jobs:
             && (github.event_name != 'pull_request'
                 || github.event.pull_request.head.repo.full_name == github.repository)
             && '["self-hosted","clud-linux-x64"]' || '' }}
-      lint_runs_on: ${{ steps.lint_pool.outputs.runs-on || '"ubuntu-24.04"' }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
@@ -144,7 +157,7 @@ jobs:
       # Client-optional lint attestation skip (forge-ci/ci.yml#621, #623, GATE-010):
       # same-repo PRs and single-PR tree-identical merge_group entries whose
       # `Ci-Attestation:` trailer proves `rust/all/lint` skip the single `lint` job.
-      # Unattested pushes cleanly run `lint` on Dell `pool-select` runners.
+      # Unattested pushes cleanly run `lint` on the Dell self-hosted runner pool.
       skip_lint: ${{ steps.gate.outputs.skip_lint }}
     steps:
       - name: Checkout source
@@ -257,19 +270,6 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
         run: python -m ci.ci_matrix
-      # Dell-first Signal routing for the single unified `lint` job (GEN-034).
-      # Skipped when `lint` is already skipped by a valid attestation.
-      - name: Select Dell runner for lint
-        id: lint_pool
-        if: steps.mode.outputs.tier != '' && steps.gate.outputs.skip_lint != 'true'
-        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
-        with:
-          labels: >-
-            ${{ !inputs.candidate_sha
-                && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
-                && '["self-hosted","clud-linux-x64"]' || '' }}
-          fallback: ubuntu-24.04
-          lease-job: lint
       # zackees/ci.yml#157 (GEN-021): byte-identical merged-tree reuse.
       # zackees/ci.yml#310 + owner directive 2026-10-04: promote immediately.
       # The shadow quota (100 decisive runs, 30 for low-volume) bought
@@ -419,7 +419,7 @@ jobs:
     name: cache-maint
     needs: static
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -466,7 +466,7 @@ jobs:
   #
   # Client-optional: attested same-repo PRs and single-PR tree-identical merge
   # queue entries skip this job (`skip_lint == 'true'`); unattested pushes, main
-  # pushes, nightlies, and releases run it cleanly on Dell `pool-select` runners.
+  # pushes, nightlies, and releases run it cleanly on the Dell self-hosted runner pool.
   lint:
     name: Lint
     needs: [static, cache-maint]
@@ -476,13 +476,12 @@ jobs:
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
-    runs-on: ${{ fromJSON(needs.static.outputs.lint_runs_on || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
-      SOLDR_DYLINT_TOOLCHAIN: nightly-2026-08-15
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -532,8 +531,6 @@ jobs:
           prebuild-deps: none
           linker: platform-default
           cache-payload-warn-bytes: 2GiB
-      - name: Install nightly rustfmt for dylint crates
-        run: soldr rustup component add --toolchain nightly-2026-08-15 rustfmt
       - name: Run soldr lint
         run: soldr lint --check --cross-dylint
 
@@ -849,7 +846,7 @@ jobs:
       - test-windows-arm
       - build-macos-x64
       - test-macos-x64
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -966,7 +963,7 @@ jobs:
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       !inputs.candidate_sha && needs.ci-ok.result == 'success' &&
       needs.ci-ok.outputs.verified == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 5
     permissions:
       contents: write
@@ -1011,7 +1008,7 @@ jobs:
     name: Nightly report
     if: always() && github.event_name == 'schedule'
     needs: [static, ci-ok]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1057,7 +1054,7 @@ jobs:
     name: End-of-queue cache janitor
     needs: [cancel-superseded, static, static-checks, cache-maint, lint, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, nightly-report]
     if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 10
     concurrency:
       group: cache-janitor

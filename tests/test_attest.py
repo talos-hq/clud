@@ -65,7 +65,8 @@ def test_rust_lane_matches_the_hosted_lint_job() -> None:
     assert steps[0].dylint_guard
     lint_job = CI_YML.split("\n  lint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
     assert "run: soldr lint --check --cross-dylint" in lint_job
-    assert f"SOLDR_DYLINT_TOOLCHAIN: {attest.DYLINT_TOOLCHAIN}" in lint_job
+    assert f"dylint-toolchain: {attest.DYLINT_TOOLCHAIN}" in lint_job
+    assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
     assert "needs.static.outputs.skip_lint != 'true'" in lint_job
 

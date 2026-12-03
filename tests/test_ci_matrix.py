@@ -711,14 +711,23 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
     assert '["self-hosted","clud-linux-x64"]' in static
-    assert "forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7" in static
-    lint_block = _job_block(text, "lint")
-    assert (
-        'runs-on: ${{ fromJSON(needs.static.outputs.lint_runs_on || \'"ubuntu-24.04"\') }}'
-        in lint_block
-    )
-    routed_jobs = (
+    assert "pool-select" not in text
+    assert "\n    runs-on: ubuntu-24.04" not in text
+    for inline_job in ("cancel-superseded", "static"):
+        block = _job_block(text, inline_job)
+        assert 'fromJSON(\'["self-hosted","clud-linux-x64"]\') || \'ubuntu-24.04\'' in block, (
+            inline_job
+        )
+    direct_routed_jobs = (
         "static-checks",
+        "cache-maint",
+        "lint",
+        "ci-ok",
+        "auto-tag",
+        "nightly-report",
+        "queue-cache-janitor",
+    )
+    reusable_routed_jobs = (
         "build-linux-x64",
         "test-linux-x64-integration",
         "test-linux-x64-harness",
@@ -729,13 +738,13 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         "build-macos-x64",
     )
     selection = "needs.static.outputs.linux_x64_runner_labels"
-    for job in routed_jobs:
+    for job in direct_routed_jobs:
         block = _job_block(text, job)
-        if job == "static-checks":
-            assert f"runs-on: ${{{{ fromJSON({selection}" in block
-        else:
-            assert f"runner-labels: ${{{{ {selection} }}}}" in block, job
-    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == len(routed_jobs) - 1
+        assert f"runs-on: ${{{{ fromJSON({selection}" in block, job
+    for job in reusable_routed_jobs:
+        block = _job_block(text, job)
+        assert f"runner-labels: ${{{{ {selection} }}}}" in block, job
+    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == len(reusable_routed_jobs)
 
     # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
     # suite inline and test-linux-x64-unit stays hosted-only.

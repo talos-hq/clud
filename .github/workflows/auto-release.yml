@@ -41,7 +41,11 @@ permissions:
 jobs:
   preflight:
     name: Preflight
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     outputs:
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       candidate_sha: ${{ steps.meta.outputs.candidate_sha }}
@@ -232,7 +236,11 @@ jobs:
   snapshot-public:
     name: Snapshot prior public stable release and Pages pointer
     needs: [preflight, full-ci-gate]
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
       actions: read
@@ -274,7 +282,11 @@ jobs:
     if: >-
       always() && !cancelled() && needs.preflight.result == 'success' &&
       (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     outputs:
       build: ${{ steps.matrix.outputs.build }}
       static_musl: ${{ steps.matrix.outputs.static_musl }}
@@ -662,7 +674,11 @@ jobs:
       needs.sign-macos.result == 'success' && needs.notarize-macos.result == 'success' && needs.macos-signature-smoke.result == 'success' &&
       needs.package-macos.result == 'success' && needs.macos-installer-gate.result == 'success' &&
       needs.build-static-musl.result == 'success' && needs.verify-static-musl-arm64.result == 'success'))
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: write
       actions: read
@@ -821,7 +837,11 @@ jobs:
       always() && !cancelled() && !inputs.notarize_only &&
       needs.preflight.result == 'success' &&
       needs.publish-release.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: write
     steps:
@@ -853,7 +873,11 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.snapshot-public.result == 'success' &&
       needs.publish-candidate-catalog.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
       actions: read
@@ -940,7 +964,11 @@ jobs:
     name: Require executed public candidate acceptance
     if: ${{ always() && !inputs.notarize_only }}
     needs: verify-candidate-installer
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     steps:
       - name: Reject a failed or skipped reusable matrix
         env:
@@ -954,7 +982,11 @@ jobs:
       always() && !cancelled() && !inputs.notarize_only &&
       needs.preflight.result == 'success' &&
       needs.candidate-acceptance-gate.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
@@ -978,7 +1010,11 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.publish-pypi.result == 'success' &&
       needs.verify-prior-public.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: write
     steps:
@@ -1001,7 +1037,11 @@ jobs:
       always() && !cancelled() && !inputs.notarize_only &&
       needs.preflight.result == 'success' &&
       needs.promote-release.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     outputs:
       public_digest: ${{ steps.digest.outputs.value }}
@@ -1090,7 +1130,11 @@ jobs:
       always() && !cancelled() && !inputs.notarize_only &&
       needs.preflight.result == 'success' &&
       needs.deploy-install-site.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
     steps:
@@ -1125,7 +1169,11 @@ jobs:
     name: Require executed public released acceptance
     if: ${{ always() && !inputs.notarize_only }}
     needs: verify-published-installer
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+          && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+          && !github.event.repository.fork
+          && fromJSON('["self-hosted","clud-linux-x64"]') || 'ubuntu-24.04' }}
     steps:
       - name: Reject a failed or skipped reusable matrix
         env:
