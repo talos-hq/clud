@@ -1012,7 +1012,11 @@ def _stream_download(
             time.sleep(0.25 * attempts)
 
 
-def _download_plain(url: str, dest_file: Path) -> DownloadResult:
+_RETRYABLE_R2_GET_STATUSES = frozenset({429, 500, 502, 503, 504})
+_DOWNLOAD_PLAIN_MAX_BACKOFF_SECS = 8.0
+
+
+def _download_plain_once(url: str, dest_file: Path) -> DownloadResult:
     hasher = hashlib.sha256()
     total = 0
     with urllib.request.urlopen(url, timeout=600.0) as resp, dest_file.open("wb") as f:
@@ -1028,6 +1032,45 @@ def _download_plain(url: str, dest_file: Path) -> DownloadResult:
         sha256=hasher.hexdigest(),
         mode="redirect-r2",
     )
+
+
+def _download_plain(
+    url: str,
+    dest_file: Path,
+    *,
+    max_attempts: int = 5,
+    initial_backoff_s: float = 0.5,
+) -> DownloadResult:
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        try:
+            return _download_plain_once(url, dest_file)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRYABLE_R2_GET_STATUSES or attempt + 1 >= attempts:
+                raise
+            delay = min(initial_backoff_s * (2**attempt), _DOWNLOAD_PLAIN_MAX_BACKOFF_SECS)
+            print(
+                f"forge-artifact: presigned GET HTTP {exc.code} "
+                f"(attempt {attempt + 1}/{attempts}); retrying in {delay:.2f}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        except (
+            urllib.error.URLError,
+            http.client.IncompleteRead,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            if attempt + 1 >= attempts:
+                raise
+            delay = min(initial_backoff_s * (2**attempt), _DOWNLOAD_PLAIN_MAX_BACKOFF_SECS)
+            print(
+                f"forge-artifact: presigned GET transient error ({type(exc).__name__}) "
+                f"(attempt {attempt + 1}/{attempts}); retrying in {delay:.2f}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise RuntimeError("presigned GET retry loop exhausted unexpectedly")
 
 
 def _try_local_lan_fetch(

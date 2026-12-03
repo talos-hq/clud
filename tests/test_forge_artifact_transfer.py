@@ -15,6 +15,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1532,6 +1533,86 @@ def test_python_direct_r2_fallbacks_relay_chunked_and_http_unsupported(
         assert MOD.cmd_handoff(ho) == 0
         out = capsys.readouterr().out.strip()
         assert "action=handoff mode=direct key=soldr/90/relay/ho.tar" in out
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@dataclass
+class _PlainGetMockState:
+    statuses: list[int]
+    payload: bytes
+    attempts: int = 0
+
+
+class _PlainGetMockServer(http.server.ThreadingHTTPServer):
+    state: _PlainGetMockState
+
+
+class _PlainGetMockHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def do_GET(self) -> None:
+        assert isinstance(self.server, _PlainGetMockServer)
+        st = self.server.state
+        idx = st.attempts
+        st.attempts += 1
+        status = st.statuses[idx] if idx < len(st.statuses) else 200
+        if status == 200:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(st.payload)))
+            self.end_headers()
+            self.wfile.write(st.payload)
+            return
+        body = f"r2 error {status}".encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_download_plain_retries_transient_500_and_fails_fast_on_403(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = b"presigned-r2-download-payload!" * 200
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    state = _PlainGetMockState(statuses=[500, 500, 200], payload=payload)
+    srv = _PlainGetMockServer(("127.0.0.1", 0), _PlainGetMockHandler)
+    srv.state = state
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        dest_ok = tmp_path / "ok.tar"
+        res = MOD._download_plain(
+            f"{base_url}/r2/artifact.tar?X-Amz-Signature=secret-sig",
+            dest_ok,
+            max_attempts=5,
+            initial_backoff_s=0.01,
+        )
+        assert state.attempts == 3
+        assert res.mode == "redirect-r2"
+        assert res.size_bytes == len(payload)
+        assert res.sha256 == expected_sha
+        assert dest_ok.read_bytes() == payload
+        err_out = capsys.readouterr().err
+        assert "HTTP 500" in err_out
+        assert "secret-sig" not in err_out
+
+        # Non-retryable 403 fails fast in 1 attempt without retrying
+        state.statuses = [403, 200]
+        state.attempts = 0
+        dest_403 = tmp_path / "forbidden.tar"
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            MOD._download_plain(
+                f"{base_url}/r2/expired.tar?X-Amz-Signature=expired-sig",
+                dest_403,
+                max_attempts=5,
+                initial_backoff_s=0.01,
+            )
+        assert exc_info.value.code == 403
+        assert state.attempts == 1
     finally:
         srv.shutdown()
         srv.server_close()
