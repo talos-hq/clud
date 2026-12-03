@@ -16,7 +16,27 @@ const URL: &str = env!("CLUD_BUNDLED_LOKR_URL");
 const SIZE: &str = env!("CLUD_BUNDLED_LOKR_SIZE");
 const FALLBACK_URL: &str = env!("CLUD_BUNDLED_LOKR_FALLBACK_URL");
 const FALLBACK_SIZE: &str = env!("CLUD_BUNDLED_LOKR_FALLBACK_SIZE");
+const RELEASE_MANIFEST_JSON: &str = include_str!("../assets/lokr-release.json");
 const MAX_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct ReleaseManifest {
+    version: String,
+    artifacts: std::collections::BTreeMap<String, ReleaseArtifact>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseArtifact {
+    sha256: String,
+    size_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedSpec {
+    version: String,
+    digest: String,
+    size: usize,
+}
 
 #[derive(Clone, Copy)]
 struct Remote<'a> {
@@ -68,15 +88,14 @@ fn bundled() -> Result<Bundle<'static>, String> {
     })
 }
 
-fn destination(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String> {
-    if bundle.version.is_empty()
-        || !bundle
-            .version
+fn destination_for_identity(home: &Path, version: &str, digest: &str) -> Result<PathBuf, String> {
+    if version.is_empty()
+        || !version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-        || bundle.version.starts_with("0.0.")
-        || bundle.digest.len() != 64
-        || !bundle.digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || version.starts_with("0.0.")
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err("invalid functional lokr bundle identity".into());
     }
@@ -84,15 +103,110 @@ fn destination(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String> {
         .join(".clud")
         .join("libexec")
         .join("lokr")
-        .join(format!("{}-{}", bundle.version, bundle.digest))
+        .join(format!("{version}-{digest}"))
         .join(if host::WINDOWS { "lokr.exe" } else { "lokr" }))
 }
 
-/// This metadata-only preview never extracts or executes the prompt.
-pub(crate) fn preview() -> String {
+fn destination(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String> {
+    destination_for_identity(home, bundle.version, bundle.digest)
+}
+
+fn host_manifest_targets(gnu_loader_available: bool) -> Vec<&'static str> {
+    if host::LINUX {
+        let (gnu, musl) = if host::AARCH64 {
+            ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl")
+        } else {
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl")
+        };
+        if gnu_loader_available {
+            vec![gnu, musl]
+        } else {
+            vec![musl]
+        }
+    } else if host::MACOS {
+        vec![if host::AARCH64 {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-apple-darwin"
+        }]
+    } else if host::WINDOWS {
+        vec![if host::AARCH64 {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn pinned_release_specs(manifest_json: &str, gnu_loader_available: bool) -> Vec<CachedSpec> {
+    let Ok(manifest) = serde_json::from_str::<ReleaseManifest>(manifest_json) else {
+        return Vec::new();
+    };
+    host_manifest_targets(gnu_loader_available)
+        .into_iter()
+        .filter_map(|target| {
+            let artifact = manifest.artifacts.get(target)?;
+            if artifact.size_bytes == 0 || artifact.size_bytes > MAX_BYTES {
+                return None;
+            }
+            Some(CachedSpec {
+                version: manifest.version.clone(),
+                digest: artifact.sha256.clone(),
+                size: artifact.size_bytes,
+            })
+        })
+        .collect()
+}
+
+fn verify_cached_spec(home: &Path, spec: &CachedSpec) -> Result<Option<PathBuf>, String> {
+    let path = destination_for_identity(home, &spec.version, &spec.digest)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
+    crate::self_install::transaction::inspect_destination(&path, false)?;
+    let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(spec.size as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() != spec.size || format!("{:x}", Sha256::digest(&bytes)) != spec.digest {
+        return Err("cached pinned lokr digest mismatch; refusing to execute it".into());
+    }
+    Ok(Some(path))
+}
+
+fn find_verified_cached_in(home: &Path, specs: &[CachedSpec]) -> Option<(String, PathBuf)> {
+    for spec in specs {
+        match verify_cached_spec(home, spec) {
+            Ok(Some(path)) => return Some((spec.version.clone(), path)),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Strictly offline check for a SHA-256-verified cached `lokr` matching
+/// `assets/lokr-release.json` under `home`. Tampered entries fail closed.
+pub(crate) fn find_verified_cached_at(home: &Path) -> Option<PathBuf> {
+    let specs = pinned_release_specs(RELEASE_MANIFEST_JSON, fs_host::lokr_gnu_loader_available());
+    find_verified_cached_in(home, &specs).map(|(_, path)| path)
+}
+
+/// Strictly offline check for a SHA-256-verified cached `lokr` under the user's
+/// home directory. Never downloads from the network or alters `has_distribution`.
+pub(crate) fn find_verified_cached() -> Option<PathBuf> {
+    crate::home::user_home().and_then(|home| find_verified_cached_at(&home))
+}
+
+fn preview_with(home: Option<&Path>, specs: &[CachedSpec]) -> String {
     if let Ok(bundle) = bundled() {
-        let location = crate::home::user_home()
-            .and_then(|home| destination(&home, &bundle).ok())
+        let location = home
+            .and_then(|home| destination(home, &bundle).ok())
             .map_or_else(String::new, |path| format!(" at {}", path.display()));
         let kind = if bundle.remote.is_some() {
             "pinned"
@@ -100,6 +214,8 @@ pub(crate) fn preview() -> String {
             "bundled"
         };
         format!("{kind} lokr {}{location}", bundle.version)
+    } else if let Some((version, path)) = home.and_then(|h| find_verified_cached_in(h, specs)) {
+        format!("cached pinned lokr {version} at {}", path.display())
     } else {
         "lokr (development PATH lookup)".into()
     }
@@ -108,6 +224,16 @@ pub(crate) fn preview() -> String {
 /// Version of the lokr this build pins, if any.
 pub(crate) fn pinned_version() -> Option<String> {
     bundled().ok().map(|bundle| bundle.version.to_string())
+}
+
+/// This metadata-only preview never extracts or executes the prompt.
+pub(crate) fn preview() -> String {
+    let home = crate::home::user_home();
+    if bundled().is_ok() {
+        return preview_with(home.as_deref(), &[]);
+    }
+    let specs = pinned_release_specs(RELEASE_MANIFEST_JSON, fs_host::lokr_gnu_loader_available());
+    preview_with(home.as_deref(), &specs)
 }
 
 pub(crate) fn require_distribution() -> Result<(), String> {
@@ -462,5 +588,95 @@ mod tests {
         assert!(install(&home, &bundle)
             .unwrap_err()
             .contains("digest mismatch"));
+    }
+
+    #[test]
+    fn embedded_release_manifest_resolves_pinned_specs_for_this_host() {
+        let specs_with_gnu = pinned_release_specs(RELEASE_MANIFEST_JSON, true);
+        assert!(!specs_with_gnu.is_empty());
+        for spec in &specs_with_gnu {
+            assert!(!spec.version.starts_with("0.0."));
+            assert_eq!(spec.digest.len(), 64);
+            assert!(spec.digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(spec.size > 0 && spec.size <= MAX_BYTES);
+        }
+        if host::LINUX {
+            assert_eq!(specs_with_gnu.len(), 2, "Linux should list GNU then musl");
+            let specs_musl_only = pinned_release_specs(RELEASE_MANIFEST_JSON, false);
+            assert_eq!(specs_musl_only.len(), 1);
+            assert_eq!(specs_musl_only[0], specs_with_gnu[1]);
+        }
+    }
+
+    #[test]
+    fn cached_pinned_lokr_verifies_offline_falls_back_to_second_target_and_fails_closed() {
+        let temporary = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let home = temporary.path().canonicalize().unwrap();
+        assert!(find_verified_cached_at(&home).is_none());
+
+        let primary_bytes = fake_native();
+        let mut fallback_bytes = fake_native();
+        fallback_bytes.push(0x42);
+
+        let primary = CachedSpec {
+            version: "0.1.0".into(),
+            digest: format!("{:x}", Sha256::digest(&primary_bytes)),
+            size: primary_bytes.len(),
+        };
+        let fallback = CachedSpec {
+            version: "0.1.0".into(),
+            digest: format!("{:x}", Sha256::digest(&fallback_bytes)),
+            size: fallback_bytes.len(),
+        };
+        let specs = [primary.clone(), fallback.clone()];
+
+        // Empty home yields None and development PATH lookup preview.
+        assert!(find_verified_cached_in(&home, &specs).is_none());
+        assert_eq!(
+            preview_with(Some(&home), &specs),
+            "lokr (development PATH lookup)"
+        );
+
+        // When primary is absent and fallback (e.g. Linux musl) is cached, fallback resolves.
+        let fallback_path =
+            destination_for_identity(&home, &fallback.version, &fallback.digest).unwrap();
+        std::fs::create_dir_all(fallback_path.parent().unwrap()).unwrap();
+        std::fs::write(&fallback_path, &fallback_bytes).unwrap();
+        assert_eq!(
+            find_verified_cached_in(&home, &specs),
+            Some(("0.1.0".into(), fallback_path.clone()))
+        );
+        assert_eq!(
+            preview_with(Some(&home), &specs),
+            format!("cached pinned lokr 0.1.0 at {}", fallback_path.display())
+        );
+
+        // When primary (e.g. Linux GNU) is also cached, primary takes precedence.
+        let primary_path =
+            destination_for_identity(&home, &primary.version, &primary.digest).unwrap();
+        std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
+        std::fs::write(&primary_path, &primary_bytes).unwrap();
+        assert_eq!(
+            find_verified_cached_in(&home, &specs),
+            Some(("0.1.0".into(), primary_path.clone()))
+        );
+        assert_eq!(
+            preview_with(Some(&home), &specs),
+            format!("cached pinned lokr 0.1.0 at {}", primary_path.display())
+        );
+
+        // Tampering with the primary cached binary fails closed even though fallback is intact.
+        std::fs::write(&primary_path, b"tampered").unwrap();
+        assert!(find_verified_cached_in(&home, &specs).is_none());
+        assert_eq!(
+            preview_with(Some(&home), &specs),
+            "lokr (development PATH lookup)"
+        );
+
+        // Size mismatch (appended trailing byte) also fails closed.
+        let mut oversized = primary_bytes.clone();
+        oversized.push(0);
+        std::fs::write(&primary_path, &oversized).unwrap();
+        assert!(find_verified_cached_in(&home, &specs).is_none());
     }
 }

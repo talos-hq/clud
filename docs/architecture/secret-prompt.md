@@ -67,10 +67,13 @@ a musl fallback for hosts without the GNU loader. Windows/macOS carry their
 matching native executable. `--dry-run` reports the selected engine/path but
 never downloads or extracts it, starts it or writes the secret sink.
 
-Development builds remain network-free and may use a functional sibling/PATH
-lokr; their native installer refuses to claim success without pinned distribution data.
-Missing or modified managed bytes fail closed with an install hint. clud never
-opens zenity, systemd-ask-password or a separate credential UI.
+Development builds remain network-free: they first look for an already-installed,
+SHA-256-verified cached copy matching `crates/clud-bin/assets/lokr-release.json`
+under `~/.clud/libexec/lokr/<version>-<digest>/` (GNU then musl fallback on
+Linux; tampered copies fail closed), then fall back to a functional sibling/PATH
+lokr. Their native installer still refuses to claim success without pinned
+distribution data. Missing or modified managed bytes fail closed with an install
+hint. clud never opens zenity, systemd-ask-password or a separate credential UI.
 
 `--title`, `--hint`, `--pattern`, `--multiline`, `--to-file`, `--to-keyring` and `--to-command`
 map directly to `lokr request`; `--label`/`--message` map to `--message`.
