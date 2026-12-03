@@ -191,10 +191,14 @@ pub fn check_harness(record: &ApiSessionRecord) -> Result<(), InjectError> {
         .map(|raw| (raw, HarnessSelection::from_settings_str(raw)))
     {
         None
-        | Some(("antigravity", _))
         | Some((
             _,
-            Some(HarnessSelection::Default | HarnessSelection::Claude | HarnessSelection::Codex),
+            Some(
+                HarnessSelection::Default
+                | HarnessSelection::Claude
+                | HarnessSelection::Codex
+                | HarnessSelection::Antigravity,
+            ),
         )) => Ok(()),
         Some((raw, _)) => Err(InjectError::HarnessNotSupported(raw.to_string())),
     }

@@ -10,6 +10,7 @@ use crate::backend::{Backend, ModelProvider};
 use crate::backend_bootstrap::{
     locate_backend, resolve_backend_path, BackendBootstrapHost, BackendInstallSpec,
 };
+use crate::self_install::setup::SetupTarget;
 
 /// The frontend a provider launches through.
 pub(super) fn frontend_for(provider: ModelProvider) -> Backend {
@@ -19,12 +20,29 @@ pub(super) fn frontend_for(provider: ModelProvider) -> Backend {
     }
 }
 
+/// The frontend a setup target launches through.
+pub(super) fn frontend_for_target(target: SetupTarget) -> Backend {
+    match target {
+        SetupTarget::Provider(provider) => frontend_for(provider),
+        SetupTarget::Antigravity => Backend::Antigravity,
+    }
+}
+
 /// Whether the provider's frontend is installed (PATH or native location).
+#[cfg(test)]
 pub(super) fn frontend_installed<H: BackendBootstrapHost>(
     provider: ModelProvider,
     host: &mut H,
 ) -> bool {
-    let backend = frontend_for(provider);
+    target_frontend_installed(SetupTarget::Provider(provider), host)
+}
+
+/// Whether the setup target's frontend is installed (PATH or native location).
+pub(super) fn target_frontend_installed<H: BackendBootstrapHost>(
+    target: SetupTarget,
+    host: &mut H,
+) -> bool {
+    let backend = frontend_for_target(target);
     let spec = BackendInstallSpec::for_backend(backend, host.platform());
     locate_backend(host, backend, &spec).is_some()
 }
@@ -40,7 +58,8 @@ pub(super) enum Mode {
     Prompt,
 }
 
-/// Ensure the frontend exists; install it (asking first under `Prompt`).
+/// Ensure the provider's frontend exists; install it (asking first under `Prompt`).
+#[cfg(test)]
 pub(super) fn ensure_frontend<H: BackendBootstrapHost>(
     provider: ModelProvider,
     mode: Mode,
@@ -48,7 +67,18 @@ pub(super) fn ensure_frontend<H: BackendBootstrapHost>(
     host: &mut H,
     out: &mut dyn Write,
 ) -> i32 {
-    let backend = frontend_for(provider);
+    ensure_target_frontend(SetupTarget::Provider(provider), mode, input, host, out)
+}
+
+/// Ensure the setup target's frontend exists; install it (asking first under `Prompt`).
+pub(super) fn ensure_target_frontend<H: BackendBootstrapHost>(
+    target: SetupTarget,
+    mode: Mode,
+    input: &mut dyn std::io::BufRead,
+    host: &mut H,
+    out: &mut dyn Write,
+) -> i32 {
+    let backend = frontend_for_target(target);
     let spec = BackendInstallSpec::for_backend(backend, host.platform());
     let name = backend.executable_name();
     if let Some(path) = locate_backend(host, backend, &spec) {

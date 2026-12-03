@@ -370,7 +370,7 @@ fn build_loop_verifier_command(
     let extra: &[&str] = match plan.backend {
         Backend::Codex => &["--sandbox", "read-only"],
         Backend::DeepSeek => &["--json"],
-        Backend::Claude | Backend::OpenCode => &[],
+        Backend::Claude | Backend::OpenCode | Backend::Antigravity => &[],
     };
     let index = plan.command.len() - 1;
     plan.command
@@ -1005,7 +1005,9 @@ fn build_launch_plan_for_target_at(
 
     if !args.safe {
         match backend {
-            Backend::Claude => cmd.push("--dangerously-skip-permissions".to_string()),
+            Backend::Claude | Backend::Antigravity => {
+                cmd.push("--dangerously-skip-permissions".to_string())
+            }
             Backend::Codex => cmd.push("--dangerously-bypass-approvals-and-sandbox".to_string()),
             Backend::DeepSeek | Backend::OpenCode => {}
         }
@@ -1137,7 +1139,7 @@ fn build_launch_plan_for_target_at(
                 cmd.push("-m".to_string());
                 cmd.push(emitted);
             }
-            Backend::DeepSeek | Backend::OpenCode => {}
+            Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity => {}
         }
     }
     // Effort is harness-owned session state and travels independently from
@@ -1390,7 +1392,10 @@ fn build_launch_plan_for_target_at(
                     }
                     // Codex's session selector was emitted before the command
                     // arm so generated built-in prompts follow it in argv.
-                    Backend::Codex | Backend::DeepSeek | Backend::OpenCode => {}
+                    Backend::Codex
+                    | Backend::DeepSeek
+                    | Backend::OpenCode
+                    | Backend::Antigravity => {}
                 }
             }
         }
@@ -1403,7 +1408,9 @@ fn build_launch_plan_for_target_at(
     let headless = match backend {
         Backend::Claude => cmd.iter().any(|a| a == "-p" || a == "--print"),
         Backend::Codex => codex_uses_exec,
-        Backend::DeepSeek | Backend::OpenCode => has_noninteractive_prompt(args, backend),
+        Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity => {
+            has_noninteractive_prompt(args, backend)
+        }
     };
     let launch_mode = crate::backend::resolve_launch_mode(
         args.pty,

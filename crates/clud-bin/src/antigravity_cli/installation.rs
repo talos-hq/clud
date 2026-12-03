@@ -34,7 +34,7 @@ pub(crate) fn locate() -> Option<PathBuf> {
     })
 }
 
-pub(super) fn install() -> Result<PathBuf, String> {
+pub(crate) fn install() -> Result<PathBuf, String> {
     let platform = InstallPlatform::current();
     let (url, expected_digest) = match platform {
         InstallPlatform::Windows => WINDOWS_INSTALLER,

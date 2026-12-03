@@ -2224,12 +2224,7 @@ pub(crate) mod tests {
             backend: harness,
             routing_mode: crate::backend::RoutingMode::Direct,
             model_provider: Some(provider),
-            requested_harness: Some(match harness {
-                Backend::Claude => HarnessSelection::Claude,
-                Backend::Codex => HarnessSelection::Codex,
-                Backend::DeepSeek => HarnessSelection::DeepSeek,
-                Backend::OpenCode => HarnessSelection::OpenCode,
-            }),
+            requested_harness: Some(HarnessSelection::for_backend(harness)),
             effective_harness: Some(harness),
             provider_source: Some(PreferenceSource::Cli),
             harness_source: Some(PreferenceSource::Cli),

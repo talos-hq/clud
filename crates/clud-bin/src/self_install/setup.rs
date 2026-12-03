@@ -28,7 +28,49 @@ pub const OFFERED: [ModelProvider; 3] = [
 /// their launch flags and `clud auth login`.
 pub const NOT_OFFERED: &[ModelProvider] = &[ModelProvider::DeepSeek, ModelProvider::Kimi];
 
-const PROVIDER_LABELS: &[&str] = &["OpenRouter", "Claude", "Codex"];
+/// Target selectable in `clud setup`.
+///
+/// OpenRouter, Claude, and Codex configure a [`ModelProvider`] with its native
+/// harness; Antigravity configures Google's native `agy` harness directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupTarget {
+    Provider(ModelProvider),
+    Antigravity,
+}
+
+impl SetupTarget {
+    pub const OFFERED: [Self; 4] = [
+        Self::Provider(ModelProvider::OpenRouter),
+        Self::Provider(ModelProvider::Claude),
+        Self::Provider(ModelProvider::Codex),
+        Self::Antigravity,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider(provider) => provider.as_str(),
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn from_cli_str(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("antigravity") || value.eq_ignore_ascii_case("agy") {
+            return Some(Self::Antigravity);
+        }
+        ModelProvider::from_settings_str(value)
+            .filter(|provider| OFFERED.contains(provider))
+            .map(Self::Provider)
+    }
+
+    pub fn is_offered(self) -> bool {
+        match self {
+            Self::Provider(provider) => OFFERED.contains(&provider),
+            Self::Antigravity => true,
+        }
+    }
+}
+
+const SETUP_LABELS: &[&str] = &["OpenRouter", "Claude", "Codex", "Antigravity (agy)"];
 
 struct Choice {
     title: &'static str,
@@ -98,9 +140,9 @@ fn choose(title: &'static str, labels: &'static [&'static str]) -> Result<usize,
     .ok_or(130)
 }
 
-/// Interactive provider menu; the terminal must be a TTY.
-pub fn choose_provider() -> Result<ModelProvider, i32> {
-    Ok(OFFERED[choose("Setup for:", PROVIDER_LABELS)?])
+/// Interactive setup target menu; the terminal must be a TTY.
+pub fn choose_target() -> Result<SetupTarget, i32> {
+    Ok(SetupTarget::OFFERED[choose("Setup for:", SETUP_LABELS)?])
 }
 
 fn other_model() -> Result<String, i32> {
@@ -142,6 +184,21 @@ pub fn login_openrouter() -> Result<(), i32> {
     }
 }
 
+/// Persist `target` as the default launch target.
+pub fn save_target(home: &Path, target: SetupTarget) -> Result<(), String> {
+    match target {
+        SetupTarget::Provider(provider) => save_provider(home, provider),
+        SetupTarget::Antigravity => crate::clud_settings::save_settings_patch_at(
+            home,
+            crate::clud_settings::GlobalSettingsPatch {
+                harness: Some(HarnessSelection::Antigravity),
+                ..crate::clud_settings::GlobalSettingsPatch::default()
+            },
+        )
+        .map_err(|error| error.to_string()),
+    }
+}
+
 /// Persist `provider` as the default with the native harness.
 pub fn save_provider(home: &Path, provider: ModelProvider) -> Result<(), String> {
     crate::clud_settings::save_settings_patch_at(
@@ -174,7 +231,7 @@ mod tests {
                 "{provider:?} must be in exactly one of OFFERED / NOT_OFFERED"
             );
         }
-        assert_eq!(OFFERED.len(), PROVIDER_LABELS.len());
+        assert_eq!(SetupTarget::OFFERED.len(), SETUP_LABELS.len());
     }
 
     #[test]
@@ -190,9 +247,29 @@ mod tests {
     }
 
     #[test]
+    fn save_target_round_trips_antigravity() {
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        save_target(home.path(), SetupTarget::Antigravity).unwrap();
+        let prefs = crate::clud_settings::load_global_launch_preferences_at(home.path()).unwrap();
+        assert_eq!(prefs.harness, Some(HarnessSelection::Antigravity));
+        assert_eq!(
+            SetupTarget::from_cli_str("antigravity"),
+            Some(SetupTarget::Antigravity)
+        );
+        assert_eq!(
+            SetupTarget::from_cli_str("agy"),
+            Some(SetupTarget::Antigravity)
+        );
+        assert_eq!(
+            SetupTarget::from_cli_str("AGY"),
+            Some(SetupTarget::Antigravity)
+        );
+    }
+
+    #[test]
     fn choices_default_to_first_and_support_cancel() {
         for (title, labels) in [
-            ("Setup for:", PROVIDER_LABELS),
+            ("Setup for:", SETUP_LABELS),
             ("Select a model:", &[DEEPSEEK, GLM, "Other:"][..]),
         ] {
             let mut choice = Choice {

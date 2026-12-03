@@ -39,6 +39,7 @@ pub fn deepseek_fallback_candidate(args: &Args, saved_provider: Option<ModelProv
     matches!(args.command, None | Some(crate::args::Command::Run))
         && args.routing_mode() == RoutingMode::Direct
         && !args.dry_run
+        && !args.antigravity
         && args.explicit_model_provider().is_none()
         && args.harness.is_none()
         && args.model.is_none()
@@ -210,6 +211,7 @@ pub fn should_select(
         && stderr_is_terminal
         && !args.dry_run
         && args.command.is_none()
+        && !args.antigravity
         && args.explicit_model_provider().is_none()
         && args.harness.is_none()
         && args.model.is_none()
@@ -400,6 +402,7 @@ pub fn display_name(backend: Backend) -> &'static str {
         Backend::Codex => "Codex CLI",
         Backend::DeepSeek => "DeepSeek Harness",
         Backend::OpenCode => "OpenCode",
+        Backend::Antigravity => "Antigravity (agy)",
     }
 }
 
@@ -546,8 +549,43 @@ mod tests {
         let installed = discover_installed_with(|backend| backend != Backend::Codex);
         assert_eq!(
             installed,
-            vec![Backend::Claude, Backend::DeepSeek, Backend::OpenCode]
+            vec![
+                Backend::Claude,
+                Backend::DeepSeek,
+                Backend::OpenCode,
+                Backend::Antigravity,
+            ]
         );
+    }
+
+    #[test]
+    fn picker_discovers_and_renders_antigravity_agy() {
+        let installed = discover_installed_with(|backend| {
+            matches!(backend, Backend::Claude | Backend::Antigravity)
+        });
+        assert_eq!(installed, vec![Backend::Claude, Backend::Antigravity]);
+        assert_eq!(
+            selection_flow(&[Backend::Antigravity], None),
+            SelectionFlow::Immediate(Backend::Antigravity)
+        );
+        let picker = PickerModel::new(installed, Backend::Antigravity, Duration::from_secs(3));
+        let output = selector::render(&picker.view(Duration::ZERO), 0).text();
+        assert!(output.contains("Select an agent harness"), "{output}");
+        assert!(output.contains("> [x] Antigravity (agy)"), "{output}");
+        assert!(output.contains("  [ ] Claude Code"), "{output}");
+        selector::testing::assert_crlf_only(&output);
+
+        for argv in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--agy"][..],
+            &["clud", "--harness", "antigravity"][..],
+            &["clud", "--harness", "agy"][..],
+        ] {
+            assert!(
+                !should_select(&parse(argv), true, true, None),
+                "argv={argv:?}"
+            );
+        }
     }
 
     #[test]
