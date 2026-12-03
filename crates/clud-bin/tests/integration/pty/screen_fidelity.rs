@@ -228,6 +228,7 @@ fn a_fullscreen_repaint_across_a_resize_reaches_the_terminal_cell_exact() {
             rows: ROWS,
             cols: COLS,
             image_id: 0x434c_1942,
+            resting_title: None,
         },
     );
     let _ = process.close_impl();

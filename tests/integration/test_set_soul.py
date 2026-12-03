@@ -513,3 +513,252 @@ def test_set_soul_rejects_symlinks_and_propagates_to_centralized_daemon(
             timeout=30,
             env=env,
         )
+
+
+def test_auto_org_zero_config_first_launch_negative_cache_and_dry_run(
+    clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+) -> None:
+    hits: dict[str, int] = {}
+    soul_body = (
+        b"# Talos Org Soul\n"
+        b"When facing a question, spawn an advisor subagent to research, propose strategies, "
+        b"recommend a decision, and execute it.\n"
+    )
+
+    class _AutoOrgHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits[self.path] = hits.get(self.path, 0) + 1
+            if self.path == "/talos-hq/.github/HEAD/SOUL.md":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Length", str(len(soul_body)))
+                self.end_headers()
+                self.wfile.write(soul_body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AutoOrgHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        home = tmp_path / "fresh-home"
+        env = _isolated_home_env(mock_env, home)
+        env["CLUD_SOUL_AUTO_ORG"] = "1"
+        env["CLUD_SOUL_GITHUB_RAW_BASE"] = f"http://127.0.0.1:{port}"
+        env["NO_COLOR"] = "1"
+
+        talos_repo = _make_org_repo(tmp_path / "talos-demo", "talos-hq")
+        missing_repo = _make_org_repo(tmp_path / "missing-demo", "missing-org")
+
+        # 1. --dry-run performs zero network I/O and zero cache writes.
+        dry = process.run(
+            [str(clud_binary), "--claude", "--no-daemon", "--dry-run", "-p", "dry"],
+            cwd=str(talos_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert dry.returncode == 0, dry.stderr
+        assert hits == {}, f"--dry-run must not hit network: {hits}"
+        assert not (home / ".clud" / "cache" / "souls").exists()
+
+        # 2. First real launch with zero config auto-loads talos-hq/.github/SOUL.md immediately.
+        first = process.run(
+            [str(clud_binary), "--claude", "--no-daemon", "-p", "hello auto org"],
+            cwd=str(talos_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert first.returncode == 0, first.stderr
+        assert "[clud] soul active:" in first.stderr, first.stderr
+        assert "[org:talos-hq, auto]" in first.stderr, first.stderr
+        assert "clud set-soul --auto-org false" in first.stderr, first.stderr
+        rec = json.loads(first.stdout)
+        assert rec["env"].get("CLUD_SOUL_ORG") == "talos-hq"
+        loaded_path = Path(rec["env"]["CLUD_SOUL_PATH"])
+        assert loaded_path.is_file()
+        assert "advisor subagent" in loaded_path.read_text(encoding="utf-8")
+        assert hits.get("/talos-hq/.github/HEAD/SOUL.md") == 1
+
+        # 3. `clud set-soul --show` surfaces the auto-discovered soul with no explicit bindings.
+        show = process.run(
+            [str(clud_binary), "set-soul", "--show"],
+            cwd=str(talos_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert show.returncode == 0, show.stderr
+        assert "no soul configured" not in show.stdout
+        assert "org:talos-hq, auto" in show.stdout
+
+        # 4. --antigravity --dry-run surfaces the cached auto-discovered soul in its JSON plan.
+        agy_dry = process.run(
+            [str(clud_binary), "--antigravity", "--dry-run"],
+            cwd=str(talos_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert agy_dry.returncode == 0, agy_dry.stderr
+        agy_plan = json.loads(agy_dry.stdout)
+        assert agy_plan["soul"]["layers"][0]["scope"] == "org:talos-hq"
+        assert agy_plan["soul"]["layers"][0]["auto_discovered"] is True
+
+        # 5. Missing org 404s once, writes negative cache, and second launch makes 0 HTTP requests.
+        miss1 = process.run(
+            [str(clud_binary), "--claude", "--no-daemon", "-p", "miss 1"],
+            cwd=str(missing_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert miss1.returncode == 0, miss1.stderr
+        assert "[clud] soul active:" not in miss1.stderr
+        assert hits.get("/missing-org/.github/HEAD/SOUL.md") == 1
+
+        miss2 = process.run(
+            [str(clud_binary), "--claude", "--no-daemon", "-p", "miss 2"],
+            cwd=str(missing_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert miss2.returncode == 0, miss2.stderr
+        assert hits.get("/missing-org/.github/HEAD/SOUL.md") == 1
+
+        # 6. `clud set-soul --auto-org false` persists opt-out and suppresses auto-load.
+        off = process.run(
+            [str(clud_binary), "set-soul", "--auto-org", "false"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        assert off.returncode == 0, off.stderr
+        env_no_override = {k: v for k, v in env.items() if k != "CLUD_SOUL_AUTO_ORG"}
+        suppressed = process.run(
+            [str(clud_binary), "--claude", "--no-daemon", "-p", "off check"],
+            cwd=str(talos_repo),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env_no_override,
+        )
+        assert suppressed.returncode == 0, suppressed.stderr
+        assert "[clud] soul active:" not in suppressed.stderr
+    finally:
+        httpd.shutdown()
+
+
+def test_dashboard_app_menu_surfaces_active_and_cached_souls(
+    clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+) -> None:
+    soul_body = b"# Forge CI Org Soul\nResolve questions with an advisor subagent.\n"
+
+    class _ForgeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/forge-ci/.github/HEAD/SOUL.md":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Length", str(len(soul_body)))
+                self.end_headers()
+                self.wfile.write(soul_body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ForgeHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+
+    home = tmp_path / "dash-home"
+    state_dir = tmp_path / "dash-state"
+    env = daemon_env(_isolated_home_env(mock_env, home), state_dir)
+    env["CLUD_SOUL_AUTO_ORG"] = "1"
+    env["CLUD_SOUL_GITHUB_RAW_BASE"] = f"http://127.0.0.1:{port}"
+    env["NO_COLOR"] = "1"
+    forge_repo = _make_org_repo(tmp_path / "forge-demo", "forge-ci")
+
+    try:
+        started = process.run(
+            [str(clud_binary), "daemon", "restart"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        assert started.returncode == 0, started.stderr
+
+        launch = process.run(
+            [str(clud_binary), "--claude", "-p", "record soul in dashboard"],
+            cwd=str(forge_repo),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        assert launch.returncode == 0, launch.stderr
+        assert "[org:forge-ci, auto]" in launch.stderr, launch.stderr
+
+        dinfo = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
+        dash_port = dinfo["dashboard_port"]
+        dash_token = dinfo["dashboard_token"]
+        cookie_headers = {"Cookie": f"clud_dashboard_token={dash_token}"}
+
+        req_state = urllib.request.Request(
+            f"http://127.0.0.1:{dash_port}/state.json", headers=cookie_headers
+        )
+        with urllib.request.urlopen(req_state, timeout=10) as resp:
+            state = json.loads(resp.read())
+
+        souls = state.get("souls")
+        assert souls is not None
+        assert souls["auto_discover_github_org"] is True
+        auto_orgs = {entry["org"]: entry for entry in souls.get("cached_auto_orgs", [])}
+        assert "forge-ci" in auto_orgs
+        assert auto_orgs["forge-ci"]["auto_discovered"] is True
+
+        matching_sessions = [
+            s
+            for s in state.get("sessions", [])
+            if s.get("soul")
+            and any(layer.get("org") == "forge-ci" for layer in s["soul"]["layers"])
+        ]
+        assert matching_sessions, (
+            f"expected launch session with forge-ci soul in {state['sessions']}"
+        )
+
+        req_html = urllib.request.Request(
+            f"http://127.0.0.1:{dash_port}/", headers=cookie_headers
+        )
+        with urllib.request.urlopen(req_html, timeout=10) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'data-tab="souls"' in html
+        assert "session-soul-card" in html
+    finally:
+        process.run(
+            [str(clud_binary), "daemon", "stop"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        httpd.shutdown()

@@ -79,6 +79,10 @@ pub struct ToastPumpOptions {
     pub cols: u16,
     pub image_id: u32,
     pub process_gear: bool,
+    /// Optional resting xterm title used when `fallback == Fallback::Title` and
+    /// no transient toast or bridge usage is occupying the title bar (e.g.
+    /// `clud --antigravity` surfacing active `SOUL.md` even without a gear icon).
+    pub resting_title: Option<String>,
 }
 
 /// Shared with the stdin path: the close button to hit-test, present only
@@ -165,6 +169,7 @@ pub struct Compositor {
     usage_writer: Option<Arc<StatusStateWriter>>,
     image_id: u32,
     process_gear: bool,
+    resting_title: Option<String>,
     gear_drawn: bool,
     shadow: vt100::Parser,
     /// Rewrites the sequences `vt100` drops before they reach `shadow` (#2028).
@@ -201,6 +206,7 @@ impl Compositor {
             usage_writer: options.usage,
             image_id: options.image_id,
             process_gear: options.process_gear,
+            resting_title: options.resting_title.clone(),
             gear_drawn: false,
             shadow: vt100::Parser::new(rows, cols, 0),
             shadow_feed: super::shadow_input::ShadowFeed::default(),
@@ -208,7 +214,7 @@ impl Compositor {
             input: Arc::new(ToastInput::default()),
             visible: None,
             drawn: Drawn::None,
-            pending: false,
+            pending: options.resting_title.is_some(),
             deferred_since: None,
             transmitted: None,
             repaint_screen: false,
@@ -502,7 +508,11 @@ impl Compositor {
             }
         } else {
             if target == Target::Title {
-                out.extend(self.draw_usage_title());
+                if self.usage.is_some() && !self.cpu_target() {
+                    out.extend(self.draw_usage_title());
+                } else if let Some(title) = self.resting_title.clone() {
+                    out.extend(self.draw_title_text(&title));
+                }
             } else {
                 self.input.set(None);
             }
@@ -514,9 +524,8 @@ impl Compositor {
 
     fn target(&self) -> Target {
         if self.visible.is_none() {
-            if self.usage.is_some()
-                && !self.cpu_target()
-                && matches!(self.fallback, Fallback::Title)
+            if matches!(self.fallback, Fallback::Title)
+                && ((self.usage.is_some() && !self.cpu_target()) || self.resting_title.is_some())
             {
                 return Target::Title;
             }

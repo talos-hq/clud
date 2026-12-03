@@ -12,6 +12,13 @@ use super::remote_org::validate_org_slug;
 
 pub const SOULS_CONFIG_VERSION: u32 = 1;
 const SOULS_CONFIG_FILE: &str = "souls.json";
+/// Environment override for GitHub org `.github` auto-discovery (`0`/`false`/`off`/`no` disables).
+pub const AUTO_ORG_ENV: &str = "CLUD_SOUL_AUTO_ORG";
+/// Test/mirror base URL for fast raw GitHub `SOUL.md` probes.
+pub const GITHUB_RAW_BASE_ENV: &str = "CLUD_SOUL_GITHUB_RAW_BASE";
+/// Optional test/mirror base URL for GitHub `.github` git clones.
+pub const GITHUB_GIT_BASE_ENV: &str = "CLUD_SOUL_GITHUB_GIT_BASE";
+const DEFAULT_GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
 
 /// How a configured soul source is fetched or read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,10 +49,11 @@ pub struct SoulBinding {
 pub struct SoulsConfig {
     #[serde(default = "default_version")]
     pub version: u32,
-    /// Opt-in zero-config discovery of `https://github.com/<org>/.github`
+    /// Zero-config discovery of `https://github.com/<org>/.github`
     /// when working inside a GitHub org repo with no explicit `--org` binding.
-    /// Off by default so untrusted third-party repos never silently inject prompts.
-    #[serde(default)]
+    /// Enabled by default; disable with `clud set-soul --auto-org false` or
+    /// `CLUD_SOUL_AUTO_ORG=0`.
+    #[serde(default = "default_auto_discover")]
     pub auto_discover_github_org: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<SoulBinding>,
@@ -58,11 +66,15 @@ fn default_version() -> u32 {
     SOULS_CONFIG_VERSION
 }
 
+fn default_auto_discover() -> bool {
+    true
+}
+
 impl Default for SoulsConfig {
     fn default() -> Self {
         Self {
             version: SOULS_CONFIG_VERSION,
-            auto_discover_github_org: false,
+            auto_discover_github_org: true,
             default: None,
             orgs: BTreeMap::new(),
         }
@@ -121,6 +133,53 @@ pub fn is_valid_cache_key(key: &str) -> bool {
 pub fn github_org_default_source(org: &str) -> Result<String, String> {
     let slug = validate_org_slug(org)?;
     Ok(format!("https://github.com/{slug}/.github"))
+}
+
+/// Effective GitHub org auto-discovery setting after applying `CLUD_SOUL_AUTO_ORG`.
+#[must_use]
+pub fn auto_org_effective(cfg: &SoulsConfig) -> bool {
+    let env_val = std::env::var(AUTO_ORG_ENV).ok();
+    auto_org_effective_with_env(cfg, env_val.as_deref())
+}
+
+#[must_use]
+pub fn auto_org_effective_with_env(cfg: &SoulsConfig, env_val: Option<&str>) -> bool {
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => cfg.auto_discover_github_org,
+    }
+}
+
+/// Raw HTTP URL for probing `<org>/.github/HEAD/SOUL.md`, respecting `CLUD_SOUL_GITHUB_RAW_BASE`.
+pub fn github_raw_soul_url(org: &str) -> Result<String, String> {
+    let slug = validate_org_slug(org)?;
+    let base = std::env::var(GITHUB_RAW_BASE_ENV)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GITHUB_RAW_BASE.to_string());
+    Ok(format!("{base}/{slug}/.github/HEAD/SOUL.md"))
+}
+
+/// Git clone URL to upgrade a raw auto-org hit with `soul.json` + `skills/`.
+/// Returns `Ok(None)` when `CLUD_SOUL_GITHUB_RAW_BASE` is overridden for tests
+/// without an explicit `CLUD_SOUL_GITHUB_GIT_BASE`, keeping loopback tests offline.
+pub fn github_git_fetch_source(org: &str) -> Result<Option<String>, String> {
+    let slug = validate_org_slug(org)?;
+    if let Ok(git_base) = std::env::var(GITHUB_GIT_BASE_ENV) {
+        let trimmed = git_base.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Ok(Some(format!("{trimmed}/{slug}/.github")));
+        }
+    }
+    let raw_overridden = std::env::var(GITHUB_RAW_BASE_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if raw_overridden {
+        return Ok(None);
+    }
+    Ok(Some(github_org_default_source(&slug)?))
 }
 
 /// Validate a raw user-supplied soul source string and classify its transport.
@@ -401,5 +460,19 @@ mod tests {
             loaded.orgs["talos-hq"].source,
             "https://github.com/talos-hq/.github"
         );
+    }
+
+    #[test]
+    fn auto_discover_defaults_true_and_respects_explicit_false_and_env() {
+        assert!(SoulsConfig::default().auto_discover_github_org);
+        let legacy_missing: SoulsConfig = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(legacy_missing.auto_discover_github_org);
+        let explicit_off: SoulsConfig =
+            serde_json::from_str(r#"{"version":1,"auto_discover_github_org":false}"#).unwrap();
+        assert!(!explicit_off.auto_discover_github_org);
+        assert!(!auto_org_effective_with_env(&legacy_missing, Some("0")));
+        assert!(!auto_org_effective_with_env(&legacy_missing, Some("false")));
+        assert!(auto_org_effective_with_env(&explicit_off, Some("1")));
+        assert!(!auto_org_effective_with_env(&explicit_off, None));
     }
 }

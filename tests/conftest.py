@@ -27,6 +27,9 @@ scrub_clud_session_env(os.environ)
 scrub_clud_session_path(os.environ)
 # Test children may only use fake secret acquisition, never the user's desktop.
 os.environ["CLUD_TEST_NO_SECRET_UI"] = "1"
+# Keep offline tests deterministic: zero-config GitHub org SOUL.md discovery is
+# disabled by default in pytest and opted into explicitly by test_set_soul.py.
+os.environ["CLUD_SOUL_AUTO_ORG"] = "0"
 # pr_merge_watch's post-merge step deletes a real head branch through gh
 # (DD-230); tests that follow a fake PR to MERGED must never reach GitHub.
 os.environ["CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP"] = "1"

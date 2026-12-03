@@ -150,6 +150,7 @@
     <button class="tab" data-tab="tools">Tools</button>
     <button class="tab" data-tab="telemetry">Telemetry</button>
     <button class="tab" data-tab="processes">Processes</button>
+    <button class="tab" data-tab="souls">Souls</button>
   </div>
 
   <section id="sessions" class="active">
@@ -190,10 +191,19 @@
   </section>
 
   <section id="processes">
+    <div id="session-soul-card" class="card" style="display: none;"></div>
     <div class="card process-root">
       <h2>Live clud process trees <span id="processes-count" class="meta"></span></h2>
       <p class="meta">Cached daemon sample. CWD is shown when the originating session recorded one.</p>
       <div id="processes-body"><p class="empty">loading…</p></div>
+    </div>
+  </section>
+
+  <section id="souls">
+    <div class="card">
+      <h2>Active &amp; configured SOUL.md <span id="souls-count" class="meta"></span></h2>
+      <div id="souls-meta" class="meta" style="margin-bottom: 10px;">loading…</div>
+      <div id="souls-body"><p class="empty">loading…</p></div>
     </div>
   </section>
 
@@ -230,7 +240,7 @@
 
   <script>
     const POLL_MS = 5000;
-    const TABS = ['sessions', 'gc', 'repos', 'ctrl-c', 'tools', 'telemetry', 'processes'];
+    const TABS = ['sessions', 'gc', 'repos', 'ctrl-c', 'tools', 'telemetry', 'processes', 'souls'];
     const DEFAULT_TAB = 'sessions';
     let lastState = null;
     let currentRoute = { tab: DEFAULT_TAB, telemetryPid: null };
@@ -275,6 +285,7 @@
         document.getElementById(currentRoute.tab).classList.add('active');
       }
       if (currentRoute.tab === 'processes' && lastState) renderProcesses(lastState);
+      if (currentRoute.tab === 'souls' && lastState) renderSouls(lastState);
     }
 
     document.querySelectorAll('.tab').forEach(tab => {
@@ -397,6 +408,7 @@
           <td class="metric">${esc(fmtDateTime(s.exited_at))}</td>
           <td class="metric">${esc(fmtMs(s.duration_ms))}</td>
           <td class="metric">${renderCtrlC(s.ctrl_c)}</td>
+          <td>${renderSoulCell(s.soul)}</td>
           <td class="path">${esc(s.repo_root || '-')}</td>
           <td class="path">${esc(s.cwd || '-')}</td>
           <td class="command">${esc(commandText(s))}</td>
@@ -404,8 +416,92 @@
       document.getElementById('sessions-body').innerHTML = `
         <table>
           <thead><tr>
-            <th>id</th><th>backend</th><th>kind</th><th>state</th><th>launched</th><th>exited</th><th>duration</th><th>ctrl-c</th><th>repo</th><th>cwd</th><th>launched with</th>
+            <th>id</th><th>backend</th><th>kind</th><th>state</th><th>launched</th><th>exited</th><th>duration</th><th>ctrl-c</th><th>soul</th><th>repo</th><th>cwd</th><th>launched with</th>
           </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>`;
+    }
+
+    function renderSoulCell(soul) {
+      if (!soul || !soul.layers || !soul.layers.length) return '<span class="meta">-</span>';
+      return soul.layers.map(l => {
+        const auto = l.auto_discovered ? ' <span class="badge live">auto</span>' : '';
+        return `<span class="badge kind">${esc(l.scope)}</span>${auto} <span>${esc(l.name)}</span>`;
+      }).join('<br/>');
+    }
+
+    function renderSessionSoulCard(state, origin) {
+      const card = document.getElementById('session-soul-card');
+      if (!card) return;
+      if (origin === null) {
+        card.style.display = 'none';
+        card.innerHTML = '';
+        return;
+      }
+      const sessions = (state.sessions || []).filter(s => s.clud_pid === origin);
+      const match = sessions.find(s => s.live && s.soul) || sessions.find(s => s.soul) || sessions[0];
+      card.style.display = '';
+      if (!match || !match.soul || !match.soul.layers || !match.soul.layers.length) {
+        card.innerHTML = `
+          <h2>Session SOUL.md <span class="badge gone">none active</span></h2>
+          <p class="meta">No SOUL.md was attached to launch PID ${esc(origin)}. <a href="/souls" style="color: var(--accent);">Inspect configured souls</a></p>`;
+        return;
+      }
+      const rows = match.soul.layers.map(l => `
+        <tr>
+          <td><span class="badge kind">${esc(l.scope)}</span>${l.auto_discovered ? '<span class="badge live">auto</span>' : ''}</td>
+          <td><b>${esc(l.name)}</b></td>
+          <td class="path">${esc(l.soul_path)}</td>
+          <td class="path">${esc(l.source)}</td>
+        </tr>`).join('');
+      const skillsHtml = match.soul.skills && match.soul.skills.length
+        ? `<div class="meta" style="margin-top:8px;">Skills: ${match.soul.skills.map(s => `<span class="badge kind">${esc(s)}</span>`).join(' ')}</div>`
+        : '';
+      card.innerHTML = `
+        <h2>Session SOUL.md <span class="badge live">active (${match.soul.layers.length})</span></h2>
+        <table>
+          <thead><tr><th>scope</th><th>name</th><th>SOUL.md path</th><th>source</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        ${skillsHtml}
+        <p class="meta" style="margin-top:8px;"><a href="/souls" style="color: var(--accent);">View all configured &amp; auto-discovered souls →</a></p>`;
+    }
+
+    function renderSouls(state) {
+      const souls = state.souls;
+      const countEl = document.getElementById('souls-count');
+      const metaEl = document.getElementById('souls-meta');
+      const bodyEl = document.getElementById('souls-body');
+      if (!souls) {
+        countEl.textContent = '';
+        metaEl.textContent = 'soul snapshot unavailable';
+        bodyEl.innerHTML = '<p class="empty">no soul data available.</p>';
+        return;
+      }
+      const entries = [];
+      if (souls.default) entries.push(souls.default);
+      for (const o of (souls.orgs || [])) entries.push(o);
+      for (const a of (souls.cached_auto_orgs || [])) entries.push(a);
+      countEl.textContent = entries.length ? `(${entries.length})` : '';
+      metaEl.innerHTML = souls.auto_discover_github_org
+        ? 'GitHub org <code>&lt;org&gt;/.github/SOUL.md</code> auto-discovery: <span class="badge live">enabled</span>'
+        : 'GitHub org auto-discovery: <span class="badge gone">disabled</span>';
+      if (!entries.length) {
+        bodyEl.innerHTML = '<p class="empty">no configured or cached org souls yet. Launch clud inside a GitHub org repo with <code>&lt;org&gt;/.github/SOUL.md</code> or run <code>clud set-soul</code>.</p>';
+        return;
+      }
+      const rows = entries.map(e => `
+        <tr>
+          <td><span class="badge kind">${esc(e.scope)}</span>${e.auto_discovered ? '<span class="badge live">auto</span>' : ''}</td>
+          <td><b>${esc(e.name)}</b></td>
+          <td>${e.stale ? '<span class="badge warn">stale</span>' : '<span class="badge live">fresh</span>'}</td>
+          <td class="path">${esc(e.soul_path || '-')}</td>
+          <td class="path">${esc(e.source)}</td>
+          <td>${(e.skills || []).map(s => `<span class="badge kind">${esc(s)}</span>`).join(' ') || '<span class="meta">-</span>'}</td>
+        </tr>`).join('');
+      bodyEl.innerHTML = `
+        <table>
+          <thead><tr><th>scope</th><th>name</th><th>cache</th><th>SOUL.md path</th><th>source</th><th>skills</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>`;
     }
@@ -665,6 +761,7 @@
       const sessionPath = location.pathname.match(/^\/processes\/(\d+)\/(\d+)\/?$/);
       const origin = sessionPath ? Number(sessionPath[1]) : null;
       const start = sessionPath ? Number(sessionPath[2]) : null;
+      renderSessionSoulCard(state, origin);
       const allRows = (state.process_tree && state.process_tree.rows) || [];
       const rows = origin === null
         ? allRows.filter(r => !r.exited_at_ms)
@@ -887,6 +984,7 @@
         renderRepos(state);
         renderCtrlCEvents(state);
         renderProcesses(state);
+        renderSouls(state);
       } catch (err) {
         document.getElementById('daemon-meta').textContent =
           `connection lost: ${err}`;

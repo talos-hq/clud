@@ -36,6 +36,7 @@ fn cross_route_plan() -> LaunchPlan {
         soul_env: Vec::new(),
         soul_notice: None,
         soul_notice_colored: None,
+        soul: None,
         codex_model: None,
         model_selection: None,
         failover: None,
