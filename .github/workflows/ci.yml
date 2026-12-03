@@ -532,8 +532,19 @@ jobs:
           prebuild-deps: none
           linker: platform-default
           cache-payload-warn-bytes: 2GiB
+      - name: Prepare cross targets
+        run: |
+          soldr prepare --target all
+          soldr daemon stop || true
       - name: Run soldr lint
-        run: soldr lint --check --cross-dylint
+        run: |
+          log="$RUNNER_TEMP/soldr-lint.log"
+          if ! soldr lint --check --cross-dylint 2>&1 | tee "$log"; then
+            grep -q "lost the connection to the soldr daemon" "$log" || exit 1
+            echo "::warning::soldr daemon disconnected after syslib fetch; retrying once"
+            soldr daemon stop || true
+            soldr lint --check --cross-dylint
+          fi
 
   # ----------------------------------------------------------------- core ---
   # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost

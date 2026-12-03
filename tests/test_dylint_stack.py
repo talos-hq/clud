@@ -45,7 +45,7 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
         assert toolchain["toolchain"]["channel"] == DYLINT_NIGHTLY, lint_dir
     lint_job = _lint_job_text()
 
-    assert "run: soldr lint --check --cross-dylint" in lint_job
+    assert "soldr lint --check --cross-dylint" in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
     assert f"dylint-toolchain: {DYLINT_NIGHTLY}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
@@ -80,7 +80,7 @@ def test_unified_lint_job_runs_soldr_lint_without_scaffolding() -> None:
     """Single unified `soldr lint --check --cross-dylint` pass; no sharded `_dylint.yml`."""
     assert not (ROOT / ".github" / "workflows" / "_dylint.yml").exists()
     lint_job = _lint_job_text()
-    assert "run: soldr lint --check --cross-dylint" in lint_job
+    assert "soldr lint --check --cross-dylint" in lint_job
     assert "cargo install cargo-dylint" not in lint_job
     assert "build-std" not in lint_job
     assert "rustup target add" not in lint_job
