@@ -81,7 +81,8 @@ permissions:
 jobs:
   # A queue ref carries the base commit (gh-readonly-queue/main/pr-<N>-<sha>),
   # so the concurrency group above never pairs a PR's rebuilt queue run with
-  # the one main's movement replaced; this cancels the older one (#2048).
+  # the one main's movement replaced; this cancels older runs for the same PR
+  # (#2048) as well as live queue runs whose ref GitHub deleted on eviction.
   cancel-superseded:
     name: Cancel superseded queue runs
     if: ${{ !cancelled() && github.event_name == 'merge_group' }}
