@@ -48,6 +48,25 @@
     return null;
   }
 
+  var LEGACY_WINDOWS = {
+    "5.1": "Windows XP",
+    "5.2": "Windows XP",
+    "6.0": "Windows Vista",
+    "6.1": "Windows 7",
+    "6.2": "Windows 8",
+    "6.3": "Windows 8.1"
+  };
+
+  function detectUnsupportedWindows(info) {
+    var ua = lower(info.userAgent);
+    var match = /windows nt (\d+)\.(\d+)/.exec(ua);
+    if (!match) return null;
+    var major = parseInt(match[1], 10);
+    if (major >= 10) return null;
+    var key = match[1] + "." + match[2];
+    return LEGACY_WINDOWS[key] || ("Windows (NT " + key + ")");
+  }
+
   var OS_LABELS = { darwin: "macOS", windows: "Windows", linux: "Linux" };
   var ARCH_LABELS = {
     darwin: { aarch64: "Apple Silicon (aarch64)", x86_64: "Intel (x86_64)" },
@@ -56,11 +75,14 @@
   };
   var MAC_ASSUMPTION = "assuming Apple Silicon (aarch64) — most Macs since 2020";
   var INTEL_OVERRIDE = "Switch to Intel.";
+  var WINDOWS_FLOOR_REASON =
+    "clud and clud-setup.exe require 64-bit Windows 10 or newer (Windows 10/11).";
 
   function detect(info) {
     info = info || {};
     var os = detectOs(info);
     var arch = os ? detectArch(os, info) : null;
+    var unsupportedWindows = os === "windows" ? detectUnsupportedWindows(info) : null;
     var assumed = false;
     if (os === "darwin" && !arch && !info.uaArch) {
       // Only a missing hint is assumed; a refused or 32-bit hint stays unknown.
@@ -68,16 +90,20 @@
       assumed = true;
     }
     var label = null;
-    if (os) {
+    if (unsupportedWindows) {
+      label = unsupportedWindows + (arch ? " · " + ARCH_LABELS.windows[arch] : "");
+    } else if (os) {
       label = OS_LABELS[os] + " · " + (assumed ? MAC_ASSUMPTION
         : arch ? ARCH_LABELS[os][arch] : "architecture unknown");
     }
     return {
       os: os,
       arch: arch,
-      recommended: Boolean(os && arch),
+      recommended: Boolean(os && arch && !unsupportedWindows),
       assumed: assumed,
       label: label,
+      unsupportedOs: unsupportedWindows,
+      unsupportedReason: unsupportedWindows ? WINDOWS_FLOOR_REASON : null,
       override: assumed ? { label: INTEL_OVERRIDE, os: "darwin", arch: "x86_64" } : null
     };
   }
@@ -92,6 +118,8 @@
       recommended: true,
       assumed: false,
       label: OS_LABELS[os] + " · " + ARCH_LABELS[os][arch] + " (chosen)",
+      unsupportedOs: null,
+      unsupportedReason: null,
       override: null
     };
   }
@@ -99,6 +127,10 @@
   function statusText(result) {
     if (!result || !result.label) {
       return "Could not detect a supported system. Choose your download below.";
+    }
+    if (result.unsupportedReason) {
+      return "Detected: " + result.label + " (unsupported). " + result.unsupportedReason +
+        " Upgrade to Windows 10+ or pick another platform below for a different machine.";
     }
     if (!result.recommended) return "Detected: " + result.label + ". Choose your download below.";
     if (result.override) return "Detected: " + result.label + ".";
@@ -174,7 +206,8 @@
       show(doc, row, "Detected: macOS. This download runs on Apple Silicon and Intel.", null);
       return;
     }
-    show(doc, row, statusText(row ? result : { label: result.label }), row && result.override);
+    var display = row || result.unsupportedReason ? result : { label: result.label };
+    show(doc, row, statusText(display), row && result.override);
   }
 
   function start(nav, doc) {

@@ -94,8 +94,18 @@ Intel"), so neither the assumption nor the switch is shown. The guess is
 always labelled, never silent; WebGL is not
 consulted because Safari reports `Apple GPU` on Intel Macs too. A real
 client-hint answer is used as-is with no override. Phones, tablets (including
-desktop-mode iPadOS), Chrome OS, 32-bit hosts and unknown agents get no
-recommendation, only the full list. A detected system pre-selects the
+desktop-mode iPadOS), Chrome OS, 32-bit hosts, pre-Windows 10 Windows
+(`Windows NT 5.x` / `6.0`–`6.3`, i.e. XP/Vista/7/8/8.1), and unknown agents get no
+recommendation, only the full list. Legacy Windows visitors receive an explicit
+in-page compatibility warning before downloading or launching `clud-setup.exe`
+naming the **64-bit Windows 10 or newer** floor (#3027). The static HTML also
+publishes that floor and calls out the `kernel32.dll` /
+`GetSystemTimePreciseAsFileTime` failure mode on Windows 7/8/8.1 (verified by PE
+import audit of `clud-2.8.77-x86_64-pc-windows-msvc.exe`: Rust `std` hard-imports
+`kernel32.dll!GetSystemTimePreciseAsFileTime`,
+`api-ms-win-core-synch-l1-2-0.dll!WaitOnAddress`/`WakeByAddressAll`/`WakeByAddressSingle`,
+`bcryptprimitives.dll!ProcessPrng`, and UCRT, and runtime PTY support requires
+ConPTY). A detected system pre-selects the
 `<select id="platform-select">` entry and fills the primary download button
 with the exact asset name; the status chip and the dropdown let the visitor
 override it. The page is one self-contained HTML file (inline CSS and JS,
