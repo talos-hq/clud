@@ -1,8 +1,10 @@
 //! `clud set-soul`: remote/local `SOUL.md` personas, org-level auto-attach,
 //! session-scoped structured skills, and immutable disk + daemon HTTP caching.
 
+pub mod auto_org;
 pub mod cache;
 pub mod config;
+pub mod dashboard;
 pub mod remote_org;
 
 use std::io::IsTerminal;
@@ -15,6 +17,10 @@ use crate::args::SetSoulArgs;
 
 pub use cache::{copy_regular_tree, MaterializedSoul, SoulSkill};
 pub use config::{SoulBinding, SoulKind, SoulsConfig};
+pub use dashboard::{
+    dashboard_snapshot, DashboardSoulEntry, DashboardSoulsView, SoulLayerSummary,
+    SoulSessionSummary,
+};
 pub use remote_org::{detect_repo_org, validate_org_slug, RepoOrg};
 
 pub const SOUL_ENV_PATH: &str = "CLUD_SOUL_PATH";
@@ -51,6 +57,8 @@ pub const MAX_DIRECTIVE_CHARS: usize = 400;
 pub struct ActiveSoulLayer {
     /// `None` for the user's default soul, `Some(org)` for an org-bound soul.
     pub org: Option<String>,
+    /// True when loaded via zero-config GitHub `<org>/.github` auto-discovery.
+    pub auto_discovered: bool,
     pub soul: MaterializedSoul,
 }
 
@@ -153,19 +161,24 @@ impl ActiveSoulBundle {
     /// Format the launch stderr notification line (colored ANSI when `use_color` is true).
     #[must_use]
     pub fn format_notice(&self, use_color: bool) -> String {
+        let has_auto = self.layers.iter().any(|l| l.auto_discovered);
         let layer_desc: Vec<String> = self
             .layers
             .iter()
             .map(|layer| {
                 let name = sanitize_single_line(&layer.soul.name);
                 let path = sanitize_single_line(&plain_str(&layer.soul.soul_path));
-                match (&layer.org, use_color) {
-                    (Some(org), true) => {
+                match (&layer.org, layer.auto_discovered, use_color) {
+                    (Some(org), true, true) => {
+                        format!("\x1b[1m{name}\x1b[0m \x1b[35m[org:{org}, auto]\x1b[0m -> {path}")
+                    }
+                    (Some(org), true, false) => format!("{name} [org:{org}, auto] -> {path}"),
+                    (Some(org), false, true) => {
                         format!("\x1b[1m{name}\x1b[0m \x1b[35m[org:{org}]\x1b[0m -> {path}")
                     }
-                    (Some(org), false) => format!("{name} [org:{org}] -> {path}"),
-                    (None, true) => format!("\x1b[1m{name}\x1b[0m -> {path}"),
-                    (None, false) => format!("{name} -> {path}"),
+                    (Some(org), false, false) => format!("{name} [org:{org}] -> {path}"),
+                    (None, _, true) => format!("\x1b[1m{name}\x1b[0m -> {path}"),
+                    (None, _, false) => format!("{name} -> {path}"),
                 }
             })
             .collect();
@@ -190,14 +203,19 @@ impl ActiveSoulBundle {
                 slugs.join(", ")
             )
         };
+        let auto_hint = if has_auto {
+            " (disable: clud set-soul --auto-org false)"
+        } else {
+            ""
+        };
         if use_color {
             format!(
-                "\x1b[36m[clud] soul active:\x1b[0m {}{skills_part}",
+                "\x1b[36m[clud] soul active:\x1b[0m {}{skills_part}{auto_hint}",
                 layer_desc.join(" | ")
             )
         } else {
             format!(
-                "[clud] soul active: {}{skills_part}",
+                "[clud] soul active: {}{skills_part}{auto_hint}",
                 layer_desc.join(" | ")
             )
         }
@@ -222,7 +240,13 @@ pub fn resolve_for_cwd(home: &Path, cwd: &Path) -> Option<ActiveSoulBundle> {
 #[must_use]
 pub fn resolve_with_config(home: &Path, cwd: &Path, cfg: &SoulsConfig) -> Option<ActiveSoulBundle> {
     let detected = detect_repo_org(cwd);
-    resolve_with_detected(home, cfg, detected.as_ref(), true)
+    resolve_with_detected(
+        home,
+        cfg,
+        detected.as_ref(),
+        true,
+        cfg.auto_discover_github_org,
+    )
 }
 
 fn resolve_with_detected(
@@ -230,6 +254,7 @@ fn resolve_with_detected(
     cfg: &SoulsConfig,
     detected: Option<&RepoOrg>,
     write_cache: bool,
+    auto_org_enabled: bool,
 ) -> Option<ActiveSoulBundle> {
     let mut layers: Vec<ActiveSoulLayer> = Vec::new();
 
@@ -239,6 +264,7 @@ fn resolve_with_detected(
         {
             layers.push(ActiveSoulLayer {
                 org: None,
+                auto_discovered: false,
                 soul: mat,
             });
         }
@@ -251,10 +277,11 @@ fn resolve_with_detected(
             {
                 layers.push(ActiveSoulLayer {
                     org: Some(repo_org.org.clone()),
+                    auto_discovered: false,
                     soul: mat,
                 });
             }
-        } else if cfg.auto_discover_github_org && repo_org.is_github() {
+        } else if auto_org_enabled && repo_org.is_github() {
             if let Ok(auto_src) = config::github_org_default_source(&repo_org.org) {
                 let synthetic = SoulBinding {
                     source: auto_src,
@@ -267,6 +294,7 @@ fn resolve_with_detected(
                 {
                     layers.push(ActiveSoulLayer {
                         org: Some(repo_org.org.clone()),
+                        auto_discovered: true,
                         soul: mat,
                     });
                 }
@@ -296,10 +324,10 @@ fn resolve_with_detected(
 
 /// Host launch resolver: returns `None` under `cfg!(test)` (preserving exact
 /// unit-test argv pinning), when `--no-soul` / `CLUD_NO_SOUL=1` is set, or
-/// when no soul matches `cwd`. When `dry_run` is `false`, triggers a
-/// best-effort non-blocking daemon refresh if a cached remote soul is stale or
-/// opt-in org discovery applies. When `dry_run` is `true`, performs zero
-/// network I/O and zero cache writes.
+/// when no soul matches `cwd`. When `dry_run` is `false` and GitHub org
+/// auto-discovery applies on a cold cache, runs a bounded synchronous probe so
+/// launch #1 immediately loads and announces `<org>/.github/SOUL.md`. When
+/// `dry_run` is `true`, performs zero network I/O and zero cache writes.
 #[must_use]
 pub fn resolve_for_host_launch(
     cwd: Option<&Path>,
@@ -314,14 +342,12 @@ pub fn resolve_for_host_launch(
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())?;
     let cfg = config::load_config(&home).ok()?;
+    let auto_org = config::auto_org_effective(&cfg);
     let detected = detect_repo_org(&target_cwd);
-    let bundle = resolve_with_detected(&home, &cfg, detected.as_ref(), !dry_run);
+    let mut bundle = resolve_with_detected(&home, &cfg, detected.as_ref(), !dry_run, auto_org);
 
     if !dry_run {
-        let needs_refresh = bundle
-            .as_ref()
-            .is_some_and(ActiveSoulBundle::has_stale_layer);
-        let needs_auto_org = cfg.auto_discover_github_org
+        let needs_cold_auto_org = auto_org
             && detected.as_ref().is_some_and(|repo_org| {
                 repo_org.is_github()
                     && !cfg.orgs.contains_key(&repo_org.org)
@@ -329,7 +355,17 @@ pub fn resolve_for_host_launch(
                         .ok()
                         .is_some_and(|src| cache::needs_auto_org_probe(&home, &src))
             });
-        if needs_refresh || needs_auto_org {
+        if needs_cold_auto_org {
+            if let Some(repo_org) = detected.as_ref() {
+                if auto_org::probe_and_cache_github_org(&home, &repo_org.org).is_some() {
+                    bundle = resolve_with_detected(&home, &cfg, detected.as_ref(), true, auto_org);
+                }
+            }
+        }
+        let needs_refresh = bundle
+            .as_ref()
+            .is_some_and(ActiveSoulBundle::has_stale_layer);
+        if needs_refresh {
             trigger_background_daemon_refresh(&target_cwd);
         }
     }
@@ -421,6 +457,7 @@ struct ShowActiveLayer {
     name: String,
     source: String,
     soul_path: String,
+    auto_discovered: bool,
     stale: bool,
     skill_count: usize,
 }
@@ -645,6 +682,7 @@ fn handle_show(home: &Path, cwd: &Path, cfg: &SoulsConfig, as_json: bool) -> Res
                     name: l.soul.name.clone(),
                     source: l.soul.source.clone(),
                     soul_path: plain_str(&l.soul.soul_path),
+                    auto_discovered: l.auto_discovered,
                     stale: l.soul.stale,
                     skill_count: l.soul.skills.len(),
                 })
@@ -658,7 +696,7 @@ fn handle_show(home: &Path, cwd: &Path, cfg: &SoulsConfig, as_json: bool) -> Res
 
     let out = ShowOutput {
         config_path: plain_str(&config::config_path(home)),
-        auto_discover_github_org: cfg.auto_discover_github_org,
+        auto_discover_github_org: config::auto_org_effective(cfg),
         default: cfg.default.clone(),
         orgs: cfg.orgs.clone(),
         cwd_org,
@@ -672,7 +710,7 @@ fn handle_show(home: &Path, cwd: &Path, cfg: &SoulsConfig, as_json: bool) -> Res
         );
         return Ok(());
     }
-    if out.default.is_none() && out.orgs.is_empty() {
+    if out.default.is_none() && out.orgs.is_empty() && out.active.is_empty() {
         println!("[clud] no soul configured. Set one with `clud set-soul <url-or-path>` or `clud set-soul --org <github-org>`.");
         return Ok(());
     }
@@ -687,8 +725,9 @@ fn handle_show(home: &Path, cwd: &Path, cfg: &SoulsConfig, as_json: bool) -> Res
     }
     if !out.active.is_empty() {
         for layer in &out.active {
+            let auto_tag = if layer.auto_discovered { ", auto" } else { "" };
             println!(
-                "active [{}]: {} -> {} ({} skills{})",
+                "active [{}{auto_tag}]: {} -> {} ({} skills{})",
                 layer.scope,
                 layer.name,
                 layer.soul_path,
@@ -795,5 +834,41 @@ mod tests {
         let plain = bundle.format_notice(false);
         assert!(!plain.contains('\x1b'));
         assert!(plain.contains("[org:talos-hq]"));
+    }
+
+    #[test]
+    fn auto_discovered_org_layer_is_tagged_in_notice_and_summary() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let home = tmp.path().join("home");
+        let work_repo = tmp.path().join("work-repo");
+        fs::create_dir_all(work_repo.join(".git")).unwrap();
+        fs::write(
+            work_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = https://github.com/forge-ci/soldr.git\n",
+        )
+        .unwrap();
+
+        let auto_binding = SoulBinding {
+            source: "https://github.com/forge-ci/.github".into(),
+            kind: SoulKind::Git,
+            git_ref: None,
+            updated_at: 0,
+        };
+        cache::commit_raw_soul_bytes(&home, &auto_binding, b"# Forge CI Soul\n", None).unwrap();
+
+        let cfg = SoulsConfig::default();
+        let bundle = resolve_with_config(&home, &work_repo, &cfg).unwrap();
+        assert_eq!(bundle.layers.len(), 1);
+        assert!(bundle.layers[0].auto_discovered);
+        let notice = bundle.format_notice(false);
+        assert!(notice.contains("[org:forge-ci, auto]"), "{notice}");
+        assert!(
+            notice.contains("clud set-soul --auto-org false"),
+            "{notice}"
+        );
+        let summary = bundle.summary();
+        assert_eq!(summary.layers.len(), 1);
+        assert!(summary.layers[0].auto_discovered);
+        assert!(summary.toast_label().contains("[org:forge-ci, auto]"));
     }
 }

@@ -1467,6 +1467,9 @@ fn build_launch_plan_for_target_at(
             .unwrap_or_default(),
         soul_notice: active_soul.as_ref().map(|s| s.format_notice(false)),
         soul_notice_colored: active_soul.as_ref().map(|s| s.format_notice(true)),
+        soul: active_soul
+            .as_ref()
+            .map(crate::soul::ActiveSoulBundle::summary),
         codex_model,
         model_selection,
         failover: args.failover.clone(),

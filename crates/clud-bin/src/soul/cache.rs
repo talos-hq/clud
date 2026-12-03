@@ -517,6 +517,15 @@ pub fn ensure_merged_plugin_dir(
 }
 
 fn fetch_git_soul(home: &Path, binding: &SoulBinding) -> Result<MaterializedSoul, String> {
+    fetch_git_soul_with_timeout(home, binding, &binding.source, GIT_TIMEOUT)
+}
+
+pub(super) fn fetch_git_soul_with_timeout(
+    home: &Path,
+    binding: &SoulBinding,
+    clone_source: &str,
+    timeout: Duration,
+) -> Result<MaterializedSoul, String> {
     let key = source_key(&binding.source);
     let revs_dir = entry_dir(home, &key).join("revs");
     fs::create_dir_all(&revs_dir).map_err(|e| format!("create cache dir: {e}"))?;
@@ -524,7 +533,12 @@ fn fetch_git_soul(home: &Path, binding: &SoulBinding) -> Result<MaterializedSoul
     let content_dir = staging.join("content");
     fs::create_dir_all(&content_dir).map_err(|e| format!("create staging dir: {e}"))?;
 
-    let clone_res = run_safe_git_clone(&binding.source, binding.git_ref.as_deref(), &content_dir);
+    let clone_res = run_safe_git_clone_with_timeout(
+        clone_source,
+        binding.git_ref.as_deref(),
+        &content_dir,
+        timeout,
+    );
     if let Err(err) = clone_res {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
@@ -545,7 +559,12 @@ fn fetch_git_soul(home: &Path, binding: &SoulBinding) -> Result<MaterializedSoul
     commit_staged_snapshot(home, &key, binding, &staging, discovered, commit_sha, None)
 }
 
-fn run_safe_git_clone(source: &str, git_ref: Option<&str>, target: &Path) -> Result<(), String> {
+fn run_safe_git_clone_with_timeout(
+    source: &str,
+    git_ref: Option<&str>,
+    target: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut argv = vec![
         "git".to_string(),
         "-c".to_string(),
@@ -605,11 +624,11 @@ fn run_safe_git_clone(source: &str, git_ref: Option<&str>, target: &Path) -> Res
     let mut output = String::new();
     let started = std::time::Instant::now();
     loop {
-        if started.elapsed() > GIT_TIMEOUT {
+        if started.elapsed() > timeout {
             let _ = proc.kill();
             return Err(format!(
                 "git clone timed out after {}s for `{source}`",
-                GIT_TIMEOUT.as_secs()
+                timeout.as_secs()
             ));
         }
         match proc.read_stdout(Some(Duration::from_millis(100))) {
@@ -679,7 +698,7 @@ fn touch_existing_meta_on_304(
     Err("received 304 Not Modified with no cached snapshot".to_string())
 }
 
-fn looks_like_html_body(text: &str) -> bool {
+pub(super) fn looks_like_html_body(text: &str) -> bool {
     let prefix: String = text
         .trim_start()
         .chars()
@@ -687,6 +706,33 @@ fn looks_like_html_body(text: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
+}
+
+pub(super) fn commit_raw_soul_bytes(
+    home: &Path,
+    binding: &SoulBinding,
+    bytes: &[u8],
+    etag: Option<String>,
+) -> Result<MaterializedSoul, String> {
+    let key = source_key(&binding.source);
+    let revs_dir = entry_dir(home, &key).join("revs");
+    fs::create_dir_all(&revs_dir).map_err(|e| format!("create cache dir: {e}"))?;
+    let staging = revs_dir.join(unique_staging_name());
+    let content_dir = staging.join("content");
+    fs::create_dir_all(&content_dir).map_err(|e| format!("create staging dir: {e}"))?;
+    if let Err(err) = fs::write(content_dir.join("SOUL.md"), bytes) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("write staged SOUL.md: {err}"));
+    }
+
+    let discovered = match discover_soul_in_dir(&content_dir) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    };
+    commit_staged_snapshot(home, &key, binding, &staging, discovered, None, etag)
 }
 
 fn fetch_http_soul(
@@ -759,24 +805,7 @@ fn fetch_http_soul(
         ));
     }
 
-    let revs_dir = entry_dir(home, &key).join("revs");
-    fs::create_dir_all(&revs_dir).map_err(|e| format!("create cache dir: {e}"))?;
-    let staging = revs_dir.join(unique_staging_name());
-    let content_dir = staging.join("content");
-    fs::create_dir_all(&content_dir).map_err(|e| format!("create staging dir: {e}"))?;
-    if let Err(err) = fs::write(content_dir.join("SOUL.md"), &bytes) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(format!("write staged SOUL.md: {err}"));
-    }
-
-    let discovered = match discover_soul_in_dir(&content_dir) {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
-    commit_staged_snapshot(home, &key, binding, &staging, discovered, None, etag)
+    commit_raw_soul_bytes(home, binding, &bytes, etag)
 }
 
 fn commit_staged_snapshot(

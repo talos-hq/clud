@@ -17,6 +17,9 @@ use super::{Severity, Toast, ToastEvent, ToastLaunchCfg, ToastSink};
 pub const DEMO_ENV: &str = "CLUD_TOAST_DEMO";
 pub const DEMO_SECS_ENV: &str = "CLUD_TOAST_DEMO_SECS";
 const DEMO_DEFAULT_SECS: u64 = 20;
+/// Toast key for the launch-time active `SOUL.md` notification.
+pub const SOUL_TOAST_KEY: &str = "soul";
+const SOUL_TOAST_SECS: u64 = 12;
 
 /// The demo toast `env` asks for, if any.
 pub fn demo_toast(env: &dyn Fn(&str) -> Option<String>, now: Instant) -> Option<ToastEvent> {
@@ -39,6 +42,22 @@ pub fn publish_demo_toast(sink: &ToastSink) {
     if let Some(event) = demo_toast(&env, Instant::now()) {
         sink.publish(event);
     }
+}
+
+/// Publish a brief info toast at launch announcing the active `SOUL.md`.
+pub fn publish_soul_toast(sink: &ToastSink, soul: Option<&crate::soul::SoulSessionSummary>) {
+    let Some(summary) = soul else {
+        return;
+    };
+    sink.publish(ToastEvent::Show(
+        Toast::new(
+            SOUL_TOAST_KEY,
+            summary.toast_label(),
+            Severity::Info,
+            Instant::now(),
+        )
+        .expiring_after(Duration::from_secs(SOUL_TOAST_SECS)),
+    ));
 }
 
 /// The launch-wide state writer for toasts and bridge usage, or `None` when
