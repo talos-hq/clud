@@ -782,6 +782,7 @@ pub fn run_plan_subprocess(
         .map(crate::toast::ToastSink::StatusFile)
         .unwrap_or_default();
     crate::toast::launch::publish_demo_toast(&banner_sink);
+    crate::toast::launch::publish_soul_toast(&banner_sink, plan.soul.as_ref());
     let mut cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink);
 
     let runtime =

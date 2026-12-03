@@ -110,6 +110,7 @@ pub(super) fn build_dashboard_state(
         stats,
         process_tree,
         board_repos: crate::daemon::board::snapshot_repos(),
+        souls: crate::home::user_home().map(|home| crate::soul::dashboard_snapshot(&home)),
     })
 }
 
@@ -162,6 +163,7 @@ fn read_session_views(state_dir: &Path) -> io::Result<Vec<SessionView>> {
             worker_port: snap.worker_port,
             live,
             ctrl_c: snap.ctrl_c.map(ctrl_c_profile_view),
+            soul: None,
         });
     }
     // Newest first.
@@ -201,6 +203,7 @@ fn merge_api_sessions(sessions: &mut Vec<SessionView>, state_dir: &Path) {
             worker_port: 0,
             live,
             ctrl_c: None,
+            soul: None,
         });
     }
     sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at.unwrap_or(0)));
@@ -256,6 +259,7 @@ fn merge_registry_sessions(sessions: &mut Vec<SessionView>, live_sessions: Vec<L
             // The registry already filtered by OS PID liveness probe.
             live: true,
             ctrl_c: None,
+            soul: None,
         });
     }
 
@@ -298,6 +302,7 @@ fn merge_launch_records(sessions: &mut Vec<SessionView>, records: Vec<LaunchReco
             worker_port: 0,
             live,
             ctrl_c: None,
+            soul: record.soul,
         });
     }
     sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at.unwrap_or(0)));

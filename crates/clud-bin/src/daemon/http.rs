@@ -418,6 +418,9 @@ pub struct DashboardState {
     /// Live A2A board worktree occupancy snapshot (in-memory, zero extra I/O).
     #[serde(default)]
     pub board_repos: Vec<super::board_agents::RepoOccupancy>,
+    /// Read-only snapshot of configured and auto-discovered `SOUL.md` bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub souls: Option<crate::soul::DashboardSoulsView>,
 }
 
 /// Meta about the daemon serving this dashboard.
@@ -464,6 +467,9 @@ pub struct SessionView {
     pub worker_port: u16,
     pub live: bool,
     pub ctrl_c: Option<CtrlCProfileView>,
+    /// Active `SOUL.md` summary recorded at launch, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul: Option<crate::soul::SoulSessionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

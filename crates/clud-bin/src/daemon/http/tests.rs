@@ -1220,6 +1220,18 @@ fn build_state_surfaces_completed_foreground_launch_records() {
         exit_code: Some(42),
         failure_reason: None,
         metered_warning: None,
+        soul: Some(crate::soul::SoulSessionSummary {
+            layers: vec![crate::soul::SoulLayerSummary {
+                scope: "org:talos-hq".to_string(),
+                org: Some("talos-hq".to_string()),
+                name: "Talos Org Soul".to_string(),
+                source: "https://github.com/talos-hq/.github".to_string(),
+                soul_path: "/tmp/talos/SOUL.md".to_string(),
+                auto_discovered: true,
+                skill_count: 0,
+            }],
+            skills: Vec::new(),
+        }),
     };
     std::fs::write(
         launches_dir.join("1700000000000-4242.json"),
@@ -1233,6 +1245,16 @@ fn build_state_surfaces_completed_foreground_launch_records() {
     assert_eq!(session.id, "launch-1700000000000-4242");
     assert_eq!(session.kind, "direct");
     assert_eq!(session.backend.as_deref(), Some("codex"));
+    assert_eq!(
+        session
+            .soul
+            .as_ref()
+            .and_then(|s| s.layers.first())
+            .map(|l| l.scope.as_str()),
+        Some("org:talos-hq")
+    );
+    assert!(DASHBOARD_HTML.contains("data-tab=\"souls\""));
+    assert!(DASHBOARD_HTML.contains("session-soul-card"));
     assert_eq!(session.launch_mode.as_deref(), Some("subprocess"));
     assert_eq!(session.cwd.as_deref(), Some("/dev/fastled5"));
     assert_eq!(session.repo_root.as_deref(), Some("/dev/fastled5"));

@@ -22,6 +22,7 @@ fn compositor(tier: ToastTier, fallback: Fallback) -> (Compositor, Arc<ToastHub>
         rows: ROWS,
         cols: COLS,
         image_id: IMAGE,
+        resting_title: None,
     });
     (c, hub)
 }
@@ -41,6 +42,7 @@ fn compositor_with_usage(
         rows: ROWS,
         cols: COLS,
         image_id: IMAGE,
+        resting_title: None,
     });
     (c, hub)
 }
@@ -532,6 +534,38 @@ fn session_gear_arms_at_upper_right_and_opens_processes_on_click() {
     assert!(result.bytes.is_empty());
     c.on_child(b"\x1b[?1006l", now);
     assert!(c.input().gear_rect().is_none());
+}
+
+#[test]
+fn resting_title_renders_without_gear_icon_and_restores_on_finish() {
+    let now = Instant::now();
+    let hub = ToastHub::new();
+    let mut c = Compositor::new(ToastPumpOptions {
+        hub: Arc::clone(&hub),
+        tier: ToastTier::Fallback,
+        fallback: Fallback::Title,
+        usage: None,
+        rows: ROWS,
+        cols: COLS,
+        image_id: IMAGE,
+        process_gear: true,
+        resting_title: Some("agy · soul: Talos [org:talos-hq, auto] · clud ui".into()),
+    });
+    assert!(c.input().gear_rect().is_none(), "no gear in Fallback tier");
+    let painted = String::from_utf8_lossy(&c.on_tick(now)).into_owned();
+    assert!(
+        painted.contains("\x1b[22;0t"),
+        "pushes title stack: {painted:?}"
+    );
+    assert!(
+        painted.contains("agy · soul: Talos [org:talos-hq, auto] · clud ui"),
+        "{painted:?}"
+    );
+    let restored = String::from_utf8_lossy(&c.finish()).into_owned();
+    assert!(
+        restored.contains("\x1b[23;0t"),
+        "restores title stack: {restored:?}"
+    );
 }
 
 #[test]

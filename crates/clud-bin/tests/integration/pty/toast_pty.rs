@@ -121,6 +121,7 @@ pub(crate) fn run_composited(
             rows: ROWS,
             cols: COLS,
             image_id: 0x434c_1189,
+            resting_title: None,
         },
     );
     let _ = process.close_impl();

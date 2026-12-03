@@ -161,6 +161,22 @@ pub struct LaunchRecord {
     /// enabled a pay-per-token route, so a later reader cannot miss it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metered_warning: Option<String>,
+    /// Active `SOUL.md` layers attached to this launch, surfaced in the
+    /// gear-icon dashboard and Sessions table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul: Option<crate::soul::SoulSessionSummary>,
+}
+
+/// Inputs for direct non-`LaunchPlan` launches (e.g. `clud --antigravity`).
+#[derive(Debug, Clone)]
+pub struct DirectLaunchRecord {
+    pub source: String,
+    pub backend: String,
+    pub launch_mode: String,
+    pub cwd: Option<String>,
+    pub command: Vec<String>,
+    pub clud_argv: Vec<String>,
+    pub soul: Option<crate::soul::SoulSessionSummary>,
 }
 
 impl LaunchRecord {
@@ -189,19 +205,35 @@ pub fn start_launch(
     plan: &LaunchPlan,
     source: &str,
 ) -> io::Result<LaunchLogHandle> {
+    start_direct_launch(
+        state_dir,
+        DirectLaunchRecord {
+            source: source.to_string(),
+            backend: plan.backend.executable_name().to_string(),
+            launch_mode: plan.launch_mode.as_str().to_string(),
+            cwd: launch_cwd(plan),
+            command: plan.command.clone(),
+            clud_argv: std::env::args().collect(),
+            soul: plan.soul.clone(),
+        },
+    )
+}
+
+pub fn start_direct_launch(
+    state_dir: &Path,
+    input: DirectLaunchRecord,
+) -> io::Result<LaunchLogHandle> {
     let launched_at_ms = unix_millis_now();
     let id = format!("{launched_at_ms}-{}", std::process::id());
-    let cwd = launch_cwd(plan);
-    let repo_root = cwd.as_deref().and_then(repo_root_for_cwd);
-    let (command, clud_argv) =
-        redacted_record_argv(&plan.command, &std::env::args().collect::<Vec<_>>());
+    let repo_root = input.cwd.as_deref().and_then(repo_root_for_cwd);
+    let (command, clud_argv) = redacted_record_argv(&input.command, &input.clud_argv);
     let record = LaunchRecord {
         id: id.clone(),
-        source: source.to_string(),
+        source: input.source,
         clud_pid: std::process::id(),
-        backend: plan.backend.executable_name().to_string(),
-        launch_mode: plan.launch_mode.as_str().to_string(),
-        cwd,
+        backend: input.backend,
+        launch_mode: input.launch_mode,
+        cwd: input.cwd,
         repo_root,
         command,
         clud_argv,
@@ -210,6 +242,7 @@ pub fn start_launch(
         exit_code: None,
         failure_reason: None,
         metered_warning: metered_warning_slot().clone(),
+        soul: input.soul,
     };
     write_record(state_dir, &record)?;
     *failure_slot() = Some(PendingFailure {
@@ -476,6 +509,41 @@ mod tests {
         }"#;
         let record: LaunchRecord = serde_json::from_str(json).expect("legacy record");
         assert_eq!(record.failure_reason, None);
+        assert_eq!(record.soul, None);
+    }
+
+    #[test]
+    fn start_direct_launch_persists_antigravity_soul_summary() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let soul = crate::soul::SoulSessionSummary {
+            layers: vec![crate::soul::SoulLayerSummary {
+                scope: "org:talos-hq".into(),
+                org: Some("talos-hq".into()),
+                name: "Talos Soul".into(),
+                source: "https://github.com/talos-hq/.github".into(),
+                soul_path: "/tmp/SOUL.md".into(),
+                auto_discovered: true,
+                skill_count: 1,
+            }],
+            skills: vec!["advisor".into()],
+        };
+        let handle = start_direct_launch(
+            dir.path(),
+            DirectLaunchRecord {
+                source: "direct".into(),
+                backend: "antigravity".into(),
+                launch_mode: "pty".into(),
+                cwd: Some("/work/clud".into()),
+                command: vec!["agy".into()],
+                clud_argv: vec!["clud".into(), "--antigravity".into()],
+                soul: Some(soul.clone()),
+            },
+        )
+        .unwrap();
+        handle.finish(0);
+        let stored = read_recent(dir.path()).remove(0);
+        assert_eq!(stored.backend, "antigravity");
+        assert_eq!(stored.soul, Some(soul));
     }
 
     /// #995's launch: bridge-routed `claude --model clud-claude-codex-sol`,
@@ -555,6 +623,7 @@ mod tests {
             exit_code: None,
             failure_reason: None,
             metered_warning: None,
+            soul: None,
         };
         write_record(dir.path(), &record).unwrap();
         *failure_slot() = Some(PendingFailure {

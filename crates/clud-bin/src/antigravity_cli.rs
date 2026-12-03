@@ -235,6 +235,9 @@ pub fn run(args: &Args) -> i32 {
                 payload["settings_permissions_allow"] =
                     serde_json::json!(mcp_plan.allow_permission_rules);
             }
+            if let Some(soul) = active_soul.as_ref() {
+                payload["soul"] = serde_json::json!(soul.summary());
+            }
         }
         println!("{payload}");
         return 0;
@@ -449,10 +452,16 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
         let plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
         mcp::materialize(&plan, &mut passthrough)?
     };
+    let soul_summary = active_soul
+        .as_ref()
+        .map(crate::soul::ActiveSoulBundle::summary);
     if let Some(ref soul) = active_soul {
         if !args.dry_run {
             soul.emit_launch_notice();
         }
+    }
+    if !args.dry_run && !skip_overlay && !args.no_daemon && io::stderr().is_terminal() {
+        eprintln!("[clud] app menu / dashboard: run `clud ui`");
     }
     let add_dir = overlay
         .as_ref()
@@ -471,22 +480,113 @@ fn launch(args: &Args, executable: &str) -> Result<i32, String> {
     );
     let env = (!skip_overlay).then(|| foreground_env_with_soul(active_soul.as_ref()));
     let interactive_tty = crate::session::terminals_are_interactive();
-    let status = if uses_interactive_pty(args, interactive_tty) {
-        launch_interactive_pty(args, argv, env)
+    let use_pty = uses_interactive_pty(args, interactive_tty);
+    let launch_log = (!args.dry_run && !skip_overlay)
+        .then(|| {
+            start_antigravity_launch_log(args, cwd.as_deref(), &argv, use_pty, soul_summary.clone())
+        })
+        .flatten();
+    let status = if use_pty {
+        launch_interactive_pty(args, argv, env, soul_summary.as_ref())
     } else {
         if is_interactive_session_command(args) {
             crate::session::warn_if_mintty_without_console();
         }
         crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, env)
     };
+    if let Some(handle) = launch_log {
+        let exit_code = status.as_ref().copied().unwrap_or(1);
+        handle.finish(exit_code);
+    }
     drop(overlay);
     status
+}
+
+fn start_antigravity_launch_log(
+    args: &Args,
+    cwd: Option<&std::path::Path>,
+    command: &[String],
+    use_pty: bool,
+    soul: Option<crate::soul::SoulSessionSummary>,
+) -> Option<crate::launch_log::LaunchLogHandle> {
+    let state_dir = args
+        .daemon_state_dir
+        .clone()
+        .or_else(|| crate::daemon::default_state_dir().ok())?;
+    crate::launch_log::start_direct_launch(
+        &state_dir,
+        crate::launch_log::DirectLaunchRecord {
+            source: "direct".to_string(),
+            backend: "antigravity".to_string(),
+            launch_mode: if use_pty { "pty" } else { "subprocess" }.to_string(),
+            cwd: cwd.map(|p| p.display().to_string()),
+            command: command.to_vec(),
+            clud_argv: std::env::args().collect(),
+            soul,
+        },
+    )
+    .ok()
+}
+
+fn antigravity_resting_title(soul: Option<&crate::soul::SoulSessionSummary>) -> String {
+    match soul {
+        Some(summary) => format!("agy \u{b7} {} \u{b7} clud ui", summary.toast_label()),
+        None => "agy \u{b7} clud ui".to_string(),
+    }
+}
+
+fn build_antigravity_toast_options_for_tier(
+    tier: crate::toast::tier::ToastTier,
+    rows: u16,
+    cols: u16,
+    soul: Option<&crate::soul::SoulSessionSummary>,
+) -> crate::toast::compositor::ToastPumpOptions {
+    let hub = crate::toast::ToastHub::new();
+    let sink = crate::toast::ToastSink::Hub(std::sync::Arc::clone(&hub));
+    crate::toast::launch::publish_demo_toast(&sink);
+    crate::toast::launch::publish_soul_toast(&sink, soul);
+    crate::toast::compositor::ToastPumpOptions {
+        hub,
+        tier,
+        fallback: crate::toast::compositor::Fallback::Title,
+        usage: None,
+        rows,
+        cols,
+        image_id: crate::toast::kitty::image_id_for_process(std::process::id()),
+        process_gear: true,
+        resting_title: Some(antigravity_resting_title(soul)),
+    }
+}
+
+fn build_antigravity_toast_options(
+    rows: u16,
+    cols: u16,
+    soul: Option<&crate::soul::SoulSessionSummary>,
+) -> Option<crate::toast::compositor::ToastPumpOptions> {
+    let settings = crate::clud_settings::load_toast_settings().unwrap_or_default();
+    if !settings.enabled {
+        return None;
+    }
+    let caps = crate::graphics::detect_current_terminal();
+    let env = |name: &str| std::env::var(name).ok();
+    let decision =
+        crate::toast::tier::decide(Some(&caps), &env, false, crate::platform::host::WINDOWS);
+    if decision.tier == crate::toast::tier::ToastTier::Off {
+        return None;
+    }
+    Some(build_antigravity_toast_options_for_tier(
+        decision.tier,
+        rows,
+        cols,
+        soul,
+    ))
 }
 
 fn launch_interactive_pty(
     args: &Args,
     argv: Vec<String>,
     env: Option<Vec<(String, String)>>,
+    soul: Option<&crate::soul::SoulSessionSummary>,
 ) -> Result<i32, String> {
     let interrupted = crate::startup::install_ctrl_c_flag(args.verbose);
     let dnd_enabled = crate::startup::should_register_drop_target(args);
@@ -511,6 +611,7 @@ fn launch_interactive_pty(
     let raw_guard = crate::session::enter_raw_mode_if_tty();
     let extra_rx = crate::runner::merge_extra_rx(dnd_rx, console_input_rx);
     let mut hooks = crate::voice::VoiceMode::from_env();
+    let toasts = build_antigravity_toast_options(rows, cols, soul);
     let exit_code = crate::session::run_raw_pty_pump_with_extras(
         &process,
         interrupted.as_ref(),
@@ -519,6 +620,7 @@ fn launch_interactive_pty(
         extra_rx,
         args.verbose,
         PumpExtras {
+            toasts,
             keyboard_enhancement_tracker: raw_guard
                 .as_ref()
                 .map(RawTerminalGuard::child_keyboard_enhancement_tracker),
@@ -1336,5 +1438,41 @@ mod tests {
         let forced_pty = parse(&["clud", "--antigravity", "--pty"]);
         assert!(forced_pty.pty);
         assert!(uses_interactive_pty(&forced_pty, false));
+    }
+
+    #[test]
+    fn antigravity_toast_options_arm_gear_soul_toast_and_resting_title() {
+        let soul = crate::soul::SoulSessionSummary {
+            layers: vec![crate::soul::SoulLayerSummary {
+                scope: "org:talos-hq".into(),
+                org: Some("talos-hq".into()),
+                name: "Talos Soul".into(),
+                source: "https://github.com/talos-hq/.github".into(),
+                soul_path: "/tmp/SOUL.md".into(),
+                auto_discovered: true,
+                skill_count: 1,
+            }],
+            skills: vec!["advisor".into()],
+        };
+        let opts = build_antigravity_toast_options_for_tier(
+            crate::toast::tier::ToastTier::Fallback,
+            24,
+            80,
+            Some(&soul),
+        );
+        assert!(opts.process_gear);
+        assert!(matches!(
+            opts.fallback,
+            crate::toast::compositor::Fallback::Title
+        ));
+        let title = opts.resting_title.expect("resting title must be set");
+        assert!(title.contains("Talos Soul"), "{title}");
+        assert!(title.contains("[org:talos-hq, auto]"), "{title}");
+        assert!(title.contains("clud ui"), "{title}");
+
+        let snap = opts.hub.snapshot_with_key(std::time::Instant::now(), "cpu");
+        let toast = snap.visible.expect("soul launch toast must be published");
+        assert_eq!(toast.key, crate::toast::launch::SOUL_TOAST_KEY);
+        assert!(toast.text.contains("Talos Soul"), "{}", toast.text);
     }
 }
