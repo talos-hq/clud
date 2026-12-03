@@ -12,7 +12,7 @@ written under `~/.codex/skills/`, mirroring Claude's layout (gated on
 touching Antigravity's skills. Antigravity skills are written under
 `~/.gemini/config/skills/` (Antigravity Priority 3 global discovery, gated on
 any Antigravity directory under `~/.gemini/`); clud never mutates
-`~/.gemini/config/skills.json` (DD-049, DD-242).
+`~/.gemini/config/skills.json` (DD-049, DD-243).
 
 Each target in `SKILL_TARGETS` declares a `TargetPresence`, a skills directory,
 an `InvocationPolicyWriter`, and its `HarnessCapability` set
@@ -160,7 +160,7 @@ prints nothing. `real_bundle_install_is_idempotent` and
 - `SkillTarget`, `SkillTargetSpec`, `SKILL_TARGETS`, `TargetPresence`,
   `HarnessCapability`, `InvocationPolicy`, `InvocationPolicyWriter`
   (`skills.rs`): strongly typed target registry and capability-filtering model
-  decoupled from provider-routing `Backend` (DD-242).
+  decoupled from provider-routing `Backend` (DD-243).
 - `BundledSkill` (`skills.rs`): public struct with `name`, `skill_md`,
   `required_capabilities`, and `invocation_policy`.
 - `InstallReport`, `LegacyPurgeReport`, and `TargetSyncReport` (`skills.rs`):
