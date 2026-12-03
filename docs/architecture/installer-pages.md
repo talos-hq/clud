@@ -53,9 +53,19 @@ asset URL, and parses a complete newer candidate row. Normal installs keep
 using the canonical Pages URL and reject a candidate channel.
 
 `installer/site.py` renders the exact Pages artifact paths: `index.html`,
-`install/index.html`, `install/manifest.json`, and `install.sh`. The project
+`install/index.html`, `install/manifest.json`, `releases/index.html`,
+`releases/manifest.json`, and `install.sh`. The project
 root (`https://talos-hq.github.io/clud/`) serves the same download page as
-`install/index.html`, which stays for `self_install::entry::INSTALL_PAGE`. The
+`install/index.html`, which stays for `self_install::entry::INSTALL_PAGE`.
+`releases/manifest.json` (`installer/releases_manifest.py`) publishes every
+verified package type for the latest stable release and all historical stable
+releases (Windows/macOS/Linux native executables including
+`clud-<v>-universal-apple-darwin`, macOS `.dmg` installer, all Python wheels,
+`.tar.gz` sdist, `SHA256SUMS`, `BUILD-IDS.txt`, catalogs, and debug symbols) on
+GitHub Pages CDN without GitHub API rate limits; `releases/index.html` renders
+direct download links for all latest package types plus collapsible historical
+releases. `install/manifest.json` stays a strict v1 `manifest.json` Catalog for
+installed `clud` binaries (`crates/clud-bin/src/self_install/catalog.rs`). The
 landing page lists only verified direct native assets from the catalog's
 `latest-stable` release. It prefers static musl over GNU Linux assets and shows
 an explicit no-download message for wheel-only releases. Each link uses the

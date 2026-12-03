@@ -1,6 +1,9 @@
 # Installer source
 
 `catalog.py` verifies public release assets and builds the v1 install catalog.
+`releases_manifest.py` builds the full-package `releases/manifest.json` (all
+package types for the latest stable release plus historical releases, served
+from GitHub Pages without API rate limits) and renders `releases/index.html`.
 `site.py` renders the GitHub Pages artifact and verifies same-origin download copies; `verify_site.py` checks its public
 URL contract. `download.js` (inlined OS/arch detection) and `install.sh` (the
 served macOS/Linux installer) are described in

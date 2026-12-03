@@ -6,11 +6,13 @@ import pytest
 
 from installer import verify_site
 from installer.catalog import TARGETS
+from installer.releases_manifest import RELEASES_MANIFEST_URL, render_releases_page
 from installer.site import render_page
 
 
 def write_site(destination, targets: set[tuple[str, str]]) -> None:
     (destination / "install").mkdir(parents=True)
+    (destination / "releases").mkdir(parents=True)
     (destination / "index.html").write_text("Latest stable release: 2.10.0", encoding="utf-8")
     (destination / "install" / "index.html").write_text(
         "Latest stable release: 2.10.0", encoding="utf-8"
@@ -27,6 +29,41 @@ def write_site(destination, targets: set[tuple[str, str]]) -> None:
         ],
     }
     (destination / "install" / "manifest.json").write_text(json.dumps(catalog), encoding="utf-8")
+    releases_manifest = {
+        "kind": "ReleaseCatalog",
+        "schema_version": 1,
+        "tool": "clud",
+        "online_url": RELEASES_MANIFEST_URL,
+        "install_catalog_url": "https://talos-hq.github.io/clud/install/manifest.json",
+        "channels": {"latest-stable": "2.10.0"},
+        "releases": [
+            {
+                "version": "2.10.0",
+                "tag": "2.10.0",
+                "published_at": "2026-09-01T00:00:00Z",
+                "release_url": "https://github.com/talos-hq/clud/releases/tag/2.10.0",
+                "packages": [
+                    {
+                        "name": "clud-2.10.0-x86_64-pc-windows-msvc.exe",
+                        "kind": "native_binary",
+                        "os": "windows",
+                        "arch": "x86_64",
+                        "variant": "native",
+                        "media_type": "application/octet-stream",
+                        "size_bytes": 123,
+                        "sha256": "a" * 64,
+                        "url": "https://github.com/talos-hq/clud/releases/download/2.10.0/clud-2.10.0-x86_64-pc-windows-msvc.exe",
+                    }
+                ],
+            }
+        ],
+    }
+    (destination / "releases" / "manifest.json").write_text(
+        json.dumps(releases_manifest), encoding="utf-8"
+    )
+    (destination / "releases" / "index.html").write_text(
+        render_releases_page(releases_manifest), encoding="utf-8"
+    )
 
 
 def test_verify_site_accepts_six_targets(tmp_path) -> None:

@@ -718,6 +718,7 @@ jobs:
             tests/test_installer_windows_shells.py \
             tests/test_public_release.py \
             tests/test_installer_verify_site.py \
+            tests/test_releases_manifest.py \
             tests/test_installer_verify_native_assets.py \
             tests/test_installer_release_assets.py \
             tests/test_ci_matrix.py \
@@ -774,6 +775,8 @@ jobs:
           test -f site/index.html
           test -f site/install/index.html
           test -f site/install/manifest.json
+          test -f site/releases/index.html
+          test -f site/releases/manifest.json
           python -m installer.verify_site site
 
   installer-acceptance:
