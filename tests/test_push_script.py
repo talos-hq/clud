@@ -22,10 +22,11 @@ def _argv(steps: list[push.Step]) -> list[str]:
 def test_default_plan_attests_host_lanes_pushes_and_opens_a_pr() -> None:
     steps = push.plan("feat/x", python="py", cross=False, test=False, pr=True)
     assert [s.name for s in steps] == ["attest", "push", "pr"]
-    assert _argv(steps)[0] == "py -m ci.attest clippy dylint rustfmt"
+    assert _argv(steps)[0] == "py -m ci.attest rust"
     # prooft amends HEAD's message, so the push needs a lease.
     assert _argv(steps)[1] == "git push --force-with-lease -u origin HEAD:refs/heads/feat/x"
     assert _argv(steps)[2] == "gh pr create --fill --base main --head feat/x"
+    assert push.PROOFT == "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
 
 
 def test_cross_and_test_flags_extend_the_plan() -> None:
@@ -117,7 +118,7 @@ def test_remote_bypass_and_prove_only_plan() -> None:
         "feat/x", python="py", cross=False, test=False, pr=True, push=False, remote_soldr=True
     )
     assert [s.name for s in steps] == ["attest"]
-    assert _argv(steps)[0] == "py -m ci.attest --remote-soldr clippy dylint rustfmt"
+    assert _argv(steps)[0] == "py -m ci.attest --remote-soldr rust"
 
 
 def test_paired_soldr_enables_remote_attestation_unless_local(

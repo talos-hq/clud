@@ -67,11 +67,6 @@ NO_SHELL = shutil.which("awk") is None or shutil.which("bash") is None
     ("workflow", "own_inputs", "foreign"),
     [
         (
-            "_dylint.yml",
-            [".github/workflows/_dylint.yml"],
-            [".github/workflows/_build-target.yml", "ci/xbuild.py"],
-        ),
-        (
             "_build-target.yml",
             [
                 ".github/workflows/_build-target.yml",
@@ -82,7 +77,7 @@ NO_SHELL = shutil.which("awk") is None or shutil.which("bash") is None
                 "ci/process.py",
                 "ci/sync_build_python.sh",
             ],
-            [".github/workflows/_dylint.yml"],
+            [".github/workflows/_run-tests.yml"],
         ),
     ],
 )

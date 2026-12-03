@@ -26,7 +26,7 @@ inputs:
   toolchain:
     description: Rust toolchain version (must match rust-toolchain.toml).
     required: false
-    default: "1.95.0"
+    default: "1.98.1"
   cook:
     description: >
       Cook every dependency before the build ('true' | 'false'). A lint-only
