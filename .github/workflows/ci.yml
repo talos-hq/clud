@@ -477,7 +477,8 @@ jobs:
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
     runs-on: ${{ fromJSON(needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
-    timeout-minutes: 30
+    # Allow cold all-target soldr lint when CI supplies the missing local proof.
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

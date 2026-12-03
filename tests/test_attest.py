@@ -11,7 +11,7 @@ Three layers, each with its own failure mode:
 - ci.yml verifies `ci-attestations.yml` via pinned `forge-ci/ci.yml` `local-gate
   verify --trust --github-output` and skips `lint` at the job level only when
   `skip_lint == 'true'`, while unattested heads cleanly run `lint` on Dell
-  `actions/pool-select` runners.
+  Dell self-hosted (`["self-hosted","clud-linux-x64"]`) runners.
 """
 
 from __future__ import annotations
