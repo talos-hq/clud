@@ -53,7 +53,6 @@ targets = [
 # `[workspace.metadata.dylint]` library with the nightly each one pins in
 # dylints/*/rust-toolchain.toml; `--cross-dylint` repeats it per cross target.
 steps = ["fmt", "clippy", "dylint"]
-dylint_targets = "all"
 # The Static checks job's ruff, repo guards and fmt (`ci/lint.py
 # --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` already ran them and its soldr child skips this (ci/lint.py

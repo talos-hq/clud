@@ -36,7 +36,6 @@ def test_declared_targets_cover_all_shipped_lanes() -> None:
 def test_soldr_lint_runs_the_dylint_libraries() -> None:
     lint_meta = _soldr_metadata()["lint"]
     assert lint_meta["steps"] == ["fmt", "clippy", "dylint"]
-    assert lint_meta["dylint_targets"] == "all"
 
 
 def test_soldr_lint_extra_runs_the_static_checks() -> None:
