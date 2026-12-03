@@ -66,6 +66,7 @@ pub enum Vault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
     Cancelled,
+    MissingLokr,
     Unavailable,
     Invalid,
     Sink,
@@ -178,6 +179,22 @@ pub fn run(options: &Options) -> i32 {
     report(result)
 }
 
+fn error_message(error: Failure) -> &'static str {
+    match error {
+        Failure::MissingLokr => {
+            "lokr binary was not found or could not be started. Reinstall the published clud native installer for its verified companion. Install forge-ci/lokr >=0.1.0 from https://github.com/forge-ci/lokr/releases for development PATH lookup; crates.io 0.0.1 is not functional. Tests require a fake lokr or fixture."
+        }
+        Failure::Unavailable => {
+            "lokr is unavailable or could not prompt (a desktop session or terminal is required). Reinstall the published clud native installer for its verified companion. Install forge-ci/lokr >=0.1.0 from https://github.com/forge-ci/lokr/releases for development PATH lookup; crates.io 0.0.1 is not functional. Tests require a fake lokr or fixture."
+        }
+        Failure::Pattern => {
+            "The credential does not match the expected format. Request a new prompt explicitly."
+        }
+        Failure::Invalid => "The credential is empty, too large or invalid for this input mode.",
+        _ => "Could not deliver the credential to the requested sink.",
+    }
+}
+
 fn report(result: Result<(), Failure>) -> i32 {
     match result {
         Ok(()) => {
@@ -190,17 +207,7 @@ fn report(result: Result<(), Failure>) -> i32 {
         }
         Err(error) => {
             println!("failed");
-            eprintln!(
-                "{}",
-                match error {
-                    Failure::Unavailable =>
-                        "lokr is unavailable or could not prompt. Reinstall the published clud native installer for its verified companion. Install forge-ci/lokr >=0.1.0 from https://github.com/forge-ci/lokr/releases for development PATH lookup; crates.io 0.0.1 is not functional. Tests require a fake lokr or fixture.",
-                    Failure::Pattern => "The credential does not match the expected format. Request a new prompt explicitly.",
-                    Failure::Invalid =>
-                        "The credential is empty, too large or invalid for this input mode.",
-                    _ => "Could not deliver the credential to the requested sink.",
-                }
-            );
+            eprintln!("{}", error_message(error));
             1
         }
     }
@@ -632,5 +639,15 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.to_command, ["gh", "auth", "login", "--with-token"]);
+    }
+
+    #[test]
+    fn missing_lokr_error_is_distinct_from_unavailable_ui() {
+        let missing = error_message(Failure::MissingLokr);
+        let unavailable = error_message(Failure::Unavailable);
+        assert!(missing.contains("lokr binary was not found"));
+        assert!(missing.contains("Install forge-ci/lokr"));
+        assert!(!missing.contains("desktop session or terminal"));
+        assert!(unavailable.contains("desktop session or terminal"));
     }
 }
