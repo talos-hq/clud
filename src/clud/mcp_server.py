@@ -31,8 +31,10 @@ import codecs
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -337,27 +339,157 @@ def _dump(payload: dict) -> str:
         return json.dumps({"error": "result was not JSON-serializable"})
 
 
+_SUPPORTED_API_VERSION = "v1"
+_VERSION_DIR_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)")
+
+
+class _ProtocolIncompatibleError(RuntimeError):
+    """The running daemon speaks an HTTP API version this bridge cannot drive."""
+
+
 def _clud_bin() -> str:
     return os.environ.get("CLUD_BIN", "clud")
 
 
-async def _discover_api() -> DaemonEndpoint:
-    """Return the daemon's (base_url, bearer_token) from `clud daemon api-info`."""
-    proc = await asyncio.create_subprocess_exec(
-        _clud_bin(),
-        "daemon",
-        "api-info",
-        "--json",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+def _daemon_state_dir() -> Path:
+    """Resolve the daemon state directory (``CLUD_DAEMON_STATE_DIR`` or ``~/.clud/state``)."""
+    explicit = os.environ.get("CLUD_DAEMON_STATE_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path.home() / ".clud" / "state"
+
+
+def _is_daemon_version_skew(err_text: str) -> bool:
+    """Whether ``clud daemon api-info`` failed because the live daemon is newer."""
+    lowered = err_text.lower()
+    return "newer than this clud" in lowered or "cannot compare" in lowered
+
+
+async def _discover_api_via_cli(clud_bin: str) -> tuple[DaemonEndpoint | None, str]:
+    """Run ``<clud_bin> daemon api-info --json``; raise on malformed stdout."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            clud_bin,
+            "daemon",
+            "api-info",
+            "--json",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        return None, f"clud binary '{clud_bin}' not found"
     out, err = await proc.communicate()
     if proc.returncode != 0:
-        raise RuntimeError(f"clud daemon api-info failed: {err.decode().strip()}")
+        return None, err.decode("utf-8", "replace").strip()
     try:
-        return DaemonEndpoint.from_discovery(json.loads(out))
+        return DaemonEndpoint.from_discovery(json.loads(out)), ""
     except (ValueError, UnicodeError) as exc:
         raise RuntimeError(f"unexpected api-info payload: {exc}") from exc
+
+
+async def _probe_v1_health(endpoint: DaemonEndpoint, daemon_version: str | None) -> bool:
+    """Verify the loopback daemon is alive, authenticated, and speaks ``/v1``."""
+    try:
+        status, payload = await _api(endpoint, HttpMethod.GET, "/v1/health")
+    except OSError:
+        return False
+    if status != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
+        return False
+    api_version = payload.get("api_version")
+    if api_version == _SUPPORTED_API_VERSION:
+        return True
+    if isinstance(api_version, str) and api_version:
+        version_note = f" (version {daemon_version})" if daemon_version else ""
+        raise _ProtocolIncompatibleError(
+            f"daemon at {endpoint.base_url}{version_note} serves API {api_version!r}, "
+            f"incompatible with this MCP bridge (requires '{_SUPPORTED_API_VERSION}'); "
+            "upgrade with `uv tool upgrade clud`"
+        )
+    return False
+
+
+async def _discover_api_from_state_dir() -> DaemonEndpoint | None:
+    """Read ``daemon.json`` directly and verify liveness + ``/v1`` compatibility."""
+    info_path = _daemon_state_dir() / "daemon.json"
+    try:
+        payload = json.loads(info_path.read_text(encoding="utf-8"))
+        endpoint, daemon_version = DaemonEndpoint.from_daemon_info(payload)
+    except (OSError, ValueError):
+        return None
+    if await _probe_v1_health(endpoint, daemon_version):
+        return endpoint
+    return None
+
+
+def _version_dir_sort_key(name: str) -> tuple[int, int, int]:
+    match = _VERSION_DIR_RE.match(name)
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _resolved_path_str(raw: str) -> str:
+    found = shutil.which(raw) or raw
+    try:
+        return str(Path(found).resolve())
+    except OSError:
+        return found
+
+
+def _candidate_clud_bins(exclude: str) -> list[str]:
+    """Installed ``clud`` executables to try when ``CLUD_BIN`` is unset."""
+    exe_name = "clud.exe" if os.name == "nt" else "clud"
+    paths: list[Path] = []
+    versions_dir = _daemon_state_dir() / "versions"
+    if versions_dir.is_dir():
+        try:
+            entries = sorted(
+                (entry for entry in versions_dir.iterdir() if entry.is_dir()),
+                key=lambda entry: (_version_dir_sort_key(entry.name), entry.name),
+                reverse=True,
+            )
+            paths.extend(entry / "image" / exe_name for entry in entries)
+        except OSError:
+            pass
+    home = Path.home()
+    paths.extend((home / ".local" / "bin" / exe_name, home / ".cargo" / "bin" / exe_name))
+    seen = {_resolved_path_str(exclude)}
+    candidates: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        key = _resolved_path_str(str(path))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(str(path))
+    return candidates
+
+
+async def _discover_api() -> DaemonEndpoint:
+    """Return the daemon's ``(base_url, bearer_token)`` over CLI or versioned ``/v1`` metadata.
+
+    First invokes ``clud daemon api-info --json`` so a stopped daemon is started
+    on demand. When the bridge's ``clud`` binary is older than an already-running
+    daemon (version skew, #2981) or absent from a minimal host PATH, falls back
+    to reading ``daemon.json`` directly and verifying ``GET /v1/health``
+    (``api_version == "v1"``) rather than failing or downgrading the daemon.
+    """
+    clud_bin = _clud_bin()
+    endpoint, cli_err = await _discover_api_via_cli(clud_bin)
+    if endpoint is not None:
+        return endpoint
+    explicit_bin = bool(os.environ.get("CLUD_BIN", "").strip())
+    explicit_state_dir = bool(os.environ.get("CLUD_DAEMON_STATE_DIR", "").strip())
+    if _is_daemon_version_skew(cli_err) or explicit_state_dir or not explicit_bin:
+        direct = await _discover_api_from_state_dir()
+        if direct is not None:
+            return direct
+    if not explicit_bin:
+        for candidate in _candidate_clud_bins(clud_bin):
+            endpoint, _ = await _discover_api_via_cli(candidate)
+            if endpoint is not None:
+                return endpoint
+    raise RuntimeError(f"clud daemon api-info failed: {cli_err}")
 
 
 def _http_json(

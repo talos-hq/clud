@@ -261,3 +261,64 @@ fn hook_skew_count_includes_rotated_log_and_ignores_other_events() {
         "retained hook logs (current + .1)"
     );
 }
+
+#[test]
+fn daemon_version_mismatch_reports_newer_and_older_live_daemons_without_repairing() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let pid = std::process::id();
+    let pid_start = crate::process_identity::self_start_time();
+    let info_path = tmp.path().join("daemon.json");
+
+    // Matching version -> no finding.
+    std::fs::write(
+        &info_path,
+        serde_json::json!({
+            "pid": pid,
+            "pid_start": pid_start,
+            "port": 12345,
+            "version": "2.8.71",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(daemon_version_mismatch(tmp.path(), "2.8.71"), None);
+
+    // Newer running daemon than this CLI (#2981) -> finding with upgrade guidance, never auto-restarted.
+    let finding = daemon_version_mismatch(tmp.path(), "2.8.65").expect("newer daemon mismatch");
+    assert_eq!(finding.kind(), "daemon_version_mismatch");
+    let text = finding.to_string();
+    assert!(text.contains("2.8.71"), "{text}");
+    assert!(text.contains("2.8.65"), "{text}");
+    assert!(text.contains("uv tool upgrade clud"), "{text}");
+    assert!(text.contains("do not restart"), "{text}");
+
+    let report = DirReport {
+        findings: vec![finding],
+        ..DirReport::default()
+    };
+    assert!(
+        repair(Path::new("clud"), &report, None).is_empty(),
+        "--fix must never restart or downgrade a live daemon"
+    );
+    let rendered = json_report("build", Path::new("clud"), None, &report, &[]);
+    assert_eq!(rendered["findings"][0]["kind"], "daemon_version_mismatch");
+
+    // Older running daemon than this CLI -> finding with restart guidance.
+    let older = daemon_version_mismatch(tmp.path(), "2.8.99").expect("older daemon mismatch");
+    let older_text = older.to_string();
+    assert!(older_text.contains("clud daemon restart"), "{older_text}");
+
+    // Dead PID -> ignored (stale daemon.json is not a live mismatch).
+    std::fs::write(
+        &info_path,
+        serde_json::json!({
+            "pid": 999_999_999_u32,
+            "pid_start": 1_u64,
+            "port": 12345,
+            "version": "2.8.71",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(daemon_version_mismatch(tmp.path(), "2.8.65"), None);
+}

@@ -25,6 +25,23 @@ class DaemonEndpoint:
             raise ValueError("API discovery requires a nonempty token")
         return cls(base_url, token)
 
+    @classmethod
+    def from_daemon_info(cls, payload: object) -> tuple["DaemonEndpoint", str | None]:
+        """Parse ``daemon.json`` into ``(DaemonEndpoint, version)``."""
+        if not isinstance(payload, dict):
+            raise ValueError("expected a daemon.json object")
+        port = payload.get("dashboard_port")
+        token = payload.get("api_token")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ValueError("daemon.json requires a valid dashboard_port")
+        if not isinstance(token, str) or not token:
+            raise ValueError("daemon.json requires a nonempty api_token")
+        version = payload.get("version")
+        return (
+            cls(f"http://127.0.0.1:{port}", token),
+            version if isinstance(version, str) and version else None,
+        )
+
     def __repr__(self) -> str:
         return f"DaemonEndpoint(base_url={self.base_url!r}, token=<redacted>)"
 

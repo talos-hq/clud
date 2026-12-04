@@ -205,11 +205,23 @@ def check_clud_bin(clud_bin: str) -> ToolError | None:
 
 
 def daemon_unavailable(exc: BaseException) -> ToolError:
+    text = str(exc)
+    if "incompatible with this MCP bridge" in text or "newer than this clud" in text:
+        fix = (
+            "Upgrade the MCP bridge environment (`uv tool upgrade clud` or reinstall `clud` "
+            "in the bridge venv), run `clud doctor` to check for version divergence, and "
+            "verify `clud daemon api-info --json` before retrying (do not restart the newer "
+            "daemon from an older clud)."
+        )
+    else:
+        fix = (
+            "Run `clud daemon api-info --json` in a shell to see why the daemon is unreachable, "
+            "fix that, then retry the same call."
+        )
     return ToolError(
         "daemon_unavailable",
         f"could not discover clud daemon API: {exc}",
-        "Run `clud daemon api-info --json` in a shell to see why the daemon is unreachable, "
-        "fix that, then retry the same call.",
+        fix,
     )
 
 

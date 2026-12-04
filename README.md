@@ -107,7 +107,11 @@ mcp_servers:
 
 Use the installed interpreter's absolute path for `command` when Hermes uses a
 different Python environment. The `clud` binary must be on that server's PATH;
-set `CLUD_BIN` to its absolute path if needed. Restart Hermes or use
+set `CLUD_BIN` to its absolute path if needed. When the bridge environment lags
+behind a newer running daemon, it automatically connects over the daemon's
+versioned `/v1` HTTP API (verified via `GET /v1/health`) without restarting or
+downgrading the daemon; run `clud doctor` to check for version divergence across
+the CLI, aliases, and running daemon. Restart Hermes or use
 `/reload-mcp` to refresh discovery.
 
 | Discoverable MCP tool | What Hermes can do |
