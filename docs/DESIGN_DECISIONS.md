@@ -9140,6 +9140,7 @@ globally opted-in sibling harnesses stale after upgrades.
 - Bridge repo-local `.claude/skills/` to Antigravity via `.agents/skills.json`
   and extend `ci/banned_skill_sources.py` to guard `.gemini/config/skills` and
   `.gemini/skills` outside `skills.rs` / `skills_tests.rs`.
+
 ## DD-244: `clud sudo` remembers authorization per session through a leader process, never the password
 
 **Context.** Without a terminal, sudo keys its ticket on the parent process,
