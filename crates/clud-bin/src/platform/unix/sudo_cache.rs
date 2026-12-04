@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Command; // running-process: command-builder
 use std::time::Duration;
 
 /// Whether this host can run the cache at all.
@@ -22,7 +23,7 @@ pub fn spawn_leader(argv: &[String]) -> io::Result<()> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::other("empty leader argv"))?;
-    let mut command = std::process::Command::new(program); // running-process: command-builder
+    let mut command = Command::new(program); // running-process: command-builder
     command.args(args);
     command.env_remove(running_process::ORIGINATOR_ENV_VAR);
     running_process::spawn_daemon_breaking_away_with_env_policy(
