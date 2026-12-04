@@ -44,6 +44,11 @@ pub struct SudoOptions {
     #[arg(long)]
     pub dry_run: bool,
     /// The command, optionally preceded by sudo options such as `-u USER`.
+    ///
+    /// The command's stdin is not the caller's when sudo keeps no ticket
+    /// (`timestamp_timeout=0`): sudo then reads the password from it and the
+    /// command sees end of input. Pass sudo's own `-T`/`--command-timeout`
+    /// before the command to bound how long it may run.
     #[arg(
         required = true,
         trailing_var_arg = true,
@@ -140,33 +145,60 @@ fn user_name() -> String {
         .unwrap_or_else(|| "this user".into())
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     sysinfo::System::host_name().unwrap_or_else(|| "this computer".into())
 }
 
-/// The masked prompt for attempt `attempt` (1-based).
-pub(crate) fn prompt_options(options: &SudoOptions, attempt: u32) -> Options {
-    let title = format!("sudo password for {} on {}", user_name(), host_name());
-    let purpose = options.reason.as_deref().map_or_else(
-        || {
-            format!(
-                "Run as root: {}",
-                kernal_api::arguments::join_posix(&options.command)
-            )
-        },
-        |reason| reason.trim().to_owned(),
-    );
-    let retry = if attempt > 1 {
-        format!("sudo rejected the previous password (attempt {attempt} of {MAX_ATTEMPTS}). ")
+/// Where the privileged command will run, as the prompt names it. A remote
+/// operator reaches this machine through `clud remote connect`, whose agent
+/// shell carries the proxy origin; the password is still for *this* machine.
+pub(crate) fn origin_label() -> &'static str {
+    if crate::remote_connect::proxy::active() {
+        "this computer (requested by a remote operator through clud remote)"
     } else {
-        String::new()
-    };
+        "this computer"
+    }
+}
+
+/// The clud session that asked, when there is one.
+fn requester_label() -> Option<String> {
+    std::env::var("CLUD_SESSION_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| format!("clud session {}", id.trim()))
+}
+
+/// The masked prompt for attempt `attempt` (1-based).
+///
+/// One structured template shared by every elevation prompt (#3107): the
+/// account and host, where the request came from, the exact command (always
+/// shown; a reason is added, never substituted), the requester and the try.
+pub(crate) fn prompt_options(options: &SudoOptions, attempt: u32) -> Options {
+    let title = elevation_title(&user_name(), &host_name());
+    let mut lines = Vec::new();
+    if attempt > 1 {
+        lines.push(format!(
+            "sudo rejected the previous password (attempt {attempt} of {MAX_ATTEMPTS})."
+        ));
+    }
+    lines.push(format!(
+        "Run as root: {}",
+        kernal_api::arguments::join_posix(&options.command)
+    ));
+    if let Some(reason) = options.reason.as_deref().map(str::trim) {
+        if !reason.is_empty() {
+            lines.push(format!("Reason: {reason}"));
+        }
+    }
+    lines.push(format!("Where: {}", origin_label()));
+    if let Some(requester) = requester_label() {
+        lines.push(format!("Requested by: {requester}"));
+    }
+    lines.push(ELEVATION_NOTICE.to_owned());
     Options {
         internal_vault_stdin: false,
         title,
-        label: format!(
-            "{retry}{purpose}. This is your account password for sudo; clud passes it only to sudo's stdin for this one command."
-        ),
+        label: lines.join("\n"),
         hint: None,
         dry_run: false,
         multiline: false,
@@ -177,6 +209,14 @@ pub(crate) fn prompt_options(options: &SudoOptions, attempt: u32) -> Options {
         to_command: Vec::new(),
     }
 }
+
+/// The one elevation title, shared with the `clud remote connect` prompt.
+pub(crate) fn elevation_title(user: &str, host: &str) -> String {
+    format!("Administrator (sudo) password for {user} on {host}")
+}
+
+/// What the password is and where it goes; shared with remote connect.
+pub(crate) const ELEVATION_NOTICE: &str = "Enter YOUR account password for sudo. It goes only to sudo's stdin and is never stored, shown or sent anywhere else.";
 
 enum Probe {
     Ready,
@@ -243,13 +283,13 @@ fn quiet_sudo(args: &[&str]) -> Result<(i32, String), Failure> {
             ReadStatus::Eof => break,
             ReadStatus::Timeout => {
                 let _ = process.kill();
-                return Err(Failure::Sink);
+                return Err(Failure::Stalled);
             }
         }
     }
     let code = process
         .wait(Some(deadline.saturating_duration_since(Instant::now())))
-        .map_err(|_| Failure::Sink)?;
+        .map_err(|_| Failure::Stalled)?;
     Ok((code, text))
 }
 
@@ -320,13 +360,13 @@ fn authenticate(options: &SudoOptions) -> Result<Auth, Failure> {
             ReadStatus::Eof => break,
             ReadStatus::Timeout => {
                 let _ = process.kill();
-                return Err(Failure::Sink);
+                return Err(Failure::Stalled);
             }
         }
     }
     let code = process
         .wait(Some(VALIDATE_TIMEOUT))
-        .map_err(|_| Failure::Sink)?;
+        .map_err(|_| Failure::Stalled)?;
     Ok(if code == 0 {
         Auth::Granted(last)
     } else {
@@ -426,14 +466,52 @@ fn dry_run(options: &SudoOptions) -> i32 {
     0
 }
 
+/// Exit code for a prompt nobody answered, distinct from cancel (3).
+pub(crate) const EXIT_PROMPT_TIMEOUT: i32 = 4;
+/// Exit code when no masked prompt can be shown at all.
+pub(crate) const EXIT_NO_PROMPT: i32 = 5;
+
+/// Name what is missing when no masked prompt could open (#3109).
+pub(crate) fn unavailable_reason(display: bool, wayland: bool, tty: bool) -> &'static str {
+    if crate::platform::host::LINUX && !display && !wayland && !tty {
+        "no desktop session (neither DISPLAY nor WAYLAND_DISPLAY is set) and no controlling terminal"
+    } else {
+        "lokr could not be installed or started; run `clud doctor` to check the lokr companion"
+    }
+}
+
+fn has_tty() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
+}
+
 fn report_failure(error: Failure) -> i32 {
     match error {
         Failure::Cancelled => {
             eprintln!("clud sudo: cancelled; nothing was run.");
             3
         }
+        Failure::TimedOut => {
+            eprintln!(
+                "clud sudo: nobody answered the sudo prompt on {} within {}s; nothing was run. The window may be behind other windows; ask the user to watch for it, then retry once.",
+                host_name(),
+                super::lokr::prompt_timeout().as_secs()
+            );
+            EXIT_PROMPT_TIMEOUT
+        }
         Failure::Unavailable => {
-            eprintln!("clud sudo: no masked prompt is available (lokr needs a desktop session or a terminal). Do not ask for the password in chat; report that sudo could not be authorized here.");
+            let reason = unavailable_reason(
+                std::env::var_os("DISPLAY").is_some(),
+                std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                has_tty(),
+            );
+            eprintln!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here.");
+            EXIT_NO_PROMPT
+        }
+        Failure::Stalled => {
+            eprintln!(
+                "clud sudo: sudo stopped answering for {}s (a PAM module or sudo itself stalled); nothing was run.",
+                VALIDATE_TIMEOUT.as_secs()
+            );
             1
         }
         _ => {
@@ -465,6 +543,7 @@ pub fn run(options: &SudoOptions) -> i32 {
             return 1;
         }
         Ok(Probe::NeedsPassword) => {}
+        Err(Failure::Stalled) => return report_failure(Failure::Stalled),
         Err(_) => {
             eprintln!("clud sudo: sudo is not available on this system");
             return 1;
@@ -548,19 +627,23 @@ mod tests {
     }
 
     #[test]
-    fn prompt_names_account_host_purpose_and_retry() {
+    fn prompt_names_account_host_command_reason_and_retry() {
         let options =
             SudoOptions::try_parse_from(["sudo", "--", "apt-get", "install", "-y", "foo"]).unwrap();
         let first = prompt_options(&options, 1);
-        assert!(first.title.starts_with("sudo password for "));
+        assert!(first
+            .title
+            .starts_with("Administrator (sudo) password for "));
         assert!(first
             .label
-            .starts_with("Run as root: apt-get install -y foo."));
+            .starts_with("Run as root: apt-get install -y foo\n"));
+        assert!(first.label.contains("\nWhere: this computer"));
+        assert!(first.label.ends_with(ELEVATION_NOTICE));
         assert!(super::super::parse_context(&first.title).is_ok());
         let retry = prompt_options(&options, 2);
         assert!(retry
             .label
-            .starts_with("sudo rejected the previous password (attempt 2 of 3)."));
+            .starts_with("sudo rejected the previous password (attempt 2 of 3).\n"));
         let reasoned = SudoOptions::try_parse_from([
             "sudo",
             "--reason",
@@ -570,9 +653,28 @@ mod tests {
             "install",
         ])
         .unwrap();
-        assert!(prompt_options(&reasoned, 1)
-            .label
-            .starts_with("Install the foo package."));
+        let label = prompt_options(&reasoned, 1).label;
+        // A reason is added to the command, never substituted for it.
+        assert!(
+            label.starts_with("Run as root: apt-get install\nReason: Install the foo package\n")
+        );
+    }
+
+    #[test]
+    fn unavailable_names_the_missing_piece() {
+        let missing = unavailable_reason(false, false, false);
+        if crate::platform::host::LINUX {
+            assert!(missing.contains("DISPLAY"), "{missing}");
+            assert!(missing.contains("controlling terminal"), "{missing}");
+        }
+        assert!(unavailable_reason(true, false, false).contains("lokr"));
+    }
+
+    #[test]
+    fn exit_codes_distinguish_cancel_timeout_and_no_prompt() {
+        let codes = [3, EXIT_PROMPT_TIMEOUT, EXIT_NO_PROMPT, 1];
+        let unique: std::collections::BTreeSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
     }
 
     #[test]

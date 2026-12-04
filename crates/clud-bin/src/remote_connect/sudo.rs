@@ -77,8 +77,12 @@ pub(super) fn consent_lines() -> [String; 3] {
     ]
 }
 
+/// Same title as every `clud sudo` prompt (#3107), so one act reads the same.
 fn password_prompt(user: &str) -> String {
-    format!("Password for {user} (typing is hidden; it is never sent to clud.bot): ")
+    format!(
+        "{} (typing is hidden; it is never sent to clud.bot): ",
+        crate::secret_prompt::sudo::elevation_title(user, &crate::secret_prompt::sudo::host_name())
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

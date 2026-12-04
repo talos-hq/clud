@@ -149,9 +149,14 @@ fn the_question_names_the_operator_the_cap_and_lasting_changes() {
     );
     assert_eq!(second, "Changes made as root stay after sudo ends.");
     assert_eq!(question, "Allow sudo for Zach Vorhies? [y/N]: ");
-    assert_eq!(
-        password_prompt("alice"),
-        "Password for alice (typing is hidden; it is never sent to clud.bot): "
+    let prompt = password_prompt("alice");
+    assert!(
+        prompt.starts_with("Administrator (sudo) password for alice on "),
+        "{prompt}"
+    );
+    assert!(
+        prompt.ends_with(" (typing is hidden; it is never sent to clud.bot): "),
+        "{prompt}"
     );
 }
 
@@ -232,7 +237,7 @@ fn three_wrong_passwords_deny_and_each_attempt_asks_again() {
         "{shown}"
     );
     assert!(!shown.contains("(3 of 3)"), "{shown}");
-    assert_eq!(shown.matches("Password for alice").count(), 3, "{shown}");
+    assert_eq!(shown.matches("password for alice").count(), 3, "{shown}");
 }
 
 #[test]
