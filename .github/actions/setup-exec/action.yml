@@ -170,7 +170,7 @@ runs:
       if: >-
         runner.os == 'Linux' && inputs.native-window-runtime == 'true'
         && steps.gui-debs.outputs.cache-hit != 'true'
-        && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         && steps.gui-install.outputs.debs == 'true'
       uses: actions/cache/save@v4
       with:
@@ -247,7 +247,31 @@ runs:
     - name: Unpack bundle
       if: inputs.bundle-name != ''
       shell: bash
-      run: '"$VENV_PY" -m ci.bundle unpack --archive-dir bundle-archive --dest bundle'
+      run: |
+        set -euo pipefail
+        if [ -f bundle-archive/bundle.tar.zst ] && ! command -v zstd >/dev/null 2>&1; then
+          case "${RUNNER_OS:-$(uname -s)}" in
+            Windows|MINGW*|MSYS*|CYGWIN*)
+              for candidate in "/c/msys64/usr/bin" "/c/Program Files/Git/usr/bin"; do
+                if [ -x "$candidate/zstd.exe" ] || [ -x "$candidate/zstd" ]; then
+                  export PATH="$candidate:$PATH"
+                  break
+                fi
+              done
+              if ! command -v zstd >/dev/null 2>&1; then
+                echo "::error::zstd is required to unpack bundle.tar.zst on Windows (not found on PATH, MSYS2, or Git for Windows)"
+                exit 1
+              fi
+              ;;
+            macOS|Darwin)
+              brew install zstd
+              ;;
+            Linux)
+              sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zstd
+              ;;
+          esac
+        fi
+        "$VENV_PY" -m ci.bundle unpack --archive-dir bundle-archive --dest bundle
 
     # The hosted images ship Rust preinstalled, so we cannot assert `cargo` is
     # absent -- we have to actively poison it. Every cargo fallback in the test

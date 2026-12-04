@@ -180,6 +180,26 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
 
     save_step = _step_by_name("Save Linux native window runtime packages")
     assert save_step["with"]["key"] == "${{ steps.gui-debs.outputs.cache-primary-key }}"
+    assert "github.event_name == 'merge_group'" in str(save_step["if"])
+    assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in str(save_step["if"])
+
+    inline_action = ROOT / ".github" / "actions" / "setup-linux-gui-runtime" / "action.yml"
+    inline_steps = yaml.safe_load(inline_action.read_text(encoding="utf-8"))["runs"]["steps"]
+    inline_save = next(
+        step
+        for step in inline_steps
+        if step.get("name") == "Save Linux native window runtime packages"
+    )
+    inline_if = str(inline_save["if"])
+    assert "github.event_name == 'merge_group'" in inline_if
+    assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in inline_if
+
+    unpack_step = _step_by_name("Unpack bundle")
+    unpack_script = str(unpack_step["run"])
+    assert "bundle-archive/bundle.tar.zst" in unpack_script
+    assert "Windows" in unpack_script
+    assert "macOS" in unpack_script
+    assert "Linux" in unpack_script
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux runner bash contract")

@@ -77,7 +77,7 @@ def test_cleanup_runs_before_cross_toolchains_and_only_on_hosted_linux() -> None
     action = Path(__file__).resolve().parents[1] / ".github/actions/setup-build/action.yml"
     steps = action.read_text().split("\n    - ")
     cleanup = next(i for i, step in enumerate(steps) if "-m ci.hosted_disk" in step)
-    soldr = next(i for i, step in enumerate(steps) if "uses: forge-ci/setup-soldr@v0" in step)
+    soldr = next(i for i, step in enumerate(steps) if "uses: forge-ci/setup-soldr@" in step)
     assert cleanup < soldr
     assert "runner.os == 'Linux'" in steps[cleanup]
     assert "runner.environment == 'github-hosted'" in steps[cleanup]

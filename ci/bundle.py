@@ -34,6 +34,7 @@ import os
 import shutil
 import sys
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -104,11 +105,63 @@ def _exe(name: str, target: str) -> str:
     return f"{name}.exe" if "windows" in target else name
 
 
+# Linux ioctl number: _IOW(0x94, 9, int) == 0x40049409 (CoW extent clone on btrfs/xfs).
+_FICLONE = 0x40049409
+_MAX_STRIP_WORKERS = 16
+_ZSTD_COMPRESS_CMD = "zstd -q -8 --long=27 -T0"
+_PIGZ_COMPRESS_CMD = "pigz -q -6"
+
+
+def _try_reflink(src: Path, dst: Path) -> bool:
+    """Clone `src` into `dst` copy-on-write on Linux filesystems that support FICLONE."""
+    if sys.platform != "linux":
+        return False
+    import fcntl
+
+    dst.unlink(missing_ok=True)
+    try:
+        with src.open("rb") as src_handle, dst.open("wb") as dst_handle:
+            fcntl.ioctl(dst_handle.fileno(), _FICLONE, src_handle.fileno())
+    except OSError:
+        dst.unlink(missing_ok=True)
+        return False
+    shutil.copystat(src, dst)
+    return True
+
+
 def _copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    if not _try_reflink(src, dst):
+        shutil.copy2(src, dst)
     if os.name != "nt":
         dst.chmod(dst.stat().st_mode | 0o111)
+
+
+def _staged_binaries(staging: Path) -> list[Path]:
+    candidates = [
+        *sorted((staging / "target").rglob("*")),
+        *sorted((staging / "tests").rglob("*")),
+    ]
+    return [path for path in candidates if path.is_file()]
+
+
+def _strip_workers(count: int) -> int:
+    return max(1, min(count, os.cpu_count() or 1, _MAX_STRIP_WORKERS))
+
+
+def _strip_in_parallel(binaries: list[Path], target: str) -> None:
+    from ci.build_wheel import strip_elf_debug
+
+    workers = _strip_workers(len(binaries))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(strip_elf_debug, path, target) for path in binaries]
+        try:
+            for future in futures:
+                future.result()
+        except BaseException:
+            for pending in futures:
+                pending.cancel()
+            raise
 
 
 def _strip_debug(staging: Path, target: str) -> None:
@@ -125,16 +178,9 @@ def _strip_debug(staging: Path, target: str) -> None:
     """
     if "linux" not in target:
         return
-    from ci.build_wheel import strip_elf_debug
-
-    binaries = [
-        *sorted((staging / "target").rglob("*")),
-        *sorted((staging / "tests").rglob("*")),
-    ]
-    for path in binaries:
-        if not path.is_file():
-            continue
-        strip_elf_debug(path, target)
+    binaries = _staged_binaries(staging)
+    if binaries:
+        _strip_in_parallel(binaries, target)
 
 
 def stage(target: str, profile: str, dest: Path) -> int:  # noqa: C901
@@ -215,36 +261,89 @@ def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) ->
     return 0
 
 
-def _write_archive(staging: Path, dest: Path, *, prefer_zstd: bool) -> Path:
-    """Keep long-distance matches across related binaries on slow uplinks."""
-    if prefer_zstd and shutil.which("zstd"):
-        archive = dest / ZSTD_ARCHIVE_NAME
-        with TemporaryDirectory(dir=dest) as scratch:
+def _gnu_tar() -> str | None:
+    """Return the `tar` binary on POSIX when it is GNU tar (supports `-I`)."""
+    if os.name == "nt":
+        return None
+    tar_bin = shutil.which("tar")
+    if not tar_bin:
+        return None
+    result = process.run([tar_bin, "--version"], capture_output=True, text=True, check=False)
+    return tar_bin if result.returncode == 0 and "GNU tar" in (result.stdout or "") else None
+
+
+def _write_zstd_archive(staging: Path, dest: Path) -> Path:
+    archive = dest / ZSTD_ARCHIVE_NAME
+    with TemporaryDirectory(dir=dest) as scratch:
+        compressed = Path(scratch) / ZSTD_ARCHIVE_NAME
+        tar_bin = _gnu_tar()
+        if tar_bin:
+            process.run(
+                [
+                    tar_bin,
+                    "-C",
+                    str(staging),
+                    "-I",
+                    _ZSTD_COMPRESS_CMD,
+                    "-cf",
+                    str(compressed),
+                    ".",
+                ],
+                check=True,
+            )
+        else:
             raw = Path(scratch) / "bundle.tar"
             with tarfile.open(raw, "w:") as tar:
                 tar.add(staging, arcname=".")
-            compressed = Path(scratch) / ZSTD_ARCHIVE_NAME
             process.run(
-                ["zstd", "-q", "-9", "--long=27", "-T0", str(raw), "-o", str(compressed)],
+                ["zstd", "-q", "-8", "--long=27", "-T0", str(raw), "-o", str(compressed)],
                 check=True,
             )
-            compressed.replace(archive)
-        (dest / ARCHIVE_NAME).unlink(missing_ok=True)
-        return archive
+        compressed.replace(archive)
+    (dest / ARCHIVE_NAME).unlink(missing_ok=True)
+    return archive
+
+
+def _write_gzip_archive(staging: Path, dest: Path) -> Path:
     archive = dest / ARCHIVE_NAME
     if shutil.which("pigz"):
         with TemporaryDirectory(dir=dest) as scratch:
-            raw = Path(scratch) / "bundle.tar"
-            with tarfile.open(raw, "w:") as tar:
-                tar.add(staging, arcname=".")
-            process.run(["pigz", "-q", "-6", str(raw)], check=True)
-            Path(f"{raw}.gz").replace(archive)
+            compressed = Path(scratch) / ARCHIVE_NAME
+            tar_bin = _gnu_tar()
+            if tar_bin:
+                process.run(
+                    [
+                        tar_bin,
+                        "-C",
+                        str(staging),
+                        "-I",
+                        _PIGZ_COMPRESS_CMD,
+                        "-cf",
+                        str(compressed),
+                        ".",
+                    ],
+                    check=True,
+                )
+            else:
+                raw = Path(scratch) / "bundle.tar"
+                with tarfile.open(raw, "w:") as tar:
+                    tar.add(staging, arcname=".")
+                process.run(["pigz", "-q", "-6", str(raw)], check=True)
+                Path(f"{raw}.gz").replace(compressed)
+            compressed.replace(archive)
     else:
         # Level 6 shrinks cross-target bundles substantially on bandwidth-bound uplinks.
         with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
             tar.add(staging, arcname=".")
     (dest / ZSTD_ARCHIVE_NAME).unlink(missing_ok=True)
     return archive
+
+
+def _write_archive(staging: Path, dest: Path, *, prefer_zstd: bool) -> Path:
+    """Keep long-distance matches across related binaries on slow uplinks."""
+    if prefer_zstd and shutil.which("zstd"):
+        return _write_zstd_archive(staging, dest)
+    return _write_gzip_archive(staging, dest)
 
 
 def _extract_archive(archive: Path, dest: Path) -> None:

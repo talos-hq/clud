@@ -117,7 +117,7 @@ def _setup_soldr_steps_in_text(  # noqa: C901
     lines = text.splitlines()
     uses_pattern = re.compile(
         r"^(?P<indent> *)(?P<dash>-\s+)?uses:\s*"
-        r"forge-ci/setup-soldr@(?P<ref>\S+)\s*$"
+        r"forge-ci/setup-soldr@(?P<ref>\S+)(?:\s+#.*)?\s*$"
     )
 
     for index, line in enumerate(lines):
@@ -251,11 +251,15 @@ def test_soldr_release_policy_moves_in_lockstep() -> None:
         + ", ".join(f"{name} uses {version}" for name, version in drift)
     )
 
-    # The setup-soldr *action* floats on the major tag (v0): it is stable and
+    # The setup-soldr *action* ref (major tag v0 or a 40-char commit SHA) is
     # decoupled from the soldr *tool* version, which is what the lockstep above
-    # enforces. All refs must still agree with each other.
+    # enforces. All call sites must still agree on one ref.
     action_pins = {ref for _, ref, _ in steps}
-    assert action_pins == {"v0"}, f"setup-soldr action refs disagree: {sorted(action_pins)}"
+    assert len(action_pins) == 1, f"setup-soldr action refs disagree: {sorted(action_pins)}"
+    pin = next(iter(action_pins))
+    assert pin == "v0" or re.fullmatch(r"[0-9a-f]{40}", pin), (
+        f"setup-soldr action ref must be 'v0' or a 40-char SHA, got {pin!r}"
+    )
 
 
 def test_install_script_uses_wheel_with_legacy_fallback() -> None:
