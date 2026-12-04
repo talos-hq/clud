@@ -112,6 +112,27 @@ Otherwise clud provisions lazily on first use (no archive is embedded in the
   the same manifest.json resolution, SHA-256 verification, and on-disk layout so
   agents can lazily download and invoke `cua-driver` directly when needed.
 
+### Launch-time preflight
+
+Claude Code gives a stdio MCP server `MCP_TIMEOUT` (30 s by default) to answer
+`initialize`. A first download on a slow link outlived that window, so the
+harness dropped the server: no `mcp__cua__*` tool existed while the appended
+directive still announced computer use. This hit remote-assistance sessions
+(`clud remote connect`, "Let Zach help") on machines that had never run the
+driver. `computer_use::launch::prepare`, called from `main.rs`
+(`prepare_computer_use`) for every non-dry-run launch that registers the server
+(`command::computer_use_registered`), now decides from `provision::resolve`:
+
+| Driver | Remote-assistance session | Other launch |
+|---|---|---|
+| ready | nothing | nothing |
+| missing | provision now through `provision::ensure`, bounded by 150 s, before the harness starts | lazy first-start download; `MCP_TIMEOUT=180000` exported unless the user set one |
+| bad `CLUD_CUA_DRIVER`, unsupported host, or the remote install failed | server and directive dropped, loud stderr notice naming `clud computer-use install` | same |
+
+The serve path's own download is bounded by the same 150 s and exits non-zero
+with a message on timeout. Nothing here needs sudo: the driver installs under
+`~/.clud`. Rationale: [DD-245](../DESIGN_DECISIONS.md#dd-245-the-cua-driver-is-resolved-before-the-harness-starts-and-a-server-that-cannot-start-is-not-registered).
+
 The archive is downloaded on first MCP start, when running
 `clud computer-use install`, or when invoking `computer_use/ensure.py`. After
 installing, reconnect the server with `/mcp` or restart the session.

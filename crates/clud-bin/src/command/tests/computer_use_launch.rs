@@ -132,3 +132,38 @@ fn a_headless_one_shot_skips_it_unless_asked_but_loops_keep_it() {
         .0
         .is_empty());
 }
+
+/// DD-245: the launch-time driver preflight runs exactly when a token is
+/// emitted, so it never provisions for a launch without the server and never
+/// misses one that has it.
+#[test]
+fn computer_use_registered_matches_the_emitted_tokens() {
+    for raw in [
+        &["clud"][..],
+        &["clud", "--safe"],
+        &["clud", "--no-computer-use"],
+        &["clud", "-p", "hi"],
+        &["clud", "-p", "hi", "--computer-use"],
+    ] {
+        let args = parse(raw);
+        let (emitted, _) = tokens(raw, first_party());
+        assert_eq!(
+            super::super::computer_use_registered(&args, first_party()),
+            !emitted.is_empty(),
+            "{raw:?}"
+        );
+    }
+    let codex = ResolvedLaunchTarget {
+        effective_harness: Backend::Codex,
+        requested_harness: HarnessSelection::Codex,
+        ..first_party()
+    };
+    assert!(!super::super::computer_use_registered(
+        &parse(&["clud"]),
+        codex
+    ));
+    assert!(super::super::computer_use_registered(
+        &parse(&["clud", "--computer-use"]),
+        codex
+    ));
+}

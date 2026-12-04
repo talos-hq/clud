@@ -7,12 +7,14 @@
 //! - [`provision`] — find (override or managed copy) or lazily install the driver.
 //! - [`session_env`] — the driver's environment: permission mode, privacy,
 //!   credential scrubbing, Linux display repairs.
+//! - [`launch`] — launch-time driver preflight (DD-245).
 //! - [`serve`] — `clud computer-use {status,install,doctor,grant,mcp}`.
 //!
 //! Contract: [docs/architecture/computer-use.md](../../../../docs/architecture/computer-use.md),
 //! rationale: DD-233.
 
 pub mod catalog;
+pub mod launch;
 pub mod pin;
 pub mod provision;
 pub mod serve;

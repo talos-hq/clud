@@ -234,6 +234,23 @@ fn computer_use_default_on(args: &Args, target: ResolvedLaunchTarget) -> bool {
         && !headless_one_shot
 }
 
+/// Whether this launch registers the `cua` MCP server at all, for the
+/// launch-time driver preflight (DD-249). Mirrors
+/// [`computer_use_claude_tokens`] and [`computer_use_codex_overrides`].
+pub fn computer_use_registered(args: &Args, target: ResolvedLaunchTarget) -> bool {
+    match target.effective_harness {
+        Backend::Claude => crate::computer_use::registered_for(
+            computer_use_default_on(args, target),
+            args.computer_use,
+            args.no_computer_use,
+        ),
+        Backend::Codex => {
+            crate::computer_use::registered_for(false, args.computer_use, args.no_computer_use)
+        }
+        _ => false,
+    }
+}
+
 /// The `cua` server and its allow rule for a Claude launch (DD-233).
 pub(super) fn computer_use_claude_tokens(
     args: &Args,
