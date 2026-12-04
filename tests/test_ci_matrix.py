@@ -957,3 +957,108 @@ def test_local_cook_peer_stays_on_the_same_host_and_lane(
             f"root={tmp_path}/slots/dell-fsx3mn2-dyn-talos-hq-{peer}"
             f"/setup-soldr/linux-x64-u{os.getuid()}\n"
         )
+
+
+def _extract_claude_install_shell() -> str:
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    step = run_tests.split("- name: Install pinned Claude Code\n", 1)[1]
+    return dedent(step.split("run: |\n", 1)[1].split("\n\n", 1)[0])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Dell runner shell contract")
+def test_harness_claude_install_falls_back_from_broken_npm_mirror(tmp_path: Path) -> None:
+    """#3059: Dell Layer-B npm_config_registry returning 405 must fall back to npmjs.org."""
+    shell = _extract_claude_install_shell()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log = tmp_path / "npm.log"
+    npm_shim = fake_bin / "npm"
+    npm_shim.write_text(
+        dedent(
+            f"""\
+            #!/usr/bin/env bash
+            set -euo pipefail
+            printf '%s|%s\\n' "${{npm_config_registry:-}}" "$*" >> "{log}"
+            if [[ "${{npm_config_registry:-}}" == http://172.17.0.1:7879/* ]]; then
+              echo "npm error 405 Method Not Allowed" >&2
+              exit 1
+            fi
+            prefix=""
+            while [[ $# -gt 0 ]]; do
+              if [[ "$1" == "--prefix" ]]; then
+                prefix="$2"
+                shift 2
+              else
+                shift
+              fi
+            done
+            mkdir -p "$prefix/bin"
+            printf '#!/usr/bin/env bash\\necho 2.1.306\\n' > "$prefix/bin/claude"
+            chmod +x "$prefix/bin/claude"
+            """
+        ),
+        encoding="utf-8",
+    )
+    npm_shim.chmod(0o755)
+    runner_temp = tmp_path / "temp"
+    runner_temp.mkdir()
+    gh_path = tmp_path / "github_path"
+    gh_path.touch()
+
+    env = {k: v for k, v in os.environ.items() if k != "npm_config_registry"} | {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_PATH": str(gh_path),
+        "npm_config_registry": "http://172.17.0.1:7879/npm/",
+    }
+    res = process.run(
+        ["bash", "-euo", "pipefail", "-c", shell],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert "2.1.306" in res.stdout
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2
+    assert calls[0].startswith("http://172.17.0.1:7879/npm/|")
+    assert calls[1].startswith("|")
+    assert "--userconfig=/dev/null" in calls[1]
+    assert "--globalconfig=/dev/null" in calls[1]
+    assert str(runner_temp / "clud-npm-global" / "bin") in gh_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Dell runner shell contract")
+def test_harness_claude_install_fails_without_fallback_when_already_upstream(
+    tmp_path: Path,
+) -> None:
+    """When npm_config_registry is unset or already npmjs.org, failures propagate immediately."""
+    shell = _extract_claude_install_shell()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log = tmp_path / "npm.log"
+    npm_shim = fake_bin / "npm"
+    npm_shim.write_text(
+        f'#!/usr/bin/env bash\necho call >> "{log}"\nexit 1\n',
+        encoding="utf-8",
+    )
+    npm_shim.chmod(0o755)
+    runner_temp = tmp_path / "temp"
+    runner_temp.mkdir()
+    gh_path = tmp_path / "github_path"
+    gh_path.touch()
+
+    env = {k: v for k, v in os.environ.items() if k != "npm_config_registry"} | {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_PATH": str(gh_path),
+    }
+    res = process.run(
+        ["bash", "-euo", "pipefail", "-c", shell],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 1
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
