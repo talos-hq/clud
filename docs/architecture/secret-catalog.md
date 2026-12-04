@@ -107,6 +107,15 @@ So `clud sudo` is the parent of every sudo it runs.
    `-T`/`--command-timeout` passes through to bound the command.
 5. clud runs `sudo -k` to drop the ticket.
 
+**Session cache** (#3108, [DD-244](../DESIGN_DECISIONS.md#dd-244-clud-sudo-remembers-authorization-per-session-through-a-leader-process-never-the-password)).
+Inside a clud session the steps above run in a per-session leader process
+(`secret_prompt/sudo_cache.rs`, `platform/<os>/sudo_cache.rs`) that receives
+the caller's stdio by descriptor passing and stays the parent of every `sudo`,
+so one prompt covers follow-up commands for 5 idle minutes
+(`CLUD_SUDO_REMEMBER_SECS`; `0` turns it off; 4-hour cap). `clud sudo --forget`
+drops it at once. The password is never stored. A command the leader runs keeps
+going if its `clud sudo` caller is killed.
+
 The password never appears in argv, the environment, the relayed output or
 sudo's log. `-A`/`SUDO_ASKPASS` is not used because sudo-rs rejects `-A`; `-S`
 works on classic sudo, sudo-rs and macOS sudo. Cancel exits 3 and runs nothing.

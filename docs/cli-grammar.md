@@ -63,7 +63,7 @@ clud-connect = "connect" , { OPTION } , [ HOST ] ;
 clud-gate = "gate" , { OPTION } , LANE ;
 clud-serve = "serve" , { OPTION } ;
 clud-secret = "secret" , { OPTION } ;
-clud-sudo = "sudo" , { OPTION } , COMMAND , { COMMAND } ;
+clud-sudo = "sudo" , { OPTION } , { COMMAND } ;
 clud-secrets-mcp = "secrets-mcp" , { OPTION } ;
 clud-secrets-daemon = "secrets-daemon" , { OPTION } ;
 clud-computer-use = "computer-use" , { OPTION } , ( clud-computer-use-status | clud-computer-use-install | clud-computer-use-doctor | clud-computer-use-grant | clud-computer-use-mcp ) ;
@@ -204,9 +204,9 @@ clud option, or names an option the splitter forgot, is an error.
 
 - **Top-level command words:** `ab`, `remote`, `clud.bot`, `connect`, `gate`, `serve`, `do-prompt`, `grind-scripts`, `grind-facts`, `safe-rm`, `install-assets`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `wasm`, `workflow`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `log`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `optimize`, `daemon`, `inject`, `symbols`, `settings`, `test`, `auth`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `computer-use`, `models`, `codex-update`, `dsh-update`, `doctor`, `pr-check`, `setup`, `install`, `ci`, `codex-auth`, `deepseek-auth`, `run`, `statusline`, `session`, `session-hook`, `__daemon`, `__worker`, `__start-cmd`, `__openai-chat-translate`, `__openai-completions-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-responses-translate`, `__kimi-device-login`, `__xai-device-login`, `__meta-device-login`
 - **Commands that own `--` (their raw argv follows it):** `tool`, `test`, `safe-rm`, `secret`, `sudo`, `grind-facts`
-- **Value flags (consume the next token):** `--backends`, `--prompt-file`, `--runs`, `--model-map`, `--shell`, `--repo`, `--install-version`, `--prompt`, `--message`, `--resume`, `--resume-mode`, `--model`, `--allow-model`, `--provider-only`, `--provider`, `--mode`, `--failover`, `--effort`, `--context-window`, `--harness`, `--name`, `--transcript`, `--backlog-size`, `--graphics`, `--graphics-image`, `--loop-count`, `--min-iterations`, `--done`, `--repeat`, `--args`, `--config`, `--daemon-state-dir`, `--stale-after`, `--older-than`, `--daemon`, `--state-dir`, `--cmd`, `--set-web-term`, `--set-openrouter-zdr`, `--reason`, `--session-pid`, `--chain-b64`
+- **Value flags (consume the next token):** `--backends`, `--prompt-file`, `--runs`, `--model-map`, `--shell`, `--repo`, `--install-version`, `--prompt`, `--message`, `--resume`, `--resume-mode`, `--model`, `--allow-model`, `--provider-only`, `--provider`, `--mode`, `--failover`, `--effort`, `--context-window`, `--harness`, `--name`, `--transcript`, `--backlog-size`, `--graphics`, `--graphics-image`, `--loop-count`, `--min-iterations`, `--done`, `--repeat`, `--args`, `--config`, `--daemon-state-dir`, `--stale-after`, `--older-than`, `--daemon`, `--state-dir`, `--cmd`, `--set-web-term`, `--set-openrouter-zdr`, `--reason`, `--internal-leader`, `--internal-window`, `--session-pid`, `--chain-b64`
 - **Short value flags:** `-p`, `-m`, `-r`
-- **Switches:** `--no-fast-fail`, `--reuse`, `--zdr`, `--no-data-collection`, `--redact-secrets`, `--no-redact-secrets`, `--installer`, `--installer-json`, `--installer-plan-json`, `--installer-app`, `--install-current`, `--no-modify-path`, `--continue`, `--claude`, `--codex`, `--antigravity`, `--agy`, `--deepseek`, `--kimi`, `--openrouter`, `--unified`, `--failover-allow-metered`, `--subprocess`, `--pty`, `--safe`, `--no-land`, `--unsafe`, `--unattended`, `--allow-plan-mode`, `--artifact-tool`, `--product-tools`, `--builtin-subagents`, `--allow-secrets`, `--computer-use`, `--no-computer-use`, `--no-soul`, `--coauthor`, `--dry-run`, `--detach`, `--detachable`, `--verbose`, `--no-cpu-banner`, `--experimental-daemon-centralized`, `--all`, `--last`, `--refresh`, `--no-done`, `--no-done-marker`, `--no-dnd`, `--no-drag-drop`, `--clean-worktrees`, `--fix-hooks`, `--no-fix-hooks`, `--yes`, `--force`, `--no-daemon`, `--keep-orphans`, `--quiet-orphans`, `--explain-orphans`, `--json`, `--fix`, `--no-open`, `--demo-gfx-sixel`, `--help`, `--version`, `--web-term`, `--kitty-term`, `--fail-on-no-server`, `--list`, `--revoke`
+- **Switches:** `--no-fast-fail`, `--reuse`, `--zdr`, `--no-data-collection`, `--redact-secrets`, `--no-redact-secrets`, `--installer`, `--installer-json`, `--installer-plan-json`, `--installer-app`, `--install-current`, `--no-modify-path`, `--continue`, `--claude`, `--codex`, `--antigravity`, `--agy`, `--deepseek`, `--kimi`, `--openrouter`, `--unified`, `--failover-allow-metered`, `--subprocess`, `--pty`, `--safe`, `--no-land`, `--unsafe`, `--unattended`, `--allow-plan-mode`, `--artifact-tool`, `--product-tools`, `--builtin-subagents`, `--allow-secrets`, `--computer-use`, `--no-computer-use`, `--no-soul`, `--coauthor`, `--dry-run`, `--forget`, `--detach`, `--detachable`, `--verbose`, `--no-cpu-banner`, `--experimental-daemon-centralized`, `--all`, `--last`, `--refresh`, `--no-done`, `--no-done-marker`, `--no-dnd`, `--no-drag-drop`, `--clean-worktrees`, `--fix-hooks`, `--no-fix-hooks`, `--yes`, `--force`, `--no-daemon`, `--keep-orphans`, `--quiet-orphans`, `--explain-orphans`, `--json`, `--fix`, `--no-open`, `--demo-gfx-sixel`, `--help`, `--version`, `--web-term`, `--kitty-term`, `--fail-on-no-server`, `--list`, `--revoke`
 - **Short switches:** `-c`, `-v`, `-h`, `-V`, `-y`
 - **Switches with an optional `=`-joined value:** `--coauthor`
 - **Provider switches that accept an inline API key** (`--flag <KEY>` or `--flag=<KEY>`, keys start with `sk-`): `--deepseek`, `--kimi`, `--openrouter`
@@ -523,17 +523,20 @@ Group `sink`: exactly one of `--to-file`, `--vault`, `--to-command`, `--to-keyri
 Run one command as root; a needed sudo password comes from the masked prompt
 
 ```text
-clud sudo [OPTIONS] <COMMAND>...
+clud sudo [OPTIONS] [COMMAND]...
 ```
 
 | Argument | Value | Default | Description |
 |---|---|---|---|
-| `COMMAND...` | `<COMMAND>` (repeatable) |  | The command, optionally preceded by sudo options such as `-u USER`. The command's stdin is not the caller's when sudo keeps no ticket (`timestamp_timeout=0`): sudo then reads the password from it and the command sees end of input. Pass sudo's own `-T`/`--command-timeout` before the command to bound how long it may run. Required. |
+| `COMMAND...` | `<COMMAND>` (repeatable) |  | The command, optionally preceded by sudo options such as `-u USER`. The command's stdin is not the caller's when sudo keeps no ticket (`timestamp_timeout=0`): sudo then reads the password from it and the command sees end of input. Pass sudo's own `-T`/`--command-timeout` before the command to bound how long it may run. |
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
 | `--reason`, `--message` | `<TEXT>` |  | Why root is needed; shown in the masked prompt. |
 | `--dry-run` | switch |  | Print the prompt text and the sudo invocations without prompting or running. |
+| `--forget` | switch |  | Drop this session's remembered sudo authorization and exit. Conflicts with `--dry-run`. |
+| `--internal-leader` | `<SOCKET>` |  | Internal: serve this session's sudo cache on the given socket. Hidden. |
+| `--internal-window` | `<SECS>` |  | Internal: the leader's idle window in seconds. Hidden. |
 
 ### `clud secrets-mcp` (hidden)
 

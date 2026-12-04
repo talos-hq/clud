@@ -2897,6 +2897,9 @@ pub(crate) const SPLITTER_VALUE_FLAGS: &[&str] = &[
     "--set-web-term",
     "--set-openrouter-zdr",
     "--reason",
+    // #3108: hidden `clud sudo` session-cache leader arguments.
+    "--internal-leader",
+    "--internal-window",
     // #1189: hidden `clud statusline` arguments.
     "--session-pid",
     "--chain-b64",
@@ -2944,6 +2947,8 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--no-soul",
     "--coauthor",
     "--dry-run",
+    // #3108: `clud sudo --forget`.
+    "--forget",
     "--detach",
     "--detachable",
     "--verbose",

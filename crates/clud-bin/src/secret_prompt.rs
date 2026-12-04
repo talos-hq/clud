@@ -15,6 +15,7 @@ pub(crate) use lokr::catalog;
 mod sink;
 #[path = "secret_prompt/sudo.rs"]
 pub(crate) mod sudo;
+mod sudo_cache;
 pub use sudo::{run as run_sudo, SudoOptions};
 
 /// Public options shared by `clud secret` and its multicall alias.
