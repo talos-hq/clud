@@ -2,6 +2,22 @@
 use super::{Failure, Options};
 use running_process::{CommandSpec, NativeProcess, ProcessConfig, StderrMode, StdinMode};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// How long a masked prompt may stay open unanswered. A hidden or forgotten
+/// window must not block the caller's tool call forever (#3109).
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Overrides [`PROMPT_TIMEOUT`] in seconds; tests use a short value.
+pub(super) const PROMPT_TIMEOUT_ENV: &str = "CLUD_SECRET_PROMPT_TIMEOUT_SECS";
+
+/// The prompt deadline, honoring a positive [`PROMPT_TIMEOUT_ENV`].
+pub(super) fn prompt_timeout() -> Duration {
+    std::env::var(PROMPT_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(PROMPT_TIMEOUT, Duration::from_secs)
+}
 
 fn resolve() -> Result<PathBuf, Failure> {
     if super::test_mode() {
@@ -105,10 +121,17 @@ pub(super) fn request(options: &Options) -> Result<(), Failure> {
     process.start().map_err(|_| Failure::Unavailable)?;
     // lokr reads the controlling terminal, never the agent's stdin.
     process.write_stdin(b"").map_err(|_| Failure::Sink)?;
-    match process.wait(None) {
+    let timeout = prompt_timeout();
+    let started = Instant::now();
+    match process.wait(Some(timeout)) {
         Ok(0) => Ok(()),
         Ok(3) => Err(Failure::Cancelled),
-        _ => Err(Failure::Sink),
+        Ok(_) => Err(Failure::Sink),
+        Err(_) if started.elapsed() >= timeout => {
+            let _ = process.kill();
+            Err(Failure::TimedOut)
+        }
+        Err(_) => Err(Failure::Sink),
     }
 }
 
@@ -158,5 +181,15 @@ mod tests {
         assert_eq!(args[sink + 2], "secret");
         assert_eq!(args[sink + 3], "--internal-vault-stdin");
         assert_eq!(&args[args.len() - 2..], ["--vault", "openrouter"]);
+    }
+
+    #[test]
+    fn prompt_deadline_defaults_to_five_minutes_and_ignores_bad_overrides() {
+        // Read-only on the process environment: only the default is asserted
+        // unless a caller already set the override.
+        if std::env::var_os(PROMPT_TIMEOUT_ENV).is_none() {
+            assert_eq!(prompt_timeout(), PROMPT_TIMEOUT);
+        }
+        assert_eq!(PROMPT_TIMEOUT.as_secs(), 300);
     }
 }

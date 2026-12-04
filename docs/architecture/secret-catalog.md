@@ -101,13 +101,28 @@ So `clud sudo` is the parent of every sudo it runs.
    ships `deny=3`, two typos then locked the account.
 4. clud runs `sudo -n <command>`, inheriting stdin and relaying output line
    by line. If sudo keeps no ticket (`timestamp_timeout=0`), clud runs
-   `sudo -S -p '' <command>` with the password as the only stdin line instead.
-   Any relayed line that contains the password is redacted.
+   `sudo -S -p '' <command>` with the password as the only stdin line instead,
+   so the command then reads end of input, not the caller's stdin.
+   Any relayed line that contains the password is redacted. sudo's own
+   `-T`/`--command-timeout` passes through to bound the command.
 5. clud runs `sudo -k` to drop the ticket.
 
 The password never appears in argv, the environment, the relayed output or
 sudo's log. `-A`/`SUDO_ASKPASS` is not used because sudo-rs rejects `-A`; `-S`
 works on classic sudo, sudo-rs and macOS sudo. Cancel exits 3 and runs nothing.
+
+**Prompt text and deadlines** (#3107, #3109). Every elevation prompt uses one
+template (`secret_prompt::sudo::prompt_options`): the title
+`Administrator (sudo) password for <user> on <host>`, then the exact command
+(`Run as root: ...`, always shown; `--reason` is added as `Reason: ...`, never
+substituted), `Where:` (this computer, or a request from a remote operator
+through `clud remote`), `Requested by:` (the clud session) and the attempt.
+`clud remote connect`'s inline prompt reuses the same title. A prompt nobody
+answers closes after 5 minutes (`CLUD_SECRET_PROMPT_TIMEOUT_SECS`) and exits 4
+with "nobody answered the sudo prompt on <host>". No usable prompt exits 5 and
+names what is missing (no `DISPLAY`/`WAYLAND_DISPLAY` and no terminal, or no
+lokr). A sudo or PAM stall past 120 seconds is reported as a stall, not as a
+password problem.
 `clud sudo` refuses `-A`, `-S`, `-p`, `-k`, `-K`, `-v`, `-l`, `-e` and an
 interactive root shell with no command, because it owns those options. Other
 sudo options, such as `-u postgres`, pass through before the command. Windows

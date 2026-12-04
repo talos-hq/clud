@@ -14,7 +14,7 @@ pub(crate) use lokr::catalog;
 #[path = "secret_prompt/sink.rs"]
 mod sink;
 #[path = "secret_prompt/sudo.rs"]
-mod sudo;
+pub(crate) mod sudo;
 pub use sudo::{run as run_sudo, SudoOptions};
 
 /// Public options shared by `clud secret` and its multicall alias.
@@ -70,6 +70,10 @@ pub(super) enum Failure {
     Invalid,
     Sink,
     Pattern,
+    /// Nobody answered the prompt before its deadline (#3109).
+    TimedOut,
+    /// sudo or PAM stopped answering; the password was not the problem.
+    Stalled,
 }
 
 type Secret = Zeroizing<String>;
@@ -198,6 +202,8 @@ fn report(result: Result<(), Failure>) -> i32 {
                     Failure::Pattern => "The credential does not match the expected format. Request a new prompt explicitly.",
                     Failure::Invalid =>
                         "The credential is empty, too large or invalid for this input mode.",
+                    Failure::TimedOut =>
+                        "Nobody answered the masked prompt before its deadline; it was closed. The window may have opened behind other windows.",
                     _ => "Could not deliver the credential to the requested sink.",
                 }
             );

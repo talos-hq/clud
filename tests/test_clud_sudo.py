@@ -102,6 +102,9 @@ if not answers:
 (state / "answers").write_text("".join(line + "\n" for line in answers[1:]))
 if answers[0] == "CANCEL":
     sys.exit(3)
+if answers[0] == "HANG":
+    import time
+    time.sleep(60)
 target = sys.argv[sys.argv.index("--to-file") + 1]
 pathlib.Path(target).write_text(answers[0])
 """
@@ -115,7 +118,7 @@ def _script(path: Path, body: str) -> Path:
     return path
 
 
-def _sudo(tmp_path: Path, mode: str, answers: list[str], *args: str):
+def _sudo(tmp_path: Path, mode: str, answers: list[str], *args: str, extra_env=None):
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
     (state / "mode").write_text(mode)
@@ -135,6 +138,7 @@ def _sudo(tmp_path: Path, mode: str, answers: list[str], *args: str):
             "CLUD_INTEGRATION_TESTS": "1",
             "CLUD_TEST_LOKR_BINARY": str(lokr),
             "LOKR_TEST_MODE": "1",
+            **(extra_env or {}),
         },
     )
     calls = []
@@ -167,9 +171,10 @@ def test_password_from_masked_prompt_runs_the_command_once(tmp_path: Path) -> No
     assert calls[-1]["argv"] == ["-k"]
     assert len(prompts) == 1
     title = prompts[0][prompts[0].index("--title") + 1]
-    assert title.startswith("sudo password for ")
+    assert title.startswith("Administrator (sudo) password for ")
     message = prompts[0][prompts[0].index("--message") + 1]
     assert message.startswith("Run as root: sh -c")
+    assert "\nWhere: this computer" in message
     _assert_secret_never_leaked(result, calls, prompts)
 
 
@@ -204,6 +209,20 @@ def test_cancel_runs_nothing(tmp_path: Path) -> None:
     assert "RAN-AS-ROOT" not in result.stdout
     assert [call["argv"][:2] for call in calls] == [["-n", "-v"], ["-S", "-p"]]
     assert len(prompts) == 1
+
+
+def test_unanswered_prompt_times_out_and_runs_nothing(tmp_path: Path) -> None:
+    result, calls, prompts = _sudo(
+        tmp_path,
+        "password",
+        ["HANG"],
+        extra_env={"CLUD_SECRET_PROMPT_TIMEOUT_SECS": "2"},
+    )
+    assert result.returncode == 4, result.stderr
+    assert "nobody answered the sudo prompt" in result.stderr
+    assert "RAN-AS-ROOT" not in result.stdout
+    assert len(prompts) == 1
+    assert not any(call["argv"][:2] == ["-n", "sh"] for call in calls)
 
 
 def test_passwordless_sudo_never_prompts(tmp_path: Path) -> None:
@@ -256,8 +275,9 @@ def test_dry_run_shows_the_plan_without_prompting(tmp_path: Path) -> None:
         "foo",
     )
     assert result.returncode == 0, result.stderr
-    assert "sudo password for " in result.stdout
-    assert "Install foo." in result.stdout
+    assert "Administrator (sudo) password for " in result.stdout
+    assert "Run as root: apt-get install -y foo" in result.stdout
+    assert "Reason: Install foo" in result.stdout
     assert "sudo -n apt-get install -y foo" in result.stdout
     assert calls == []
     assert prompts == []
