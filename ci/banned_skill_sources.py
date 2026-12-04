@@ -58,10 +58,11 @@ SKILL_INCLUDE_RE = re.compile(r"""include_str!\s*\(\s*"([^"]*SKILL\.md)"\s*\)"""
 #: which install skills. A lint that noisy gets suppressed rather than
 #: obeyed, so this matches only two shapes:
 #:
-#:   * a combined literal path, `".claude/skills"` / `".codex\\skills"`
+#:   * a combined literal path, `".claude/skills"` / `".codex\\skills"` /
+#:     `".gemini/config/skills"` / `".gemini/skills"`
 #:   * a `.join("skills")` segment, which is how the dir is built piecewise
 SKILLS_PATH_RE = re.compile(
-    r"""["'][^"']*\.(?:claude|codex)[/\\]skills|\.join\(\s*["']skills["']\s*\)"""
+    r"""["'][^"']*\.(?:claude|codex|gemini(?:[/\\]+config)?)[/\\]+skills|\.join\(\s*["']skills["']\s*\)"""
 )
 
 

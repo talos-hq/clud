@@ -4,14 +4,17 @@
 //! paths. Interactive TUI launches can opt into global setup before the backend
 //! starts.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use crate::args::Args;
 use crate::backend::{Backend, HarnessSelection, ModelProvider};
+use crate::clud_settings::LaunchSetupScopes;
 use crate::preference::{ChoiceOption, ChoiceSelector};
 use crate::selector::{self, check_marker, Key, Note, Row, Selector, Step, View};
+use crate::skills::{SkillTarget, TargetSyncReport};
 use crate::{codex_hook_normalize, skills};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +229,74 @@ pub struct SetupContext<'a> {
     pub out: &'a mut dyn Write,
 }
 
+/// Synchronize bundled skills (and `claude_files` for Claude) for `primary`
+/// plus every sibling target whose persisted scope in `scopes` is `Global`,
+/// deduplicating update/divergence notices across targets.
+pub fn sync_global_skills_at(
+    home: &Path,
+    primary: SkillTarget,
+    scopes: LaunchSetupScopes,
+    out: &mut dyn Write,
+) -> Result<Vec<TargetSyncReport>, SetupError> {
+    let mut targets = vec![primary];
+    for sibling in scopes.global_targets() {
+        if sibling != primary {
+            targets.push(sibling);
+        }
+    }
+    let mut announced_refreshed = HashSet::new();
+    let mut announced_diverged = HashSet::new();
+    let mut reports = Vec::new();
+    for target in targets {
+        let Some(report) = skills::sync_target_at(home, target)? else {
+            continue;
+        };
+        emit_skill_sync_notices(
+            &report,
+            &mut announced_refreshed,
+            &mut announced_diverged,
+            out,
+        );
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+fn emit_skill_sync_notices(
+    report: &TargetSyncReport,
+    announced_refreshed: &mut HashSet<&'static str>,
+    announced_diverged: &mut HashSet<&'static str>,
+    writer: &mut dyn Write,
+) {
+    // Only a genuine refresh is announced. `installed` is silent (a first
+    // install is not news) and `skipped_existing` is the steady state. If
+    // this line shows up on a launch that changed nothing, the comparison
+    // in `skills::install_to` is wrong — that was issue #844.
+    for name in &report.skills.refreshed {
+        if announced_refreshed.insert(*name) {
+            let _ = writeln!(writer, "\x1b[32m[clud] updated /{name}\x1b[0m");
+        }
+    }
+    for name in &report.skills.user_owned_diverged {
+        if announced_diverged.insert(*name) {
+            let _ = writeln!(
+                writer,
+                "\x1b[33m[clud] /{name} is user-owned and differs from this clud's bundled \
+                 copy, so it is not updated; restore the `managed-by: clud` marker or \
+                 delete its SKILL.md to get updates\x1b[0m"
+            );
+        }
+    }
+    if let Some(claude_files) = &report.claude_files {
+        for path in &claude_files.refreshed {
+            let _ = writeln!(writer, "\x1b[32m[clud] updated ~/.claude/{path}\x1b[0m");
+        }
+        for path in &claude_files.purged {
+            let _ = writeln!(writer, "\x1b[32m[clud] removed ~/.claude/{path}\x1b[0m");
+        }
+    }
+}
+
 struct BundledSkillsAction {
     backend: Backend,
 }
@@ -244,36 +315,11 @@ impl HarnessSetupAction for BundledSkillsAction {
     }
 
     fn run(&self, ctx: &mut SetupContext<'_>) -> Result<(), SetupError> {
-        // Only a genuine refresh is announced. `installed` is silent (a first
-        // install is not news) and `skipped_existing` is the steady state. If
-        // this line shows up on a launch that changed nothing, the comparison
-        // in `skills::install_to` is wrong — that was issue #844.
-        if let Some((_, report)) = skills::ensure_installed_for_backend_at(ctx.home, self.backend)?
-        {
-            for name in &report.refreshed {
-                let _ = writeln!(ctx.out, "\x1b[32m[clud] updated /{name}\x1b[0m");
-            }
-            for name in &report.user_owned_diverged {
-                let _ = writeln!(
-                    ctx.out,
-                    "\x1b[33m[clud] /{name} is user-owned and differs from this clud's bundled \
-                     copy, so it is not updated; restore the `managed-by: clud` marker or \
-                     delete its SKILL.md to get updates\x1b[0m"
-                );
-            }
-        }
-        // The /grind agents and workflow ride along with the skills that
-        // route to them; they are Claude-only file kinds.
-        if self.backend == Backend::Claude {
-            if let Some(report) = crate::claude_files::ensure_installed_at(ctx.home)? {
-                for path in &report.refreshed {
-                    let _ = writeln!(ctx.out, "\x1b[32m[clud] updated ~/.claude/{path}\x1b[0m");
-                }
-                for path in &report.purged {
-                    let _ = writeln!(ctx.out, "\x1b[32m[clud] removed ~/.claude/{path}\x1b[0m");
-                }
-            }
-        }
+        let Some(primary) = SkillTarget::from_backend(self.backend) else {
+            return Ok(());
+        };
+        let scopes = crate::clud_settings::load_launch_setup_scopes_read_only_at(ctx.home);
+        let _ = sync_global_skills_at(ctx.home, primary, scopes, ctx.out)?;
         Ok(())
     }
 }
@@ -356,6 +402,9 @@ pub fn setup_actions() -> Vec<Box<dyn HarnessSetupAction>> {
         }),
         Box::new(BundledSkillsAction {
             backend: Backend::Codex,
+        }),
+        Box::new(BundledSkillsAction {
+            backend: Backend::Antigravity,
         }),
         Box::new(CodexHookNormalizeAction),
         Box::new(CodexCmdScanInstallAction),
@@ -811,5 +860,136 @@ mod tests {
         ] {
             assert!(!should_prompt_for_scope(&parse(argv), true), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn global_setup_refreshes_globally_opted_in_siblings_and_deduplicates_notices() {
+        let home = TemporaryDirectory::new().unwrap();
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+        fs::create_dir_all(home.path().join(".clud")).unwrap();
+        fs::write(
+            home.path().join(".clud/settings.json"),
+            r#"{"launch_setup":{"claude":{"scope":"global"},"codex":{"scope":"global"}}}"#,
+        )
+        .unwrap();
+        // Seed stale managed skills in both Claude and Codex plus a stale Claude workflow.
+        let claude_stale = home.path().join(".claude/skills/clud-issue/SKILL.md"); // skill-source-lint: allow (asserts install state, not a writer)
+        let codex_stale = home.path().join(".codex/skills/clud-issue/SKILL.md"); // skill-source-lint: allow (asserts install state, not a writer)
+        let claude_workflow = home.path().join(".claude/workflows/grind-run.js");
+        fs::create_dir_all(claude_stale.parent().unwrap()).unwrap();
+        fs::create_dir_all(codex_stale.parent().unwrap()).unwrap();
+        fs::create_dir_all(claude_workflow.parent().unwrap()).unwrap();
+        fs::write(&claude_stale, "<!-- managed-by: clud -->\nstale\n").unwrap();
+        fs::write(&codex_stale, "<!-- managed-by: clud -->\nstale\n").unwrap();
+        fs::write(&claude_workflow, "// managed-by: clud\nstale\n").unwrap();
+
+        // Running global setup for Codex refreshes stale Claude skills and claude_files,
+        // deduplicates `[clud] updated /clud-issue`, and leaves unopted Antigravity untouched.
+        let mut out = Vec::new();
+        run_setup_at(
+            home.path(),
+            LaunchSetupScope::Global,
+            Backend::Codex,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let output = String::from_utf8(out).unwrap();
+        assert_eq!(
+            output.matches("[clud] updated /clud-issue").count(),
+            1,
+            "update notice must be deduplicated across targets: {output}"
+        );
+        assert!(
+            output.contains("updated ~/.claude/workflows/grind-run.js"),
+            "Claude sibling workflow should refresh: {output}"
+        );
+        assert_ne!(
+            fs::read_to_string(&claude_stale).unwrap(),
+            "<!-- managed-by: clud -->\nstale\n"
+        );
+        assert_ne!(
+            fs::read_to_string(&codex_stale).unwrap(),
+            "<!-- managed-by: clud -->\nstale\n"
+        );
+        assert!(home.path().join(".claude/agents/grind-editor.md").is_file());
+        assert!(!home.path().join(".gemini/config/skills").exists()); // skill-source-lint: allow (asserts install state, not a writer)
+    }
+
+    #[test]
+    fn claude_global_setup_refreshes_opted_in_codex_skills_without_touching_codex_hooks() {
+        let home = TemporaryDirectory::new().unwrap();
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        fs::create_dir_all(home.path().join(".clud")).unwrap();
+        fs::write(
+            home.path().join(".clud/settings.json"),
+            r#"{"launch_setup":{"claude":{"scope":"global"},"codex":{"scope":"global"}}}"#,
+        )
+        .unwrap();
+        let hooks_body = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"timeout":5}]}]}}"#;
+        fs::write(home.path().join(".codex/hooks.json"), hooks_body).unwrap();
+        let codex_stale = home.path().join(".codex/skills/clud-issue/SKILL.md"); // skill-source-lint: allow (asserts install state, not a writer)
+        fs::create_dir_all(codex_stale.parent().unwrap()).unwrap();
+        fs::write(&codex_stale, "<!-- managed-by: clud -->\nstale\n").unwrap();
+
+        let mut out = Vec::new();
+        let report = run_setup_at(
+            home.path(),
+            LaunchSetupScope::Global,
+            Backend::Claude,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(report.ran, vec!["bundled-skills"]);
+        assert_ne!(
+            fs::read_to_string(&codex_stale).unwrap(),
+            "<!-- managed-by: clud -->\nstale\n"
+        );
+        // Non-skill Codex hook actions remain strictly selected-backend-only.
+        assert_eq!(
+            fs::read_to_string(home.path().join(".codex/hooks.json")).unwrap(),
+            hooks_body
+        );
+    }
+
+    #[test]
+    fn antigravity_global_setup_installs_skills_and_codex_never_purges_them() {
+        let home = TemporaryDirectory::new().unwrap();
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+
+        let mut out = Vec::new();
+        let report = run_setup_at(
+            home.path(),
+            LaunchSetupScope::Global,
+            Backend::Antigravity,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(report.ran, vec!["bundled-skills"]);
+        let agy_skill = home.path().join(".gemini/config/skills/clud-git/SKILL.md"); // skill-source-lint: allow (asserts install state, not a writer)
+        assert!(agy_skill.is_file());
+        assert!(!home.path().join(".gemini/config/skills/grind").exists()); // skill-source-lint: allow (asserts install state, not a writer)
+        assert!(!home.path().join(".codex/skills").exists()); // skill-source-lint: allow (asserts install state, not a writer)
+
+        // Running Codex global setup must not remove Antigravity's skills.
+        let mut codex_out = Vec::new();
+        run_setup_at(
+            home.path(),
+            LaunchSetupScope::Global,
+            Backend::Codex,
+            false,
+            &mut codex_out,
+        )
+        .unwrap();
+        assert!(agy_skill.is_file());
     }
 }
