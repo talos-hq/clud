@@ -137,6 +137,10 @@ jobs:
       CXXFLAGS: "-g0"
       CLUD_USE_SOLDR_SHIMS: "1"
       CARGO_TERM_COLOR: always
+      # soldr#4186: the no-progress detector counts only admissions and
+      # completions, so one long compile on a loaded Dell is killed while
+      # alive. Widen the window until the CPU-aware fix ships in soldr.
+      SOLDR_COMPILE_STALL_DUMP_SECS: "1800"
     steps:
       # Requirement (4): release builds belong to the release pipeline only.
       # `github.workflow_ref` identifies the calling workflow by repository,
