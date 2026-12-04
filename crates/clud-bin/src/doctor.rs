@@ -361,6 +361,7 @@ pub fn coverage_report(home: Option<&Path>, repo: Option<&Path>) -> Vec<Coverage
     for root in [home, repo].into_iter().flatten() {
         files.push(root.join(".claude/settings.json"));
         files.push(root.join(".codex/hooks.json"));
+        files.push(root.join(".agents/hooks.json"));
     }
     for file in files {
         let Some(document) = std::fs::read_to_string(&file)
@@ -377,12 +378,71 @@ pub fn coverage_report(home: Option<&Path>, repo: Option<&Path>) -> Vec<Coverage
     report
 }
 
+/// MCP connector readiness for Antigravity (`agy`) sessions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AntigravityMcpHealth {
+    pub bridge_available: bool,
+    pub bridge_notice: Option<String>,
+    pub user_config: Option<PathBuf>,
+    pub workspace_config: Option<PathBuf>,
+}
+
+/// Antigravity CLI (`agy`) installation, version, and MCP health reported by
+/// top-level `clud doctor` (#3052).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AntigravityReport {
+    pub installed: bool,
+    pub executable: Option<PathBuf>,
+    pub version: Option<String>,
+    pub mcp: AntigravityMcpHealth,
+}
+
+/// Pure constructor for [`AntigravityReport`] so tests can verify both
+/// installed and missing states without spawning `agy`.
+pub fn inspect_antigravity_with(
+    executable: Option<PathBuf>,
+    version: Option<String>,
+    home: Option<&Path>,
+    repo: Option<&Path>,
+    bridge_notice: Option<String>,
+) -> AntigravityReport {
+    let installed = executable.is_some();
+    let user_config = home
+        .map(|dir| dir.join(".gemini/config/mcp_config.json"))
+        .filter(|path| path.is_file());
+    let workspace_config = repo
+        .map(|dir| dir.join(".agents/mcp_config.json"))
+        .filter(|path| path.is_file());
+    AntigravityReport {
+        installed,
+        executable,
+        version: installed.then_some(version).flatten(),
+        mcp: AntigravityMcpHealth {
+            bridge_available: bridge_notice.is_none(),
+            bridge_notice,
+            user_config,
+            workspace_config,
+        },
+    }
+}
+
+/// Inspect `agy` installation, version, and MCP bridge/config health on this machine.
+pub fn inspect_antigravity(home: Option<&Path>, repo: Option<&Path>) -> AntigravityReport {
+    let executable = crate::antigravity_cli::locate_installed();
+    let version = executable
+        .as_deref()
+        .and_then(crate::antigravity_cli::probe_version);
+    let bridge_notice = crate::antigravity_cli::mcp::host_bridge_missing_notice();
+    inspect_antigravity_with(executable, version, home, repo, bridge_notice)
+}
+
 fn json_report(
     own: &str,
     exe: &Path,
     active: Option<&Path>,
     aliases: &DirReport,
     coverage: &[Coverage],
+    antigravity: &AntigravityReport,
 ) -> Value {
     json!({
         "exe": exe.display().to_string(),
@@ -404,7 +464,48 @@ fn json_report(
             "matchers": c.matchers,
             "uncovered": c.uncovered,
         })).collect::<Vec<_>>(),
+        "antigravity": {
+            "installed": antigravity.installed,
+            "executable": antigravity.executable.as_ref().map(|p| p.display().to_string()),
+            "version": antigravity.version,
+            "mcp": {
+                "bridge_available": antigravity.mcp.bridge_available,
+                "bridge_notice": antigravity.mcp.bridge_notice,
+                "user_config": antigravity.mcp.user_config.as_ref().map(|p| p.display().to_string()),
+                "workspace_config": antigravity.mcp.workspace_config.as_ref().map(|p| p.display().to_string()),
+            },
+        },
     })
+}
+
+fn format_antigravity_lines(antigravity: &AntigravityReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &antigravity.executable {
+        Some(path) => {
+            let version = antigravity
+                .version
+                .as_deref()
+                .unwrap_or("version unavailable");
+            lines.push(format!("antigravity: {} ({version})", path.display()));
+            match &antigravity.mcp.bridge_notice {
+                None => lines.push("antigravity mcp: clud bridge ready".to_string()),
+                Some(notice) => lines.push(format!("antigravity mcp: {notice}")),
+            }
+            if let Some(config) = &antigravity.mcp.user_config {
+                lines.push(format!("antigravity mcp user config: {}", config.display()));
+            }
+            if let Some(config) = &antigravity.mcp.workspace_config {
+                lines.push(format!(
+                    "antigravity mcp workspace config: {}",
+                    config.display()
+                ));
+            }
+        }
+        None => {
+            lines.push("antigravity: not installed (run `clud --antigravity install`)".to_string());
+        }
+    }
+    lines
 }
 
 fn print_report(
@@ -413,6 +514,7 @@ fn print_report(
     active: Option<&Path>,
     aliases: &DirReport,
     coverage: &[Coverage],
+    antigravity: &AntigravityReport,
 ) {
     println!("clud {} (build {own})", exe.display());
     println!(
@@ -429,6 +531,9 @@ fn print_report(
             format!("misses {}", entry.uncovered.join(", "))
         };
         println!("hook coverage: {}: {gaps}", entry.source);
+    }
+    for line in format_antigravity_lines(antigravity) {
+        println!("{line}");
     }
     for path in &aliases.unknown {
         println!(
@@ -585,10 +690,14 @@ pub fn run(as_json: bool, fix: bool) -> i32 {
         .ok()
         .and_then(|cwd| crate::block_bad_cmd::nearest_repo_root_public(&cwd));
     let coverage = coverage_report(home.as_deref(), repo.as_deref());
+    let antigravity = inspect_antigravity(home.as_deref(), repo.as_deref());
     if as_json {
-        println!("{}", json_report(&own, &exe, active, &aliases, &coverage));
+        println!(
+            "{}",
+            json_report(&own, &exe, active, &aliases, &coverage, &antigravity)
+        );
     } else {
-        print_report(&own, &exe, active, &aliases, &coverage);
+        print_report(&own, &exe, active, &aliases, &coverage, &antigravity);
     }
     i32::from(!aliases.findings.is_empty())
 }

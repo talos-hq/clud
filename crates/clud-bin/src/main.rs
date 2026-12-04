@@ -85,29 +85,15 @@ fn run(mut args: args::Args) {
     enter_video_command(&args);
 
     let launch = resolve_launch(&mut args);
-    if launch.target.effective_harness == backend::Backend::Antigravity {
-        if args.command.is_some() {
-            eprintln!("Antigravity cannot be combined with a clud subcommand");
-            std::process::exit(2);
-        }
-        if piped_prompt.is_some() {
-            args.prompt = piped_prompt;
-        }
-        if !args.dry_run {
-            if let Some(notice) = backend::saved_harness_override_notice(
-                launch.target,
-                io::stderr().is_terminal(),
-                false,
-            ) {
-                eprintln!("{notice}");
-            }
-        }
-        std::process::exit(clud::antigravity_cli::run(&args));
-    }
-    let auto_fix_hooks = resolve_auto_fix_hooks(&args, launch);
     if piped_prompt.is_some() {
         args.prompt = piped_prompt;
     }
+    if launch.target.effective_harness == backend::Backend::Antigravity {
+        if let Some(code) = validate_or_dispatch_antigravity(&args) {
+            std::process::exit(code);
+        }
+    }
+    let auto_fix_hooks = resolve_auto_fix_hooks(&args, launch);
     prepare_launch_inputs(&mut args, launch.target);
 
     let interrupted = startup::install_ctrl_c_flag(args.verbose);
@@ -591,70 +577,37 @@ fn run_meta_device_login_seam(cmd: Option<&args::Command>) -> i32 {
     })
 }
 
-fn run_explicit_antigravity(args: &args::Args) -> i32 {
+/// Validate Antigravity-specific flag constraints and fast-path non-session
+/// native utility commands (`doctor`, `install`, `acp`, `--help`, `--version`,
+/// etc.) when not running `--dry-run`. Returns `Some(exit_code)` to exit
+/// immediately, or `None` to continue through the unified foreground pipeline.
+fn validate_or_dispatch_antigravity(args: &args::Args) -> Option<i32> {
     if args.command.is_some() {
-        eprintln!("--antigravity cannot be combined with a clud subcommand");
-        return 2;
+        eprintln!("Antigravity cannot be combined with a clud subcommand");
+        return Some(2);
     }
-    if args.routing_mode() == backend::RoutingMode::Unified {
-        eprintln!(
-            "{}",
-            backend::LaunchTargetError::UnifiedViaAntigravityUnsupported
-        );
-        return 2;
+    if let Err(error) = clud::antigravity_cli::validate_passthrough(args) {
+        eprintln!("Antigravity CLI: {error}");
+        return Some(2);
     }
-    if args.explicit_model_provider().is_some() {
-        eprintln!(
-            "{}",
-            backend::LaunchTargetError::ProviderViaAntigravityUnsupported
-        );
-        return 2;
-    }
-    let setup_scope = configure_antigravity_launch_setup(args);
-    clud::antigravity_cli::run_with_setup_scope(args, setup_scope)
-}
-
-fn configure_antigravity_launch_setup(args: &args::Args) -> Option<launch_setup::LaunchSetupScope> {
-    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
-    if !launch_setup::should_prompt_for_scope(args, interactive) {
+    if args.dry_run {
         return None;
     }
-    let global = clud_settings::load_global_launch_preferences_read_only()
-        .ok()
-        .unwrap_or_default();
-    let configured_scope = clud_settings::load_launch_setup_scopes_read_only()
-        .ok()
-        .and_then(|scopes| scopes.antigravity);
-    if let Some(scope) = launch_setup::scope_for_launch_selection(
-        args,
-        interactive,
-        configured_scope,
-        global.model_provider,
-        backend::ModelProvider::Claude,
-        global.harness,
-        backend::HarnessSelection::Antigravity,
-    ) {
-        return Some(scope);
+    if args.passthrough == ["doctor"] {
+        return Some(clud::antigravity_cli::run_doctor());
     }
-    let scope = prompt_launch_setup_scope();
-    if launch_setup::should_persist_prompted_default_backend(args, scope) {
-        if let Err(error) = clud_settings::save_global_launch_preferences(
-            None,
-            Some(backend::HarnessSelection::Antigravity),
-            scope,
-        ) {
-            eprintln!("[clud] note: could not save global setup preference: {error}");
-        }
+    if args.passthrough == ["install"] {
+        return Some(clud::antigravity_cli::run_install(args));
     }
-    Some(scope)
+    if clud::antigravity_cli::skips_launch_setup(&args.passthrough) {
+        return Some(clud::antigravity_cli::run_native_utility(args));
+    }
+    None
 }
 
 /// Codex updates, credential management and catalog queries: self-contained,
 /// and none of them may resolve a backend or start a daemon.
 fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
-    if args.targets_antigravity() {
-        return Some(run_explicit_antigravity(args));
-    }
     let code = match args.command.as_ref()? {
         args::Command::Remote { action } => clud::remote_connect::run(action),
         args::Command::CludBot => {
@@ -1153,15 +1106,20 @@ fn apply_session_history_picker(
     if !clud::session_history::launch::applies(args, saved_harness) {
         return;
     }
-    let environment = clud::daemon::default_state_dir().map(|state_dir| {
-        let home = clud::home::user_home().unwrap_or_default();
-        clud::session_history::launch::Environment {
-            state_dir,
-            claude_dir: clud::session_history::import::claude_config_dir(&home),
-            cwd: std::env::current_dir().unwrap_or_default(),
-            interactive: clud::session::terminals_are_interactive(),
-        }
-    });
+    let environment = args
+        .daemon_state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(clud::daemon::default_state_dir)
+        .map(|state_dir| {
+            let home = clud::home::user_home().unwrap_or_default();
+            clud::session_history::launch::Environment {
+                state_dir,
+                claude_dir: clud::session_history::import::claude_config_dir(&home),
+                cwd: std::env::current_dir().unwrap_or_default(),
+                interactive: clud::session::terminals_are_interactive(),
+            }
+        });
     let environment = match environment {
         Ok(environment) => environment,
         Err(error) => {
@@ -1244,9 +1202,13 @@ fn resolve_env_policy(args: &args::Args) -> clud::metered_policy::EnvPolicy {
         }
     };
     let cli = args.explicit_model_provider().or_else(|| {
-        args.model
-            .as_deref()
-            .and_then(clud::provider_catalog::infer_provider)
+        (!args.targets_antigravity())
+            .then(|| {
+                args.model
+                    .as_deref()
+                    .and_then(clud::provider_catalog::infer_provider)
+            })
+            .flatten()
     });
     if let Err(error) = metered_policy::reconcile_cli(&policy, cli) {
         eprintln!("[clud] error: {error}");
@@ -1321,11 +1283,21 @@ fn resolve_launch_target<'a>(
     Option<&'a clud_settings::ProviderProfile>,
 ) {
     let global_launch_preferences = launch_preferences.global;
+    if args.antigravity
+        && args
+            .harness
+            .is_some_and(|harness| harness != backend::HarnessSelection::Antigravity)
+    {
+        eprintln!("Antigravity CLI: --antigravity cannot be combined with a different --harness");
+        std::process::exit(2);
+    }
     // Routing is resolved from a read-only snapshot after the separate
     // launcher-history write above. No provider preference is mutated merely
     // because the user chose an installed harness from the launcher.
     let cli_provider = if auto_selected_harness == Some(backend::Backend::Antigravity) {
         None
+    } else if args.targets_antigravity() {
+        args.explicit_model_provider()
     } else {
         args.explicit_model_provider()
             .or_else(|| auto_selected_harness.map(backend::Backend::as_model_provider))
@@ -1339,11 +1311,21 @@ fn resolve_launch_target<'a>(
         .then_some(env_policy.subscription_default));
     let cli_harness = args
         .harness
+        .or_else(|| {
+            args.antigravity
+                .then_some(backend::HarnessSelection::Antigravity)
+        })
         .or_else(|| auto_selected_harness.map(backend::HarnessSelection::for_backend));
-    let model_inferred_provider = args
-        .model
-        .as_deref()
-        .and_then(clud::provider_catalog::infer_provider);
+    let targets_antigravity = cli_harness == Some(backend::HarnessSelection::Antigravity)
+        || (cli_harness.is_none()
+            && global_launch_preferences.harness == Some(backend::HarnessSelection::Antigravity));
+    let model_inferred_provider = if targets_antigravity {
+        None
+    } else {
+        args.model
+            .as_deref()
+            .and_then(clud::provider_catalog::infer_provider)
+    };
     let direct_provider = cli_provider
         .or(model_inferred_provider)
         .or(global_provider)
@@ -1641,6 +1623,8 @@ fn read_piped_prompt(args: &args::Args) -> Option<String> {
         || args.message.is_some()
         || args.command.is_some()
         || args.fix_hooks
+        || (args.targets_antigravity()
+            && clud::antigravity_cli::skips_piped_prompt(&args.passthrough))
         || console_setup::atty_is_terminal()
     {
         return None;
@@ -1919,6 +1903,10 @@ fn dsh_needs_clud_credential(launch_target: backend::ResolvedLaunchTarget) -> bo
 /// intentionally remain vault-free -- `launch_preflight_target` returns
 /// `None` for every dry run regardless of provider.
 fn preflight_provider_credentials(args: &args::Args, launch_target: backend::ResolvedLaunchTarget) {
+    // Antigravity uses Google's native sign-in, never clud-managed provider vaults.
+    if launch_target.effective_harness == backend::Backend::Antigravity {
+        return;
+    }
     // A served OpenCode route uses the server's client token, not a key for
     // the real provider. Never send that token to the provider's key probe.
     if launch_target.effective_harness == backend::Backend::OpenCode
@@ -2029,6 +2017,9 @@ fn prepare_launch_host(
 }
 
 fn admit_provider_bridge(args: &args::Args, launch_target: backend::ResolvedLaunchTarget) {
+    if launch_target.effective_harness == backend::Backend::Antigravity {
+        return;
+    }
     // Build only the route metadata needed for credential admission before the
     // daemon can start. The canonical plan below still uses the resolved
     // executable path after the normal bootstrap sequence.
@@ -2325,9 +2316,13 @@ fn configure_launch_setup(args: &args::Args, launch: LaunchResolution, backend: 
         let explicit_provider = args
             .explicit_model_provider()
             .map(|_| launch_target.model_provider);
+        let explicit_harness = args.harness.or_else(|| {
+            args.antigravity
+                .then_some(backend::HarnessSelection::Antigravity)
+        });
         if let Err(error) = clud_settings::save_global_launch_preferences(
             explicit_provider,
-            args.harness,
+            explicit_harness,
             setup_scope,
         ) {
             eprintln!("[clud] note: could not save global setup preference: {error}");
@@ -2814,8 +2809,66 @@ fn run_backend_direct(
     loop_session: Option<&mut loop_artifacts::LoopSession>,
     banners: BannerCfgs,
 ) -> i32 {
+    if plan.backend == backend::Backend::Antigravity {
+        return run_antigravity_direct(args, plan, interrupted, job_orphan_reaper, banners);
+    }
     let _board_presence = (!args.no_daemon && !args.dry_run)
         .then(|| daemon::start_foreground_board_presence(args.daemon_state_dir.as_deref(), plan));
+    run_prepared_plan_direct(
+        args,
+        plan,
+        interrupted,
+        job_orphan_reaper,
+        loop_session,
+        banners,
+    )
+}
+
+fn run_antigravity_direct(
+    args: &args::Args,
+    plan: &command::LaunchPlan,
+    interrupted: &std::sync::atomic::AtomicBool,
+    job_orphan_reaper: Option<&job_orphan_reaper::ForegroundJobTracker>,
+    banners: BannerCfgs,
+) -> i32 {
+    let prepared = match clud::antigravity_cli::prepare_foreground_launch(args, plan) {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return 0,
+        Err(error) => {
+            eprintln!("Antigravity CLI: {error}");
+            return 1;
+        }
+    };
+    let _board_presence = (!args.no_daemon && !args.dry_run).then(|| {
+        daemon::start_foreground_board_presence(args.daemon_state_dir.as_deref(), &prepared.plan)
+    });
+    let exit_code = run_prepared_plan_direct(
+        args,
+        &prepared.plan,
+        interrupted,
+        job_orphan_reaper,
+        None,
+        banners,
+    );
+    let selected_conversation = prepared.selected_conversation.clone();
+    let executed_plan = prepared.plan.clone();
+    drop(prepared);
+    clud::antigravity_cli::record_foreground_session(
+        args,
+        &executed_plan,
+        selected_conversation.as_deref(),
+    );
+    exit_code
+}
+
+fn run_prepared_plan_direct(
+    args: &args::Args,
+    plan: &command::LaunchPlan,
+    interrupted: &std::sync::atomic::AtomicBool,
+    job_orphan_reaper: Option<&job_orphan_reaper::ForegroundJobTracker>,
+    loop_session: Option<&mut loop_artifacts::LoopSession>,
+    banners: BannerCfgs,
+) -> i32 {
     match plan.launch_mode {
         backend::LaunchMode::Subprocess => runner::run_plan_subprocess(
             plan,

@@ -30,6 +30,39 @@ pub fn new_session_uuid() -> Result<String, String> {
     ))
 }
 
+/// Record one foreground Antigravity session in clud's per-cwd session index
+/// so bare `clud -c` / `--last` can discover and resume it alongside Claude
+/// sessions (#3052).
+pub fn record_antigravity_session(
+    state_dir: &std::path::Path,
+    cwd: &std::path::Path,
+    session_id: String,
+    title: Option<String>,
+    model: Option<String>,
+    last_activity: Option<String>,
+) -> std::io::Result<()> {
+    let timestamp = last_activity.unwrap_or_else(|| {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        rfc3339_utc(seconds)
+    });
+    let entry = index::SessionEntry {
+        session_id,
+        transcript_path: std::path::PathBuf::new(),
+        route: index::Route::Antigravity,
+        route_inferred: false,
+        model,
+        title,
+        last_activity: Some(timestamp),
+        compact_checkpoints: 0,
+        lineage: None,
+    };
+    index::update(state_dir, &index::canonical_cwd(cwd), |idx| {
+        idx.upsert(entry);
+    })
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ` for seconds since the Unix epoch (UTC). Enough for
 /// sorting and display; avoids a date-library dependency.
 pub fn rfc3339_utc(seconds: u64) -> String {

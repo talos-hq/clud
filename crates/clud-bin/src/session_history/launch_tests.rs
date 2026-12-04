@@ -325,3 +325,45 @@ fn last_with_no_sessions_is_an_error_but_a_bare_continue_falls_back() {
     assert_eq!(prepare(&mut args, &fx.env, never_pick), Ok(None));
     assert!(args.continue_session);
 }
+
+#[test]
+fn recorded_antigravity_session_appears_in_continue_picker_and_resumes_natively() {
+    let fx = fixture(true);
+    simple(&fx, "claude-old", "2026-01-01T00:00:00Z", Route::Claude);
+    crate::session_history::record_antigravity_session(
+        &fx.env.state_dir,
+        &fx.env.cwd,
+        "agy-conv-1".to_string(),
+        Some("Fix Antigravity parity".to_string()),
+        Some("gemini-2.5-pro".to_string()),
+        Some("2026-03-01T12:00:00Z".to_string()),
+    )
+    .unwrap();
+
+    let found = candidates(&fx.env.state_dir, &canonical_cwd(&fx.env.cwd));
+    let ids: Vec<&str> = found.iter().map(|c| c.entry.session_id.as_str()).collect();
+    assert_eq!(ids, ["agy-conv-1", "claude-old"]);
+    assert_eq!(found[0].entry.route, Route::Antigravity);
+
+    // `clud --last` selects the newest session (Antigravity) and rewrites args to resume it.
+    let mut last_args = parse(&["clud", "--last"]);
+    let note = prepare(&mut last_args, &fx.env, never_pick)
+        .unwrap()
+        .unwrap();
+    assert!(note.contains("Antigravity"), "{note}");
+    assert!(last_args.antigravity);
+    assert_eq!(last_args.harness, Some(HarnessSelection::Antigravity));
+    assert_eq!(last_args.resume, Some(Some("agy-conv-1".into())));
+    assert!(!last_args.last && !last_args.continue_session);
+
+    // Switching an Antigravity session onto another provider fails cleanly.
+    let mut cross = parse(&["clud", "-c", "--claude"]);
+    let err = prepare(&mut cross, &fx.env, |_| {
+        Ok(PickOutcome::Selected {
+            session_id: "agy-conv-1".into(),
+            choice: RecoveryChoice::Full,
+        })
+    })
+    .unwrap_err();
+    assert!(err.contains("Antigravity"), "{err}");
+}

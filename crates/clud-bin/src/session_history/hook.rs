@@ -36,6 +36,7 @@ pub fn route_arg(provider: crate::backend::ModelProvider, unified: bool) -> &'st
 pub fn route_from_arg(arg: &str) -> Route {
     match arg {
         "claude" => Route::Claude,
+        "antigravity" | "agy" => Route::Antigravity,
         "codex" => Route::ViaClaude("Codex".into()),
         "deepseek" => Route::ViaClaude("DeepSeek".into()),
         "kimi" => Route::ViaClaude("Kimi".into()),

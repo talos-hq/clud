@@ -259,6 +259,15 @@ impl ForegroundRuntime {
         // user did not type deserves to be seen first (#1257).
         let pin_notices =
             model_pin_notices(plan, std::io::IsTerminal::is_terminal(&std::io::stderr()));
+        if plan.effective_harness() == Backend::Antigravity {
+            crate::antigravity_cli::align_board_owner_env(&mut env);
+            return Ok(Self {
+                env,
+                bridge: None,
+                claude_settings: None,
+                startup_notices: Vec::new(),
+            });
+        }
         // `dsh` owns its provider configuration and credentials. A native
         // DeepSeek Harness launch needs no clud vault or bridge setup at all.
         if plan.effective_harness() == Backend::OpenCode {

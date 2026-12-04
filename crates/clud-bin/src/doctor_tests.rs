@@ -230,7 +230,14 @@ fn a_script_first_on_path_is_reported_and_left_alone() {
 
 #[test]
 fn hook_skew_count_is_in_json_even_without_alias_findings() {
-    let report = json_report("build", Path::new("clud"), None, &DirReport::default(), &[]);
+    let report = json_report(
+        "build",
+        Path::new("clud"),
+        None,
+        &DirReport::default(),
+        &[],
+        &AntigravityReport::default(),
+    );
     assert_eq!(report["hook_skew"]["relayed_invocations"], 0);
 }
 
@@ -254,7 +261,14 @@ fn hook_skew_count_includes_rotated_log_and_ignores_other_events() {
     )
     .unwrap();
     let aliases = inspect(Path::new("missing-clud"), "build", Some(tmp.path()), "");
-    let report = json_report("build", Path::new("clud"), None, &aliases, &[]);
+    let report = json_report(
+        "build",
+        Path::new("clud"),
+        None,
+        &aliases,
+        &[],
+        &AntigravityReport::default(),
+    );
     assert_eq!(report["hook_skew"]["relayed_invocations"], 2);
     assert_eq!(
         report["hook_skew"]["scope"],
@@ -300,7 +314,14 @@ fn daemon_version_mismatch_reports_newer_and_older_live_daemons_without_repairin
         repair(Path::new("clud"), &report, None).is_empty(),
         "--fix must never restart or downgrade a live daemon"
     );
-    let rendered = json_report("build", Path::new("clud"), None, &report, &[]);
+    let rendered = json_report(
+        "build",
+        Path::new("clud"),
+        None,
+        &report,
+        &[],
+        &AntigravityReport::default(),
+    );
     assert_eq!(rendered["findings"][0]["kind"], "daemon_version_mismatch");
 
     // Older running daemon than this CLI -> finding with restart guidance.
@@ -321,4 +342,97 @@ fn daemon_version_mismatch_reports_newer_and_older_live_daemons_without_repairin
     )
     .unwrap();
     assert_eq!(daemon_version_mismatch(tmp.path(), "2.8.65"), None);
+}
+
+#[test]
+fn antigravity_doctor_reports_installed_version_and_mcp_health() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let user_mcp = home.join(".gemini/config/mcp_config.json");
+    let repo_mcp = repo.join(".agents/mcp_config.json");
+    std::fs::create_dir_all(user_mcp.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(repo_mcp.parent().unwrap()).unwrap();
+    std::fs::write(&user_mcp, "{}").unwrap();
+    std::fs::write(&repo_mcp, "{}").unwrap();
+
+    let installed = inspect_antigravity_with(
+        Some(PathBuf::from("/opt/agy")),
+        Some("1.5.20".to_string()),
+        Some(&home),
+        Some(&repo),
+        None,
+    );
+    assert!(installed.installed);
+    assert_eq!(installed.version.as_deref(), Some("1.5.20"));
+    assert!(installed.mcp.bridge_available);
+    assert_eq!(
+        installed.mcp.user_config.as_deref(),
+        Some(user_mcp.as_path())
+    );
+    assert_eq!(
+        installed.mcp.workspace_config.as_deref(),
+        Some(repo_mcp.as_path())
+    );
+
+    let json = json_report(
+        "build",
+        Path::new("clud"),
+        None,
+        &DirReport::default(),
+        &[],
+        &installed,
+    );
+    assert_eq!(json["antigravity"]["installed"], true);
+    assert_eq!(json["antigravity"]["executable"], "/opt/agy");
+    assert_eq!(json["antigravity"]["version"], "1.5.20");
+    assert_eq!(json["antigravity"]["mcp"]["bridge_available"], true);
+    assert!(json["antigravity"]["mcp"]["bridge_notice"].is_null());
+
+    let lines = format_antigravity_lines(&installed);
+    assert!(
+        lines.iter().any(|l| l.contains("/opt/agy (1.5.20)")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("antigravity mcp: clud bridge ready")),
+        "{lines:?}"
+    );
+
+    let missing = inspect_antigravity_with(
+        None,
+        None,
+        Some(&home),
+        Some(&repo),
+        Some("mcp bridge script missing".to_string()),
+    );
+    assert!(!missing.installed);
+    assert_eq!(missing.version, None);
+    assert!(!missing.mcp.bridge_available);
+    assert_eq!(
+        format_antigravity_lines(&missing),
+        vec!["antigravity: not installed (run `clud --antigravity install`)"]
+    );
+}
+
+#[test]
+fn coverage_report_includes_agents_hooks_json_when_scanner_is_registered() {
+    let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(root.path().join(".agents")).unwrap();
+    std::fs::write(
+        root.path().join(".agents/hooks.json"),
+        r#"{"hooks":{"PreToolUse":[
+            {"matcher":"*","hooks":[{"type":"command","command":"clud-cmd-scan"}]}
+        ]}}"#,
+    )
+    .unwrap();
+    let report = coverage_report(None, Some(root.path()));
+    assert_eq!(report.len(), 2);
+    assert!(
+        report[1].source.ends_with(".agents/hooks.json")
+            || report[1].source.ends_with(".agents\\hooks.json")
+    );
+    assert!(report[1].uncovered.is_empty());
 }

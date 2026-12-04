@@ -4,12 +4,10 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use running_process::pty::NativePtyProcess;
 use running_process::CommandSpec;
 
 use crate::args::Args;
-use crate::paste_image::ClipboardPasteFormat;
-use crate::session::{PasteInputOptions, PumpExtras, RawTerminalGuard};
+use crate::command::LaunchPlan;
 
 mod history;
 mod installation;
@@ -58,7 +56,15 @@ const NATIVE_COMMANDS: &[&str] = &[
 fn clud_value_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "--harness" | "--model" | "--effort" | "-p" | "--prompt" | "--daemon-state-dir"
+        "--harness"
+            | "--model"
+            | "--effort"
+            | "-p"
+            | "--prompt"
+            | "--daemon-state-dir"
+            | "--name"
+            | "--graphics"
+            | "--graphics-image"
     )
 }
 
@@ -80,6 +86,10 @@ fn clud_bool_flag(flag: &str) -> bool {
             | "--no-dnd"
             | "--no-drag-drop"
             | "--no-daemon"
+            | "--no-cpu-banner"
+            | "--keep-orphans"
+            | "--quiet-orphans"
+            | "--explain-orphans"
             | "--subprocess"
             | "--pty"
     )
@@ -189,7 +199,7 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
             }
             continue;
         }
-        if !matches!(flag, "--help" | "-h" | "--version")
+        if !matches!(flag, "--help" | "-h" | "--version" | "-V")
             && (SPLITTER_VALUE_FLAGS.contains(&flag)
                 || SPLITTER_SHORT_VALUE_FLAGS.contains(&flag)
                 || SPLITTER_BOOL_FLAGS.contains(&flag)
@@ -204,94 +214,228 @@ pub(crate) fn partition_args(raw: &[String]) -> Result<(Vec<String>, Vec<String>
     Ok((clud, native))
 }
 
-pub fn run(args: &Args) -> i32 {
-    run_with_setup_scope(args, None)
+/// Live preparation for one foreground Antigravity session: resolved argv
+/// (including any selected conversation and session-scoped `--add-dir` /
+/// `--settings` MCP overlay) plus the overlay RAII guard that cleans up temp
+/// files on exit.
+pub struct PreparedForegroundLaunch {
+    pub plan: LaunchPlan,
+    pub selected_conversation: Option<String>,
+    _overlay: Option<mcp::AntigravityOverlay>,
 }
 
-pub fn run_with_setup_scope(
-    args: &Args,
-    setup_scope: Option<crate::launch_setup::LaunchSetupScope>,
-) -> i32 {
-    if let Err(error) = validate_passthrough(args) {
+/// Run `clud --antigravity doctor`: locate `agy` and invoke `agy --version`.
+pub fn run_doctor() -> i32 {
+    let Some(executable) = installation::locate() else {
+        eprintln!(
+            "Antigravity CLI (agy) was not found. Use `clud --antigravity install` or see {}.",
+            installation::INSTALL_DOCS
+        );
+        return 127;
+    };
+    println!("Antigravity CLI at {}", executable.display());
+    crate::backend_bootstrap::interactive_command_status(
+        CommandSpec::Argv(vec![
+            executable.to_string_lossy().into_owned(),
+            "--version".into(),
+        ]),
+        None,
+        None,
+    )
+    .unwrap_or_else(|error| {
         eprintln!("Antigravity CLI: {error}");
-        return 2;
-    }
-    let doctor = args.passthrough == ["doctor"];
-    if args.dry_run {
-        let command = if doctor {
-            vec!["agy".into(), "--version".into()]
-        } else {
-            launch_argv(args, "agy", None)
-        };
-        let mut payload = serde_json::json!({
-            "command": command,
-            "select_history": picks_history(args),
-            "history_index": args.continue_index,
-        });
-        if !doctor
-            && !is_native_subcommand(&args.passthrough)
-            && !is_help_or_version(&args.passthrough)
-        {
-            let cwd = std::env::current_dir().ok();
-            let active_soul =
-                crate::soul::resolve_for_host_launch(cwd.as_deref(), args.no_soul, true);
-            let mcp_plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
-            if !mcp_plan.mcp_servers.is_empty() {
-                payload["mcp_servers"] = serde_json::Value::Object(mcp_plan.mcp_servers);
-            }
-            if !mcp_plan.allow_permission_rules.is_empty() {
-                payload["settings_permissions_allow"] =
-                    serde_json::json!(mcp_plan.allow_permission_rules);
-            }
+        1
+    })
+}
+
+/// Run `clud --antigravity install`: install Google's Antigravity CLI when
+/// absent, or forward `agy install` when already installed.
+pub fn run_install(args: &Args) -> i32 {
+    match installation::locate() {
+        Some(executable) => {
+            let argv = launch_argv(args, &executable.to_string_lossy(), None);
+            crate::backend_bootstrap::interactive_command_status(
+                CommandSpec::Argv(argv),
+                None,
+                None,
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("Antigravity CLI: {error}");
+                1
+            })
         }
-        println!("{payload}");
-        return 0;
-    }
-    let executable = match installation::locate() {
-        Some(path) => path,
-        None if args.passthrough == ["install"] => match installation::install() {
+        None => match installation::install() {
             Ok(path) => {
                 println!("Installed Antigravity CLI at {}", path.display());
-                return 0;
+                0
             }
             Err(error) => {
                 eprintln!("Antigravity CLI: {error}");
-                return 1;
+                1
             }
         },
-        None => {
-            eprintln!(
-                "Antigravity CLI (agy) was not found. Use `clud --antigravity install` or see {}.",
-                installation::INSTALL_DOCS
-            );
-            return 127;
-        }
-    };
-    if doctor {
-        println!("Antigravity CLI at {}", executable.display());
-        return crate::backend_bootstrap::interactive_command_status(
-            CommandSpec::Argv(vec![
-                executable.to_string_lossy().into_owned(),
-                "--version".into(),
-            ]),
-            None,
-            None,
-        )
-        .unwrap_or_else(|error| {
-            eprintln!("Antigravity CLI: {error}");
-            1
-        });
-    }
-    match launch(args, &executable.to_string_lossy(), setup_scope) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("Antigravity CLI: {error}");
-            1
-        }
     }
 }
 
-fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
+/// Run a non-session native Antigravity command (`acp`, `models`, `mcp`,
+/// `conversations`, `--help`, `--version`, etc.) without starting a daemon,
+/// materializing an MCP overlay, or recording session history.
+pub fn run_native_utility(args: &Args) -> i32 {
+    let Some(executable) = installation::locate() else {
+        eprintln!(
+            "Antigravity CLI (agy) was not found. Use `clud --antigravity install` or see {}.",
+            installation::INSTALL_DOCS
+        );
+        return 127;
+    };
+    let argv = launch_argv(args, &executable.to_string_lossy(), None);
+    crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, None)
+        .unwrap_or_else(|error| {
+            eprintln!("Antigravity CLI: {error}");
+            1
+        })
+}
+
+/// Prepare a foreground Antigravity session right before `runner` spawns it:
+/// run the interactive history picker when `-c` / bare `--resume` was passed,
+/// materialize the session-scoped MCP/soul `--add-dir` overlay, and rebuild
+/// `plan.command` with the overlay flags. Returns `Ok(None)` when the user
+/// cancelled history selection.
+pub fn prepare_foreground_launch(
+    args: &Args,
+    plan: &LaunchPlan,
+) -> Result<Option<PreparedForegroundLaunch>, String> {
+    let executable = plan.command.first().map(String::as_str).unwrap_or("agy");
+    let selected_conversation = if picks_history(args) {
+        let Some(id) = select_conversation(executable, args.continue_index)? else {
+            return Ok(None);
+        };
+        Some(id)
+    } else {
+        args.resume.as_ref().and_then(|id| id.clone())
+    };
+    let skip_overlay = skips_launch_setup(&args.passthrough);
+    let mut passthrough = args.passthrough.clone();
+    let cwd = plan
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let active_soul = (!skip_overlay)
+        .then(|| crate::soul::resolve_for_host_launch(cwd.as_deref(), args.no_soul, args.dry_run))
+        .flatten();
+    let overlay = if skip_overlay {
+        None
+    } else {
+        let mcp_plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
+        mcp::materialize(&mcp_plan, &mut passthrough)?
+    };
+    let add_dir = overlay
+        .as_ref()
+        .map(|o| o.add_dir_path().to_string_lossy().into_owned());
+    let settings = overlay
+        .as_ref()
+        .and_then(|o| o.settings_path())
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut prepared_plan = plan.clone();
+    prepared_plan.command = launch_argv_with_overlay(
+        args,
+        executable,
+        selected_conversation.as_deref(),
+        &passthrough,
+        add_dir.as_deref(),
+        settings.as_deref(),
+    );
+    Ok(Some(PreparedForegroundLaunch {
+        plan: prepared_plan,
+        selected_conversation,
+        _overlay: overlay,
+    }))
+}
+
+/// Record a completed foreground Antigravity session in clud's unified
+/// `session_history` store so bare `clud -c` / `--last` discovers it.
+/// Best-effort: never fails or blocks exit.
+pub fn record_foreground_session(
+    args: &Args,
+    plan: &LaunchPlan,
+    selected_conversation: Option<&str>,
+) {
+    if args.dry_run || skips_launch_setup(&args.passthrough) {
+        return;
+    }
+    let state_dir = match args
+        .daemon_state_dir
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(crate::daemon::default_state_dir)
+    {
+        Ok(dir) => dir,
+        Err(_) => return,
+    };
+    let cwd = match plan
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+    {
+        Some(dir) => dir,
+        None => return,
+    };
+    let executable = plan.command.first().map(String::as_str).unwrap_or("agy");
+    let latest = if selected_conversation.is_none() {
+        history::latest_for_cwd(executable, &cwd).ok().flatten()
+    } else {
+        None
+    };
+    let session_id = selected_conversation
+        .map(str::to_string)
+        .or_else(|| latest.as_ref().map(|item| item.session_id.clone()))
+        .or_else(|| {
+            std::env::var("CLUD_SESSION_ID")
+                .ok()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+        })
+        .or_else(|| crate::session_history::new_session_uuid().ok());
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let title = latest
+        .as_ref()
+        .and_then(|item| item.title.clone())
+        .or_else(|| args.prompt.as_deref().and_then(truncate_session_title))
+        .or_else(|| args.session_name.clone());
+    let last_activity = latest.and_then(|item| item.updated_at);
+    let _ = crate::session_history::record_antigravity_session(
+        &state_dir,
+        &cwd,
+        session_id,
+        title,
+        args.model.clone(),
+        last_activity,
+    );
+}
+
+fn truncate_session_title(prompt: &str) -> Option<String> {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let trimmed: String = first_line.chars().take(80).collect();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Build canonical argv for `command::builder` (`LaunchPlan`) without temporary
+/// overlay paths (those are materialized right before spawn).
+pub(crate) fn launch_argv_for_plan(args: &Args, executable: &str) -> Vec<String> {
+    if args.passthrough == ["doctor"] {
+        return vec![executable.to_string(), "--version".to_string()];
+    }
+    launch_argv(args, executable, None)
+}
+
+pub fn validate_passthrough(args: &Args) -> Result<(), &'static str> {
     if args.antigravity
         && args
             .harness
@@ -384,7 +528,7 @@ fn is_help_or_version(passthrough: &[String]) -> bool {
     false
 }
 
-fn is_interactive_session_command(args: &Args) -> bool {
+pub(crate) fn is_interactive_session_command(args: &Args) -> bool {
     if args.prompt.is_some() {
         return false;
     }
@@ -409,7 +553,7 @@ fn is_interactive_session_command(args: &Args) -> bool {
     true
 }
 
-pub(crate) fn skips_launch_setup(passthrough: &[String]) -> bool {
+pub fn skips_launch_setup(passthrough: &[String]) -> bool {
     is_native_subcommand(passthrough) || is_help_or_version(passthrough)
 }
 
@@ -438,16 +582,16 @@ impl AntigravityRuntimeEnv {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct AntigravityRuntimePrep {
+pub struct AntigravityRuntimePrep {
     pub ensured_tools: bool,
     pub ran_global_setup: bool,
 }
 
-pub(crate) fn should_ensure_bundled_tools(args: &Args) -> bool {
+pub fn should_ensure_bundled_tools(args: &Args) -> bool {
     !args.dry_run && !skips_launch_setup(&args.passthrough)
 }
 
-pub(crate) fn should_run_global_setup(
+pub fn should_run_global_setup(
     args: &Args,
     interactive_terminal: bool,
     scope: Option<crate::launch_setup::LaunchSetupScope>,
@@ -459,7 +603,11 @@ pub(crate) fn should_run_global_setup(
         && scope == Some(crate::launch_setup::LaunchSetupScope::Global)
 }
 
-pub(crate) fn prepare_launch_runtime_at(
+/// Bundled-tool refresh plus Antigravity global skill setup for a resolved
+/// scope. The unified foreground pipeline performs the same steps through
+/// `tool_install::ensure_installed` and `configure_launch_setup`; this
+/// home-injected form keeps the contract unit-testable.
+pub fn prepare_launch_runtime_at(
     home: &Path,
     args: &Args,
     interactive_terminal: bool,
@@ -488,163 +636,89 @@ pub(crate) fn prepare_launch_runtime_at(
     }
     prep
 }
-
-fn prepare_launch_runtime(
-    args: &Args,
-    override_scope: Option<crate::launch_setup::LaunchSetupScope>,
-) {
-    let Some(home) = crate::home::user_home() else {
-        return;
-    };
-    let interactive_terminal = io::stdin().is_terminal();
-    let mut err = io::stderr().lock();
-    let _ = prepare_launch_runtime_at(&home, args, interactive_terminal, override_scope, &mut err);
-}
-
-fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
-    if args.subprocess {
-        return false;
-    }
-    if args.pty {
+/// True when piped stdin belongs to `agy` itself (e.g. `agy acp` JSON-RPC,
+/// `--input-format stream-json`, or an explicit native print flag) rather than
+/// being a clud piped prompt.
+pub fn skips_piped_prompt(passthrough: &[String]) -> bool {
+    if skips_launch_setup(passthrough) {
         return true;
     }
-    interactive_tty && is_interactive_session_command(args)
+    let mut native_args = passthrough.iter();
+    while let Some(native_arg) = native_args.next() {
+        let (flag, joined) = native_arg
+            .split_once('=')
+            .map_or((native_arg.as_str(), false), |(flag, _)| (flag, true));
+        if matches!(flag, "--input-format" | "--print" | "-p" | "--prompt") {
+            return true;
+        }
+        if !joined && NATIVE_VALUE_FLAGS.contains(&flag) {
+            native_args.next();
+        }
+    }
+    false
 }
 
-fn launch(
-    args: &Args,
-    executable: &str,
-    setup_scope: Option<crate::launch_setup::LaunchSetupScope>,
-) -> Result<i32, String> {
-    let selected = if picks_history(args) {
-        let Some(id) = select_conversation(executable, args.continue_index)? else {
-            return Ok(0);
-        };
-        Some(id)
-    } else {
-        None
-    };
-    prepare_launch_runtime(args, setup_scope);
-    let skip_overlay =
-        is_native_subcommand(&args.passthrough) || is_help_or_version(&args.passthrough);
-    let mut passthrough = args.passthrough.clone();
-    let cwd = std::env::current_dir().ok();
-    let _board_presence = (!args.no_daemon && !args.dry_run && !skip_overlay).then(|| {
-        crate::daemon::start_foreground_board_presence_for(
-            args.daemon_state_dir.as_deref(),
-            cwd.as_deref(),
-            "antigravity",
-        )
+#[cfg(test)]
+fn uses_interactive_pty(args: &Args, interactive_tty: bool) -> bool {
+    crate::backend::resolve_launch_mode(
+        args.pty,
+        args.subprocess,
+        !is_interactive_session_command(args),
+        interactive_tty,
+    ) == crate::backend::LaunchMode::Pty
+}
+
+/// Ensure `CLUD_BOARD_OWNER` matches `CLUD_BOARD_ID` (or `CLUD_SESSION_ID`) so
+/// nested `clud` calls inside a foreground Antigravity session recognize the
+/// parent's board lease without clobbering it (#3055).
+pub(crate) fn align_board_owner_env(env: &mut Vec<(String, String)>) {
+    let existing_board_id = env
+        .iter()
+        .rev()
+        .find(|(key, value)| key.eq_ignore_ascii_case("CLUD_BOARD_ID") && !value.trim().is_empty())
+        .map(|(_, value)| value.trim().to_string());
+    let existing_session_id = env
+        .iter()
+        .rev()
+        .find(|(key, value)| {
+            key.eq_ignore_ascii_case("CLUD_SESSION_ID") && !value.trim().is_empty()
+        })
+        .map(|(_, value)| value.trim().to_string());
+    let has_owner = env.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("CLUD_BOARD_OWNER") && !value.trim().is_empty()
     });
-    let active_soul = (!skip_overlay)
-        .then(|| crate::soul::resolve_for_host_launch(cwd.as_deref(), args.no_soul, args.dry_run))
-        .flatten();
-    let overlay = if skip_overlay {
-        None
-    } else {
-        if io::stderr().is_terminal() {
-            if let Some(notice) = mcp::host_bridge_missing_notice() {
-                eprintln!("{notice}");
-            }
-        }
-        let plan = mcp::host_plan_for_launch(args, cwd.as_deref(), active_soul.as_ref());
-        mcp::materialize(&plan, &mut passthrough)?
-    };
-    if let Some(ref soul) = active_soul {
-        if !args.dry_run {
-            soul.emit_launch_notice();
+    if !has_owner {
+        if let Some(owner) = existing_board_id.or(existing_session_id) {
+            env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_BOARD_OWNER"));
+            env.push(("CLUD_BOARD_OWNER".to_string(), owner));
         }
     }
-    let add_dir = overlay
-        .as_ref()
-        .map(|o| o.add_dir_path().to_string_lossy().into_owned());
-    let settings = overlay
-        .as_ref()
-        .and_then(|o| o.settings_path())
-        .map(|p| p.to_string_lossy().into_owned());
-    let argv = launch_argv_with_overlay(
-        args,
-        executable,
-        selected.as_deref(),
-        &passthrough,
-        add_dir.as_deref(),
-        settings.as_deref(),
-    );
-    let env = (!skip_overlay).then(|| foreground_env_with_soul(active_soul.as_ref()));
-    let interactive_tty = crate::session::terminals_are_interactive();
-    let status = if uses_interactive_pty(args, interactive_tty) {
-        launch_interactive_pty(args, argv, env)
-    } else {
-        if is_interactive_session_command(args) {
-            crate::session::warn_if_mintty_without_console();
-        }
-        crate::backend_bootstrap::interactive_command_status(CommandSpec::Argv(argv), None, env)
-    };
-    drop(overlay);
-    status
 }
 
-fn launch_interactive_pty(
-    args: &Args,
-    argv: Vec<String>,
-    env: Option<Vec<(String, String)>>,
-) -> Result<i32, String> {
-    let interrupted = crate::startup::install_ctrl_c_flag(args.verbose);
-    let dnd_enabled = crate::startup::should_register_drop_target(args);
-    let (_dnd_guard, dnd_rx) =
-        crate::platform::runner_execution::register_dnd_pty_bracketed(dnd_enabled);
-    let (rows, cols) = crate::runner::get_terminal_size();
-    let process = NativePtyProcess::new(argv, None, env, rows, cols, None)
-        .map_err(|err| format!("failed to create pty: {err}"))?;
-    process.set_echo(false);
-    process
-        .start_impl()
-        .map_err(|err| format!("failed to start pty: {err}"))?;
-
-    // Preserve the Windows console-mode capture invariant (#141, #575):
-    // start the native console reader BEFORE enabling VT input so it snapshots
-    // the original console mode, and drop the guards in strict reverse order.
-    let (console_input_rx, console_input_guard) =
-        crate::platform::runner_execution::spawn_console_input_for_iteration_with_paste_format(
-            ClipboardPasteFormat::BracketedPath,
-        );
-    let console_guard = crate::console_setup::enable_console_vt_input();
-    let raw_guard = crate::session::enter_raw_mode_if_tty();
-    let extra_rx = crate::runner::merge_extra_rx(dnd_rx, console_input_rx);
-    let mut hooks = crate::voice::VoiceMode::from_env();
-    let exit_code = crate::session::run_raw_pty_pump_with_extras(
-        &process,
-        interrupted.as_ref(),
-        &mut hooks,
-        io::stdin(),
-        extra_rx,
-        args.verbose,
-        PumpExtras {
-            keyboard_enhancement_tracker: raw_guard
-                .as_ref()
-                .map(RawTerminalGuard::child_keyboard_enhancement_tracker),
-            paste: PasteInputOptions::antigravity(),
-            ..PumpExtras::default()
-        },
-    );
-    if let Some(guard) = raw_guard.as_ref() {
-        guard.restore_child_terminal_state();
+/// Query `agy --version` with a short timeout for `clud doctor`.
+pub(crate) fn probe_version(executable: &Path) -> Option<String> {
+    let output = crate::subprocess::capture_separate(
+        vec![
+            executable.to_string_lossy().into_owned(),
+            "--version".to_string(),
+        ],
+        Duration::from_secs(5),
+    )
+    .ok()?;
+    if output.error.is_some() || output.exit != 0 {
+        return None;
     }
-    drop(raw_guard);
-    drop(console_guard);
-    crate::platform::runner_execution::end_console_input_iteration(console_input_guard);
-    Ok(crate::runner::normalize_exit_code(exit_code))
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
-fn foreground_env_with_soul(soul: Option<&crate::soul::ActiveSoulBundle>) -> Vec<(String, String)> {
-    let mut env = foreground_env();
-    env.retain(|(key, _)| !crate::soul::is_soul_strip_key(key));
-    if let Some(bundle) = soul {
-        env.extend(bundle.env_vars());
-    }
-    env
-}
-
+#[cfg(test)]
 fn foreground_env() -> Vec<(String, String)> {
     let exe = std::env::current_exe()
         .ok()
@@ -654,43 +728,22 @@ fn foreground_env() -> Vec<(String, String)> {
     })
 }
 
+#[cfg(test)]
 fn build_foreground_env(
     mut env: Vec<(String, String)>,
     exe: Option<&str>,
     mint_session_id: impl FnOnce() -> Option<String>,
 ) -> Vec<(String, String)> {
-    let existing_session = env
-        .iter()
-        .rev()
-        .find(|(key, value)| {
-            key.eq_ignore_ascii_case("CLUD_SESSION_ID") && !value.trim().is_empty()
-        })
-        .map(|(_, value)| value.trim().to_string());
-    let session_id = match existing_session {
-        Some(id) => Some(id),
-        None => {
-            let minted = mint_session_id();
-            if let Some(ref id) = minted {
-                env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_SESSION_ID"));
-                env.push(("CLUD_SESSION_ID".to_string(), id.clone()));
-            }
-            minted
-        }
-    };
-    let existing_board_id = env
-        .iter()
-        .rev()
-        .find(|(key, value)| key.eq_ignore_ascii_case("CLUD_BOARD_ID") && !value.trim().is_empty())
-        .map(|(_, value)| value.trim().to_string());
-    let has_owner = env.iter().any(|(key, value)| {
-        key.eq_ignore_ascii_case("CLUD_BOARD_OWNER") && !value.trim().is_empty()
+    let has_session = env.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("CLUD_SESSION_ID") && !value.trim().is_empty()
     });
-    if !has_owner {
-        if let Some(owner) = existing_board_id.or(session_id) {
-            env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_BOARD_OWNER"));
-            env.push(("CLUD_BOARD_OWNER".to_string(), owner));
+    if !has_session {
+        if let Some(id) = mint_session_id() {
+            env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLUD_SESSION_ID"));
+            env.push(("CLUD_SESSION_ID".to_string(), id));
         }
     }
+    align_board_owner_env(&mut env);
     AntigravityRuntimeEnv {
         clud_exe: exe.map(PathBuf::from).unwrap_or_default(),
         in_clud: true,
@@ -1502,6 +1555,59 @@ mod tests {
     }
 
     #[test]
+    fn phase2_flags_and_short_version_parse_cleanly_with_antigravity() {
+        let args = parse(&[
+            "clud",
+            "--antigravity",
+            "--no-cpu-banner",
+            "--name",
+            "my-agy-session",
+            "--keep-orphans",
+            "--quiet-orphans",
+            "--explain-orphans",
+            "--graphics",
+            "off",
+        ]);
+        assert!(args.no_cpu_banner);
+        assert_eq!(args.session_name.as_deref(), Some("my-agy-session"));
+        assert!(args.keep_orphans);
+        assert!(args.quiet_orphans);
+        assert!(args.explain_orphans);
+        assert!(validate_passthrough(&args).is_ok());
+
+        // Short `-V` passes through as a native version flag without `--`.
+        let short_ver = parse(&["clud", "--antigravity", "-V"]);
+        assert_eq!(short_ver.passthrough, vec!["-V"]);
+        assert!(is_help_or_version(&short_ver.passthrough));
+        assert!(skips_launch_setup(&short_ver.passthrough));
+        assert!(skips_piped_prompt(&short_ver.passthrough));
+    }
+
+    #[test]
+    fn skips_piped_prompt_only_for_native_subcommands_help_and_explicit_input_modes() {
+        for skip in [
+            &["clud", "--antigravity", "acp"][..],
+            &["clud", "--antigravity", "doctor"][..],
+            &["clud", "--antigravity", "--help"][..],
+            &["clud", "--antigravity", "-V"][..],
+            &["clud", "--antigravity", "--input-format", "stream-json"][..],
+            &["clud", "--antigravity", "--", "--print", "hi"][..],
+        ] {
+            let parsed = parse(skip);
+            assert!(skips_piped_prompt(&parsed.passthrough), "{skip:?}");
+        }
+        for allow in [
+            &["clud", "--antigravity"][..],
+            &["clud", "--antigravity", "--dry-run"][..],
+            &["clud", "--antigravity", "--safe", "--mode", "plan"][..],
+            &["clud", "--harness", "agy", "--model", "gemini-2.5-pro"][..],
+        ] {
+            let parsed = parse(allow);
+            assert!(!skips_piped_prompt(&parsed.passthrough), "{allow:?}");
+        }
+    }
+
+    #[test]
     fn runtime_prep_keeps_dry_run_prompt_piped_and_session_only_launches_read_only_for_skills() {
         let setup_home = |with_global_scope: bool| {
             let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -1572,5 +1678,60 @@ mod tests {
             .path()
             .join(".gemini/config/skills/clud-git/SKILL.md") // skill-source-lint: allow (asserts install state, not a writer)
             .is_file());
+    }
+
+    #[test]
+    fn launch_argv_for_plan_normalizes_doctor_and_standard_launches() {
+        let doctor = parse(&["clud", "--antigravity", "doctor"]);
+        assert_eq!(launch_argv_for_plan(&doctor, "agy"), ["agy", "--version"]);
+
+        let prompted = parse(&["clud", "--antigravity", "-p", "check"]);
+        assert_eq!(
+            launch_argv_for_plan(&prompted, "/opt/agy"),
+            [
+                "/opt/agy",
+                "--dangerously-skip-permissions",
+                "--print",
+                "check",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+    }
+
+    #[test]
+    fn record_foreground_session_persists_entry_into_session_history() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = dir.path().join("state");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut args = parse(&[
+            "clud",
+            "--antigravity",
+            "--model",
+            "gemini-2.5-pro",
+            "-p",
+            "Inspect failing tests\nsecond line",
+        ]);
+        args.daemon_state_dir = Some(state.clone());
+        let plan =
+            crate::command::build_launch_plan(&args, crate::backend::Backend::Antigravity, "agy");
+        let mut plan = plan;
+        plan.cwd = Some(cwd.to_string_lossy().into_owned());
+
+        record_foreground_session(&args, &plan, Some("d98d0331-5827-4e47-9f53-e7b311b5bb2c"));
+
+        let canonical = crate::session_history::index::canonical_cwd(&cwd);
+        let idx = crate::session_history::index::read(&state, &canonical);
+        let entry = idx
+            .find("d98d0331-5827-4e47-9f53-e7b311b5bb2c")
+            .expect("antigravity session recorded");
+        assert_eq!(
+            entry.route,
+            crate::session_history::index::Route::Antigravity
+        );
+        assert_eq!(entry.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(entry.title.as_deref(), Some("Inspect failing tests"));
     }
 }

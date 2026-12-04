@@ -1508,3 +1508,77 @@ fn optional_personality_reference_is_additive_for_both_harnesses() {
         assert!(plan.command.iter().any(|s| s.contains("do the task")));
     }
 }
+
+#[test]
+fn antigravity_launch_plan_builds_canonical_argv_and_metadata() {
+    let target = ResolvedLaunchTarget {
+        routing_mode: RoutingMode::Direct,
+        model_provider: ModelProvider::Claude,
+        requested_harness: HarnessSelection::Antigravity,
+        effective_harness: Backend::Antigravity,
+        provider_source: PreferenceSource::BuiltInDefault,
+        harness_source: PreferenceSource::Cli,
+    };
+
+    let default_args = parse(&["clud", "--antigravity"]);
+    let default_plan = build_launch_plan_for_target(&default_args, target, "agy");
+    assert_eq!(default_plan.backend, Backend::Antigravity);
+    assert_eq!(default_plan.effective_harness, Some(Backend::Antigravity));
+    assert_eq!(
+        default_plan.requested_harness,
+        Some(HarnessSelection::Antigravity)
+    );
+    assert_eq!(default_plan.iterations, 1);
+    assert_eq!(
+        default_plan.command,
+        ["agy", "--dangerously-skip-permissions"]
+    );
+    assert!(default_plan.model_selection.is_none());
+    assert!(default_plan.route.is_some());
+
+    let prompted_args = parse(&[
+        "clud",
+        "--harness",
+        "agy",
+        "--safe",
+        "--model",
+        "gemini-2.5-pro",
+        "--effort",
+        "high",
+        "-p",
+        "check parity",
+        "--mode",
+        "plan",
+    ]);
+    let prompted_plan = build_launch_plan_for_target(&prompted_args, target, "/opt/agy");
+    assert_eq!(prompted_plan.launch_mode, LaunchMode::Subprocess);
+    assert_eq!(
+        prompted_plan.command,
+        [
+            "/opt/agy",
+            "--model",
+            "gemini-2.5-pro",
+            "--effort",
+            "high",
+            "--print",
+            "check parity",
+            "--output-format",
+            "stream-json",
+            "--mode",
+            "plan",
+        ]
+    );
+
+    let doctor_args = parse(&["clud", "--antigravity", "doctor"]);
+    let doctor_plan = build_launch_plan_for_target(&doctor_args, target, "agy");
+    assert_eq!(doctor_plan.launch_mode, LaunchMode::Subprocess);
+    assert_eq!(doctor_plan.command, ["agy", "--version"]);
+
+    let forced_pty = parse(&["clud", "--antigravity", "--pty"]);
+    let pty_plan = build_launch_plan_for_target(&forced_pty, target, "agy");
+    assert_eq!(pty_plan.launch_mode, LaunchMode::Pty);
+
+    let forced_sub = parse(&["clud", "--antigravity", "--subprocess"]);
+    let sub_plan = build_launch_plan_for_target(&forced_sub, target, "agy");
+    assert_eq!(sub_plan.launch_mode, LaunchMode::Subprocess);
+}
