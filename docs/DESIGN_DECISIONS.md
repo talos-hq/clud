@@ -9101,3 +9101,42 @@ documented in [session-lifecycle.md](architecture/session-lifecycle.md#cpu-sched
 - Operators who want to move a specific process back to `SCHED_OTHER` on Linux
   can do so with `chrt -o -p 0 <pid>` when `RLIMIT_NICE` permits it, or adjust
   the host priority service's rules directly.
+
+## DD-244: `clud sudo` remembers authorization per session through a leader process, never the password
+
+**Context.** Without a terminal, sudo keys its ticket on the parent process,
+so every `clud sudo` (one agent tool call each) prompted again, and clud ran
+`sudo -k` after each command anyway (#3108). Users asked for the next sudo
+operation to go through without another prompt.
+
+**Decision.** The first `clud sudo` in a clud session (`CLUD_SESSION_ID`)
+starts a detached leader, `clud sudo --internal-leader <socket>`, listening on
+a `0600` socket in a `0700` per-user directory (`$XDG_RUNTIME_DIR/clud-sudo`,
+else `~/.clud/run/clud-sudo`). Each call passes the leader its stdin, stdout
+and stderr by descriptor passing, plus argv, working directory and
+environment; the leader is the parent of every `sudo`, so the ticket it
+validated covers the next call. The leader refreshes the ticket every 60
+seconds, and drops it (`sudo -k`) and exits after 5 idle minutes
+(`CLUD_SUDO_REMEMBER_SECS`, `0` disables), at the 4-hour cap shared with remote
+connect (DD-216), or on `clud sudo --forget`. Connections from another user are
+ignored (`SO_PEERCRED`/`getpeereid`). Outside a clud session, or when the leader
+cannot open a prompt, `clud sudo` falls back to the one-shot in-process path.
+
+**The password is never stored**, in memory past the validation or anywhere on
+disk. Only sudo's own ticket outlives a call, exactly as it would for a human
+typing `sudo` twice in one terminal.
+
+**Threat model.** For the window, any process running as this user that can
+reach the socket can run commands as root without a prompt. That is the same
+exposure as a human's sudo ticket in a shared terminal session and is why the
+default window is short, the cap is fixed, the socket is per session and
+per user, and `--forget` exists. A same-user attacker could already read the
+session's files and inject into its shell. Storing the password itself (an
+opt-in keyring TTL was considered) was rejected: a ticket gives the follow-up
+command without ever keeping a reusable credential.
+
+**Why not reuse the remote-connect leader?** That leader must be the PTY's
+session leader so an operator's *shell* shares its ticket; the agent path has
+no PTY and needs requests, not a shell. Both share the 60-second keepalive and
+4-hour cap constants.
+

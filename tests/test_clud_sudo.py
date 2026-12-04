@@ -8,7 +8,9 @@ answers prompts from a queue, so no dialog ever opens.
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -112,6 +114,10 @@ pathlib.Path(target).write_text(answers[0])
 COMMAND = ["--", "sh", "-c", "echo RAN-AS-ROOT; cat; echo STDIN-DONE"]
 
 
+def _request_cleanup(path: Path):
+    return lambda: shutil.rmtree(path, ignore_errors=True)
+
+
 def _script(path: Path, body: str) -> Path:
     path.write_text(f"#!{sys.executable}\n{body}")
     path.chmod(0o700)
@@ -138,6 +144,8 @@ def _sudo(tmp_path: Path, mode: str, answers: list[str], *args: str, extra_env=N
             "CLUD_INTEGRATION_TESTS": "1",
             "CLUD_TEST_LOKR_BINARY": str(lokr),
             "LOKR_TEST_MODE": "1",
+            # The session cache has its own tests below; keep these in-process.
+            "CLUD_SUDO_REMEMBER_SECS": "0",
             **(extra_env or {}),
         },
     )
@@ -334,3 +342,47 @@ def test_agent_hook_refuses_raw_sudo_with_the_blessed_recipe(tmp_path: Path) -> 
     assert "masked password prompt" in reason
     allowed = _hook(tmp_path, "clud sudo -- apt-get install -y foo")
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+
+
+def test_session_cache_reuses_one_prompt_for_the_next_command(tmp_path: Path) -> None:
+    """#3108: the session leader is the parent of every sudo, so its ticket
+    covers the next `clud sudo` in the same session without a new prompt."""
+    # Unix socket paths are capped near 108 bytes and pytest's tmp_path is
+    # already longer, so the runtime dir lives directly under /tmp.
+    runtime = Path(tempfile.mkdtemp(prefix="cs", dir="/tmp"))
+    request = _request_cleanup(runtime)
+    cache_env = {
+        "CLUD_SUDO_REMEMBER_SECS": "60",
+        "CLUD_SESSION_ID": f"pytest-{os.getpid()}-{tmp_path.name}",
+        "XDG_RUNTIME_DIR": str(runtime),
+    }
+    try:
+        first, _calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
+        assert first.returncode == 0, first.stderr
+        assert "RAN-AS-ROOT" in first.stdout
+        # The leader ran the command with the caller's stdin.
+        assert "AGENT-STDIN" in first.stdout
+        assert len(prompts) == 1
+        second, _calls, prompts = _sudo(tmp_path, "password", [], extra_env=cache_env)
+        assert second.returncode == 0, second.stderr
+        assert "RAN-AS-ROOT" in second.stdout
+        assert len(prompts) == 1, "the follow-up command must not prompt again"
+    finally:
+        forgot, _calls, _prompts = _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
+    assert forgot.returncode == 0, forgot.stderr
+    assert "forgot" in forgot.stdout
+    # The ticket is gone with the leader: the next command prompts again.
+    third, _calls, prompts = _sudo(tmp_path, "password", ["CANCEL"], extra_env=cache_env)
+    assert third.returncode == 3, third.stderr
+    assert len(prompts) == 2
+    _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
+    request()
+
+
+def test_session_cache_is_off_without_a_clud_session(tmp_path: Path) -> None:
+    env = {"CLUD_SUDO_REMEMBER_SECS": "60", "CLUD_SESSION_ID": ""}
+    result, calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=env)
+    assert result.returncode == 0, result.stderr
+    assert len(prompts) == 1
+    # In-process path: clud itself drops the ticket at the end.
+    assert calls[-1]["argv"] == ["-k"]

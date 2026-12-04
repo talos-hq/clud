@@ -25,9 +25,12 @@ password only to sudo's stdin (`sudo -S -v`), then runs
 argv, the environment, output or the transcript. It allows three password
 attempts. Exit 3 means the user cancelled and nothing ran.
 
-- Use one `clud sudo` per privileged command. A sudo ticket does not carry
-  from one shell tool call to the next, so `sudo -v` followed by `sudo cmd`
-  in a later call still fails.
+- Use one `clud sudo` per privileged command. A plain sudo ticket does not
+  carry from one shell tool call to the next, so `sudo -v` followed by
+  `sudo cmd` in a later call still fails. `clud sudo` itself remembers the
+  authorization for the session: after one prompt, the next `clud sudo` calls
+  within 5 idle minutes run without asking again. Run
+  `clud sudo --forget` when the privileged work is done.
 - Plain `sudo cmd`, `sudo -S`, `sudo -A`/`SUDO_ASKPASS` and `sudo -v` are
   refused by clud's hook (`sudo-prompt`), and the refusal names the exact
   `clud sudo` command. `sudo -n ...`, `sudo -k` and `sudo -K` are allowed.

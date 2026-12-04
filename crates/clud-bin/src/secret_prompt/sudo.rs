@@ -43,6 +43,15 @@ pub struct SudoOptions {
     /// Print the prompt text and the sudo invocations without prompting or running.
     #[arg(long)]
     pub dry_run: bool,
+    /// Drop this session's remembered sudo authorization and exit.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub forget: bool,
+    /// Internal: serve this session's sudo cache on the given socket.
+    #[arg(long, hide = true, value_name = "SOCKET")]
+    pub internal_leader: Option<std::path::PathBuf>,
+    /// Internal: the leader's idle window in seconds.
+    #[arg(long, hide = true, value_name = "SECS")]
+    pub internal_window: Option<u64>,
     /// The command, optionally preceded by sudo options such as `-u USER`.
     ///
     /// The command's stdin is not the caller's when sudo keeps no ticket
@@ -50,7 +59,7 @@ pub struct SudoOptions {
     /// command sees end of input. Pass sudo's own `-T`/`--command-timeout`
     /// before the command to bound how long it may run.
     #[arg(
-        required = true,
+        required_unless_present_any = ["forget", "internal_leader"],
         trailing_var_arg = true,
         allow_hyphen_values = true,
         value_name = "COMMAND"
@@ -393,8 +402,17 @@ pub(crate) fn redact(line: &[u8], secret: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Where and with what environment the privileged command runs. The
+/// in-process path inherits both; the session leader runs each request in
+/// its caller's directory and environment.
+#[derive(Debug, Default)]
+pub(crate) struct Context {
+    pub cwd: Option<std::path::PathBuf>,
+    pub env: Option<Vec<(String, String)>>,
+}
+
 /// Run the privileged command, relaying its output line by line.
-fn run_privileged(command: &[String], secret: Option<&Secret>) -> i32 {
+fn run_privileged(command: &[String], secret: Option<&Secret>, context: &Context) -> i32 {
     let mut argv = vec![SUDO.to_string()];
     match secret {
         Some(_) => argv.extend(["-S".into(), "-p".into(), String::new()]),
@@ -403,8 +421,8 @@ fn run_privileged(command: &[String], secret: Option<&Secret>) -> i32 {
     argv.extend(command.iter().cloned());
     let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(argv),
-        cwd: None,
-        env: None,
+        cwd: context.cwd.clone(),
+        env: context.env.clone(),
         capture: true,
         stderr_mode: StderrMode::Pipe,
         stdin_mode: if secret.is_some() {
@@ -484,39 +502,90 @@ fn has_tty() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
-fn report_failure(error: Failure) -> i32 {
+/// clud's exit code and message for a failure that ran nothing.
+fn failure_message(error: Failure) -> (i32, String) {
     match error {
-        Failure::Cancelled => {
-            eprintln!("clud sudo: cancelled; nothing was run.");
-            3
-        }
-        Failure::TimedOut => {
-            eprintln!(
+        Failure::Cancelled => (3, "clud sudo: cancelled; nothing was run.".into()),
+        Failure::TimedOut => (
+            EXIT_PROMPT_TIMEOUT,
+            format!(
                 "clud sudo: nobody answered the sudo prompt on {} within {}s; nothing was run. The window may be behind other windows; ask the user to watch for it, then retry once.",
                 host_name(),
                 super::lokr::prompt_timeout().as_secs()
-            );
-            EXIT_PROMPT_TIMEOUT
-        }
+            ),
+        ),
         Failure::Unavailable => {
             let reason = unavailable_reason(
                 std::env::var_os("DISPLAY").is_some(),
                 std::env::var_os("WAYLAND_DISPLAY").is_some(),
                 has_tty(),
             );
-            eprintln!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here.");
-            EXIT_NO_PROMPT
+            (
+                EXIT_NO_PROMPT,
+                format!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here."),
+            )
         }
-        Failure::Stalled => {
-            eprintln!(
+        Failure::Stalled => (
+            1,
+            format!(
                 "clud sudo: sudo stopped answering for {}s (a PAM module or sudo itself stalled); nothing was run.",
                 VALIDATE_TIMEOUT.as_secs()
-            );
-            1
+            ),
+        ),
+        _ => (
+            1,
+            "clud sudo: could not acquire the password; nothing was run.".into(),
+        ),
+    }
+}
+
+/// The result of one privileged request.
+pub(crate) enum Exec {
+    /// The command ran with this exit code.
+    Ran(i32),
+    /// Nothing ran; clud's exit code and message.
+    Refused(i32, String),
+    /// sudo rejected every password; a partial ticket may need dropping.
+    Rejected(i32, String),
+    /// No masked prompt could open here; nothing ran.
+    NoPrompt(i32, String),
+}
+
+/// Probe, prompt if needed, and run `options.command` in `context`.
+pub(crate) fn execute(options: &SudoOptions, context: &Context) -> Exec {
+    match probe() {
+        Ok(Probe::Ready) => return Exec::Ran(run_privileged(&options.command, None, context)),
+        Ok(Probe::Denied(text)) => {
+            return Exec::Refused(1, format!("{text}\nclud sudo: sudo refuses this account; a password cannot help, so no prompt was opened."));
         }
-        _ => {
-            eprintln!("clud sudo: could not acquire the password; nothing was run.");
-            1
+        Ok(Probe::NeedsPassword) => {}
+        Err(Failure::Stalled) => {
+            let (code, message) = failure_message(Failure::Stalled);
+            return Exec::Refused(code, message);
+        }
+        Err(_) => {
+            return Exec::Refused(1, "clud sudo: sudo is not available on this system".into())
+        }
+    }
+    match authenticate(options) {
+        Ok(Auth::Granted(secret)) => {
+            Exec::Ran(run_validated(&options.command, secret.as_ref(), context))
+        }
+        Ok(Auth::Rejected(0)) => Exec::Rejected(
+            1,
+            "clud sudo: `sudo -S -v` failed before asking for a password; nothing was run.".into(),
+        ),
+        Ok(Auth::Rejected(attempts)) => Exec::Rejected(
+            1,
+            format!("clud sudo: sudo rejected the password {attempts} times; nothing was run."),
+        ),
+        Err(Failure::Unavailable) => {
+            let (code, message) = failure_message(Failure::Unavailable);
+            Exec::NoPrompt(code, message)
+        }
+        Err(error) => {
+            let (code, message) = failure_message(error);
+            Exec::Refused(code, message)
         }
     }
 }
@@ -529,6 +598,15 @@ pub fn run(options: &SudoOptions) -> i32 {
         );
         return 2;
     }
+    if let Some(socket) = &options.internal_leader {
+        let window = options
+            .internal_window
+            .map_or(super::sudo_cache::DEFAULT_WINDOW, Duration::from_secs);
+        return super::sudo_cache::lead(socket, window);
+    }
+    if options.forget {
+        return super::sudo_cache::forget();
+    }
     if let Err(message) = check_command(&options.command) {
         eprintln!("clud sudo: {message}");
         return 2;
@@ -536,42 +614,39 @@ pub fn run(options: &SudoOptions) -> i32 {
     if options.dry_run {
         return dry_run(options);
     }
-    match probe() {
-        Ok(Probe::Ready) => return finish(run_privileged(&options.command, None)),
-        Ok(Probe::Denied(text)) => {
-            eprintln!("{text}\nclud sudo: sudo refuses this account; a password cannot help, so no prompt was opened.");
-            return 1;
-        }
-        Ok(Probe::NeedsPassword) => {}
-        Err(Failure::Stalled) => return report_failure(Failure::Stalled),
-        Err(_) => {
-            eprintln!("clud sudo: sudo is not available on this system");
-            return 1;
-        }
+    if let Some(code) = super::sudo_cache::run(options) {
+        return code;
     }
-    match authenticate(options) {
-        Ok(Auth::Granted(secret)) => finish(run_validated(&options.command, secret.as_ref())),
-        Ok(Auth::Rejected(0)) => {
-            eprintln!(
-                "clud sudo: `sudo -S -v` failed before asking for a password; nothing was run."
-            );
-            finish(1)
+    match execute(options, &Context::default()) {
+        Exec::Ran(code) => finish(code),
+        Exec::Rejected(code, message) => {
+            eprintln!("{message}");
+            finish(code)
         }
-        Ok(Auth::Rejected(attempts)) => {
-            eprintln!("clud sudo: sudo rejected the password {attempts} times; nothing was run.");
-            finish(1)
+        Exec::Refused(code, message) | Exec::NoPrompt(code, message) => {
+            eprintln!("{message}");
+            code
         }
-        Err(error) => report_failure(error),
     }
 }
 
 /// Prefer the ticket this process now holds; fall back to `-S` when sudo
 /// keeps none (`timestamp_timeout=0`).
-fn run_validated(command: &[String], secret: Option<&Secret>) -> i32 {
+fn run_validated(command: &[String], secret: Option<&Secret>, context: &Context) -> i32 {
     match (quiet_sudo(&["-n", "-v"]), secret) {
-        (Ok((0, _)), _) | (_, None) => run_privileged(command, None),
-        (_, Some(secret)) => run_privileged(command, Some(secret)),
+        (Ok((0, _)), _) | (_, None) => run_privileged(command, None, context),
+        (_, Some(secret)) => run_privileged(command, Some(secret), context),
     }
+}
+
+/// Keep the leader's ticket alive; `false` once sudo no longer has one.
+pub(crate) fn refresh_ticket() -> bool {
+    matches!(quiet_sudo(&["-n", "-v"]), Ok((0, _)))
+}
+
+/// Drop the leader's ticket.
+pub(crate) fn drop_ticket() {
+    let _ = quiet_sudo(&["-k"]);
 }
 
 /// Drop the ticket this process created; it is useless to anyone else.
