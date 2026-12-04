@@ -41,6 +41,9 @@ env:
   # Each lint crate pins this nightly in rust-toolchain.toml; naming it here
   # too keeps CI's stable selector from overriding the pin.
   SOLDR_DYLINT_TOOLCHAIN: nightly-2026-08-15
+  # soldr#4186: see _build-target.yml; widen the stall window until the
+  # CPU-aware no-progress detector ships.
+  SOLDR_COMPILE_STALL_DUMP_SECS: "1800"
   # See zackees/soldr#1879 -- authenticates soldr's cross-repo managed-tool
   # lookups so they are not rate-limited to 60 req/hr per runner IP.
   SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
