@@ -9179,3 +9179,30 @@ session leader so an operator's *shell* shares its ticket; the agent path has
 no PTY and needs requests, not a shell. Both share the 60-second keepalive and
 4-hour cap constants.
 
+## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
+
+**Context.** DD-233 provisions the cua driver lazily on the `cua` MCP server's
+first start. Claude Code waits `MCP_TIMEOUT` (30 s by default) for a stdio
+server. In a remote-assistance session on a fresh machine the download took
+longer, the harness marked the server failed and registered no `mcp__cua__*`
+tool, while clud's appended directive still told the agent computer use was
+available. The agent fell back to the shell.
+
+**Decision.** Before building the launch plan, a launch that registers the
+server resolves the driver (`computer_use::launch`). A remote-assistance
+session provisions a missing driver right then, bounded by 150 s, through the
+same `provision::ensure`. Other launches keep the lazy download (an eager one
+would delay every first launch, including ones that never touch the desktop)
+and export `MCP_TIMEOUT=180000` unless the user set it. If the driver cannot be
+made available (failed or timed-out install, broken `CLUD_CUA_DRIVER`,
+unsupported host) the launch drops the server and its directive and prints why.
+
+**Why not always provision at launch?** Most sessions never use the desktop;
+the lazy path costs them nothing. A remote session is different: the operator
+needs the tools the moment the session starts and cannot rerun `/mcp` on the
+user's machine easily.
+
+**Why drop the registration on failure?** A registered server that never
+starts plus a directive announcing it is the exact half-state that misled the
+agent. A clear notice and no directive is honest.
+

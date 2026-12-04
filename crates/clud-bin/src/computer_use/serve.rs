@@ -26,8 +26,10 @@ fn ensure_driver() -> Result<Driver, String> {
     if matches!(provision::resolve(&inputs), Resolution::Missing) {
         eprintln!(
             "[clud] computer use: lazily downloading Computer Use via manifest.json \
-             (verified by SHA-256)"
+             (verified by SHA-256, up to {} s)",
+            super::launch::PROVISION_TIMEOUT.as_secs()
         );
+        return super::launch::ensure_bounded();
     }
     provision::ensure(&inputs)
 }
