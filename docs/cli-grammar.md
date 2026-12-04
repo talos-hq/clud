@@ -528,7 +528,7 @@ clud sudo [OPTIONS] <COMMAND>...
 
 | Argument | Value | Default | Description |
 |---|---|---|---|
-| `COMMAND...` | `<COMMAND>` (repeatable) |  | The command, optionally preceded by sudo options such as `-u USER` Required. |
+| `COMMAND...` | `<COMMAND>` (repeatable) |  | The command, optionally preceded by sudo options such as `-u USER`. The command's stdin is not the caller's when sudo keeps no ticket (`timestamp_timeout=0`): sudo then reads the password from it and the command sees end of input. Pass sudo's own `-T`/`--command-timeout` before the command to bound how long it may run. Required. |
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
