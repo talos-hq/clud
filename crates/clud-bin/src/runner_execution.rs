@@ -1067,4 +1067,27 @@ mod tests {
             );
         }
     }
+
+    /// #3063: `clud __daemon` runs with `RUNNING_PROCESS_IS_DAEMON=1`, and
+    /// daemon-launched workers inherit that environment. Ordinary agent
+    /// children must not inherit the cooperative daemon marker or every
+    /// subprocess they spawn becomes immune to orphan reaping.
+    #[test]
+    fn child_env_policy_strips_inherited_daemon_marker() {
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let home_str = home.path().to_string_lossy().into_owned();
+        let base = env_pairs(&[
+            ("HOME", home_str.as_str()),
+            ("USERPROFILE", home_str.as_str()),
+            ("PATH", "/base/bin"),
+            (running_process::DAEMON_MARKER_ENV_VAR, "1"),
+        ]);
+
+        let env = apply_child_env_policy_with(base, false);
+        assert_eq!(
+            value_of(&env, running_process::DAEMON_MARKER_ENV_VAR),
+            None,
+            "inherited RUNNING_PROCESS_IS_DAEMON must be stripped from agent children"
+        );
+    }
 }

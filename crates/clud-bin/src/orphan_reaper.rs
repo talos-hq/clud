@@ -716,6 +716,42 @@ fn spare_rows(classified: &[(Shape, &Descendant)], spares: &SpareList) -> Vec<Sp
         .collect()
 }
 
+fn scan_action_word(keep: bool, found: usize, spared_count: usize) -> &'static str {
+    if keep {
+        "(--keep-orphans set, leaving alive)"
+    } else if found > 0 && spared_count == found {
+        "(all spared)"
+    } else {
+        "(reaping)"
+    }
+}
+
+fn sorted_pid_list(ds: &[&Descendant]) -> String {
+    let mut pids: Vec<u32> = ds.iter().map(|d| d.pid).collect();
+    pids.sort_unstable();
+    pids.into_iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn spared_summary_line(spared: &[SparedDescendant], rows: &[SpareRow]) -> String {
+    let what = rows
+        .iter()
+        .map(|r| format!("{}x {}", r.count, r.label))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let signal_kind = if spared.iter().all(|s| s.reason.is_os_signal()) {
+        "an OS daemon signal"
+    } else {
+        "a daemon spare signal"
+    };
+    format!(
+        "[clud] spared {} descendant(s) protected by {signal_kind}: {what}",
+        spared.len()
+    )
+}
+
 /// Shared classify / report / kill body for both entry points. Returns a
 /// default outcome when `descendants` is empty so callers can skip noise.
 ///
@@ -777,14 +813,9 @@ fn report_and_reap(
     spared.sort_unstable_by_key(|s| s.pid);
 
     if !opts.quiet {
-        let action_word = if opts.keep {
-            "(--keep-orphans set, leaving alive)"
-        } else {
-            "(reaping)"
-        };
+        let action_word = scan_action_word(opts.keep, found, spared.len());
         eprintln!("{header} {found} env-tagged descendant(s) {action_word}");
         for (label, ds) in &by_label {
-            let pids: Vec<String> = ds.iter().map(|d| d.pid.to_string()).collect();
             // Issue #360: `{label:<30}` is a min-width pad, not a max-width
             // truncate. A misclassified powershell `-EncodedCommand <base64>`
             // (or any future row whose label slipped past the classifier
@@ -796,7 +827,7 @@ fn report_and_reap(
                 "         {count}x  {safe_label:<30}  pids=[{joined}]",
                 count = ds.len(),
                 safe_label = safe_label,
-                joined = pids.join(", "),
+                joined = sorted_pid_list(ds),
             );
             if opts.explain {
                 for d in ds {
@@ -861,15 +892,7 @@ fn report_and_reap(
     if !opts.quiet {
         eprintln!("[clud] reaped {reaped} of {found} env-tagged descendant(s)");
         if !spared.is_empty() {
-            let what = rows
-                .iter()
-                .map(|r| format!("{}x {}", r.count, r.label))
-                .collect::<Vec<_>>()
-                .join(", ");
-            eprintln!(
-                "[clud] spared {} descendant(s) protected by an OS daemon signal: {what}",
-                spared.len()
-            );
+            eprintln!("{}", spared_summary_line(&spared, &rows));
         }
         if skipped_recycled > 0 {
             eprintln!(
