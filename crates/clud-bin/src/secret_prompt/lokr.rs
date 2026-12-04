@@ -122,11 +122,7 @@ fn announce(options: &Options) {
     }
     if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
         use std::io::Write;
-        let title: String = options
-            .title
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
+        let title: String = options.title.chars().filter(|c| !c.is_control()).collect();
         let _ = write!(tty, "\x07\x1b]9;{title}\x07");
         let _ = tty.flush();
     }
