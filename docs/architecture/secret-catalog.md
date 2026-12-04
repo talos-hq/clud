@@ -159,9 +159,14 @@ not an agent hook context. Rationale:
   access under the same account can still read these locations.
 - The flag is silently ignored on the Codex backend.
 - `request_secret`'s prompt window has not been exercised end to end.
-- lokr's prompt always adds "This is NOT your computer or login password." That
-  line is wrong for a sudo request, which asks for the account password. Fixing
-  it needs a lokr request option.
+- A sudo prompt passes `--elevation` to lokr 0.1.1 or newer (#3106): the
+  window says "this IS your account password" instead of lokr's default "This
+  is NOT your computer or login password.", and every lokr window asks to stay
+  on top. clud also rings the bell and posts an OSC 9 notification on the
+  controlling terminal, when there is one. A development lokr found on `PATH`
+  has no known version and never gets the flag. Some desktops (Wayland
+  without an activation token, Windows foreground lock) may still refuse to
+  raise the window; the 5-minute prompt deadline bounds that case.
 - clud's pinned, privately installed lokr supplies the MCP schema, scanner and
   prompt. Distribution and digest verification are owned by
   [secret-prompt.md](secret-prompt.md); no crates.io placeholder is used.

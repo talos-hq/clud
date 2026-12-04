@@ -183,6 +183,8 @@ def test_password_from_masked_prompt_runs_the_command_once(tmp_path: Path) -> No
     message = prompts[0][prompts[0].index("--message") + 1]
     assert message.startswith("Run as root: sh -c")
     assert "\nWhere: this computer" in message
+    # lokr shows its administrator-password dialog, kept on top (#3106).
+    assert "--elevation" in prompts[0]
     _assert_secret_never_leaked(result, calls, prompts)
 
 
