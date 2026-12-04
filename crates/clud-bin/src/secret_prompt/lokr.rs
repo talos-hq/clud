@@ -67,6 +67,9 @@ fn argv(options: &Options, binary: PathBuf) -> Result<Vec<String>, Failure> {
     if options.multiline {
         args.push("--multiline".into());
     }
+    if options.elevation && elevation_supported() {
+        args.push("--elevation".into());
+    }
     if let Some(path) = &options.to_file {
         args.extend(["--to-file".into(), path.to_string_lossy().into_owned()]);
     } else if !options.to_keyring.is_empty() {
@@ -105,7 +108,28 @@ fn argv(options: &Options, binary: PathBuf) -> Result<Vec<String>, Failure> {
     Ok(args)
 }
 
+/// A test lokr accepts every flag; otherwise only a pinned lokr new enough.
+fn elevation_supported() -> bool {
+    super::test_mode() || crate::managed_lokr::supports_elevation()
+}
+
+/// Draw the user's eye when a prompt is about to open: ring the bell and
+/// post an OSC 9 desktop notification on the controlling terminal, if any.
+/// The window may still open behind others where the desktop refuses focus.
+fn announce(options: &Options) {
+    if super::test_mode() {
+        return;
+    }
+    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        use std::io::Write;
+        let title: String = options.title.chars().filter(|c| !c.is_control()).collect();
+        let _ = write!(tty, "\x07\x1b]9;{title}\x07");
+        let _ = tty.flush();
+    }
+}
+
 pub(super) fn request(options: &Options) -> Result<(), Failure> {
+    announce(options);
     let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(argv(options, resolve()?)?),
         cwd: None,
@@ -181,6 +205,17 @@ mod tests {
         assert_eq!(args[sink + 2], "secret");
         assert_eq!(args[sink + 3], "--internal-vault-stdin");
         assert_eq!(&args[args.len() - 2..], ["--vault", "openrouter"]);
+    }
+
+    #[test]
+    fn elevation_flag_needs_lokr_0_1_1() {
+        use crate::managed_lokr::version_supports_elevation as supports;
+        assert!(!supports("0.1.0"));
+        assert!(supports("0.1.1"));
+        assert!(supports("0.2.0"));
+        assert!(supports("1.0.0"));
+        assert!(!supports("dev"));
+        assert!(!supports(""));
     }
 
     #[test]

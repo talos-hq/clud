@@ -52,6 +52,9 @@ pub struct Options {
     /// Store a provider credential in clud's native vault.
     #[arg(long, value_enum)]
     pub vault: Option<Vault>,
+    /// A sudo request: lokr shows its administrator-password dialog (#3106).
+    #[arg(skip)]
+    pub elevation: bool,
     /// Deliver the credential to this command's stdin; suppress its output.
     #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "COMMAND")]
     pub to_command: Vec<String>,
@@ -306,6 +309,7 @@ pub fn run_askpass(argv: &[std::ffi::OsString]) -> i32 {
         to_keyring: Vec::new(),
         vault: None,
         to_command: Vec::new(),
+        elevation: false,
     };
     match acquire_with(&options, acquire) {
         Ok(secret) => {

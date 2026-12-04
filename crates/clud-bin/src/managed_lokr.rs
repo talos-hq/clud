@@ -119,6 +119,27 @@ pub(crate) fn has_distribution() -> bool {
     !VERSION.is_empty()
 }
 
+/// The first lokr release that understands `request --elevation` and keeps
+/// its window on top (#3106).
+const ELEVATION_SINCE: (u64, u64, u64) = (0, 1, 1);
+
+/// Whether `version` (`MAJOR.MINOR.PATCH`) accepts `--elevation`.
+pub(crate) fn version_supports_elevation(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Some(major)), Some(Some(minor)), Some(Some(patch))) => {
+            (major, minor, patch) >= ELEVATION_SINCE
+        }
+        _ => false,
+    }
+}
+
+/// Whether the pinned lokr this build installs accepts `--elevation`. A
+/// development PATH lokr has no known version, so it is never sent the flag.
+pub(crate) fn supports_elevation() -> bool {
+    bundled().is_ok_and(|bundle| version_supports_elevation(bundle.version))
+}
+
 fn install(home: &Path, bundle: &Bundle<'_>) -> Result<PathBuf, String> {
     install_with_fetch(home, bundle, |remote| download(remote, bundle.version))
 }

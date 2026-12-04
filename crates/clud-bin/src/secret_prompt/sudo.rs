@@ -216,6 +216,7 @@ pub(crate) fn prompt_options(options: &SudoOptions, attempt: u32) -> Options {
         to_keyring: Vec::new(),
         vault: None,
         to_command: Vec::new(),
+        elevation: true,
     }
 }
 
