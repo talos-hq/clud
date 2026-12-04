@@ -237,8 +237,31 @@ runs:
           exit 1
         fi
 
-    - name: Download bundle
+    - name: Download bundle from Forge artifact cache
+      id: forge-bundle-fetch
       if: inputs.bundle-name != ''
+      shell: bash
+      env:
+        BUNDLE_NAME: ${{ inputs.bundle-name }}
+      run: |
+        set -euo pipefail
+        key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${BUNDLE_NAME}.tar"
+        if "$VENV_PY" .github/scripts/forge_artifact_transfer.py fetch \
+          --oidc \
+          --cache-url https://artifacts.forge-ci.com \
+          --key "$key" \
+          --out bundle-archive \
+          --wait-secs 30 \
+          --extract; then
+          echo "fetched=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Forge artifact cache fetch failed for $key; falling back to actions/download-artifact"
+          rm -rf bundle-archive
+          echo "fetched=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Download bundle
+      if: inputs.bundle-name != '' && steps.forge-bundle-fetch.outputs.fetched != 'true'
       uses: actions/download-artifact@v4
       with:
         name: ${{ inputs.bundle-name }}
