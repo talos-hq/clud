@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
 
-from installer.catalog import TARGETS
+from installer.catalog import ONLINE_URL as INSTALL_CATALOG_URL, TARGETS
+from installer.releases_manifest import (
+    INSTALL_CATALOG_HREF,
+    INSTALL_HREF,
+    RELEASES_HREF,
+    RELEASES_MANIFEST_HREF,
+    RELEASES_MANIFEST_URL,
+    is_valid_https_url,
+    is_valid_pages_download_url,
+)
 from installer.site import CATALOG_HREF, DETECT_SCRIPT, download_path, select_native_downloads
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class Links(HTMLParser):
@@ -74,10 +86,122 @@ def verify_download_links(page_links: Links, catalog: dict, version: str) -> Non
     if page_links.options != options:
         raise ValueError(f"platform dropdown differs from catalog: {page_links.options}")
     allowed_links = {row["url"] for row in local}
-    allowed_links.update((CATALOG_HREF, "https://support.apple.com/en-us/102445"))
+    allowed_links.update(
+        (
+            CATALOG_HREF,
+            RELEASES_HREF,
+            RELEASES_MANIFEST_HREF,
+            "https://support.apple.com/en-us/102445",
+        )
+    )
     for href in page_links.hrefs:
         if href not in allowed_links:
             raise ValueError(f"page link is absent from catalog or site guidance: {href}")
+
+
+def _verify_release_packages(version: str, packages: object) -> tuple[set[str], set[str]]:
+    if not isinstance(packages, list) or not packages:
+        raise ValueError(f"releases manifest entry {version} has no packages")
+    seen_names: set[str] = set()
+    urls: set[str] = set()
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            raise ValueError(f"invalid package entry in {version}")
+        name, url = pkg.get("name"), pkg.get("url")
+        size, sha = pkg.get("size_bytes"), pkg.get("sha256")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in seen_names
+            or not is_valid_https_url(url)
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size <= 0
+            or not isinstance(sha, str)
+            or not _HEX64.fullmatch(sha)
+        ):
+            raise ValueError(f"invalid package metadata in {version}: {name}")
+        seen_names.add(name)
+        urls.add(url)
+        if (pages_url := pkg.get("pages_url")) is not None:
+            if not is_valid_pages_download_url(pages_url):
+                raise ValueError(f"invalid pages_url in {version}: {name}")
+            urls.add(pages_url)
+    return seen_names, urls
+
+
+def _verify_release_entry(rel: object, seen_versions: set[str]) -> tuple[str, str, set[str]]:
+    if not isinstance(rel, dict):
+        raise ValueError("invalid release entry in releases manifest")
+    version = rel.get("version")
+    tag = rel.get("tag")
+    published_at = rel.get("published_at")
+    release_url = rel.get("release_url")
+    if (
+        not isinstance(version, str)
+        or not version
+        or version in seen_versions
+        or not isinstance(tag, str)
+        or not tag
+        or not isinstance(published_at, str)
+        or len(published_at) < 20
+        or not published_at.endswith("Z")
+        or not is_valid_https_url(release_url)
+    ):
+        raise ValueError(f"invalid or duplicate release entry in releases manifest: {version}")
+    seen_versions.add(version)
+    _names, pkg_urls = _verify_release_packages(version, rel.get("packages"))
+    return version, release_url, pkg_urls
+
+
+def _verify_releases_manifest(
+    manifest: object, expected_version: str
+) -> tuple[set[str], set[str]]:
+    if not isinstance(manifest, dict):
+        raise ValueError("releases manifest header or latest-stable pointer is invalid")
+    channels = manifest.get("channels")
+    if (
+        not isinstance(channels, dict)
+        or manifest.get("kind") != "ReleaseCatalog"
+        or manifest.get("schema_version") != 1
+        or manifest.get("tool") != "clud"
+        or manifest.get("online_url") != RELEASES_MANIFEST_URL
+        or manifest.get("install_catalog_url") != INSTALL_CATALOG_URL
+        or channels.get("latest-stable") != expected_version
+    ):
+        raise ValueError("releases manifest header or latest-stable pointer is invalid")
+    releases = manifest.get("releases")
+    if not isinstance(releases, list) or not releases:
+        raise ValueError("releases manifest has no releases")
+    allowed_hrefs = {INSTALL_HREF, RELEASES_MANIFEST_HREF, INSTALL_CATALOG_HREF}
+    required_hrefs: set[str] = set()
+    seen_versions: set[str] = set()
+    for rel in releases:
+        version, release_url, pkg_urls = _verify_release_entry(rel, seen_versions)
+        allowed_hrefs.add(release_url)
+        allowed_hrefs.update(pkg_urls)
+        required_hrefs.add(release_url)
+        required_hrefs.update(pkg["url"] for pkg in rel["packages"])
+    if expected_version not in seen_versions:
+        raise ValueError("latest-stable release is absent from releases manifest")
+    return allowed_hrefs, required_hrefs
+
+
+def verify_releases_site(site: Path, expected_version: str) -> None:
+    """Verify ``releases/manifest.json`` and ``releases/index.html`` against latest stable."""
+    manifest = json.loads((site / "releases" / "manifest.json").read_text(encoding="utf-8"))
+    allowed_hrefs, required_hrefs = _verify_releases_manifest(manifest, expected_version)
+    page = (site / "releases" / "index.html").read_text(encoding="utf-8")
+    if expected_version not in page:
+        raise ValueError("releases page does not show latest-stable version")
+    page_links = Links()
+    page_links.feed(page)
+    for href in page_links.hrefs:
+        if href not in allowed_hrefs:
+            raise ValueError(f"releases page link is absent from releases manifest: {href}")
+    missing = required_hrefs - set(page_links.hrefs)
+    if missing:
+        raise ValueError(f"releases page omits release or package links: {sorted(missing)}")
 
 
 def verify(site: Path) -> str:
@@ -123,6 +247,7 @@ def verify(site: Path) -> str:
     verify_download_links(page_links, catalog, expected)
     if page_links.native and DETECT_SCRIPT not in page:
         raise ValueError("download page lacks the platform detection script")
+    verify_releases_site(site, expected)
     return expected
 
 

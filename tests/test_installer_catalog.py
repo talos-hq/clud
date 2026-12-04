@@ -145,7 +145,11 @@ def test_pages_paths_root_serves_page_and_only_manifest_link(tmp_path) -> None:
 
     links = Links()
     links.feed(root)
-    assert links.hrefs == ["/clud/install/manifest.json"]
+    assert links.hrefs == [
+        "/clud/releases/",
+        "/clud/releases/manifest.json",
+        "/clud/install/manifest.json",
+    ]
     assert root == page
     assert "2.9.0" in page
     assert "No native downloads are available for this stable release" in page

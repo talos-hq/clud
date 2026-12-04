@@ -8,9 +8,22 @@ import json
 from pathlib import Path
 
 from installer.catalog import direct_target, linux_variant, write_catalog
+from installer.releases_manifest import (
+    RELEASES_HREF,
+    RELEASES_MANIFEST_HREF,
+    RELEASES_MANIFEST_URL,
+    render_releases_page,
+    write_releases_manifest,
+)
 from installer.verify_native_assets import verify_udif
 
-INSTALLER_SITE_FILES = ("index.html", "install/index.html", "install/manifest.json")
+INSTALLER_SITE_FILES = (
+    "index.html",
+    "install/index.html",
+    "install/manifest.json",
+    "releases/index.html",
+    "releases/manifest.json",
+)
 _HERE = Path(__file__).resolve().parent
 DETECT_SCRIPT = (_HERE / "download.js").read_text(encoding="utf-8").strip()
 STATIC_ASSETS: dict[str, bytes] = {"install.sh": (_HERE / "install.sh").read_bytes()}
@@ -341,7 +354,9 @@ or <code>--installer --install-current</code> to install these same bytes. It sh
 destination and asks before changing files. A bare interactive first run offers
 installation only when no <code>clud</code> executable is found on PATH.</p>
 </section>
-<footer><a href="{CATALOG_HREF}">View the release catalog</a></footer>
+<footer><a href="{RELEASES_HREF}">All packages &amp; historical releases</a> ·
+<a href="{RELEASES_MANIFEST_HREF}">Release manifest JSON</a> ·
+<a href="{CATALOG_HREF}">View the release catalog</a></footer>
 </main>
 <script>
 {DETECT_SCRIPT}
@@ -360,6 +375,7 @@ def build_site(
     releases: list[dict],
     fetch_bytes,
     previous_catalog: dict | None = None,
+    previous_releases_manifest: dict | None = None,
 ) -> dict:
     catalog = write_catalog(
         destination / "install" / "manifest.json",
@@ -368,7 +384,20 @@ def build_site(
         verified_catalog=previous_catalog,
     )
     publish_downloads(destination, catalog, fetch_bytes)
-    installer = macos_installer(releases, catalog["channels"]["latest-stable"], fetch_bytes)
+    latest_version = catalog["channels"]["latest-stable"]
+    same_origin = {row["filename"]: download_path(row) for row in select_native_downloads(catalog)}
+    releases_manifest = write_releases_manifest(
+        destination / "releases" / "manifest.json",
+        releases,
+        latest_version,
+        fetch_bytes,
+        same_origin_downloads=same_origin,
+        verified_manifest=previous_releases_manifest,
+    )
+    (destination / "releases" / "index.html").write_text(
+        render_releases_page(releases_manifest), encoding="utf-8"
+    )
+    installer = macos_installer(releases, latest_version, fetch_bytes)
     (destination / "index.html").write_text(root_page(catalog, installer), encoding="utf-8")
     (destination / ".nojekyll").write_text("", encoding="utf-8")
     (destination / "install" / "index.html").write_text(
@@ -405,7 +434,19 @@ def main() -> None:
         print("Found the previous published catalog; unchanged assets will reuse its verification.")
     except (OSError, ValueError):
         print("No previous published catalog is available; verifying release assets from scratch.")
-    catalog = build_site(args.destination, releases, fetch, previous_catalog)
+    previous_releases_manifest = None
+    try:
+        previous_releases_manifest = json.loads(fetch(RELEASES_MANIFEST_URL))
+        print("Found the previous releases manifest; unchanged latest assets will be reused.")
+    except (OSError, ValueError):
+        print("No previous releases manifest is available; verifying latest assets from scratch.")
+    catalog = build_site(
+        args.destination,
+        releases,
+        fetch,
+        previous_catalog,
+        previous_releases_manifest=previous_releases_manifest,
+    )
     print(
         json.dumps(
             {

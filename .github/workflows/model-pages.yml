@@ -53,7 +53,7 @@ jobs:
       - name: Record staged Pages digest
         id: digest
         if: steps.stage.outputs.result == 'publish'
-        run: echo "value=$(sha256sum site/index.html site/install/index.html site/install/manifest.json site/models/manifest.json | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        run: echo "value=$(sha256sum site/index.html site/install/index.html site/install/manifest.json site/releases/index.html site/releases/manifest.json site/models/manifest.json | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - name: Keep the model document for the release fallback
         if: steps.stage.outputs.result == 'publish'
         uses: actions/upload-artifact@v4
@@ -84,15 +84,17 @@ jobs:
         uses: actions/deploy-pages@v4
       - name: Smoke public model and installer manifests
         run: |
-          mkdir -p public-site/install
+          mkdir -p public-site/install public-site/releases
           expected='${{ needs.build-site.outputs.public_digest }}'
           for attempt in $(seq 1 12); do
             actual=fetch-failed
             if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/models/manifest.json -o models.json &&
                curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/index.html -o public-site/index.html &&
                curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/index.html -o public-site/install/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/manifest.json -o public-site/install/manifest.json; then
-              actual=$(sha256sum public-site/index.html public-site/install/index.html public-site/install/manifest.json models.json | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)
+               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/manifest.json -o public-site/install/manifest.json &&
+               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/releases/index.html -o public-site/releases/index.html &&
+               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/releases/manifest.json -o public-site/releases/manifest.json; then
+              actual=$(sha256sum public-site/index.html public-site/install/index.html public-site/install/manifest.json public-site/releases/index.html public-site/releases/manifest.json models.json | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)
               if [ "$actual" = "$expected" ]; then
                 break
               fi
