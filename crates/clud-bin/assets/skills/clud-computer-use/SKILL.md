@@ -1,10 +1,10 @@
 ---
 name: clud-computer-use
-description: Drive this machine's desktop through clud's built-in computer use (the `cua` MCP server, tools `mcp__cua__*`, backed by Talos HQ Computer Use lazily provisioned from its published manifest.json catalog) - list and read windows, take screenshots, click, type, press keys, launch apps and control a real browser. Use when a task needs a GUI app, the user's screen, a desktop window or a browser page that no CLI or API reaches, or when asked for "computer use", "look at my screen" or "click/type in <app>". Covers lazy download/install via `clud computer-use` or the bundled `uv` Python helper (`computer_use/ensure.py`), macOS/Windows/Linux X11 and Wayland limits, and the safety rules.
+description: Drive this machine's desktop through clud's built-in computer use (the `cua` MCP server, tools `mcp__cua__*`, backed by Talos HQ Computer Use lazily provisioned from its published manifest.json catalog) - read windows, take screenshots, click and type inside GUI apps and browser pages. Use only when a task must see or interact with GUI content that no CLI or API reaches, or when asked for "computer use", "look at my screen" or "click/type in <app>". Not for opening a URL, file, folder or app, clipboard, killing an app or downloading a file - run a shell command for those (`start`/`open`/`xdg-open`, `curl`). Covers lazy download/install via `clud computer-use` or the bundled `uv` Python helper (`computer_use/ensure.py`), macOS/Windows/Linux X11 and Wayland limits, and the safety rules.
 triggers:
-  - When a task needs a desktop GUI application, a window, the screen, or a screenshot
+  - When a task must read or interact with a desktop GUI window, the screen, or a screenshot
   - When asked for computer use, desktop automation, or to click, type or read text in an app
-  - When a browser page must be driven and no API or CLI covers it
+  - When a browser page's content must be read or driven and no API or CLI covers it (not to merely open a URL)
   - When `mcp__cua__*` tools are missing, failing, or return no windows
 ---
 <!-- managed-by: clud -->
@@ -21,6 +21,34 @@ this skill for the selected harness. Session-only setup skips writing skill
 files. Run `clud install-assets` to install bundled skills for both harnesses
 when their configuration directories already exist. Under `clud --safe`,
 the driver uses its standard permission profile.
+
+## Do not use computer use when a command does it
+
+Computer use is for tasks that must **see or interact with GUI content** that
+no CLI, API or file reaches: reading a window, clicking a button, filling a
+form, checking what a page shows. Starting it can download a 16-26 MB driver
+and takes far longer than a command. If the whole task is *making something
+appear or happen*, run a shell command instead, even when the user phrases it
+as "open a browser" or "launch X".
+
+In a remote session (`clud remote connect`, "Let Zach help"), your shell
+commands run on the client machine, so these commands act on the user's own
+desktop exactly as computer use would.
+
+| Task | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Open a URL / the default browser | `cmd /c start "" "https://example.com"` or PowerShell `Start-Process "https://example.com"` | `open "https://example.com"`; a specific browser: `open -a "Google Chrome" "https://example.com"` | `xdg-open "https://example.com"` (fallback `gio open "https://example.com"`) |
+| Open a file in its default app | `cmd /c start "" "C:\path\file.pdf"` / `Start-Process file.pdf` | `open file.pdf` | `xdg-open file.pdf` |
+| Show a folder in the file manager | `explorer.exe "C:\path"` (`explorer /select,"C:\path\file"` to highlight) | `open ~/dir` (`open -R file` to reveal) | `xdg-open ~/dir` |
+| Launch an app by name | `Start-Process notepad` / `cmd /c start "" chrome` | `open -a "Visual Studio Code"` | run its binary (`firefox &`) or `gtk-launch app.desktop` |
+| Read the clipboard | `Get-Clipboard` | `pbpaste` | `wl-paste` (Wayland) / `xclip -o -selection clipboard` (X11) |
+| Write the clipboard | `"text" \| Set-Clipboard` | `printf text \| pbcopy` | `printf text \| wl-copy` / `xclip -selection clipboard` |
+| Screen size / displays | `Get-CimInstance Win32_VideoController` | `system_profiler SPDisplaysDataType` | `xrandr --query` / `wlr-randr` |
+| Kill an app | `taskkill /IM chrome.exe /F` / `Stop-Process -Name chrome` | `pkill -x "Google Chrome"` / `osascript -e 'quit app "Safari"'` | `pkill -x firefox` |
+| Download a file | `curl.exe -L -o out.zip URL` | `curl -L -o out.zip URL` | `curl -L -o out.zip URL` |
+
+Only after the command has done its part, and only if the task then needs to
+read or act on what the window shows, reach for `mcp__cua__*`.
 
 ## When to use it
 
