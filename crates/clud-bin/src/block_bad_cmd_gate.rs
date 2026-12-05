@@ -134,6 +134,7 @@ pub(super) fn gates_tool(tool_name: &str) -> bool {
             | "shell"
             | "shell_command"
             | "exec_command"
+            | "run_command"
     )
 }
 
@@ -151,7 +152,7 @@ pub(super) fn tool_basename(tool_name: &str) -> String {
 pub(super) fn gate_deny(reason: &str) -> i32 {
     let message = format!("[clud cmd-gate] {reason}");
     append_log(&format!("GATE-BLOCKED: {message}"));
-    println!("{}", deny_json(reason));
+    super::emit_hook_stdout(deny_json(reason));
     eprintln!("{message}");
     2
 }

@@ -153,8 +153,16 @@ pub fn handle_prompt_in(state_dir: &Path, stdin: &str) -> i32 {
     let Ok(payload) = serde_json::from_str::<Value>(stdin) else {
         return 0;
     };
-    let prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or("");
-    let session = payload.get("session_id").and_then(Value::as_str);
+    let prompt = payload
+        .get("prompt")
+        .or_else(|| payload.get("lastUserInput"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let session = payload
+        .get("session_id")
+        .or_else(|| payload.get("sessionId"))
+        .or_else(|| payload.get("conversationId"))
+        .and_then(Value::as_str);
     let Some(session) = session.filter(|id| crate::grind_facts::valid_session_id(id)) else {
         return 0;
     };

@@ -967,6 +967,21 @@ pub fn run_centralized_session(args: &Args, plan: &LaunchPlan, interrupted: &Ato
         verbose_log::log("[clud] daemon: ready");
     }
 
+    let mut plan = plan.clone();
+    if plan.backend == crate::backend::Backend::Antigravity {
+        let executable = plan.command.first().map(String::as_str).unwrap_or("agy");
+        match crate::antigravity_cli::select_conversation_for_args(args, executable) {
+            Ok(Some(Some(conversation))) => {
+                crate::antigravity_cli::inject_conversation_into_plan(&mut plan, &conversation);
+            }
+            Ok(Some(None)) => {}
+            Ok(None) => return 0,
+            Err(error) => {
+                eprintln!("Antigravity CLI: {error}");
+                return 1;
+            }
+        }
+    }
     let repeat_enabled = plan.repeat_schedule.is_some();
     let transcript_path = match args.transcript.as_deref() {
         Some(path) => match prepare_transcript_path(path) {
@@ -982,7 +997,7 @@ pub fn run_centralized_session(args: &Args, plan: &LaunchPlan, interrupted: &Ato
         },
         None => None,
     };
-    let kind = select_session_kind_for_plan(args, plan, repeat_enabled);
+    let kind = select_session_kind_for_plan(args, &plan, repeat_enabled);
     let (rows, cols) = terminal_dimensions();
     let backlog_bytes = resolve_backlog_bytes(args.backlog_size.as_deref());
     let name = args
@@ -990,7 +1005,7 @@ pub fn run_centralized_session(args: &Args, plan: &LaunchPlan, interrupted: &Ato
         .clone()
         .or_else(|| repeat_enabled.then(|| plan.task_summary.clone()).flatten());
     let repeat_run_command = if repeat_enabled {
-        match build_repeat_once_command(args, plan) {
+        match build_repeat_once_command(args, &plan) {
             Ok(command) => Some(command),
             Err(err) => {
                 eprintln!("[clud] failed to build repeat command: {}", err);
@@ -1008,9 +1023,10 @@ pub fn run_centralized_session(args: &Args, plan: &LaunchPlan, interrupted: &Ato
             repeat_enabled
         ));
     }
+    let repeat_interval_secs = plan.repeat_schedule.as_ref().map(|s| s.interval_secs);
     let request = DaemonRequest::Create {
         spec: Box::new(WorkerLaunchSpec {
-            plan: plan.clone(),
+            plan,
             kind,
             name,
             detachable: args.detach || args.detachable,
@@ -1018,7 +1034,7 @@ pub fn run_centralized_session(args: &Args, plan: &LaunchPlan, interrupted: &Ato
             attachable: !repeat_enabled,
             rows,
             cols,
-            repeat_interval_secs: plan.repeat_schedule.as_ref().map(|s| s.interval_secs),
+            repeat_interval_secs,
             repeat_run_command,
             backlog_bytes,
             transcript_path,
@@ -1112,6 +1128,10 @@ fn build_repeat_once_command(args: &Args, plan: &LaunchPlan) -> io::Result<Vec<S
     let mut command = vec![exe.to_string_lossy().to_string()];
     if plan.routing_mode == crate::backend::RoutingMode::Unified {
         command.push("--unified".to_string());
+        command.push("--harness".to_string());
+        command.push(plan.effective_harness().executable_name().to_string());
+    } else if plan.effective_harness() == crate::backend::Backend::Antigravity {
+        command.push("--antigravity".to_string());
     } else {
         match plan.model_provider() {
             crate::backend::ModelProvider::Claude => command.push("--claude".to_string()),
@@ -1120,12 +1140,12 @@ fn build_repeat_once_command(args: &Args, plan: &LaunchPlan) -> io::Result<Vec<S
             crate::backend::ModelProvider::Kimi => command.push("--kimi".to_string()),
             crate::backend::ModelProvider::OpenRouter => command.push("--openrouter".to_string()),
         }
+        command.push("--harness".to_string());
+        // A repeat is a fresh process. Pin the resolved effective harness rather
+        // than the original preference so a later config/environment change
+        // cannot silently route a recorded cross-route job somewhere else.
+        command.push(plan.effective_harness().executable_name().to_string());
     }
-    command.push("--harness".to_string());
-    // A repeat is a fresh process. Pin the resolved effective harness rather
-    // than the original preference so a later config/environment change
-    // cannot silently route a recorded cross-route job somewhere else.
-    command.push(plan.effective_harness().executable_name().to_string());
     if args.safe {
         command.push("--safe".to_string());
     }

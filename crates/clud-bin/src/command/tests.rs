@@ -1596,9 +1596,12 @@ fn antigravity_launch_plan_builds_canonical_argv_and_metadata() {
 
 /// The `board_*` tool names the `clud` MCP bridge defines (#3123).
 fn bridge_board_tools() -> Vec<String> {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/clud/mcp_server.py");
-    let src = std::fs::read_to_string(&path).expect("read mcp_server.py");
+    // Embedded at compile time: native exec runners get a test bundle, not
+    // the source tree, so a runtime read fails off the build host.
+    let src = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../src/clud/mcp_server.py"
+    ));
     let names: Vec<String> = src
         .lines()
         .filter_map(|line| line.strip_prefix("async def board_"))
@@ -1607,4 +1610,98 @@ fn bridge_board_tools() -> Vec<String> {
         .collect();
     assert!(names.len() >= 6, "found too few board tools: {names:?}");
     names
+}
+
+#[test]
+fn antigravity_workflow_subcommands_build_valid_launch_plans() {
+    let target = ResolvedLaunchTarget {
+        routing_mode: RoutingMode::Direct,
+        model_provider: ModelProvider::Claude,
+        requested_harness: HarnessSelection::Antigravity,
+        effective_harness: Backend::Antigravity,
+        provider_source: PreferenceSource::BuiltInDefault,
+        harness_source: PreferenceSource::Cli,
+    };
+
+    // `clud --antigravity do`
+    let mut do_args = parse(&["clud", "--antigravity", "do", "fix #42"]);
+    do_args.do_rendered_prompt = Some("Complete issue #42.".to_string());
+    let do_plan = build_launch_plan_for_target(&do_args, target, "agy");
+    assert_eq!(do_plan.backend, Backend::Antigravity);
+    assert!(do_plan
+        .command
+        .windows(2)
+        .any(|w| w[0] == "--prompt-interactive" && w[1].contains("/goal Complete issue #42.")));
+
+    // `clud --harness agy loop`
+    let loop_args = parse(&[
+        "clud",
+        "--harness",
+        "agy",
+        "loop",
+        "--loop-count",
+        "3",
+        "run tests",
+    ]);
+    let loop_plan = build_launch_plan_for_target(&loop_args, target, "agy");
+    assert_eq!(loop_plan.iterations, 3);
+    assert_eq!(loop_plan.launch_mode, LaunchMode::Subprocess);
+    assert!(loop_plan.command.iter().any(|a| a == "--print"));
+    assert!(loop_plan.command.iter().any(|a| a == "stream-json"));
+    let verification = loop_plan
+        .loop_markers
+        .as_ref()
+        .and_then(|m| m.verification.as_ref())
+        .expect("loop verification");
+    assert!(loop_plan.command[verification.worker_prompt_index].contains("run tests"));
+    assert_eq!(verification.command.last().map(String::as_str), Some(""));
+
+    // `clud --agy grind`
+    let grind_args = parse(&[
+        "clud",
+        "--agy",
+        "grind",
+        "https://github.com/talos-hq/clud/issues",
+    ]);
+    assert_eq!(grind_launch_error(&grind_args, target), None);
+    let grind_plan = build_launch_plan_for_target(&grind_args, target, "agy");
+    assert_eq!(grind_plan.iterations, 1);
+    assert!(grind_plan.loop_markers.is_none());
+    assert!(grind_plan.command.windows(2).any(|w| {
+        w == [
+            "--prompt-interactive",
+            "/grind https://github.com/talos-hq/clud/issues",
+        ]
+    }));
+    let grind_sub = parse(&[
+        "clud",
+        "--agy",
+        "--subprocess",
+        "grind",
+        "https://github.com/talos-hq/clud/issues",
+    ]);
+    assert!(grind_launch_error(&grind_sub, target).is_some());
+
+    // `clud --antigravity fix`
+    let fix_args = parse(&["clud", "--antigravity", "fix"]);
+    let fix_plan = build_launch_plan_for_target(&fix_args, target, "agy");
+    assert_eq!(fix_plan.launch_mode, LaunchMode::Subprocess);
+    assert!(fix_plan.command.iter().any(|a| a == "--print"));
+    assert!(fix_plan.command.iter().any(|a| a == "stream-json"));
+
+    // `clud --antigravity video`
+    let video_args = parse(&["clud", "--antigravity", "video"]);
+    assert_eq!(video_launch_error(&video_args, target), None);
+    let video_plan = build_launch_plan_for_target(&video_args, target, "agy");
+    assert_eq!(video_plan.task_summary.as_deref(), Some("video"));
+    assert!(video_plan
+        .antigravity_overlay
+        .as_ref()
+        .is_some_and(|o| o.video_session));
+    assert!(video_plan
+        .command
+        .windows(2)
+        .any(|w| w[0] == "--prompt-interactive" && w[1].contains("/video-use")));
+    let video_sub = parse(&["clud", "--antigravity", "--subprocess", "video"]);
+    assert!(video_launch_error(&video_sub, target).is_some());
 }

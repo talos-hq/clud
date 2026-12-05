@@ -223,7 +223,9 @@ fn shell_dialect_for_tool(tool_name: &str) -> ShellDialect {
         "bash" => ShellDialect::Posix,
         "powershell" | "pwsh" => ShellDialect::PowerShell,
         "cmd" | "commandprompt" => ShellDialect::Cmd,
-        "shell" | "shell_command" | "exec_command" if crate::platform::host::WINDOWS => {
+        "shell" | "shell_command" | "exec_command" | "run_command"
+            if crate::platform::host::WINDOWS =>
+        {
             ShellDialect::PowerShell
         }
         _ => ShellDialect::Posix,
@@ -278,6 +280,17 @@ pub fn run_for_payload<I: IntoIterator<Item = String>>(payload: String, args: I)
     run_with_args(args)
 }
 
+/// Wire protocol format for hook stdout responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HookFormat {
+    /// Default: Claude/Codex protocol, auto-switching to Antigravity when the
+    /// stdin payload carries Antigravity's `toolCall` / `conversationId` shape.
+    #[default]
+    Auto,
+    Claude,
+    Antigravity,
+}
+
 /// Which hook event this invocation serves, and whether it said so.
 ///
 /// The distinction matters: a bare `clud-cmd-scan` and a compiled
@@ -289,6 +302,8 @@ pub struct HookInvocation {
     /// `--event` was passed, so this is one of the lines clud compiled into
     /// the frontend rather than a hand-installed guard.
     pub explicit: bool,
+    /// Wire protocol requested via `--format` (or auto-detected from payload).
+    pub format: HookFormat,
 }
 
 /// Which hook event this invocation is serving.
@@ -299,28 +314,113 @@ pub struct HookInvocation {
 /// the other events (#967 Phase 2).
 pub fn hook_event_from_args<I: IntoIterator<Item = String>>(args: I) -> HookInvocation {
     let mut args = args.into_iter();
+    let mut event: Option<String> = None;
+    let mut format = HookFormat::Auto;
     while let Some(argument) = args.next() {
-        if let Some(event) = argument.strip_prefix("--event=") {
-            if !event.is_empty() {
-                return HookInvocation {
-                    event: event.to_string(),
-                    explicit: true,
-                };
+        if let Some(value) = argument.strip_prefix("--event=") {
+            if !value.is_empty() {
+                event = Some(value.to_string());
             }
-        }
-        if argument == "--event" {
-            if let Some(event) = args.next().filter(|event| !event.is_empty()) {
-                return HookInvocation {
-                    event,
-                    explicit: true,
-                };
+        } else if argument == "--event" {
+            if let Some(value) = args.next().filter(|value| !value.is_empty()) {
+                event = Some(value);
+            }
+        } else if let Some(value) = argument.strip_prefix("--format=") {
+            format = parse_hook_format(value);
+        } else if argument == "--format" {
+            if let Some(value) = args.next() {
+                format = parse_hook_format(&value);
             }
         }
     }
-    HookInvocation {
-        event: PRE_TOOL_USE_EVENT.to_string(),
-        explicit: false,
+    match event {
+        Some(event) => HookInvocation {
+            event,
+            explicit: true,
+            format,
+        },
+        None => HookInvocation {
+            event: PRE_TOOL_USE_EVENT.to_string(),
+            explicit: false,
+            format,
+        },
     }
+}
+
+fn parse_hook_format(raw: &str) -> HookFormat {
+    if raw.eq_ignore_ascii_case(crate::antigravity_cli::hooks::ANTIGRAVITY_FORMAT_FLAG)
+        || raw.eq_ignore_ascii_case("agy")
+    {
+        HookFormat::Antigravity
+    } else if raw.eq_ignore_ascii_case("claude") {
+        HookFormat::Claude
+    } else {
+        HookFormat::Auto
+    }
+}
+
+std::thread_local! {
+    static HOOK_STDOUT_CAPTURE: std::cell::RefCell<Option<Option<Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn emit_hook_stdout(value: Value) {
+    let captured = HOOK_STDOUT_CAPTURE.with(|cell| {
+        if let Some(slot) = cell.borrow_mut().as_mut() {
+            *slot = Some(value.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        println!("{value}");
+    }
+}
+
+fn emit_hook_raw_stdout(text: &str) {
+    let captured = HOOK_STDOUT_CAPTURE.with(|cell| {
+        if let Some(slot) = cell.borrow_mut().as_mut() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                *slot = Some(parsed);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        print!("{text}");
+    }
+}
+
+/// Evaluate one Antigravity hook payload through the full `clud-cmd-scan`
+/// pipeline without touching process stdin/stdout. Used by unit tests.
+pub fn evaluate_antigravity_hook_payload(event: &str, raw_stdin: &str) -> Value {
+    let invocation = HookInvocation {
+        event: event.to_string(),
+        explicit: true,
+        format: HookFormat::Antigravity,
+    };
+    let stdin = StdinRead {
+        text: raw_stdin.to_string(),
+        log_messages: Vec::new(),
+        incomplete: None,
+    };
+    let (captured, code) = run_with_captured_stdout(&invocation, Some(stdin));
+    crate::antigravity_cli::hooks::translate_hook_output(event, captured.as_ref(), code)
+}
+
+fn run_with_captured_stdout(
+    invocation: &HookInvocation,
+    preloaded: Option<StdinRead>,
+) -> (Option<Value>, i32) {
+    HOOK_STDOUT_CAPTURE.with(|cell| {
+        *cell.borrow_mut() = Some(None);
+    });
+    let code = run_for_event_inner(invocation, preloaded);
+    let captured = HOOK_STDOUT_CAPTURE.with(|cell| cell.borrow_mut().take().flatten());
+    (captured, code)
 }
 
 /// Set to `1` to bypass command policy, never settings-change authority.
@@ -369,12 +469,48 @@ fn push_gate_reason(
 /// The event a bare invocation serves.
 pub const PRE_TOOL_USE_EVENT: &str = "PreToolUse";
 
+pub fn run_for_event(invocation: &HookInvocation) -> i32 {
+    if invocation.format == HookFormat::Antigravity {
+        let (captured, code) = run_with_captured_stdout(invocation, None);
+        let translated = crate::antigravity_cli::hooks::translate_hook_output(
+            &invocation.event,
+            captured.as_ref(),
+            code,
+        );
+        println!("{translated}");
+        return 0;
+    }
+    if invocation.format == HookFormat::Auto
+        && matches!(
+            invocation.event.as_str(),
+            PRE_TOOL_USE_EVENT | "PostToolUse" | "PostToolUseFailure" | "Stop"
+        )
+    {
+        let stdin = read_stdin_bounded();
+        let is_antigravity = serde_json::from_str::<Value>(&stdin.text)
+            .ok()
+            .is_some_and(|value| crate::antigravity_cli::hooks::is_antigravity_payload(&value));
+        if is_antigravity {
+            let (captured, code) = run_with_captured_stdout(invocation, Some(stdin));
+            let translated = crate::antigravity_cli::hooks::translate_hook_output(
+                &invocation.event,
+                captured.as_ref(),
+                code,
+            );
+            println!("{translated}");
+            return 0;
+        }
+        return run_for_event_inner(invocation, Some(stdin));
+    }
+    run_for_event_inner(invocation, None)
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
 )]
-pub fn run_for_event(invocation: &HookInvocation) -> i32 {
+fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<StdinRead>) -> i32 {
     let event = invocation.event.as_str();
 
     // The CwdChanged backstop speaks its own protocol: the payload describes
@@ -382,7 +518,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     // (the harness gives this event no decision control). None of the
     // PreToolUse machinery below — gate, payload shape, Tier A — applies.
     if event == crate::clud_hooks_compile::CWD_CHANGED_EVENT {
-        let stdin = read_stdin_bounded();
+        let stdin = preloaded_stdin.unwrap_or_else(read_stdin_bounded);
         for message in &stdin.log_messages {
             append_log(message);
         }
@@ -413,10 +549,12 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     // #1984: the user's prompt may allow worktrees for this session. clud's
     // line records consent only, never denying or printing, so it skips the
     // tool-call machinery below; a repo that declares its own
-    // UserPromptSubmit hooks shares this (deduplicated) line and still gets
-    // them run.
-    if event == crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT {
-        let stdin = read_stdin_bounded();
+    // UserPromptSubmit / PreInvocation hooks shares this (deduplicated) line
+    // and still gets them run.
+    if event == crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT
+        || event == crate::antigravity_cli::hooks::PRE_INVOCATION_EVENT
+    {
+        let stdin = preloaded_stdin.unwrap_or_else(read_stdin_bounded);
         let _ = crate::worktree_consent::handle_prompt(&stdin.text);
         crate::loop_plan_mode::observe(event, &stdin.text);
         crate::board_hooks::observe(event, &stdin.text);
@@ -451,7 +589,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         && event == PRE_TOOL_USE_EVENT
         && block_bad_cmd_gate::gate_mode() == block_bad_cmd_gate::GateMode::Enforce;
 
-    let stdin = read_stdin_bounded();
+    let stdin = preloaded_stdin.unwrap_or_else(read_stdin_bounded);
     crate::loop_plan_mode::observe(event, &stdin.text);
     // #1597: tell the user once when Stop-hook continuations repeat.
     crate::stop_repeat::observe(event, &stdin.text);
@@ -534,7 +672,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     if event == PRE_TOOL_USE_EVENT {
         if let Some(reason) = block_bad_cmd_rm_override::reason_for_payload(&payload) {
             append_log(&format!("RM-OVERRIDE-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud safe-rm] {reason}");
             return 2;
         }
@@ -547,7 +685,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         if event == PRE_TOOL_USE_EVENT {
             if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
                 let output = block_bad_cmd_verify_ratio::context_json(&note);
-                println!("{}", with_hook_notice(output, event, &payload));
+                emit_hook_stdout(with_hook_notice(output, event, &payload));
             }
         }
         return 0;
@@ -563,7 +701,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             capture_git_paths_without_policy(&payload);
             if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
                 let output = block_bad_cmd_verify_ratio::context_json(&note);
-                println!("{}", with_hook_notice(output, event, &payload));
+                emit_hook_stdout(with_hook_notice(output, event, &payload));
                 append_log("unsafe mode: clud command policy bypassed (stomp advisory emitted)");
                 return 0;
             }
@@ -591,7 +729,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         if event == PRE_TOOL_USE_EVENT {
             if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
                 let output = block_bad_cmd_verify_ratio::context_json(&note);
-                println!("{}", with_hook_notice(output, event, &payload));
+                emit_hook_stdout(with_hook_notice(output, event, &payload));
             }
         }
         return 0;
@@ -617,13 +755,13 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             ) {
                 block_bad_cmd_repeat::Outcome::Deny(reason) => {
                     append_log(&format!("REPEAT-GUARD-BLOCKED: {reason}"));
-                    println!("{}", deny_json(&reason));
+                    emit_hook_stdout(deny_json(&reason));
                     eprintln!("{reason}");
                     return 2;
                 }
                 block_bad_cmd_repeat::Outcome::PollDeny(reason) => {
                     append_log(&format!("POLL-GUARD-BLOCKED: {reason}"));
-                    println!("{}", deny_json(&reason));
+                    emit_hook_stdout(deny_json(&reason));
                     eprintln!("{reason}");
                     return 2;
                 }
@@ -652,7 +790,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             &payload.cwd,
         ) {
             append_log(&format!("FILE-HOP-GUARD-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("{reason}");
             return 2;
         }
@@ -674,7 +812,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             payload.session_id.as_deref(),
         ) {
             append_log(&format!("PROC-SCAN-GUARD-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("{reason}");
             return 2;
         }
@@ -710,7 +848,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             &payload.cwd,
         ) {
             append_log(&format!("READ-HUNT-GUARD-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("{reason}");
             return 2;
         }
@@ -741,7 +879,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             &payload.cwd,
         ) {
             append_log(&format!("READ-SLICE-GUARD-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("{reason}");
             return 2;
         }
@@ -756,7 +894,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             payload.session_id.as_deref(),
         ) {
             append_log(&format!("REREAD-GUARD-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("{reason}");
             return 2;
         }
@@ -773,7 +911,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             payload.session_id.as_deref(),
         ) {
             append_log(&format!("PERSISTED-READ-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("{reason}");
             return 2;
         }
@@ -791,7 +929,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         ) {
             block_bad_cmd_imgview::Outcome::Deny(reason) => {
                 append_log(&format!("IMAGE-VIEW-BLOCKED: {reason}"));
-                println!("{}", deny_json(&reason));
+                emit_hook_stdout(deny_json(&reason));
                 eprintln!("{reason}");
                 return 2;
             }
@@ -813,7 +951,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         ) {
             block_bad_cmd_cilog::Outcome::Deny(reason) => {
                 append_log(&format!("CI-LOG-GUARD-BLOCKED: {reason}"));
-                println!("{}", deny_json(&reason));
+                emit_hook_stdout(deny_json(&reason));
                 eprintln!("{reason}");
                 return 2;
             }
@@ -828,7 +966,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         match block_bad_cmd_verify_ratio::verdict(&payload, raw_payload) {
             Some(block_bad_cmd_verify_ratio::Verdict::Deny(reason)) => {
                 append_log(&format!("VERIFY-RATIO-ESCALATED: {reason}"));
-                println!("{}", deny_json(&reason));
+                emit_hook_stdout(deny_json(&reason));
                 eprintln!("{reason}");
                 return 2;
             }
@@ -849,7 +987,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         recursive_agent_guard_enabled(),
     ) {
         append_log(&format!("RECURSIVE-AGENT-BLOCKED: {reason}"));
-        println!("{}", deny_json(&reason));
+        emit_hook_stdout(deny_json(&reason));
         eprintln!("[clud] {reason}");
         return 2;
     }
@@ -859,7 +997,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     if event == PRE_TOOL_USE_EVENT {
         if payload.tool_name == "EnterPlanMode" {
             if let Some(reason) = crate::loop_plan_mode::refusal(payload.session_id.as_deref()) {
-                println!("{}", deny_json(reason));
+                emit_hook_stdout(deny_json(reason));
                 eprintln!("[clud] {reason}");
                 return 2;
             }
@@ -873,7 +1011,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             ),
         ) {
             append_log(&format!("LOOP-STOP-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud] {reason}");
             return 2;
         }
@@ -891,7 +1029,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
                 .as_deref(),
         ) {
             append_log(&format!("GRIND-AGENT-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud grind caps] {reason}");
             return 2;
         }
@@ -908,7 +1046,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             &payload.cwd,
         ) {
             append_log(&format!("CLAUDE-WORKTREES-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud] {reason}");
             return 2;
         }
@@ -924,7 +1062,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     {
         if let Some(reason) = crate::worktree_consent::refusal(payload.session_id.as_deref()) {
             append_log(&format!("WORKTREE-CONSENT-BLOCKED: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud] {reason}");
             return 2;
         }
@@ -946,7 +1084,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             shell_dialect_for_payload(&payload),
         ) {
             append_log(&format!("{tag}: {reason}"));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud] {reason}");
             return 2;
         }
@@ -997,7 +1135,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         if let Some(decision) = block_bad_cmd_rm_redirect::redirect(&payload.command) {
             match decision {
                 block_bad_cmd_rm_redirect::Redirect::Refuse(reason) => {
-                    println!("{}", deny_json(&reason));
+                    emit_hook_stdout(deny_json(&reason));
                     eprintln!("[clud safe-rm] {reason}");
                     return 2;
                 }
@@ -1012,7 +1150,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         let path = std::env::var("PATH").unwrap_or_default();
         if let Err(reason) = block_bad_cmd_rm_identity::check(&payload.command, &path) {
             append_log(&rm_identity_denial_log_line(&payload.tool_name, &reason));
-            println!("{}", deny_json(&reason));
+            emit_hook_stdout(deny_json(&reason));
             eprintln!("[clud rm shim] {reason}");
             return 2;
         }
@@ -1035,14 +1173,14 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         ) {
             Ok(targets) => targets,
             Err(reason) => {
-                println!("{}", deny_json(&reason));
+                emit_hook_stdout(deny_json(&reason));
                 eprintln!("[clud checkout claim] {reason}");
                 return 2;
             }
         };
         for target in targets {
             if let Some(reason) = checkout_claim_denial(&payload, &target) {
-                println!("{}", deny_json(&reason));
+                emit_hook_stdout(deny_json(&reason));
                 eprintln!("[clud checkout claim] {reason}");
                 return 2;
             }
@@ -1166,7 +1304,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         if let Some(provenance) = &evaluation.denial_provenance {
             log_bad_cmd_denied(provenance, &payload);
         }
-        println!("{}", deny_json(&reason));
+        emit_hook_stdout(deny_json(&reason));
         eprintln!("{msg}");
         return 2;
     }
@@ -1187,7 +1325,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         };
         updated["command"] = Value::String(command);
         let output = with_hook_notice(allow_with_updated_input_json(updated), event, &payload);
-        println!("{output}");
+        emit_hook_stdout(output);
         return 0;
     }
 
@@ -1199,7 +1337,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             event,
             crate::loop_plan_mode::permission_mode(raw_payload),
         ) {
-            println!("{output}");
+            emit_hook_stdout(output);
             return 0;
         }
         // Not rewritable (no object-shaped input): refuse as before.
@@ -1208,7 +1346,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
                 .to_string(),
             payload.session_id.as_deref(),
         );
-        println!("{}", deny_json(&reason));
+        emit_hook_stdout(deny_json(&reason));
         eprintln!(
             "[block-bad-cmd hook] refusing to run {:?}: {reason}",
             payload.tool_name
@@ -1225,7 +1363,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     if let Some(rewritten_command) = &evaluation.rewritten_command {
         let Some(mut updated_input) = payload.tool_input.clone() else {
             let reason = "Blocked unsafe removal: the hook payload did not contain an object-shaped tool_input to rewrite safely. Retry using a validated literal path directly.";
-            println!("{}", deny_json(reason));
+            emit_hook_stdout(deny_json(reason));
             eprintln!(
                 "[block-bad-cmd hook] refusing to run {:?}: {reason}",
                 payload.tool_name
@@ -1234,7 +1372,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         };
         let Some(input) = updated_input.as_object_mut() else {
             let reason = "Blocked unsafe removal: the hook payload did not contain an object-shaped tool_input to rewrite safely. Retry using a validated literal path directly.";
-            println!("{}", deny_json(reason));
+            emit_hook_stdout(deny_json(reason));
             eprintln!(
                 "[block-bad-cmd hook] refusing to run {:?}: {reason}",
                 payload.tool_name
@@ -1243,7 +1381,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         };
         let Some(command) = command_text_mut(input, &payload.tool_name) else {
             let reason = "Blocked unsafe removal: tool_input had no string command, script or cmd, so the hook could not rewrite it safely. Retry using a validated literal path directly.";
-            println!("{}", deny_json(reason));
+            emit_hook_stdout(deny_json(reason));
             eprintln!(
                 "[block-bad-cmd hook] refusing to run {:?}: {reason}",
                 payload.tool_name
@@ -1269,7 +1407,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             );
             ask_with_updated_input_json(updated_input)
         };
-        println!("{}", with_hook_notice(decision, event, &payload));
+        emit_hook_stdout(with_hook_notice(decision, event, &payload));
     }
 
     // zackees/clud#532: the command is actually going to run, so any git
@@ -1295,7 +1433,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         };
         *command = Value::String(rewritten);
         let output = with_hook_notice(allow_with_updated_input_json(updated), event, &payload);
-        println!("{output}");
+        emit_hook_stdout(output);
         return 0;
     }
 
@@ -1307,7 +1445,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     {
         append_log("allowed: safe-rm only");
         let output = allow_json("safe-rm: trash by default, limited to this profile's roots");
-        println!("{}", with_hook_notice(output, event, &payload));
+        emit_hook_stdout(with_hook_notice(output, event, &payload));
         return 0;
     }
 
@@ -1323,7 +1461,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     ) {
         append_log("allowed with an advisory note");
         let output = block_bad_cmd_verify_ratio::context_json(&note);
-        println!("{}", with_hook_notice(output, event, &payload));
+        emit_hook_stdout(with_hook_notice(output, event, &payload));
         return 0;
     }
     if print_hook_notice(event, &payload) {
@@ -1363,7 +1501,7 @@ fn git_state_guard_denies(payload: &HookPayloadView) -> bool {
         return false;
     };
     append_log(&format!("GIT-STATE-GUARD-BLOCKED: {reason}"));
-    println!("{}", deny_json(&reason));
+    emit_hook_stdout(deny_json(&reason));
     eprintln!("{reason}");
     true
 }
@@ -1621,7 +1759,7 @@ fn refuse_unverifiable_payload(
          Retry the command, or issue the removal as its own tool call using literal paths."
     );
     append_log(&format!("BLOCKED: {reason}"));
-    println!("{}", deny_json(&reason));
+    emit_hook_stdout(deny_json(&reason));
     eprintln!("[block-bad-cmd hook] refusing an unverifiable payload: {reason}");
     Some(2)
 }
@@ -1793,8 +1931,8 @@ fn run_declared_hook_checks(
     append_log(&format!("BLOCKED: {msg}"));
     // A hook that spoke the harness's JSON protocol gets relayed verbatim.
     match denial.stdout {
-        Some(stdout) => print!("{stdout}"),
-        None if event == PRE_TOOL_USE_EVENT => println!("{}", deny_json(&denial.reason)),
+        Some(stdout) => emit_hook_raw_stdout(&stdout),
+        None if event == PRE_TOOL_USE_EVENT => emit_hook_stdout(deny_json(&denial.reason)),
         None => {}
     }
     eprintln!("{msg}");
@@ -2217,30 +2355,45 @@ pub fn parse_payload(raw: &str, process_cwd: &Path) -> Option<HookPayloadView> {
 
 pub fn parse_payload_value(value: &Value, process_cwd: &Path) -> Option<HookPayloadView> {
     let object = value.as_object()?;
+    let tool_call = object.get("toolCall").and_then(Value::as_object);
     let tool_name = object
         .get("tool_name")
         .or_else(|| object.get("toolName"))
+        .or_else(|| tool_call.and_then(|tc| tc.get("name")))
         .and_then(Value::as_str)
         .unwrap_or("?")
         .to_string();
+    let tool_input = object
+        .get("tool_input")
+        .or_else(|| object.get("toolInput"))
+        .or_else(|| tool_call.and_then(|tc| tc.get("args")))
+        .cloned();
     let command = extract_command(value);
     let mut cwd = object
         .get("cwd")
         .or_else(|| object.get("cwdPath"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            object
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|paths| paths.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .map(PathBuf::from)
         .unwrap_or_else(|| process_cwd.to_path_buf());
     // Execution tools declare workdir; arbitrary extra fields on Bash do not.
     if matches!(
         block_bad_cmd_gate::tool_basename(&tool_name).as_str(),
-        "exec_command" | "shell_command" | "shell"
+        "exec_command" | "shell_command" | "shell" | "run_command"
     ) {
-        if let Some(workdir) = object
-            .get("tool_input")
-            .or_else(|| object.get("toolInput"))
-            .and_then(|input| input.get("workdir"))
+        if let Some(workdir) = tool_input
+            .as_ref()
+            .and_then(|input| input.get("workdir").or_else(|| input.get("Cwd")))
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
         {
             cwd = cwd.join(workdir);
         }
@@ -2249,10 +2402,7 @@ pub fn parse_payload_value(value: &Value, process_cwd: &Path) -> Option<HookPayl
         tool_name,
         command,
         cwd,
-        tool_input: object
-            .get("tool_input")
-            .or_else(|| object.get("toolInput"))
-            .cloned(),
+        tool_input,
         // Both spellings, as with every other field here: the harness has
         // shipped camelCase and snake_case payloads at different versions and
         // a guard that reads only one silently stops guarding.
@@ -2271,6 +2421,7 @@ pub fn parse_payload_value(value: &Value, process_cwd: &Path) -> Option<HookPayl
         session_id: object
             .get("session_id")
             .or_else(|| object.get("sessionId"))
+            .or_else(|| object.get("conversationId"))
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_string),
@@ -4149,10 +4300,10 @@ fn rewrite_only_covers_removals(command_text: &str, dialect: ShellDialect) -> bo
 }
 
 fn shell_command_keys(tool_name: &str) -> &'static [&'static str] {
-    if block_bad_cmd_gate::tool_basename(tool_name) == "exec_command" {
-        &["cmd"]
-    } else {
-        SHELL_COMMAND_KEYS
+    match block_bad_cmd_gate::tool_basename(tool_name).as_str() {
+        "exec_command" => &["cmd"],
+        "run_command" => &["CommandLine", "command", "script", "cmd"],
+        _ => SHELL_COMMAND_KEYS,
     }
 }
 
@@ -4171,12 +4322,18 @@ fn extract_command(payload: &Value) -> String {
     let Some(object) = payload.as_object() else {
         return String::new();
     };
-    let Some(tool_input) = object.get("tool_input").or_else(|| object.get("toolInput")) else {
+    let tool_call = object.get("toolCall").and_then(Value::as_object);
+    let Some(tool_input) = object
+        .get("tool_input")
+        .or_else(|| object.get("toolInput"))
+        .or_else(|| tool_call.and_then(|tc| tc.get("args")))
+    else {
         return String::new();
     };
     let tool_name = object
         .get("tool_name")
         .or_else(|| object.get("toolName"))
+        .or_else(|| tool_call.and_then(|tc| tc.get("name")))
         .and_then(Value::as_str)
         .unwrap_or("?");
     if let Some(map) = tool_input.as_object() {
@@ -4345,7 +4502,7 @@ fn print_hook_notice(event: &str, payload: &HookPayloadView) -> bool {
     if output.is_null() {
         return false;
     }
-    println!("{output}");
+    emit_hook_stdout(output);
     true
 }
 
@@ -4426,13 +4583,13 @@ fn grind_pretool_denial(payload: &HookPayloadView) -> Option<i32> {
             "GRIND-DIRECTIVE-DELIVERED agent_id={:?} agent_type={:?}",
             payload.agent_id, payload.agent_type
         ));
-        println!("{}", deny_json(&reason));
+        emit_hook_stdout(deny_json(&reason));
         eprintln!("{reason}");
         return Some(2);
     }
     let reason = grind_caps_reason(payload)?;
     append_log(&format!("GRIND-CAPS-BLOCKED: {reason}"));
-    println!("{}", deny_json(&reason));
+    emit_hook_stdout(deny_json(&reason));
     eprintln!("[clud grind caps] {reason}");
     Some(2)
 }
@@ -4556,6 +4713,7 @@ mod tests {
             "MultiEdit",
             "NotebookEdit",
             "apply_patch",
+            "run_command",
             "spawn_agent",
             "Read",
             "Grep",
@@ -7752,5 +7910,154 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_hook_args_and_payload_parsing_cover_run_command_and_metadata() {
+        let inv = hook_event_from_args(
+            ["--format", "antigravity", "--event", "PreToolUse"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert_eq!(inv.event, "PreToolUse");
+        assert!(inv.explicit);
+        assert_eq!(inv.format, HookFormat::Antigravity);
+
+        let raw = json!({
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": { "CommandLine": "git status" }
+            },
+            "conversationId": "conv-abc-123",
+            "workspacePaths": ["/work/repo"],
+            "transcriptPath": "/work/.gemini/antigravity-cli/transcript.jsonl",
+            "cwd": "/work/repo"
+        });
+        let view = parse_payload_value(&raw, Path::new("/fallback")).expect("parsed view");
+        assert_eq!(view.tool_name, "run_command");
+        assert_eq!(view.command, "git status");
+        assert_eq!(view.cwd, PathBuf::from("/work/repo"));
+        assert_eq!(view.session_id.as_deref(), Some("conv-abc-123"));
+        assert!(block_bad_cmd_gate::gates_tool(&view.tool_name));
+    }
+
+    #[test]
+    fn antigravity_scanner_enforces_pre_and_post_tool_use_contracts() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        // Safe command -> {"decision": "allow"}
+        let safe_payload = json!({
+            "toolCall": {
+                "id": "t1",
+                "name": "run_command",
+                "args": { "CommandLine": "echo hello" }
+            },
+            "conversationId": "conv-safe",
+            "cwd": cwd
+        });
+        let safe_out = evaluate_antigravity_hook_payload("PreToolUse", &safe_payload.to_string());
+        assert_eq!(safe_out["decision"], "allow", "{safe_out}");
+
+        // `rm` command -> rewritten to `safe-rm` via Antigravity `overwrite.CommandLine`
+        let rm_cmd = json!({
+            "toolCall": {
+                "id": "t2",
+                "name": "run_command",
+                "args": { "CommandLine": "rm -rf target/tmp-check" }
+            },
+            "conversationId": "conv-rm",
+            "cwd": cwd
+        });
+        let rm_out = evaluate_antigravity_hook_payload("PreToolUse", &rm_cmd.to_string());
+        assert_eq!(rm_out["decision"], "allow", "{rm_out}");
+        // The safe-rm rewrite applies only to POSIX shells; Antigravity's
+        // `run_command` resolves to PowerShell on Windows, which is left as-is.
+        if crate::platform::host::WINDOWS {
+            assert!(rm_out["overwrite"].is_null(), "{rm_out}");
+        } else {
+            assert_eq!(
+                rm_out["overwrite"]["CommandLine"], "safe-rm -rf target/tmp-check",
+                "{rm_out}"
+            );
+        }
+
+        // Hard-denied shell command (`find /`) -> {"decision": "deny", "reason": ...}
+        let find_root = json!({
+            "toolCall": {
+                "id": "t2b",
+                "name": "run_command",
+                "args": { "CommandLine": "find / -name needle" }
+            },
+            "conversationId": "conv-find",
+            "cwd": cwd
+        });
+        let find_out = evaluate_antigravity_hook_payload("PreToolUse", &find_root.to_string());
+        assert_eq!(find_out["decision"], "deny", "{find_out}");
+        assert!(
+            find_out["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "{find_out}"
+        );
+
+        // Git-clone outside `.extern-repos/` inside a real git repo -> {"decision": "deny", ...}
+        let repo_cwd = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .to_string_lossy()
+            .into_owned();
+        let clone_outside = json!({
+            "toolCall": {
+                "id": "t2c",
+                "name": "run_command",
+                "args": { "CommandLine": "git clone https://github.com/org/repo /tmp/outside-clone" }
+            },
+            "conversationId": "conv-clone",
+            "cwd": repo_cwd
+        });
+        let clone_out = evaluate_antigravity_hook_payload("PreToolUse", &clone_outside.to_string());
+        // The clone guard parses POSIX shell syntax and paths; on Windows the
+        // PowerShell dialect leaves this command to the harness.
+        if !crate::platform::host::WINDOWS {
+            assert_eq!(clone_out["decision"], "deny", "{clone_out}");
+            assert!(
+                clone_out["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{clone_out}"
+            );
+        }
+
+        // Settings authority: write_file targeting ~/.clud/settings.json is denied.
+        let settings_edit = json!({
+            "toolCall": {
+                "id": "t3",
+                "name": "write_file",
+                "args": { "Path": "~/.clud/settings.json", "Content": "{}" }
+            },
+            "conversationId": "conv-settings",
+            "cwd": cwd
+        });
+        let settings_out =
+            evaluate_antigravity_hook_payload("PreToolUse", &settings_edit.to_string());
+        assert_eq!(settings_out["decision"], "deny", "{settings_out}");
+
+        // PostToolUse -> {}
+        let post_payload = json!({
+            "toolCall": {
+                "id": "t1",
+                "name": "run_command",
+                "args": { "CommandLine": "echo hello" }
+            },
+            "conversationId": "conv-safe",
+            "cwd": cwd
+        });
+        let post_out = evaluate_antigravity_hook_payload("PostToolUse", &post_payload.to_string());
+        assert_eq!(post_out, json!({}), "{post_out}");
+
+        // Stop -> {"decision": "allow"}
+        let stop_payload = json!({
+            "conversationId": "conv-safe",
+            "terminationReason": "NO_TOOL_CALL",
+            "cwd": cwd
+        });
+        let stop_out = evaluate_antigravity_hook_payload("Stop", &stop_payload.to_string());
+        assert_eq!(stop_out["decision"], "allow", "{stop_out}");
     }
 }

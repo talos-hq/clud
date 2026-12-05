@@ -242,6 +242,9 @@ pub enum SettingsSurface {
     /// in a separate `hooks.json` that no flag can point at, so hooks are not
     /// expressible; the installed PreToolUse line is codex's only coverage.
     CodexConfigOverrides,
+    /// Session-scoped `--add-dir <overlay>` containing `.agents/hooks.json`,
+    /// `.agents/mcp_config.json`, `.agents/rules/`, and `.agents/skills/`.
+    AntigravityAddDirOverlay,
     /// Only a named `--profile` switch; no known hook or settings argument.
     ProfileOnly,
 }
@@ -249,7 +252,10 @@ pub enum SettingsSurface {
 impl SettingsSurface {
     /// Whether clud's declared hooks can be delivered as launch arguments.
     pub fn accepts_hooks(self) -> bool {
-        matches!(self, SettingsSurface::ClaudeSettingsArg)
+        matches!(
+            self,
+            SettingsSurface::ClaudeSettingsArg | SettingsSurface::AntigravityAddDirOverlay
+        )
     }
 }
 
@@ -278,8 +284,9 @@ impl Backend {
         match self {
             Backend::Claude => SettingsSurface::ClaudeSettingsArg,
             Backend::Codex => SettingsSurface::CodexConfigOverrides,
-            Backend::DeepSeek | Backend::Antigravity => SettingsSurface::ProfileOnly,
+            Backend::DeepSeek => SettingsSurface::ProfileOnly,
             Backend::OpenCode => SettingsSurface::InlineEnvironment,
+            Backend::Antigravity => SettingsSurface::AntigravityAddDirOverlay,
         }
     }
 
@@ -1012,9 +1019,9 @@ mod tests {
         assert_eq!(Backend::Antigravity.settings_name(), "antigravity");
         assert_eq!(
             Backend::Antigravity.settings_surface(),
-            SettingsSurface::ProfileOnly
+            SettingsSurface::AntigravityAddDirOverlay
         );
-        assert!(!Backend::Antigravity.settings_surface().accepts_hooks());
+        assert!(Backend::Antigravity.settings_surface().accepts_hooks());
         assert_eq!(
             HarnessSelection::for_backend(Backend::Antigravity),
             HarnessSelection::Antigravity
