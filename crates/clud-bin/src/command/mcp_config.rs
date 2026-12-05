@@ -153,7 +153,7 @@ pub(super) fn codex_overrides_for(server: &serde_json::Value) -> Vec<String> {
             _ => return None,
         })
     };
-    ["command", "args", "env"]
+    let mut out: Vec<String> = ["command", "args", "env"]
         .iter()
         .filter_map(|key| {
             // A codex launched through a Windows `.cmd` wrapper has its argv
@@ -167,8 +167,32 @@ pub(super) fn codex_overrides_for(server: &serde_json::Value) -> Vec<String> {
             ])
         })
         .flatten()
-        .collect()
+        .collect();
+    if !out.is_empty() {
+        out.push("-c".to_string());
+        out.push(format!(
+            "mcp_servers.{SERVER_NAME}.env_vars=[{}]",
+            BRIDGE_FORWARDED_ENV_VARS
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    out
 }
+
+/// Variables Codex must pass through to the bridge. Codex starts an MCP server
+/// with a filtered environment (its own whitelist plus `env` and `env_vars`),
+/// so without this the `CLUD_BOARD_*` identity the daemon stamps on a
+/// `session_start` turn never reaches the bridge, and the agent posts to the
+/// board anonymously (#3123). `computer_use` forwards its variables the same way.
+const BRIDGE_FORWARDED_ENV_VARS: &[&str] = &[
+    "CLUD_BOARD_ID",
+    "CLUD_BOARD_PARENT",
+    "CLUD_BOARD_OWNER",
+    "CLUD_SESSION_ID",
+];
 
 fn config_arg_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<String> {
     let server = server_for(exe_dir, path_env, state_root)?;
@@ -272,6 +296,8 @@ mod tests {
                 "mcp_servers.clud.args=[\"run\",\"--python\",\"\\u003E=3.11\",\"-m\",\"clud.mcp_server\"]",
                 "-c",
                 "mcp_servers.clud.env={PYTHONPATH=\"/p\",CLUD_BIN=\"/b/clud\"}",
+                "-c",
+                "mcp_servers.clud.env_vars=[\"CLUD_BOARD_ID\",\"CLUD_BOARD_PARENT\",\"CLUD_BOARD_OWNER\",\"CLUD_SESSION_ID\"]",
             ]
         );
         assert!(out.iter().all(|arg| !arg.contains('>')), "cmd.exe redirect");

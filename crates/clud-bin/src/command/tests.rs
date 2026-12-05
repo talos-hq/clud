@@ -637,7 +637,7 @@ fn every_claude_launch_bounds_the_general_purpose_subagent() {
         // `Agent` is the whole 19 KiB prize: a subagent called it 19 times in
         // 7 days across 702 sidechains.
         assert!(!tools.contains(&"Agent"), "{raw:?} kept Agent: {tools:?}");
-        // `ToolSearch` is what keeps deferred WebFetch/WebSearch/MCP reachable;
+        // `ToolSearch` is what keeps deferred WebFetch/WebSearch reachable;
         // dropping it would cut another 2.6 KiB and break those subagents. The
         // two web tools are declared so `ToolSearch` is emitted at all — Claude
         // Code defers them, exactly as it does for the built-in agent.
@@ -652,6 +652,17 @@ fn every_claude_launch_bounds_the_general_purpose_subagent() {
             "WebSearch",
         ] {
             assert!(tools.contains(&tool), "{raw:?} dropped {tool}: {tools:?}");
+        }
+        // Every agent-board tool the bridge exports, read from the bridge
+        // itself so a new `board_*` tool cannot be left out. Without them a
+        // subagent never sees the board: an explicit `tools` list also bounds
+        // what `ToolSearch` finds (#3123).
+        for name in bridge_board_tools() {
+            let tool = format!("mcp__clud__{name}");
+            assert!(
+                tools.contains(&tool.as_str()),
+                "{raw:?} lacks {tool}: {tools:?}"
+            );
         }
         // `ListAgents` names peers for `SendMessage`, which a subagent does not
         // get: in a subagent the pair is unusable, so it is not restored.
@@ -1581,4 +1592,19 @@ fn antigravity_launch_plan_builds_canonical_argv_and_metadata() {
     let forced_sub = parse(&["clud", "--antigravity", "--subprocess"]);
     let sub_plan = build_launch_plan_for_target(&forced_sub, target, "agy");
     assert_eq!(sub_plan.launch_mode, LaunchMode::Subprocess);
+}
+
+/// The `board_*` tool names the `clud` MCP bridge defines (#3123).
+fn bridge_board_tools() -> Vec<String> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/clud/mcp_server.py");
+    let src = std::fs::read_to_string(&path).expect("read mcp_server.py");
+    let names: Vec<String> = src
+        .lines()
+        .filter_map(|line| line.strip_prefix("async def board_"))
+        .filter_map(|rest| rest.split('(').next())
+        .map(|name| format!("board_{name}"))
+        .collect();
+    assert!(names.len() >= 6, "found too few board tools: {names:?}");
+    names
 }

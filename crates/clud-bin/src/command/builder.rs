@@ -656,8 +656,10 @@ pub(super) const CLAUDE_HEADLESS_UNUSED_TOOLS: &[&str] = &["Workflow", "Schedule
 /// `Artifact`-free parents still paid 83,800 B per subagent request before
 /// #2660. `--agents` replaces the built-in definition, so clud declares its own
 /// `general-purpose` here: Read, Bash, Edit, Write, Skill, plus `ToolSearch` so
-/// the deferred WebFetch/WebSearch/MCP tools stay reachable exactly as they are
-/// for the built-in agent. Measured through clud 2.1.319: 27,930 B -> 17,082 B
+/// the deferred WebFetch/WebSearch tools stay reachable. An explicit `tools`
+/// list also bounds what `ToolSearch` can find, so MCP tools are reachable only
+/// when named here. The agent board tools (`mcp__clud__board_*`) are, so a
+/// subagent can claim its worktree and talk to its parent (#3123). Measured through clud 2.1.319: 27,930 B -> 17,082 B
 /// per subagent request (−38.8 %), and 83,800 B -> 17,082 B (−79.6 %) for the
 /// sessions still running a pre-#2660 build. `--builtin-subagents` keeps
 /// Claude Code's definition, including nested `Agent` (#2233).
@@ -668,7 +670,10 @@ pub(super) const CLAUDE_WORKER_AGENT: &str = concat!(
     r#"search broadly when you do not know where something lives and use Read for a known "#,
     r#"path, prefer editing an existing file over creating one, do not create documentation "#,
     r#"unless asked. Report a concise result to the caller: what was done, the file:line "#,
-    r#"evidence, and what remains.","tools":["Read","Bash","Edit","Write","Skill","ToolSearch","WebFetch","WebSearch"]}}"#,
+    r#"evidence, and what remains.","tools":["Read","Bash","Edit","Write","Skill","ToolSearch","#,
+    r#""WebFetch","WebSearch","mcp__clud__board_whoami","mcp__clud__board_status","#,
+    r#""mcp__clud__board_read","mcp__clud__board_post","mcp__clud__board_repos","#,
+    r#""mcp__clud__board_agents"]}}"#,
 );
 
 /// The patterns clud's command hooks refuse most often, stated before the
