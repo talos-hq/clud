@@ -1643,8 +1643,9 @@ fn read_piped_prompt(args: &args::Args) -> Option<String> {
 /// Inputs that shape the launch but are not routing: the
 /// `wasm`/`loop`/`grind` commands, an inline API key, and the provider
 /// credential preflight.
-/// DD-245: a launch that registers the `cua` server makes sure its driver
-/// can start in time; when it cannot, the server and its directive are dropped
+/// DD-245/DD-247: a launch that registers the `cua` server checks that its
+/// driver can ever start (it never downloads it; the server does that on the
+/// first tool call); when it cannot, the server and its directive are dropped
 /// with a loud notice instead of a half-registered server.
 fn prepare_computer_use(args: &mut args::Args, launch_target: backend::ResolvedLaunchTarget) {
     if args.dry_run || !clud::command::computer_use_registered(args, launch_target) {

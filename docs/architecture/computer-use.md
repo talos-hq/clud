@@ -112,36 +112,67 @@ Otherwise clud provisions lazily on first use (no archive is embedded in the
   the same manifest.json resolution, SHA-256 verification, and on-disk layout so
   agents can lazily download and invoke `cua-driver` directly when needed.
 
-### Launch-time preflight
+### Lazy download on the first tool call
 
-Claude Code gives a stdio MCP server `MCP_TIMEOUT` (30 s by default) to answer
-`initialize`. A first download on a slow link outlived that window, so the
-harness dropped the server: no `mcp__cua__*` tool existed while the appended
-directive still announced computer use. This hit remote-assistance sessions
-(`clud remote connect`, "Let Zach help") on machines that had never run the
-driver. `computer_use::launch::prepare`, called from `main.rs`
+The driver archive (16-26 MB) is downloaded only when the agent actually uses
+computer use, never at launch or server start
+([DD-247](../DESIGN_DECISIONS.md#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front)).
+
+`clud computer-use mcp` (`computer_use/serve.rs::mcp`) resolves the driver
+with `provision::resolve`:
+
+| Driver | Server behavior |
+|---|---|
+| ready | hand stdio to `cua-driver mcp` directly, as before |
+| missing | serve the lazy front (`computer_use/lazy_mcp.rs`) |
+| bad `CLUD_CUA_DRIVER` / unsupported host | exit 1 (the launch already dropped the registration) |
+
+The lazy front answers `initialize`, `ping`, `tools/list` and
+`resources/list` from `crates/clud-bin/assets/computer-use/mcp-snapshot.json`,
+the pinned driver's own answers, and adds `tools.listChanged` to its
+capabilities. Claude Code's `MCP_TIMEOUT` window therefore only covers
+reading a bundled file. The first request that needs the real driver
+(normally `tools/call`, or `resources/read`):
+
+1. provisions it through `provision::ensure_reporting` (stall detection only,
+   [DD-246](../DESIGN_DECISIONS.md#dd-246-installs-have-no-total-deadline-only-stall-detection)),
+   sending `notifications/progress` with the download line when the request
+   carried a `progressToken`;
+2. starts `cua-driver mcp` with piped stdio, replays the client's
+   `initialize` (its answer is swallowed) and `notifications/initialized`;
+3. forwards the request, sends `notifications/tools/list_changed` (the
+   snapshot comes from one OS, the driver may list a different set), and
+   proxies JSON-RPC both ways until either side ends.
+
+A failed or stalled install answers that `tools/call` with an `isError` tool
+result naming the reason and `clud computer-use install` (a JSON-RPC
+`-32603` error for other methods); the front keeps serving and the next call
+retries. The server's `initialize` instructions are the snapshot's, so an OS
+that differs from the snapshot's host sees the snapshot host's instructions
+until the next session.
+
+**Snapshot regeneration.** `lazy_mcp_tests::snapshot_matches_the_pin` fails
+when `pin::VERSION` moves without the snapshot. With the new driver
+installed, run
+`clud computer-use mcp-snapshot > crates/clud-bin/assets/computer-use/mcp-snapshot.json`
+(hidden command; it asks the installed driver for the same three answers).
+
+### Launch-time registration check
+
+`computer_use::launch::prepare`, called from `main.rs`
 (`prepare_computer_use`) for every non-dry-run launch that registers the server
-(`command::computer_use_registered`), now decides from `provision::resolve`:
+(`command::computer_use_registered`), never downloads (DD-247 superseded the
+DD-245/DD-246 pre-launch install, including for remote-assistance sessions).
+It keeps DD-245's honesty rule:
 
 | Driver | Every launch that registers the server |
 |---|---|
-| ready | nothing |
-| missing | provision now through `provision::ensure`, before the harness starts, printing bytes and rate |
-| bad `CLUD_CUA_DRIVER`, unsupported host, or the install failed or stalled | server and directive dropped, loud stderr notice naming `clud computer-use install` |
+| ready, or missing (installed on the first tool call) | nothing |
+| bad `CLUD_CUA_DRIVER` or unsupported host | server and directive dropped, loud stderr notice naming `clud computer-use install` |
 
-The harness's `MCP_TIMEOUT` is a total deadline clud cannot make
-progress-based, so the download never runs inside it: it happens before the
-harness starts. Neither that download nor the serve path's own first-start
-download has a total deadline. Each fails only after
-`CLUD_INSTALL_STALL_SECS` (default 120 s) without a byte
-([DD-246](../DESIGN_DECISIONS.md#dd-246-installs-have-no-total-deadline-only-stall-detection)).
-Nothing here needs sudo: the driver installs under `~/.clud`. Rationale:
-[DD-245](../DESIGN_DECISIONS.md#dd-245-the-cua-driver-is-resolved-before-the-harness-starts-and-a-server-that-cannot-start-is-not-registered),
-amended by DD-246.
-
-The archive is downloaded on first MCP start, when running
-`clud computer-use install`, or when invoking `computer_use/ensure.py`. After
-installing, reconnect the server with `/mcp` or restart the session.
+Nothing here needs sudo: the driver installs under `~/.clud`. The archive is
+downloaded on the first tool call, when running `clud computer-use install`, or
+when invoking `computer_use/ensure.py`.
 
 macOS uses the signed `.tar.gz` directory archive carrying `ComputerUse.app`
 whose identity (`com.taloshq.computer-use`) holds the TCC grants.

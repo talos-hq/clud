@@ -143,7 +143,8 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 type Clock = Box<dyn Fn() -> Instant + Send>;
-type Sink = Box<dyn FnMut(&str) + Send>;
+/// Receives one progress line at a time.
+pub type Sink = Box<dyn FnMut(&str) + Send>;
 
 struct Progress {
     label: String,
