@@ -651,10 +651,18 @@ fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
             }
             clud::pr_checks::run()
         }
-        args::Command::Doctor { json, fix } => {
+        args::Command::Doctor {
+            json,
+            fix,
+            prompt,
+            no_open,
+        } => {
             if !args.passthrough.is_empty() {
                 eprintln!("doctor accepts no passthrough arguments");
                 return Some(2);
+            }
+            if *prompt {
+                return Some(clud::secret_prompt::run_doctor_prompt(!*no_open));
             }
             clud::doctor::run(*json, *fix)
         }

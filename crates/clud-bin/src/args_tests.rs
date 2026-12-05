@@ -503,7 +503,9 @@ fn doctor_is_a_dispatched_subcommand() {
         args.command,
         Some(Command::Doctor {
             json: false,
-            fix: false
+            fix: false,
+            prompt: false,
+            ..
         })
     ));
     assert!(args.passthrough.is_empty());
@@ -512,7 +514,8 @@ fn doctor_is_a_dispatched_subcommand() {
         args.command,
         Some(Command::Doctor {
             json: true,
-            fix: false
+            fix: false,
+            ..
         })
     ));
     assert!(args.passthrough.is_empty());
@@ -522,6 +525,16 @@ fn doctor_is_a_dispatched_subcommand() {
         Some(Command::Doctor { fix: true, .. })
     ));
     assert!(args.passthrough.is_empty());
+    let args = parse(&["clud", "doctor", "--prompt", "--no-open"]);
+    assert!(matches!(
+        args.command,
+        Some(Command::Doctor {
+            prompt: true,
+            no_open: true,
+            ..
+        })
+    ));
+    assert!(Args::try_parse_from(["clud", "doctor", "--no-open"]).is_err());
 }
 
 #[test]

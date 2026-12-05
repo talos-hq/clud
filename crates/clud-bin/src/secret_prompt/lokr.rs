@@ -19,10 +19,33 @@ pub(super) fn prompt_timeout() -> Duration {
         .map_or(PROMPT_TIMEOUT, Duration::from_secs)
 }
 
-fn resolve() -> Result<PathBuf, Failure> {
+/// Where [`locate`] found lokr; `clud doctor --prompt` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Fixture,
+    Pinned,
+    Sibling,
+    Path,
+}
+
+impl Source {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Fixture => "test fixture",
+            Self::Pinned => "pinned",
+            Self::Sibling => "next to clud",
+            Self::Path => "PATH",
+        }
+    }
+}
+
+/// Find the lokr executable. `Failure::NoLokr` means nothing is pinned and
+/// nothing is on PATH (#3118); `Failure::Unavailable` means one exists but
+/// could not be used (e.g. the pinned copy failed to install).
+pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
     if super::test_mode() {
         return std::env::var_os("CLUD_TEST_LOKR_BINARY")
-            .map(PathBuf::from)
+            .map(|path| (PathBuf::from(path), Source::Fixture))
             .ok_or(Failure::Unavailable);
     }
     if super::real_ui_disabled() {
@@ -31,7 +54,9 @@ fn resolve() -> Result<PathBuf, Failure> {
     // Native builds embed lokr; wheels fetch the same checksum-pinned release.
     // Prefer it over unrelated or obsolete PATH installations (including 0.0.1).
     if crate::managed_lokr::has_distribution() {
-        return crate::managed_lokr::ensure_installed().map_err(|_| Failure::Unavailable);
+        return crate::managed_lokr::ensure_installed()
+            .map(|path| (path, Source::Pinned))
+            .map_err(|_| Failure::Unavailable);
     }
     // Prefer a co-distributed executable, then the user's installed tool on PATH.
     let sibling = std::env::current_exe().ok().and_then(|exe| {
@@ -43,10 +68,16 @@ fn resolve() -> Result<PathBuf, Failure> {
             })
         })
     });
-    sibling
-        .filter(|path| path.is_file())
-        .or_else(|| which::which("lokr").ok())
-        .ok_or(Failure::Unavailable)
+    if let Some(path) = sibling.filter(|path| path.is_file()) {
+        return Ok((path, Source::Sibling));
+    }
+    which::which("lokr")
+        .map(|path| (path, Source::Path))
+        .map_err(|_| Failure::NoLokr)
+}
+
+fn resolve() -> Result<PathBuf, Failure> {
+    locate().map(|(path, _)| path)
 }
 
 fn argv(options: &Options, binary: PathBuf) -> Result<Vec<String>, Failure> {
@@ -130,6 +161,11 @@ fn announce(options: &Options) {
 
 pub(super) fn request(options: &Options) -> Result<(), Failure> {
     announce(options);
+    request_within(options, prompt_timeout())
+}
+
+/// [`request`] with an explicit deadline and no terminal announcement.
+pub(super) fn request_within(options: &Options, timeout: Duration) -> Result<(), Failure> {
     let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(argv(options, resolve()?)?),
         cwd: None,
@@ -145,7 +181,6 @@ pub(super) fn request(options: &Options) -> Result<(), Failure> {
     process.start().map_err(|_| Failure::Unavailable)?;
     // lokr reads the controlling terminal, never the agent's stdin.
     process.write_stdin(b"").map_err(|_| Failure::Sink)?;
-    let timeout = prompt_timeout();
     let started = Instant::now();
     match process.wait(Some(timeout)) {
         Ok(0) => Ok(()),
