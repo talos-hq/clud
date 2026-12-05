@@ -473,12 +473,13 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
         quiet_ok: false,
     },
     // Lazily downloads, SHA-256-verifies, and runs Talos HQ Computer Use from
-    // the published zackees/manifest.json v1 Catalog.
+    // the published zackees/manifest.json v1 Catalog. An install: no total
+    // deadline (DD-246); its socket timeout fails a stalled download.
     BundledTool {
         rel_path: "computer_use/ensure.py",
         body: include_str!("../assets/tools/computer_use/ensure.py"),
         kill_semantics: KillSemantics::Killable,
-        command_timeout: Duration::from_secs(60 * 5),
+        command_timeout: Duration::MAX,
         progress_timeout: Some(Duration::from_secs(120)),
         quiet_ok: true,
     },

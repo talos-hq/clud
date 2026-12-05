@@ -244,10 +244,8 @@ fn validate_location(value: &str, version: &str, initial: bool) -> Result<(), St
 }
 
 fn download(remote: Remote<'_>, version: &str) -> Result<Vec<u8>, String> {
-    let agent = crate::http_client::AgentBuilder::new()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(30))
-        .build();
+    // No total deadline: only a stall ends a slow download (DD-246).
+    let agent = crate::install_stall::agent(0);
     let mut location = remote.url.to_owned();
     for hop in 0..=4 {
         let response = match agent.get(&location).call() {
@@ -271,11 +269,11 @@ fn download(remote: Remote<'_>, version: &str) -> Result<Vec<u8>, String> {
             return Err(format!("lokr download returned HTTP {}", response.status()));
         }
         let mut bytes = Vec::new();
-        response
-            .into_reader()
+        crate::install_stall::StallReader::new(response.into_reader(), &location)
+            .show_progress("lokr download", Some(remote.size as u64))
             .take(remote.size as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "read pinned lokr download failed")?;
+            .map_err(|error| format!("read pinned lokr download failed: {error}"))?;
         return Ok(bytes);
     }
     Err("too many lokr release redirects".into())

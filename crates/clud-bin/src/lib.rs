@@ -123,6 +123,7 @@ pub mod http_client;
 pub mod images_ingress;
 mod ingress_cache;
 pub mod install;
+pub mod install_stall;
 pub mod job_orphan_reaper;
 pub mod large_file_guard;
 pub mod launch_context;

@@ -123,15 +123,21 @@ driver. `computer_use::launch::prepare`, called from `main.rs`
 (`prepare_computer_use`) for every non-dry-run launch that registers the server
 (`command::computer_use_registered`), now decides from `provision::resolve`:
 
-| Driver | Remote-assistance session | Other launch |
-|---|---|---|
-| ready | nothing | nothing |
-| missing | provision now through `provision::ensure`, bounded by 150 s, before the harness starts | lazy first-start download; `MCP_TIMEOUT=180000` exported unless the user set one |
-| bad `CLUD_CUA_DRIVER`, unsupported host, or the remote install failed | server and directive dropped, loud stderr notice naming `clud computer-use install` | same |
+| Driver | Every launch that registers the server |
+|---|---|
+| ready | nothing |
+| missing | provision now through `provision::ensure`, before the harness starts, printing bytes and rate |
+| bad `CLUD_CUA_DRIVER`, unsupported host, or the install failed or stalled | server and directive dropped, loud stderr notice naming `clud computer-use install` |
 
-The serve path's own download is bounded by the same 150 s and exits non-zero
-with a message on timeout. Nothing here needs sudo: the driver installs under
-`~/.clud`. Rationale: [DD-245](../DESIGN_DECISIONS.md#dd-245-the-cua-driver-is-resolved-before-the-harness-starts-and-a-server-that-cannot-start-is-not-registered).
+The harness's `MCP_TIMEOUT` is a total deadline clud cannot make
+progress-based, so the download never runs inside it: it happens before the
+harness starts. Neither that download nor the serve path's own first-start
+download has a total deadline. Each fails only after
+`CLUD_INSTALL_STALL_SECS` (default 120 s) without a byte
+([DD-246](../DESIGN_DECISIONS.md#dd-246-installs-have-no-total-deadline-only-stall-detection)).
+Nothing here needs sudo: the driver installs under `~/.clud`. Rationale:
+[DD-245](../DESIGN_DECISIONS.md#dd-245-the-cua-driver-is-resolved-before-the-harness-starts-and-a-server-that-cannot-start-is-not-registered),
+amended by DD-246.
 
 The archive is downloaded on first MCP start, when running
 `clud computer-use install`, or when invoking `computer_use/ensure.py`. After

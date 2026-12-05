@@ -17,7 +17,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use kernal_api::hash::Sha256Hasher as Sha256;
 
@@ -88,13 +87,6 @@ pub(super) fn ensure_downloaded_in_background(done_flag: Arc<AtomicBool>) {
 /// temp file alongside, verifies SHA-256, then atomic-renames.
 /// Idempotent: succeeds without downloading if a valid copy
 /// already exists.
-fn download_agent() -> crate::http_client::Agent {
-    crate::http_client::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(30))
-        .timeout_read(Duration::from_secs(60))
-        .build()
-}
-
 fn download_to_cache() -> Result<PathBuf, String> {
     let final_path = default_cache_path();
     if final_path.is_file() && verify_sha256(&final_path).unwrap_or(false) {
@@ -117,7 +109,7 @@ fn download_to_cache() -> Result<PathBuf, String> {
     // Connect and per-read stall timeouts, not an overall deadline: the client's
     // `timeout` also covers the body, so a ~466 MB download on a link slower
     // than ~12 Mbit/s always failed partway (#1917).
-    let response = download_agent()
+    let response = crate::install_stall::agent(5)
         .get(MODEL_URL)
         .call()
         .map_err(|err| format!("HTTP error fetching {MODEL_URL}: {err}"))?;
@@ -125,7 +117,7 @@ fn download_to_cache() -> Result<PathBuf, String> {
         .header("Content-Length")
         .and_then(|s| s.parse().ok());
 
-    let mut reader = response.into_reader();
+    let mut reader = crate::install_stall::StallReader::new(response.into_reader(), MODEL_URL);
     let mut file = File::create(&partial_path)
         .map_err(|err| format!("could not create {partial_path:?}: {err}"))?;
     let mut hasher = Sha256::new();
@@ -207,8 +199,8 @@ mod tests {
         // model on a slow link cannot meet (#1917). Only connect/read stall
         // timeouts belong on this download.
         let source = include_str!("model.rs");
-        let overall = concat!(".timeout", "(Duration");
+        let overall = concat!(".timeout", "(");
         assert!(!source.contains(overall));
-        assert!(source.contains(".timeout_read("));
+        assert!(source.contains("install_stall::agent("));
     }
 }

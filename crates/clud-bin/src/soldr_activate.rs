@@ -41,7 +41,10 @@ use std::time::{Duration, SystemTime};
 
 const SOLDR_SHIMS_TIMEOUT: Duration = Duration::from_secs(15);
 const SOLDR_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
-const SOLDR_INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// `uv tool install` / `pip install` of soldr is an install: clud sets no
+/// total deadline (DD-246). uv (`UV_HTTP_TIMEOUT`) and pip (`--timeout`)
+/// already fail a download whose socket goes quiet, which is the stall check.
+const SOLDR_INSTALL_NO_DEADLINE: Duration = Duration::MAX;
 const SOLDR_LATEST_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
 const MIN_SOLDR_SHIMS_VERSION: VersionTriple = VersionTriple(0, 7, 55);
 
@@ -542,7 +545,7 @@ fn try_install(candidates: &[(&str, &[&str])]) -> Result<String, String> {
         let summary = format!("{} {}", installer, args.join(" "));
         let mut argv = vec![installer.to_string()];
         argv.extend(args.iter().map(|s| s.to_string()));
-        match run_capturing(argv, SOLDR_INSTALL_TIMEOUT) {
+        match run_capturing(argv, SOLDR_INSTALL_NO_DEADLINE) {
             Ok((0, _output)) => return Ok(summary),
             Ok((code, output)) => {
                 last_reason = format!(
@@ -551,10 +554,7 @@ fn try_install(candidates: &[(&str, &[&str])]) -> Result<String, String> {
                 );
             }
             Err(SubprocError::Timeout) => {
-                last_reason = format!(
-                    "`{summary}` timed out after {}s",
-                    SOLDR_INSTALL_TIMEOUT.as_secs()
-                );
+                last_reason = format!("`{summary}` timed out");
             }
             Err(SubprocError::Spawn(err)) => {
                 last_reason = format!("failed to spawn `{summary}`: {err}");

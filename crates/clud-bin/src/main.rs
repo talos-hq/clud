@@ -1650,8 +1650,7 @@ fn prepare_computer_use(args: &mut args::Args, launch_target: backend::ResolvedL
     if args.dry_run || !clud::command::computer_use_registered(args, launch_target) {
         return;
     }
-    let remote = clud::remote_connect::proxy::active();
-    if let Err(reason) = clud::computer_use::launch::prepare(remote) {
+    if let Err(reason) = clud::computer_use::launch::prepare() {
         eprintln!(
             "{}",
             clud::computer_use::launch::unavailable_notice(&reason)

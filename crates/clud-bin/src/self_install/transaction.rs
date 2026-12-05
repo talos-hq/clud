@@ -569,10 +569,8 @@ fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), Strin
             .map_err(|error| format!("candidate asset {}: {error}", path.display()))?;
         return consume_published_reader(&mut source, target, asset);
     }
-    let agent = crate::http_client::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(30))
-        .build();
+    // No total deadline: only a stall ends a slow download (DD-246).
+    let agent = crate::install_stall::agent(0);
     let mut url = asset.url.clone();
     let mut response = None;
     for hop in 0..=4 {
@@ -598,7 +596,8 @@ fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), Strin
         break;
     }
     let response = response.ok_or("too many release redirects")?;
-    let mut reader = response.into_reader();
+    let mut reader = crate::install_stall::StallReader::new(response.into_reader(), &url)
+        .show_progress("clud installer: download", Some(asset.size_bytes));
     consume_published_reader(&mut reader, target, asset)
 }
 

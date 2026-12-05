@@ -36,10 +36,12 @@ pub const CLAUDE_JS_VERSION: &str = "2.1.112";
 /// `npm`, verified to run cleanly on `qemu64` without SSE3/SSE4.2/AVX/AVX2).
 pub const NODE_VERSION: &str = "22.23.5";
 
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const NPM_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// `--version` probes are not installs and keep a fixed cap. The Node.js
+/// download and `npm install` have no total deadline, only stall detection
+/// (DD-246).
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often an `npm install` samples its directories for growth.
+const GROWTH_SAMPLE: Duration = Duration::from_secs(2);
 
 /// Pinned Node.js archive descriptor for the current POSIX host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +155,9 @@ pub fn npm_install_argv(node_bin: &Path, npm_cli: &Path, app_dir: &Path) -> Vec<
         "--no-audit".to_string(),
         "--no-save".to_string(),
         "--loglevel=error".to_string(),
+        // npm's own fetch timeout bounds a whole tarball; clud watches for
+        // stalls instead (DD-246).
+        "--fetch-timeout=0".to_string(),
         format!("{CLAUDE_JS_PACKAGE}@{CLAUDE_JS_VERSION}"),
     ]
 }
@@ -284,15 +289,15 @@ fn write_wrapper(path: &Path, node_bin: &Path, cli_js: &Path) -> Result<(), Stri
 }
 
 fn download_verified_tarball(url: &str, expected_sha256: &str, dest: &Path) -> Result<(), String> {
-    let agent = crate::http_client::AgentBuilder::new()
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_TIMEOUT)
-        .build();
-    let response = agent
+    let response = crate::install_stall::agent(5)
         .get(url)
         .call()
         .map_err(|e| format!("cannot download {url}: {e}"))?;
-    let mut reader = response.into_reader();
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.parse().ok());
+    let mut reader = crate::install_stall::StallReader::new(response.into_reader(), url)
+        .show_progress("Node.js download", total);
     let mut out =
         File::create(dest).map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
     let mut hasher = Sha256Hasher::new();
@@ -414,7 +419,10 @@ fn install_npm_package(
         "npm_config_cache".to_string(),
         cache_dir.to_string_lossy().into_owned(),
     ));
-    let (code, output) = run_captured_bounded(argv, Some(env), NPM_INSTALL_TIMEOUT)?;
+    // npm prints nothing while it downloads, so growth of its cache and the
+    // install tree is the progress signal.
+    let grows = [cache_dir, app_dir];
+    let (code, output) = run_captured_bounded(argv, Some(env), Bound::Stall(&grows))?;
     if code != 0 {
         return Err(format!("npm install exited with {code}: {}", tail(&output)));
     }
@@ -439,7 +447,7 @@ fn verify_executable(binary: &Path) -> Result<(), String> {
 }
 
 fn verify_version_command(argv: Vec<String>) -> Result<(), String> {
-    let (code, output) = run_captured_bounded(argv, None, VERIFY_TIMEOUT)?;
+    let (code, output) = run_captured_bounded(argv, None, Bound::Total(VERIFY_TIMEOUT))?;
     if code != 0 {
         return Err(format!(
             "claude --version exited with {code}: {}",
@@ -475,10 +483,78 @@ fn tail(output: &str) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
 }
 
+/// How a captured child is bounded.
+enum Bound<'a> {
+    /// A probe: a fixed wall-clock cap.
+    Total(Duration),
+    /// An install: fail only when neither output nor growth of these
+    /// directories is seen for the install stall window.
+    Stall(&'a [&'a Path]),
+}
+
+/// Progress tracking for one captured child.
+struct Guard<'a> {
+    bound: Bound<'a>,
+    started: std::time::Instant,
+    watch: crate::install_stall::StallWatch,
+    grown: u64,
+    sampled: std::time::Instant,
+}
+
+impl<'a> Guard<'a> {
+    fn new(bound: Bound<'a>) -> Self {
+        let now = std::time::Instant::now();
+        let window = crate::install_stall::stall_window();
+        Self {
+            bound,
+            started: now,
+            watch: crate::install_stall::StallWatch::new(window, now),
+            grown: 0,
+            sampled: now,
+        }
+    }
+
+    fn output(&mut self) {
+        self.watch.progressed(std::time::Instant::now());
+    }
+
+    /// `Err` once the bound is exceeded.
+    fn check(&mut self) -> Result<(), String> {
+        let now = std::time::Instant::now();
+        match self.bound {
+            Bound::Total(limit) if now.duration_since(self.started) >= limit => {
+                Err(format!("timed out after {}s", limit.as_secs()))
+            }
+            Bound::Total(_) => Ok(()),
+            Bound::Stall(dirs) => {
+                if now.duration_since(self.sampled) >= GROWTH_SAMPLE {
+                    self.sampled = now;
+                    let size = dirs
+                        .iter()
+                        .map(|d| crate::install_stall::tree_bytes(d))
+                        .sum();
+                    if size != self.grown {
+                        self.grown = size;
+                        self.watch.progressed(now);
+                    }
+                }
+                if self.watch.stalled(now) {
+                    Err(crate::install_stall::stall_error(
+                        "npm install",
+                        self.watch.window(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
 fn run_captured_bounded(
     argv: Vec<String>,
     env: Option<Vec<(String, String)>>,
-    limit: Duration,
+    bound: Bound<'_>,
 ) -> Result<(i32, String), String> {
     let process = match env {
         Some(vars) => subprocess::ManagedSubprocess::start(
@@ -497,15 +573,18 @@ fn run_captured_bounded(
     }
     .map_err(|err| format!("failed to start command: {err}"))?;
 
-    let deadline = std::time::Instant::now() + limit;
+    let mut guard = Guard::new(bound);
     let mut buf = Vec::<u8>::new();
     loop {
-        if std::time::Instant::now() >= deadline {
+        if let Err(error) = guard.check() {
             let _ = process.kill();
-            return Err(format!("timed out after {}s", limit.as_secs()));
+            return Err(error);
         }
         match process.read_stdout(Some(Duration::from_millis(100))) {
-            ReadStatus::Line(line) => buf.extend_from_slice(&line),
+            ReadStatus::Line(line) => {
+                guard.output();
+                buf.extend_from_slice(&line);
+            }
             ReadStatus::Timeout => {
                 let _ = process.poll();
             }

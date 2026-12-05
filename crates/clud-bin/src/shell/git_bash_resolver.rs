@@ -174,22 +174,22 @@ pub trait ArchiveFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError>;
 }
 
-/// Default fetcher over [`crate::http_client`]. Times out at 60 s — the bundle is ~9 MB.
+/// Default fetcher over [`crate::http_client`]. The bundle is ~9 MB; there is
+/// no total deadline, only the install stall window (DD-246).
 pub struct HttpFetcher;
 
 impl ArchiveFetcher for HttpFetcher {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        let agent = crate::http_client::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(60))
-            .build();
-        let response = agent.get(url).call().map_err(|error| FetchError::Network {
-            url: url.to_string(),
-            message: error.to_string(),
-        })?;
+        let response = crate::install_stall::agent(5)
+            .get(url)
+            .call()
+            .map_err(|error| FetchError::Network {
+                url: url.to_string(),
+                message: error.to_string(),
+            })?;
         let mut buf = Vec::new();
-        response
-            .into_reader()
+        crate::install_stall::StallReader::new(response.into_reader(), url)
+            .show_progress("Git for Windows download", None)
             .take(64 * 1024 * 1024)
             .read_to_end(&mut buf)
             .map_err(FetchError::Io)?;
