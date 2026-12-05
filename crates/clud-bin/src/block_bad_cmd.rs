@@ -7972,10 +7972,16 @@ mod tests {
         });
         let rm_out = evaluate_antigravity_hook_payload("PreToolUse", &rm_cmd.to_string());
         assert_eq!(rm_out["decision"], "allow", "{rm_out}");
-        assert_eq!(
-            rm_out["overwrite"]["CommandLine"], "safe-rm -rf target/tmp-check",
-            "{rm_out}"
-        );
+        // The safe-rm rewrite applies only to POSIX shells; Antigravity's
+        // `run_command` resolves to PowerShell on Windows, which is left as-is.
+        if crate::platform::host::WINDOWS {
+            assert!(rm_out["overwrite"].is_null(), "{rm_out}");
+        } else {
+            assert_eq!(
+                rm_out["overwrite"]["CommandLine"], "safe-rm -rf target/tmp-check",
+                "{rm_out}"
+            );
+        }
 
         // Hard-denied shell command (`find /`) -> {"decision": "deny", "reason": ...}
         let find_root = json!({

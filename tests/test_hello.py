@@ -690,7 +690,7 @@ def test_grind_is_refused_on_the_codex_harness() -> None:
     result = _run("--dry-run", "--codex", "grind", "https://github.com/zackees/clud/issues")
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "requires the Claude harness" in result.stderr
+    assert "requires the Claude or Antigravity harness" in result.stderr
 
 
 def test_openrouter_grind_dry_run_is_one_credential_free_claude_session() -> None:
@@ -2021,8 +2021,8 @@ def test_do_meta_refuses_harnesses_without_workflow(harness: str) -> None:
     result = _run_do_with_kind("meta", "https://github.com/o/r/issues/1", harness=harness)
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "requires the Claude harness" in result.stderr
-    assert "Workflow" in result.stderr
+    assert "requires the Claude or Antigravity harness" in result.stderr
+    assert "--harness agy" in result.stderr
 
 
 def test_do_refuses_when_it_cannot_tell_whether_an_issue_is_meta() -> None:
