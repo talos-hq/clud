@@ -239,6 +239,11 @@ mod tests {
             command.retain(|arg| {
                 !arg.starts_with("--disallowedTools=") && !arg.starts_with("--agents=")
             });
+            // The subagent board-hook settings, pinned by
+            // `claude_turns_register_the_subagent_board_hooks` (#3123).
+            if let Some(index) = command.iter().position(|arg| arg == "--settings") {
+                command.drain(index..index + 2);
+            }
         } else {
             for prefix in [
                 "hooks.PreToolUse=",
@@ -299,6 +304,43 @@ mod tests {
             .command
             .windows(3)
             .any(|window| window == ["--resume", "claude-uuid", "-p"]));
+    }
+
+    #[test]
+    fn claude_turns_register_the_subagent_board_hooks() {
+        // A daemon turn builds no settings file, so a subagent inside a
+        // `session_start` Claude session got no SubagentStart board id (#3123).
+        for session in [
+            HeadlessSession::Initial {
+                claude_session_id: Some("claude-uuid".to_string()),
+            },
+            HeadlessSession::Resume {
+                provider_session_id: "claude-uuid".to_string(),
+            },
+        ] {
+            let plan = build_turn_plan(
+                &args(&["clud"]),
+                target(Backend::Claude),
+                "claude",
+                &request(session),
+            )
+            .unwrap();
+            let index = plan
+                .command
+                .iter()
+                .position(|arg| arg == "--settings")
+                .expect("--settings present");
+            assert!(index < plan.command.iter().position(|arg| arg == "-p").unwrap());
+            let settings: serde_json::Value =
+                serde_json::from_str(&plan.command[index + 1]).expect("inline JSON settings");
+            for event in ["SubagentStart", "SubagentStop"] {
+                assert_eq!(
+                    settings["hooks"][event][0]["hooks"][0]["command"],
+                    crate::clud_hooks_compile::dispatcher_command(event),
+                    "{event}"
+                );
+            }
+        }
     }
 
     #[test]
