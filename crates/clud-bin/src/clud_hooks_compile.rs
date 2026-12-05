@@ -186,6 +186,27 @@ pub fn worktree_hooks_fragment() -> Value {
     json!({ "hooks": Value::Object(events) })
 }
 
+/// clud's `SubagentStart` / `SubagentStop` lines alone, for a daemon-owned
+/// headless Claude turn (`session_start`). Those turns get no other clud
+/// settings, so without this a subagent inside one never receives its board
+/// id (#3123). Same version gate as [`worktree_hooks_fragment`]: a client too
+/// old for these events ignores the document, and the turn has no other clud
+/// settings to lose.
+#[must_use]
+pub fn subagent_board_hooks_fragment() -> Value {
+    let mut events = serde_json::Map::new();
+    for event in [
+        crate::board_subagent::SUBAGENT_START_EVENT,
+        crate::board_subagent::SUBAGENT_STOP_EVENT,
+    ] {
+        events.insert(
+            event.to_string(),
+            json!([{ "hooks": [{ "type": "command", "command": dispatcher_command(event) }] }]),
+        );
+    }
+    json!({ "hooks": Value::Object(events) })
+}
+
 /// [`GUARDED_TOOLS`] as one matcher; the harness reads it as an anchored
 /// regex over the tool name.
 #[must_use]
