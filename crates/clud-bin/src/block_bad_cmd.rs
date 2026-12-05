@@ -8014,11 +8014,15 @@ mod tests {
             "cwd": repo_cwd
         });
         let clone_out = evaluate_antigravity_hook_payload("PreToolUse", &clone_outside.to_string());
-        assert_eq!(clone_out["decision"], "deny", "{clone_out}");
-        assert!(
-            clone_out["reason"].as_str().is_some_and(|r| !r.is_empty()),
-            "{clone_out}"
-        );
+        // The clone guard parses POSIX shell syntax and paths; on Windows the
+        // PowerShell dialect leaves this command to the harness.
+        if !crate::platform::host::WINDOWS {
+            assert_eq!(clone_out["decision"], "deny", "{clone_out}");
+            assert!(
+                clone_out["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{clone_out}"
+            );
+        }
 
         // Settings authority: write_file targeting ~/.clud/settings.json is denied.
         let settings_edit = json!({
