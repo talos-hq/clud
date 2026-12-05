@@ -65,12 +65,13 @@ clud-secret = "secret" , { OPTION } ;
 clud-sudo = "sudo" , { OPTION } , { COMMAND } ;
 clud-secrets-mcp = "secrets-mcp" , { OPTION } ;
 clud-secrets-daemon = "secrets-daemon" , { OPTION } ;
-clud-computer-use = "computer-use" , { OPTION } , ( clud-computer-use-status | clud-computer-use-install | clud-computer-use-doctor | clud-computer-use-grant | clud-computer-use-mcp ) ;
+clud-computer-use = "computer-use" , { OPTION } , ( clud-computer-use-status | clud-computer-use-install | clud-computer-use-doctor | clud-computer-use-grant | clud-computer-use-mcp | clud-computer-use-mcp-snapshot ) ;
 clud-computer-use-status = "status" , { OPTION } ;
 clud-computer-use-install = "install" , { OPTION } ;
 clud-computer-use-doctor = "doctor" , { OPTION } ;
 clud-computer-use-grant = "grant" , { OPTION } ;
 clud-computer-use-mcp = "mcp" , { OPTION } ;
+clud-computer-use-mcp-snapshot = "mcp-snapshot" , { OPTION } ;
 clud-run = "run" , { OPTION } ;
 clud-models = "models" , { OPTION } , ( clud-models-cheapest ) ;
 clud-models-cheapest = "cheapest" , { OPTION } ;
@@ -556,7 +557,7 @@ clud computer-use [OPTIONS] <COMMAND>
 |---|---|---|---|
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
 
-Subcommands (required): `status`, `install`, `doctor`, `grant`, `mcp`.
+Subcommands (required): `status`, `install`, `doctor`, `grant`, `mcp`, `mcp-snapshot`.
 
 ### `clud computer-use status`
 
@@ -613,6 +614,18 @@ The stdio MCP server Claude Code and Codex start
 
 ```text
 clud computer-use mcp [OPTIONS]
+```
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud computer-use mcp-snapshot` (hidden)
+
+Print the installed driver's MCP answers as the bundled snapshot
+
+```text
+clud computer-use mcp-snapshot [OPTIONS]
 ```
 
 | Flag | Value | Default | Description |
