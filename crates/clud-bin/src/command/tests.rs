@@ -1596,9 +1596,9 @@ fn antigravity_launch_plan_builds_canonical_argv_and_metadata() {
 
 /// The `board_*` tool names the `clud` MCP bridge defines (#3123).
 fn bridge_board_tools() -> Vec<String> {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/clud/mcp_server.py");
-    let src = std::fs::read_to_string(&path).expect("read mcp_server.py");
+    // Embedded at compile time: native test runners execute a prebuilt
+    // bundle with no source tree, so a runtime read fails there.
+    let src = include_str!("../../../../src/clud/mcp_server.py");
     let names: Vec<String> = src
         .lines()
         .filter_map(|line| line.strip_prefix("async def board_"))
