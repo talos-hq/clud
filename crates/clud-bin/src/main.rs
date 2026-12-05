@@ -395,7 +395,6 @@ fn run_payload_rules_seam(cmd: &args::Command) -> i32 {
 
 fn dispatch_fast_path_command(cmd: Option<&args::Command>) -> Option<i32> {
     let code = match cmd? {
-        args::Command::Ab(options) => clud::ab::run(options),
         args::Command::Gate(options) => {
             clud::gate::run(options.lane, &options.repo, options.no_fast_fail)
         }
