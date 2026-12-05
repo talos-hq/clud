@@ -1523,6 +1523,11 @@ pub struct GcBranchesArgs {
     /// `--retire`, delete the ones a merged PR's exact head proves landed.
     #[arg(long = "sweep-remote")]
     pub sweep_remote: bool,
+    /// Archive every `stale` branch (unlanded, untouched for 14 days) at
+    /// `refs/clud/archive/<branch>`, then delete it; with `--sweep-remote`,
+    /// also on `origin`. Restore with `git switch -c <b> refs/clud/archive/<b>`.
+    #[arg(long = "archive-stale")]
+    pub archive_stale: bool,
     /// Do not `git fetch --prune origin` first.
     #[arg(long = "no-fetch")]
     pub no_fetch: bool,

@@ -15,8 +15,8 @@ use std::time::Duration;
 use super::extern_repo::probe_cmd_streams;
 use super::repo_branch::{BranchAction, BranchCheckout};
 use super::repo_branch_probe::{
-    probe_branches_only, remote_branch_decision, retirable, BranchPr, BranchReport, BranchRow,
-    ProbeOptions,
+    probe_branches_only, remote_branch_decision, retirable, stale_rows, BranchPr, BranchReport,
+    BranchRow, ProbeOptions,
 };
 use super::repo_worktree_reclaim::branch_delete_decision;
 
@@ -99,6 +99,16 @@ fn return_to_default(report: &BranchReport, notes: &mut Vec<String>) -> Result<(
 /// Re-probe one branch with the run's PR snapshot (PR state cannot go from
 /// merged back to open; local state is what may have moved).
 fn still_retirable(cwd: &Path, row: &BranchRow, prs: Option<&[BranchPr]>) -> Result<(), String> {
+    still_judged(cwd, row, prs, BranchAction::Retire)
+}
+
+/// Re-probe one branch and require the same tip and `expected` verdict.
+fn still_judged(
+    cwd: &Path,
+    row: &BranchRow,
+    prs: Option<&[BranchPr]>,
+    expected: BranchAction,
+) -> Result<(), String> {
     let lookup = |_: &Path| prs.map(<[BranchPr]>::to_vec);
     let no_setting = |_: &Path| None;
     let opts = ProbeOptions {
@@ -114,7 +124,7 @@ fn still_retirable(cwd: &Path, row: &BranchRow, prs: Option<&[BranchPr]>) -> Res
     if now.tip != row.tip {
         return Err("branch moved".to_string());
     }
-    if now.verdict.action != BranchAction::Retire {
+    if now.verdict.action != expected {
         return Err(format!("now {}", now.verdict.reason));
     }
     Ok(())
@@ -235,6 +245,132 @@ pub(crate) fn retire_branches(
         }
     }
     outcomes
+}
+
+/// The ref a stale branch is archived under before it is deleted.
+pub(crate) fn archive_ref(branch: &str) -> String {
+    format!("refs/clud/archive/{branch}")
+}
+
+/// Pure: may `origin/<name>` be archived and deleted with a stale local
+/// branch? Only when it is exactly the archived tip and no open PR has it as
+/// head or base (deleting a base closes the PRs stacked on it).
+pub(crate) fn stale_remote_decision(
+    name: &str,
+    remote_tip: &str,
+    local_tip: &str,
+    prs: Option<&[BranchPr]>,
+) -> Result<(), String> {
+    let open = |p: &&BranchPr| p.state.eq_ignore_ascii_case("OPEN");
+    if let Some(pr) = prs
+        .into_iter()
+        .flatten()
+        .filter(open)
+        .find(|p| p.head_ref_name == name || p.base_ref_name == name)
+    {
+        return Err(format!("open PR #{} uses it", pr.number));
+    }
+    if remote_tip != local_tip {
+        return Err("tip differs from the archived local tip".to_string());
+    }
+    Ok(())
+}
+
+/// Archive one stale branch at `refs/clud/archive/<name>` and delete it.
+/// The delete runs only after the archive ref reads back as the tip.
+fn archive_one(
+    report: &BranchReport,
+    row: &BranchRow,
+    prs: Option<&[BranchPr]>,
+    sweep_remote: bool,
+) -> RetireOutcome {
+    let root = &report.repo_root;
+    let mut outcome = RetireOutcome {
+        branch: row.name.clone(),
+        retired: false,
+        notes: Vec::new(),
+    };
+    if let Err(reason) = still_judged(root, row, prs, BranchAction::Stale) {
+        outcome.notes.push(format!("kept: {reason}"));
+        return outcome;
+    }
+    let archive = archive_ref(&row.name);
+    if let Err(err) = git(root, &["update-ref", &archive, &row.tip], GIT_QUERY_TIMEOUT) {
+        outcome.notes.push(format!("kept: archive failed: {err}"));
+        return outcome;
+    }
+    if rev(root, &archive).as_deref() != Some(row.tip.as_str()) {
+        outcome
+            .notes
+            .push("kept: archive ref does not hold the tip".to_string());
+        return outcome;
+    }
+    outcome.notes.push(format!("archived at {archive}"));
+    let local_ref = format!("refs/heads/{}", row.name);
+    let deleted = branch_delete_decision(rev(root, &local_ref).as_deref(), &row.tip)
+        .map_err(str::to_string)
+        .and_then(|()| git(root, &["branch", "-D", &row.name], GIT_QUERY_TIMEOUT));
+    match deleted {
+        Ok(_) => {
+            outcome.retired = true;
+            outcome.notes.push("deleted local branch".to_string());
+        }
+        Err(reason) => outcome.notes.push(format!("kept local branch: {reason}")),
+    }
+    if outcome.retired && sweep_remote {
+        if let Some(remote_tip) = &row.remote_tip {
+            outcome
+                .notes
+                .push(archive_remote(root, &row.name, remote_tip, &row.tip, prs));
+        }
+    }
+    outcome
+}
+
+/// Push the archive ref to `origin` and delete the branch there, atomically
+/// so the remote branch never goes without its archive.
+fn archive_remote(
+    root: &Path,
+    name: &str,
+    remote_tip: &str,
+    local_tip: &str,
+    prs: Option<&[BranchPr]>,
+) -> String {
+    if let Err(reason) = stale_remote_decision(name, remote_tip, local_tip, prs) {
+        return format!("kept origin/{name}: {reason}");
+    }
+    let lease = format!("--force-with-lease=refs/heads/{name}:{remote_tip}");
+    let archive = format!("{local_tip}:{}", archive_ref(name));
+    let delete = format!(":refs/heads/{name}");
+    let args = [
+        "push",
+        "--porcelain",
+        "--atomic",
+        &lease,
+        "origin",
+        &archive,
+        &delete,
+    ];
+    let output = match probe_cmd_streams("git", root, &args, GIT_PUSH_TIMEOUT) {
+        Some((_, out, err)) => format!("{out}\n{err}"),
+        None => String::new(),
+    };
+    match push_ref_status(&output, name) {
+        Ok(()) => format!("archived and deleted origin/{name}"),
+        Err(reason) => format!("kept origin/{name}: {reason}"),
+    }
+}
+
+/// Archive and delete every `stale` row of `report`. With `sweep_remote`,
+/// the `origin` copy is archived and deleted too.
+pub(crate) fn archive_stale_branches(
+    report: &BranchReport,
+    prs: Option<&[BranchPr]>,
+    sweep_remote: bool,
+) -> Vec<RetireOutcome> {
+    stale_rows(report)
+        .map(|row| archive_one(report, row, prs, sweep_remote))
+        .collect()
 }
 
 #[cfg(test)]

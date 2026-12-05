@@ -11,8 +11,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::args::GcBranchesArgs;
-use crate::daemon::repo_branch::{BranchAction, BranchCheckout};
-use crate::daemon::repo_branch_exec::{delete_remote_branches, retire_branches, RetireOutcome};
+use crate::daemon::repo_branch::{BranchAction, BranchCheckout, STALE_AFTER_DAYS};
+use crate::daemon::repo_branch_exec::{
+    archive_stale_branches, delete_remote_branches, retire_branches, RetireOutcome,
+};
 use crate::daemon::repo_branch_probe::{
     current_branch, lookup_branch_prs, lookup_branch_prs_for_head, lookup_delete_on_merge,
     probe_branches, probe_branches_only, BranchPr, BranchReport, ProbeOptions,
@@ -27,6 +29,9 @@ const NUDGE_GH_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The exact command a skill or the nudge tells an agent to run.
 pub const RETIRE_COMMAND: &str = "\"$CLUD_EXE\" gc branches --retire";
+
+/// Archive-then-delete for `stale` branches.
+pub const ARCHIVE_COMMAND: &str = "\"$CLUD_EXE\" gc branches --archive-stale";
 
 /// How to turn on GitHub's own head-branch deletion.
 pub const ENABLE_SETTING_COMMAND: &str =
@@ -60,15 +65,25 @@ pub fn run_cli(args: &GcBranchesArgs) -> i32 {
         eprintln!("error: not a git checkout with an origin default branch");
         return 1;
     };
-    let outcomes = if args.retire {
+    let mut outcomes = if args.retire {
         retire(&report, prs.as_deref(), args)
     } else {
         Vec::new()
     };
+    if args.archive_stale {
+        outcomes.extend(archive_stale_branches(
+            &report,
+            prs.as_deref(),
+            args.sweep_remote,
+        ));
+    }
     if args.json {
         println!("{}", report_json(&report, &outcomes));
     } else {
-        print!("{}", render(&report, &outcomes, args.retire));
+        print!(
+            "{}",
+            render(&report, &outcomes, args.retire, args.archive_stale)
+        );
     }
     0
 }
@@ -110,7 +125,12 @@ fn checkout_label(checkout: BranchCheckout) -> &'static str {
 }
 
 /// Pure: the human-readable report.
-pub(crate) fn render(report: &BranchReport, outcomes: &[RetireOutcome], retired: bool) -> String {
+pub(crate) fn render(
+    report: &BranchReport,
+    outcomes: &[RetireOutcome],
+    retired: bool,
+    archived: bool,
+) -> String {
     let mut out = format!(
         "branches of {} (default {}{})\n",
         report.repo_root.display(),
@@ -152,6 +172,7 @@ pub(crate) fn render(report: &BranchReport, outcomes: &[RetireOutcome], retired:
         ));
     }
     out.push_str(&summary(report, retired, remote_ok));
+    out.push_str(&stale_summary(report, archived));
     out
 }
 
@@ -159,8 +180,26 @@ fn action_rank(action: BranchAction) -> u8 {
     match action {
         BranchAction::Retire => 0,
         BranchAction::FollowUp => 1,
-        BranchAction::Keep => 2,
+        BranchAction::Stale => 2,
+        BranchAction::Keep => 3,
     }
+}
+
+/// The `--archive-stale` hint, when stale rows were reported but not archived.
+fn stale_summary(report: &BranchReport, archived: bool) -> String {
+    let stale = report
+        .rows
+        .iter()
+        .filter(|r| r.verdict.action == BranchAction::Stale)
+        .count();
+    if archived || stale == 0 {
+        return String::new();
+    }
+    format!(
+        "{stale} stale branch(es): unlanded work untouched for over {STALE_AFTER_DAYS} days. \
+         Run `{ARCHIVE_COMMAND}` to keep each tip at refs/clud/archive/<branch> and delete the \
+         branch; restore one with `git switch -c <branch> refs/clud/archive/<branch>`.\n"
+    )
 }
 
 fn summary(report: &BranchReport, retired: bool, remote_ok: usize) -> String {
@@ -219,6 +258,8 @@ pub(crate) fn report_json(report: &BranchReport, outcomes: &[RetireOutcome]) -> 
             "remote_tip": row.remote_tip,
             "action": row.verdict.action.as_str(),
             "reason": row.verdict.reason,
+            "age_days": row.age_days,
+            "behind": row.behind,
         })).collect::<Vec<_>>(),
         "origin_only": report.remote_rows.iter().map(|row| json!({
             "name": row.name,
@@ -271,7 +312,7 @@ pub(crate) fn nudge_text(report: &BranchReport) -> Option<String> {
              forgotten.",
             row.name, row.verdict.reason, report.default_branch
         )),
-        BranchAction::Keep => None,
+        BranchAction::Keep | BranchAction::Stale => None,
     }
 }
 

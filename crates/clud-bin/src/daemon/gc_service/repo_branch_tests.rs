@@ -15,6 +15,8 @@ fn landed() -> RepoBranchFacts {
         },
         patch_landed: None,
         commits_ahead: Some(1),
+        last_commit_age_days: Some(1),
+        behind: Some(0),
     }
 }
 
@@ -212,4 +214,104 @@ fn an_unknown_ahead_count_does_not_read_as_empty() {
         ..landed()
     };
     assert_verdict(facts, BranchAction::Keep, "no PR");
+}
+
+/// Unlanded work old enough to be stale, checked out nowhere.
+fn old_unlanded(pr: PrFact) -> RepoBranchFacts {
+    RepoBranchFacts {
+        pr,
+        patch_landed: Some(false),
+        commits_ahead: Some(1),
+        last_commit_age_days: Some(41),
+        behind: Some(38),
+        ..landed()
+    }
+}
+
+#[test]
+fn old_unlanded_work_elsewhere_is_stale() {
+    assert_verdict(
+        old_unlanded(PrFact::NoPr),
+        BranchAction::Stale,
+        "no PR, last commit 41d ago, 38 behind",
+    );
+    assert_verdict(
+        RepoBranchFacts {
+            last_commit_age_days: Some(20),
+            behind: Some(5),
+            ..old_unlanded(PrFact::Closed { number: 3050 })
+        },
+        BranchAction::Stale,
+        "closed PR #3050, last commit 20d ago, 5 behind",
+    );
+}
+
+/// Age at or below the threshold keeps, for both PR shapes.
+#[test]
+fn recent_unlanded_work_is_kept() {
+    for (pr, reason) in [
+        (PrFact::NoPr, "no PR"),
+        (PrFact::Closed { number: 9 }, "closed PR #9"),
+    ] {
+        for age in [0, STALE_AFTER_DAYS] {
+            let facts = RepoBranchFacts {
+                last_commit_age_days: Some(age),
+                ..old_unlanded(pr.clone())
+            };
+            assert_verdict(facts, BranchAction::Keep, reason);
+        }
+    }
+}
+
+/// Current and worktree branches are never stale, however old.
+#[test]
+fn old_unlanded_work_that_is_checked_out_is_kept() {
+    for pr in [PrFact::NoPr, PrFact::Closed { number: 9 }] {
+        let current = RepoBranchFacts {
+            checkout: BranchCheckout::Current,
+            dirty: Some(false),
+            ..old_unlanded(pr.clone())
+        };
+        let reason = repo_branch_verdict(&current);
+        assert_eq!(reason.action, BranchAction::Keep, "{current:?}");
+        let worktree = RepoBranchFacts {
+            checkout: BranchCheckout::Worktree,
+            ..old_unlanded(pr.clone())
+        };
+        assert_verdict(worktree, BranchAction::Keep, "in a worktree");
+    }
+}
+
+/// An unknown age or behind count, or an unavailable PR lookup, is doubt.
+#[test]
+fn unknown_staleness_inputs_keep() {
+    assert_verdict(
+        RepoBranchFacts {
+            last_commit_age_days: None,
+            ..old_unlanded(PrFact::NoPr)
+        },
+        BranchAction::Keep,
+        "no PR",
+    );
+    assert_verdict(
+        RepoBranchFacts {
+            behind: None,
+            ..old_unlanded(PrFact::NoPr)
+        },
+        BranchAction::Keep,
+        "no PR",
+    );
+    assert_verdict(
+        RepoBranchFacts {
+            commits_ahead: None,
+            ..old_unlanded(PrFact::NoPr)
+        },
+        BranchAction::Keep,
+        "no PR",
+    );
+    assert_verdict(
+        old_unlanded(PrFact::Unavailable),
+        BranchAction::Keep,
+        "unverifiable",
+    );
 }

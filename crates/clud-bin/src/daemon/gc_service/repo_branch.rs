@@ -40,7 +40,15 @@ pub(crate) struct RepoBranchFacts {
     pub(crate) patch_landed: Option<bool>,
     /// Commits past the merge-base with the default branch.
     pub(crate) commits_ahead: Option<u64>,
+    /// Whole days since the tip's committer date. The PR lookup carries no
+    /// close date, so a closed PR's age is its last commit's age too.
+    pub(crate) last_commit_age_days: Option<u64>,
+    /// Default-branch commits the branch does not have.
+    pub(crate) behind: Option<u64>,
 }
+
+/// An unlanded branch whose last commit is older than this is `stale`.
+pub(crate) const STALE_AFTER_DAYS: u64 = 14;
 
 /// What to do with the branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +60,10 @@ pub(crate) enum BranchAction {
     /// A merged PR covers only part of the branch: the commits after its
     /// head are unmerged work that needs a new PR.
     FollowUp,
+    /// Unlanded work (no PR or a closed one) untouched for
+    /// [`STALE_AFTER_DAYS`]. Report only: `--retire` never deletes it;
+    /// `--archive-stale` archives it under `refs/clud/archive/` first.
+    Stale,
 }
 
 impl BranchAction {
@@ -60,6 +72,7 @@ impl BranchAction {
             Self::Retire => "retire",
             Self::Keep => "keep",
             Self::FollowUp => "follow-up",
+            Self::Stale => "stale",
         }
     }
 }
@@ -94,6 +107,7 @@ impl RepoBranchVerdict {
 /// | no/closed PR or no `gh`, patch landed       | retire    | `landed by patch match`          |
 /// | no/closed PR or no `gh`, 0 ahead, current   | keep      | `no commits yet`                 |
 /// | no/closed PR or no `gh`, 0 ahead, elsewhere | retire    | `contained in default branch`    |
+/// | no/closed PR, elsewhere, last commit > 14d  | stale     | `no PR, last commit Nd ago, M behind` |
 /// | no PR                                       | keep      | `no PR`                          |
 /// | closed PR #N                                | keep      | `closed PR #N`                   |
 /// | lookup unavailable                          | keep      | `unverifiable`                   |
@@ -145,11 +159,30 @@ fn unlanded(facts: &RepoBranchFacts, patch_landed: bool) -> RepoBranchVerdict {
             RepoBranchVerdict::new(Retire, "contained in default branch")
         };
     }
-    match facts.pr {
-        PrFact::Closed { number } => RepoBranchVerdict::new(Keep, format!("closed PR #{number}")),
-        PrFact::NoPr => RepoBranchVerdict::new(Keep, "no PR"),
-        _ => RepoBranchVerdict::new(Keep, "unverifiable"),
+    let label = match facts.pr {
+        PrFact::Closed { number } => format!("closed PR #{number}"),
+        PrFact::NoPr => "no PR".to_string(),
+        _ => return RepoBranchVerdict::new(Keep, "unverifiable"),
+    };
+    match stale_age(facts) {
+        Some((age, behind)) => RepoBranchVerdict::new(
+            BranchAction::Stale,
+            format!("{label}, last commit {age}d ago, {behind} behind"),
+        ),
+        None => RepoBranchVerdict::new(Keep, label),
     }
+}
+
+/// `(age_days, behind)` when an unlanded branch with commits is stale. Only
+/// a branch checked out nowhere qualifies, and an unknown age, behind count
+/// or ahead count keeps it.
+fn stale_age(facts: &RepoBranchFacts) -> Option<(u64, u64)> {
+    if facts.checkout != BranchCheckout::None || facts.commits_ahead.is_none_or(|n| n == 0) {
+        return None;
+    }
+    let age = facts.last_commit_age_days?;
+    let behind = facts.behind?;
+    (age > STALE_AFTER_DAYS).then_some((age, behind))
 }
 
 #[cfg(test)]
