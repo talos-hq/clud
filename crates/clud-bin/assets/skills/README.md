@@ -60,7 +60,9 @@ every backend's skills dir on launch. `clud-loop` was retired once
   resolved from Docker Desktop's real config (never the assumed C: default)
   and never compacted or deleted automatically.
 - [clud-computer-use/](clud-computer-use/SKILL.md) - Automatically invocable
-  guide to the built-in `mcp__cua__*` computer-use tools: the window/act/verify
+  guide to the built-in `mcp__cua__*` computer-use tools: the per-OS shell
+  commands to use instead for opening URLs/files/apps, clipboard and downloads,
+  the window/act/verify
   loop, recovering a missing driver with `clud computer-use`, macOS TCC,
   Windows sessions, Linux X11 vs Wayland limits, and safety rules. Contract:
   [computer-use.md](../../../../docs/architecture/computer-use.md).
