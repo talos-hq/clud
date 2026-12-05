@@ -593,7 +593,8 @@ local branch:
 |---|---|
 | `retire` | merged via a PR whose head covers the tip, landed by patch match, or holding no commits of its own (not current) |
 | `follow-up` | commits after a merged PR's head: unmerged work that needs a new PR, never deleted |
-| `keep` | open PR, no PR, closed PR, uncommitted changes on the current branch, a linked worktree, or doubt |
+| `stale` | unlanded work (no PR or a closed PR, commits ahead) checked out nowhere whose last commit is over 14 days old; the reason names the age and how far it is behind (`no PR, last commit 41d ago, 38 behind`). Report only |
+| `keep` | open PR, recent no-PR or closed-PR work, uncommitted changes on the current branch, a linked worktree, or doubt (an unknown age or behind count keeps) |
 
 - `--retire` switches a landed current branch back to the default branch,
   fast-forwards it (`--ff-only`), and deletes each landed branch only after
@@ -601,6 +602,16 @@ local branch:
   under `--force-with-lease`, only when its tip is the merged PR's exact head
   or the verified local tip and no open PR has it as head or base.
   `--keep-remote` keeps every `origin` copy.
+- `--archive-stale` re-probes each `stale` branch at the same tip, writes
+  `refs/clud/archive/<branch>` at that tip, reads it back, and only then
+  deletes the branch; `--retire` never touches a stale branch. With
+  `--sweep-remote` it also pushes the archive ref to `origin` and deletes
+  the `origin` branch in one `--atomic` leased push, only when the remote
+  tip equals the archived tip and no open PR has it as head or base.
+  Restore with `git switch -c <branch> refs/clud/archive/<branch>`. The age
+  is the tip's committer date: the PR lookup carries no close date. Pinned
+  worktrees are not marked stale (yet).
+- `--json` rows carry `age_days` and `behind` (null when not probed).
 - `--sweep-remote` also judges `origin` branches with no local twin, and
   with `--retire` deletes those whose tip is a merged PR's exact head.
 - The report warns when GitHub's `delete_branch_on_merge` is off and prints

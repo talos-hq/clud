@@ -1580,6 +1580,7 @@ clud gc branches [OPTIONS]
 | `--retire` | switch |  | Switch off a landed current branch, fast-forward the default branch, and delete every landed local branch (and its `origin` copy) |
 | `--keep-remote` | switch |  | With `--retire`, leave the `origin` copies alone. |
 | `--sweep-remote` | switch |  | Also judge `origin` branches that have no local branch; with `--retire`, delete the ones a merged PR's exact head proves landed. |
+| `--archive-stale` | switch |  | Archive every `stale` branch (unlanded, untouched for 14 days) at `refs/clud/archive/<branch>`, then delete it; with `--sweep-remote`, also on `origin`. Restore with `git switch -c <b> refs/clud/archive/<b>` |
 | `--no-fetch` | switch |  | Do not `git fetch --prune origin` first. |
 | `--json` | switch |  | Emit JSON instead of the table. |
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |

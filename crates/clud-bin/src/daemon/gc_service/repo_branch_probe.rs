@@ -65,6 +65,10 @@ pub(crate) struct BranchRow {
     pub(crate) checkout: BranchCheckout,
     /// `refs/remotes/origin/<name>` as of the last fetch.
     pub(crate) remote_tip: Option<String>,
+    /// Days since the tip's commit; probed only for unlanded branches.
+    pub(crate) age_days: Option<u64>,
+    /// Default-branch commits missing from the branch; same scope.
+    pub(crate) behind: Option<u64>,
     pub(crate) verdict: RepoBranchVerdict,
 }
 
@@ -267,6 +271,8 @@ impl Judge<'_> {
             pr: PrFact::Unavailable,
             patch_landed: None,
             commits_ahead: None,
+            last_commit_age_days: None,
+            behind: None,
         };
         if checkout == BranchCheckout::Worktree {
             return facts;
@@ -300,10 +306,36 @@ impl Judge<'_> {
             facts.pr,
             PrFact::NoPr | PrFact::Unavailable | PrFact::Closed { .. }
         ) {
-            facts.commits_ahead = ahead_of_default(root, tip).map(|(_, _, n)| n);
+            if let Some((upstream, _, ahead)) = ahead_of_default(root, tip) {
+                facts.commits_ahead = Some(ahead);
+                if ahead > 0 {
+                    facts.behind = behind_count(root, tip, &upstream);
+                    facts.last_commit_age_days = commit_age_days(root, tip);
+                }
+            }
         }
         facts
     }
+}
+
+/// Commits on `upstream` that `tip` does not have.
+fn behind_count(root: &Path, tip: &str, upstream: &str) -> Option<u64> {
+    let out = git(
+        root,
+        &["rev-list", "--count", &format!("{tip}..{upstream}")],
+    )?;
+    out.trim().parse().ok()
+}
+
+/// Whole days since `tip`'s committer date (0 when it is in the future).
+fn commit_age_days(root: &Path, tip: &str) -> Option<u64> {
+    let out = git(root, &["log", "-1", "--format=%ct", tip])?;
+    let committed: u64 = out.trim().parse().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now.saturating_sub(committed) / 86_400)
 }
 
 /// Judge every local branch of the checkout at `cwd` (and, with
@@ -364,6 +396,8 @@ pub(crate) fn probe_branches_only(
             tip: tip.clone(),
             checkout,
             remote_tip: remotes.get(name).cloned(),
+            age_days: facts.last_commit_age_days,
+            behind: facts.behind,
             verdict: repo_branch_verdict(&facts),
         });
     }
@@ -446,6 +480,14 @@ pub(crate) fn remote_branch_decision(
         return Ok("same tip as the retired local branch".to_string());
     }
     Err("no merged PR with this exact head".to_string())
+}
+
+/// The branches `--archive-stale` would archive and delete.
+pub(crate) fn stale_rows(report: &BranchReport) -> impl Iterator<Item = &BranchRow> {
+    report
+        .rows
+        .iter()
+        .filter(|row| row.verdict.action == BranchAction::Stale)
 }
 
 /// The branches a report would retire.

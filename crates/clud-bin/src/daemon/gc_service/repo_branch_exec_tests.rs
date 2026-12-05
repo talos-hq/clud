@@ -235,3 +235,99 @@ fn push_status_reads_porcelain_lines() {
     );
     assert_eq!(push_ref_status(out, "c"), Err("no push status".to_string()));
 }
+
+/// Commit `feat-c`'s tree as a 2020 commit on `feat-old` (a hand-written
+/// commit object, so no environment override is needed) and push it.
+fn add_old_branch(fx: &Fixture) -> String {
+    let tree = run_git(&fx.repo, &["rev-parse", "feat-c^{tree}"]);
+    let parent = run_git(&fx.repo, &["rev-parse", "feat-c^"]);
+    let body = format!(
+        "tree {}\nparent {}\nauthor t <t@example.com> 1577836800 +0000\n\
+         committer t <t@example.com> 1577836800 +0000\n\nold work\n",
+        tree.trim(),
+        parent.trim()
+    );
+    let file = fx.repo.join("..").join("old-commit.txt");
+    std::fs::write(&file, body).unwrap();
+    let tip = run_git(
+        &fx.repo,
+        &["hash-object", "-w", "-t", "commit", file.to_str().unwrap()],
+    )
+    .trim()
+    .to_string();
+    run_git(&fx.repo, &["branch", "feat-old", &tip]);
+    run_git(&fx.repo, &["push", "-q", "origin", "feat-old"]);
+    run_git(&fx.repo, &["fetch", "-q", "origin"]);
+    tip
+}
+
+#[test]
+fn stale_branches_are_archived_then_deleted_and_restorable() {
+    let fx = fixture();
+    let old_tip = add_old_branch(&fx);
+    let report = report(&fx);
+    let old = verdict(&report, "feat-old");
+    assert_eq!(old.verdict.action, BranchAction::Stale, "{old:?}");
+    assert!(
+        old.verdict.reason.starts_with("no PR, last commit "),
+        "{}",
+        old.verdict.reason
+    );
+    assert!(old.verdict.reason.ends_with(", 3 behind"), "{old:?}");
+    assert_eq!(old.behind, Some(3));
+    // Fresh unlanded work is not stale.
+    assert_eq!(
+        verdict(&report, "feat-c").verdict.action,
+        BranchAction::Keep
+    );
+
+    // Plain --retire never touches a stale branch.
+    let retired = retire_branches(&report, Some(&prs(&fx)), true);
+    assert!(
+        retired.iter().all(|o| o.branch != "feat-old"),
+        "{retired:?}"
+    );
+    assert!(rev(&fx.repo, "refs/heads/feat-old").is_some());
+
+    let outcomes = archive_stale_branches(&report, Some(&prs(&fx)), true);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(outcomes[0].retired, "{outcomes:?}");
+    assert_eq!(
+        rev(&fx.repo, "refs/clud/archive/feat-old").as_deref(),
+        Some(old_tip.as_str())
+    );
+    assert_eq!(rev(&fx.repo, "refs/heads/feat-old"), None);
+    assert_eq!(
+        rev(&fx.origin, "refs/clud/archive/feat-old").as_deref(),
+        Some(old_tip.as_str()),
+        "{outcomes:?}"
+    );
+    assert_eq!(rev(&fx.origin, "refs/heads/feat-old"), None, "{outcomes:?}");
+    assert!(
+        rev(&fx.repo, "refs/heads/feat-c").is_some(),
+        "live work stays"
+    );
+
+    run_git(
+        &fx.repo,
+        &["switch", "-c", "feat-old", "refs/clud/archive/feat-old"],
+    );
+    assert_eq!(
+        rev(&fx.repo, "refs/heads/feat-old").as_deref(),
+        Some(old_tip.as_str())
+    );
+}
+
+#[test]
+fn a_stale_remote_is_kept_when_an_open_pr_uses_it_or_its_tip_moved() {
+    let pr = BranchPr {
+        number: 7,
+        state: "OPEN".into(),
+        head_ref_name: "child".into(),
+        head_ref_oid: "x".into(),
+        base_ref_name: "old".into(),
+    };
+    assert!(stale_remote_decision("old", "t", "t", Some(&[pr])).is_err());
+    assert!(stale_remote_decision("old", "t", "u", None).is_err());
+    assert_eq!(stale_remote_decision("old", "t", "t", None), Ok(()));
+}
