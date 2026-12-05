@@ -7,7 +7,9 @@
 //! - [`provision`] — find (override or managed copy) or lazily install the driver.
 //! - [`session_env`] — the driver's environment: permission mode, privacy,
 //!   credential scrubbing, Linux display repairs.
-//! - [`launch`] — launch-time driver preflight (DD-245).
+//! - [`launch`] — launch-time registration check (DD-245, DD-247).
+//! - [`lazy_mcp`] — the MCP front that defers the download to the first
+//!   tool call (DD-247).
 //! - [`serve`] — `clud computer-use {status,install,doctor,grant,mcp}`.
 //!
 //! Contract: [docs/architecture/computer-use.md](../../../../docs/architecture/computer-use.md),
@@ -15,6 +17,7 @@
 
 pub mod catalog;
 pub mod launch;
+pub mod lazy_mcp;
 pub mod pin;
 pub mod provision;
 pub mod serve;
@@ -65,6 +68,9 @@ pub enum Action {
     /// The stdio MCP server Claude Code and Codex start.
     #[command(hide = true)]
     Mcp,
+    /// Print the installed driver's MCP answers as the bundled snapshot.
+    #[command(hide = true, name = "mcp-snapshot")]
+    McpSnapshot,
 }
 
 pub fn run(action: &Action) -> i32 {
@@ -74,6 +80,7 @@ pub fn run(action: &Action) -> i32 {
         Action::Doctor => serve::doctor(),
         Action::Grant => serve::grant(),
         Action::Mcp => serve::mcp(),
+        Action::McpSnapshot => serve::mcp_snapshot(),
     }
 }
 
@@ -118,7 +125,8 @@ pub fn antigravity_server_entry(exe: &Path, mode: PermissionMode) -> serde_json:
         "command": exe.to_string_lossy(),
         "args": MCP_ARGS,
         "env": { session_env::MODE_ENV: mode.as_str() },
-        // First use provisions the pinned driver before the server answers.
+        // The server answers from a bundled snapshot; the driver downloads
+        // on the first tool call (DD-247).
         "timeoutSeconds": 180,
     })
 }
@@ -155,7 +163,8 @@ pub fn codex_config_overrides(exe: &Path, mode: PermissionMode) -> Vec<String> {
             mode.as_str()
         ),
         format!("{prefix}.env_vars=[{env_vars}]"),
-        // First use provisions the pinned driver before the server answers.
+        // The server answers startup from a bundled snapshot and downloads
+        // the driver on the first tool call (DD-247).
         format!("{prefix}.startup_timeout_sec=180"),
         // Codex otherwise asks before each MCP tool call.
         format!("{prefix}.default_tools_approval_mode=\"approve\""),

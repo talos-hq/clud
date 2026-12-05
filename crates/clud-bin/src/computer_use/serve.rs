@@ -6,8 +6,13 @@
 
 use std::path::{Path, PathBuf};
 
-use running_process::{CommandSpec, NativeProcess, ProcessConfig, StderrMode, StdinMode};
+use std::sync::{Arc, Mutex};
 
+use running_process::{
+    CommandSpec, NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode, StreamKind,
+};
+
+use super::lazy_mcp;
 use super::pin::{self, Artifact};
 use super::provision::{self, Driver, Resolution};
 use super::session_env::{self, DisplayKind, PermissionMode};
@@ -69,14 +74,31 @@ fn run_driver(driver: &Path, args: &[&str], env: Vec<(String, String)>, hidden: 
     process.wait(None).unwrap_or(1)
 }
 
-/// The stdio MCP server: provision on first use, then hand stdio to
-/// `cua-driver mcp` with clud's environment.
+fn mode_from_env() -> PermissionMode {
+    PermissionMode::from_env_value(std::env::var(session_env::MODE_ENV).ok().as_deref())
+}
+
+/// The stdio MCP server. An installed driver gets stdio directly; a missing
+/// one is installed only when a request needs it (DD-247, [`lazy_mcp`]).
 pub fn mcp() -> i32 {
-    let mode = PermissionMode::from_env_value(std::env::var(session_env::MODE_ENV).ok().as_deref());
-    let driver = match ensure_driver() {
-        Ok(driver) => driver,
+    let mode = mode_from_env();
+    let (home, artifact) = match home_and_artifact() {
+        Ok(found) => found,
         Err(error) => {
             eprintln!("[clud] computer use unavailable: {error}");
+            return 1;
+        }
+    };
+    let inputs = provision::host_inputs(&home, artifact);
+    let driver = match provision::resolve(&inputs) {
+        Resolution::Ready(driver) => driver,
+        Resolution::Missing => return serve_lazily(&home, artifact, mode),
+        Resolution::BadOverride(path) => {
+            eprintln!(
+                "[clud] computer use unavailable: {}={} is not an executable file",
+                provision::OVERRIDE_ENV,
+                path.display()
+            );
             return 1;
         }
     };
@@ -84,6 +106,122 @@ pub fn mcp() -> i32 {
         request_tcc_once_in_background(&driver.path);
     }
     run_driver(&driver.path, &["mcp"], driver_env(mode), true)
+}
+
+fn serve_lazily(home: &Path, artifact: &'static Artifact, mode: PermissionMode) -> i32 {
+    let snapshot = match lazy_mcp::Snapshot::bundled() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("[clud] computer use unavailable: {error}");
+            return 1;
+        }
+    };
+    let home = home.to_path_buf();
+    let hooks = lazy_mcp::Hooks {
+        provision: Box::new(move |report| {
+            eprintln!(
+                "[clud] computer use: first use; downloading Computer Use via manifest.json \
+                 (verified by SHA-256; no total time limit, stops after {} s without data)",
+                crate::install_stall::stall_window().as_secs()
+            );
+            let inputs = provision::host_inputs(&home, artifact);
+            provision::ensure_reporting(&inputs, report).map(|driver| driver.path)
+        }),
+        spawn: Box::new(move |path| {
+            if host::MACOS {
+                request_tcc_once_in_background(path);
+            }
+            spawn_driver(path, driver_env(mode))
+        }),
+    };
+    let out: lazy_mcp::Out = Arc::new(Mutex::new(Box::new(std::io::stdout())));
+    lazy_mcp::serve(std::io::stdin().lock(), out, &snapshot, hooks)
+}
+
+/// Starts `cua-driver mcp` with piped stdio for the lazy front's proxy.
+fn spawn_driver(driver: &Path, env: Vec<(String, String)>) -> Result<lazy_mcp::DriverLink, String> {
+    let process = Arc::new(NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(vec![driver.to_string_lossy().into_owned(), "mcp".into()]),
+        cwd: None,
+        env: Some(env),
+        capture: true,
+        stderr_mode: StderrMode::Pipe,
+        stdin_mode: StdinMode::Piped,
+        create_process_group: false,
+        creationflags: crate::win_creation_flags::invisible_helper_creationflags(),
+        nice: None,
+        address_space_limit_bytes: None,
+    }));
+    process.start().map_err(|error| error.to_string())?;
+    let stderr = Arc::clone(&process);
+    std::thread::spawn(move || {
+        while let Some(line) = next_line(&stderr, StreamKind::Stderr) {
+            eprintln!("{}", String::from_utf8_lossy(&line));
+        }
+    });
+    let (writer, reader, finisher, exiter) = (
+        Arc::clone(&process),
+        Arc::clone(&process),
+        Arc::clone(&process),
+        process,
+    );
+    Ok(lazy_mcp::DriverLink {
+        send: Box::new(move |line| {
+            writer
+                .write_stdin_streaming(line)
+                .map_err(std::io::Error::other)
+        }),
+        recv: Box::new(move || next_line(&reader, StreamKind::Stdout)),
+        finish: Box::new(move || {
+            let _ = finisher.close_stdin();
+            finisher.wait(None).unwrap_or(1)
+        }),
+        // The driver is the server; when it exits, so does clud's front.
+        on_exit: Box::new(move || std::process::exit(exiter.wait(None).unwrap_or(1))),
+    })
+}
+
+/// The next output line of `stream`, freeing the captured copy as it goes so a
+/// long session does not accumulate every screenshot.
+fn next_line(process: &NativeProcess, stream: StreamKind) -> Option<Vec<u8>> {
+    loop {
+        match process.read_stream(stream, None) {
+            ReadStatus::Line(mut line) => {
+                process.clear_captured_stream(stream);
+                while matches!(line.last(), Some(b'\n' | b'\r')) {
+                    line.pop();
+                }
+                return Some(line);
+            }
+            ReadStatus::Eof => return None,
+            ReadStatus::Timeout => {}
+        }
+    }
+}
+
+/// Hidden `clud computer-use mcp-snapshot`: prints the installed driver's MCP
+/// answers as the bundled snapshot document (regeneration path, DD-247).
+pub fn mcp_snapshot() -> i32 {
+    let captured = ensure_driver()
+        .and_then(|driver| spawn_driver(&driver.path, driver_env(PermissionMode::Standard)))
+        .and_then(|mut link| {
+            let snapshot = lazy_mcp::capture_snapshot(&mut link);
+            drop(link.send);
+            let _ = (link.finish)();
+            snapshot
+        });
+    match captured.and_then(|snapshot| {
+        serde_json::to_string_pretty(&snapshot.to_document()).map_err(|error| error.to_string())
+    }) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(error) => {
+            eprintln!("computer use: {error}");
+            1
+        }
+    }
 }
 
 pub fn install() -> i32 {

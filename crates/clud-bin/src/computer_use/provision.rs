@@ -176,6 +176,15 @@ pub fn resolve(inputs: &Inputs<'_>) -> Resolution {
 /// Resolves the driver, lazily installing from the published `manifest.json`
 /// catalog (or the baseline pin if offline) when missing.
 pub fn ensure(inputs: &Inputs<'_>) -> Result<Driver, String> {
+    ensure_reporting(inputs, None)
+}
+
+/// [`ensure`], also handing each download progress line to `report` (the
+/// lazy MCP front turns them into MCP progress notifications).
+pub fn ensure_reporting(
+    inputs: &Inputs<'_>,
+    report: Option<crate::install_stall::Sink>,
+) -> Result<Driver, String> {
     match resolve(inputs) {
         Resolution::Ready(driver) => Ok(driver),
         Resolution::BadOverride(path) => Err(format!(
@@ -184,7 +193,9 @@ pub fn ensure(inputs: &Inputs<'_>) -> Result<Driver, String> {
         )),
         Resolution::Missing => {
             let resolved = resolve_catalog_or_baseline(inputs.artifact);
-            let path = install_resolved(inputs.home, &resolved, download_resolved)?;
+            let path = install_resolved(inputs.home, &resolved, |artifact| {
+                download_reporting(artifact, report)
+            })?;
             Ok(Driver {
                 path,
                 source: Source::Managed,
@@ -436,6 +447,13 @@ pub fn validate_location(value: &str, initial: bool) -> Result<(), String> {
 }
 
 fn download_resolved(artifact: &ResolvedArtifact) -> Result<Vec<u8>, String> {
+    download_reporting(artifact, None)
+}
+
+fn download_reporting(
+    artifact: &ResolvedArtifact,
+    mut report: Option<crate::install_stall::Sink>,
+) -> Result<Vec<u8>, String> {
     // No total deadline: only a stall ends a slow download (DD-246).
     let agent = crate::install_stall::agent(0);
     let mut location = artifact.url.clone();
@@ -460,8 +478,20 @@ fn download_resolved(artifact: &ResolvedArtifact) -> Result<Vec<u8>, String> {
             ));
         }
         let mut bytes = Vec::new();
-        crate::install_stall::StallReader::new(response.into_reader(), &location)
-            .show_progress("computer use: cua-driver download", Some(artifact.size))
+        let label = "computer use: cua-driver download";
+        let reader = crate::install_stall::StallReader::new(response.into_reader(), &location);
+        let reader = match report.take() {
+            Some(mut sink) => reader.report_to(
+                label,
+                Some(artifact.size),
+                Box::new(move |line| {
+                    eprintln!("[clud] {line}");
+                    sink(line);
+                }),
+            ),
+            None => reader.show_progress(label, Some(artifact.size)),
+        };
+        reader
             .take(artifact.size + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("read cua-driver download: {error}"))?;

@@ -40,8 +40,9 @@ installation, integrity checks and resolution; see the credential prompt topic.
 
 `computer_use/` is built-in computer use: the pinned cua-driver
 (`pin.rs`), its verified first-use install or reuse (`provision.rs`), the
-driver's environment policy (`session_env.rs`) and `clud computer-use`
-(`serve.rs`); `command/builder.rs` registers it as the `cua` MCP server. See
+driver's environment policy (`session_env.rs`), the snapshot MCP front that
+defers the download to the first tool call (`lazy_mcp.rs`, DD-247) and
+`clud computer-use` (`serve.rs`); `command/builder.rs` registers it as the `cua` MCP server. See
 [computer-use.md](../../../docs/architecture/computer-use.md).
 
 `secret_redaction/` owns session-only reversible request tokenization, stream

@@ -9181,6 +9181,8 @@ no PTY and needs requests, not a shell. Both share the 60-second keepalive and
 
 ## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
 
+**Superseded in part by [DD-247](#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front):** no launch downloads the driver any more; only the rule that a server that can never start is not registered remains.
+
 **Amended by [DD-246](#dd-246-installs-have-no-total-deadline-only-stall-detection):** the 150 s bound and the lazy local path with `MCP_TIMEOUT=180000` are gone; every launch provisions a missing driver first, with stall detection only.
 
 **Context.** DD-233 provisions the cua driver lazily on the `cua` MCP server's
@@ -9209,6 +9211,8 @@ starts plus a directive announcing it is the exact half-state that misled the
 agent. A clear notice and no directive is honest.
 
 ## DD-246: installs have no total deadline; only stall detection
+
+**Amended by [DD-247](#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front):** the cua driver is no longer provisioned before the harness starts; it downloads on the first tool call.
 
 **Context.** Some clients install over very slow links. Several install paths
 capped the whole operation with a wall-clock deadline: the cua driver (150 s,
@@ -9250,4 +9254,36 @@ small; if it cannot arrive in seconds, the link is down.
 **Why not just raise the deadlines?** Any total cap picks a speed below which
 an install can never succeed, and that is exactly the client this protects. A
 stall window bounds the only failure worth bounding: a dead connection.
+
+## DD-247: the cua driver downloads on the first tool call, behind a snapshot MCP front
+
+**Supersedes** the pre-launch install of [DD-245](#dd-245-the-cua-driver-is-resolved-before-the-harness-starts-and-a-server-that-cannot-start-is-not-registered)
+and [DD-246](#dd-246-installs-have-no-total-deadline-only-stall-detection)
+(DD-246's stall-only rule stands).
+
+**Context.** DD-245/DD-246 downloaded the 16-26 MB driver before the harness
+started on every launch that registered the `cua` server, because the server
+used to download inside Claude Code's `MCP_TIMEOUT` startup window. Most
+sessions never touch the desktop, yet every first launch paid the download.
+
+**Decision.** When the driver is missing, `clud computer-use mcp` answers
+`initialize`, `ping`, `tools/list` and `resources/list` from a bundled snapshot
+of the pinned driver's answers (`assets/computer-use/mcp-snapshot.json`). The
+first request needing the driver installs it (stall detection only, MCP
+progress notifications when the client sent a `progressToken`), starts it,
+replays `initialize`, forwards the request, announces `tools/list_changed` and
+proxies from then on. A failed install is a tool error and the next call
+retries. An installed driver still gets stdio directly. No background download
+starts at server start: nothing is fetched unless computer use is used.
+`launch::prepare` keeps only DD-245's rule that a server that can never start
+is not registered.
+
+**Why a snapshot and not a minimal tool list?** The agent must see the real
+tool names and schemas from the first turn (Claude Code defers them behind tool
+search). The snapshot is pinned to `pin::VERSION` by a test, and regenerated
+with the hidden `clud computer-use mcp-snapshot`.
+
+**Why not a background download at server start?** It would still fetch
+16-26 MB for sessions that never use the desktop, which is the cost this
+removes.
 
