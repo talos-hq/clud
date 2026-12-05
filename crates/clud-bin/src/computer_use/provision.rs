@@ -436,11 +436,8 @@ pub fn validate_location(value: &str, initial: bool) -> Result<(), String> {
 }
 
 fn download_resolved(artifact: &ResolvedArtifact) -> Result<Vec<u8>, String> {
-    let agent = crate::http_client::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(60))
-        .build();
+    // No total deadline: only a stall ends a slow download (DD-246).
+    let agent = crate::install_stall::agent(0);
     let mut location = artifact.url.clone();
     validate_location_for_version(&location, &artifact.version, true)?;
     for _ in 0..5 {
@@ -463,8 +460,8 @@ fn download_resolved(artifact: &ResolvedArtifact) -> Result<Vec<u8>, String> {
             ));
         }
         let mut bytes = Vec::new();
-        response
-            .into_reader()
+        crate::install_stall::StallReader::new(response.into_reader(), &location)
+            .show_progress("computer use: cua-driver download", Some(artifact.size))
             .take(artifact.size + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("read cua-driver download: {error}"))?;

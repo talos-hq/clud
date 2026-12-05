@@ -1,7 +1,7 @@
 //! Discovery and explicitly requested bootstrap for Google's native CLI.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use kernal_api::hash::Sha256Hasher;
 use kernal_api::platform::fs::TemporaryDirectory;
@@ -34,21 +34,28 @@ pub(crate) fn locate() -> Option<PathBuf> {
     })
 }
 
+/// Google's installer script is small; refuse anything absurd.
+const MAX_INSTALLER_BYTES: u64 = 10 * 1024 * 1024;
+
 pub(crate) fn install() -> Result<PathBuf, String> {
     let platform = InstallPlatform::current();
     let (url, expected_digest) = match platform {
         InstallPlatform::Windows => WINDOWS_INSTALLER,
         _ => UNIX_INSTALLER,
     };
-    let source = crate::http_client::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(30))
-        .build()
+    // An install download: no total deadline, only a stall (DD-246).
+    let response = crate::install_stall::agent(0)
         .get(url)
         .call()
-        .map_err(|error| format!("could not fetch Google's installer: {error}"))?
-        .into_string()
+        .map_err(|error| format!("could not fetch Google's installer: {error}"))?;
+    let mut source = String::new();
+    crate::install_stall::StallReader::new(response.into_reader(), url)
+        .take(MAX_INSTALLER_BYTES + 1)
+        .read_to_string(&mut source)
         .map_err(|error| format!("could not read Google's installer: {error}"))?;
+    if source.len() as u64 > MAX_INSTALLER_BYTES {
+        return Err("Google's installer exceeds the size limit".into());
+    }
     require_digest(source.as_bytes(), expected_digest)?;
     let home = crate::home::user_home().ok_or("cannot find the user home directory")?;
     let temp = TemporaryDirectory::new().map_err(|error| error.to_string())?;

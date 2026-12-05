@@ -360,6 +360,11 @@ CLI surface and backend resolution:
   `docs/architecture/provider-selection.md`.
 - `harness_picker.rs` - installed Claude/Codex/DeepSeek discovery plus the
   three-second bare-launch selector and its pure choice/countdown model.
+- `install_stall.rs` - the one helper for install downloads and subprocess
+  installs: no total deadline, only a stall window (`CLUD_INSTALL_STALL_SECS`,
+  default 120 s), plus bytes/rate progress (`agent`, `StallReader`,
+  `StallWatch`, `tree_bytes`). Use it for any new download or install
+  ([DD-246](../../../docs/DESIGN_DECISIONS.md#dd-246-installs-have-no-total-deadline-only-stall-detection)).
 - `home.rs` - the only resolver of the user's home directory
   (`user_home`; Windows `USERPROFILE` > `HOME` > OS, else `HOME` > OS).
   Library `home_dir` calls and raw `USERPROFILE` reads are banned elsewhere

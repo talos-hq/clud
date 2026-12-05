@@ -614,16 +614,16 @@ fn trusted_codex_update() -> Result<(), String> {
     }
     let home = std::env::var_os("HOME").ok_or("HOME is required")?;
     let home = std::fs::canonicalize(home).map_err(|e| format!("cannot resolve HOME: {e}"))?;
-    let response = crate::http_client::get(CODEX_TRUSTED_INSTALLER_URL)
-        .timeout(Duration::from_secs(30))
+    // An install download: no total deadline, only a stall (DD-246).
+    let response = crate::install_stall::agent(5)
+        .get(CODEX_TRUSTED_INSTALLER_URL)
         .call()
         .map_err(|e| format!("cannot fetch Codex installer: {e}"))?;
     if response.get_url() != CODEX_TRUSTED_INSTALLER_URL {
         return Err("Codex installer redirected away from the audited origin".to_string());
     }
     let mut script = Vec::new();
-    response
-        .into_reader()
+    crate::install_stall::StallReader::new(response.into_reader(), CODEX_TRUSTED_INSTALLER_URL)
         .take(128 * 1024 + 1)
         .read_to_end(&mut script)
         .map_err(|e| format!("cannot read Codex installer: {e}"))?;

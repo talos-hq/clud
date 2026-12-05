@@ -9181,6 +9181,8 @@ no PTY and needs requests, not a shell. Both share the 60-second keepalive and
 
 ## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
 
+**Amended by [DD-246](#dd-246-installs-have-no-total-deadline-only-stall-detection):** the 150 s bound and the lazy local path with `MCP_TIMEOUT=180000` are gone; every launch provisions a missing driver first, with stall detection only.
+
 **Context.** DD-233 provisions the cua driver lazily on the `cua` MCP server's
 first start. Claude Code waits `MCP_TIMEOUT` (30 s by default) for a stdio
 server. In a remote-assistance session on a fresh machine the download took
@@ -9205,4 +9207,47 @@ user's machine easily.
 **Why drop the registration on failure?** A registered server that never
 starts plus a directive announcing it is the exact half-state that misled the
 agent. A clear notice and no directive is honest.
+
+## DD-246: installs have no total deadline; only stall detection
+
+**Context.** Some clients install over very slow links. Several install paths
+capped the whole operation with a wall-clock deadline: the cua driver (150 s,
+DD-245), the clud self-installer's binary download (30 s), the managed lokr
+download (30 s), the private Node.js download and its `npm install` (300 s
+each), Google's Antigravity and the Codex installer script fetches (30 s), the
+Git for Windows bundle (60 s), `uv`/`pip` installs of soldr (60 s) and the
+`computer_use/ensure.py` tool (5 min). On a slow link those installs were still
+making steady progress when the deadline aborted them, so they could never
+finish.
+
+**Decision.** An install has no limit on its total duration. It fails only
+when it stops making progress:
+
+- HTTP downloads use `install_stall::agent` (a connect timeout plus a
+  per-read timeout equal to the stall window, and no overall timeout) and wrap
+  the body in `install_stall::StallReader`, whose error names the URL and the
+  window. Where there is a terminal it prints bytes and rate every 2 s.
+- Subprocess installs count output lines, and where the tool is silent while
+  downloading, growth of the directories it writes (`npm install`'s cache and
+  prefix), as progress through `install_stall::StallWatch`. Where neither
+  signal is reliable (soldr via `uv tool install` / `pip`) clud sets no
+  deadline and relies on the tool's own socket timeouts. npm's own
+  per-request `fetch-timeout` is turned off for the same reason.
+- The window is `CLUD_INSTALL_STALL_SECS`, default 120 s.
+
+The cua driver is now provisioned before the harness starts on every launch
+that registers the server, not only remote-assistance sessions. Claude Code's
+`MCP_TIMEOUT` is a total deadline clud cannot make progress-based, so the
+download must never run inside it. This supersedes DD-245's lazy local path
+and its `MCP_TIMEOUT=180000` export.
+
+**Kept on purpose.** Short fixed timeouts stay where nothing is installed:
+connect timeouts, catalog and manifest lookups (the self-installer catalog,
+the computer-use catalog), health and `--version` probes, settings and model
+catalog fetches, API calls, and the uv cache clean. A metadata document is
+small; if it cannot arrive in seconds, the link is down.
+
+**Why not just raise the deadlines?** Any total cap picks a speed below which
+an install can never succeed, and that is exactly the client this protects. A
+stall window bounds the only failure worth bounding: a dead connection.
 
