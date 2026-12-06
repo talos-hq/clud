@@ -242,6 +242,36 @@ pub fn apply_child_env_policy_with(
     )
 }
 
+/// Stamp this launcher's identity on a child env: `CLUD_EXE`, the
+/// running-process originator, and the origin start time the census uses to
+/// tell a live launcher from a recycled pid (#2903).
+fn push_launcher_identity(env: &mut Vec<(String, String)>) {
+    // Internal hooks and bundled instructions must use this executable, not
+    // a second `clud` resolved from PATH (which may be a different uvx copy).
+    // The caller strips any inherited value first so a nested launch cannot
+    // keep its parent's executable when it is running a different version.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = exe.to_str() {
+            env.push(("CLUD_EXE".to_string(), exe.to_string()));
+        }
+    }
+
+    let originator_value = format!("CLUD:{}", std::process::id());
+    env.push((
+        running_process::ORIGINATOR_ENV_VAR.to_string(),
+        originator_value,
+    ));
+    if let Some(origin_start) = crate::process_identity::origin_start(
+        std::process::id(),
+        crate::process_identity::self_start_time(),
+    ) {
+        env.push((
+            crate::process_scan::ORIGIN_START_ENV.into(),
+            origin_start.to_string(),
+        ));
+    }
+}
+
 /// Test seam for the nounset opt-out, which production obtains from the
 /// process environment before the backend child is constructed.
 fn apply_child_env_policy_with_nounset_opt_out(
@@ -287,27 +317,7 @@ fn apply_child_env_policy_with_nounset_opt_out(
     let session = child_session_id(&env);
     push_or_replace(&mut env, "CLUD_SESSION_ID", &session);
 
-    // Internal hooks and bundled instructions must use this executable, not
-    // a second `clud` resolved from PATH (which may be a different uvx copy).
-    // Strip any inherited value first so a nested launch cannot keep its
-    // parent's executable when it is running a different version.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe) = exe.to_str() {
-            env.push(("CLUD_EXE".to_string(), exe.to_string()));
-        }
-    }
-
-    let originator_value = format!("CLUD:{}", std::process::id());
-    env.push((originator_key.to_string(), originator_value));
-    if let Some(origin_start) = crate::process_identity::origin_start(
-        std::process::id(),
-        crate::process_identity::self_start_time(),
-    ) {
-        env.push((
-            crate::process_scan::ORIGIN_START_ENV.into(),
-            origin_start.to_string(),
-        ));
-    }
+    push_launcher_identity(&mut env);
 
     if windows_stdio {
         env.push(("PYTHONIOENCODING".to_string(), "utf-8".to_string()));
