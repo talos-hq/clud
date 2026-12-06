@@ -442,6 +442,16 @@ pub(crate) fn build_headless_turn_plan(
     if plan.prompt_summary {
         crate::prompt_output::remove_auto_flags(&mut plan.command, backend);
     }
+    if backend == Backend::Claude {
+        // A subagent inside this turn needs clud's SubagentStart line to get
+        // its own board id; the foreground launch adds it through its settings
+        // file, which a daemon turn never builds (#3123).
+        let fragment = crate::clud_hooks_compile::subagent_board_hooks_fragment();
+        insert_before_prompt(
+            &mut plan.command,
+            ["--settings".to_string(), fragment.to_string()],
+        )?;
+    }
     match (backend, &request.session) {
         (Backend::Claude, HeadlessSession::Initial { claude_session_id }) => {
             let id = claude_session_id
@@ -482,6 +492,19 @@ pub(crate) fn build_headless_turn_plan(
     plan.prompt_summary = false;
     plan.launch_mode = LaunchMode::Subprocess;
     Ok(plan)
+}
+
+/// Insert `args` just before the `-p` prompt flag.
+fn insert_before_prompt<const N: usize>(
+    command: &mut Vec<String>,
+    args: [String; N],
+) -> Result<(), String> {
+    let prompt_index = command
+        .iter()
+        .position(|arg| arg == "-p")
+        .ok_or_else(|| "Claude headless plan is missing -p".to_string())?;
+    command.splice(prompt_index..prompt_index, args);
+    Ok(())
 }
 
 fn require_provider_id(id: &str) -> Result<(), String> {
