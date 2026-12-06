@@ -89,7 +89,7 @@ fn run(mut args: args::Args) {
         args.prompt = piped_prompt;
     }
     if launch.target.effective_harness == backend::Backend::Antigravity {
-        if let Some(code) = validate_or_dispatch_antigravity(&args) {
+        if let Some(code) = validate_or_dispatch_antigravity(&args, launch.target) {
             std::process::exit(code);
         }
     }
@@ -581,16 +581,57 @@ fn run_meta_device_login_seam(cmd: Option<&args::Command>) -> i32 {
 /// native utility commands (`doctor`, `install`, `acp`, `--help`, `--version`,
 /// etc.) when not running `--dry-run`. Returns `Some(exit_code)` to exit
 /// immediately, or `None` to continue through the unified foreground pipeline.
-fn validate_or_dispatch_antigravity(args: &args::Args) -> Option<i32> {
-    if args.command.is_some() {
-        eprintln!("Antigravity cannot be combined with a clud subcommand");
+fn validate_or_dispatch_antigravity(
+    args: &args::Args,
+    launch_target: backend::ResolvedLaunchTarget,
+) -> Option<i32> {
+    if let Some(cmd) = &args.command {
+        let is_workflow = matches!(
+            cmd,
+            args::Command::Run
+                | args::Command::Do { .. }
+                | args::Command::Loop(_)
+                | args::Command::Grind { .. }
+                | args::Command::Fix { .. }
+                | args::Command::Video(_)
+                | args::Command::Up { .. }
+                | args::Command::Rebase
+        );
+        let is_daemon_or_utility = matches!(
+            cmd,
+            args::Command::Attach { .. }
+                | args::Command::Kill { .. }
+                | args::Command::Slay
+                | args::Command::List { .. }
+                | args::Command::Top(_)
+                | args::Command::Logs(_)
+                | args::Command::Daemon { .. }
+                | args::Command::Session { .. }
+                | args::Command::Inject(_)
+                | args::Command::InternalDaemon { .. }
+                | args::Command::InternalWorker(_)
+                | args::Command::Workflow(_)
+                | args::Command::Wasm { .. }
+        );
+        if is_daemon_or_utility && !args.targets_antigravity() {
+            return None;
+        }
+        if !is_workflow {
+            eprintln!("Antigravity cannot be combined with this clud subcommand");
+            return Some(2);
+        }
+    }
+    if let Some(error) = command::grind_launch_error(args, launch_target)
+        .or_else(|| command::video_launch_error(args, launch_target))
+    {
+        eprintln!("[clud] error: {error}");
         return Some(2);
     }
     if let Err(error) = clud::antigravity_cli::validate_passthrough(args) {
         eprintln!("Antigravity CLI: {error}");
         return Some(2);
     }
-    if args.dry_run {
+    if args.dry_run || args.command.is_some() {
         return None;
     }
     if args.passthrough == ["doctor"] {
@@ -2835,7 +2876,14 @@ fn run_backend_direct(
     banners: BannerCfgs,
 ) -> i32 {
     if plan.backend == backend::Backend::Antigravity {
-        return run_antigravity_direct(args, plan, interrupted, job_orphan_reaper, banners);
+        return run_antigravity_direct(
+            args,
+            plan,
+            interrupted,
+            job_orphan_reaper,
+            loop_session,
+            banners,
+        );
     }
     let _board_presence = (!args.no_daemon && !args.dry_run)
         .then(|| daemon::start_foreground_board_presence(args.daemon_state_dir.as_deref(), plan));
@@ -2854,6 +2902,7 @@ fn run_antigravity_direct(
     plan: &command::LaunchPlan,
     interrupted: &std::sync::atomic::AtomicBool,
     job_orphan_reaper: Option<&job_orphan_reaper::ForegroundJobTracker>,
+    loop_session: Option<&mut loop_artifacts::LoopSession>,
     banners: BannerCfgs,
 ) -> i32 {
     let prepared = match clud::antigravity_cli::prepare_foreground_launch(args, plan) {
@@ -2872,7 +2921,7 @@ fn run_antigravity_direct(
         &prepared.plan,
         interrupted,
         job_orphan_reaper,
-        None,
+        loop_session,
         banners,
     );
     let selected_conversation = prepared.selected_conversation.clone();

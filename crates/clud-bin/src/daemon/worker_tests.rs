@@ -48,6 +48,7 @@ fn cross_route_plan() -> LaunchPlan {
         pinned_from_previous_selection: false,
         coauthor: crate::attribution::Coauthor::default(),
         route: None,
+        antigravity_overlay: None,
     }
 }
 

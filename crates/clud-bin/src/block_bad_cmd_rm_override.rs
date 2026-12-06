@@ -65,9 +65,20 @@ fn native_file_reason(
 ) -> Option<String> {
     if tool == "apply_patch" {
         return apply_patch_reason(payload, home);
-    } else if matches!(tool, "write" | "edit" | "multiedit" | "notebookedit") {
+    } else if matches!(
+        tool,
+        "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
+            | "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    ) {
         let path = payload.tool_input.as_ref().and_then(|input| {
-            ["file_path", "notebook_path", "path"]
+            ["file_path", "notebook_path", "path", "Path", "TargetFile"]
                 .iter()
                 .find_map(|key| input.get(key).and_then(serde_json::Value::as_str))
         });

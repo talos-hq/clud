@@ -53,6 +53,7 @@ fn plan(executable: PathBuf, cwd: &Path, args: Vec<String>) -> LaunchPlan {
         pinned_from_previous_selection: false,
         coauthor: clud::attribution::Coauthor::default(),
         route: None,
+        antigravity_overlay: None,
     }
 }
 

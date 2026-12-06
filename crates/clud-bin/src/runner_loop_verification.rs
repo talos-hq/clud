@@ -300,6 +300,14 @@ fn handle_console(
 
 fn verifier_message(backend: Backend, bytes: &[u8]) -> Option<String> {
     let event: Value = serde_json::from_slice(bytes).ok()?;
+    if backend == Backend::Antigravity {
+        if event["event"].as_str() == Some("result")
+            && event["result"]["status"].as_str() == Some("SUCCESS")
+        {
+            return event["result"]["response"].as_str().map(str::to_owned);
+        }
+        return None;
+    }
     let text = match (backend, event["type"].as_str()?) {
         (Backend::Claude, "result") if event["is_error"] != true => event["result"].as_str(),
         (Backend::Codex, "item.completed") if event["item"]["type"] == "agent_message" => {
@@ -362,5 +370,16 @@ mod tests {
         ] {
             assert!(parse_verdict(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn antigravity_verifier_message_reads_successful_result_response() {
+        let ok = br#"{"event":"result","result":{"status":"SUCCESS","response":"CLUD_LOOP_VERDICT {\"status\":\"complete\",\"reason\":\"verified\"}"}}"#;
+        assert_eq!(
+            verifier_message(Backend::Antigravity, ok).as_deref(),
+            Some(r#"CLUD_LOOP_VERDICT {"status":"complete","reason":"verified"}"#)
+        );
+        let failed = br#"{"event":"result","result":{"status":"ERROR","response":"ignored"}}"#;
+        assert!(verifier_message(Backend::Antigravity, failed).is_none());
     }
 }

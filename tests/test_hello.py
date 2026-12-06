@@ -198,6 +198,19 @@ def _fake_claude_on_path(bin_dir: Path) -> None:
         fake.chmod(0o755)
 
 
+def _offline_gh_on_path(bin_dir: Path) -> dict[str, str]:
+    """Shadow `gh` with a stub that fails at once, so `clud do`'s issue
+    preflight never reaches the network from a test (#3092 merge queue)."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        (bin_dir / "gh.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
+    else:
+        fake = bin_dir / "gh"
+        fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake.chmod(0o755)
+    return {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
 def _fake_harnesses_on_path(bin_dir: Path) -> None:
     """Install logging Claude/Codex/DeepSeek shims for POSIX picker tests."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -658,11 +671,12 @@ def test_codex_builtins_seed_interactive_dry_run(
     verb: str,
     target: str | None,
     prompt_fragment: str,
+    tmp_path: Path,
 ) -> None:
     argv = ["--dry-run", "--codex", verb]
     if target is not None:
         argv.append(target)
-    result = _run(*argv)
+    result = _run(*argv, env_overrides=_offline_gh_on_path(tmp_path / "bin"))
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["backend"] == "codex"
@@ -690,7 +704,7 @@ def test_grind_is_refused_on_the_codex_harness() -> None:
     result = _run("--dry-run", "--codex", "grind", "https://github.com/zackees/clud/issues")
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "requires the Claude harness" in result.stderr
+    assert "requires the Claude or Antigravity harness" in result.stderr
 
 
 def test_openrouter_grind_dry_run_is_one_credential_free_claude_session() -> None:
@@ -2021,8 +2035,8 @@ def test_do_meta_refuses_harnesses_without_workflow(harness: str) -> None:
     result = _run_do_with_kind("meta", "https://github.com/o/r/issues/1", harness=harness)
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "requires the Claude harness" in result.stderr
-    assert "Workflow" in result.stderr
+    assert "requires the Claude or Antigravity harness" in result.stderr
+    assert "--harness agy" in result.stderr
 
 
 def test_do_refuses_when_it_cannot_tell_whether_an_issue_is_meta() -> None:
