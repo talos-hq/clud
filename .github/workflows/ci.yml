@@ -526,7 +526,8 @@ jobs:
     permissions:
       id-token: write
     outputs:
-      runner-labels: ${{ steps.select.outputs.pool == 'true' && steps.select.outputs.runs-on || '' }}
+      # Lease or Dell fallback; empty (hosted) only when the selector is skipped.
+      runner-labels: ${{ steps.select.outputs.runs-on || '' }}
     steps:
       - name: Reserve a leased Dell runner or fall back to hosted
         id: select
@@ -538,7 +539,10 @@ jobs:
           source: lease
           lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: dylint
-          fallback: ubuntu-24.04
+          # Forge-ci first: a declined lease falls back to the Dell pool
+          # (legacy JIT, still a Dell), not hosted. Forks and hosted mode
+          # leave the labels empty, skip this step and stay hosted.
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
 
   dylint:
     name: Dylint
@@ -585,7 +589,8 @@ jobs:
     permissions:
       id-token: write
     outputs:
-      runner-labels: ${{ steps.select.outputs.pool == 'true' && steps.select.outputs.runs-on || '' }}
+      # Lease or Dell fallback; empty (hosted) only when the selector is skipped.
+      runner-labels: ${{ steps.select.outputs.runs-on || '' }}
     steps:
       - name: Reserve a leased Dell runner or fall back to hosted
         id: select
@@ -597,7 +602,10 @@ jobs:
           source: lease
           lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: lint-linux-x64
-          fallback: ubuntu-24.04
+          # Forge-ci first: a declined lease falls back to the Dell pool
+          # (legacy JIT, still a Dell), not hosted. Forks and hosted mode
+          # leave the labels empty, skip this step and stay hosted.
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
 
   lint-linux-x64:
     name: Clippy linux-x64

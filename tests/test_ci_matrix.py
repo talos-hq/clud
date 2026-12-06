@@ -585,7 +585,7 @@ def test_linux_x64_clippy_runs_beside_the_build_not_inside_it():
     text = CI_YML.read_text(encoding="utf-8")
     lint = text.split("\n  lint-linux-x64:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
     build = text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:\n", 1)[0]
-    assert "needs: static" in lint
+    assert "needs: [static, clippy-pool]" in lint
     assert "if: needs.static.outputs.mode != ''" in lint
     assert "clippy: true" in lint
     assert "compile: false" in lint
@@ -738,7 +738,7 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     assert "--lockfile-changed --max-deletes 50" in maintenance
     for job in ("dylint", "build-linux-x64"):
         block = text.split(f"\n  {job}:\n", 1)[1].split("\n  #", 1)[0]
-        assert "needs: [static, cache-maint]" in block
+        assert "needs: [static, cache-maint" in block
         assert "always() && !cancelled()" in block
         assert "needs.static.result == 'success'" in block
         assert "needs.cache-maint.result == 'success'" in block
@@ -755,7 +755,15 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
     assert '["self-hosted","clud-linux-x64"]' in static
-    assert "pool-select" not in text
+    # The only pool-select uses are the leased-runner selectors; a declined
+    # lease falls back to the Dell labels, and an empty label set (forks,
+    # hosted mode) skips the selector so the job stays hosted.
+    assert text.count("pool-select@") == 2
+    for job in ("clippy-pool", "dylint-pool"):
+        block = _job_block(text, job)
+        assert "fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}" in block
+        assert "needs.static.outputs.linux_x64_runner_labels != ''" in block
+        assert "runner-labels: ${{ steps.select.outputs.runs-on || '' }}" in block
     routed_jobs = (
         "static-checks",
         "dylint",
@@ -770,13 +778,16 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         "build-macos-x64",
     )
     selection = "needs.static.outputs.linux_x64_runner_labels"
+    leased = {"dylint": "dylint-pool", "lint-linux-x64": "clippy-pool"}
     for job in routed_jobs:
         block = _job_block(text, job)
         if job == "static-checks":
             assert f"runs-on: ${{{{ fromJSON({selection}" in block
+        elif job in leased:
+            assert f"runner-labels: ${{{{ needs.{leased[job]}.outputs.runner-labels }}}}" in block
         else:
             assert f"runner-labels: ${{{{ {selection} }}}}" in block, job
-    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == len(routed_jobs) - 1
+    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == len(routed_jobs) - 1 - len(leased)
 
     # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
     # suite inline and test-linux-x64-unit stays hosted-only.
