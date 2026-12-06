@@ -355,6 +355,21 @@ Build once per target triple **on Linux**, then execute the result on native
 runners that have no Rust toolchain at all. Full design and rationale:
 [`docs/architecture/ci.md`](docs/architecture/ci.md).
 
+**Forge-ci first** (owner policy 2026-12-05; see the forge-ci/ci.yml
+forge-ci-first fleet rule). Assume CI runs on the forge-ci Dell fleet:
+self-hosted, Signal-leased runners with the persistent node cache (per-ref
+repo-cache zccache snapshot, writable tenant soldr/cargo/rustup caches on
+trusted events). GitHub-hosted runners are the fallback only (no node cache,
+fork PRs, pool unavailable).
+- Heavy jobs reserve their runner through a `pool-select` selector job with
+  `source: lease` (`dylint-pool`, `clippy-pool` in `ci.yml`), never a plain
+  self-hosted `runs-on`, which takes gh-runner's lease-less legacy JIT path
+  (trust `internal`, read-only tenant caches, no repo-cache snapshot).
+- Restrictions that exist only for hosted reasons (Actions-cache budget,
+  hosted disk, cook-base restore cost) apply to the hosted fallback only and
+  carry an explicit forge-ci exemption, e.g. the lint-only cook in
+  `_build-target.yml`.
+
 Primary entrypoint: `.github/workflows/ci.yml`; the existing installer
 acceptance workflow also observes PR events but runs jobs only with `ci-full`.
 **Do not add new GitHub Actions workflow files** (`.github/workflows/*.yml`

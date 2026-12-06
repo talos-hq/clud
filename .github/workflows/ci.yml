@@ -511,9 +511,42 @@ jobs:
   # Both default-branch cache writers wait for pre-pruning. PRs skip that
   # dependency, so always() permits their normal validation. A failed prune
   # prevents new cache writes and makes the required validation gate fail.
+  # Forge-ci first (forge-ci/ci.yml forge-ci-first fleet rule): a plain
+  # self-hosted `runs-on` takes gh-runner's legacy JIT path, which carries no
+  # Signal lease, so trust falls back to `internal` (read-only tenant caches)
+  # and no per-ref repo-cache snapshot is attached. Reserve a leased Dell
+  # runner instead (soldr#4651). `runner-labels` stays empty on hosted
+  # fallback, so the downstream hosted behaviour is unchanged.
+  dylint-pool:
+    name: Select Dylint runner
+    needs: static
+    if: ${{ !cancelled() && needs.static.result == 'success' }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && needs.static.outputs.linux_x64_runner_labels != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    outputs:
+      # Lease or Dell fallback; empty (hosted) only when the selector is skipped.
+      runner-labels: ${{ steps.select.outputs.runs-on || '' }}
+    steps:
+      - name: Reserve a leased Dell runner or fall back to hosted
+        id: select
+        if: ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != '' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@52f6ada3ed0cb8622e31f1a16d506fb853b731b0
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: dylint
+          # Forge-ci first: a declined lease falls back to the Dell pool
+          # (legacy JIT, still a Dell), not hosted. Forks and hosted mode
+          # leave the labels empty, skip this step and stay hosted.
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+
   dylint:
     name: Dylint
-    needs: [static, cache-maint]
+    needs: [static, cache-maint, dylint-pool]
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
@@ -521,7 +554,7 @@ jobs:
     uses: ./.github/workflows/_dylint.yml
     with:
       source_ref: ${{ needs.static.outputs.source_ref }}
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.dylint-pool.outputs.runner-labels }}
       # DD-225/DD-227: proven legs of a same-repo PR head or verified queue entry.
       attested_passes: ${{ needs.static.outputs.attested_dylint }}
     # Reusable workflows get no secrets by default; the remote S3 build cache
@@ -541,9 +574,42 @@ jobs:
   # build. It shares the build job's zccache namespace (cache-key-suffix
   # build-<triple>) read-only: two writers to one immutable key race, and the
   # build job's outputs are the ones the next run needs.
+  # Forge-ci first (forge-ci/ci.yml forge-ci-first fleet rule): a plain
+  # self-hosted `runs-on` takes gh-runner's legacy JIT path, which carries no
+  # Signal lease, so trust falls back to `internal` (read-only tenant caches)
+  # and no per-ref repo-cache snapshot is attached. Reserve a leased Dell
+  # runner instead (soldr#4651). `runner-labels` stays empty on hosted
+  # fallback, so the downstream hosted behaviour is unchanged.
+  clippy-pool:
+    name: Select Clippy runner
+    needs: static
+    if: ${{ !cancelled() && needs.static.result == 'success' }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && needs.static.outputs.linux_x64_runner_labels != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    outputs:
+      # Lease or Dell fallback; empty (hosted) only when the selector is skipped.
+      runner-labels: ${{ steps.select.outputs.runs-on || '' }}
+    steps:
+      - name: Reserve a leased Dell runner or fall back to hosted
+        id: select
+        if: ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != '' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@52f6ada3ed0cb8622e31f1a16d506fb853b731b0
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: lint-linux-x64
+          # Forge-ci first: a declined lease falls back to the Dell pool
+          # (legacy JIT, still a Dell), not hosted. Forks and hosted mode
+          # leave the labels empty, skip this step and stay hosted.
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+
   lint-linux-x64:
     name: Clippy linux-x64
-    needs: static
+    needs: [static, clippy-pool]
     # windows mode keeps these routine lanes too (#1652): without a merge
     # queue, CI OK green must imply Linux passed on the same head SHA.
     if: needs.static.outputs.mode != '' && needs.static.outputs.skip_lint-linux-x64 != 'true'
@@ -555,7 +621,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.clippy-pool.outputs.runner-labels }}
       strategy: soldr
       clippy: true
       compile: false
