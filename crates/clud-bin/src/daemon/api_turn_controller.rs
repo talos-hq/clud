@@ -39,7 +39,7 @@ const EVENT_LINE_MAX_BYTES: usize = 8 * 1024;
 /// environment, so there is nothing to forward yet. #933 owns adding the
 /// field; until then this is byte-for-byte the previous behaviour.
 /// Read by the MCP bridge's `board_*` tools (docs/architecture/agent-board.md).
-const BOARD_ID_ENV: &str = "CLUD_BOARD_ID";
+pub(crate) const BOARD_ID_ENV: &str = "CLUD_BOARD_ID";
 /// The board id of the agent that created the session (its card's `parent`),
 /// so the sub-agent can report back without being told who asked.
 const BOARD_PARENT_ENV: &str = "CLUD_BOARD_PARENT";
@@ -235,7 +235,13 @@ pub(super) fn launch_claimed_turn_with_client_env(
         config.stderr_mode = StderrMode::Pipe;
     }
     let process = Arc::new(NativeProcess::new(config));
-    if let Err(error) = process.start() {
+    let admission = super::session_admission::SessionAdmission::acquire().and_then(|admission| {
+        process
+            .start()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(admission)
+    });
+    let admission = admission.inspect_err(|_| {
         let _ = store.finish_turn(
             session_id,
             &turn.id,
@@ -243,8 +249,7 @@ pub(super) fn launch_claimed_turn_with_client_env(
             Some("spawn_failed".to_string()),
         );
         super::board::release_session_turn(session_id, &turn.id);
-        return Err(ApiTurnLaunchError::Io(io::Error::other(error.to_string())));
-    }
+    })?;
     super::board::activate_session_turn(&session, &turn.id);
     if let Some(pid) = process.pid() {
         let _ = store.set_turn_root_identity(
@@ -275,6 +280,7 @@ pub(super) fn launch_claimed_turn_with_client_env(
     thread::spawn(move || {
         let _overlay = overlay;
         let code = wait_process.wait(None).unwrap_or(1);
+        drop(admission);
         let result = drain_handle.join().ok().flatten();
         let (state, reason) = match (code, backend, result) {
             (0, ApiSessionBackend::Antigravity, None) => {
