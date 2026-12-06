@@ -260,7 +260,11 @@ jobs:
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
           save-cache: ${{ inputs.save-cache }}
-          cook: ${{ inputs.compile }}
+          # Forge-ci first: a lint-only call skips the cook on GitHub-hosted
+          # fallback only, where restoring the ~1 GB cook base costs more than
+          # it saves (#2071). On a forge-ci Dell runner the persistent node
+          # cache makes that restore free, so the cook stays on.
+          cook: ${{ inputs.compile || (inputs.runner-labels != '' && runner.environment == 'self-hosted') }}
           local-uv-cache: >-
             ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
                 && runner.os == 'Linux' && inputs.profile == 'dev' }}
