@@ -764,6 +764,8 @@ clud doctor [OPTIONS]
 |---|---|---|---|
 | `--json` | switch |  | Print the report as one JSON document. |
 | `--fix` | switch |  | Repair what doctor finds: replace stale or missing aliases in clud's own alias dirs with the running binary. Files outside those dirs are never touched. |
+| `--prompt` | switch |  | Ten-second prompt check, no sudo involved: which lokr would run, which display backends exist, and whether a test prompt window opens (cancel it freely). Exits 1 with the reason on failure (#3121) Conflicts with `--json`, `--fix`. |
+| `--no-open` | switch |  | With `--prompt`: report lokr and display backends but do not open the test window. |
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
 
 ### `clud inject`

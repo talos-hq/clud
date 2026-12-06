@@ -526,6 +526,13 @@ fn failure_message(error: Failure) -> (i32, String) {
                 format!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here."),
             )
         }
+        Failure::NoLokr => (
+            EXIT_NO_PROMPT,
+            format!(
+                "clud sudo: {} Do not ask for the password in chat; report that sudo could not be authorized here.",
+                super::NO_LOKR_MESSAGE
+            ),
+        ),
         Failure::Stalled => (
             1,
             format!(
@@ -580,8 +587,8 @@ pub(crate) fn execute(options: &SudoOptions, context: &Context) -> Exec {
             1,
             format!("clud sudo: sudo rejected the password {attempts} times; nothing was run."),
         ),
-        Err(Failure::Unavailable) => {
-            let (code, message) = failure_message(Failure::Unavailable);
+        Err(error @ (Failure::Unavailable | Failure::NoLokr)) => {
+            let (code, message) = failure_message(error);
             Exec::NoPrompt(code, message)
         }
         Err(error) => {
@@ -744,6 +751,15 @@ mod tests {
             assert!(missing.contains("controlling terminal"), "{missing}");
         }
         assert!(unavailable_reason(true, false, false).contains("lokr"));
+    }
+
+    #[test]
+    fn missing_lokr_is_named_and_never_blamed_on_the_desktop() {
+        let (code, message) = failure_message(Failure::NoLokr);
+        assert_eq!(code, EXIT_NO_PROMPT);
+        assert!(message.contains("lokr is not installed"), "{message}");
+        assert!(message.contains("clud doctor --prompt"), "{message}");
+        assert!(!message.contains("desktop session"), "{message}");
     }
 
     #[test]

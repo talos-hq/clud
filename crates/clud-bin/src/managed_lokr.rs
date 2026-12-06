@@ -105,6 +105,11 @@ pub(crate) fn preview() -> String {
     }
 }
 
+/// Version of the lokr this build pins, if any.
+pub(crate) fn pinned_version() -> Option<String> {
+    bundled().ok().map(|bundle| bundle.version.to_string())
+}
+
 pub(crate) fn require_distribution() -> Result<(), String> {
     bundled().map(|_| ())
 }

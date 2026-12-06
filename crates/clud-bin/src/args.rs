@@ -1613,6 +1613,16 @@ pub enum Command {
         /// those dirs are never touched.
         #[arg(long)]
         fix: bool,
+        /// Ten-second prompt check, no sudo involved: which lokr would run,
+        /// which display backends exist, and whether a test prompt window
+        /// opens (cancel it freely). Exits 1 with the reason on failure
+        /// (#3121).
+        #[arg(long, conflicts_with_all = ["json", "fix"])]
+        prompt: bool,
+        /// With `--prompt`: report lokr and display backends but do not open
+        /// the test window.
+        #[arg(long, requires = "prompt")]
+        no_open: bool,
     },
     /// Inject a user message into a running daemon session: queued for the
     /// next turn boundary, or `--interrupt` to replace the running turn
