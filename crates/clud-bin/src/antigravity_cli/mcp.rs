@@ -63,6 +63,14 @@ drives this machine's desktop — windows, screenshots, clicks, typing, real \
 browsers. Use the `clud-computer-use` skill before the first desktop action; \
 it covers setup, platform limits and safety rules.";
 
+/// Always-on rule appended to Antigravity overlays so agents use `clud sudo`
+/// and `clud secret` instead of raw `sudo` or asking for passwords in chat.
+pub(crate) const CREDENTIAL_DIRECTIVE: &str = "Passwords and sudo: when a command \
+needs root or sudo, run `clud sudo -- <cmd>` (it opens `lokr`'s masked desktop \
+prompt in the same call; plain `sudo` fails without a TTY). For any other password, \
+token, or key, use `clud secret`. Never ask for a password in chat or tell the user \
+to run the command themselves. Read the `clud-secret` skill for recipes and sinks.";
+
 /// Always-on rule appended when `--allow-secrets` registers the `lokr` MCP server.
 pub(crate) const SECRETS_DIRECTIVE: &str = "This session can see which \
 credentials exist on this machine through the `lokr` MCP server (invoke tools \
@@ -181,7 +189,6 @@ pub(crate) fn build_plan(input: &McpPlanInput<'_>) -> AntigravityMcpPlan {
                 secrets_catalog::antigravity_server_entry(exe),
             );
             append_rule(&mut plan.rules_markdown, SECRETS_DIRECTIVE);
-            plan.skills.push("clud-secret");
             if input.safe {
                 plan.allow_permission_rules.extend(
                     SAFE_LOKR_READ_ALLOW_RULES
@@ -200,7 +207,66 @@ pub(crate) fn build_plan(input: &McpPlanInput<'_>) -> AntigravityMcpPlan {
         plan.video_checkout = Some(checkout.to_path_buf());
     }
 
+    append_rule(&mut plan.rules_markdown, CREDENTIAL_DIRECTIVE);
+    if !plan.skills.contains(&"clud-secret") {
+        plan.skills.push("clud-secret");
+    }
+
     plan
+}
+
+/// The always-on credential rule makes every plan non-empty, so unit tests
+/// get an empty host plan (plus any soul) to keep overlays off disk.
+fn with_soul(
+    mut plan: AntigravityMcpPlan,
+    soul: Option<&crate::soul::ActiveSoulBundle>,
+) -> AntigravityMcpPlan {
+    if let Some(bundle) = soul {
+        plan.apply_soul(bundle);
+    }
+    plan
+}
+
+fn overlay_spec_plan(
+    spec: &super::AntigravityOverlaySpec,
+    cwd: Option<&Path>,
+    clud_bridge: Option<(&Path, Value)>,
+    clud_exe: Option<&Path>,
+    video_checkout: Option<&Path>,
+) -> AntigravityMcpPlan {
+    build_plan(&McpPlanInput {
+        is_interactive: spec.is_interactive,
+        safe: spec.safe,
+        unsafe_mode: spec.unsafe_mode,
+        hooks_enabled: clud_exe.is_some(),
+        computer_use: spec.computer_use,
+        no_computer_use: spec.no_computer_use,
+        allow_secrets: spec.allow_secrets,
+        cwd,
+        clud_bridge,
+        clud_exe,
+        video_checkout,
+    })
+}
+
+fn daemon_turn_plan_for(
+    cwd: &Path,
+    safe: bool,
+    clud_bridge: Option<(&Path, Value)>,
+) -> AntigravityMcpPlan {
+    build_plan(&McpPlanInput {
+        is_interactive: false,
+        safe,
+        unsafe_mode: false,
+        hooks_enabled: !cfg!(test),
+        computer_use: false,
+        no_computer_use: true,
+        allow_secrets: false,
+        cwd: Some(cwd),
+        clud_bridge,
+        clud_exe: None,
+        video_checkout: None,
+    })
 }
 
 /// Build the MCP/hook/skill plan for a foreground `clud --antigravity` launch
@@ -222,27 +288,24 @@ pub(crate) fn host_plan_for_overlay_spec(
     cwd: Option<&Path>,
     soul: Option<&crate::soul::ActiveSoulBundle>,
 ) -> AntigravityMcpPlan {
+    if cfg!(test) {
+        return with_soul(AntigravityMcpPlan::default(), soul);
+    }
     let bridge = mcp_config::bridge_server();
     let exe = host_clud_exe();
     let video_checkout = (spec.video_session && !cfg!(test))
         .then(|| crate::home::user_home().map(|home| crate::video::checkout_dir(&home)))
         .flatten()
         .filter(|path| path.is_dir());
-    let mut plan = build_plan(&McpPlanInput {
-        is_interactive: spec.is_interactive,
-        safe: spec.safe,
-        unsafe_mode: spec.unsafe_mode,
-        hooks_enabled: exe.is_some(),
-        computer_use: spec.computer_use,
-        no_computer_use: spec.no_computer_use,
-        allow_secrets: spec.allow_secrets,
+    let mut plan = overlay_spec_plan(
+        spec,
         cwd,
-        clud_bridge: bridge
+        bridge
             .as_ref()
             .map(|(dir, server)| (dir.as_path(), server.clone())),
-        clud_exe: exe.as_deref(),
-        video_checkout: video_checkout.as_deref(),
-    });
+        exe.as_deref(),
+        video_checkout.as_deref(),
+    );
     if let Some(bundle) = soul {
         plan.apply_soul(bundle);
     }
@@ -250,28 +313,24 @@ pub(crate) fn host_plan_for_overlay_spec(
 }
 
 /// Build the MCP plan for a daemon-managed Antigravity turn (`session_start`).
-/// Only connects the `clud` MCP bridge (matching Claude and Codex headless turns).
+/// Connects the `clud` MCP bridge and always-on credential guidance without
+/// enabling computer use or the opt-in `lokr` catalog scanner.
 pub(crate) fn host_plan_for_daemon_turn(
     cwd: &Path,
     safe: bool,
     soul: Option<&crate::soul::ActiveSoulBundle>,
 ) -> AntigravityMcpPlan {
+    if cfg!(test) {
+        return with_soul(AntigravityMcpPlan::default(), soul);
+    }
     let bridge = mcp_config::bridge_server();
-    let mut plan = build_plan(&McpPlanInput {
-        is_interactive: false,
+    let mut plan = daemon_turn_plan_for(
+        cwd,
         safe,
-        unsafe_mode: false,
-        hooks_enabled: !cfg!(test),
-        computer_use: false,
-        no_computer_use: true,
-        allow_secrets: false,
-        cwd: Some(cwd),
-        clud_bridge: bridge
+        bridge
             .as_ref()
             .map(|(dir, server)| (dir.as_path(), server.clone())),
-        clud_exe: None,
-        video_checkout: None,
-    });
+    );
     if let Some(bundle) = soul {
         plan.apply_soul(bundle);
     }
@@ -616,7 +675,11 @@ mod tests {
         assert!(!plan.mcp_servers.contains_key("lokr"));
         assert!(plan.rules_markdown.contains("board_read"));
         assert!(plan.rules_markdown.contains("clud-computer-use"));
+        assert!(plan.rules_markdown.contains("clud sudo -- <cmd>"));
+        assert!(plan.rules_markdown.contains("clud secret"));
+        assert!(!plan.rules_markdown.contains("secret_status"));
         assert!(plan.skills.contains(&"clud-computer-use"));
+        assert!(plan.skills.contains(&"clud-secret"));
         assert!(plan.allow_permission_rules.is_empty());
     }
 
@@ -658,7 +721,7 @@ mod tests {
         });
         assert!(disabled.mcp_servers.contains_key("clud"));
         assert!(!disabled.mcp_servers.contains_key("cua"));
-        assert!(disabled.skills.is_empty());
+        assert_eq!(disabled.skills, vec!["clud-secret"]);
 
         let headless_default = build_plan(&McpPlanInput {
             is_interactive: false,
@@ -707,7 +770,58 @@ mod tests {
         assert!(plan.rules_markdown.contains("secret_status"));
         assert!(plan.rules_markdown.contains("list_secrets"));
         assert!(plan.rules_markdown.contains("request_secret"));
+        assert!(plan.rules_markdown.contains(CREDENTIAL_DIRECTIVE));
+        assert_eq!(
+            plan.skills
+                .iter()
+                .filter(|skill| **skill == "clud-secret")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn plain_launch_materializes_clud_secret_and_credential_directive_without_lokr_mcp() {
+        let args = Args::parse_from_raw(["clud", "--antigravity"].map(String::from).to_vec());
+        let spec = super::super::AntigravityOverlaySpec::from_args(&args);
+        let plan = overlay_spec_plan(&spec, None, None, Some(Path::new("/opt/clud")), None);
+        assert!(!plan.mcp_servers.contains_key("lokr"));
+        assert!(!plan.rules_markdown.contains(SECRETS_DIRECTIVE));
+        assert!(plan.rules_markdown.contains(CREDENTIAL_DIRECTIVE));
+        assert!(plan.rules_markdown.contains("clud sudo -- <cmd>"));
+        assert!(plan.rules_markdown.contains("clud secret"));
         assert!(plan.skills.contains(&"clud-secret"));
+
+        let mut passthrough = Vec::new();
+        let overlay = materialize_with_home(&plan, &mut passthrough, None)
+            .unwrap()
+            .expect("plain launch overlay");
+        let root = overlay.add_dir_path();
+        assert!(root.join(".agents/skills/clud-secret/SKILL.md").is_file());
+        let rules = std::fs::read_to_string(root.join(".agents/rules/AGENTS.md")).unwrap();
+        assert!(rules.contains("clud sudo -- <cmd>"));
+        assert!(rules.contains("clud secret"));
+        assert!(!rules.contains("secret_status"));
+    }
+
+    #[test]
+    fn daemon_turn_receives_credential_directive_and_clud_secret_without_lokr_mcp() {
+        let plan = daemon_turn_plan_for(
+            Path::new("/work/repo"),
+            true,
+            Some((Path::new("/opt"), fake_bridge())),
+        );
+        assert!(plan.mcp_servers.contains_key("clud"));
+        assert!(!plan.mcp_servers.contains_key("cua"));
+        assert!(!plan.mcp_servers.contains_key("lokr"));
+        assert!(plan.rules_markdown.contains(BOARD_DIRECTIVE));
+        assert!(plan.rules_markdown.contains(CREDENTIAL_DIRECTIVE));
+        assert!(!plan.rules_markdown.contains(SECRETS_DIRECTIVE));
+        assert_eq!(plan.skills, vec!["clud-secret"]);
+        assert!(!plan
+            .allow_permission_rules
+            .iter()
+            .any(|rule| rule.contains("lokr")));
     }
 
     #[test]

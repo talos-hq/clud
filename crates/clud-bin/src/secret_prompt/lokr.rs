@@ -39,6 +39,24 @@ impl Source {
     }
 }
 
+/// Pick a development lokr: a SHA-256-verified cached pinned copy, then a
+/// sibling next to clud, then PATH. Nothing found is `Failure::NoLokr`.
+fn resolve_dev_binary(
+    cached: Option<PathBuf>,
+    sibling: Option<PathBuf>,
+    on_path: Option<PathBuf>,
+) -> Result<(PathBuf, Source), Failure> {
+    if let Some(path) = cached {
+        return Ok((path, Source::Pinned));
+    }
+    if let Some(path) = sibling.filter(|path| path.is_file()) {
+        return Ok((path, Source::Sibling));
+    }
+    on_path
+        .map(|path| (path, Source::Path))
+        .ok_or(Failure::NoLokr)
+}
+
 /// Find the lokr executable. `Failure::NoLokr` means nothing is pinned and
 /// nothing is on PATH (#3118); `Failure::Unavailable` means one exists but
 /// could not be used (e.g. the pinned copy failed to install).
@@ -58,7 +76,8 @@ pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
             .map(|path| (path, Source::Pinned))
             .map_err(|_| Failure::Unavailable);
     }
-    // Prefer a co-distributed executable, then the user's installed tool on PATH.
+    // Prefer an already-installed, SHA-256-verified pinned lokr in ~/.clud/libexec/lokr/,
+    // then a co-distributed sibling executable, then the user's installed tool on PATH.
     let sibling = std::env::current_exe().ok().and_then(|exe| {
         exe.parent().map(|dir| {
             dir.join(if crate::platform::host::WINDOWS {
@@ -68,12 +87,11 @@ pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
             })
         })
     });
-    if let Some(path) = sibling.filter(|path| path.is_file()) {
-        return Ok((path, Source::Sibling));
-    }
-    which::which("lokr")
-        .map(|path| (path, Source::Path))
-        .map_err(|_| Failure::NoLokr)
+    resolve_dev_binary(
+        crate::managed_lokr::find_verified_cached(),
+        sibling,
+        which::which("lokr").ok(),
+    )
 }
 
 fn resolve() -> Result<PathBuf, Failure> {
@@ -261,5 +279,44 @@ mod tests {
             assert_eq!(prompt_timeout(), PROMPT_TIMEOUT);
         }
         assert_eq!(PROMPT_TIMEOUT.as_secs(), 300);
+    }
+
+    #[test]
+    fn dev_resolution_prefers_cached_then_sibling_then_path_and_reports_missing_lokr() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cached = dir.path().join("cached-lokr");
+        let sibling = dir.path().join("sibling-lokr");
+        let on_path = dir.path().join("path-lokr");
+        std::fs::write(&sibling, b"sibling").unwrap();
+
+        assert_eq!(
+            resolve_dev_binary(
+                Some(cached.clone()),
+                Some(sibling.clone()),
+                Some(on_path.clone())
+            ),
+            Ok((cached, Source::Pinned))
+        );
+        assert_eq!(
+            resolve_dev_binary(None, Some(sibling.clone()), Some(on_path.clone())),
+            Ok((sibling, Source::Sibling))
+        );
+        assert_eq!(
+            resolve_dev_binary(
+                None,
+                Some(dir.path().join("absent-sibling")),
+                Some(on_path.clone())
+            ),
+            Ok((on_path, Source::Path))
+        );
+        assert_eq!(
+            resolve_dev_binary(None, Some(dir.path().join("absent-sibling")), None),
+            Err(Failure::NoLokr)
+        );
+    }
+
+    #[test]
+    fn unit_test_resolve_fails_closed_as_unavailable_without_opening_ui() {
+        assert_eq!(resolve(), Err(Failure::Unavailable));
     }
 }

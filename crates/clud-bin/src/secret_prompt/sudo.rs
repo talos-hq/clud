@@ -337,7 +337,7 @@ enum Auth {
 fn authenticate(options: &SudoOptions) -> Result<Auth, Failure> {
     let marker = format!("{PASSWORD_REQUEST}\n");
     let process = captured_sudo(&["-S", "-p", &marker, "-v"]);
-    process.start().map_err(|_| Failure::Unavailable)?;
+    process.start().map_err(|_| Failure::Sink)?;
     let mut attempts = 0;
     let mut last: Option<Secret> = None;
     loop {

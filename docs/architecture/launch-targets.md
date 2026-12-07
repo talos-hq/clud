@@ -70,8 +70,14 @@ private temporary `--add-dir` overlay containing `.agents/mcp_config.json`,
   disk), opt-in on `-p` one-shots, and omitted under `--no-computer-use`.
   Under `--safe`, clud sets `CLUD_CUA_PERMISSION_MODE=standard` and merges
   `mcp(cua/*)` into a session-only `--settings` permissions allow list.
-- **`lokr` Secret Catalog** (`--allow-secrets`): registers `clud secrets-mcp`
-  with its directive and `clud-secret` skill.
+- **Credentials and `sudo`** (always on for foreground sessions and daemon
+  turns): installs the bundled `clud-secret` skill and appends
+  `CREDENTIAL_DIRECTIVE` instructing agents to use `clud sudo -- <cmd>` (masked
+  `lokr` desktop prompt) and `clud secret` instead of raw `sudo` or asking for
+  passwords in chat.
+- **`lokr` Secret Catalog** (`--allow-secrets`): registers `clud secrets-mcp`,
+  appends `SECRETS_DIRECTIVE`, and adds read-only `lokr` allow rules under
+  `--safe`.
 
 Native subcommands (`acp`, `conversations`, `mcp`, `models`, `doctor`, etc.),
 `--help`, and `--version` never receive the MCP overlay or session flags.
