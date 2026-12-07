@@ -84,6 +84,9 @@ pub struct LaunchPlan {
     /// Colored ANSI launch notice emitted to TTY stderr when a soul is active (#3061).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soul_notice_colored: Option<String>,
+    /// Compact active soul metadata surfaced in launch records and the dashboard UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soul: Option<crate::soul::SoulSessionSummary>,
     /// Legacy Codex model+effort compatibility selection, canonicalized as
     /// `gpt-5.6-terra@high`. New plans use `model_selection` and emit a
     /// harness-facing discovery ID; this field remains for old daemon payloads
@@ -189,6 +192,7 @@ mod tests {
             soul_env: Vec::new(),
             soul_notice: None,
             soul_notice_colored: None,
+            soul: None,
             codex_model: None,
             model_selection: None,
             failover: None,

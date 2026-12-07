@@ -2522,6 +2522,9 @@ fn print_dry_run_and_exit(
         }),
         "transcript": args.transcript.as_ref().map(|p| p.to_string_lossy().to_string()),
         "loop_markers": plan.loop_markers,
+        // The active soul layers this launch would load, so a dry run shows
+        // which org soul applies without starting the agent.
+        "soul": plan.soul,
     });
     println!("{}", serde_json::to_string_pretty(&json).unwrap());
     std::process::exit(0);

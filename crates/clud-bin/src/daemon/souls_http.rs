@@ -419,7 +419,7 @@ fn resolve_refresh_targets(
             if let Some(binding) = cfg.orgs.get(&org) {
                 return vec![(binding.clone(), false)];
             }
-            if cfg.auto_discover_github_org {
+            if config::auto_org_effective(cfg) {
                 if let Ok(src) = config::github_org_default_source(&org) {
                     return vec![(
                         SoulBinding {
@@ -464,7 +464,7 @@ fn refresh_targets_for_cwd(
             if matches!(binding.kind, SoulKind::Git | SoulKind::HttpFile) {
                 targets.push((binding.clone(), false));
             }
-        } else if cfg.auto_discover_github_org && repo_org.is_github() {
+        } else if config::auto_org_effective(cfg) && repo_org.is_github() {
             if let Ok(src) = config::github_org_default_source(&repo_org.org) {
                 if !cache::is_negatively_cached(home, &src) {
                     targets.push((

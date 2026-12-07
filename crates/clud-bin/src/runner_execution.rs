@@ -185,6 +185,7 @@ pub fn run_plan_pty(
     // background thread is stopped on drop at function exit, with a bounded
     // wait (#1172). Inert when cfg.enabled = false.
     crate::toast::launch::publish_demo_toast(&banner_sink);
+    crate::toast::launch::publish_soul_toast(&banner_sink, plan.soul.as_ref());
     let _cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink);
 
     // Issue #79 / #65 / #66: register the console IDropTarget for PTY
@@ -432,6 +433,8 @@ pub fn run_plan_pty(
                 cols,
                 image_id: crate::toast::kitty::image_id_for_process(std::process::id()),
                 process_gear: true,
+                resting_title: (plan.backend == crate::backend::Backend::Antigravity)
+                    .then(|| crate::antigravity_cli::resting_title(plan.soul.as_ref())),
             });
         let exit_code = session::run_raw_pty_pump_with_extras(
             &process,

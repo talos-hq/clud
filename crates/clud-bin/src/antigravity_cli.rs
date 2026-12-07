@@ -291,6 +291,15 @@ pub struct PreparedForegroundLaunch {
     _overlay: Option<mcp::AntigravityOverlay>,
 }
 
+/// Resting terminal title for an Antigravity PTY session: names the active
+/// soul (if any) and points at the `clud ui` dashboard.
+pub(crate) fn resting_title(soul: Option<&crate::soul::SoulSessionSummary>) -> String {
+    match soul {
+        Some(summary) => format!("agy \u{b7} {} \u{b7} clud ui", summary.toast_label()),
+        None => "agy \u{b7} clud ui".to_string(),
+    }
+}
+
 /// Run `clud --antigravity doctor`: locate `agy` and invoke `agy --version`.
 pub fn run_doctor() -> i32 {
     let Some(executable) = installation::locate() else {
@@ -501,6 +510,9 @@ pub fn prepare_foreground_launch(
         }
     }
     insert_leading_flags(&mut prepared_plan, &extra);
+    if !args.dry_run && !skip_overlay && !args.no_daemon && io::stderr().is_terminal() {
+        eprintln!("[clud] app menu / dashboard: run `clud ui`");
+    }
     Ok(Some(PreparedForegroundLaunch {
         plan: prepared_plan,
         selected_conversation,
@@ -2046,5 +2058,26 @@ mod tests {
             .command
             .windows(2)
             .any(|pair| pair == ["--conversation", "conv-123"]));
+    }
+
+    #[test]
+    fn resting_title_names_soul_and_dashboard() {
+        let soul = crate::soul::SoulSessionSummary {
+            layers: vec![crate::soul::SoulLayerSummary {
+                scope: "org:talos-hq".into(),
+                org: Some("talos-hq".into()),
+                name: "Talos Soul".into(),
+                source: "https://github.com/talos-hq/.github".into(),
+                soul_path: "/tmp/SOUL.md".into(),
+                auto_discovered: true,
+                skill_count: 1,
+            }],
+            skills: vec!["advisor".into()],
+        };
+        let title = resting_title(Some(&soul));
+        assert!(title.contains("Talos Soul"), "{title}");
+        assert!(title.contains("[org:talos-hq, auto]"), "{title}");
+        assert!(title.ends_with("clud ui"), "{title}");
+        assert_eq!(resting_title(None), "agy \u{b7} clud ui");
     }
 }
