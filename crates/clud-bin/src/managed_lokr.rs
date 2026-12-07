@@ -613,6 +613,14 @@ mod tests {
         let temporary = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let home = temporary.path().canonicalize().unwrap();
         assert!(find_verified_cached_at(&home).is_none());
+        // A build with a bundled lokr previews that first; the cache-lookup
+        // assertions below still run, only the preview text is skipped.
+        let bundled_build = bundled().is_ok();
+        let assert_preview = |actual: String, expected: &str| {
+            if !bundled_build {
+                assert_eq!(actual, expected);
+            }
+        };
 
         let primary_bytes = fake_native();
         let mut fallback_bytes = fake_native();
@@ -632,9 +640,9 @@ mod tests {
 
         // Empty home yields None and development PATH lookup preview.
         assert!(find_verified_cached_in(&home, &specs).is_none());
-        assert_eq!(
+        assert_preview(
             preview_with(Some(&home), &specs),
-            "lokr (development PATH lookup)"
+            "lokr (development PATH lookup)",
         );
 
         // When primary is absent and fallback (e.g. Linux musl) is cached, fallback resolves.
@@ -646,9 +654,9 @@ mod tests {
             find_verified_cached_in(&home, &specs),
             Some(("0.1.0".into(), fallback_path.clone()))
         );
-        assert_eq!(
+        assert_preview(
             preview_with(Some(&home), &specs),
-            format!("cached pinned lokr 0.1.0 at {}", fallback_path.display())
+            &format!("cached pinned lokr 0.1.0 at {}", fallback_path.display()),
         );
 
         // When primary (e.g. Linux GNU) is also cached, primary takes precedence.
@@ -660,17 +668,17 @@ mod tests {
             find_verified_cached_in(&home, &specs),
             Some(("0.1.0".into(), primary_path.clone()))
         );
-        assert_eq!(
+        assert_preview(
             preview_with(Some(&home), &specs),
-            format!("cached pinned lokr 0.1.0 at {}", primary_path.display())
+            &format!("cached pinned lokr 0.1.0 at {}", primary_path.display()),
         );
 
         // Tampering with the primary cached binary fails closed even though fallback is intact.
         std::fs::write(&primary_path, b"tampered").unwrap();
         assert!(find_verified_cached_in(&home, &specs).is_none());
-        assert_eq!(
+        assert_preview(
             preview_with(Some(&home), &specs),
-            "lokr (development PATH lookup)"
+            "lokr (development PATH lookup)",
         );
 
         // Size mismatch (appended trailing byte) also fails closed.
