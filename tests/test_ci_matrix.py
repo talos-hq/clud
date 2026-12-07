@@ -984,14 +984,26 @@ def test_harness_claude_install_falls_back_from_broken_npm_mirror(tmp_path: Path
               exit 1
             fi
             prefix=""
+            usercfg=""
+            globalcfg=""
             while [[ $# -gt 0 ]]; do
               if [[ "$1" == "--prefix" ]]; then
                 prefix="$2"
                 shift 2
+              elif [[ "$1" == --userconfig=* ]]; then
+                usercfg="${{1#--userconfig=}}"
+                shift
+              elif [[ "$1" == --globalconfig=* ]]; then
+                globalcfg="${{1#--globalconfig=}}"
+                shift
               else
                 shift
               fi
             done
+            if [[ -n "$usercfg" && "$usercfg" == "$globalcfg" ]]; then
+              echo "double-loading config $globalcfg" >&2
+              exit 1
+            fi
             mkdir -p "$prefix/bin"
             printf '#!/usr/bin/env bash\\necho 2.1.306\\n' > "$prefix/bin/claude"
             chmod +x "$prefix/bin/claude"
@@ -1023,8 +1035,14 @@ def test_harness_claude_install_falls_back_from_broken_npm_mirror(tmp_path: Path
     assert len(calls) == 2
     assert calls[0].startswith("http://172.17.0.1:7879/npm/|")
     assert calls[1].startswith("|")
-    assert "--userconfig=/dev/null" in calls[1]
-    assert "--globalconfig=/dev/null" in calls[1]
+    expected_user = runner_temp / "npm-empty-userconfig"
+    expected_global = runner_temp / "npm-empty-globalconfig"
+    assert f"--userconfig={expected_user}" in calls[1]
+    assert f"--globalconfig={expected_global}" in calls[1]
+    assert expected_user.exists()
+    assert expected_user.read_text(encoding="utf-8") == ""
+    assert expected_global.exists()
+    assert expected_global.read_text(encoding="utf-8") == ""
     assert str(runner_temp / "clud-npm-global" / "bin") in gh_path.read_text(encoding="utf-8")
 
 

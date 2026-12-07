@@ -130,8 +130,16 @@ jobs:
             current="${npm_config_registry:-${NPM_CONFIG_REGISTRY:-}}"
             if [[ -n "$current" ]]; then
               echo "::warning::npm install failed via configured registry ($current); retrying with npm default registry (#3059)"
+              # npm 11 rejects loading the same path as both userconfig and
+              # globalconfig ("double-loading config"), so use two distinct
+              # empty files instead of /dev/null twice.
+              empty_user_cfg="$RUNNER_TEMP/npm-empty-userconfig"
+              empty_global_cfg="$RUNNER_TEMP/npm-empty-globalconfig"
+              : > "$empty_user_cfg"
+              : > "$empty_global_cfg"
               env -u npm_config_registry -u NPM_CONFIG_REGISTRY \
-                npm install --global --prefix "$prefix" --userconfig=/dev/null --globalconfig=/dev/null "$pkg"
+                npm install --global --prefix "$prefix" \
+                --userconfig="$empty_user_cfg" --globalconfig="$empty_global_cfg" "$pkg"
             else
               exit 1
             fi
