@@ -223,12 +223,18 @@ impl PlanFacts {
     /// with (before any overlay).
     pub fn facts(&self, ambient: &[(String, String)]) -> Facts {
         let model = self.wire_model.as_deref();
+        let remote_proxy = env_lookup(ambient, crate::remote_connect::proxy::ORIGIN).is_some();
         Facts {
             route: self.route,
             ambient_max_context: numeric(env_lookup(ambient, MAX_CONTEXT_ENV)),
             ambient_compact_window: numeric(env_lookup(ambient, AUTO_COMPACT_WINDOW_ENV)),
-            model_window: model
-                .and_then(crate::server_settings::effective_context_window_with_source),
+            model_window: model.and_then(|wire| {
+                if remote_proxy {
+                    crate::server_settings::built_in_effective_context_window_with_source(wire)
+                } else {
+                    crate::server_settings::effective_context_window_with_source(wire)
+                }
+            }),
             catalog_compact_window: model
                 .and_then(crate::provider_catalog::model_by_wire_id)
                 .and_then(|row| row.claude_compact_window),

@@ -1,7 +1,7 @@
 //! Native launch + mock harness HTTP probe, without Bosn or provider credentials.
 use crate::{common, exe};
 use running_process::{
-    CommandSpec, NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode,
+    CommandSpec, NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode, StreamKind,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -72,6 +72,166 @@ fn remote_proxy_launch_uses_session_bearer_without_local_provider_credentials() 
     assert_eq!(value["bridged_reply_received"], true, "{value}");
     assert!(!home.join(".clud/credentials").exists());
     server.join().unwrap();
+}
+
+/// #3141: `--dry-run` and real child launches inside a remote proxy session
+/// must report and propagate the served context window for the proxy model
+/// (`deepseek/deepseek-v4.1-flash-1017`), matching `clud --openrouter`.
+#[test]
+fn remote_proxy_dry_run_reports_deepseek_context_window() {
+    let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = root.path().join("empty-home");
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let name = if clud::platform::host::WINDOWS {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    std::fs::copy(common::mock_agent_path(), bin.join(name)).unwrap();
+    let env = deepseek_proxy_env(root.path(), &home, &bin);
+
+    let dry_run = run_stdout(&env, root.path(), &["--dry-run", "-p", "hello"]);
+    let value: serde_json::Value = serde_json::from_str(&dry_run).unwrap();
+    assert_eq!(
+        value["route"]["context"]["max_tokens"], 1_048_576,
+        "{}",
+        value["route"]["context"]
+    );
+    assert_eq!(
+        value["launch_context"]["max_context_tokens"]["value"], 1_048_576,
+        "{}",
+        value["launch_context"]
+    );
+    assert_eq!(
+        value["launch_context"]["max_context_tokens"]["source"], "served",
+        "{}",
+        value["launch_context"]
+    );
+    assert_eq!(
+        value["launch_context"]["auto_compact_window"]["source"], "unset",
+        "{}",
+        value["launch_context"]
+    );
+    assert!(
+        !home.join(".clud/cache/server-settings").exists(),
+        "remote proxy --dry-run must not trigger server-settings cache/network I/O"
+    );
+    assert!(
+        !home.join(".clud/credentials").exists(),
+        "remote proxy --dry-run must not touch local credentials"
+    );
+
+    let child_out = run_stdout(&env, root.path(), &["--safe", "--no-daemon", "-p", "hello"]);
+    let child_report: serde_json::Value = serde_json::from_str(child_out.trim()).unwrap();
+    assert_eq!(
+        child_report["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576",
+        "{child_report}"
+    );
+    assert!(
+        !home.join(".clud/cache/server-settings").exists(),
+        "remote proxy child launch must not trigger server-settings cache/network I/O"
+    );
+    assert!(
+        !home.join(".clud/credentials").exists(),
+        "remote proxy child launch must not touch local credentials"
+    );
+}
+
+fn deepseek_proxy_env(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    bin: &std::path::Path,
+) -> Vec<(String, String)> {
+    let mut env: Vec<_> = std::env::vars()
+        .filter(|(key, _)| {
+            !["HOME", "USERPROFILE", "PATH"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+                && ![
+                    "ANTHROPIC",
+                    "OPENAI",
+                    "OPENROUTER",
+                    "CLAUDE",
+                    "CLUD",
+                    "HERMES",
+                ]
+                .iter()
+                .any(|prefix| key.to_ascii_uppercase().starts_with(prefix))
+        })
+        .collect();
+    for (key, value) in [
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("USERPROFILE", home.to_string_lossy().into_owned()),
+        ("PATH", bin.to_string_lossy().into_owned()),
+        ("CLUD_REMOTE_PROXY_ORIGIN", "https://clud.bot".into()),
+        (
+            "CLUD_REMOTE_PROXY_TOKEN",
+            "ct_integration_session_only_123456".into(),
+        ),
+        (
+            "CLUD_REMOTE_PROXY_MODEL",
+            "deepseek/deepseek-v4.1-flash-1017".into(),
+        ),
+        (
+            "CLAUDE_CONFIG_DIR",
+            root.join("isolated/claude").to_string_lossy().into_owned(),
+        ),
+        ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "150000".into()),
+    ] {
+        env.push((key.into(), value));
+    }
+    env
+}
+
+fn run_stdout(env: &[(String, String)], root: &std::path::Path, args: &[&str]) -> String {
+    let mut argv = vec![exe::bin_path("clud", option_env!("CARGO_BIN_EXE_clud"))
+        .to_string_lossy()
+        .into_owned()];
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    let process = NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(argv),
+        cwd: Some(root.to_path_buf()),
+        env: Some(env.to_vec()),
+        capture: true,
+        stderr_mode: StderrMode::Pipe,
+        creationflags: None,
+        create_process_group: false,
+        stdin_mode: StdinMode::Null,
+        nice: None,
+        address_space_limit_bytes: None,
+    });
+    process.start().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    loop {
+        match process.read_combined(Some(Duration::from_millis(100))) {
+            ReadStatus::Line(event) => {
+                let target = if event.stream == StreamKind::Stdout {
+                    &mut stdout
+                } else {
+                    &mut stderr
+                };
+                target.push_str(&String::from_utf8_lossy(&event.line));
+                target.push('\n');
+            }
+            ReadStatus::Eof => break,
+            ReadStatus::Timeout if Instant::now() >= deadline => {
+                let _ = process.kill();
+                panic!("clud timed out\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            }
+            ReadStatus::Timeout if process.returncode().is_some() => break,
+            ReadStatus::Timeout => {}
+        }
+    }
+    let exit_code = process.wait(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(
+        exit_code, 0,
+        "clud exited {exit_code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    stdout
 }
 
 /// Client report: on a fresh machine `clud remote connect` asked for Claude

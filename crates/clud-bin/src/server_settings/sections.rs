@@ -178,11 +178,25 @@ pub fn model_contexts() -> &'static ModelContexts {
     SETTINGS.get_or_init(|| super::snapshot().section())
 }
 
+/// Built-in context windows compiled into the binary (`EMBEDDED_JSON`),
+/// decoded once with no disk cache or network fetch (#3141).
+fn built_in_model_contexts() -> &'static ModelContexts {
+    static SETTINGS: OnceLock<ModelContexts> = OnceLock::new();
+    SETTINGS.get_or_init(super::built_in)
+}
+
 /// The window to teach the harness for `wire_id` (#1258): the catalog's
 /// reviewed `claude_max_context_tokens` wins when it has one, otherwise the
 /// served datasheet row, and `None` when neither source knows the ID.
 pub fn effective_context_window(wire_id: &str) -> Option<u32> {
     effective_context_window_with_source(wire_id).map(|(tokens, _)| tokens)
+}
+
+/// Like [`effective_context_window`], but reads only the compiled-in catalog
+/// and embedded `model_contexts` section — never touching `~/.clud` or the
+/// network (#3141). Used by remote proxy sessions, which leave no local state.
+pub fn built_in_effective_context_window(wire_id: &str) -> Option<u32> {
+    built_in_effective_context_window_with_source(wire_id).map(|(tokens, _)| tokens)
 }
 
 /// Which source [`effective_context_window`] took its value from (#1675).
@@ -209,6 +223,23 @@ pub fn effective_context_window_with_source(wire_id: &str) -> Option<(u32, Conte
         }
     }
     model_contexts()
+        .windows
+        .get(wire_id)
+        .copied()
+        .map(|tokens| (tokens, ContextWindowSource::Served))
+}
+
+/// Like [`effective_context_window_with_source`], restricted to compiled-in
+/// data with zero disk cache or network I/O (#3141).
+pub fn built_in_effective_context_window_with_source(
+    wire_id: &str,
+) -> Option<(u32, ContextWindowSource)> {
+    if let Some(tokens) = provider_catalog::model_by_wire_id(wire_id)
+        .and_then(|entry| entry.claude_max_context_tokens)
+    {
+        return Some((tokens, ContextWindowSource::Catalog));
+    }
+    built_in_model_contexts()
         .windows
         .get(wire_id)
         .copied()
@@ -499,6 +530,27 @@ mod tests {
         // Neither source: nothing, which leaves today's behavior unchanged.
         assert_eq!(
             effective_context_window("definitely/not-a-real-model"),
+            None
+        );
+    }
+
+    #[test]
+    fn built_in_effective_context_window_reads_catalog_and_embedded_datasheet() {
+        assert_eq!(
+            built_in_effective_context_window_with_source("gpt-6-sol"),
+            Some((1_050_000, ContextWindowSource::Catalog))
+        );
+        let embedded = built_in::<ModelContexts>()
+            .windows
+            .get("deepseek/deepseek-v4.1-flash-1017")
+            .copied()
+            .expect("embedded seed covers default remote proxy model");
+        assert_eq!(
+            built_in_effective_context_window_with_source("deepseek/deepseek-v4.1-flash-1017"),
+            Some((embedded, ContextWindowSource::Served))
+        );
+        assert_eq!(
+            built_in_effective_context_window("definitely/not-a-real-model"),
             None
         );
     }

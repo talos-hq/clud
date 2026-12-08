@@ -1163,3 +1163,47 @@ fn the_direct_test_upstream_needs_the_integration_gate() {
     let ungated = Ambient::from_child_env(&env(&[(TEST_DIRECT_UPSTREAM_ENV, url)]));
     assert_eq!(ungated.direct_upstream_url, None);
 }
+
+#[test]
+fn ambient_and_native_route_resolve_remote_proxy_context_for_claude_only() {
+    let env = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect::<Vec<_>>()
+    };
+
+    // Without CLUD_REMOTE_PROXY_ORIGIN, CLUD_REMOTE_PROXY_MODEL is ignored.
+    let without_origin = Ambient::from_child_env(&env(&[(
+        "CLUD_REMOTE_PROXY_MODEL",
+        "deepseek/deepseek-v4.1-flash-1017",
+    )]));
+    assert_eq!(without_origin.remote_proxy_model, None);
+
+    // Last-entry-wins and trims whitespace when origin is present.
+    let with_origin = Ambient::from_child_env(&env(&[
+        ("CLUD_REMOTE_PROXY_ORIGIN", "https://clud.bot"),
+        ("CLUD_REMOTE_PROXY_MODEL", "vendor/stale-model"),
+        (
+            "CLUD_REMOTE_PROXY_MODEL",
+            "  deepseek/deepseek-v4.1-flash-1017  ",
+        ),
+    ]));
+    assert_eq!(
+        with_origin.remote_proxy_model.as_deref(),
+        Some("deepseek/deepseek-v4.1-flash-1017")
+    );
+
+    // Claude native plan picks up the remote proxy model's built-in window.
+    let catalog = catalog();
+    let claude_plan = plan(ModelProvider::Claude, Backend::Claude);
+    let claude_route = resolve_with_catalog(&claude_plan, &with_origin, &catalog, false);
+    assert_eq!(claude_route.backend, RouteBackend::Native);
+    assert_eq!(claude_route.context.max_tokens, Some(1_048_576));
+
+    // Non-Claude native plans ignore remote_proxy_model.
+    let codex_plan = plan(ModelProvider::Codex, Backend::Codex);
+    let codex_route = resolve_with_catalog(&codex_plan, &with_origin, &catalog, false);
+    assert_eq!(codex_route.backend, RouteBackend::Native);
+    assert_eq!(codex_route.context.max_tokens, None);
+}
