@@ -8001,9 +8001,13 @@ mod tests {
         );
 
         // Git-clone outside `.extern-repos/` inside a real git repo -> {"decision": "deny", ...}
-        let repo_cwd = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .to_string_lossy()
-            .into_owned();
+        // Build a runtime temp repo rather than using `env!("CARGO_MANIFEST_DIR")`,
+        // which bakes the Linux build-host path into cross-compiled test bundles
+        // where that path does not exist on macOS / Linux-arm exec runners.
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        crate::worktrees::run_git(&repo_dir, &["init", "-q"]).unwrap();
+        let repo_cwd = repo_dir.to_string_lossy().into_owned();
         let clone_outside = json!({
             "toolCall": {
                 "id": "t2c",

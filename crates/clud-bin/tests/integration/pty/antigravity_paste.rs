@@ -146,12 +146,15 @@ fn antigravity_ctrl_c_restores_kitty_keyboard_and_modify_other_keys_modes() {
     )
     .expect("write ansi script");
 
+    let started = tmp.path().join("started.json");
     let argv = vec![
         agent.to_string_lossy().to_string(),
         "--mock-ansi-script".to_string(),
         script.to_string_lossy().to_string(),
+        "--mock-started-file".to_string(),
+        started.to_string_lossy().to_string(),
         "--mock-sleep-ms".to_string(),
-        "10000".to_string(),
+        "20000".to_string(),
     ];
     let process = NativePtyProcess::new(argv, None, None, 24, 80, None).expect("new pty");
     process.set_echo(false);
@@ -160,8 +163,16 @@ fn antigravity_ctrl_c_restores_kitty_keyboard_and_modify_other_keys_modes() {
     let mut keyboard = clud::session::KeyboardEnhancementGuard::with_pushed(false);
     let interrupted = std::sync::Arc::new(AtomicBool::new(false));
     let flag = std::sync::Arc::clone(&interrupted);
+    let started_for_thread = started.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1200));
+        // Wait for mock-agent to emit and flush its ANSI script (written
+        // before `--mock-started-file`), then let the pump reader drain those
+        // bytes into the tracker before signalling Ctrl+C.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !started_for_thread.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(300));
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     let mut hooks = NoopHooks;
