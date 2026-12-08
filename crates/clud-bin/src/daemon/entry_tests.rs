@@ -782,3 +782,44 @@ fn antigravity_centralized_session_kind_and_repeat_command() {
     );
     assert!(repeat_cmd.iter().any(|arg| arg == "loop"), "{repeat_cmd:?}");
 }
+
+#[test]
+fn is_special_command_matches_daemon_and_session_controls_only() {
+    for argv in [
+        &["clud", "daemon", "api-info", "--json"][..],
+        &["clud", "daemon", "restart"][..],
+        &["clud", "daemon", "stop"][..],
+        &["clud", "daemon", "running-process", "--json"][..],
+        &["clud", "daemon", "orphan-status"][..],
+        &["clud", "list"][..],
+        &["clud", "attach"][..],
+        &["clud", "kill", "--all"][..],
+        &["clud", "slay"][..],
+        &["clud", "top", "--once"][..],
+        &["clud", "logs"][..],
+        &["clud", "inject", "sess-1", "hi"][..],
+        &["clud", "session", "show", "sess-1"][..],
+        &["clud", "session", "new"][..],
+    ] {
+        let args = parse_args(argv);
+        assert!(
+            is_special_command(&args),
+            "expected daemon special command for {argv:?}"
+        );
+    }
+
+    for argv in [
+        &["clud"][..],
+        &["clud", "-p", "hello"][..],
+        &["clud", "do", "fix bug"][..],
+        &["clud", "loop", "check"][..],
+        &["clud", "fix"][..],
+        &["clud", "session", "stats"][..],
+    ] {
+        let args = parse_args(argv);
+        assert!(
+            !is_special_command(&args),
+            "did not expect daemon special command for {argv:?}"
+        );
+    }
+}

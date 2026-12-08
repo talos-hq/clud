@@ -80,7 +80,9 @@ pub use client::{
     try_request_orphan_reap, ForegroundClientLease, GcPurgeOutcome, LEDGER_QUERY_TIMEOUT,
 };
 pub(crate) use client_compat::compare_versions as compare_daemon_versions;
-pub use entry::{experimental_enabled, handle_special_command, run_centralized_session};
+pub use entry::{
+    experimental_enabled, handle_special_command, is_special_command, run_centralized_session,
+};
 /// Issue #1606: `--clean-worktrees` shares the daemon's repo-worktree
 /// verdict, probe and reclaim executor through this one bridge.
 pub(crate) use gc_service::repo_worktree_cli;

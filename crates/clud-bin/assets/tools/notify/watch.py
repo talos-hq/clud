@@ -194,8 +194,16 @@ class DaemonDownError(Exception):
     pass
 
 
+def run_clud(subargs: list[str], timeout: int) -> tuple[int, str, str]:
+    """Run a clud subcommand, retrying with `--harness default` on legacy Antigravity refusal."""
+    code, out, err = run([clud_exe(), *subargs], timeout=timeout)
+    if code != 0 and "antigravity cannot be combined" in err.lower():
+        code, out, err = run([clud_exe(), "--harness", "default", *subargs], timeout=timeout)
+    return code, out, err
+
+
 def daemon_info() -> tuple[str, str]:
-    code, out, err = run([clud_exe(), "daemon", "api-info", "--json"], timeout=20)
+    code, out, err = run_clud(["daemon", "api-info", "--json"], timeout=20)
     try:
         info = json.loads(out)
     except ValueError:
@@ -226,7 +234,7 @@ def fetch_session(base_url: str, token: str, sid: str) -> dict | None:
 
 def pty_running_ids() -> set[str]:
     """Ids in the RUNNING table of `clud list` (stops at the API table)."""
-    code, out, err = run([clud_exe(), "list"], timeout=30)
+    code, out, err = run_clud(["list"], timeout=30)
     if code != 0:
         raise DaemonDownError(f"`clud list` failed (exit {code}): {err.strip()[:200]}")
     return parse_pty_running(out)

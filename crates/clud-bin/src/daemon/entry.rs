@@ -698,6 +698,34 @@ fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// True when `args.command` is a self-contained daemon or session-control
+/// subcommand handled by [`handle_special_command`]. Used by `main.rs` to
+/// dispatch these commands before backend/harness resolution so saved launch
+/// settings (such as `harness.default = "antigravity"`) or provider env
+/// policies cannot break daemon discovery (`clud daemon api-info --json`) or
+/// session administration.
+pub fn is_special_command(args: &Args) -> bool {
+    matches!(
+        &args.command,
+        Some(
+            Command::Attach { .. }
+                | Command::Kill { .. }
+                | Command::Slay
+                | Command::List { .. }
+                | Command::Session {
+                    action: crate::args::SessionAction::New(_)
+                        | crate::args::SessionAction::Show { .. }
+                }
+                | Command::Top(_)
+                | Command::Logs(_)
+                | Command::Daemon { .. }
+                | Command::Inject(_)
+                | Command::InternalDaemon { .. }
+                | Command::InternalWorker(_)
+        )
+    )
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"

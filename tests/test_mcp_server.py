@@ -717,3 +717,77 @@ def test_discover_api_explicit_non_skew_failure_does_not_leak_to_ambient_daemon(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_discover_api_retries_with_harness_default_on_antigravity_subcommand_error(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """Legacy clud rejecting `daemon api-info` recovers via `--harness default`."""
+    impl = tmp_path / "agy_old_clud_impl.py"
+    impl.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--harness', 'default', 'daemon', 'api-info', '--json']:\n"
+        "    print(json.dumps({'base_url': 'http://127.0.0.1:4444', 'token': 'agy-recovered'}))\n"
+        "    sys.exit(0)\n"
+        "sys.stderr.write('Antigravity cannot be combined with a clud subcommand\\n')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        launcher = tmp_path / "agy-old-clud.cmd"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8"
+        )
+    else:
+        launcher = tmp_path / "agy-old-clud"
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8"
+        )
+        launcher.chmod(0o755)
+
+    monkeypatch.setenv("CLUD_BIN", str(launcher))
+    monkeypatch.delenv("CLUD_DAEMON_STATE_DIR", raising=False)
+    endpoint = asyncio.run(bridge._discover_api())
+    assert endpoint.base_url == "http://127.0.0.1:4444"
+    assert endpoint.token == "agy-recovered"
+
+
+def test_discover_api_falls_back_to_v1_health_when_antigravity_retry_still_fails(
+    bridge, tmp_path: Path, monkeypatch
+) -> None:
+    """When Antigravity subcommand refusal persists, fall back to live daemon.json."""
+    server, thread = _health_server("live-agy-token")
+    try:
+        port = server.server_address[1]
+        home = tmp_path / "home"
+        state_dir = home / ".clud" / "state"
+        state_dir.mkdir(parents=True)
+        (state_dir / "daemon.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "port": 1,
+                    "dashboard_port": port,
+                    "api_token": "live-agy-token",
+                    "version": "2.8.77",
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_clud = _failing_clud(
+            tmp_path,
+            "Antigravity cannot be combined with a clud subcommand\n",
+            name="agy-stuck-clud",
+        )
+        monkeypatch.setenv("CLUD_BIN", old_clud)
+        monkeypatch.delenv("CLUD_DAEMON_STATE_DIR", raising=False)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        endpoint = asyncio.run(bridge._discover_api())
+        assert endpoint.base_url == f"http://127.0.0.1:{port}"
+        assert endpoint.token == "live-agy-token"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

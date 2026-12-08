@@ -78,6 +78,20 @@ fn run(mut args: args::Args) {
     if let Some(code) = dispatch_maintenance(&args) {
         std::process::exit(code);
     }
+    // Daemon and session-control subcommands (`daemon api-info`, `list`,
+    // `attach`, `kill`, `top`, `logs`, `inject`, `session new/show`,
+    // `__daemon`, `__worker`) never launch a foreground harness through
+    // `resolve_launch`. Dispatch them here so saved harness/provider settings
+    // (e.g. `harness.default = "antigravity"`) or provider env policies cannot
+    // block daemon discovery or session management, while an explicit
+    // `--antigravity` flag still reaches Antigravity validation below.
+    if !args.targets_antigravity() && daemon::is_special_command(&args) {
+        let interrupted = startup::install_ctrl_c_flag(args.verbose);
+        if let Some(exit_code) = daemon::handle_special_command(&args, interrupted.as_ref()) {
+            flush_ctrl_c_exit_event(ctrl_c_track::InvocationKind::Attach, exit_code);
+            std::process::exit(exit_code);
+        }
+    }
     // Before routing and every daemon, session or backend phase: a hook payload
     // on stdin exits here and can never become a harness prompt.
     let piped_prompt = read_piped_prompt(&args);
@@ -98,10 +112,6 @@ fn run(mut args: args::Args) {
     prepare_computer_use(&mut args, launch.target);
 
     let interrupted = startup::install_ctrl_c_flag(args.verbose);
-    if let Some(exit_code) = daemon::handle_special_command(&args, interrupted.as_ref()) {
-        flush_ctrl_c_exit_event(ctrl_c_track::InvocationKind::Attach, exit_code);
-        std::process::exit(exit_code);
-    }
     prepare_launch_host(&args, launch.target, auto_fix_hooks);
     admit_provider_bridge(&args, launch.target);
     set_daemon_spawn_authority(&args);
@@ -597,23 +607,8 @@ fn validate_or_dispatch_antigravity(
                 | args::Command::Up { .. }
                 | args::Command::Rebase
         );
-        let is_daemon_or_utility = matches!(
-            cmd,
-            args::Command::Attach { .. }
-                | args::Command::Kill { .. }
-                | args::Command::Slay
-                | args::Command::List { .. }
-                | args::Command::Top(_)
-                | args::Command::Logs(_)
-                | args::Command::Daemon { .. }
-                | args::Command::Session { .. }
-                | args::Command::Inject(_)
-                | args::Command::InternalDaemon { .. }
-                | args::Command::InternalWorker(_)
-                | args::Command::Workflow(_)
-                | args::Command::Wasm { .. }
-        );
-        if is_daemon_or_utility && !args.targets_antigravity() {
+        let is_utility = matches!(cmd, args::Command::Workflow(_) | args::Command::Wasm { .. });
+        if is_utility && !args.targets_antigravity() {
             return None;
         }
         if !is_workflow {
