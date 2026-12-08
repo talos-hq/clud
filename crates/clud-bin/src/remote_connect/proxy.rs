@@ -460,6 +460,24 @@ mod tests {
             Some("786432")
         );
 
+        // Unknown models absent from catalog and model_contexts emit no window.
+        let unknown = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "definitely/not-a-real-model-3141",
+        )
+        .unwrap();
+        let unknown_env: BTreeMap<_, _> = unknown
+            .environment(Vec::new(), config.path())
+            .into_iter()
+            .collect();
+        assert_eq!(unknown_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+        assert_eq!(unknown_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+    }
+
+    #[test]
+    fn proxy_environment_trims_model_and_matches_context_key_per_host_os() {
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         // Whitespace-padded proxy models are trimmed so lookup succeeds.
         let padded = SessionProxy::new(
             "https://clud.bot",
@@ -483,7 +501,7 @@ mod tests {
         );
 
         // Env-key case sensitivity follows the host OS (`os_env_key_eq`).
-        let lower_case: BTreeMap<_, _> = deepseek
+        let lower_case: BTreeMap<_, _> = padded
             .environment(
                 vec![("claude_code_max_context_tokens".into(), "12345".into())],
                 config.path(),
@@ -506,19 +524,5 @@ mod tests {
                 Some("1048576")
             );
         }
-
-        // Unknown models absent from catalog and model_contexts emit no window.
-        let unknown = SessionProxy::new(
-            "https://clud.bot",
-            BEARER,
-            "definitely/not-a-real-model-3141",
-        )
-        .unwrap();
-        let unknown_env: BTreeMap<_, _> = unknown
-            .environment(Vec::new(), config.path())
-            .into_iter()
-            .collect();
-        assert_eq!(unknown_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
-        assert_eq!(unknown_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
     }
 }
