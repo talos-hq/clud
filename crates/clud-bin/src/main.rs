@@ -2518,7 +2518,8 @@ fn print_dry_run_and_exit(
             let ambient: Vec<(String, String)> = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect();
-            clud::foreground_runtime::launch_context_plan_facts(plan).preview(&ambient)
+            clud::foreground_runtime::launch_context_plan_facts_for_env(plan, &ambient)
+                .preview(&ambient)
         }),
         "transcript": args.transcript.as_ref().map(|p| p.to_string_lossy().to_string()),
         "loop_markers": plan.loop_markers,

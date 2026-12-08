@@ -6,9 +6,9 @@ use crate::args::Args;
 use crate::backend::{Backend, HarnessSelection, ModelProvider};
 use zeroize::Zeroizing;
 
-const ORIGIN: &str = "CLUD_REMOTE_PROXY_ORIGIN";
+pub(crate) const ORIGIN: &str = "CLUD_REMOTE_PROXY_ORIGIN";
 const TOKEN: &str = "CLUD_REMOTE_PROXY_TOKEN";
-const MODEL: &str = "CLUD_REMOTE_PROXY_MODEL";
+pub(crate) const MODEL: &str = "CLUD_REMOTE_PROXY_MODEL";
 /// The loopback model endpoint of the session socket (`bridge.rs`), when the
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
@@ -32,13 +32,14 @@ impl SessionProxy {
         {
             return Err("invalid remote session bearer".into());
         }
-        if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        let trimmed_model = model.trim();
+        if trimmed_model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
             return Err("invalid remote proxy model".into());
         }
         Ok(Self {
             origin: origin.to_string(),
             token: Zeroizing::new(token.into()),
-            model: model.into(),
+            model: trimmed_model.into(),
             bridge: None,
         })
     }
@@ -118,6 +119,22 @@ impl SessionProxy {
         ] {
             env.insert(key.into(), value);
         }
+        // #3141: propagate the proxy model's real context window and reviewed
+        // compact threshold from compiled-in metadata (no disk cache or
+        // network fetch), so Claude Code neither warns that the model is
+        // unrecognized nor clamps it to a smaller fallback window.
+        let context = crate::route_plan::built_in_context_policy(Some(&self.model));
+        if let Some(window) = context.auto_compact_window {
+            env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), window.to_string());
+        }
+        if let Some(tokens) = context.max_tokens {
+            let has_max_context = env
+                .keys()
+                .any(|key| crate::route_plan::os_env_key_eq(key, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
+            if !has_max_context {
+                env.insert("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), tokens.to_string());
+            }
+        }
         env.into_iter().collect()
     }
 
@@ -152,6 +169,15 @@ pub fn active() -> bool {
     std::env::var_os(ORIGIN).is_some()
 }
 
+/// The active remote proxy model when inside a consented remote session.
+pub fn active_model() -> Option<String> {
+    active()
+        .then(|| std::env::var(MODEL).ok())
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 fn scrub(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     key.ends_with("_API_KEY")
@@ -167,6 +193,7 @@ fn scrub(key: &str) -> bool {
                 | MODEL
                 | BRIDGE
                 | "CLAUDE_CODE_API_KEY_HELPER"
+                | "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
                 | "CLAUDE_CODE_CUSTOM_HEADERS"
                 | "CLAUDE_CODE_USE_BEDROCK"
                 | "CLAUDE_CODE_USE_VERTEX"
@@ -368,6 +395,133 @@ mod tests {
             assert!(
                 configure_for(&mut args, proxy()).is_err(),
                 "{flag} must not escape the session route"
+            );
+        }
+    }
+
+    /// #3141: remote proxy sessions must propagate the proxy model's context
+    /// window (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`) and scrub stale ambient
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` so Claude Code does not clamp
+    /// DeepSeek's 1M context window or warn that the model is unrecognized.
+    #[test]
+    fn proxy_environment_propagates_context_window_and_scrubs_stale_compact_window() {
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let deepseek = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "deepseek/deepseek-v4.1-flash-1017",
+        )
+        .unwrap();
+        let env: BTreeMap<_, _> = deepseek
+            .environment(
+                vec![("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "150000".into())],
+                config.path(),
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                .map(String::as_str),
+            Some("1048576"),
+            "OpenRouter DeepSeek slug must receive its served 1M context window"
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            None,
+            "stale ambient auto-compact window must be scrubbed"
+        );
+
+        // Explicit ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS is preserved (DD-078 / DD-126).
+        let env_override: BTreeMap<_, _> = deepseek
+            .environment(
+                vec![("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), "524288".into())],
+                config.path(),
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env_override
+                .get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                .map(String::as_str),
+            Some("524288")
+        );
+
+        // Catalog models with a reviewed compact window receive it.
+        let native_ds =
+            SessionProxy::new("https://clud.bot", BEARER, "deepseek-flash[1m]").unwrap();
+        let native_env: BTreeMap<_, _> = native_ds
+            .environment(Vec::new(), config.path())
+            .into_iter()
+            .collect();
+        assert_eq!(
+            native_env
+                .get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+                .map(String::as_str),
+            Some("786432")
+        );
+
+        // Unknown models absent from catalog and model_contexts emit no window.
+        let unknown = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "definitely/not-a-real-model-3141",
+        )
+        .unwrap();
+        let unknown_env: BTreeMap<_, _> = unknown
+            .environment(Vec::new(), config.path())
+            .into_iter()
+            .collect();
+        assert_eq!(unknown_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+        assert_eq!(unknown_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), None);
+    }
+
+    #[test]
+    fn proxy_environment_trims_model_and_matches_context_key_per_host_os() {
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        // Whitespace-padded proxy models are trimmed so lookup succeeds.
+        let padded = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "  deepseek/deepseek-v4.1-flash-1017  ",
+        )
+        .unwrap();
+        let padded_env: BTreeMap<_, _> = padded
+            .environment(Vec::new(), config.path())
+            .into_iter()
+            .collect();
+        assert_eq!(
+            padded_env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        assert_eq!(
+            padded_env
+                .get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                .map(String::as_str),
+            Some("1048576")
+        );
+
+        // Env-key case sensitivity follows the host OS (`os_env_key_eq`).
+        let lower_case: BTreeMap<_, _> = padded
+            .environment(
+                vec![("claude_code_max_context_tokens".into(), "12345".into())],
+                config.path(),
+            )
+            .into_iter()
+            .collect();
+        if crate::platform::host::WINDOWS {
+            assert_eq!(lower_case.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+            assert_eq!(
+                lower_case
+                    .get("claude_code_max_context_tokens")
+                    .map(String::as_str),
+                Some("12345")
+            );
+        } else {
+            assert_eq!(
+                lower_case
+                    .get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                    .map(String::as_str),
+                Some("1048576")
             );
         }
     }

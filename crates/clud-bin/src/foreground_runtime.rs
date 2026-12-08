@@ -327,7 +327,7 @@ impl ForegroundRuntime {
         runtime.apply_session_history(plan);
         if plan.effective_harness() == Backend::Claude && !cfg!(test) {
             crate::launch_context::record_launch(
-                &launch_context_plan_facts(plan),
+                &launch_context_plan_facts_for_env(plan, &ambient),
                 &ambient,
                 &mut runtime.env,
             );
@@ -1076,13 +1076,27 @@ pub fn with_foreground_runtime<ResultValue>(
 
 /// Route, harness, provider and wire model for the launch-context record
 /// (#1675), classified by the same predicates `start_with_secret_store`
-/// branches on. `--dry-run` previews the record from this too.
+/// branches on. Pure with respect to process env; pass ambient env to
+/// [`launch_context_plan_facts_for_env`] when a remote proxy session may be
+/// active.
 pub fn launch_context_plan_facts(plan: &LaunchPlan) -> crate::launch_context::PlanFacts {
-    use crate::launch_context::Route;
+    launch_context_plan_facts_for_env(plan, &[])
+}
+
+/// Like [`launch_context_plan_facts`], inspecting `ambient` for an active
+/// remote proxy session (#3141). `--dry-run` previews the record from this too.
+pub fn launch_context_plan_facts_for_env(
+    plan: &LaunchPlan,
+    ambient: &[(String, String)],
+) -> crate::launch_context::PlanFacts {
+    use crate::launch_context::{env_lookup, Route};
     let selected = plan
         .model_selection
         .as_ref()
         .and_then(|selection| selection.wire_model.clone());
+    let remote_proxy_active = plan.effective_harness() == Backend::Claude
+        && plan.model_provider() == ModelProvider::Claude
+        && env_lookup(ambient, crate::remote_connect::proxy::ORIGIN).is_some();
     let (route, wire_model) = if is_unified(plan) {
         (Route::UnifiedGateway, selected)
     } else if is_codex_via_claude(plan) {
@@ -1090,6 +1104,11 @@ pub fn launch_context_plan_facts(plan: &LaunchPlan) -> crate::launch_context::Pl
     } else if is_anthropic_compat_via_claude(plan) {
         let model = direct_wire_model(plan.model_provider(), plan.model_selection.as_ref());
         (Route::Direct, model.map(str::to_string))
+    } else if remote_proxy_active {
+        let proxy_model = env_lookup(ambient, crate::remote_connect::proxy::MODEL)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        (Route::Direct, proxy_model.or(selected))
     } else {
         (Route::Native, selected)
     };
@@ -3836,6 +3855,40 @@ pub(crate) mod tests {
             let text = serde_json::to_string(&launched).unwrap();
             assert!(!text.contains("openrouter-routing-secret"));
         }
+    }
+
+    #[test]
+    fn launch_context_plan_facts_for_env_classifies_remote_proxy_for_claude_only() {
+        use crate::launch_context::{Route, Source};
+        let claude_plan = plan(ModelProvider::Claude, Backend::Claude);
+        let proxy_ambient = vec![
+            (
+                "CLUD_REMOTE_PROXY_ORIGIN".to_string(),
+                "https://clud.bot".to_string(),
+            ),
+            (
+                "CLUD_REMOTE_PROXY_MODEL".to_string(),
+                "  deepseek/deepseek-v4.1-flash-1017  ".to_string(),
+            ),
+        ];
+        // Pure helper ignores process env and classifies native Claude as Native.
+        assert_eq!(launch_context_plan_facts(&claude_plan).route, Route::Native);
+        // Env-aware helper classifies remote proxy Claude plans as Direct.
+        let proxy_facts = launch_context_plan_facts_for_env(&claude_plan, &proxy_ambient);
+        assert_eq!(proxy_facts.route, Route::Direct);
+        assert_eq!(
+            proxy_facts.wire_model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        let preview = proxy_facts.preview(&proxy_ambient);
+        assert_eq!(preview.max_context_tokens.value, Some(1_048_576));
+        assert_eq!(preview.max_context_tokens.source, Source::Served);
+
+        // Non-Claude harness plans must not be reclassified as remote proxy.
+        let codex_plan = plan(ModelProvider::Codex, Backend::Codex);
+        let codex_facts = launch_context_plan_facts_for_env(&codex_plan, &proxy_ambient);
+        assert_eq!(codex_facts.route, Route::Native);
+        assert_eq!(codex_facts.wire_model, None);
     }
 
     #[test]

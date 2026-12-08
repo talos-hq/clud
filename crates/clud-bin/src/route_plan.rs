@@ -103,6 +103,10 @@ pub struct Ambient {
     /// test can point `clud --openrouter` at a scripted local model. Release
     /// builds and ordinary runs never read it.
     pub direct_upstream_url: Option<String>,
+    /// #3141: active remote session proxy model (`CLUD_REMOTE_PROXY_MODEL` when
+    /// `CLUD_REMOTE_PROXY_ORIGIN` is set), so `route.context` reflects the
+    /// context window `SessionProxy::environment()` propagates.
+    pub remote_proxy_model: Option<String>,
 }
 
 /// The direct-route test upstream variable; see [`Ambient::direct_upstream_url`].
@@ -138,6 +142,17 @@ impl Ambient {
                     .find(|(name, _)| name == key)
                     .map(|(_, value)| value.clone())
             }),
+            remote_proxy_model: env
+                .iter()
+                .any(|(key, _)| os_env_key_eq(key, crate::remote_connect::proxy::ORIGIN))
+                .then(|| {
+                    env.iter()
+                        .rev()
+                        .find(|(key, _)| os_env_key_eq(key, crate::remote_connect::proxy::MODEL))
+                        .map(|(_, value)| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                })
+                .flatten(),
         }
     }
 
@@ -150,6 +165,7 @@ impl Ambient {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty()),
             direct_upstream_url: test_direct_upstream(|key| std::env::var(key).ok()),
+            remote_proxy_model: crate::remote_connect::proxy::active_model(),
         }
     }
 }
@@ -620,12 +636,25 @@ fn pinned_slots(
 /// The context window a wire id is served with: the catalog's reviewed compact
 /// window and the served datasheet's exact window, keyed on the same id on
 /// every backend (divergence #3).
-fn context_policy(wire_id: Option<&str>) -> ContextPolicy {
+pub(crate) fn context_policy(wire_id: Option<&str>) -> ContextPolicy {
     let Some(wire_id) = wire_id else {
         return ContextPolicy::default();
     };
     ContextPolicy {
         max_tokens: crate::server_settings::effective_context_window(wire_id),
+        auto_compact_window: crate::provider_catalog::model_by_wire_id(wire_id)
+            .and_then(|row| row.claude_compact_window),
+    }
+}
+
+/// Like [`context_policy`], restricted to compiled-in catalog and embedded
+/// `model_contexts` data (no disk cache writes or network fetches, #3141).
+pub(crate) fn built_in_context_policy(wire_id: Option<&str>) -> ContextPolicy {
+    let Some(wire_id) = wire_id else {
+        return ContextPolicy::default();
+    };
+    ContextPolicy {
+        max_tokens: crate::server_settings::built_in_effective_context_window(wire_id),
         auto_compact_window: crate::provider_catalog::model_by_wire_id(wire_id)
             .and_then(|row| row.claude_compact_window),
     }
@@ -877,11 +906,16 @@ pub fn route_of(plan: &LaunchPlan, ambient: &Ambient) -> ResolvedRoute {
 
 /// Resolve the route against the process's cached catalog.
 pub fn resolve(plan: &LaunchPlan, ambient: &Ambient) -> ResolvedRoute {
+    // Remote proxy sessions must not trigger server_settings cache writes or
+    // network fetches, and per-turn effort only applies to OpenRouter (#3141).
+    let per_turn_effort = ambient.remote_proxy_model.is_none()
+        && plan.model_provider() == ModelProvider::OpenRouter
+        && crate::server_settings::per_turn_effort_enabled();
     resolve_with_catalog(
         plan,
         ambient,
         &crate::openrouter_catalog::catalog_cached_or_embedded(),
-        crate::server_settings::per_turn_effort_enabled(),
+        per_turn_effort,
     )
 }
 
@@ -1119,7 +1153,11 @@ pub fn resolve_with_catalog(
             slots: SlotModels::default(),
             allowlist: Vec::new(),
             discovery: DiscoveryPolicy::Off,
-            context: None,
+            context: (plan.effective_harness() == Backend::Claude
+                && provider == ModelProvider::Claude)
+                .then_some(ambient.remote_proxy_model.as_deref())
+                .flatten()
+                .map(|wire| built_in_context_policy(Some(wire))),
         },
     };
     let BackendPlan {

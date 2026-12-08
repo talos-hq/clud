@@ -464,7 +464,14 @@ the operator approved.
 The consented shell receives `ANTHROPIC_BASE_URL=<origin>/api/proxy`,
 `ANTHROPIC_AUTH_TOKEN=<session bearer>`, and the corresponding OpenAI-compatible
 `OPENAI_BASE_URL=<origin>/api/proxy/v1` and `OPENAI_API_KEY`. Existing provider keys,
-OAuth tokens and auth-header overrides are removed from that child's environment.
+OAuth tokens, auth-header overrides and stale `CLAUDE_CODE_AUTO_COMPACT_WINDOW` values
+are removed from that child's environment. `SessionProxy::environment()` also
+propagates `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (defaulting only when unset) and any
+catalog-reviewed `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from
+`route_plan::built_in_context_policy` for `CLUD_REMOTE_PROXY_MODEL` (using
+compiled-in metadata only, with zero local cache writes or network fetches), so
+Claude Code knows the proxied model's real window instead of warning or falling
+back to a smaller unrecognized-model cap (#3141).
 The bearer is an ephemeral server capability, never an OpenRouter/provider key.
 The real OpenRouter credential remains on clud.bot.
 
