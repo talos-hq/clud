@@ -482,18 +482,25 @@ mod tests {
             Some("1048576")
         );
 
-        // On Unix, an unrelated lowercase key does not suppress the real env var.
-        #[cfg(not(windows))]
-        {
-            let unix_case: BTreeMap<_, _> = deepseek
-                .environment(
-                    vec![("claude_code_max_context_tokens".into(), "12345".into())],
-                    config.path(),
-                )
-                .into_iter()
-                .collect();
+        // Env-key case sensitivity follows the host OS (`os_env_key_eq`).
+        let lower_case: BTreeMap<_, _> = deepseek
+            .environment(
+                vec![("claude_code_max_context_tokens".into(), "12345".into())],
+                config.path(),
+            )
+            .into_iter()
+            .collect();
+        if crate::platform::host::WINDOWS {
+            assert_eq!(lower_case.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
             assert_eq!(
-                unix_case
+                lower_case
+                    .get("claude_code_max_context_tokens")
+                    .map(String::as_str),
+                Some("12345")
+            );
+        } else {
+            assert_eq!(
+                lower_case
                     .get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
                     .map(String::as_str),
                 Some("1048576")
