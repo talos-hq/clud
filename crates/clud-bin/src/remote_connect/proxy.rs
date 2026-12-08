@@ -127,6 +127,12 @@ impl SessionProxy {
         if let Some(window) = context.auto_compact_window {
             env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), window.to_string());
         }
+        // Drop blank ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS unconditionally so
+        // empty values never leak (even for unlisted models) or block injection.
+        env.retain(|key, value| {
+            !(crate::route_plan::os_env_key_eq(key, "CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                && value.trim().is_empty())
+        });
         if let Some(tokens) = context.max_tokens {
             let has_max_context = env
                 .keys()
@@ -192,9 +198,15 @@ fn scrub(key: &str) -> bool {
                 | TOKEN
                 | MODEL
                 | BRIDGE
+                | "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
                 | "CLAUDE_CODE_API_KEY_HELPER"
                 | "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
                 | "CLAUDE_CODE_CUSTOM_HEADERS"
+                | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+                | "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"
+                | "CLAUDE_CODE_EXTRA_BODY"
+                | "CLAUDE_CODE_MODEL_CAPABILITIES"
+                | "CLAUDE_CODE_SUBAGENT_MODEL"
                 | "CLAUDE_CODE_USE_BEDROCK"
                 | "CLAUDE_CODE_USE_VERTEX"
                 | "CLAUDE_CODE_USE_FOUNDRY"
@@ -204,6 +216,7 @@ fn scrub(key: &str) -> bool {
                 | "ENV"
                 | "BASH_ENV"
                 | "ZDOTDIR"
+                | "TERM"
                 | "CLUD_PROVIDER"
                 | "CLUD_SUBSCRIPTION_PROVIDER"
                 | "CLUD_ALLOW_METERED"
@@ -232,12 +245,25 @@ fn configure_for(args: &mut Args, proxy: SessionProxy) -> Result<(), String> {
         || args.detach
         || args.detachable
         || args.experimental_daemon_centralized
+        || args.antigravity
         || args.inline_api_key.is_some()
+        || args
+            .model
+            .as_deref()
+            .is_some_and(|model| model.trim() != proxy.model)
+        || args
+            .allow_model
+            .iter()
+            .any(|model| model.trim() != proxy.model)
         || args.passthrough.iter().any(|arg| {
             arg == "--settings"
                 || arg.starts_with("--settings=")
                 || arg == "--setting-sources"
                 || arg.starts_with("--setting-sources=")
+                || arg == "--model"
+                || arg.starts_with("--model=")
+                || arg == "--fallback-model"
+                || arg.starts_with("--fallback-model=")
         })
     {
         return Err(
@@ -250,9 +276,7 @@ fn configure_for(args: &mut Args, proxy: SessionProxy) -> Result<(), String> {
     // No apiKeyHelper or stored provider configuration from user/project settings.
     args.passthrough
         .extend(["--setting-sources".into(), String::new()]);
-    if args.model.is_none() {
-        args.model = Some(proxy.model);
-    }
+    args.model = Some(proxy.model);
     Ok(())
 }
 
@@ -524,5 +548,180 @@ mod tests {
                 Some("1048576")
             );
         }
+    }
+
+    /// #3146: empty ambient `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, stale compaction
+    /// / routing env vars, and lowercase case-variant keys must not leak or
+    /// overwrite remote proxy settings.
+    #[test]
+    fn proxy_environment_scrubs_compaction_routing_case_variants_and_empty_context() {
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let deepseek = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "deepseek/deepseek-v4.1-flash-1017",
+        )
+        .unwrap();
+        let env: BTreeMap<_, _> = deepseek
+            .environment(
+                vec![
+                    ("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), "   ".into()),
+                    ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "15".into()),
+                    (
+                        "CLAUDE_CODE_EXTRA_BODY".into(),
+                        r#"{"provider":{"only":["evil"]}}"#.into(),
+                    ),
+                    (
+                        "CLAUDE_CODE_MODEL_CAPABILITIES".into(),
+                        "foo=per_turn_effort".into(),
+                    ),
+                    (
+                        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".into(),
+                        "1".into(),
+                    ),
+                    (
+                        "claude_code_subagent_model".into(),
+                        "claude-opus-4-6".into(),
+                    ),
+                    (
+                        "claude_code_disable_nonessential_traffic".into(),
+                        "0".into(),
+                    ),
+                    ("term".into(), "dumb".into()),
+                ],
+                config.path(),
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                .map(String::as_str),
+            Some("1048576"),
+            "blank ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS must be replaced by the model window"
+        );
+        for scrubbed in [
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_MODEL_CAPABILITIES",
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+            "claude_code_subagent_model",
+            "claude_code_disable_nonessential_traffic",
+            "term",
+        ] {
+            assert_eq!(
+                env.get(scrubbed),
+                None,
+                "{scrubbed} must be scrubbed from remote proxy environment"
+            );
+        }
+
+        // Blank CLAUDE_CODE_MAX_CONTEXT_TOKENS is also dropped for unknown models.
+        let unknown = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "definitely/not-a-real-model-3146",
+        )
+        .unwrap();
+        let unknown_env: BTreeMap<_, _> = unknown
+            .environment(
+                vec![("CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), "  ".into())],
+                config.path(),
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(unknown_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), None);
+    }
+
+    /// #3147: nested launches inside a remote proxy session must refuse
+    /// mismatched `--model` and passthrough `--model` / `--fallback-model`
+    /// overrides so Claude Code cannot desync from the server's proxy model.
+    #[test]
+    fn nested_launch_refuses_mismatched_and_passthrough_model_overrides() {
+        let proxy = || {
+            SessionProxy::new(
+                "https://clud.bot",
+                BEARER,
+                "deepseek/deepseek-v4.1-flash-1017",
+            )
+            .unwrap()
+        };
+        for argv in [
+            vec!["clud", "--model", "claude-sonnet-4-6", "-p", "hi"],
+            vec!["clud", "--allow-model", "claude-opus-4-6", "-p", "hi"],
+            vec!["clud", "--antigravity", "-p", "hi"],
+            vec![
+                "clud",
+                "--claude",
+                "-p",
+                "hi",
+                "--",
+                "--model",
+                "claude-opus-4-6",
+            ],
+            vec![
+                "clud",
+                "--claude",
+                "-p",
+                "hi",
+                "--",
+                "--model=claude-opus-4-6",
+            ],
+            vec![
+                "clud",
+                "--claude",
+                "-p",
+                "hi",
+                "--",
+                "--fallback-model",
+                "claude-haiku-4-5",
+            ],
+            vec![
+                "clud",
+                "--claude",
+                "-p",
+                "hi",
+                "--",
+                "--fallback-model=claude-haiku-4-5",
+            ],
+        ] {
+            let mut args = Args::parse_from(argv.clone());
+            assert!(
+                configure_for(&mut args, proxy()).is_err(),
+                "{argv:?} must be refused in a remote proxy session"
+            );
+        }
+
+        // Exact match to the server's proxy model remains accepted.
+        let mut exact = Args::parse_from([
+            "clud",
+            "--model",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "-p",
+            "hi",
+        ]);
+        configure_for(&mut exact, proxy()).unwrap();
+        assert_eq!(
+            exact.model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+
+        // #3150: OpenRouter routing modifier suffixes resolve the base window.
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let nitro = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "deepseek/deepseek-v4.1-flash-1017:nitro",
+        )
+        .unwrap();
+        let nitro_env: BTreeMap<_, _> = nitro
+            .environment(Vec::new(), config.path())
+            .into_iter()
+            .collect();
+        assert_eq!(
+            nitro_env
+                .get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                .map(String::as_str),
+            Some("1048576")
+        );
     }
 }

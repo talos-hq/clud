@@ -193,6 +193,9 @@ struct ProxySession {
     session: transport::Session,
     /// The server keeps this session through a lost socket (`hello.resume`).
     resumes: bool,
+    /// True after connect/reconnect until the server's `hello` arrives, so
+    /// channel-2 bridge frames are never flushed pre-handshake (#3148).
+    awaiting_hello: bool,
     /// Set while the socket is lost and being re-established.
     reconnect: Option<resume::Reconnector>,
     heard: Instant,
@@ -254,6 +257,7 @@ impl ProxySession {
                     serde_json::from_str(&text).map_err(|_| "invalid remote event")?;
                 if event["type"] == "hello" {
                     self.resumes = event["resume"].is_object();
+                    self.awaiting_hello = false;
                 }
                 if event["type"] == "server_restart" {
                     return Err(super::CONNECTION_LOST.into());
@@ -316,6 +320,7 @@ impl ProxySession {
                 self.reconnect = None;
                 self.socket = *socket;
                 self.heard = Instant::now();
+                self.awaiting_hello = true;
                 if self.agent.is_none() {
                     println!("{}", resume::RESUMED_NOTICE);
                 }
@@ -399,6 +404,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
         base,
         session,
         resumes: false,
+        awaiting_hello: true,
         reconnect: None,
         heard: Instant::now(),
         bridge: None,
@@ -440,14 +446,16 @@ fn drive(state: &mut ProxySession, stop: &AtomicBool) -> Result<i32, String> {
                 continue;
             }
         }
-        match bridge::flush(state.bridge.as_ref(), &mut state.socket) {
-            Ok(true) => state.idle.active(),
-            Ok(false) => {}
-            Err(error) => {
-                if let Some(code) = state.lost(error)? {
-                    return Ok(code);
+        if !state.awaiting_hello {
+            match bridge::flush(state.bridge.as_ref(), &mut state.socket) {
+                Ok(true) => state.idle.active(),
+                Ok(false) => {}
+                Err(error) => {
+                    if let Some(code) = state.lost(error)? {
+                        return Ok(code);
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         let step = match state.pump() {

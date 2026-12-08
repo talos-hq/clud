@@ -302,10 +302,14 @@ impl Link {
                 Some(forwarded) => active |= forwarded,
                 None => return lost,
             }
-            match bridge::flush(state.bridge.as_ref(), socket) {
-                Ok(flushed) => active |= flushed,
-                Err(error) if error == CONNECTION_LOST => return lost,
-                Err(error) => return Err(error),
+            // #3148: hold channel-2 frames while reconciling a resumed socket
+            // until the server's `hello` arrives, mirroring `state.forward`.
+            if !state.resuming {
+                match bridge::flush(state.bridge.as_ref(), socket) {
+                    Ok(flushed) => active |= flushed,
+                    Err(error) if error == CONNECTION_LOST => return lost,
+                    Err(error) => return Err(error),
+                }
             }
             if ping.elapsed() >= resume::HEARTBEAT {
                 ping = Instant::now();

@@ -632,11 +632,9 @@ impl ForegroundRuntime {
         status_writer: Option<&std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
     ) -> Result<(Self, bool), BridgeError> {
         let mut runtime = Self::start(plan, env)?;
-        if runtime
-            .env
-            .iter()
-            .any(|(key, _)| key == "CLUD_REMOTE_PROXY_ORIGIN")
-        {
+        if runtime.env.iter().any(|(key, _)| {
+            crate::route_plan::os_env_key_eq(key, crate::remote_connect::proxy::ORIGIN)
+        }) {
             return Ok((runtime, false));
         }
         if let (Some(bridge), Some(writer)) = (runtime.bridge.as_ref(), status_writer) {
@@ -3883,6 +3881,22 @@ pub(crate) mod tests {
         let preview = proxy_facts.preview(&proxy_ambient);
         assert_eq!(preview.max_context_tokens.value, Some(1_048_576));
         assert_eq!(preview.max_context_tokens.source, Source::Served);
+
+        // #3146: blank CLAUDE_CODE_MAX_CONTEXT_TOKENS and stale
+        // CLAUDE_AUTOCOMPACT_PCT_OVERRIDE match SessionProxy::environment().
+        let mut blank_ambient = proxy_ambient.clone();
+        blank_ambient.push((
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS".to_string(),
+            "  ".to_string(),
+        ));
+        blank_ambient.push((
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".to_string(),
+            "15".to_string(),
+        ));
+        let blank_preview = proxy_facts.preview(&blank_ambient);
+        assert_eq!(blank_preview.max_context_tokens.value, Some(1_048_576));
+        assert_eq!(blank_preview.max_context_tokens.source, Source::Served);
+        assert_eq!(blank_preview.autocompact_pct_override, None);
 
         // Non-Claude harness plans must not be reclassified as remote proxy.
         let codex_plan = plan(ModelProvider::Codex, Backend::Codex);

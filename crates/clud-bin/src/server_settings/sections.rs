@@ -208,6 +208,21 @@ pub enum ContextWindowSource {
     Served,
 }
 
+/// OpenRouter routing-only variant suffixes that select an execution route
+/// without changing the underlying model's context window (#3150). Never
+/// include `:free` or `:extended`, whose limits can differ from the base ID.
+const OPENROUTER_ROUTING_SUFFIXES: &[&str] = &[":nitro", ":floor", ":online", ":exacto"];
+
+fn lookup_model_context(contexts: &ModelContexts, wire_id: &str) -> Option<u32> {
+    if let Some(tokens) = contexts.windows.get(wire_id).copied() {
+        return Some(tokens);
+    }
+    OPENROUTER_ROUTING_SUFFIXES
+        .iter()
+        .find_map(|suffix| wire_id.strip_suffix(suffix))
+        .and_then(|base| contexts.windows.get(base).copied())
+}
+
 /// [`effective_context_window`] plus the source it came from, so the
 /// launch-context record (#1675) can name it without a second lookup path.
 pub fn effective_context_window_with_source(wire_id: &str) -> Option<(u32, ContextWindowSource)> {
@@ -222,10 +237,7 @@ pub fn effective_context_window_with_source(wire_id: &str) -> Option<(u32, Conte
             return Some((tokens, ContextWindowSource::Catalog));
         }
     }
-    model_contexts()
-        .windows
-        .get(wire_id)
-        .copied()
+    lookup_model_context(model_contexts(), wire_id)
         .map(|tokens| (tokens, ContextWindowSource::Served))
 }
 
@@ -239,10 +251,7 @@ pub fn built_in_effective_context_window_with_source(
     {
         return Some((tokens, ContextWindowSource::Catalog));
     }
-    built_in_model_contexts()
-        .windows
-        .get(wire_id)
-        .copied()
+    lookup_model_context(built_in_model_contexts(), wire_id)
         .map(|tokens| (tokens, ContextWindowSource::Served))
 }
 
@@ -553,5 +562,44 @@ mod tests {
             built_in_effective_context_window("definitely/not-a-real-model"),
             None
         );
+    }
+
+    /// #3150: OpenRouter routing modifier suffixes (`:nitro`, `:floor`,
+    /// `:online`, `:exacto`) resolve to the base model's datasheet window,
+    /// while `:free` and `:extended` never fall back to the base model.
+    #[test]
+    fn effective_context_window_strips_openrouter_routing_modifiers_only() {
+        let base = "deepseek/deepseek-v4.1-flash-1017";
+        let expected = built_in::<ModelContexts>()
+            .windows
+            .get(base)
+            .copied()
+            .expect("embedded seed covers default DeepSeek model");
+        for suffix in [":nitro", ":floor", ":online", ":exacto"] {
+            let suffixed = format!("{base}{suffix}");
+            assert_eq!(
+                effective_context_window_with_source(&suffixed),
+                Some((expected, ContextWindowSource::Served)),
+                "effective_context_window must resolve {suffixed}"
+            );
+            assert_eq!(
+                built_in_effective_context_window_with_source(&suffixed),
+                Some((expected, ContextWindowSource::Served)),
+                "built_in_effective_context_window must resolve {suffixed}"
+            );
+        }
+        for distinct in [":free", ":extended"] {
+            let suffixed = format!("{base}{distinct}");
+            assert_eq!(
+                effective_context_window_with_source(&suffixed),
+                None,
+                "{suffixed} must not fall back to base model window"
+            );
+            assert_eq!(
+                built_in_effective_context_window_with_source(&suffixed),
+                None,
+                "{suffixed} must not fall back to base model window"
+            );
+        }
     }
 }
