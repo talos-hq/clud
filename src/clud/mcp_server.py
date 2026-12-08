@@ -365,11 +365,19 @@ def _is_daemon_version_skew(err_text: str) -> bool:
     return "newer than this clud" in lowered or "cannot compare" in lowered
 
 
-async def _discover_api_via_cli(clud_bin: str) -> tuple[DaemonEndpoint | None, str]:
-    """Run ``<clud_bin> daemon api-info --json``; raise on malformed stdout."""
+def _is_antigravity_subcommand_error(err_text: str) -> bool:
+    """Whether ``clud daemon api-info`` failed on a saved Antigravity default."""
+    return "antigravity cannot be combined" in err_text.lower()
+
+
+async def _run_api_info_cli(
+    clud_bin: str, *extra_args: str
+) -> tuple[DaemonEndpoint | None, str]:
+    """Invoke ``<clud_bin> [*extra_args] daemon api-info --json``."""
     try:
         proc = await asyncio.create_subprocess_exec(
             clud_bin,
+            *extra_args,
             "daemon",
             "api-info",
             "--json",
@@ -385,6 +393,17 @@ async def _discover_api_via_cli(clud_bin: str) -> tuple[DaemonEndpoint | None, s
         return DaemonEndpoint.from_discovery(json.loads(out)), ""
     except (ValueError, UnicodeError) as exc:
         raise RuntimeError(f"unexpected api-info payload: {exc}") from exc
+
+
+async def _discover_api_via_cli(clud_bin: str) -> tuple[DaemonEndpoint | None, str]:
+    """Run ``<clud_bin> daemon api-info --json``, retrying legacy Antigravity refusal."""
+    endpoint, err = await _run_api_info_cli(clud_bin)
+    if endpoint is not None or not _is_antigravity_subcommand_error(err):
+        return endpoint, err
+    retry_endpoint, retry_err = await _run_api_info_cli(clud_bin, "--harness", "default")
+    if retry_endpoint is not None:
+        return retry_endpoint, ""
+    return None, retry_err or err
 
 
 async def _probe_v1_health(endpoint: DaemonEndpoint, daemon_version: str | None) -> bool:
@@ -465,13 +484,26 @@ def _candidate_clud_bins(exclude: str) -> list[str]:
     return candidates
 
 
+def _allow_state_dir_fallback(
+    cli_err: str, explicit_bin: bool, explicit_state_dir: bool
+) -> bool:
+    """Whether CLI failure may fall back to reading ``daemon.json`` directly."""
+    return (
+        _is_daemon_version_skew(cli_err)
+        or _is_antigravity_subcommand_error(cli_err)
+        or explicit_state_dir
+        or not explicit_bin
+    )
+
+
 async def _discover_api() -> DaemonEndpoint:
     """Return the daemon's ``(base_url, bearer_token)`` over CLI or versioned ``/v1`` metadata.
 
     First invokes ``clud daemon api-info --json`` so a stopped daemon is started
     on demand. When the bridge's ``clud`` binary is older than an already-running
-    daemon (version skew, #2981) or absent from a minimal host PATH, falls back
-    to reading ``daemon.json`` directly and verifying ``GET /v1/health``
+    daemon (version skew, #2981), rejects subcommands under a saved Antigravity
+    default harness, or is absent from a minimal host PATH, falls back to
+    reading ``daemon.json`` directly and verifying ``GET /v1/health``
     (``api_version == "v1"``) rather than failing or downgrading the daemon.
     """
     clud_bin = _clud_bin()
@@ -480,7 +512,7 @@ async def _discover_api() -> DaemonEndpoint:
         return endpoint
     explicit_bin = bool(os.environ.get("CLUD_BIN", "").strip())
     explicit_state_dir = bool(os.environ.get("CLUD_DAEMON_STATE_DIR", "").strip())
-    if _is_daemon_version_skew(cli_err) or explicit_state_dir or not explicit_bin:
+    if _allow_state_dir_fallback(cli_err, explicit_bin, explicit_state_dir):
         direct = await _discover_api_from_state_dir()
         if direct is not None:
             return direct

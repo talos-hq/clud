@@ -431,13 +431,78 @@ fn saved_antigravity_default_harness_allows_daemon_session_commands() {
     fs::create_dir_all(&clud_dir).unwrap();
     fs::write(
         clud_dir.join("settings.json"),
-        r#"{"harness":"antigravity"}"#,
+        r#"{"backend":{"default":"claude"},"harness":{"default":"antigravity"}}"#,
     )
     .unwrap();
+
+    // Prove the saved setting actually activates Antigravity on a bare launch.
+    let (dry_exit, dry_out) = run(&fx, &["--dry-run"], None);
+    assert_eq!(dry_exit, 0, "bare dry-run failed:\n{dry_out}");
+    let dry_json: Value = serde_json::from_str(&dry_out).expect("dry-run JSON");
+    assert_eq!(
+        dry_json["effective_harness"], "agy",
+        "settings.json must actually select Antigravity: {dry_json}"
+    );
+
     let state_dir = fx.state_dir.to_string_lossy().into_owned();
     let (exit, out) = run(&fx, &["--daemon-state-dir", &state_dir, "list"], None);
     assert_eq!(
         exit, 0,
         "clud list must succeed when global harness is antigravity:\n{out}"
+    );
+
+    let (exit, out) = run(
+        &fx,
+        &[
+            "--daemon-state-dir",
+            &state_dir,
+            "daemon",
+            "api-info",
+            "--json",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert_eq!(
+        exit, 0,
+        "clud daemon api-info --dry-run must succeed when global harness is antigravity:\n{out}"
+    );
+
+    let (exit, out) = run(
+        &fx,
+        &[
+            "--daemon-state-dir",
+            &state_dir,
+            "daemon",
+            "running-process",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        exit, 0,
+        "clud daemon running-process must succeed when global harness is antigravity:\n{out}"
+    );
+
+    // Daemon commands bypass launch resolution, so provider flags do not
+    // conflict with saved Antigravity default either.
+    let (exit, out) = run(
+        &fx,
+        &["--claude", "--daemon-state-dir", &state_dir, "list"],
+        None,
+    );
+    assert_eq!(
+        exit, 0,
+        "clud --claude list must bypass launch target validation:\n{out}"
+    );
+
+    let (exit, out) = run(
+        &fx,
+        &["--daemon-state-dir", &state_dir, "top", "--once", "--json"],
+        None,
+    );
+    assert_eq!(
+        exit, 0,
+        "clud top --once --json must succeed when global harness is antigravity:\n{out}"
     );
 }
