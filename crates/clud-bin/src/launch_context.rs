@@ -224,9 +224,11 @@ impl PlanFacts {
     pub fn facts(&self, ambient: &[(String, String)]) -> Facts {
         let model = self.wire_model.as_deref();
         let remote_proxy = env_lookup(ambient, crate::remote_connect::proxy::ORIGIN).is_some();
+        let ambient_max = env_lookup(ambient, MAX_CONTEXT_ENV)
+            .filter(|value| !remote_proxy || !value.trim().is_empty());
         Facts {
             route: self.route,
-            ambient_max_context: numeric(env_lookup(ambient, MAX_CONTEXT_ENV)),
+            ambient_max_context: numeric(ambient_max),
             ambient_compact_window: numeric(env_lookup(ambient, AUTO_COMPACT_WINDOW_ENV)),
             model_window: model.and_then(|wire| {
                 if remote_proxy {
@@ -264,10 +266,14 @@ impl PlanFacts {
     /// What `--dry-run` shows: the decision table's prediction.
     pub fn preview(&self, ambient: &[(String, String)]) -> Record {
         let facts = self.facts(ambient);
+        let remote_proxy = env_lookup(ambient, crate::remote_connect::proxy::ORIGIN).is_some();
+        let pct = (!remote_proxy)
+            .then(|| numeric(env_lookup(ambient, AUTOCOMPACT_PCT_ENV)).flatten())
+            .flatten();
         self.record(
             decide_max_context(&facts),
             decide_compact_window(&facts),
-            numeric(env_lookup(ambient, AUTOCOMPACT_PCT_ENV)).flatten(),
+            pct,
             0,
         )
     }

@@ -9,9 +9,9 @@
 use crate::codex_bridge::{self as http, ABANDON};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -102,16 +102,21 @@ type Routes = Arc<Mutex<HashMap<u32, mpsc::Sender<Reply>>>>;
 
 struct Shared {
     token: Zeroizing<String>,
-    frames: mpsc::SyncSender<Vec<u8>>,
+    frames: mpsc::SyncSender<(u64, Vec<u8>)>,
     routes: Routes,
     next: AtomicU32,
+    epoch: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl Shared {
-    fn cancel(&self, id: u32) {
+    fn cancel(&self, epoch: u64, id: u32) {
         self.forget(id);
-        let _ = self.frames.try_send(frame(id, REQUEST_CANCEL, &[]));
+        if self.epoch.load(Ordering::Acquire) == epoch {
+            let _ = self
+                .frames
+                .try_send((epoch, frame(id, REQUEST_CANCEL, &[])));
+        }
     }
 
     fn forget(&self, id: u32) {
@@ -123,8 +128,9 @@ impl Shared {
 
 pub(super) struct Bridge {
     addr: SocketAddr,
-    frames: mpsc::Receiver<Vec<u8>>,
+    frames: mpsc::Receiver<(u64, Vec<u8>)>,
     routes: Routes,
+    epoch: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -138,12 +144,14 @@ impl Bridge {
             .map_err(|_| "cannot open the local model endpoint")?;
         let (tx, frames) = mpsc::sync_channel(QUEUE);
         let routes = Routes::default();
+        let epoch = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             token: Zeroizing::new(token.to_owned()),
             frames: tx,
             routes: Arc::clone(&routes),
             next: AtomicU32::new(1),
+            epoch: Arc::clone(&epoch),
             shutdown: Arc::clone(&shutdown),
         });
         std::thread::spawn(move || accept(&listener, &shared));
@@ -151,6 +159,7 @@ impl Bridge {
             addr,
             frames,
             routes,
+            epoch,
             shutdown,
         })
     }
@@ -160,19 +169,32 @@ impl Bridge {
         format!("http://{}/", self.addr)
     }
 
-    /// The next frame the socket loop should send, if any.
+    /// The next frame the socket loop should send, if any. Discards frames
+    /// tagged with a pre-reset epoch so orphaned frames never reach a resumed
+    /// WebSocket (#3148).
     pub(super) fn next_frame(&self) -> Option<Vec<u8>> {
-        self.frames.try_recv().ok()
+        let current = self.epoch.load(Ordering::Acquire);
+        while let Ok((frame_epoch, bytes)) = self.frames.try_recv() {
+            if frame_epoch == current {
+                return Some(bytes);
+            }
+        }
+        None
     }
 
     /// The socket was lost: the server-side half of every request in flight
-    /// went with it. Answer them with 502 and drop their queued frames; new
-    /// requests queue for the resumed socket.
+    /// went with it. Advance the epoch, clear routes, and drain queued frames
+    /// under the routes lock so no new-epoch request can be drained or emit
+    /// orphaned frames onto the resumed WebSocket (#3148).
     pub(super) fn reset(&self) {
         if let Ok(mut routes) = self.routes.lock() {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
             routes.clear();
+            while self.frames.try_recv().is_ok() {}
+        } else {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            while self.frames.try_recv().is_ok() {}
         }
-        while self.frames.try_recv().is_ok() {}
     }
 
     /// Route one server frame to the request waiting for it.
@@ -219,9 +241,15 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Dropping the routes answers every waiting request with 502.
+        // Dropping the routes and advancing the epoch under the lock answers
+        // waiting requests and unblocks any upload waiting on a full queue.
         if let Ok(mut routes) = self.routes.lock() {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
             routes.clear();
+            while self.frames.try_recv().is_ok() {}
+        } else {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            while self.frames.try_recv().is_ok() {}
         }
         // Wake the accept loop so it sees the shutdown flag.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
@@ -256,6 +284,174 @@ fn endpoint(path: &str) -> Option<&str> {
     Some(endpoint.split_once('?').map_or(endpoint, |(path, _)| path)).filter(|e| !e.is_empty())
 }
 
+fn has_expect_continue(request: &http::ParsedRequest) -> bool {
+    request
+        .header_values("expect")
+        .any(|value| value.trim().eq_ignore_ascii_case("100-continue"))
+}
+
+fn transfer_encoding_chunked(request: &http::ParsedRequest) -> Result<bool, u16> {
+    let mut saw_header = false;
+    let mut saw_any = false;
+    let mut chunked = false;
+    for value in request.header_values("transfer-encoding") {
+        saw_header = true;
+        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            saw_any = true;
+            if token.eq_ignore_ascii_case("chunked") {
+                if chunked {
+                    return Err(400);
+                }
+                chunked = true;
+            } else {
+                return Err(501);
+            }
+        }
+    }
+    if saw_header && !saw_any {
+        return Err(400);
+    }
+    Ok(chunked)
+}
+
+/// Bounded HTTP/1.1 chunked body reader (#3149).
+struct ChunkReader<'a> {
+    stream: &'a mut TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+    deadline: Instant,
+    shutdown: &'a AtomicBool,
+}
+
+impl<'a> ChunkReader<'a> {
+    fn fill(&mut self) -> Result<(), u16> {
+        if self.pos > 0 && self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 4096 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(ABANDON);
+            }
+            let remaining = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(408_u16)?;
+            self.stream
+                .set_read_timeout(Some(remaining.min(Duration::from_millis(50))))
+                .map_err(|_| 400_u16)?;
+            let mut tmp = [0_u8; 4096];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(400),
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    return Ok(());
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(400),
+            }
+        }
+    }
+
+    fn read_crlf_line(&mut self, max_len: usize, overflow_status: u16) -> Result<Vec<u8>, u16> {
+        loop {
+            let slice = &self.buf[self.pos..];
+            if let Some(rel) = slice.windows(2).position(|w| w == b"\r\n") {
+                if rel > max_len {
+                    return Err(overflow_status);
+                }
+                let line = slice[..rel].to_vec();
+                self.pos += rel + 2;
+                return Ok(line);
+            }
+            if slice.len() > max_len + 1 {
+                return Err(overflow_status);
+            }
+            self.fill()?;
+        }
+    }
+
+    fn read_exact_into(&mut self, out: &mut Vec<u8>, mut needed: usize) -> Result<(), u16> {
+        while needed > 0 {
+            if self.pos == self.buf.len() {
+                self.fill()?;
+            }
+            let take = needed.min(self.buf.len() - self.pos);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            needed -= take;
+        }
+        Ok(())
+    }
+
+    fn expect_crlf(&mut self) -> Result<(), u16> {
+        let mut crlf = Vec::with_capacity(2);
+        self.read_exact_into(&mut crlf, 2)?;
+        if crlf == b"\r\n" {
+            Ok(())
+        } else {
+            Err(400)
+        }
+    }
+}
+
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    prefix: Vec<u8>,
+    max_body: usize,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Result<Vec<u8>, u16> {
+    let mut reader = ChunkReader {
+        stream,
+        buf: prefix,
+        pos: 0,
+        deadline,
+        shutdown,
+    };
+    let mut body = Vec::new();
+    loop {
+        let line = reader.read_crlf_line(MAX_HEADERS, 400)?;
+        let line_str = std::str::from_utf8(&line).map_err(|_| 400_u16)?;
+        let size_hex = line_str.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(400);
+        }
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| 400_u16)?;
+        if size == 0 {
+            let mut trailer_bytes = 0_usize;
+            loop {
+                let trailer = reader.read_crlf_line(MAX_HEADERS, 431)?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_HEADERS {
+                    return Err(431);
+                }
+            }
+        }
+        if body.len().checked_add(size).is_none_or(|n| n > max_body) {
+            return Err(413);
+        }
+        reader.read_exact_into(&mut body, size)?;
+        reader.expect_crlf()?;
+    }
+}
+
 /// Read and check one request. `Err` carries the status already chosen for it.
 fn admit(stream: &mut TcpStream, shared: &Shared) -> Result<(String, Value, Vec<u8>), u16> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -264,17 +460,28 @@ fn admit(stream: &mut TcpStream, shared: &Shared) -> Result<(String, Value, Vec<
         return Err(401);
     }
     let endpoint = endpoint(&request.path).ok_or(404_u16)?.to_owned();
-    if request.content_length > MAX_BODY {
+    let chunked = transfer_encoding_chunked(&request)?;
+    if !chunked && request.content_length > MAX_BODY {
         return Err(413);
     }
+    if has_expect_continue(&request) {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .and_then(|()| stream.flush())
+            .map_err(|_| ABANDON)?;
+    }
     let prefix = std::mem::take(&mut request.body_prefix);
-    let body = http::read_body(
-        stream,
-        prefix,
-        request.content_length,
-        deadline,
-        &shared.shutdown,
-    )?;
+    let body = if chunked {
+        read_chunked_body(stream, prefix, MAX_BODY, deadline, &shared.shutdown)?
+    } else {
+        http::read_body(
+            stream,
+            prefix,
+            request.content_length,
+            deadline,
+            &shared.shutdown,
+        )?
+    };
     let head = json!({
         "method": request.method,
         "endpoint": endpoint,
@@ -293,27 +500,53 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
             return;
         }
     };
-    let id = shared.next.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
-    match shared.routes.lock() {
-        Ok(mut routes) => routes.insert(id, tx),
-        Err(_) => return,
+    let (id, epoch, rx) = {
+        let Ok(mut routes) = shared.routes.lock() else {
+            return;
+        };
+        if shared.shutdown.load(Ordering::Acquire) {
+            let _ = http::write_error(&mut stream, 502);
+            return;
+        }
+        let id = shared.next.fetch_add(1, Ordering::Relaxed);
+        let epoch = shared.epoch.load(Ordering::Acquire);
+        let (tx, rx) = mpsc::channel();
+        routes.insert(id, tx);
+        (id, epoch, rx)
     };
-    if upload(shared, id, &head, &body).is_err() {
-        shared.forget(id);
+    if upload(shared, epoch, id, &head, &body).is_err() {
+        shared.cancel(epoch, id);
         let _ = http::write_error(&mut stream, 502);
         return;
     }
-    relay(&mut stream, &rx, shared, id);
+    relay(&mut stream, &rx, shared, epoch, id);
     shared.forget(id);
 }
 
-fn upload(shared: &Shared, id: u32, head: &Value, body: &[u8]) -> Result<(), String> {
-    let send = |kind, payload: &[u8]| {
-        shared
-            .frames
-            .send(frame(id, kind, payload))
-            .map_err(|_| "remote session closed".to_owned())
+fn upload(shared: &Shared, epoch: u64, id: u32, head: &Value, body: &[u8]) -> Result<(), String> {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let send = |kind, payload: &[u8]| -> Result<(), String> {
+        let mut item = (epoch, frame(id, kind, payload));
+        loop {
+            if shared.shutdown.load(Ordering::Acquire)
+                || shared.epoch.load(Ordering::Acquire) != epoch
+            {
+                return Err("remote session reset".to_owned());
+            }
+            match shared.frames.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("remote session closed".to_owned());
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        return Err("remote upload timed out".to_owned());
+                    }
+                    item = returned;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
     };
     send(REQUEST_HEAD, head.to_string().as_bytes())?;
     for chunk in body.chunks(CHUNK) {
@@ -324,7 +557,13 @@ fn upload(shared: &Shared, id: u32, head: &Value, body: &[u8]) -> Result<(), Str
 
 /// Write the server's answer as it arrives: status and type, then a chunked
 /// body flushed per frame so streamed tokens are not held back.
-fn relay(stream: &mut TcpStream, replies: &mpsc::Receiver<Reply>, shared: &Shared, id: u32) {
+fn relay(
+    stream: &mut TcpStream,
+    replies: &mpsc::Receiver<Reply>,
+    shared: &Shared,
+    epoch: u64,
+    id: u32,
+) {
     let mut started = false;
     loop {
         let written = match replies.recv_timeout(REPLY_TIMEOUT) {
@@ -341,7 +580,7 @@ fn relay(stream: &mut TcpStream, replies: &mpsc::Receiver<Reply>, shared: &Share
             // An out-of-order frame, a timeout or a lost session.
             other => {
                 if !matches!(other, Err(mpsc::RecvTimeoutError::Disconnected)) {
-                    shared.cancel(id);
+                    shared.cancel(epoch, id);
                 }
                 if !started {
                     let _ = http::write_error(stream, 502);
@@ -351,7 +590,7 @@ fn relay(stream: &mut TcpStream, replies: &mpsc::Receiver<Reply>, shared: &Share
         };
         if written.is_err() {
             // The agent hung up; stop the upstream call it no longer wants.
-            shared.cancel(id);
+            shared.cancel(epoch, id);
             return;
         }
     }

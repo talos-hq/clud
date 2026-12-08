@@ -165,3 +165,169 @@ fn a_lost_socket_fails_requests_in_flight_and_keeps_serving_new_ones() {
     bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
     assert!(second.join().unwrap().starts_with("HTTP/1.1 200"));
 }
+
+/// #3148: resetting the bridge while multi-chunk uploads are queued or in
+/// flight must unblock clients promptly with 502 and leave zero orphaned
+/// pre-reset frames in the socket queue.
+#[test]
+fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
+    let bridge = Bridge::start(TOKEN).unwrap();
+    let payload = "x".repeat(1024 * 1024);
+    // 5 x 1 MiB = 5 x 18 = 90 frames > QUEUE (64), forcing upload() to block mid-upload.
+    let clients: Vec<_> = (0..5)
+        .map(|_| call(&bridge, "/api/proxy/v1/messages", TOKEN, &payload))
+        .collect();
+    // Wait until every worker is registered in epoch 0 and frames are queued,
+    // so reset() deterministically hits all 5 in-flight uploads without flaking.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_frame = false;
+    while Instant::now() < deadline {
+        if !saw_frame && bridge.next_frame().is_some() {
+            saw_frame = true;
+        }
+        let registered = bridge.routes.lock().unwrap().len();
+        if saw_frame && registered == clients.len() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_frame, "expected uploads to reach the bridge queue");
+    assert_eq!(
+        bridge.routes.lock().unwrap().len(),
+        clients.len(),
+        "expected all workers registered in epoch 0 before reset"
+    );
+
+    bridge.reset();
+
+    for (idx, client) in clients.into_iter().enumerate() {
+        let response = client.join().unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 502 "),
+            "client {idx} expected 502 after reset, got: {response:?}"
+        );
+    }
+    assert_eq!(
+        bridge.next_frame(),
+        None,
+        "no orphaned pre-reset frames may remain for the resumed WebSocket"
+    );
+}
+
+/// #3149: HTTP/1.1 `Transfer-Encoding: chunked` and `Expect: 100-continue`
+/// requests must decode cleanly and honor 100-continue / 401 / 413 / 400.
+#[test]
+fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
+    let bridge = Bridge::start(TOKEN).unwrap();
+    let addr = bridge.addr;
+    let client = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let headers = format!(
+            "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+        );
+        stream.write_all(headers.as_bytes()).unwrap();
+        let mut interim = [0_u8; 64];
+        let n = stream.read(&mut interim).unwrap();
+        let interim_str = String::from_utf8_lossy(&interim[..n]).into_owned();
+        assert!(
+            interim_str.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+            "expected 100 Continue before chunked body, got: {interim_str:?}"
+        );
+        stream
+            .write_all(b"5\r\n{\"a\":\r\n9;ext=1\r\n\"hello\"}\n\r\n0\r\nX-Trailer: ok\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
+    });
+
+    let (id, head, uploaded) = upload(&bridge);
+    assert_eq!(head["endpoint"], "messages");
+    assert_eq!(uploaded, b"{\"a\":\"hello\"}\n");
+    let resp_head = json!({"status":200, "content_type":"application/json"}).to_string();
+    bridge
+        .deliver(&frame(id, RESPONSE_HEAD, resp_head.as_bytes()))
+        .unwrap();
+    bridge.deliver(&frame(id, RESPONSE_BODY, b"{}")).unwrap();
+    bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
+    assert!(client.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+
+    // Unauthorized Expect: 100-continue must get 401 immediately, never 100 Continue.
+    let mut unauth = TcpStream::connect(addr).unwrap();
+    unauth
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    unauth
+        .write_all(
+            b"POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .unwrap();
+    let mut unauth_resp = String::new();
+    let _ = unauth.read_to_string(&mut unauth_resp);
+    assert!(unauth_resp.starts_with("HTTP/1.1 401 "), "{unauth_resp:?}");
+
+    // Malformed chunked framing must return 400.
+    let mut bad = TcpStream::connect(addr).unwrap();
+    bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    bad.write_all(
+        format!(
+            "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut bad_resp = String::new();
+    let _ = bad.read_to_string(&mut bad_resp);
+    assert!(bad_resp.starts_with("HTTP/1.1 400 "), "{bad_resp:?}");
+
+    // Oversized chunked body (> MAX_BODY) must return 413 without queueing frames.
+    let mut huge = TcpStream::connect(addr).unwrap();
+    huge.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let too_big = format!(
+        "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        MAX_BODY + 1
+    );
+    huge.write_all(too_big.as_bytes()).unwrap();
+    let mut huge_resp = String::new();
+    let _ = huge.read_to_string(&mut huge_resp);
+    assert!(huge_resp.starts_with("HTTP/1.1 413 "), "{huge_resp:?}");
+    assert_eq!(bridge.next_frame(), None);
+}
+
+#[test]
+fn chunked_edge_cases_reject_unsupported_duplicate_and_malformed_requests() {
+    let bridge = Bridge::start(TOKEN).unwrap();
+    let addr = bridge.addr;
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // Unsupported Transfer-Encoding returns 501.
+    let gzip = send_raw(&format!(
+        "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: gzip\r\n\r\n"
+    ));
+    assert!(gzip.starts_with("HTTP/1.1 501 "), "{gzip:?}");
+
+    // Duplicate chunked and empty Transfer-Encoding return 400.
+    for te in ["chunked, chunked", ""] {
+        let resp = send_raw(&format!(
+            "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: {te}\r\n\r\n"
+        ));
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{te:?} -> {resp:?}");
+    }
+
+    // Missing CRLF after chunk payload returns 400.
+    let bad_crlf = send_raw(&format!(
+        "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n"
+    ));
+    assert!(bad_crlf.starts_with("HTTP/1.1 400 "), "{bad_crlf:?}");
+    assert_eq!(bridge.next_frame(), None);
+}
