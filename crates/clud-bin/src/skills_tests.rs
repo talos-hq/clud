@@ -420,6 +420,34 @@ fn bundled_includes_all_known_skills() {
 }
 
 #[test]
+fn clud_pr_stack_skill_captures_draft_attested_rollup_workflow() {
+    let bundled = BUNDLED_SKILLS
+        .iter()
+        .find(|skill| skill.name == "clud-pr-stack")
+        .expect("clud-pr-stack must be bundled");
+    let parsed = parse_frontmatter(bundled);
+    assert_eq!(parsed.name, "clud-pr-stack");
+    assert!(!parsed.triggers.is_empty());
+
+    let flat = flattened("clud-pr-stack");
+    for required in [
+        "N/5",
+        "Attested; queued for stacked rollup PR",
+        "gh pr create --draft",
+        "Closes #<p1>",
+        "RED -> GREEN",
+        "\"$CLUD_EXE\" gc branches --retire",
+        "Never admin-merge (`--admin`)",
+        "Do NOT use `/clud-pr-stack` when:",
+    ] {
+        assert!(
+            flat.contains(required),
+            "clud-pr-stack skill missing required guidance: {required:?}"
+        );
+    }
+}
+
+#[test]
 fn bundled_includes_dell_idrac_skill() {
     assert!(BUNDLED_SKILLS
         .iter()
@@ -1366,7 +1394,7 @@ fn explicit_only_invocation_policy_matches_frontmatter_and_codex_yaml() {
 }
 
 #[test]
-fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_idempotent() {
+fn antigravity_presence_gating_installs_24_skills_without_skills_json_and_is_idempotent() {
     let home = TemporaryDirectory::new().unwrap();
     std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
     assert!(!home.path().join(".gemini/config").exists());
@@ -1379,7 +1407,7 @@ fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_ide
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 23);
+    assert_eq!(first.installed.len(), 24);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1387,6 +1415,7 @@ fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_ide
     for expected in [
         "clud-git",
         "clud-git-diff",
+        "clud-pr-stack",
         "clud-edit",
         "clud-review",
         "clud-secret",
@@ -1419,7 +1448,7 @@ fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_ide
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 23);
+    assert_eq!(second.skipped_existing.len(), 24);
 }
 
 #[test]
@@ -1465,7 +1494,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 22);
+    assert_eq!(report.installed.len(), 23);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1498,9 +1527,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 34);
-    assert_eq!(count_for(SkillTarget::Codex), 25);
-    assert_eq!(count_for(SkillTarget::Antigravity), 23);
+    assert_eq!(count_for(SkillTarget::Claude), 35);
+    assert_eq!(count_for(SkillTarget::Codex), 26);
+    assert_eq!(count_for(SkillTarget::Antigravity), 24);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
