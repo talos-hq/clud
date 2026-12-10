@@ -35,6 +35,7 @@ from uuid import uuid4
 
 CONTRACT_VERSION = "1"
 FORGE_ZCCACHE_MAX_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB (#3176, #3177)
+MIN_NODE_CACHE_FREE_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB headroom guard (#3174)
 SLOTS = 4
 STALE_SECS = 6 * 3600
 LEASE = ".lease"
@@ -74,6 +75,7 @@ class ForgeContract:
     cache_root: str
     cache_warm: bool
     reason: str
+    extra_env: tuple[EnvEntry, ...] = ()
 
     def env_entries(self) -> tuple[EnvEntry, ...]:
         entries: list[EnvEntry] = [
@@ -88,6 +90,7 @@ class ForgeContract:
         ]
         if self.cache_mode == "node" and self.cache_root:
             entries.append(EnvEntry("ZCCACHE_CACHE_SIZE_BYTES", str(FORGE_ZCCACHE_MAX_BYTES)))
+        entries.extend(self.extra_env)
         return tuple(entries)
 
     def output_entries(self) -> tuple[EnvEntry, ...]:
@@ -226,6 +229,45 @@ def _writable_dir(raw: str | None) -> Path | None:
     except OSError:
         return None
     return None
+
+
+def _free_bytes(path: Path) -> int | None:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _has_disk_headroom(path: Path, minimum: int = MIN_NODE_CACHE_FREE_BYTES) -> bool:
+    free = _free_bytes(path)
+    return free is None or free >= minimum
+
+
+def _relocate_full_tool_homes(env: Mapping[str, str]) -> tuple[EnvEntry, ...]:
+    """Relocate env cache dirs off a nearly full mount onto RUNNER_TOOL_CACHE (#3174)."""
+    tool_cache = _writable_dir(env.get("RUNNER_TOOL_CACHE"))
+    if tool_cache is None or not _has_disk_headroom(tool_cache):
+        return ()
+    relocations: list[EnvEntry] = []
+    for key, subdir in (
+        ("RUSTUP_HOME", "clud-rustup"),
+        ("CARGO_HOME", "clud-cargo"),
+        ("SOLDR_CACHE_DIR", "clud-soldr"),
+        ("ZCCACHE_CACHE_DIR", "clud-soldr/cache/zccache"),
+        ("SETUP_SOLDR_SHARED_COOK_STORE", "clud-cook-store"),
+    ):
+        current = _writable_dir(env.get(key))
+        if current is None or _has_disk_headroom(current):
+            continue
+        free_gib = (_free_bytes(current) or 0) / (1024**3)
+        dest = tool_cache / subdir
+        dest.mkdir(parents=True, exist_ok=True)
+        print(
+            f"::warning::forge_env: {key}={current} has only {free_gib:.2f} GiB free "
+            f"(< 5 GiB); relocating to {dest}"
+        )
+        relocations.append(EnvEntry(key, str(dest)))
+    return tuple(relocations)
 
 
 def _zccache_mount_only(env: Mapping[str, str], trust: Trust) -> bool:
@@ -436,6 +478,24 @@ def _acquire_node_slot(
     mount = _writable_dir(raw_mount)
     if mount is None:
         return SlotAcquisition(None, "unwritable-node-cache")
+    used_toolcache_fallback = False
+    if not _has_disk_headroom(mount):
+        free_gib = (_free_bytes(mount) or 0) / (1024**3)
+        tool_cache = _writable_dir(env.get("RUNNER_TOOL_CACHE"))
+        if tool_cache is not None and _has_disk_headroom(tool_cache):
+            print(
+                f"::warning::forge_env: node cache mount {mount} has only {free_gib:.2f} GiB free "
+                f"(< 5 GiB); using RUNNER_TOOL_CACHE fallback {tool_cache}"
+            )
+            mount = tool_cache
+            runner_slot = True
+            used_toolcache_fallback = True
+        else:
+            print(
+                f"::warning::forge_env: node cache mount {mount} has only {free_gib:.2f} GiB free "
+                "(< 5 GiB) and no healthy RUNNER_TOOL_CACHE fallback"
+            )
+            return SlotAcquisition(None, "node-cache-low-disk")
     root = mount / "clud-host-ci" / scope
     if root.is_relative_to(runner_temp.resolve()):
         print(f"forge_env: ignoring temporary cache root {root}")
@@ -443,7 +503,10 @@ def _acquire_node_slot(
     slot: Path | None
     if runner_slot:
         slot = root
-        reason = "node-zccache-slot" if pr_clone_slot else "node-runner-slot"
+        if used_toolcache_fallback:
+            reason = "node-toolcache-enospc-fallback"
+        else:
+            reason = "node-zccache-slot" if pr_clone_slot else "node-runner-slot"
         print(f"forge_env: using runner slot {slot}")
     else:
         owner = f"{env.get('GITHUB_RUN_ID', '?')}/{env.get('GITHUB_JOB', '?')}"
@@ -520,8 +583,10 @@ def _probe_impl(
 
     cache_disabled = env.get("FORGE_CACHE_DISABLE", "").strip() == "1"
     slot_acq = SlotAcquisition(None, "disabled")
+    relocations: tuple[EnvEntry, ...] = ()
     if not cache_disabled and forge_ci and trust != "fork":
         slot_acq = _acquire_node_slot(env, scope, runner_temp, workspace, trust=trust)
+        relocations = _relocate_full_tool_homes(env)
 
     if cache_disabled:
         return ForgeContract(
@@ -550,6 +615,7 @@ def _probe_impl(
             cache_root=str(domain),
             cache_warm=slot_acq.warm,
             reason=reason,
+            extra_env=relocations,
         )
 
     if trust == "fork":
@@ -567,6 +633,7 @@ def _probe_impl(
         cache_root="",
         cache_warm=False,
         reason=reason,
+        extra_env=relocations,
     )
 
 

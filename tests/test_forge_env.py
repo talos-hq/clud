@@ -4,9 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
+from typing import NamedTuple
+
+import pytest
 
 from ci import forge_env
+
+
+class _FakeUsage(NamedTuple):
+    total: int
+    used: int
+    free: int
 
 
 def _parse_kv(path: Path) -> dict[str, str]:
@@ -252,3 +262,50 @@ def test_probe_recovers_safely_on_symlink_cache_root(tmp_path: Path) -> None:
     contract = forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
     assert contract.cache_mode == "actions"
     assert contract.reason.startswith("probe-error:")
+
+
+def test_probe_relocates_full_node_cache_mounts_to_runner_tool_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3174/#3177: when /opt/forge-cache is near ENOSPC, relocate to RUNNER_TOOL_CACHE."""
+    full_root = tmp_path / "forge-cache"
+    for name in ("zccache", "soldr", "cargo", "rustup", "cook-store-shared"):
+        (full_root / name).mkdir(parents=True)
+    tool_cache = tmp_path / "toolcache"
+    tool_cache.mkdir()
+    github_env = tmp_path / "github.env"
+
+    def fake_disk_usage(path: str | os.PathLike[str]) -> _FakeUsage:
+        resolved = Path(path).resolve()
+        if resolved.is_relative_to(full_root.resolve()):
+            return _FakeUsage(total=280 * 1024**3, used=280 * 1024**3, free=130 * 1024**2)
+        return _FakeUsage(total=791 * 1024**3, used=589 * 1024**3, free=202 * 1024**3)
+
+    monkeypatch.setattr(shutil, "disk_usage", fake_disk_usage)
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-5-jit-abc",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(full_root / "zccache"),
+        "SOLDR_CACHE_DIR": str(full_root / "soldr"),
+        "CARGO_HOME": str(full_root / "cargo"),
+        "RUSTUP_HOME": str(full_root / "rustup"),
+        "SETUP_SOLDR_SHARED_COOK_STORE": str(full_root / "cook-store-shared"),
+        "RUNNER_TOOL_CACHE": str(tool_cache),
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_ENV": str(github_env),
+    }
+    contract = forge_env.probe(env, "x86_64-unknown-linux-gnu", tmp_path / "temp", tmp_path / "ws")
+    assert contract.cache_mode == "node"
+    assert Path(contract.cache_root).is_relative_to(tool_cache.resolve())
+    assert "toolcache" in contract.reason
+
+    exported = _parse_kv(github_env)
+    assert Path(exported["RUSTUP_HOME"]).is_relative_to(tool_cache.resolve())
+    assert Path(exported["CARGO_HOME"]).is_relative_to(tool_cache.resolve())
+    assert Path(exported["SOLDR_CACHE_DIR"]).is_relative_to(tool_cache.resolve())
+    assert Path(exported["ZCCACHE_CACHE_DIR"]).is_relative_to(Path(exported["SOLDR_CACHE_DIR"]))
+    assert Path(exported["SETUP_SOLDR_SHARED_COOK_STORE"]).is_relative_to(tool_cache.resolve())
+    assert exported["ZCCACHE_CACHE_SIZE_BYTES"] == str(forge_env.FORGE_ZCCACHE_MAX_BYTES)
