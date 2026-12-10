@@ -52,19 +52,31 @@ def test_policy_lanes_are_exactly_the_producer_lanes() -> None:
     assert set(attest.lanes()) == {"rust"}
 
 
+EXPECTED_LINT_ARGV = (
+    "soldr",
+    "lint",
+    "--check",
+    "--cross-dylint",
+    "--target",
+    "x86_64-pc-windows-msvc",
+    "--target",
+    "aarch64-apple-darwin",
+)
+
+
 def test_policy_covers_only_the_unified_lint_job() -> None:
     policy = _policy()
     assert policy.jobs == {LINT_JOB: (LINT_GATE,)}
-    assert policy.runs["rust"] == ("soldr", "lint", "--check", "--cross-dylint")
+    assert policy.runs["rust"] == EXPECTED_LINT_ARGV
     assert policy.stages["rust"] == "lint"
 
 
 def test_rust_lane_matches_the_hosted_lint_job() -> None:
     steps = attest.lanes()["rust"]
-    assert [step.argv for step in steps] == [("soldr", "lint", "--check", "--cross-dylint")]
+    assert [step.argv for step in steps] == [EXPECTED_LINT_ARGV]
     assert steps[0].dylint_guard
     lint_job = CI_YML.split("\n  lint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
-    assert "soldr lint --check --cross-dylint" in lint_job
+    assert " ".join(EXPECTED_LINT_ARGV) in lint_job
     assert f"dylint-toolchain: {attest.DYLINT_TOOLCHAIN}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job

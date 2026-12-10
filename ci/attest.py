@@ -190,11 +190,18 @@ def _dylint_cross_lane(target: str) -> tuple[Step, ...]:
     )
 
 
+LINT_CROSS_TARGETS: tuple[str, ...] = (
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+)
+
+
 def _rust_lane() -> tuple[Step, ...]:
-    """Unified `soldr lint` pass (`ci.yml:lint`, RUST-034, forge-ci/ci.yml#623)."""
+    """Unified `soldr lint` pass across all 3 OS families (`ci.yml:lint`, RUST-034)."""
+    target_args = tuple(arg for target in LINT_CROSS_TARGETS for arg in ("--target", target))
     return (
         Step(
-            ("soldr", "lint", "--check", "--cross-dylint"),
+            ("soldr", "lint", "--check", "--cross-dylint", *target_args),
             env=_DYLINT_ENV,
             dylint_guard=True,
         ),

@@ -16,7 +16,7 @@
 version: 1
 lanes:
   rust:
-    run: [soldr, lint, --check, --cross-dylint]
+    run: [soldr, lint, --check, --cross-dylint, --target, x86_64-pc-windows-msvc, --target, aarch64-apple-darwin]
     stage: lint
     inputs: ["**/*.rs", "**/Cargo.toml", Cargo.lock, "rust-toolchain*", "**/rust-toolchain*", "**/.rustfmt.toml", "**/rustfmt.toml", "**/clippy.toml", "**/.clippy.toml", "**/.cargo/**", "crates/**", "testbins/**", "dylints/**", "clud-webterm/**", "proto/**", "src/clud/**", "tests/fixtures/**", "docs/architecture/grind.md", "docs/cli-grammar.md", "models/README.md", "bosn/Dockerfile", ".claude/settings.json", ".codex/hooks.json", "ci/**", pyproject.toml, uv.lock, lint, ci-attestations.yml]
 gates:

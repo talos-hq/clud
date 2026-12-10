@@ -544,9 +544,10 @@ jobs:
           cargo-dylint-version: 6.2.0
           dylint-link-version: 6.2.0
           cache-key-suffix: lint
-          # Forge-ci first: cook stays on for Dell runners (persistent node cache
-          # makes restore free); hosted fallback skips the ~1 GB cook restore (#2071).
-          prebuild-deps: ${{ runner.environment == 'self-hosted' && 'soldr-cook' || 'none' }}
+          # Clippy/Dylint check dev targets rather than release binaries, and
+          # setup-soldr's cook defaults to --release; keep cook off on lint so
+          # zccache and persistent toolcache own the warm path (#2071).
+          prebuild-deps: none
           linker: fast
           cache-payload-warn-bytes: 2GiB
       # setup-soldr's cargo-registry cache can restore extracted crate sources
@@ -566,7 +567,7 @@ jobs:
           sed -n 's/^soldr: dylint prepare: tool bin dir //p' "$RUNNER_TEMP/dylint-prepare.log" >> "$GITHUB_PATH"
       - name: Prepare cross targets
         run: |
-          soldr prepare --target all
+          soldr prepare --target x86_64-pc-windows-msvc,aarch64-apple-darwin
           soldr daemon stop || true
       - name: Run soldr lint
         env:
@@ -574,11 +575,11 @@ jobs:
           CLUD_LINT_STATIC_DONE: "1"
         run: |
           log="$RUNNER_TEMP/soldr-lint.log"
-          if ! soldr lint --check --cross-dylint 2>&1 | tee "$log"; then
+          if ! soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin 2>&1 | tee "$log"; then
             grep -q "lost the connection to the soldr daemon" "$log" || exit 1
             echo "::warning::soldr daemon disconnected after syslib fetch; retrying once"
             soldr daemon stop || true
-            soldr lint --check --cross-dylint
+            soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
           fi
       - name: Check dylint formatting
         run: |
