@@ -196,7 +196,6 @@ pub(crate) enum Reply {
         message: Option<String>,
     },
     Accepted,
-    #[expect(dead_code, reason = "sent once durations land, #3121 stage 3")]
     Downgraded {
         reason: String,
     },
@@ -207,10 +206,6 @@ pub(crate) enum Reply {
 
 /// The user's answer to one round.
 pub(crate) struct Submitted {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once durations land, #3121 stage 3")
-    )]
     pub duration_id: Option<String>,
     pub secret: Secret,
 }

@@ -60,3 +60,22 @@ impl Drop for Redirected {
 pub fn redirect_stdio(_fds: &StdioFds) -> io::Result<Redirected> {
     unsupported()
 }
+
+/// No grants on Windows yet (#3121 section 6.2); a process-local clock.
+pub fn suspend_aware_now() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed()
+}
+
+/// The Windows policy file is not read yet.
+pub fn root_owned(_path: &Path) -> bool {
+    false
+}
+
+pub fn local_clock(_time: std::time::SystemTime) -> Option<(i64, u8, u8)> {
+    None
+}
+
+pub fn write_private(_path: &Path, _bytes: &[u8]) -> io::Result<()> {
+    unsupported()
+}
