@@ -60,15 +60,20 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
     # dispatch for provenance and mode resolution, which selects full.
     mapping = "EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}"
     assert text.count(mapping) == 2
-    routing = text.split("linux_x64_runner_labels: >-", 1)[1].split("attested_rustfmt:", 1)[0]
+    routing = text.split("linux_x64_runner_labels: >-", 1)[1].split("reuse:", 1)[0]
     assert "!inputs.candidate_sha" in routing
     assert "github.event_name == 'workflow_dispatch'" not in text.split("\njobs:", 1)[1]
 
 
 def test_a_release_run_consults_no_attestation_or_reuse() -> None:
     # #2202: release ignores attestations, always. Every step that can waive
-    # a job keys on a PR or a main push, which a tag-push call never is.
+    # a job keys on a PR or a main push and guards on `!inputs.candidate_sha`,
+    # which a release tag-push call never satisfies.
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    verify = text.split("- name: Verify lint attestations\n", 1)[1].split("\n      - ", 1)[0]
+    assert "!inputs.candidate_sha" in verify
+    assert "github.event_name == 'merge_group'" in verify
+    assert "github.event_name == 'pull_request'" in verify
     for step in (
         "Default-branch reuse (enforce)",
         "Select jobs to skip on a verified reuse",

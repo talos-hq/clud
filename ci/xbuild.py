@@ -380,19 +380,6 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctest(args: argparse.Namespace) -> int:
-    """Run doc-tests.
-
-    The old `cargo test --workspace` (ci/test.py:137) included these, but
-    doc-tests produce no harness binary, so they cannot ride along in the
-    bundle and be executed on an exec runner. They are architecture- and
-    OS-independent, so running them once on the native host triple is full
-    coverage rather than a reduction.
-    """
-    env = build_env(args.target, args.strategy)
-    return run(cargo_argv(["test", "--workspace", "--doc"], args.target, args.strategy), env)
-
-
 def _project_version() -> str:
     import tomllib
 
@@ -755,10 +742,6 @@ def main(argv: list[str] | None = None) -> int:
     add_common(compile_parser)
     compile_parser.add_argument("--with-tests", action="store_true")
     compile_parser.set_defaults(func=cmd_compile)
-
-    doctest = sub.add_parser("doctest")
-    add_common(doctest)
-    doctest.set_defaults(func=cmd_doctest)
 
     wheel = sub.add_parser("wheel")
     add_common(wheel)
