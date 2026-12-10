@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -327,8 +328,15 @@ def _discard_tree(path: Path) -> None:
     try:
         if path.is_symlink():
             path.unlink()
-        else:
+        elif sys.version_info >= (3, 12):
             shutil.rmtree(path, onexc=_retry_read_only_cleanup)
+        else:
+            shutil.rmtree(
+                path,
+                onerror=lambda remove, entry, exc_info: _retry_read_only_cleanup(
+                    remove, entry, exc_info[1]
+                ),
+            )
     except FileNotFoundError:
         pass
     except OSError as exc:
