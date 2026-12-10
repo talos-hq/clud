@@ -722,7 +722,6 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     static = _job_block(text, "static")
     assert "vars.CLUD_LINUX_X64_BUILD_RUNNER != ''" in static
     assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in static
-    assert "!inputs.candidate_sha" in static
     assert "!github.event.repository.fork" in static
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
@@ -846,8 +845,7 @@ def test_dell_linux_build_uses_local_packages_instead_of_a_remote_venv() -> None
     build = " ".join(BUILD_YML.read_text(encoding="utf-8").split())
     assert (
         "local-uv-cache: >- ${{ inputs.runner-labels != '' "
-        "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
-        "&& inputs.profile == 'dev' }}" in build
+        "&& runner.environment == 'self-hosted' && runner.os == 'Linux' }}" in build
     )
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
@@ -864,7 +862,7 @@ def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
     assert (
         "local-cook-peer: >- ${{ inputs.runner-labels != '' "
         "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
-        "&& inputs.profile == 'dev' && inputs.compile "
+        "&& inputs.compile "
         "&& inputs.target == 'x86_64-unknown-linux-gnu' }}" in build
     )
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(

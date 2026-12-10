@@ -121,11 +121,12 @@ jobs:
     outputs:
       mode: ${{ steps.mode.outputs.tier }}
       source_ref: ${{ steps.source.outputs.ref }}
-      # Queue on the Dell label even when every runner is busy.
+      # Queue on the Dell label even when every runner is busy. Trusted release
+      # calls (`candidate_sha`) also use Forge-CI Dell runners (#3178); forks
+      # and `pull_request_target` stay hosted.
       linux_x64_runner_labels: >-
         ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
             && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
-            && !inputs.candidate_sha
             && !github.event.repository.fork
             && github.event_name != 'pull_request_target'
             && (github.event_name != 'pull_request'
