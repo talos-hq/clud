@@ -335,13 +335,14 @@ runs:
         path: .venv
         key: ${{ steps.venv-cache.outputs.cache-primary-key }}
 
-    # Export the synced venv's interpreter and use it directly everywhere
-    # instead of `uv run`. `pyproject.toml:1-3` sets `build-backend = "soldr"`,
-    # so `uv run` (without --no-project) syncs the *project*, which triggers a
-    # full PEP 517 maturin build of the Rust binary before your command starts.
-    # The repo's own `lint` script (lint:8-24) already worked around this for
-    # the same reason. `uv run --no-project` is not an alternative: it would
-    # discard the dev dependencies these steps need.
+    # Export the synced venv's interpreter for steps that need `.venv` dev
+    # dependencies (alternative: `uv run --no-sync`), instead of bare `uv run`.
+    # `pyproject.toml:1-3` sets `build-backend = "soldr"`, so bare `uv run`
+    # (without `--no-project`, `--no-sync`, or `--no-install-project`) syncs
+    # the *project* and triggers a full PEP 517 maturin build of the Rust
+    # binary before your command starts. Standalone/stdlib scripts use
+    # `uv run --no-project --python 3.13`; build steps need synced dev
+    # dependencies (`maturin`, `pytest`, `ruff`) from `.venv`. See lint:12-35.
     - name: Export venv interpreter
       shell: bash
       run: |
