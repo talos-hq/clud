@@ -36,9 +36,13 @@ consent boundary, protocol and executable integration check.
   See [model requests ride the session socket](../../../../docs/architecture/remote-assistance.md#model-requests-ride-the-session-socket).
 - `proxy.rs`: ephemeral inference environment, credential isolation and
   foreground-only nested launch selection before local credential access.
+- `startup_alias.rs`: immediate startup `clud` (`clud.exe`) alias materialization
+  for `clud-remote` download-alias launches (drops a non-symlink hardlink/copy
+  beside `clud-remote(.exe)`, stages a private `clud-remote-bin-*` directory for
+  `PATH`, and exports `CLUD_EXE`).
 - `terminal.rs`: consented shell PTY, binary streams, resize and cleanup through
   running-process and the existing platform boundary. The shell gets the
-  running clud's directory first on PATH
+  running clud's directory first on PATH and `CLUD_EXE` set
   ([contract](../../../../docs/architecture/remote-assistance.md#clud-in-the-operators-shell)).
 - `size.rs`: whose terminal sets the PTY's size: the local terminal's, when
   there is one and the server follows (`pty_size`), else the operator's. See
@@ -52,8 +56,8 @@ consent boundary, protocol and executable integration check.
 - `open_url.rs`: "Open Address": opens an operator-sent URL in the user's
   browser only while remote control is granted, and only `https://` or a
   loopback `http://` origin; the console reports every open or refusal.
-- `paste.rs`: drops bracketed-paste markers from operator input while the
-  remote shell has not enabled the mode, so a console paste never reaches the
-  shell as `^[[200~...~`.
+- `paste.rs`: drops bracketed-paste markers while `?2004` is off, drops all
+  mouse reports while mouse tracking (`?9`/`?1000`..`?1003`) is off, and always
+  drops pure hover-motion mouse reports (`(cb & 35) == 35`, e.g. `^[[<35;...M`).
 
 Called by `main.rs` before backend selection; registered in `args.rs`.

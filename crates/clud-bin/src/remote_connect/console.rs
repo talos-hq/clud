@@ -253,7 +253,15 @@ pub(super) struct Console {
 
 impl Console {
     pub fn stdout() -> Self {
-        Self::with_overlay(std::io::stdout(), std::io::stdout().is_terminal())
+        let is_tty = std::io::stdout().is_terminal();
+        if is_tty {
+            // Clear any stale mouse/focus/paste reporting left enabled on the
+            // local terminal before the remote session begins.
+            let mut out = std::io::stdout();
+            let _ = out.write_all(RESET_INPUT_MODES);
+            let _ = out.flush();
+        }
+        Self::with_overlay(std::io::stdout(), is_tty)
     }
 
     #[cfg(test)]

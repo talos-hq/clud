@@ -142,7 +142,7 @@ fn keep_csi(seq: &[u8], out: &mut Vec<u8>) {
     if query {
         return;
     }
-    if prefix == Some(b'?') && matches!(fin, b'h' | b'l') {
+    if prefix == Some(b'?') && matches!(fin, b'h' | b'l' | b'r' | b's') {
         let kept: Vec<&[u8]> = params
             .split(|&b| b == b';')
             .filter(|p| {
@@ -239,6 +239,10 @@ mod tests {
         );
         assert_eq!(shown(&[b"\x1b[?1049;1006;25h"]), b"\x1b[?1049;25h");
         assert_eq!(shown(&[b"\x1b[?1000l\x1b[?25h"]), b"\x1b[?25h");
+        assert_eq!(
+            shown(&[b"\x1b[?1003s\x1b[?1003r\x1b[?1049;1000r"]),
+            b"\x1b[?1049r"
+        );
         assert_eq!(shown(&[b"\x1b[>4;1m\x1b[1m"]), b"\x1b[1m");
     }
 

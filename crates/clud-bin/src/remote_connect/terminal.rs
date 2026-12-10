@@ -35,10 +35,9 @@ pub(super) struct Terminal {
     command: String,
     environment: Option<Vec<(String, String)>>,
     config: Option<kernal_api::platform::fs::TemporaryDirectory>,
-    /// Private directory holding a `clud` (`clud.exe`) alias when the running
-    /// binary was launched under a download alias (`clud-remote.exe`,
-    /// `clud-remote (1).exe`, `zach-help-me.exe`).
-    clud_bin: Option<kernal_api::platform::fs::TemporaryDirectory>,
+    /// Materialized `clud` (`clud.exe`) alias directory, either prepared at
+    /// `clud-remote` startup or lazily on first PTY spawn.
+    clud_bin: Option<super::startup_alias::StartupCludAlias>,
     /// Start the shell under `clud-remote-shell` so sudo can be shared.
     leader_enabled: bool,
     /// The connected leader, until the sudo flow takes it.
@@ -278,72 +277,43 @@ fn shell_environment(
 ) -> Vec<(String, String)> {
     let mut environment = base.unwrap_or_else(|| vec![("TERM".into(), "xterm-256color".into())]);
     if let Some(dir) = clud_dir {
-        crate::shim_session::prepend_to_path(&mut environment, dir);
+        super::startup_alias::apply_to_env(&mut environment, dir);
     }
     environment
 }
 
-/// True when `exe`'s file name is already `clud` (`clud.exe` on Windows).
-fn is_clud_binary_name(exe: &Path) -> bool {
-    let expected = crate::shim_registry::file_name("clud");
-    let Some(name) = exe.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if crate::platform::host::WINDOWS {
-        name.eq_ignore_ascii_case(&expected)
-    } else {
-        name == expected
-    }
-}
-
-/// Directory containing a `clud` (`clud.exe`) executable for `exe`.
-///
-/// When `exe` is already named `clud` (`clud.exe` on Windows), returns its
-/// parent directory directly (following symlinks off Windows, as for
-/// Homebrew's `bin/clud`). When invoked through a download alias such as
-/// `clud-remote.exe`, `clud-remote (1).exe`, or `zach-help-me.exe`, its parent
-/// (often the user's Downloads folder) has no `clud.exe` and must not be
-/// prepended to `PATH`; stage a private session-owned directory with a
-/// `clud` (`clud.exe`) alias pointing to `exe` instead.
+/// Directory containing a `clud` (`clud.exe`) executable for `exe`, reusing
+/// `slot` when already materialized.
 fn clud_dir_for(
     exe: &Path,
-    slot: &mut Option<kernal_api::platform::fs::TemporaryDirectory>,
+    slot: &mut Option<super::startup_alias::StartupCludAlias>,
 ) -> Option<PathBuf> {
-    let resolved = if crate::platform::host::WINDOWS {
-        exe.to_path_buf()
-    } else {
-        crate::path_norm::canonicalize_plain(exe).unwrap_or_else(|_| exe.to_path_buf())
-    };
-    if is_clud_binary_name(&resolved) {
-        return resolved.parent().map(Path::to_path_buf);
+    if let Some(alias) = slot.as_ref() {
+        return Some(alias.dir().to_path_buf());
     }
-    if let Some(dir) = slot.as_ref() {
-        return Some(dir.path().to_path_buf());
-    }
-    let dir = kernal_api::platform::fs::TemporaryDirectory::in_directory(
-        &std::env::temp_dir(),
-        "clud-remote-bin-",
-    )
-    .ok()?;
-    let target = dir.path().join(crate::shim_registry::file_name("clud"));
-    if crate::alias_link::install_alias(&resolved, &target).is_err() {
-        return resolved.parent().map(Path::to_path_buf);
-    }
-    let path = dir.path().to_path_buf();
-    *slot = Some(dir);
+    let alias = super::startup_alias::StartupCludAlias::materialize_for(exe)?;
+    let path = alias.dir().to_path_buf();
+    *slot = Some(alias);
     Some(path)
 }
 
-/// The directory providing `clud` for the operator's shell, staging a private
-/// alias in `slot` when the running binary has a download-alias name.
-fn running_clud_dir(
-    slot: &mut Option<kernal_api::platform::fs::TemporaryDirectory>,
-) -> Option<PathBuf> {
+/// The directory providing `clud` for the operator's shell, reusing any
+/// startup-staged alias in `slot`.
+fn running_clud_dir(slot: &mut Option<super::startup_alias::StartupCludAlias>) -> Option<PathBuf> {
+    if let Some(alias) = slot.as_ref() {
+        return Some(alias.dir().to_path_buf());
+    }
     let exe = std::env::current_exe().ok()?;
     clud_dir_for(&exe, slot)
 }
 
 impl Terminal {
+    /// Attach the `clud` alias directory already materialized at `clud-remote`
+    /// startup so `spawn` reuses it with zero delay and keeps its RAII guard
+    /// alive for the whole session.
+    pub fn set_startup_alias(&mut self, alias: super::startup_alias::StartupCludAlias) {
+        self.clud_bin = Some(alias);
+    }
     pub fn configure_proxy(&mut self, proxy: super::proxy::SessionProxy) -> Result<(), String> {
         let config = kernal_api::platform::fs::TemporaryDirectory::in_directory(
             &std::env::temp_dir(),
@@ -798,6 +768,13 @@ mod tests {
             .collect()
     }
 
+    fn clud_exe_in(dir: &str) -> String {
+        Path::new(dir)
+            .join(crate::shim_registry::file_name("clud"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn the_clud_directory_is_prepended_and_the_rest_kept_in_order() {
         let base = pairs(&[
@@ -815,6 +792,7 @@ mod tests {
                     &path_of(&["/opt/clud", "/usr/local/bin", "/usr/bin", "/bin"])
                 ),
                 ("TERM", "xterm-256color"),
+                ("CLUD_EXE", &clud_exe_in("/opt/clud")),
             ])
         );
     }
@@ -827,7 +805,10 @@ mod tests {
         let env = shell_environment(Some(base), Some(Path::new(r"\clud\bin")));
         assert_eq!(
             env,
-            pairs(&[("Path", &path_of(&[r"\clud\bin", r"\Windows\System32"]))])
+            pairs(&[
+                ("Path", &path_of(&[r"\clud\bin", r"\Windows\System32"])),
+                ("CLUD_EXE", &clud_exe_in(r"\clud\bin")),
+            ])
         );
     }
 
@@ -835,8 +816,11 @@ mod tests {
     fn a_directory_already_first_is_not_added_again() {
         let path = path_of(&["/opt/clud", "/usr/bin"]);
         let base = pairs(&[("PATH", &path)]);
-        let env = shell_environment(Some(base.clone()), Some(Path::new("/opt/clud")));
-        assert_eq!(env, base);
+        let env = shell_environment(Some(base), Some(Path::new("/opt/clud")));
+        assert_eq!(
+            env,
+            pairs(&[("PATH", &path), ("CLUD_EXE", &clud_exe_in("/opt/clud"))])
+        );
     }
 
     #[test]
@@ -845,7 +829,10 @@ mod tests {
         let env = shell_environment(Some(base), Some(Path::new("/opt/clud")));
         assert_eq!(
             env,
-            pairs(&[("PATH", &path_of(&["/opt/clud", "/usr/bin", "/bin"]))])
+            pairs(&[
+                ("PATH", &path_of(&["/opt/clud", "/usr/bin", "/bin"])),
+                ("CLUD_EXE", &clud_exe_in("/opt/clud")),
+            ])
         );
     }
 
@@ -855,7 +842,11 @@ mod tests {
         let env = shell_environment(Some(base), Some(Path::new("/opt/clud")));
         assert_eq!(
             env,
-            pairs(&[("TERM", "xterm-256color"), ("PATH", "/opt/clud")])
+            pairs(&[
+                ("TERM", "xterm-256color"),
+                ("PATH", "/opt/clud"),
+                ("CLUD_EXE", &clud_exe_in("/opt/clud")),
+            ])
         );
     }
 
@@ -863,7 +854,11 @@ mod tests {
     fn the_term_only_fallback_also_gets_the_clud_directory() {
         assert_eq!(
             shell_environment(None, Some(Path::new("/opt/clud"))),
-            pairs(&[("TERM", "xterm-256color"), ("PATH", "/opt/clud")])
+            pairs(&[
+                ("TERM", "xterm-256color"),
+                ("PATH", "/opt/clud"),
+                ("CLUD_EXE", &clud_exe_in("/opt/clud")),
+            ])
         );
         assert_eq!(
             shell_environment(None, None),
@@ -897,6 +892,15 @@ mod tests {
                 staged.display()
             );
             assert_eq!(std::fs::read(&staged).unwrap(), b"fake clud binary");
+            // Sibling clud(.exe) is also materialized right next to clud-remote(.exe).
+            let sibling = downloads
+                .path()
+                .join(crate::shim_registry::file_name("clud"));
+            assert!(
+                sibling.is_file(),
+                "missing sibling clud at {}",
+                sibling.display()
+            );
             // Calling again reuses the existing staged directory.
             let dir2 = clud_dir_for(&alias, &mut slot).unwrap();
             assert_eq!(dir2, dir);
@@ -914,7 +918,7 @@ mod tests {
             crate::path_norm::canonicalize_plain(downloads.path())
                 .unwrap_or_else(|_| downloads.path().to_path_buf())
         );
-        assert!(slot.is_none());
+        assert!(!slot.as_ref().unwrap().uses_temp_dir());
     }
 
     #[test]
