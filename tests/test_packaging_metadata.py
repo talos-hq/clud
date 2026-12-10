@@ -303,9 +303,14 @@ def test_ci_setup_soldr_cooks_only_with_the_build_target() -> None:
     build_setup = ROOT / ".github" / "actions" / "setup-build" / "action.yml"
     text = build_setup.read_text(encoding="utf-8")
     assert "prebuild-deps: ${{ inputs.cook == 'true' && 'soldr-cook' || 'none' }}" in text
-    # A lint-only call checks dependencies and reuses no cooked unit (#2071).
+    # Forge-ci first: compile lanes and self-hosted Dell runs cook; hosted
+    # lint-only fallback skips the ~1 GB cook restore (#2071).
     reusable = (ROOT / ".github" / "workflows" / "_build-target.yml").read_text(encoding="utf-8")
-    assert "cook: ${{ inputs.compile }}" in reusable
+    expected_cook = (
+        "cook: ${{ inputs.compile || "
+        "(inputs.runner-labels != '' && runner.environment == 'self-hosted') }}"
+    )
+    assert expected_cook in reusable
     assert (
         "prebuild-deps-flags: --target ${{ inputs.target }} --workspace"
         "${{ inputs.profile == 'release' && ' --release' || '' }}"
@@ -320,7 +325,6 @@ def test_soldr_workflows_can_quarantine_yanked_dependency_caches() -> None:
     """Every entrypoint that reaches setup-soldr grants exact-cache deletion."""
     for relative in (
         ".github/workflows/ci.yml",
-        ".github/workflows/_dylint.yml",
         ".github/workflows/auto-release.yml",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
@@ -381,7 +385,7 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
                 assert f"{key}: ${{{{" in block, f"{name}: {key} not exported"
 
     # Reusable workflows that (transitively) reach a cache step.
-    reaching = {"_build-target.yml", "_dylint.yml", "ci.yml", "installer-check.yml"}
+    reaching = {"_build-target.yml", "ci.yml", "installer-check.yml"}
     for path in workflows.glob("*.yml"):
         text = path.read_text(encoding="utf-8")
         for match in re.finditer(

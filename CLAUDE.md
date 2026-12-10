@@ -39,9 +39,10 @@ pays its own soldr process start and banner. While iterating, run one `soldr lin
 clippy) instead of separate fmt/clippy calls, and one
 `SOLDR_PORCELAIN=1 soldr cargo test -p a -p b` with targeted filters instead of
 per-crate calls. `soldr lint` does not replace `bash lint`: that stays the mandatory
-gate (repo guards, Ruff, then `soldr lint`), as do the hosted Static checks, Clippy
-and Dylint jobs. Lint never runs under Bosn: never replay `--job dylint` or
-`--job lint-linux-x64` through `bosn ci run`; run `soldr lint` on the host.
+gate (repo guards, Ruff, then `soldr lint`), as do the hosted Static checks and
+unified `Lint` (`soldr lint --check --cross-dylint`) jobs. Lint never runs under Bosn:
+never replay `--job lint` or `--job static-checks` through `bosn ci run`; run
+`soldr lint` on the host (or `./push` to attest via Dell `remote-gate.py --prooft`).
 
 Install soldr: `./install` (puts it in this repo's `.venv`) or `./install --global` (puts it in `~/.cargo/bin` or `~/.local/bin`). CI uses `forge-ci/setup-soldr@v0`.
 
@@ -49,11 +50,13 @@ Install soldr: `./install` (puts it in this repo's `.venv`) or `./install --glob
 
 GitHub Actions is the CI of record. Push the change and require `CI OK`
 before merging. Neither publication nor CI requires a Bosn run or a
-`Local-Gate` receipt. Valid prooft `Ci-Attestation` trailers on a same-repo PR
-head can reduce rustfmt, Clippy and proven Dylint legs. A merge group can
-forward Dylint proofs when the base policy accepts the signed head and its
-tree matches the queue entry. See [DD-225](docs/DESIGN_DECISIONS.md#dd-225-prooft-attestations-reduce-pr-clippy-and-dylint-in-place-the-merge-queue-still-runs-them)
-and [DD-227](docs/DESIGN_DECISIONS.md#dd-227-a-merge-queue-entry-may-inherit-its-pr-heads-attestations-behind-a-base-owned-switch-that-ships-off).
+`Local-Gate` receipt (`local-gate.toml` is retired in favor of standalone
+`ci-attestations.yml`). Valid prooft `Ci-Attestation` trailers on a same-repo PR
+head (or single-PR tree-identical merge group) covering `rust/all/lint` skip the
+unified `Lint` job cleanly; unattested pushes run `Lint` on Signal-leased Dell
+runners (`lint-pool` -> `clud-linux-x64`). `./push` automatically offloads
+attestation to the Dell cluster via `gh-runner/scripts/remote-gate.py --prooft`
+when available.
 
 Use targeted local tests and lint for the edit loop. Rust commands still go
 through soldr. An optional `bosn ci run --workspace . --trigger pr --job JOB`
@@ -194,14 +197,25 @@ See [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) for full rationale.
 
 Lint never runs under Bosn. Locally, `bash lint` (or `soldr lint` for the Rust
 side alone, which ends with the static checks) runs on the host; never replay
-`--job static-checks`, `--job dylint` or `--job lint-linux-x64` through
-`bosn ci run`. `--job static` only resolves CI mode. Local checks are
-optional; the selected hosted jobs must pass.
+`--job static-checks` or `--job lint` through `bosn ci run`. `--job static` only
+resolves CI mode. Local checks are optional; the selected hosted jobs must pass.
 
-After any code edit, the relevant lint checks must pass. The hosted Static
-checks, Clippy and Dylint jobs fulfill this requirement. For local feedback,
-`bash lint` runs formatting, Ruff and guards, then Clippy and the host Dylint
-pass through `soldr lint`.
+After any code edit, the relevant lint checks must pass. The hosted `Static
+checks` and unified `Lint` (`soldr lint --check --cross-dylint` + `dylints/*`
+crate tests) jobs fulfill this requirement. For local feedback, `bash lint` runs
+formatting, Ruff and guards, then Clippy and the host Dylint pass through
+`soldr lint`.
+
+### Forge-CI first
+
+Design CI for the forge-ci Dell self-hosted cluster first, with GitHub-hosted
+`ubuntu-24.04` as the fallback for forks and explicit `hosted` mode:
+- `lint-pool` reserves a Signal-leased Dell runner (`source: lease`) and falls
+  back to the Dell pool (`clud-linux-x64`), keeping persistent node caches and
+  `soldr-cook` enabled on self-hosted runners.
+- Keep cross-target Clippy and Dylint consolidated inside the single `lint` job
+  (`soldr lint --check --cross-dylint`) rather than sharded per-target workflows
+  or per-target build `clippy: true` passes.
 
 ### Function-complexity ratchet
 
@@ -411,7 +425,7 @@ See [label selection](docs/architecture/ci.md#when-to-add-native-ci-labels).
 | `.github/actions/setup-exec/action.yml` | python + uv, and **removes** the Rust toolchain. Exec side only. |
 | `.github/workflows/_build-target.yml` | one triple → one test bundle (+ optional wheel). The only workflow that compiles Rust. |
 | `.github/workflows/_run-tests.yml` | one triple × one suite → execution, no compilation. |
-| `.github/workflows/_dylint.yml` | Linux-only nightly lint; off the PR path. |
+| `ci-attestations.yml` | standalone client-optional lint attestation policy (`rust/all/lint` -> `ci.yml:lint`). |
 | `ci/ci_matrix.py` | the triple → {build host, cross strategy, exec runner} table. |
 | `ci/xbuild.py` | every cargo/maturin invocation, plus the per-strategy cross env. |
 | `ci/bundle.py` / `ci/run_bundle.py` | pack the bundle / execute it on the exec runner. |

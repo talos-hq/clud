@@ -35,19 +35,27 @@ too_many_lines = "warn"
 [workspace.metadata.soldr]
 # Cross targets `soldr lint` and `bash lint` clippy on top of the host, so
 # cfg(windows) / cfg(target_os = "macos") code fails at lint, not in a native
-# lane (RUST-033, #2370). Keep in step with the remote build lanes. `bash lint`
-# runs Dylint on the host only; `python -m ci.attest` runs the hosted cross
-# Dylint passes locally too (DD-225; forge-ci/soldr#4016 is fixed).
-targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu"]
+# lane (RUST-033, RUST-034, #2370, forge-ci/ci.yml#623). Keep in step with all
+# shipped targets in `ci.toml` `[platforms]`.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
 
 [workspace.metadata.soldr.lint]
-# Lint never runs under Bosn: `soldr lint` on the host is the aggregate local
-# linter (local-gate.toml's `dylint` and `clippy` lanes). Its Dylint step builds every
-# `[workspace.metadata.dylint]` library with the nightly each one pins in
-# dylints/*/rust-toolchain.toml; `--cross-dylint` repeats it per cross target.
+# Unified lint manifest (RUST-034, forge-ci/ci.yml#623): both optional client
+# `./push` attestation and the single hosted `lint` job execute
+# `soldr lint --check --cross-dylint`, which runs independent host and cross
+# Clippy/Dylint passes concurrently through one shared soldr daemon + zccache.
+# Its Dylint step builds every `[workspace.metadata.dylint]` library with the
+# nightly each one pins in dylints/*/rust-toolchain.toml.
 steps = ["fmt", "clippy", "dylint"]
 # The Static checks job's ruff, repo guards and fmt (`ci/lint.py
-# --static-only`), so a host `soldr lint` lane also covers it. A full `bash
+# --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` already ran them and its soldr child skips this (ci/lint.py
 # STATIC_DONE_ENV).
 extra = [["bash", "lint", "--static-only"]]
@@ -70,13 +78,54 @@ homepage = "https://github.com/zackees/clud"
 [profile.dev]
 debug = "line-tables-only"
 
-# Optimize third-party crates at opt-level=1 in dev. Our own crates stay
-# at the cargo-default opt-level=0 for fast incremental rebuilds; deps
-# (regex / running-process / tokio) are paid for once on cold compile and
-# then cached, so the per-iteration cost is negligible while runtime
-# performance in dev tests is meaningfully better.
+# forge-ci/ci.yml#585 canonical third-party dependency profile (RUST-035).
+# Workspace crates keep their own [profile.dev] / [profile.test] settings;
+# `package."*"` matches every non-workspace dependency so sister repos share
+# identical rustc cache keys across zccache and soldrix bases.
 [profile.dev.package."*"]
-opt-level = 1
+debug = false
+opt-level = 0
+codegen-units = 256
+
+[profile.test.package."*"]
+debug = false
+opt-level = 0
+codegen-units = 256
+
+# RUST-031 (zackees/running-process#1232): daemon identity checks hash the
+# running ~170 MB debug/test executable with sha2/blake3; at opt-level = 0 that
+# exceeds daemon startup deadlines in tier1_* and reaper tests. Optimize only
+# the measured hashing leaf crates while keeping package."*" canonical
+# (RUST-035) for cross-repo zccache sharing.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.generic-array]
+opt-level = 3
+[profile.dev.package.crypto-common]
+opt-level = 3
+[profile.dev.package.cpufeatures]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
+[profile.test.package.blake3]
+opt-level = 3
+[profile.test.package.digest]
+opt-level = 3
+[profile.test.package.block-buffer]
+opt-level = 3
+[profile.test.package.generic-array]
+opt-level = 3
+[profile.test.package.crypto-common]
+opt-level = 3
+[profile.test.package.cpufeatures]
+opt-level = 3
 
 [profile.release]
 # REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as

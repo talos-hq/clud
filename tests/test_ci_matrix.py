@@ -40,7 +40,7 @@ def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "ci-lint gate" in gate
     assert "--workflow-plan ci.yml" in gate
-    assert "--attested-workflow" not in gate
+    assert "--attested-workflow ci.yml" in gate
     assert "--default-branch-reuse reuse-check.json" in gate
     assert '--event "$GITHUB_EVENT_PATH"' in gate
     assert "REUSE_EVIDENCE: ${{ needs.static.outputs.reuse_evidence }}" in gate
@@ -147,16 +147,16 @@ def test_pr_and_dispatch_source_ref_is_pinned_in_every_job():
     assert "github.event.pull_request.head.sha" in text
     assert "git merge-base --is-ancestor" in text
     assert "git diff --quiet" in text
-    for name in ("_build-target.yml", "_run-tests.yml", "_dylint.yml"):
+    for name in ("_build-target.yml", "_run-tests.yml"):
         reusable = CI_YML.with_name(name).read_text(encoding="utf-8")
         assert "source_ref:" in reusable, name
         assert "ref: ${{ inputs.source_ref || github.sha }}" in reusable, name
-    # 14 build/test/dylint jobs, the #1323 real-harness job, and the Linux x64
-    # clippy job that runs beside the build.
-    assert text.count("source_ref: ${{ needs.static.outputs.source_ref }}") == 16
-    # The static-checks lint job checks out the same pinned SHA.
-    static_checks = text.split("\n  static-checks:\n", 1)[1].split("\n\n  ", 1)[0]
-    assert "ref: ${{ needs.static.outputs.source_ref }}" in static_checks
+    # 13 build/test jobs + the #1323 real-harness job.
+    assert text.count("source_ref: ${{ needs.static.outputs.source_ref }}") == 14
+    # The static-checks and unified lint jobs check out the same pinned SHA.
+    for direct in ("static-checks", "lint"):
+        block = _job_block(text, direct)
+        assert "ref: ${{ needs.static.outputs.source_ref }}" in block, direct
 
 
 def test_harness_suite_runs_in_extended_and_full_mode_and_is_gated():
@@ -237,16 +237,12 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
 
 def test_every_build_waits_for_mode_and_full_is_complete():
     text = CI_YML.read_text(encoding="utf-8")
-    dylint = text.split("\n  dylint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
-    assert "mode == 'full'" not in dylint
-    assert "- dylint" in text.split("\n  ci-ok:\n", 1)[1]
-    dylint_workflow = (CI_YML.parent / "_dylint.yml").read_text(encoding="utf-8")
-    assert "|| 'ubuntu-24.04' }}" in dylint_workflow
-    # A Linux-only matrix: the host and cross-check passes run in parallel
-    # (#2061); #1512 removed native macOS/Windows Dylint runners.
-    assert "pass: [host, x86_64-pc-windows-msvc, aarch64-apple-darwin, crates]" in dylint_workflow
-    assert "runs-on: macos" not in dylint_workflow
-    assert "runs-on: windows" not in dylint_workflow
+    lint = _job_block(text, "lint")
+    assert "mode == 'full'" not in lint
+    assert "soldr lint --check --cross-dylint" in lint
+    assert "Test dylint crates" in lint
+    assert "- lint" in text.split("\n  ci-ok:\n", 1)[1]
+    assert not (CI_YML.parent / "_dylint.yml").exists()
     for name in ("linux-x64", "windows-x64", "macos-arm", "linux-arm", "windows-arm", "macos-x64"):
         block = text.split(f"\n  build-{name}:\n", 1)[1].split("\n  test-", 1)[0]
         # Accept either `needs: static` or `needs: [static, ...]`: the
@@ -420,8 +416,8 @@ def test_doc_tests_run_on_a_live_matrix_triple():
         f"disabled them: {condition}"
     )
     assert "inputs.doctest" in condition, condition
-    lint = CI_YML.read_text(encoding="utf-8").split("\n  lint-linux-x64:\n", 1)[1]
-    assert "doctest: true" in lint.split("\n\n  ", 1)[0], "the Linux x64 Clippy job must run them"
+    build_linux = _job_block(CI_YML.read_text(encoding="utf-8"), "build-linux-x64")
+    assert "doctest: true" in build_linux, "build-linux-x64 must run workspace doc-tests"
     named = re.search(r"inputs\.target == '([^']+)'", condition)
     assert named, f"doc-test condition must pin a target triple: {condition}"
     live = {target.triple for target in TARGETS}
@@ -552,8 +548,8 @@ def test_ci_windows_mode_runs_and_gates_on_the_routine_linux_lanes():
     """#1652: with no merge queue, a green `CI OK` in windows mode must imply the
     routine (minimal) Linux lanes passed on the same run, hence the same SHA."""
     text = CI_YML.read_text(encoding="utf-8")
-    for job in ("lint-linux-x64", "build-linux-x64", "test-linux-x64-unit"):
-        block = text.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
+    for job in ("lint", "build-linux-x64", "test-linux-x64-unit"):
+        block = _job_block(text, job)
         assert "mode != 'windows'" not in block, job
     integration = text.split("\n  test-linux-x64-integration:\n", 1)[1].split("\n\n", 1)[0]
     assert "needs.static.outputs.mode == 'extended'" in integration
@@ -564,8 +560,7 @@ def test_ci_windows_mode_runs_and_gates_on_the_routine_linux_lanes():
     gate = text.split("\n  ci-ok:\n", 1)[1]
     for job in (
         "static",
-        "dylint",
-        "lint-linux-x64",
+        "lint",
         "build-linux-x64",
         "test-linux-x64-unit",
         "build-windows-x64",
@@ -574,28 +569,32 @@ def test_ci_windows_mode_runs_and_gates_on_the_routine_linux_lanes():
         assert f"- {job}" in gate, job
 
 
-def test_linux_x64_clippy_runs_beside_the_build_not_inside_it():
-    """Clippy sat serially ahead of the compile in the job the unit lane waits on.
+def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
+    """One parallel `soldr lint --check --cross-dylint` job owns Clippy + Dylint.
 
-    It produces nothing the unit lane consumes, so on the PR critical path it was
-    pure delay. It now has its own job, gated exactly like the build, required by
-    `CI OK`, and sharing the build's cache namespace read-only so the two do not
-    race to write one immutable key.
+    Replacing the 4-shard `_dylint.yml` matrix, separate `lint-linux-x64` job,
+    and per-target cross-build `clippy: true` passes keeps the build jobs pure
+    compiles while checking every target in `[workspace.metadata.soldr].targets`.
     """
     text = CI_YML.read_text(encoding="utf-8")
-    lint = text.split("\n  lint-linux-x64:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
-    build = text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:\n", 1)[0]
-    assert "needs: static" in lint
-    assert "if: needs.static.outputs.mode != ''" in lint
-    assert "clippy: true" in lint
-    assert "compile: false" in lint
-    assert "bundle: false" in lint
-    assert 'save-cache: "false"' in lint
-    assert "target: x86_64-unknown-linux-gnu" in lint
-    assert "clippy: false" in build
-    assert "clippy: true" not in build
+    assert "\n  lint-linux-x64:\n" not in text
+    assert "\n  dylint:\n" not in text
+    lint = _job_block(text, "lint")
+    assert "soldr lint --check --cross-dylint" in lint
+    assert "needs.static.outputs.mode != ''" in lint
+    for build_job in (
+        "build-linux-x64",
+        "build-windows-x64",
+        "build-macos-arm",
+        "build-linux-arm",
+        "build-windows-arm",
+        "build-macos-x64",
+    ):
+        block = _job_block(text, build_job)
+        assert "clippy: false" in block, build_job
+        assert "clippy: true" not in block, build_job
     gate = text.split("\n  ci-ok:\n", 1)[1]
-    assert "- lint-linux-x64" in gate
+    assert "- lint" in gate
     reusable = (CI_YML.parent / "_build-target.yml").read_text(encoding="utf-8")
     assert "inputs.compile &&" in reusable
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
@@ -627,70 +626,62 @@ def test_workflows_use_the_local_runner_signal_only_under_an_exception() -> None
 
 ROUTINE_PR_JOBS = (
     "static-checks",
-    "dylint",
-    "lint-linux-x64",
+    "lint",
     "build-linux-x64",
     "test-linux-x64-unit",
 )
 
 # zackees/ci.yml GEN-021 (#162): a verified byte-identical merge may skip
-# the VALIDATION lanes, but never the CACHE WRITERS. Dylint and
+# the VALIDATION lanes, but never the CACHE WRITERS. Lint and
 # Build linux-x64 refresh the default-branch caches every PR restores from,
 # so they run on every main push regardless of the reuse decision. This
 # split is the load-bearing part of the wiring and is asserted, not assumed.
 REUSE_SKIP_JOBS = (
     "static-checks",
-    "lint-linux-x64",
     "test-linux-x64-unit",
 )
-WRITER_JOBS = ("dylint", "build-linux-x64")
+WRITER_JOBS = ("lint", "build-linux-x64")
 
 
 def _job_block(text: str, job: str) -> str:
     return re.split(r"\n  [a-z][a-z0-9-]*:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
 
 
-def test_hosted_pr_checks_do_not_require_local_bosn_receipts() -> None:
-    """A stamp-free PR runs real hosted checks; Bosn receipts cannot waive them.
+def test_hosted_pr_checks_use_client_optional_standalone_attestation() -> None:
+    """A stamp-free PR runs real hosted checks; valid standalone attestations skip only `lint`.
 
-    DD-225 adds exactly one consumer of local evidence: prooft trailers may
-    reduce Clippy, rustfmt and the Dylint legs IN PLACE (the job still runs and
-    reports). No routine job is skipped at the job level by local evidence,
-    and the final gate never reads it.
+    `local-gate.toml` is retired in favor of standalone `ci-attestations.yml`
+    (forge-ci/ci.yml#613, #621, #623). `ci-lint local-gate verify` exits 0 with
+    `skip_lint=false` when unattested and fails closed on tampered trailers;
+    `ci-ok` independently re-verifies any skipped `lint` job via
+    `--attested-workflow ci.yml`.
     """
     root = CI_YML.parent.parent.parent
     text = CI_YML.read_text(encoding="utf-8")
-    config = (root / "local-gate.toml").read_text(encoding="utf-8")
+    assert not (root / "local-gate.toml").exists()
+    attestations = (root / "ci-attestations.yml").read_text(encoding="utf-8")
+    assert "ci.yml:lint:" in attestations
+    assert "rust/all/lint" in attestations
     static = text.split("\n  static:\n", 1)[1].split("\n  static-checks:\n", 1)[0]
-    assert "local-gate verify" not in text
-    assert "steps.gate.outputs" not in text
-    for section in ("gate", "gate.trust"):
-        body = config.split(f"[{section}]\n", 1)[1].split("\n[", 1)[0]
-        assert re.findall(r'^mode\s*=\s*"([^"]+)"', body, re.MULTILINE) == ["shadow"]
+    assert "python -m ci_lint local-gate verify --repo . --trust --github-output" in static
+    assert "skip_lint: ${{ steps.gate.outputs.skip_lint }}" in static
     gate = _job_block(text, "ci-ok")
-    assert "--attested-workflow" not in gate
-    assert "--workflow-plan ci.yml --needs needs.json" in gate
-    assert "attested" not in gate
+    assert "--workflow-plan ci.yml --attested-workflow ci.yml --needs needs.json" in gate
+    assert "continue-on-error" not in static
     assert "continue-on-error" not in gate
-    assert "|| true" not in static + gate
-    # The PR verifier fails open so invalid or missing proof runs hosted.
-    assert static.count("continue-on-error") == 1
-    step = static.split("- name: Judge prooft attestations", 1)[1].split("\n      - name:", 1)[0]
-    assert "continue-on-error: true" in step
     for job in ROUTINE_PR_JOBS:
         block = _job_block(text, job)
-        condition = (
-            block.split("\n    if:", 1)[1].splitlines()[0]
-            if "\n    if:" in block
-            else ""
-        )
-        assert "attested" not in condition, job
-        assert "steps.prooft" not in condition, job
+        cond_match = re.search(r"^    if:(.*?)(?=^    [a-z][a-z0-9-]*:|\Z)", block, re.M | re.S)
+        condition = cond_match.group(1) if cond_match else ""
+        if job == "lint":
+            assert "needs.static.outputs.skip_lint != 'true'" in condition
+        else:
+            assert "skip_lint" not in condition, job
         if job in REUSE_SKIP_JOBS:
             output = f"skip_{job}: ${{{{ steps.reuse_skip.outputs.skip_{job} }}}}"
             assert output in static, job
         else:
-            assert f"needs.static.outputs.skip_{job} " not in text, job
+            assert f"steps.reuse_skip.outputs.skip_{job}" not in static, job
         assert f"- {job}" in gate, job
         assert f"skip_{job}" not in gate, job
 
@@ -730,19 +721,22 @@ def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> 
 
 def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() -> None:
     text = CI_YML.read_text(encoding="utf-8")
-    maintenance = text.split("\n  cache-maint:\n", 1)[1].split("\n  dylint:\n", 1)[0]
+    maintenance = text.split("\n  cache-maint:\n", 1)[1].split("\n  lint-pool:\n", 1)[0]
     assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in maintenance
     assert "actions: write" in maintenance
     assert "uses: ./.github/actions/setup-exec" in maintenance
     assert '"$VENV_PY" -m ci.cache_lockfile_changed' in maintenance
     assert "--lockfile-changed --max-deletes 50" in maintenance
-    for job in ("dylint", "build-linux-x64"):
-        block = text.split(f"\n  {job}:\n", 1)[1].split("\n  #", 1)[0]
-        assert "needs: [static, cache-maint]" in block
-        assert "always() && !cancelled()" in block
-        assert "needs.static.result == 'success'" in block
-        assert "needs.cache-maint.result == 'success'" in block
-        assert "needs.cache-maint.result == 'skipped'" in block
+    for job, expected_needs in (
+        ("lint", "needs: [static, cache-maint, lint-pool]"),
+        ("build-linux-x64", "needs: [static, cache-maint]"),
+    ):
+        block = _job_block(text, job)
+        assert expected_needs in block, job
+        assert "always() && !cancelled()" in block, job
+        assert "needs.static.result == 'success'" in block, job
+        assert "needs.cache-maint.result == 'success'" in block, job
+        assert "needs.cache-maint.result == 'skipped'" in block, job
 
 
 def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
@@ -755,11 +749,24 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
     assert '["self-hosted","clud-linux-x64"]' in static
-    assert "pool-select" not in text
+
+    # Forge-ci first: `lint-pool` reserves a Signal lease and falls back to the
+    # Dell pool (`clud-linux-x64`), while forks and hosted mode stay hosted.
+    lint_pool = _job_block(text, "lint-pool")
+    pool_action = "forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7"
+    assert pool_action in lint_pool
+    assert "source: lease" in lint_pool
+    assert "lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}" in lint_pool
+    assert "lease-job: lint" in lint_pool
+    assert "fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}" in lint_pool
+    lint = _job_block(text, "lint")
+    assert (
+        "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels "
+        "|| needs.static.outputs.linux_x64_runner_labels || '\"ubuntu-24.04\"') }}"
+    ) in lint
+
     routed_jobs = (
         "static-checks",
-        "dylint",
-        "lint-linux-x64",
         "build-linux-x64",
         "test-linux-x64-integration",
         "test-linux-x64-harness",
@@ -784,20 +791,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert f"{selection} == ''" in unit_block
     assert "runner-labels:" not in unit_block
 
-    dylint = " ".join(CI_YML.with_name("_dylint.yml").read_text(encoding="utf-8").split())
-    assert "matrix.pass == 'host' || matrix.pass == 'crates'" not in dylint
-    assert (
-        "(matrix.pass == 'crates' "
-        "|| !contains(inputs.attested_passes, format(',{0},', matrix.pass)))"
-        in dylint
-    )
-    assert "|| 'ubuntu-24.04' }}" in dylint
-    assert (
-        "startsWith(github.workflow_ref, "
-        "format('{0}/.github/workflows/_dylint.yml@', github.repository))"
-        in dylint
-    )
-    assert "!github.event.repository.fork" in dylint
+    assert not CI_YML.with_name("_dylint.yml").exists()
 
     reusable = BUILD_YML.read_text(encoding="utf-8")
     assert "runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}" in reusable
@@ -814,8 +808,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert (
         "(inputs.runner-labels != '' "
-        "&& (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45"
-        in run_tests
+        "&& (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45" in run_tests
     )
 
 
@@ -935,9 +928,7 @@ def test_local_cook_peer_stays_on_the_same_host_and_lane(
     output.touch()
     for slot in (1, 2):
         slot_root = tmp_path / "slots" / f"dell-fsx3mn2-dyn-talos-hq-{slot}"
-        (slot_root / "setup-soldr" / f"linux-x64-u{os.getuid()}" / "cook-store").mkdir(
-            parents=True
-        )
+        (slot_root / "setup-soldr" / f"linux-x64-u{os.getuid()}" / "cook-store").mkdir(parents=True)
     process.run(
         ["bash", "-c", shell],
         check=True,
