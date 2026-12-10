@@ -102,9 +102,7 @@ jobs:
       - name: Cancel
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          py="$(command -v python || uv python find --managed-python || uv python find)"
-          "$py" -m ci.cancel_superseded
+        run: uv run --no-project --python 3.13 python -m ci.cancel_superseded
 
   # ---------------------------------------------------------------- static --
   # The mode job every other job needs. It installs nothing beyond the
@@ -380,9 +378,11 @@ jobs:
           cache-suffix: ${{ env.ACT && 'act-unpruned' || '' }}
       - name: Sync
         run: uv sync --frozen --group dev --no-install-project --python 3.11
-      # `.venv/bin/python`, not `uv run`: pyproject sets build-backend = "soldr",
-      # so `uv run` would sync the project and kick off a full PEP 517 maturin
-      # build of the Rust binary. See lint:8-24 for the same workaround.
+      # `.venv/bin/python` (or `uv run --no-sync`), not bare `uv run`: pyproject
+      # sets build-backend = "soldr", so bare `uv run` (without `--no-project`,
+      # `--no-sync`, or `--no-install-project`) would sync the project and kick
+      # off a full PEP 517 maturin build of the Rust binary. Standalone/stdlib
+      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
       # `cargo fmt` runs inside the unified `lint` job (`soldr lint --check --cross-dylint`)
       # or is attested via `rust/all/lint`, so Static checks stays a fast pure-Python pass.
       - name: Static checks
@@ -518,13 +518,14 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.11"
+          version: "0.12.19"
+          enable-cache: false
       - name: Probe Forge node cache
         id: forge
-        run: python -m ci.forge_env probe --target lint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+        run: uv run --no-project --python 3.13 python -m ci.forge_env probe --target lint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Free runner disk
         if: runner.environment == 'github-hosted'
         run: |
@@ -571,7 +572,7 @@ jobs:
           if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
             soldr daemon stop || true
           fi
-          python -m ci.forge_env select
+          uv run --no-project --python 3.13 python -m ci.forge_env select
       # setup-soldr's cargo-registry cache can restore extracted crate sources
       # without non-source `.tar` payloads (`dylint_internal`'s `template.tar`).
       - name: Repair registry sources missing packaged files
@@ -592,7 +593,7 @@ jobs:
           soldr prepare --target x86_64-pc-windows-msvc,aarch64-apple-darwin
           soldr daemon stop || true
       - name: Attach persistent Dylint trees
-        run: python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+        run: uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Run soldr lint
         env:
           # Static checks (ruff + repo guards) run in the dedicated `static-checks` job.
@@ -636,7 +637,7 @@ jobs:
           if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
             soldr daemon stop || true
           fi
-          python -m ci.forge_env release --runner-temp "${{ runner.temp }}"
+          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}"
 
   # ----------------------------------------------------------------- core ---
   # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost

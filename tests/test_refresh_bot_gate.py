@@ -8,11 +8,17 @@ tests against the regenerated file between the refresh and the commit (DD-127).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+
+# Flags that opt `uv run` out of syncing/building the root project (`build-backend = "soldr"`).
+SAFE_UV_RUN_FLAGS = frozenset({"--no-project", "--no-sync", "--no-install-project"})
+_UV_RUN_RE = re.compile(r"\buv\s+run\b")
+_SHELL_SEP_RE = re.compile(r"\s*(?:&&|\|\||[;|])\s*")
 
 # workflow file -> (producer module, producer test file)
 BOTS = {
@@ -60,12 +66,54 @@ def test_bot_runs_producer_tests_between_refresh_and_commit(workflow: str) -> No
     assert "|| true" not in steps[gate]
 
 
+def _find_bare_uv_run(text: str) -> list[str]:
+    """Return non-comment command segments invoking bare `uv run` without a project-bypass flag."""
+    offenders: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for segment in _SHELL_SEP_RE.split(line):
+            match = _UV_RUN_RE.search(segment)
+            if not match:
+                continue
+            tokens = segment[match.end() :].split()
+            has_safe_flag = any(
+                tok in SAFE_UV_RUN_FLAGS
+                or any(tok.startswith(f"{flag}=") for flag in SAFE_UV_RUN_FLAGS)
+                for tok in tokens
+            )
+            if not has_safe_flag:
+                offenders.append(segment.strip())
+    return offenders
+
+
 @pytest.mark.parametrize("workflow", sorted(BOTS))
 def test_bot_never_syncs_the_project(workflow: str) -> None:
-    # `uv run` would trigger a full maturin build (CLAUDE.md, ci.md).
-    lines = (WORKFLOWS / workflow).read_text(encoding="utf-8").splitlines()
-    code = [line for line in lines if not line.lstrip().startswith("#")]
-    assert not any("uv run" in line for line in code)
+    # Bare `uv run` would trigger a full maturin build (CLAUDE.md, ci.md),
+    # whereas `uv run --no-project` / `--no-sync` / `--no-install-project` bypass it.
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    assert _find_bare_uv_run(text) == []
+    assert "uv run --no-project --python 3.13" in text
+
+
+@pytest.mark.parametrize(
+    ("snippet", "allowed"),
+    [
+        ("run: uv run --no-project --python 3.13 python -m ci.refresh_model_contexts", True),
+        ("run: uv run --no-sync python -m pytest", True),
+        ("run: uv run --no-install-project python -m pytest", True),
+        ("# bare uv run in a comment is prose, not a command", True),
+        ("run: uv run python -m ci.refresh_model_contexts", False),
+        ("run: uv run --python 3.13 python -m ci.refresh_model_contexts", False),
+        ("run: uv run --no-project python a.py && uv run python b.py", False),
+    ],
+)
+def test_bare_uv_run_guard_allows_safe_flags_and_rejects_bare(
+    snippet: str, allowed: bool
+) -> None:
+    offenders = _find_bare_uv_run(snippet)
+    assert (offenders == []) is allowed, offenders
 
 
 @pytest.mark.parametrize("workflow", sorted(BOTS))

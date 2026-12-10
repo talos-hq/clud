@@ -891,16 +891,18 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
     """#3177: probe before setup-soldr, select after setup-soldr, release on always()."""
     ci_text = CI_YML.read_text(encoding="utf-8")
     lint_job = _job_block(ci_text, "lint")
-    assert "-m ci.forge_env probe" in lint_job
-    assert "-m ci.forge_env select" in lint_job
-    assert "-m ci.forge_env attach-dylint" in lint_job
-    assert "-m ci.forge_env release" in lint_job
+    assert "uses: astral-sh/setup-uv@" in lint_job
+    assert "actions/setup-python" not in lint_job
+    assert "uv run --no-project --python 3.13 python -m ci.forge_env probe" in lint_job
+    assert "uv run --no-project --python 3.13 python -m ci.forge_env select" in lint_job
+    assert "uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint" in lint_job
+    assert "uv run --no-project --python 3.13 python -m ci.forge_env release" in lint_job
     assert (
-        lint_job.index("-m ci.forge_env probe")
+        lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env probe")
         < lint_job.index("uses: forge-ci/setup-soldr@")
-        < lint_job.index("-m ci.forge_env select")
+        < lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env select")
         < lint_job.index("soldr lint --check")
-        < lint_job.index("-m ci.forge_env release")
+        < lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env release")
     )
 
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
@@ -940,6 +942,7 @@ def test_cancel_superseded_runs_on_forge_quick_with_allowlisted_actions() -> Non
     assert "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in cancel
     assert "uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d" in cancel
     assert "actions/setup-python" not in cancel
+    assert "uv run --no-project --python 3.13 python -m ci.cancel_superseded" in cancel
 
 
 def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:

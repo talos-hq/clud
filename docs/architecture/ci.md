@@ -1754,13 +1754,23 @@ never removed. Covered by `tests/test_pytest_tmp_retention.py`.
 
 ### Two traps worth naming
 
-**Never use `uv run` in a workflow step.** `pyproject.toml` sets
-`build-backend = "soldr"`, so `uv run` syncs the *project*, which triggers a
+**Never use bare `uv run` in a workflow step.** `pyproject.toml` sets
+`build-backend = "soldr"`, so bare `uv run` (without `--no-project`,
+`--no-sync`, or `--no-install-project`) syncs the *project*, which triggers a
 full PEP 517 maturin build of the Rust binary before your command starts. On a
 build job that is a wasted host-wheel build; on an exec job it hits the removed
-toolchain and fails every test. Both composite actions export `$VENV_PY`
-pointing at the synced interpreter — use that. The repo's `lint` script
-(`lint:8-24`) already worked around this for the same reason.
+toolchain and fails every test. Instead:
+
+- Prefer `uv run --no-project --python 3.13 python ...` for standalone/stdlib
+  CI scripts (such as `ci.cancel_superseded`, `ci.forge_env`, and the scheduled
+  refresh bots). `--no-project` bypasses `pyproject.toml` completely, pins one
+  deterministic Python version, and runs natively on `forge-quick` via
+  allowlisted `astral-sh/setup-uv`.
+- Use `uv run --no-sync` / `uv run --no-install-project` — or `$VENV_PY`
+  exported by both composite actions after `uv sync --no-install-project` —
+  when a step needs synced `.venv` dev/test dependencies (`pytest`, `ruff`,
+  `maturin`). The repo's `lint` script (`lint:12-35`) follows this same
+  pattern.
 
 **Shadowing cargo on PATH is not enough on Windows.** Rust's
 `Command::new("cargo")` goes through `CreateProcess`, which only appends

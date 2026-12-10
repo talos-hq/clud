@@ -434,10 +434,18 @@ Things that bite:
 
 - **Only `auto-release.yml` may build `--release`.** `_build-target.yml` fails
   the job if any other workflow passes `profile: release`.
-- **Never use `uv run` in a workflow step.** `pyproject.toml` sets
-  `build-backend = "soldr"`, so `uv run` syncs the project and triggers a full
-  PEP 517 maturin build. Use `$VENV_PY` (exported by both composite actions),
-  which is what `lint` already does locally.
+- **Never use bare `uv run` in a workflow step.** `pyproject.toml` sets
+  `build-backend = "soldr"`, so bare `uv run` (without `--no-project`,
+  `--no-sync`, or `--no-install-project`) syncs the root project and triggers a
+  full PEP 517 maturin build. Instead:
+  - Prefer `uv run --no-project --python 3.13 python ...` for standalone/stdlib
+    CI scripts (bypasses `pyproject.toml`, pins one deterministic Python
+    version, and works natively on `forge-quick` via allowlisted
+    `astral-sh/setup-uv`).
+  - Use `uv run --no-sync` / `uv run --no-install-project` — or `$VENV_PY`
+    exported by both composite actions after `uv sync --no-install-project`
+    (which `lint` already does locally) — when a step needs synced `.venv`
+    dev/test dependencies (`pytest`, `ruff`, `maturin`).
 - **soldr owns Apple/MSVC cross builds (#637, #714).** Never invoke or install
   `cargo xwin`, `cargo zigbuild`, `zig cc`, `cross` or `osxcross` for a
   `*-apple-darwin` / `*-pc-windows-msvc` target — use `soldr prepare` /

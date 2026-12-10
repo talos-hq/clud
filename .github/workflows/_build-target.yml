@@ -267,10 +267,12 @@ jobs:
       # workarounds documented in docs/architecture/ci.md) lives in one
       # testable place instead of being smeared across YAML.
       #
-      # `$VENV_PY` rather than `uv run`: pyproject.toml:1-3 sets
-      # build-backend = "soldr", so `uv run` syncs the project and triggers a
-      # full PEP 517 maturin build of a HOST wheel before the TARGET build even
-      # starts. See lint:8-24 for the pre-existing workaround this follows.
+      # `$VENV_PY` (or `uv run --no-sync`) rather than bare `uv run`:
+      # pyproject.toml:1-3 sets build-backend = "soldr", so bare `uv run`
+      # (without `--no-project`, `--no-sync`, or `--no-install-project`) syncs
+      # the project and triggers a full PEP 517 maturin build of a HOST wheel
+      # before the TARGET build even starts. Standalone/stdlib scripts use
+      # `uv run --no-project --python 3.13`. See lint:12-35.
       - name: Clippy
         if: ${{ inputs.clippy && steps.attested.outputs.clippy != 'true' && steps.skip.outputs.reduced != 'true' }}
         run: '"$VENV_PY" -m ci.xbuild clippy --target ${{ inputs.target }} --strategy ${{ inputs.strategy }}'
