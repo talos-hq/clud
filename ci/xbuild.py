@@ -37,7 +37,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import TextIO
 
@@ -436,7 +436,14 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     manylinux link must not reuse a host-default glibc artifact.
     """
     from ci.env import maturin_argv
-    from ci.webterm_wheel import add_companion, companion_name, desktop_target
+    from ci.webterm_wheel import (
+        add_companion,
+        companion_name,
+        desktop_target,
+        restore_cached_companion,
+        store_cached_companion,
+        webterm_input_digest,
+    )
 
     env = build_env(args.target, args.strategy)
     profile = "release" if args.profile == "release" else "debug"
@@ -447,18 +454,53 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         / companion_name(args.target)
     )
     if desktop_target(args.target):
-        command = [
-            "soldr",
-            "build",
-            "--manifest-path",
-            str(ROOT / "clud-webterm" / "Cargo.toml"),
-            "--target",
-            args.target,
-        ]
-        if args.profile == "release":
-            command.append("--release")
-        if run(command, env) != 0:
-            return 1
+        webterm_cache_dir = _webterm_cache_dir(env)
+        webterm_digest: str | None = None
+        reused_companion = False
+        if webterm_cache_dir is not None and (ROOT / "clud-webterm").is_dir():
+            rustc_fp = _rustc_version_fingerprint(env)
+            if rustc_fp:
+                webterm_digest = webterm_input_digest(
+                    ROOT / "clud-webterm", args.target, profile, rustc_fp
+                )
+                reused_companion = restore_cached_companion(
+                    webterm_cache_dir,
+                    companion,
+                    target=args.target,
+                    profile=profile,
+                    digest=webterm_digest,
+                )
+                if reused_companion:
+                    print(
+                        f"reused cached clud-webterm companion ({webterm_digest}) -> {companion}",
+                        flush=True,
+                    )
+        if not reused_companion:
+            command = [
+                "soldr",
+                "build",
+                "--manifest-path",
+                str(ROOT / "clud-webterm" / "Cargo.toml"),
+                "--target",
+                args.target,
+            ]
+            if args.profile == "release":
+                command.append("--release")
+            if run(command, env) != 0:
+                return 1
+            if webterm_cache_dir is not None and webterm_digest is not None:
+                stored = store_cached_companion(
+                    webterm_cache_dir,
+                    companion,
+                    target=args.target,
+                    profile=profile,
+                    digest=webterm_digest,
+                )
+                if stored is not None:
+                    print(
+                        f"stored clud-webterm companion ({webterm_digest}) -> {stored}",
+                        flush=True,
+                    )
     if _is_windows(args.target) and args.strategy == "soldr":
         target_dir = cargo_target_dir(env, ROOT / "target")
         from ci.build_wheel import build_windows_wheel_from_binaries, verify_wheel_scripts
@@ -559,6 +601,30 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
 
         record(args.target, wheels, DEBUGINFO_DIR)
     return 0
+
+
+def _webterm_cache_dir(env: Mapping[str, str]) -> Path | None:
+    raw = env.get("CLUD_WEBTERM_CACHE_DIR", "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _rustc_version_fingerprint(env: dict[str, str]) -> str | None:
+    """Return full `rustc -vV` output for content-hashed companion caching."""
+    try:
+        from ci.env import soldr_path
+
+        soldr = env.get("SOLDR_BINARY") or soldr_path(env)
+        argv = [soldr, "rustc", "-vV"] if soldr else ["rustc", "-vV"]
+        result = process.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    text = (result.stdout or "").strip()
+    return text or None
 
 
 def _host_triple() -> str | None:

@@ -903,6 +903,15 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
     assert "-m ci.forge_env release" in build_text
 
 
+def test_build_target_wires_webterm_companion_cache() -> None:
+    """#3179: desktop target wheel builds wire CLUD_WEBTERM_CACHE_DIR before Build wheel."""
+    build_text = BUILD_YML.read_text(encoding="utf-8")
+    assert "CLUD_WEBTERM_CACHE_DIR=" in build_text
+    assert build_text.index("Prepare clud-webterm binary cache") < build_text.index(
+        "- name: Build wheel"
+    )
+
+
 def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"

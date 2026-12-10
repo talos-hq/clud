@@ -370,6 +370,39 @@ jobs:
             --dest "$RUNNER_TEMP/clud-kittyterm-bundle"
           echo "CLUD_KITTYTERM_BUNDLE_DIR=$RUNNER_TEMP/clud-kittyterm-bundle" >> "$GITHUB_ENV"
 
+      # #3179: clud-webterm is excluded from the root workspace and compiles
+      # ~380 Tauri/wry/windows-rs crates cold (~16 min) on every desktop wheel
+      # build. Reuse a verified content-hashed companion binary across runs.
+      - name: Prepare clud-webterm binary cache
+        id: webterm-cache
+        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ] && [ -n "${FORGE_CACHE_ROOT:-}" ]; then
+            cache_dir="$(dirname "$FORGE_CACHE_ROOT")/webterm-cache"
+            if mkdir -p "$cache_dir" && [ -w "$cache_dir" ]; then
+              printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+              printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+              printf 'persistent=true\n' >> "$GITHUB_OUTPUT"
+              echo "Using persistent Forge-CI clud-webterm cache: $cache_dir"
+              exit 0
+            fi
+          fi
+          cache_dir="$RUNNER_TEMP/clud-webterm-cache"
+          mkdir -p "$cache_dir"
+          printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+          printf 'persistent=false\n' >> "$GITHUB_OUTPUT"
+
+      - name: Restore clud-webterm cache
+        id: webterm-cache-restore
+        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.webterm-cache.outputs.dir }}
+          key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
+
       - name: Build wheel
         if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
         run: >
@@ -377,6 +410,13 @@ jobs:
           --target ${{ inputs.target }}
           --strategy ${{ inputs.strategy }}
           --profile ${{ inputs.profile }}
+
+      - name: Save clud-webterm cache
+        if: ${{ success() && (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.webterm-cache.outputs.dir }}
+          key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
       # Azure Artifact Signing (Authenticode), OIDC only -- no client secret.
       # Windows wheels cross-build on Linux, so the signer is a SHA-256-pinned
