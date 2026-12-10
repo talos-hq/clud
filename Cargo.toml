@@ -78,54 +78,14 @@ homepage = "https://github.com/zackees/clud"
 [profile.dev]
 debug = "line-tables-only"
 
-# forge-ci/ci.yml#585 canonical third-party dependency profile (RUST-035).
-# Workspace crates keep their own [profile.dev] / [profile.test] settings;
-# `package."*"` matches every non-workspace dependency so sister repos share
-# identical rustc cache keys across zccache and soldrix bases.
+# Optimize third-party crates at opt-level=1 in dev. Our own crates stay
+# at the cargo-default opt-level=0 for fast incremental rebuilds; deps
+# (regex / running-process / tokio) are paid for once on cold compile and
+# then cached, so the per-iteration cost is negligible while runtime
+# performance in dev tests is meaningfully better (at opt-level=0 Windows unit
+# tests exceed the 20-minute ceiling).
 [profile.dev.package."*"]
-debug = false
-opt-level = 0
-codegen-units = 256
-
-[profile.test.package."*"]
-debug = false
-opt-level = 0
-codegen-units = 256
-
-# RUST-031 (zackees/running-process#1232): daemon identity checks hash the
-# running ~170 MB debug/test executable with sha2/blake3; at opt-level = 0 that
-# exceeds daemon startup deadlines in tier1_* and reaper tests. Optimize only
-# the measured hashing leaf crates while keeping package."*" canonical
-# (RUST-035) for cross-repo zccache sharing.
-[profile.dev.package.sha2]
-opt-level = 3
-[profile.dev.package.blake3]
-opt-level = 3
-[profile.dev.package.digest]
-opt-level = 3
-[profile.dev.package.block-buffer]
-opt-level = 3
-[profile.dev.package.generic-array]
-opt-level = 3
-[profile.dev.package.crypto-common]
-opt-level = 3
-[profile.dev.package.cpufeatures]
-opt-level = 3
-
-[profile.test.package.sha2]
-opt-level = 3
-[profile.test.package.blake3]
-opt-level = 3
-[profile.test.package.digest]
-opt-level = 3
-[profile.test.package.block-buffer]
-opt-level = 3
-[profile.test.package.generic-array]
-opt-level = 3
-[profile.test.package.crypto-common]
-opt-level = 3
-[profile.test.package.cpufeatures]
-opt-level = 3
+opt-level = 1
 
 [profile.release]
 # REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as
