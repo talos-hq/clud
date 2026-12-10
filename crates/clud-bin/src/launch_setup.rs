@@ -169,8 +169,11 @@ pub fn scope_for_launch_selection(
         && configured_default_provider.is_some_and(|provider| provider != selected_provider);
     let explicit_harness_changed = (args.harness.is_some() || args.antigravity)
         && configured_default_harness.unwrap_or_default() != selected_harness;
+    let leaving_saved_antigravity = args.explicit_model_provider().is_some()
+        && configured_default_harness == Some(HarnessSelection::Antigravity)
+        && selected_harness != HarnessSelection::Antigravity;
     if should_prompt_for_scope(args, interactive_terminal)
-        && (explicit_provider_changed || explicit_harness_changed)
+        && (explicit_provider_changed || explicit_harness_changed || leaving_saved_antigravity)
     {
         return None;
     }
@@ -181,6 +184,26 @@ pub fn should_persist_prompted_default_backend(args: &Args, scope: LaunchSetupSc
     !args.dry_run
         && (args.explicit_model_provider().is_some() || args.harness.is_some() || args.antigravity)
         && matches!(scope, LaunchSetupScope::Global)
+}
+
+/// Harness value to write into `harness.default` when the user accepts
+/// `LaunchSetupScope::Global` at the prompted setup flow.
+///
+/// Switching away from a saved Antigravity default via an explicit provider
+/// flag like `clud --claude` resets `harness.default` to `default` so bare
+/// `clud` launches the newly chosen global provider instead of staying stuck
+/// on Antigravity (#3183).
+pub fn harness_to_persist_for_global_selection(
+    args: &Args,
+    configured_default_harness: Option<HarnessSelection>,
+) -> Option<HarnessSelection> {
+    args.harness
+        .or_else(|| args.antigravity.then_some(HarnessSelection::Antigravity))
+        .or_else(|| {
+            (args.explicit_model_provider().is_some()
+                && configured_default_harness == Some(HarnessSelection::Antigravity))
+            .then_some(HarnessSelection::Default)
+        })
 }
 
 /// Ask for the launch-setup scope. Ctrl-C and Ctrl-D return an
@@ -846,6 +869,39 @@ mod tests {
                     HarnessSelection::Antigravity,
                 ),
                 Some(LaunchSetupScope::Global),
+                "{argv:?}"
+            );
+        }
+
+        // Switching away from a saved Antigravity default via `--claude` or
+        // `--codex` prompts for scope and resets `harness.default` to `default`
+        // when the user picks Global (#3183).
+        for (argv, provider) in [
+            (&["clud", "--claude"][..], ModelProvider::Claude),
+            (&["clud", "--codex"][..], ModelProvider::Codex),
+        ] {
+            let args = parse(argv);
+            assert_eq!(
+                scope_for_launch_selection(
+                    &args,
+                    true,
+                    Some(LaunchSetupScope::Global),
+                    Some(ModelProvider::Claude),
+                    provider,
+                    Some(HarnessSelection::Antigravity),
+                    HarnessSelection::Default,
+                ),
+                None,
+                "{argv:?}"
+            );
+            assert_eq!(
+                harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Antigravity)),
+                Some(HarnessSelection::Default),
+                "{argv:?}"
+            );
+            assert_eq!(
+                harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Default)),
+                None,
                 "{argv:?}"
             );
         }
