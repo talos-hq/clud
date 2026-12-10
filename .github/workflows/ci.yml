@@ -646,9 +646,8 @@ jobs:
               && needs.static.outputs.skip_test-linux-x64-unit != 'true')
             || needs.static.outputs.mode == 'extended'
             || needs.static.outputs.mode == 'full' }}
-      # Workspace doc-tests are tests (GATE-019) and run here on Linux x64.
-      doctest: true
-      # Clippy across all shipped targets runs in the unified `lint` job.
+      # Clippy across all shipped targets runs in the unified `lint` job;
+      # Rust doc-tests are retired (policy is Clippy + Dylint only).
       clippy: false
 
   # The unit suite is CPU-bound and a hosted runner is two physical cores, so

@@ -31,7 +31,7 @@ tests) runs in one unified `lint` job beside the builds (`soldr lint --check
 --cross-dylint`), never inside `_build-target.yml`. `lint-pool` reserves a
 Signal-leased Dell runner (`source: lease`, falling back to `clud-linux-x64`)
 so the unified pass benefits from persistent node caches and `soldr-cook`.
-Workspace doc-tests run in `build-linux-x64` (`doctest: true`).
+Rust doc-tests are retired; CI lint policy is Clippy + Dylint only.
 
 The Linux x64 unit suite runs as four parallel jobs (`test-linux-x64-unit`, a
 matrix over `LINUX_X64_UNIT_SHARDS` in `ci/ci_matrix.py`): the Rust harnesses
@@ -266,7 +266,7 @@ a one-line fix instead of a refusal.
 
 ```bash
 clud ci                                          # the PR plan
-clud ci build-linux-x64                          # Linux x64 build + doc-tests
+clud ci build-linux-x64                          # Linux x64 build
 clud ci test-linux-x64-unit --filter openrouter_free   # plus matching test lines
 clud ci test-linux-x64-unit --json               # verdict, failing steps, diagnostics
 ```
@@ -1658,7 +1658,7 @@ environment has no deployment-branch policy.
 | `ci/banned_cross_tools.py` | — (#637; new) | 1x (`static`) |
 | `cargo clippy --workspace --all-targets` | 6x native | 2x, both on Linux |
 | dylint | 2x per PR (`push` + `pull_request` both fire) | 1 Linux job per PR: host + Windows/macOS cross-target passes |
-| Rust doc-tests | 6x | 1x (host triple) |
+| Rust doc-tests | 6x | 0x (retired; Clippy + Dylint only) |
 
 `ci/lint.py` has `--static-only`, and the checks inside it are ordered
 cheapest-first (ruff → banned imports → banned cross tools → `cargo fmt`) so
@@ -1686,9 +1686,8 @@ targets declared in `[workspace.metadata.soldr].targets`, sharing one embedded
 `soldr-daemon` and zccache instance, followed by `dylints/*` formatting and
 crate tests on the warm nightly runner.
 
-**Doc-tests run once.** They produce no harness binary, so they cannot ride
-along in a test bundle. Because they are OS- and architecture-independent,
-`build-linux-x64` runs them (`doctest: true`) as part of the routine Linux lane.
+**Doc-tests are retired.** CI lint policy is Clippy + Dylint only; no workflow
+runs `cargo test --doc`.
 
 ## Template inventory
 
