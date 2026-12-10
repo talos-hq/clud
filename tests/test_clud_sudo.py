@@ -63,7 +63,8 @@ def read_line():
     return line.decode().rstrip("\n")
 
 
-fresh = os.path.exists(ticket) and open(ticket).read() == str(os.getppid())
+# timestamp_type=global: the ticket is the user's, whoever the parent is.
+fresh = os.path.exists(ticket) and (mode == "global" or open(ticket).read() == str(os.getppid()))
 if mode != "nopasswd" and not fresh:
     if "n" in flags:
         print("sudo: a password is required", file=sys.stderr)
@@ -161,7 +162,7 @@ while True:
         code = 4
         break
     record["submits"] += 1
-    send_json({"type": "submit", "duration_id": None})
+    send_json({"type": "submit", "duration_id": os.environ.get("FAKE_LOKR_DURATION") or None})
     send(b"S", answer.encode())
     reply = receive()
     while reply is not None and reply["type"] == "verifying":
@@ -180,10 +181,6 @@ sys.exit(code)
 """
 
 COMMAND = ["--", "sh", "-c", "echo RAN-AS-ROOT; cat; echo STDIN-DONE"]
-
-
-def _request_cleanup(path: Path):
-    return lambda: shutil.rmtree(path, ignore_errors=True)
 
 
 def _script(path: Path, body: str) -> Path:
@@ -425,18 +422,33 @@ def test_agent_hook_refuses_raw_sudo_with_the_blessed_recipe(tmp_path: Path) -> 
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
 
 
-def test_session_cache_reuses_one_prompt_for_the_next_command(tmp_path: Path) -> None:
-    """#3108: the session leader is the parent of every sudo, so its ticket
-    covers the next `clud sudo` in the same session without a new prompt."""
+def _session_env(tmp_path: Path, **extra: str) -> tuple[dict[str, str], Path]:
     # Unix socket paths are capped near 108 bytes and pytest's tmp_path is
     # already longer, so the runtime dir lives directly under /tmp.
     runtime = Path(tempfile.mkdtemp(prefix="cs", dir="/tmp"))
-    request = _request_cleanup(runtime)
-    cache_env = {
+    home = tmp_path / "persistent-home"
+    home.mkdir(exist_ok=True)
+    env = {
         "CLUD_SUDO_REMEMBER_SECS": "60",
         "CLUD_SESSION_ID": f"pytest-{os.getpid()}-{tmp_path.name}",
         "XDG_RUNTIME_DIR": str(runtime),
+        # What clud learns about sudo must survive between calls.
+        "HOME": str(home),
+        # The leader watches this process as "the clud session".
+        "RUNNING_PROCESS_ORIGINATOR": f"CLUD:{os.getpid()}",
+        **extra,
     }
+    return env, runtime
+
+
+def _opened_durations(prompt) -> dict[str, dict]:
+    return {option["id"]: option for option in prompt["open"].get("durations") or []}
+
+
+def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None:
+    """#3108, #3121 6.1: a chosen duration keeps the leader's ticket, so the
+    next `clud sudo` in the session runs without a prompt until --forget."""
+    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="1h")
     try:
         first, _calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
@@ -444,10 +456,19 @@ def test_session_cache_reuses_one_prompt_for_the_next_command(tmp_path: Path) ->
         # The leader ran the command with the caller's stdin.
         assert "AGENT-STDIN" in first.stdout
         assert len(prompts) == 1
+        durations = _opened_durations(prompts[0])
+        assert list(durations) == ["once", "1h", "8h", "24h"]
+        assert all(option["enabled"] for option in durations.values())
+        assert "this clud session" in durations["1h"]["detail"]
+        assert prompts[0]["replies"][-1] == {"type": "accepted"}
         second, _calls, prompts = _sudo(tmp_path, "password", [], extra_env=cache_env)
         assert second.returncode == 0, second.stderr
         assert "RAN-AS-ROOT" in second.stdout
         assert len(prompts) == 1, "the follow-up command must not prompt again"
+        status, _calls, _prompts = _sudo(tmp_path, "password", [], "--status", extra_env=cache_env)
+        assert status.returncode == 0, status.stderr
+        assert "administrator access is active for this clud session (1 hour)" in status.stdout
+        assert "left" in status.stdout
     finally:
         forgot, _calls, _prompts = _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
     assert forgot.returncode == 0, forgot.stderr
@@ -456,8 +477,99 @@ def test_session_cache_reuses_one_prompt_for_the_next_command(tmp_path: Path) ->
     third, _calls, prompts = _sudo(tmp_path, "password", ["CANCEL"], extra_env=cache_env)
     assert third.returncode == 3, third.stderr
     assert len(prompts) == 2
-    _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
-    request()
+    status, _calls, _prompts = _sudo(tmp_path, "password", [], "--status", extra_env=cache_env)
+    assert "no administrator access is active" in status.stdout
+    _sudo(tmp_path, "password", [], "--forget", "--all", extra_env=cache_env)
+    shutil.rmtree(runtime, ignore_errors=True)
+
+
+def test_just_this_once_leaves_no_ticket_in_a_session(tmp_path: Path) -> None:
+    """#3121 8.3 item 7: "Just this once" is one-shot even inside a session."""
+    cache_env, runtime = _session_env(tmp_path)
+    try:
+        first, calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
+        assert first.returncode == 0, first.stderr
+        assert len(prompts) == 1
+        assert calls[-1]["argv"] == ["-k"]
+        second, _calls, prompts = _sudo(tmp_path, "password", ["CANCEL"], extra_env=cache_env)
+        assert second.returncode == 3, second.stderr
+        assert len(prompts) == 2, "once must not be remembered"
+    finally:
+        _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
+        shutil.rmtree(runtime, ignore_errors=True)
+
+
+def test_a_policy_without_tickets_downgrades_then_disables_durations(tmp_path: Path) -> None:
+    """#3121 6.4 / 8.3 item 9: timestamp_timeout=0 ends in Downgraded, and the
+    next prompt shows every duration disabled with its reason."""
+    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="8h")
+    try:
+        first, _calls, prompts = _sudo(tmp_path, "no-ticket", [PASSWORD], extra_env=cache_env)
+        assert first.returncode == 0, first.stderr
+        assert "RAN-AS-ROOT" in first.stdout
+        reply = prompts[0]["replies"][-1]
+        assert reply["type"] == "downgraded"
+        assert "does not keep authorization" in reply["reason"]
+        second, _calls, prompts = _sudo(tmp_path, "no-ticket", [PASSWORD], extra_env=cache_env)
+        assert second.returncode == 0, second.stderr
+        assert len(prompts) == 2, "nothing could be remembered"
+        durations = _opened_durations(prompts[1])
+        assert durations["once"]["enabled"]
+        for key in ("1h", "8h", "24h"):
+            assert not durations[key]["enabled"]
+            assert "asks for the password every time" in durations[key]["why_disabled"]
+    finally:
+        _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
+        shutil.rmtree(runtime, ignore_errors=True)
+
+
+def test_a_global_ticket_is_described_as_user_wide(tmp_path: Path) -> None:
+    """#3121 8.3 item 10: with timestamp_type=global the helper line says the
+    grant covers all of the user's processes."""
+    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="1h")
+    try:
+        first, _calls, _prompts = _sudo(tmp_path, "global", [PASSWORD], extra_env=cache_env)
+        assert first.returncode == 0, first.stderr
+        _sudo(tmp_path, "global", [], "--forget", extra_env=cache_env)
+        second, _calls, prompts = _sudo(tmp_path, "global", ["CANCEL"], extra_env=cache_env)
+        assert second.returncode == 3, second.stderr
+        detail = _opened_durations(prompts[-1])["1h"]["detail"]
+        assert "all of your processes on this computer" in detail
+    finally:
+        _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
+        shutil.rmtree(runtime, ignore_errors=True)
+
+
+def test_a_grant_ends_when_its_clud_session_exits(tmp_path: Path) -> None:
+    """#3121 6.3: the leader watches the session that asked and revokes the
+    grant when it exits."""
+    import time
+
+    from tests import process
+
+    session = process.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    cache_env, runtime = _session_env(
+        tmp_path, FAKE_LOKR_DURATION="1h", RUNNING_PROCESS_ORIGINATOR=f"CLUD:{session.pid}"
+    )
+    try:
+        first, _calls, _prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
+        assert first.returncode == 0, first.stderr
+        session.kill()
+        session.wait()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            status, _calls, _prompts = _sudo(
+                tmp_path, "password", [], "--status", extra_env=cache_env
+            )
+            if "no administrator access is active" in status.stdout:
+                break
+            time.sleep(1)
+        assert "no administrator access is active" in status.stdout, status.stdout
+        # The leader ran sudo -k on its way out.
+        assert not (tmp_path / "state" / "ticket").exists()
+    finally:
+        _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
+        shutil.rmtree(runtime, ignore_errors=True)
 
 
 def test_session_cache_is_off_without_a_clud_session(tmp_path: Path) -> None:
