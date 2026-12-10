@@ -35,6 +35,12 @@ inputs:
       restore (#2071).
     required: false
     default: "true"
+  cook-all-targets:
+    description: >
+      Pass `-- --all-targets` to `soldr cook` so dev-dependencies and test
+      harnesses are cooked alongside workspace binaries (#3180).
+    required: false
+    default: "false"
   save-cache:
     description: >
       setup-soldr save-cache policy (auto | true | false). A job that shares
@@ -128,18 +134,42 @@ runs:
       id: local-cook-peer
       if: inputs.local-cook-peer == 'true'
       shell: bash
+      env:
+        COOK_TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
         runner_name="${OBS_RUNNER_NAME:-}"
         cache="${OBS_RUNNER_CACHE:-}"
+        target="${COOK_TARGET:-}"
         if [[ "$runner_name" != "${RUNNER_NAME:-}" || "$cache" != /* ]]; then
           exit 0
         fi
-        if [[ "$runner_name" =~ ^(dell-[[:alnum:]]+-dyn-talos-hq)-([12])$ ]]; then
-          peer="${BASH_REMATCH[1]}-$((3 - BASH_REMATCH[2]))"
-          peer_root="$cache/slots/$peer/setup-soldr/linux-x64-u$(id -u)"
-          if [[ -d "$peer_root/cook-store" ]]; then
-            printf 'root=%s\n' "$peer_root" >> "$GITHUB_OUTPUT"
+        if [[ "$runner_name" =~ ^(dell-[[:alnum:]]+-dyn-talos-hq)-([0-9]+)(-jit-.*)?$ ]]; then
+          prefix="${BASH_REMATCH[1]}"
+          self_slot="${BASH_REMATCH[2]}"
+          uid="$(id -u)"
+          fallback=""
+          shopt -s nullglob
+          for dir in "$cache/slots/${prefix}-"*"/setup-soldr/linux-x64-u${uid}/cook-store"; do
+            slot_dir="${dir%/setup-soldr/linux-x64-u${uid}/cook-store}"
+            slot_name="${slot_dir##*/}"
+            if [[ "$slot_name" == "$runner_name" || "$slot_name" == "${prefix}-${self_slot}" ]]; then
+              continue
+            fi
+            candidate="${dir%/cook-store}"
+            if [[ -n "$target" ]]; then
+              matches=("$dir"/cook-base-*"$target"*.tar.zst)
+              if (( ${#matches[@]} > 0 )); then
+                printf 'root=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            if [[ -z "$fallback" ]]; then
+              fallback="$candidate"
+            fi
+          done
+          if [[ -n "$fallback" ]]; then
+            printf 'root=%s\n' "$fallback" >> "$GITHUB_OUTPUT"
           fi
         fi
 
@@ -212,7 +242,7 @@ runs:
         # EXPERIMENT (setup-soldr#592): let cargo fetch crate sources instead
         # of restoring a 44k-file registry archive (40s on a warm build).
         cargo-registry-cache: false
-        prebuild-deps-flags: --target ${{ inputs.target }} --workspace${{ inputs.profile == 'release' && ' --release' || '' }}
+        prebuild-deps-flags: --target ${{ inputs.target }} --workspace${{ inputs.profile == 'release' && ' --release' || '' }}${{ inputs.cook-all-targets == 'true' && ' -- --all-targets' || '' }}
 
     # soldr's blessed cross-compile bootstrap -- one invocation shape for every
     # triple, dispatching internally on the target (soldr docs/CROSS_COMPILE.md):

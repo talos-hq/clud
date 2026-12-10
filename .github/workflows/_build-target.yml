@@ -253,13 +253,13 @@ jobs:
           # it saves (#2071). On a forge-ci Dell runner the persistent node
           # cache makes that restore free, so the cook stays on.
           cook: ${{ inputs.compile || (inputs.runner-labels != '' && runner.environment == 'self-hosted') }}
+          cook-all-targets: ${{ inputs.bundle }}
           local-uv-cache: >-
             ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
                 && runner.os == 'Linux' }}
           local-cook-peer: >-
             ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
-                && runner.os == 'Linux' && inputs.compile
-                && inputs.target == 'x86_64-unknown-linux-gnu' }}
+                && runner.os == 'Linux' && inputs.compile }}
 
       # Every cargo/maturin invocation goes through ci/xbuild.py so the
       # per-strategy environment (zig wrappers, the SDKROOT/CMake plumbing on

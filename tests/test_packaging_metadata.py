@@ -314,6 +314,7 @@ def test_ci_setup_soldr_cooks_only_with_the_build_target() -> None:
     assert (
         "prebuild-deps-flags: --target ${{ inputs.target }} --workspace"
         "${{ inputs.profile == 'release' && ' --release' || '' }}"
+        "${{ inputs.cook-all-targets == 'true' && ' -- --all-targets' || '' }}"
     ) in text
     for path in _setup_soldr_sources():
         if path == build_setup:

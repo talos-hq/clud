@@ -862,9 +862,9 @@ def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
     assert (
         "local-cook-peer: >- ${{ inputs.runner-labels != '' "
         "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
-        "&& inputs.compile "
-        "&& inputs.target == 'x86_64-unknown-linux-gnu' }}" in build
+        "&& inputs.compile }}" in build
     )
+    assert "cook-all-targets: ${{ inputs.bundle }}" in build
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
     )
@@ -888,6 +888,11 @@ def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
     [
         ("dell-fsx3mn2-dyn-talos-hq-1", "dell-fsx3mn2-dyn-talos-hq-1", 2),
         ("dell-fsx3mn2-dyn-talos-hq-2", "dell-fsx3mn2-dyn-talos-hq-2", 1),
+        (
+            "dell-fsx3mn2-dyn-talos-hq-6-jit-37dd95ce84b6235f",
+            "dell-fsx3mn2-dyn-talos-hq-6-jit-37dd95ce84b6235f",
+            2,
+        ),
         ("dell-fsx3mn2-dyn-talos-hq-1", "dell-fsx3mn2-dyn-talos-hq-2", None),
         ("dell-fsx3mn2-dyn-other-1", "dell-fsx3mn2-dyn-other-1", None),
     ],
@@ -904,7 +909,10 @@ def test_local_cook_peer_stays_on_the_same_host_and_lane(
     output.touch()
     for slot in (1, 2):
         slot_root = tmp_path / "slots" / f"dell-fsx3mn2-dyn-talos-hq-{slot}"
-        (slot_root / "setup-soldr" / f"linux-x64-u{os.getuid()}" / "cook-store").mkdir(parents=True)
+        cook_store = slot_root / "setup-soldr" / f"linux-x64-u{os.getuid()}" / "cook-store"
+        cook_store.mkdir(parents=True)
+        if slot == 2:
+            (cook_store / "cook-base-v4-xbuild-x86_64-pc-windows-msvc.tar.zst").write_bytes(b"ok")
     process.run(
         ["bash", "-c", shell],
         check=True,
@@ -913,6 +921,7 @@ def test_local_cook_peer_stays_on_the_same_host_and_lane(
             "RUNNER_NAME": runner,
             "OBS_RUNNER_NAME": physical_runner,
             "OBS_RUNNER_CACHE": str(tmp_path),
+            "COOK_TARGET": "x86_64-pc-windows-msvc",
             "GITHUB_OUTPUT": str(output),
         },
     )
