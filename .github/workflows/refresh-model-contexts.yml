@@ -25,14 +25,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.11"
-      # Stdlib only (urllib); deliberately no project install, because syncing
-      # the project would trigger a full PEP 517 maturin build (see docs/
-      # architecture/ci.md, "Never use uv run in a workflow step").
+          version: "0.12.19"
+          enable-cache: false
+      # Stdlib only (urllib); `--no-project` bypasses `pyproject.toml`
+      # (`build-backend = "soldr"`) so `uv run` never triggers a PEP 517
+      # maturin build (see docs/architecture/ci.md, "Never use bare uv run in
+      # a workflow step").
       - name: Refresh model_contexts from the OpenRouter datasheet
-        run: python -m ci.refresh_model_contexts
+        run: uv run --no-project --python 3.13 python -m ci.refresh_model_contexts
       # Gate (#1635, DD-127): the refresh reaches `main` without a human
       # reviewer, so run the producer tests that read the regenerated file
       # before committing it.
@@ -40,8 +42,9 @@ jobs:
       # needed because pyproject.toml sets `timeout`; running-process because
       # tests/conftest.py imports ci.process.
       - name: Test the refreshed file before committing
-        run: |
-          python -m pip install --quiet pytest pytest-timeout running-process
+        run: >-
+          uv run --no-project --python 3.13
+          --with pytest --with pytest-timeout --with running-process
           python -m pytest -q -p no:cacheprovider tests/test_refresh_model_contexts.py
       # `main` requires the merge queue and a "CI OK" check, so the bot can no
       # longer push to it (#2518). A PR opened with GITHUB_TOKEN would not
