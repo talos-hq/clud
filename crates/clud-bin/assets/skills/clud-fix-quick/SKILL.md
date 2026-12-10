@@ -114,14 +114,21 @@ or infer from `git remote get-url origin` for bare-number inputs.
    doesn't own a goal; it just does the work in the current checkout
    and reports.
 
-6. **Direct push first, PR + admin-merge fallback second.** Try
+6. **Direct push first, merge-queue PR fallback second.** Try
    `git push origin <current-branch>`. If it succeeds, surface the
    commit SHA and stop. If it fails with `protected branch` / `remote
-   rejected`, open a PR (`gh pr create --base <default-branch>`),
-   then `gh pr merge <num> --admin --squash --delete-branch`
-   immediately — no `--auto`, no waiting for CI. The skill trusts
-   the local gates that already passed (lint + targeted test +
-   `/clud-review`).
+   rejected`, open a PR (`gh pr create --base <default-branch>`). When
+   the repository requires checks, reviews, or a **merge queue** and the
+   user asked to push the change, flip any draft PR to ready
+   (`gh pr ready <num>`), watch checks to green, and enqueue it into the
+   merge queue (`"$CLUD_EXE" tool run github/pr_merge.py -- <num> --repo
+   <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <num>
+   --auto --squash`). Use `gh pr merge <num> --admin --squash
+   --delete-branch` ONLY where repository policy explicitly permits
+   immediate merging without required checks or a merge queue. If it is
+   **ambiguous** whether the user wants to push into the merge queue or
+   stop at an open/draft PR, ask explicitly:
+   `Do you want to push this PR (or PR stack(s)) to the merge queue?`
 
 7. **Never `--no-verify`, never skip hooks.** Hook failures are real
    signals; fix them, don't bypass them.

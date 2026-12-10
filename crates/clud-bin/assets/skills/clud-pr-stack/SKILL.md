@@ -43,6 +43,13 @@ The launcher exports `CLUD_EXE` as its own absolute path. Examples below use Bas
 7. **Never admin-merge (`--admin`).** Stacking exists so normal CI, reviews, and merge queues run **once** for the whole batch — never bypass branch protections or required checks with `gh pr merge --admin`.
 8. **Retire merged and closed stack branches cleanly afterward** using `"$CLUD_EXE" gc branches --retire` and explicit verification that every sub-PR closed.
 
+## Merge-queue push vs ambiguous intent
+
+- **If the user asks to push a change (or push a PR / PR stack):** push it **all the way into the merge queue** — never leave the stacked rollup PR parked in draft. Open the rollup PR as ready (or flip an existing draft rollup with `gh pr ready <rollup>`), watch required checks to green (`"$CLUD_EXE" tool run github/pr_merge_watch.py -- <rollup> --repo <owner/repo>`), fix any failures, and submit it into the merge queue (`"$CLUD_EXE" tool run github/pr_merge.py -- <rollup> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <rollup> --auto --squash`). Individual sub-PRs remain drafts so they auto-close when the rollup merges.
+- **If delivery intent is ambiguous** (the user did not clearly state whether to hold attested draft PRs or land them into the merge queue): **raise an explicit question to the user before finishing**:
+
+  > Do you want to push this PR (or PR stack(s)) to the merge queue?
+
 ## Phase 1: Prepare and open attested draft sub-PRs (1..N, max 5)
 
 Work through each item cleanly on its own branch (`fix/<issue>-<slug>`, `feat/<issue>-<slug>`, `chore/<issue>-<slug>`):
@@ -154,7 +161,7 @@ Never silently lose individual sub-PR traceability:
 
 ## Phase 4: Merge and post-merge cleanup
 
-1. **Land through normal CI / merge flow — never admin-merge.** Follow the [shared landing contract](https://github.com/talos-hq/clud/blob/main/docs/architecture/launch-plan.md#landing-preference): let required checks, reviews, and merge queues complete on the single rollup PR. Never pass `--admin` to `gh pr merge`.
+1. **Push through normal CI into the merge queue — never admin-merge.** Follow the [shared landing contract](https://github.com/talos-hq/clud/blob/main/docs/architecture/launch-plan.md#landing-preference): if the rollup PR was opened as draft while assembling, flip it to ready with `gh pr ready <rollup>`, wait for required checks to pass, and submit it into the repository's merge queue (`"$CLUD_EXE" tool run github/pr_merge.py -- <rollup> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <rollup> --auto --squash`). Never pass `--admin` to `gh pr merge`. If whether to enqueue is ambiguous, ask the user: `Do you want to push this PR (or PR stack(s)) to the merge queue?`
 2. **Verify every sub-PR and originating issue closed cleanly:**
 
    ```bash

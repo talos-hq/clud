@@ -439,10 +439,33 @@ fn clud_pr_stack_skill_captures_draft_attested_rollup_workflow() {
         "\"$CLUD_EXE\" gc branches --retire",
         "Never admin-merge (`--admin`)",
         "Do NOT use `/clud-pr-stack` when:",
+        "gh pr ready",
+        "merge queue",
+        "Do you want to push this PR (or PR stack(s)) to the merge queue?",
     ] {
         assert!(
             flat.contains(required),
             "clud-pr-stack skill missing required guidance: {required:?}"
+        );
+    }
+}
+
+#[test]
+fn pr_delivery_skills_enforce_merge_queue_push_and_ambiguity_question() {
+    let question = "Do you want to push this PR (or PR stack(s)) to the merge queue?";
+    for skill_name in ["clud-pr-stack", "clud-git", "clud-fix-quick"] {
+        let flat = flattened(skill_name);
+        assert!(
+            flat.contains(question),
+            "{skill_name} must raise the ambiguity question {question:?}"
+        );
+        assert!(
+            flat.contains("gh pr ready"),
+            "{skill_name} must document flipping draft PRs to ready before queueing"
+        );
+        assert!(
+            flat.contains("merge queue"),
+            "{skill_name} must direct pushed changes into the merge queue"
         );
     }
 }
