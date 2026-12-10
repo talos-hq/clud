@@ -206,7 +206,7 @@ clud option, or names an option the splitter forgot, is an error.
 - **Commands that own `--` (their raw argv follows it):** `tool`, `test`, `safe-rm`, `secret`, `sudo`, `grind-facts`
 - **Value flags (consume the next token):** `--shell`, `--repo`, `--install-version`, `--prompt`, `--message`, `--resume`, `--resume-mode`, `--model`, `--allow-model`, `--provider-only`, `--provider`, `--mode`, `--failover`, `--effort`, `--context-window`, `--harness`, `--name`, `--transcript`, `--backlog-size`, `--graphics`, `--graphics-image`, `--loop-count`, `--min-iterations`, `--done`, `--repeat`, `--args`, `--config`, `--daemon-state-dir`, `--stale-after`, `--older-than`, `--daemon`, `--state-dir`, `--cmd`, `--set-web-term`, `--set-openrouter-zdr`, `--reason`, `--internal-leader`, `--internal-window`, `--session-pid`, `--chain-b64`
 - **Short value flags:** `-p`, `-m`, `-r`
-- **Switches:** `--no-fast-fail`, `--reuse`, `--zdr`, `--no-data-collection`, `--redact-secrets`, `--no-redact-secrets`, `--installer`, `--installer-json`, `--installer-plan-json`, `--installer-app`, `--install-current`, `--no-modify-path`, `--continue`, `--claude`, `--codex`, `--antigravity`, `--agy`, `--deepseek`, `--kimi`, `--openrouter`, `--unified`, `--failover-allow-metered`, `--subprocess`, `--pty`, `--safe`, `--no-land`, `--unsafe`, `--unattended`, `--allow-plan-mode`, `--artifact-tool`, `--product-tools`, `--builtin-subagents`, `--allow-secrets`, `--computer-use`, `--no-computer-use`, `--no-soul`, `--coauthor`, `--dry-run`, `--forget`, `--detach`, `--detachable`, `--verbose`, `--no-cpu-banner`, `--experimental-daemon-centralized`, `--all`, `--last`, `--refresh`, `--no-done`, `--no-done-marker`, `--no-dnd`, `--no-drag-drop`, `--clean-worktrees`, `--fix-hooks`, `--no-fix-hooks`, `--yes`, `--force`, `--no-daemon`, `--keep-orphans`, `--quiet-orphans`, `--explain-orphans`, `--json`, `--fix`, `--no-open`, `--demo-gfx-sixel`, `--help`, `--version`, `--web-term`, `--kitty-term`, `--fail-on-no-server`, `--list`, `--revoke`
+- **Switches:** `--no-fast-fail`, `--reuse`, `--zdr`, `--no-data-collection`, `--redact-secrets`, `--no-redact-secrets`, `--installer`, `--installer-json`, `--installer-plan-json`, `--installer-app`, `--install-current`, `--no-modify-path`, `--continue`, `--claude`, `--codex`, `--antigravity`, `--agy`, `--deepseek`, `--kimi`, `--openrouter`, `--unified`, `--failover-allow-metered`, `--subprocess`, `--pty`, `--safe`, `--no-land`, `--unsafe`, `--unattended`, `--allow-plan-mode`, `--artifact-tool`, `--product-tools`, `--builtin-subagents`, `--allow-secrets`, `--computer-use`, `--no-computer-use`, `--no-soul`, `--coauthor`, `--dry-run`, `--forget`, `--status`, `--detach`, `--detachable`, `--verbose`, `--no-cpu-banner`, `--experimental-daemon-centralized`, `--all`, `--last`, `--refresh`, `--no-done`, `--no-done-marker`, `--no-dnd`, `--no-drag-drop`, `--clean-worktrees`, `--fix-hooks`, `--no-fix-hooks`, `--yes`, `--force`, `--no-daemon`, `--keep-orphans`, `--quiet-orphans`, `--explain-orphans`, `--json`, `--fix`, `--no-open`, `--demo-gfx-sixel`, `--help`, `--version`, `--web-term`, `--kitty-term`, `--fail-on-no-server`, `--list`, `--revoke`
 - **Short switches:** `-c`, `-v`, `-h`, `-V`, `-y`
 - **Switches with an optional `=`-joined value:** `--coauthor`
 - **Provider switches that accept an inline API key** (`--flag <KEY>` or `--flag=<KEY>`, keys start with `sk-`): `--deepseek`, `--kimi`, `--openrouter`
@@ -517,9 +517,10 @@ clud sudo [OPTIONS] [COMMAND]...
 |---|---|---|---|
 | `--reason`, `--message` | `<TEXT>` |  | Why root is needed; shown in the masked prompt. |
 | `--dry-run` | switch |  | Print the prompt text and the sudo invocations without prompting or running. |
-| `--forget` | switch |  | Drop this session's remembered sudo authorization and exit. Conflicts with `--dry-run`. |
-| `--internal-leader` | `<SOCKET>` |  | Internal: serve this session's sudo cache on the given socket. Hidden. |
-| `--internal-window` | `<SECS>` |  | Internal: the leader's idle window in seconds. Hidden. |
+| `--forget` | switch |  | End this session's administrator access (`sudo -k`) and exit. Conflicts with `--dry-run`, `--status`. |
+| `--all` | switch |  | With `--forget`: end administrator access for every clud session of this user. |
+| `--status` | switch |  | Show whether administrator access is active for this session, its scope and time left. Conflicts with `--dry-run`. |
+| `--internal-leader` | `<SOCKET>` |  | Internal: serve this session's sudo leader on the given socket. Hidden. |
 
 ### `clud secrets-mcp` (hidden)
 
