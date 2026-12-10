@@ -516,6 +516,13 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Probe Forge node cache
+        id: forge
+        run: python -m ci.forge_env probe --target lint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Free runner disk
         if: runner.environment == 'github-hosted'
         run: |
@@ -557,6 +564,12 @@ jobs:
           prebuild-deps: none
           linker: fast
           cache-payload-warn-bytes: 2GiB
+      - name: Select shared Forge node cache domain
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            soldr daemon stop || true
+          fi
+          python -m ci.forge_env select
       # setup-soldr's cargo-registry cache can restore extracted crate sources
       # without non-source `.tar` payloads (`dylint_internal`'s `template.tar`).
       - name: Repair registry sources missing packaged files
@@ -576,6 +589,8 @@ jobs:
         run: |
           soldr prepare --target x86_64-pc-windows-msvc,aarch64-apple-darwin
           soldr daemon stop || true
+      - name: Attach persistent Dylint trees
+        run: python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Run soldr lint
         env:
           # Static checks (ruff + repo guards) run in the dedicated `static-checks` job.
@@ -610,6 +625,16 @@ jobs:
           for manifest in dylints/*/Cargo.toml; do
             (cd "$(dirname "$manifest")" && soldr cargo test)
           done
+      - name: Release Forge node cache
+        if: always()
+        continue-on-error: true
+        env:
+          FORGE_JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            soldr daemon stop || true
+          fi
+          python -m ci.forge_env release --runner-temp "${{ runner.temp }}"
 
   # ----------------------------------------------------------------- core ---
   # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost

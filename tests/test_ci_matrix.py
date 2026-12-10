@@ -871,6 +871,38 @@ def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
     assert "persistent-cook-peer-root: ${{ steps.local-cook-peer.outputs.root }}" in setup
 
 
+def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
+    """#3177: probe before setup-soldr, select after setup-soldr, release on always()."""
+    ci_text = CI_YML.read_text(encoding="utf-8")
+    lint_job = _job_block(ci_text, "lint")
+    assert "-m ci.forge_env probe" in lint_job
+    assert "-m ci.forge_env select" in lint_job
+    assert "-m ci.forge_env attach-dylint" in lint_job
+    assert "-m ci.forge_env release" in lint_job
+    assert (
+        lint_job.index("-m ci.forge_env probe")
+        < lint_job.index("uses: forge-ci/setup-soldr@")
+        < lint_job.index("-m ci.forge_env select")
+        < lint_job.index("soldr lint --check")
+        < lint_job.index("-m ci.forge_env release")
+    )
+
+    setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "-m ci.forge_env probe" in setup
+    assert "-m ci.forge_env select" in setup
+    assert (
+        setup.index("-m ci.forge_env probe")
+        < setup.index("uses: forge-ci/setup-soldr@")
+        < setup.index("-m ci.forge_env select")
+        < setup.index("- name: Prepare cross toolchain")
+    )
+
+    build_text = BUILD_YML.read_text(encoding="utf-8")
+    assert "-m ci.forge_env release" in build_text
+
+
 def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"

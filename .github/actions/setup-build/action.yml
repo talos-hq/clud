@@ -73,6 +73,11 @@ runs:
       with:
         python-version: "3.11"
 
+    - name: Probe Forge node cache
+      id: forge
+      shell: bash
+      run: python -m ci.forge_env probe --target "${{ inputs.target }}" --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+
     # Preserve Soldr's free-space guard. These preinstalled SDKs are unrelated
     # to clud's desktop targets and otherwise crowd out cross toolchains.
     - name: Reclaim unused hosted Linux SDKs
@@ -243,6 +248,14 @@ runs:
         # of restoring a 44k-file registry archive (40s on a warm build).
         cargo-registry-cache: false
         prebuild-deps-flags: --target ${{ inputs.target }} --workspace${{ inputs.profile == 'release' && ' --release' || '' }}${{ inputs.cook-all-targets == 'true' && ' -- --all-targets' || '' }}
+
+    - name: Select shared Forge node cache domain
+      shell: bash
+      run: |
+        if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+          "${SOLDR_BINARY:-soldr}" daemon stop || true
+        fi
+        python -m ci.forge_env select
 
     # soldr's blessed cross-compile bootstrap -- one invocation shape for every
     # triple, dispatching internally on the target (soldr docs/CROSS_COMPILE.md):
