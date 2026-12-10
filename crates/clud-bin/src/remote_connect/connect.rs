@@ -127,7 +127,7 @@ pub fn run(host: &str, model: Option<&str>) -> i32 {
         return 2;
     }
     let outcome = choose().and_then(|mode| match mode {
-        Mode::FullControl => super::run_session(host, Some(mode)),
+        Mode::FullControl => super::run_session(host, Some(mode), None),
         Mode::Proxy => run_proxy_session(host),
     });
     outcome.unwrap_or_else(|error| {
@@ -169,7 +169,7 @@ fn classify(event: &Value) -> ProxyEvent {
 fn start_agent(proxy: &proxy::SessionProxy, config: &Path) -> Result<ManagedSubprocess, String> {
     proxy::SessionProxy::seed_agent_config(config)
         .map_err(|_| "cannot prepare remote agent configuration")?;
-    let exe = std::env::current_exe().map_err(|_| "cannot locate clud")?;
+    let exe = super::startup_alias::resolve_clud_executable()?;
     ManagedSubprocess::start(
         agent_argv(exe.to_string_lossy().into_owned()),
         None,

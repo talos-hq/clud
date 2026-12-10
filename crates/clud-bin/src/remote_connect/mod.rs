@@ -18,6 +18,7 @@ mod peer_cache;
 pub mod proxy;
 mod resume;
 mod size;
+mod startup_alias;
 mod sudo;
 mod terminal;
 #[cfg(test)]
@@ -124,9 +125,14 @@ pub fn run_download_alias(argv: &[OsString]) -> i32 {
         }
         Ok(RemoteAliasCommand::Connect(host)) => {
             // Multicall dispatch runs before `main`'s startup setup, so enable
-            // VT output here for Windows legacy conhost.exe double-click launches.
+            // VT output and materialize the `clud` alias immediately on startup
+            // (before threads spawn or the network connects).
             crate::console_setup::enable_console_vt_output();
-            run(&Action::Connect { host })
+            let startup_alias = startup_alias::StartupCludAlias::for_current_exe();
+            if let Some(alias) = startup_alias.as_ref() {
+                alias.activate_in_current_process();
+            }
+            run_with_alias(&Action::Connect { host }, startup_alias)
         }
         Err(error) => {
             eprintln!("{program}: {error}");
@@ -136,8 +142,12 @@ pub fn run_download_alias(argv: &[OsString]) -> i32 {
 }
 
 pub fn run(action: &Action) -> i32 {
+    run_with_alias(action, None)
+}
+
+fn run_with_alias(action: &Action, startup_alias: Option<startup_alias::StartupCludAlias>) -> i32 {
     let Action::Connect { host } = action;
-    match run_session(host, None) {
+    match run_session(host, None, startup_alias) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("remote: {error}");
@@ -177,7 +187,11 @@ fn stdin_lines() -> mpsc::Receiver<String> {
     rx
 }
 
-fn run_session(host: &str, mode: Option<connect::Mode>) -> Result<i32, String> {
+fn run_session(
+    host: &str,
+    mode: Option<connect::Mode>,
+    startup_alias: Option<startup_alias::StartupCludAlias>,
+) -> Result<i32, String> {
     let base = transport::base_url(host)?;
     let mut session = transport::create(&base, mode.map(connect::Mode::wire))?;
     println!("Connecting to {}connect#k={}", base, session.keyword);
@@ -211,6 +225,9 @@ fn run_session(host: &str, mode: Option<connect::Mode>) -> Result<i32, String> {
     let inline = answers_inline();
     let input = stdin_lines();
     let mut state = State::new(console::Console::stdout());
+    if let Some(alias) = startup_alias {
+        state.terminal.set_startup_alias(alias);
+    }
     state.inline = inline;
     state.size = size::SessionSize::watch_stdout();
     state.terminal.enable_leader(sudo::advertised(inline));

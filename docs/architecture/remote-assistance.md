@@ -118,13 +118,19 @@ The one-liners make this necessary. `connect.ps1` runs a verified copy from
 `.clud-connect.XXXXXX/bin`; neither touches PATH. Download-alias launches
 (`clud-remote.exe`, `clud-remote (1).exe`, `zach-help-me.exe`) sit in a user
 directory such as `Downloads` with no `clud` (`clud.exe`) binary beside them;
-in that case `Terminal` stages a private `clud` (`clud.exe`) alias in a
-session-owned temporary directory (`clud-remote-bin-*`) via `alias_link` and
-prepends that private directory instead of `Downloads`. Without the prepend,
-`clud` in the shell was "not recognized", or resolved to some other install. The
-PTY's environment replaces the client's environment rather than overlaying
-it, in running-process on every host, so the list built here is the shell's
-whole environment.
+on startup (`remote_connect/startup_alias.rs`), `clud-remote` immediately
+materializes a non-symlink `clud` (`clud.exe`) hardlink/copy right beside
+`clud-remote(.exe)` (best-effort when writable), stages a private session-owned
+temporary directory (`clud-remote-bin-*`) containing a non-symlink hardlink/copy
+of `clud` (`clud.exe`), prepends that private directory to `PATH` (never
+exposing arbitrary `Downloads` binaries on `PATH`), and exports `CLUD_EXE` in
+both the running process and the operator shell. Symlinks are never used for
+this alias so `/proc/self/exe` inside spawned `clud` processes never resolves
+back to `clud-remote`. Without this startup alias and prepend, `clud` in the
+shell was "not recognized", or resolved to some other install. The PTY's
+environment replaces the client's environment rather than overlaying it, in
+running-process on every host, so the list built here is the shell's whole
+environment.
 
 An environment prepend is enough because the shell reads no startup files.
 A session always has its proxy environment, so the shell is `cmd.exe /d`

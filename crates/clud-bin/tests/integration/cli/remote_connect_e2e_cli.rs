@@ -1614,3 +1614,93 @@ fn clud_remote_windows_powershell_stays_connected() {
     client.wait_for("clud.bot has ended a connection");
     assert_eq!(client.wait_exit(), Some(0));
 }
+
+/// Launching `clud-remote(.exe)` immediately drops a non-symlink `clud(.exe)`
+/// beside `clud-remote(.exe)` on startup (before any PTY opens), exports a
+/// non-symlink `CLUD_EXE` and private `PATH` into the remote shell, and drops
+/// operator SGR mouse-hover motion spam (`ESC[<35;...M`) before it can echo
+/// into the remote shell or client terminal.
+#[test]
+fn clud_remote_materializes_startup_alias_and_strips_mouse_hover_spam() {
+    let (_dir, program) = isolated_remote_alias("clud-remote");
+    let sibling_clud = program
+        .parent()
+        .unwrap()
+        .join(format!("clud{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        !sibling_clud.exists(),
+        "precondition: sibling clud must not exist before launch"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let env = remote_alias_system_env(&origin);
+    let client = Client::launch_argv(vec![program.to_string_lossy().into_owned()], Some(env));
+
+    let _ = serve_session_creation(&listener);
+    let (mut operator, _) = Operator::accept_path(&listener);
+    client.wait_for(KEYWORD);
+
+    // Startup alias MUST already exist right next to clud-remote(.exe) before
+    // any operator consent or PTY spawn happens, and must never be a symlink.
+    assert!(
+        sibling_clud.is_file(),
+        "clud-remote did not drop sibling clud on startup at {}",
+        sibling_clud.display()
+    );
+    assert!(
+        !std::fs::symlink_metadata(&sibling_clud)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "sibling clud must be a hardlink or copy, never a symlink"
+    );
+
+    operator.send(realistic_clud_bot_hello());
+    operator.wait_event("caps");
+    operator.send(json!({"type":"state", "state":"accepted"}));
+    client.wait_for("Operator accepted the connection.");
+    open_shell(&client, &mut operator);
+
+    // Send the exact SGR hover-motion spam pattern over channel 1 before a real
+    // command; none of it may reach the shell or echo back to either side.
+    let mut hover_frame = vec![1u8];
+    hover_frame.extend_from_slice(
+        b"\x1b[<35;86;12M\x1b[<35;87;12M\x1b[<35;88;12M\x1b[<39;91;12M\x1b[<51;58;2m",
+    );
+    operator.send_frame(Message::Binary(hover_frame.into()));
+
+    operator.type_into_shell(if clud::platform::host::WINDOWS {
+        "echo CLUD_EXE=[%CLUD_EXE%] & echo AFTER_^HOVER"
+    } else {
+        "printf 'CLUD_EXE=[%s]\\n' \"$CLUD_EXE\"; printf 'AFTER_%s\\n' HOVER"
+    });
+    operator.wait_shell_output("AFTER_HOVER");
+    let shown = String::from_utf8_lossy(&operator.shell_output).into_owned();
+    assert!(
+        !shown.contains("[<35;") && !shown.contains("[<39;") && !shown.contains("[<51;"),
+        "hover-motion mouse garbage leaked into shell output: {shown:?}"
+    );
+    let clud_exe_path = shown
+        .rsplit_once("CLUD_EXE=[")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(p, _)| PathBuf::from(p.trim()))
+        .unwrap_or_else(|| panic!("missing CLUD_EXE marker in shell output: {shown}"));
+    assert!(
+        clud_exe_path.is_file(),
+        "CLUD_EXE does not point to a file: {}",
+        clud_exe_path.display()
+    );
+    assert!(
+        !std::fs::symlink_metadata(&clud_exe_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "CLUD_EXE must not be a symlink: {}",
+        clud_exe_path.display()
+    );
+
+    operator.send(json!({"type":"disconnect"}));
+    client.wait_for("clud.bot has ended a connection");
+    assert_eq!(client.wait_exit(), 0);
+}
