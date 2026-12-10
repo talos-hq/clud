@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
+import pytest
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -347,6 +349,20 @@ def test_mcp_sdk_is_a_base_dependency() -> None:
     assert mcp == ["mcp>=2.1; sys_platform != 'win32' or platform_machine != 'ARM64'"]
     # The extra stays as an empty alias so `clud[mcp]` still resolves.
     assert project["optional-dependencies"]["mcp"] == []
+
+
+def test_bridge_fixture_skips_cleanly_when_mcp_sdk_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Windows arm64 excludes `mcp` (and therefore `anyio`). Any test requesting
+    # the shared `bridge` fixture must skip via pytest rather than failing with
+    # `ModuleNotFoundError` when `src/clud/mcp_server.py` executes.
+    from tests import conftest as root_conftest
+
+    monkeypatch.setitem(sys.modules, "mcp", None)
+    monkeypatch.setitem(sys.modules, "anyio", None)
+    with pytest.raises(pytest.skip.Exception):
+        next(root_conftest.bridge.__wrapped__(monkeypatch))
 
 
 def test_setup_soldr_uses_its_current_repository() -> None:

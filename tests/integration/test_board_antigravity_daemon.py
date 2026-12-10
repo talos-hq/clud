@@ -334,6 +334,44 @@ def test_centralized_daemon_session_registers_active_lease_and_releases_on_exit(
         )
 
 
+def test_saved_antigravity_default_harness_allows_daemon_api_info(
+    clud_binary: Path,
+    mock_env: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    """With saved Antigravity default, `daemon api-info --json` succeeds on all platforms."""
+    home = tmp_path / "home"
+    state_dir = tmp_path / "daemon-state"
+    env = _clean_board_env(mock_env, state_dir, home)
+    clud_dir = home / ".clud"
+    clud_dir.mkdir(parents=True, exist_ok=True)
+    (clud_dir / "settings.json").write_text(
+        json.dumps({"backend": {"default": "claude"}, "harness": {"default": "antigravity"}}),
+        encoding="utf-8",
+    )
+
+    try:
+        api_info = process.run(
+            [str(clud_binary), "daemon", "api-info", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        assert api_info.returncode == 0, api_info.stderr
+        parsed = json.loads(api_info.stdout)
+        assert parsed["base_url"].startswith("http://127.0.0.1:")
+        assert parsed["token"]
+    finally:
+        process.run(
+            [str(clud_binary), "daemon", "stop"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+
+
 def test_saved_antigravity_default_harness_allows_daemon_api_info_and_board_read(
     bridge,
     clud_binary: Path,
