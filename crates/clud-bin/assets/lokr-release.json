@@ -1,55 +1,55 @@
 {
-  "version": "0.1.1",
-  "tag": "v0.1.1",
-  "source_commit": "4750c79732f794b54e792382583898d931ab00d1",
+  "version": "0.1.2",
+  "tag": "v0.1.2",
+  "source_commit": "ae79e20924f51518f5a387bb335f2f72717e8597",
   "artifacts": {
     "x86_64-unknown-linux-musl": {
       "filename": "lokr-x86_64-unknown-linux-musl",
-      "sha256": "ac82039e7b8c8f8bd19af3c4e149570a32dac2327a6f4032446663e007943161",
-      "size_bytes": 22448728,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-x86_64-unknown-linux-musl"
+      "sha256": "ffb36922f8caca615281f3eac17cc324159394b117b8dc56207047a045a1cb8d",
+      "size_bytes": 22419616,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-x86_64-unknown-linux-musl"
     },
     "aarch64-unknown-linux-musl": {
       "filename": "lokr-aarch64-unknown-linux-musl",
-      "sha256": "348bb22225f30f6a934fe0ab61f8003a233182364eda2f133492b99960fa1534",
-      "size_bytes": 21405208,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-aarch64-unknown-linux-musl"
+      "sha256": "8755914d705db1162b40b36cd8ff781aad2d59eae39bfbcd6d007e45e343a6b5",
+      "size_bytes": 21392736,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-aarch64-unknown-linux-musl"
     },
     "x86_64-unknown-linux-gnu": {
       "filename": "lokr-x86_64-unknown-linux-gnu",
-      "sha256": "8103bc611e6822e4ca362e35896e9121617ec0e3e251fdd0651676f6e4117395",
-      "size_bytes": 22287584,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-x86_64-unknown-linux-gnu"
+      "sha256": "2729253aace49279e063283e3c55feabb17d2a9fa4f435844d7994fdc450978c",
+      "size_bytes": 22262576,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-x86_64-unknown-linux-gnu"
     },
     "aarch64-unknown-linux-gnu": {
       "filename": "lokr-aarch64-unknown-linux-gnu",
-      "sha256": "8934a2110506fa03346048e72081670fd8cec26cd2b6ef326fdd6b36a2ca5ce9",
-      "size_bytes": 22187232,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-aarch64-unknown-linux-gnu"
+      "sha256": "506015b2a6efeaa113304275650d47f6e76f9fe4dea572bcbe1c434a5518928c",
+      "size_bytes": 22112424,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-aarch64-unknown-linux-gnu"
     },
     "x86_64-apple-darwin": {
       "filename": "lokr-x86_64-apple-darwin",
-      "sha256": "61dc4590dba91254101ce1885d667a4b70026f9917371a60ad2c19715f2478dd",
-      "size_bytes": 15506112,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-x86_64-apple-darwin"
+      "sha256": "5e38d40cad1a684840d49c48bf6d4d6249beb7e1e857681865d296af9875eeb7",
+      "size_bytes": 15480408,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-x86_64-apple-darwin"
     },
     "aarch64-apple-darwin": {
       "filename": "lokr-aarch64-apple-darwin",
-      "sha256": "7dac52254c44986c6707ade587cd2bac655f7ae9f44ff751622abdfe522e0ab4",
-      "size_bytes": 14805776,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-aarch64-apple-darwin"
+      "sha256": "522fe6904b240fa93b3dbfe9867d7ef1c1ce349ee6e0e607c9d87d23765679d7",
+      "size_bytes": 14781520,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-aarch64-apple-darwin"
     },
     "x86_64-pc-windows-msvc": {
       "filename": "lokr-x86_64-pc-windows-msvc.exe",
-      "sha256": "85914d87ab7b6123cc051d5618a1c2303ed179919e9b1c4a8f1e7049f10b46fe",
-      "size_bytes": 12146688,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-x86_64-pc-windows-msvc.exe"
+      "sha256": "4ed2b8b7eae815629b55ba67b46f11baef97c3ad5379c6fb958a17a903e313c3",
+      "size_bytes": 12119552,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-x86_64-pc-windows-msvc.exe"
     },
     "aarch64-pc-windows-msvc": {
       "filename": "lokr-aarch64-pc-windows-msvc.exe",
-      "sha256": "299a76810bca3203db7aa94a9ba38185836070afde3b1eda80b02bcc11b31e43",
-      "size_bytes": 10587136,
-      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.1/lokr-aarch64-pc-windows-msvc.exe"
+      "sha256": "3d5695836388ef8f90c51848ccd459262a96f06ded52522ce6c68fc997533a38",
+      "size_bytes": 10567168,
+      "url": "https://github.com/forge-ci/lokr/releases/download/v0.1.2/lokr-aarch64-pc-windows-msvc.exe"
     }
   }
 }
