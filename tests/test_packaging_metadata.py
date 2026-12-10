@@ -381,6 +381,8 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
                 continue
             assert "s3-bucket: forge-ci-cache" in block, name
             assert "s3-endpoint: sfo3.digitaloceanspaces.com" in block, name
+            assert "s3-region: sfo3" in block, name
+            assert "s3-cache-limit: 50G" in block, name
             for key in ("SOLDR_S3_CACHE_ACCESS_KEY", "SOLDR_S3_CACHE_SECRET_KEY"):
                 assert f"{key}: ${{{{" in block, f"{name}: {key} not exported"
 
@@ -406,3 +408,33 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
             assert "s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}" in match.group(1), (
                 path.name
             )
+
+
+def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> None:
+    """#3176: setup-soldr >= #765 (shared cook-store + Dylint nightly) and 50 GiB Forge-CI caps."""
+    expected_sha = "6cc3d7195db208bd8705d3c38f167f1c2f7401a5"
+    for path in _setup_soldr_sources():
+        text = path.read_text(encoding="utf-8")
+        pins = re.findall(r"forge-ci/setup-soldr@([0-9a-f]{40})", text)
+        assert pins, f"{path}: expected forge-ci/setup-soldr SHA pin"
+        assert set(pins) == {expected_sha}, f"{path}: unexpected pin {pins}"
+
+    setup_build = (ROOT / ".github" / "actions" / "setup-build" / "action.yml").read_text(
+        encoding="utf-8"
+    )
+    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    lint_job = ci_yml.split("\n  lint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
+
+    for label, text in (("setup-build", setup_build), ("ci.yml lint", lint_job)):
+        assert "ZCCACHE_CACHE_SIZE_BYTES=53687091200" in text, label
+        expected_max = (
+            "cache-payload-max-bytes: "
+            "${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}"
+        )
+        assert expected_max in text, label
+        assert (
+            "build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}"
+            in text
+        ), label
+
+    assert "dylint-cache: true" in lint_job
