@@ -447,12 +447,12 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
 
     env = build_env(args.target, args.strategy)
     profile = "release" if args.profile == "release" else "debug"
-    companion = (
+    webterm_target_dir = (
         cargo_target_dir(env, ROOT / "clud-webterm" / "target")
-        / args.target
-        / profile
-        / companion_name(args.target)
+        if env.get("CARGO_TARGET_DIR")
+        else _webterm_target_dir(env)
     )
+    companion = webterm_target_dir / args.target / profile / companion_name(args.target)
     if desktop_target(args.target):
         webterm_cache_dir = _webterm_cache_dir(env)
         webterm_digest: str | None = None
@@ -486,7 +486,10 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
             ]
             if args.profile == "release":
                 command.append("--release")
-            if run(command, env) != 0:
+            webterm_env = env
+            if not env.get("CARGO_TARGET_DIR") and env.get("CLUD_WEBTERM_TARGET_DIR"):
+                webterm_env = env | {"CARGO_TARGET_DIR": str(webterm_target_dir)}
+            if run(command, webterm_env) != 0:
                 return 1
             if webterm_cache_dir is not None and webterm_digest is not None:
                 stored = store_cached_companion(
@@ -601,6 +604,14 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
 
         record(args.target, wheels, DEBUGINFO_DIR)
     return 0
+
+
+def _webterm_target_dir(env: Mapping[str, str]) -> Path:
+    raw = env.get("CLUD_WEBTERM_TARGET_DIR", "").strip()
+    if not raw:
+        return ROOT / "clud-webterm" / "target"
+    path = Path(raw)
+    return path if path.is_absolute() else ROOT / path
 
 
 def _webterm_cache_dir(env: Mapping[str, str]) -> Path | None:

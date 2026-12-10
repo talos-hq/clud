@@ -363,6 +363,44 @@ def test_cmd_wheel_skips_webterm_compile_on_verified_cache_hit(monkeypatch, tmp_
     assert expected.read_bytes() == bytes(pe)
 
 
+def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> None:
+    """Cold clud-webterm compiles can build outside the 40 GiB tmpfs workspace."""
+    from ci import build_wheel, webterm_wheel
+
+    target = "x86_64-pc-windows-msvc"
+    wheel = tmp_path / "dist" / "clud-2.0.0-py3-none-win_amd64.whl"
+    wheel.parent.mkdir()
+    wheel.write_bytes(b"")
+    seen: dict[str, object] = {}
+
+    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        xbuild,
+        "build_env",
+        lambda *_args: {"CLUD_WEBTERM_TARGET_DIR": str(tmp_path / "off-tmpfs")},
+    )
+
+    def fake_run(argv, env):
+        seen["webterm_cargo_target_dir"] = env.get("CARGO_TARGET_DIR")
+        return 0
+
+    monkeypatch.setattr(xbuild, "run", fake_run)
+    monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
+    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
+    monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
+    monkeypatch.setattr(
+        webterm_wheel,
+        "add_companion",
+        lambda _wheel, companion, _target: seen.update(companion=companion),
+    )
+
+    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    assert xbuild.cmd_wheel(args) == 0
+    assert seen["webterm_cargo_target_dir"] == str(tmp_path / "off-tmpfs")
+    assert seen["companion"] == tmp_path / "off-tmpfs" / target / "debug" / "clud-webterm.exe"
+
+
 def test_cargo_target_dir_preserves_absolute_and_default_paths(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(xbuild, "ROOT", tmp_path / "source")
     default = tmp_path / "source" / "clud-webterm" / "target"
