@@ -85,24 +85,26 @@ jobs:
   cancel-superseded:
     name: Cancel superseded queue runs
     if: ${{ !cancelled() && github.event_name == 'merge_group' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: ci
           persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          python-version: "3.11"
+          version: "0.13.7"
+          enable-cache: "false"
       - name: Cancel
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python -m ci.cancel_superseded
+        run: |
+          py="$(command -v python || uv python find --managed-python || uv python find)"
+          "$py" -m ci.cancel_superseded
 
   # ---------------------------------------------------------------- static --
   # The mode job every other job needs. It installs nothing beyond the
@@ -643,11 +645,112 @@ jobs:
   # ci-test also adds Windows x64; ci-full and SHA-pinned dispatches add the
   # other architectures.
 
+  # #3181: reserve one independent Signal lease per active build lane so
+  # parallel builds never collide on a single lease and every Dell build job
+  # receives per-ref repo-cache snapshots. A declined lease falls back to the
+  # Dell pool (`clud-linux-x64`), while forks and hosted mode stay hosted.
+  pool-builds:
+    name: Select Build runners
+    needs: static
+    if: >-
+      ${{ !cancelled()
+          && needs.static.result == 'success'
+          && needs.static.outputs.mode != '' }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && needs.static.outputs.linux_x64_runner_labels != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      id-token: write
+    outputs:
+      linux_x64: ${{ steps.linux-x64.outputs.runs-on || '' }}
+      windows_x64: ${{ steps.windows-x64.outputs.runs-on || '' }}
+      macos_arm: ${{ steps.macos-arm.outputs.runs-on || '' }}
+      linux_arm: ${{ steps.linux-arm.outputs.runs-on || '' }}
+      windows_arm: ${{ steps.windows-arm.outputs.runs-on || '' }}
+      macos_x64: ${{ steps.macos-x64.outputs.runs-on || '' }}
+    steps:
+      - name: Reserve linux-x64 builder
+        id: linux-x64
+        if: ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != '' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-linux-x64
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve windows-x64 builder
+        id: windows-x64
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-windows-x64
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve macos-arm builder
+        id: macos-arm
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-macos-arm
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve linux-arm builder
+        id: linux-arm
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && needs.static.outputs.mode == 'full' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-linux-arm
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve windows-arm builder
+        id: windows-arm
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && needs.static.outputs.mode == 'full' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-windows-arm
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve macos-x64 builder
+        id: macos-x64
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-macos-x64
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+
   build-linux-x64:
     name: Build linux-x64
     # The second of the two default-branch cache writers; `cache-maint` must
     # precede it for the same reason it precedes `lint` (see above).
-    needs: [static, cache-maint]
+    needs: [static, cache-maint, pool-builds]
     # windows mode keeps these routine lanes too (#1652): without a merge
     # queue, CI OK green must imply Linux passed on the same head SHA.
     # `always() && !cancelled()` for the same reason as `lint` above: a
@@ -663,7 +766,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_x64 || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       # On the self-hosted Dell pool, run the full unit suite inline in this
       # job to eliminate the bundle pack/upload + 4x shard download roundtrip
@@ -753,7 +856,7 @@ jobs:
 
   build-windows-x64:
     name: Build windows-x64
-    needs: static
+    needs: [static, pool-builds]
     # `windows` is the ci-windows iteration mode (#1310).
     if: needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows'
     uses: ./.github/workflows/_build-target.yml
@@ -762,7 +865,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-pc-windows-msvc
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.windows_x64 || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
       clippy: false
@@ -790,7 +893,7 @@ jobs:
   # the scarcest runner class, and a ~20 minute tax on every PR push.
   build-macos-arm:
     name: Build macos-arm
-    needs: static
+    needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     if: needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos'
     uses: ./.github/workflows/_build-target.yml
@@ -799,7 +902,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: aarch64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.macos_arm || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
       clippy: false
@@ -824,7 +927,7 @@ jobs:
 
   build-linux-arm:
     name: Build linux-arm
-    needs: static
+    needs: [static, pool-builds]
     if: needs.static.outputs.mode == 'full'
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
@@ -832,7 +935,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: aarch64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_arm || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       clippy: false
 
@@ -852,7 +955,7 @@ jobs:
 
   build-windows-arm:
     name: Build windows-arm
-    needs: static
+    needs: [static, pool-builds]
     if: needs.static.outputs.mode == 'full'
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
@@ -860,7 +963,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: aarch64-pc-windows-msvc
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.windows_arm || needs.static.outputs.linux_x64_runner_labels }}
       # The cheapest cross in the set: whisper-rs is cfg-excluded on this
       # triple (crates/clud-bin/Cargo.toml:149), so there is no C++ or CMake
       # at all -- only ring/blake3 need the MSVC CRT that `soldr prepare`
@@ -885,7 +988,7 @@ jobs:
 
   build-macos-x64:
     name: Build macos-x64
-    needs: static
+    needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     if: needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos'
     uses: ./.github/workflows/_build-target.yml
@@ -894,7 +997,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.macos_x64 || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       clippy: false
 

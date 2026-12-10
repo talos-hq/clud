@@ -707,7 +707,7 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     assert "--lockfile-changed --max-deletes 50" in maintenance
     for job, expected_needs in (
         ("lint", "needs: [static, cache-maint, lint-pool]"),
-        ("build-linux-x64", "needs: [static, cache-maint]"),
+        ("build-linux-x64", "needs: [static, cache-maint, pool-builds]"),
     ):
         block = _job_block(text, job)
         assert expected_needs in block, job
@@ -742,25 +742,38 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         "|| needs.static.outputs.linux_x64_runner_labels || '\"ubuntu-24.04\"') }}"
     ) in lint
 
-    routed_jobs = (
-        "static-checks",
-        "build-linux-x64",
-        "test-linux-x64-integration",
-        "test-linux-x64-harness",
-        "build-windows-x64",
-        "build-macos-arm",
-        "build-linux-arm",
-        "build-windows-arm",
-        "build-macos-x64",
-    )
+    # #3181: `pool-builds` reserves an independent Signal lease per active build
+    # lane so parallel builds never collide on a single lease and every build
+    # lane receives per-ref repo-cache snapshots on Dell runners.
+    build_pool = _job_block(text, "pool-builds")
+    assert pool_action in build_pool
+    assert "source: lease" in build_pool
+    assert "lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}" in build_pool
+    build_lanes = {
+        "build-linux-x64": "linux_x64",
+        "build-windows-x64": "windows_x64",
+        "build-macos-arm": "macos_arm",
+        "build-linux-arm": "linux_arm",
+        "build-windows-arm": "windows_arm",
+        "build-macos-x64": "macos_x64",
+    }
+    for job, output_key in build_lanes.items():
+        assert f"lease-job: {job}" in build_pool, job
+        block = _job_block(text, job)
+        expected = (
+            f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} "
+            "|| needs.static.outputs.linux_x64_runner_labels }}"
+        )
+        assert expected in block, job
+
     selection = "needs.static.outputs.linux_x64_runner_labels"
-    for job in routed_jobs:
+    for job in ("static-checks", "test-linux-x64-integration", "test-linux-x64-harness"):
         block = _job_block(text, job)
         if job == "static-checks":
             assert f"runs-on: ${{{{ fromJSON({selection}" in block
         else:
             assert f"runner-labels: ${{{{ {selection} }}}}" in block, job
-    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == len(routed_jobs) - 1
+    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == 2
 
     # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
     # suite inline and test-linux-x64-unit stays hosted-only.
@@ -910,6 +923,19 @@ def test_build_target_wires_webterm_companion_cache() -> None:
     assert build_text.index("Prepare clud-webterm binary cache") < build_text.index(
         "- name: Build wheel"
     )
+
+
+def test_cancel_superseded_runs_on_forge_quick_with_allowlisted_actions() -> None:
+    """#3181: cancel-superseded uses forge-quick (RUN-006) with allowlisted actions (RUN-004)."""
+    text = CI_YML.read_text(encoding="utf-8")
+    cancel = _job_block(text, "cancel-superseded")
+    assert (
+        "runs-on: ${{ vars.FORGE_QUICK_LABELS != '' "
+        "&& fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}"
+    ) in cancel
+    assert "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in cancel
+    assert "uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d" in cancel
+    assert "actions/setup-python" not in cancel
 
 
 def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
