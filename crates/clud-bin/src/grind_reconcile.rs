@@ -40,6 +40,9 @@ use crate::win_creation_flags::invisible_helper_creationflags;
 /// Head-branch prefix of every grind feature PR.
 pub const FEATURE_BRANCH_PREFIX: &str = "grind/meta-";
 
+/// Head-branch prefix of every grind stacked rollup PR (#3163).
+pub const STACK_BRANCH_PREFIX: &str = "grind/stack-";
+
 /// A feature PR untouched for this long is reported as stale, and the stale
 /// comment on its meta issue is posted at most once per this window.
 pub const STALE_AFTER_SECS: i64 = 14 * 86_400;
@@ -114,6 +117,158 @@ pub fn last_marker<'a>(comments: impl IntoIterator<Item = &'a str>) -> Option<Ma
 /// it has already said something (`kind` is `reopen`, `unmerged` or `stale`).
 pub fn reconcile_tag(kind: &str, feature_pr: u64) -> String {
     format!("<!-- grind:reconcile {kind} feature-pr=#{feature_pr} -->")
+}
+
+/// The hidden tag on each comment reconcile posts for a stacked rollup PR (#3163).
+pub fn stack_reconcile_tag(kind: &str, rollup_pr: u64) -> String {
+    format!("<!-- grind:reconcile {kind} rollup-pr=#{rollup_pr} -->")
+}
+
+/// Parsed `<!-- grind:v1 stack-rollup run=... stack=... issues=#1,#2 drafts=#10 branches=b1 -->`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackRollupMarker {
+    pub run: String,
+    pub stack: String,
+    pub issues: Vec<u64>,
+    pub drafts: Vec<u64>,
+    pub branches: Vec<String>,
+}
+
+fn parse_csv_refs(raw: &str) -> Vec<u64> {
+    raw.split(',')
+        .filter_map(|item| parse_pr_ref(item.trim()))
+        .collect()
+}
+
+/// Parse the last `<!-- grind:v1 stack-rollup ... -->` marker in a rollup PR body.
+pub fn parse_stack_rollup_marker(body: &str) -> Option<StackRollupMarker> {
+    let mut found = None;
+    let mut rest = body;
+    while let Some(start) = rest.find("<!-- grind:v1 stack-rollup") {
+        let after = &rest[start + "<!-- grind:v1 stack-rollup".len()..];
+        let Some(end) = after.find("-->") else {
+            break;
+        };
+        let mut marker = StackRollupMarker::default();
+        for tok in after[..end].split_whitespace() {
+            let Some((k, v)) = tok.split_once('=') else {
+                continue;
+            };
+            match k {
+                "run" => marker.run = v.to_string(),
+                "stack" => marker.stack = v.to_string(),
+                "issues" => marker.issues = parse_csv_refs(v),
+                "drafts" => marker.drafts = parse_csv_refs(v),
+                "branches" => {
+                    marker.branches = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        if !marker.run.is_empty() && !marker.stack.is_empty() {
+            found = Some(marker);
+        }
+        rest = &after[end + 3..];
+    }
+    found
+}
+
+/// Every issue tracked by a stacked rollup PR: union of `Closes #N` lines and
+/// any `issues=#...` list in the `grind:v1 stack-rollup` marker (needed when
+/// a custom stack exceeds GitHub's 10-linked-issue auto-close cap, #3163).
+pub fn rollup_issue_numbers(body: &str) -> Vec<u64> {
+    let mut out = closing_refs(body);
+    if let Some(marker) = parse_stack_rollup_marker(body) {
+        for n in marker.issues {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Comment posted when closing a superseded draft sub-PR after rollup merge.
+pub fn stack_draft_close_comment(rollup_pr: u64, merge_sha: Option<&str>) -> String {
+    match merge_sha.filter(|s| !s.is_empty()) {
+        Some(sha) => format!("Superseded by and merged in #{rollup_pr} ({sha})."),
+        None => format!("Superseded by and merged in #{rollup_pr}."),
+    }
+}
+
+/// Facts for one issue tracked by a `grind/stack-*` rollup PR (marker-less happy path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackIssueFacts {
+    pub number: u64,
+    pub open: bool,
+    pub closer: Closer,
+    pub rollup_pr: u64,
+    pub rollup: FeaturePrState,
+    pub recovery_noted: bool,
+}
+
+/// Pure, idempotent decision for an issue tracked by a `grind/stack-*` rollup PR (#3163).
+/// Cleanly merged rollups emit zero comments on already-closed issues.
+pub fn decide_stack_issue(facts: &StackIssueFacts, default_branch: &str) -> Vec<Action> {
+    let n = facts.rollup_pr;
+    match &facts.rollup {
+        FeaturePrState::Merged { base_ref } if base_ref == default_branch => {
+            if facts.open {
+                vec![Action::Close {
+                    cite: format!(
+                        "Fixed by stacked rollup PR #{n}, merged into `{default_branch}`."
+                    ),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+        FeaturePrState::ClosedUnmerged => {
+            if facts.recovery_noted || (!facts.open && closer_landed(&facts.closer, default_branch))
+            {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            if !facts.open {
+                out.push(Action::Reopen {
+                    reason: format!("stacked rollup PR #{n} was closed without merging"),
+                });
+            }
+            out.push(Action::Comment {
+                body: format!(
+                    "Stacked rollup PR #{n} was closed without merging: the fix is not on \
+                     `{default_branch}`. Its commits remain at `refs/pull/{n}/head`.\n\n{}",
+                    stack_reconcile_tag("unmerged", n)
+                ),
+            });
+            out
+        }
+        FeaturePrState::Merged { .. } | FeaturePrState::Open { .. } => {
+            let mut out = Vec::new();
+            if !facts.open && !closer_landed(&facts.closer, default_branch) {
+                let reason = closer_reason(&facts.closer, default_branch);
+                out.push(Action::Reopen {
+                    reason: reason.clone(),
+                });
+                out.push(Action::Comment {
+                    body: format!(
+                        "Reopened by `clud grind reconcile`: {reason}. The fix is tracked by \
+                         stacked rollup PR #{n} and has not reached `{default_branch}`.\n\n{}",
+                        stack_reconcile_tag("reopen", n)
+                    ),
+                });
+            }
+            if let Some(why) = stale_reason(&facts.rollup, default_branch) {
+                out.push(Action::ReportStale { why });
+            }
+            out
+        }
+    }
 }
 
 /// One issue comment: its body and, when GitHub gave one, its creation time.
@@ -993,6 +1148,10 @@ pub fn run(cwd: &Path) -> Result<i32, String> {
         eprintln!("top meta issues: {e}");
         pass.failed = true;
     }
+    if let Err(e) = reconcile_stacks(cwd, &mut pass, &default_branch, now) {
+        eprintln!("stacked rollup PRs: {e}");
+        pass.failed = true;
+    }
     if !pass.open_features.is_empty() {
         println!("open feature PRs (their fixes have not reached `{default_branch}`):");
         for (pr, waiting) in &pass.open_features {
@@ -1015,6 +1174,211 @@ pub fn run(cwd: &Path) -> Result<i32, String> {
         }
     }
     Ok(if pass.failed { 1 } else { 0 })
+}
+
+/// Reconcile every `grind/stack-*` rollup PR (#3163): close straggler issues
+/// (including `#11+` beyond GitHub's auto-close cap) and lingering superseded
+/// draft PRs after a rollup merges, recover unmerged rollups safely, and report
+/// open/stale rollups.
+fn reconcile_stacks(
+    cwd: &Path,
+    pass: &mut Pass,
+    default_branch: &str,
+    now: i64,
+) -> Result<(), String> {
+    let search = format!("head:{STACK_BRANCH_PREFIX}");
+    let prs = gh_json(
+        cwd,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--search",
+            &search,
+            "--limit",
+            "200",
+            "--json",
+            "number,state,mergedAt,baseRefName,updatedAt,mergeable,headRefName,isDraft,reviewDecision,body,mergeCommit",
+        ],
+    )?;
+    for pr in prs.as_array().into_iter().flatten() {
+        let head = pr
+            .get("headRefName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !head.starts_with(STACK_BRANCH_PREFIX) {
+            continue;
+        }
+        if let Err(e) = reconcile_one_stack_pr(cwd, pass, pr, default_branch, now) {
+            eprintln!("stacked rollup PR ({head}): {e}");
+            pass.failed = true;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_one_stack_pr(
+    cwd: &Path,
+    pass: &mut Pass,
+    pr: &Value,
+    default_branch: &str,
+    now: i64,
+) -> Result<(), String> {
+    let Some(rollup_pr) = pr.get("number").and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    let head = pr
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let body = pr.get("body").and_then(Value::as_str).unwrap_or_default();
+    let is_open = pr.get("state").and_then(Value::as_str) == Some("OPEN");
+    let branch_exists = !is_open || {
+        let path = format!("repos/{{owner}}/{{repo}}/branches/{head}");
+        matches!(gh(cwd, &["api", &path]), Ok((0, _)))
+    };
+    let state = feature_from_pr_json(pr, now, branch_exists);
+    let issues = rollup_issue_numbers(body);
+    let merge_sha = pr.pointer("/mergeCommit/oid").and_then(Value::as_str);
+
+    for issue_num in &issues {
+        if let Err(e) =
+            reconcile_stack_issue(cwd, pass, *issue_num, rollup_pr, &state, default_branch)
+        {
+            eprintln!("issue #{issue_num} (rollup #{rollup_pr}): {e}");
+            pass.failed = true;
+        }
+    }
+    if let FeaturePrState::Merged { base_ref } = &state {
+        if base_ref == default_branch {
+            if let Some(marker) = parse_stack_rollup_marker(body) {
+                close_superseded_drafts(cwd, pass, rollup_pr, &marker.drafts, merge_sha);
+                delete_retired_stack_branches(cwd, &marker.branches);
+            }
+        }
+    }
+    if let FeaturePrState::Open { .. } = state {
+        pass.features.entry(rollup_pr).or_insert_with(|| FeaturePr {
+            state: state.clone(),
+            created_at: None,
+            branch: head.to_string(),
+            describe: format!("stacked rollup ({})", describe_open_feature(pr)),
+        });
+        for issue_num in issues {
+            pass.open_features
+                .entry(rollup_pr)
+                .or_default()
+                .insert(issue_num);
+        }
+    }
+    Ok(())
+}
+
+fn delete_retired_stack_branches(cwd: &Path, branches: &[String]) {
+    for branch in branches {
+        if !branch.starts_with("grind/") {
+            continue;
+        }
+        let path = format!("repos/{{owner}}/{{repo}}/git/refs/heads/{branch}");
+        // Ignore 404/422 (already deleted on merge or by chaperone cleanup).
+        let _ = gh(cwd, &["api", "-X", "DELETE", &path]);
+    }
+}
+
+fn reconcile_stack_issue(
+    cwd: &Path,
+    pass: &mut Pass,
+    issue_num: u64,
+    rollup_pr: u64,
+    rollup_state: &FeaturePrState,
+    default_branch: &str,
+) -> Result<(), String> {
+    let n = issue_num.to_string();
+    let issue = gh_json(cwd, &["issue", "view", &n, "--json", "number,state"])?;
+    let open = issue.get("state").and_then(Value::as_str) == Some("OPEN");
+    if open && matches!(rollup_state, FeaturePrState::Open { stale: false }) {
+        return Ok(());
+    }
+    if !open
+        && matches!(
+            rollup_state,
+            FeaturePrState::Merged { base_ref } if base_ref == default_branch
+        )
+    {
+        return Ok(());
+    }
+    let closer = if open {
+        Closer::None
+    } else {
+        fetch_closer(cwd, issue_num, default_branch)?
+    };
+    let recovery_noted = if matches!(rollup_state, FeaturePrState::ClosedUnmerged) {
+        let tag = stack_reconcile_tag("unmerged", rollup_pr);
+        fetch_comments(cwd, issue_num)?
+            .iter()
+            .any(|c| c.body.contains(&tag))
+    } else {
+        false
+    };
+    let facts = StackIssueFacts {
+        number: issue_num,
+        open,
+        closer,
+        rollup_pr,
+        rollup: rollup_state.clone(),
+        recovery_noted,
+    };
+    let actions = decide_stack_issue(&facts, default_branch);
+    for a in &actions {
+        if let Action::ReportStale { why } = a {
+            pass.stale.insert(rollup_pr, why.clone());
+        }
+    }
+    if !apply_all(cwd, issue_num, rollup_pr, &actions) {
+        pass.failed = true;
+    }
+    Ok(())
+}
+
+fn close_superseded_drafts(
+    cwd: &Path,
+    pass: &mut Pass,
+    rollup_pr: u64,
+    drafts: &[u64],
+    merge_sha: Option<&str>,
+) {
+    let comment = stack_draft_close_comment(rollup_pr, merge_sha);
+    for &draft_pr in drafts {
+        let num = draft_pr.to_string();
+        let Ok(view) = gh_json(cwd, &["pr", "view", &num, "--json", "state"]) else {
+            continue;
+        };
+        if view.get("state").and_then(Value::as_str) != Some("OPEN") {
+            continue;
+        }
+        match gh(
+            cwd,
+            &[
+                "pr",
+                "close",
+                &num,
+                "--delete-branch",
+                "--comment",
+                &comment,
+            ],
+        ) {
+            Ok((0, _)) => {}
+            Ok((code, _)) => {
+                eprintln!("draft PR #{draft_pr} (rollup #{rollup_pr}): gh pr close exited {code}");
+                pass.failed = true;
+            }
+            Err(e) => {
+                eprintln!("draft PR #{draft_pr} (rollup #{rollup_pr}): {e}");
+                pass.failed = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1480,5 +1844,92 @@ mod tests {
     #[test]
     fn iso8601_parses() {
         assert_eq!(parse_iso8601_utc("1970-01-02T00:00:01Z"), Some(86_401));
+    }
+
+    #[test]
+    fn stack_rollup_marker_and_issue_union_parse_cleanly() {
+        let body = "Summary\nCloses #1\nCloses #2\n\n\
+            <!-- grind:v1 stack-rollup run=a1b2 stack=s1 issues=#1,#2,#11,#12 \
+            drafts=#101,#102 branches=grind/a1b2/1,grind/a1b2/2 -->";
+        let m = parse_stack_rollup_marker(body).expect("marker parsed");
+        assert_eq!(m.run, "a1b2");
+        assert_eq!(m.stack, "s1");
+        assert_eq!(m.issues, vec![1, 2, 11, 12]);
+        assert_eq!(m.drafts, vec![101, 102]);
+        assert_eq!(m.branches, vec!["grind/a1b2/1", "grind/a1b2/2"]);
+        assert_eq!(rollup_issue_numbers(body), vec![1, 2, 11, 12]);
+        assert_eq!(
+            stack_draft_close_comment(500, Some("abc123")),
+            "Superseded by and merged in #500 (abc123)."
+        );
+    }
+
+    #[test]
+    fn decide_stack_issue_has_zero_spam_happy_path_and_safe_recovery() {
+        let merged = FeaturePrState::Merged {
+            base_ref: "main".into(),
+        };
+        // Clean happy path: merged rollup + already-closed issue -> zero actions/comments.
+        let closed_ok = StackIssueFacts {
+            number: 11,
+            open: false,
+            closer: Closer::PullRequest {
+                merged: true,
+                base_ref: "main".into(),
+            },
+            rollup_pr: 500,
+            rollup: merged.clone(),
+            recovery_noted: false,
+        };
+        assert!(decide_stack_issue(&closed_ok, "main").is_empty());
+
+        // Straggler (e.g. issue #11 beyond GitHub's 10-closer cap): closed citing rollup.
+        let straggler = StackIssueFacts {
+            open: true,
+            closer: Closer::None,
+            ..closed_ok.clone()
+        };
+        assert_eq!(
+            decide_stack_issue(&straggler, "main"),
+            vec![Action::Close {
+                cite: "Fixed by stacked rollup PR #500, merged into `main`.".into(),
+            }]
+        );
+
+        // Closed unmerged: reopen + cite refs/pull/500/head when not landed elsewhere.
+        let unmerged = StackIssueFacts {
+            open: false,
+            closer: Closer::None,
+            rollup: FeaturePrState::ClosedUnmerged,
+            recovery_noted: false,
+            ..closed_ok.clone()
+        };
+        let acts = decide_stack_issue(&unmerged, "main");
+        assert!(matches!(acts.first(), Some(Action::Reopen { .. })));
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            Action::Comment { body } if body.contains("refs/pull/500/head")
+                && body.contains(&stack_reconcile_tag("unmerged", 500))
+        )));
+
+        // Already noted -> idempotent no-op.
+        let noted = StackIssueFacts {
+            recovery_noted: true,
+            ..unmerged.clone()
+        };
+        assert!(decide_stack_issue(&noted, "main").is_empty());
+
+        // Closed unmerged, but a later PR already landed on main -> never reopen!
+        let landed_later = StackIssueFacts {
+            open: false,
+            closer: Closer::PullRequest {
+                merged: true,
+                base_ref: "main".into(),
+            },
+            rollup: FeaturePrState::ClosedUnmerged,
+            recovery_noted: false,
+            ..closed_ok
+        };
+        assert!(decide_stack_issue(&landed_later, "main").is_empty());
     }
 }
