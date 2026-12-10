@@ -249,7 +249,13 @@ runs:
         cargo-registry-cache: false
         prebuild-deps-flags: --target ${{ inputs.target }} --workspace${{ inputs.profile == 'release' && ' --release' || '' }}${{ inputs.cook-all-targets == 'true' && ' -- --all-targets' || '' }}
 
+    # Keep SOLDR_CACHE_DIR aligned with setup-soldr's cook when cooking is
+    # enabled: switching SOLDR_CACHE_DIR between `soldr cook` and `soldr
+    # prepare` changes syslib/CC paths and invalidates Cargo's cooked crate
+    # fingerprints (recompiling 600+ dependencies). Uncooked runs switch onto
+    # the shared 50 GiB node domain.
     - name: Select shared Forge node cache domain
+      if: inputs.cook != 'true'
       shell: bash
       run: |
         if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then

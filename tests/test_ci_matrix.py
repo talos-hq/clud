@@ -905,6 +905,7 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
     )
     assert "-m ci.forge_env probe" in setup
     assert "-m ci.forge_env select" in setup
+    assert "if: inputs.cook != 'true'" in setup
     assert (
         setup.index("-m ci.forge_env probe")
         < setup.index("uses: forge-ci/setup-soldr@")
