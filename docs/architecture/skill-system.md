@@ -111,10 +111,10 @@ staleness drift:
   their `agents/openai.yaml`), writes missing/stale supported skills to
   `~/.codex/skills/`, and writes managed `agents/openai.yaml` policies for
   supported `ExplicitOnly` skills (`do`, `video-use`).
-- For Antigravity it writes the 23 capability-compatible skills into
+- For Antigravity it writes the 24 capability-compatible skills into
   `~/.gemini/config/skills/` when any Antigravity directory is present under
   `~/.gemini/` (ignoring bare `~/.gemini/`), never writing `skills.json`.
-- For Claude it installs all 34 skills into `~/.claude/skills/` and refreshes
+- For Claude it installs all 35 skills into `~/.claude/skills/` and refreshes
   `~/.claude/{agents,workflows}/`.
 - Every target sync sweeps `PURGED_BUNDLED_SKILLS` out of *every* target's
   skills dir, so a retired skill disappears even if the user switched harnesses.
