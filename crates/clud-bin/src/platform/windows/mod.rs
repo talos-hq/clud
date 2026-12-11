@@ -62,6 +62,7 @@ pub mod start_terminal;
 pub mod startup;
 pub mod stdio;
 pub mod subprocess;
+pub mod sudo_broker;
 pub mod sudo_cache;
 pub mod test_capture;
 pub mod trampoline;
