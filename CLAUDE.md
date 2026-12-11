@@ -471,6 +471,19 @@ Things that bite:
   build/test job pair in `ci.yml`. They cannot be one matrix (GitHub `needs:`
   on a matrix is all-or-nothing, which would serialize every lane behind the
   slowest); `tests/test_ci_matrix.py` fails if the two drift apart.
+- **Pre-compress artifacts before `actions/upload-artifact` on self-hosted
+  runners.** `compression-level: 0` on `actions/upload-artifact` only makes
+  sense for raw files on GitHub-hosted Azure runners (multi-Gbps Azure-to-Azure
+  uplink, avoiding single-threaded Node.js zlib); self-hosted Dell runners
+  share a ~30–35 Mbps site WAN uplink, so uploading uncompressed binaries with
+  `compression-level: 0` creates a severe WAN bottleneck. Always pre-compress
+  build/test bundles with `zstd` (level 9, `zstd -9 -T0`) — and prefer soldr's
+  in-process multithreaded `tar`/`zstd` archiver whenever `soldr` is installed
+  (`soldr archive --stage-dir <DIR> --output <FILE.tar.zst>`, extracted with
+  `soldr archive --input <FILE.tar.zst> --extract-dir <DIR>`) — then pass
+  `compression-level: 0` to `actions/upload-artifact` so Node.js does not
+  re-compress an already-compressed `.zst` archive. See
+  [`ci.md`](docs/architecture/ci.md#artifact-upload-compression-on-self-hosted-runners).
 
 ## Design principles (fleet directives, zackees/ci.yml#163)
 
