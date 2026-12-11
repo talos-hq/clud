@@ -403,7 +403,7 @@ jobs:
       - name: Sync
         run: uv sync --frozen --group dev --no-install-project --python 3.11
       - name: Setup soldr
-        uses: forge-ci/setup-soldr@df6d448b989fcf2af574eb936e902c085b47c093 # main
+        uses: forge-ci/setup-soldr@6cc3d7195db208bd8705d3c38f167f1c2f7401a5 # main: v0.9.66 + Dell rustup/Dylint cache fix
         env:
           SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Remote S3 build cache credentials; absent secrets disable it.

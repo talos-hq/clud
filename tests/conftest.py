@@ -149,6 +149,8 @@ def bridge(monkeypatch):
     Shared here (not in the test module) so both the original bridge tests and
     the session-surface tests drive the same live module.
     """
+    pytest.importorskip("mcp")
+    pytest.importorskip("anyio")
     name = "clud_test_mcp_server"
     script = Path(__file__).resolve().parents[1] / "src" / "clud" / "mcp_server.py"
     # Exec lanes test sources without installing the project wheel. Resolve
