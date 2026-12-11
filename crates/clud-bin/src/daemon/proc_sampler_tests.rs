@@ -295,3 +295,44 @@ fn summary_counts_unique_originators() {
     assert_eq!(snapshot.summary.originator_count, 2);
     assert_eq!(snapshot.summary.total_rss_bytes, 30);
 }
+
+/// Count this process's open fds that point into `/proc`. `None` off Linux.
+fn open_procfs_fds() -> Option<usize> {
+    let fds = std::fs::read_dir("/proc/self/fd").ok()?;
+    Some(
+        fds.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.starts_with("/proc"))
+            .count(),
+    )
+}
+
+/// #3191: the daemon's sampler walks the whole process table every tick.
+/// Repeated walks must not grow the number of `/proc/<pid>/stat` handles this
+/// process holds; an unbounded sysinfo cache leaked one per host process.
+#[test]
+fn repeated_samples_keep_procfs_handles_bounded() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let mut sampler = ProcSampler::new(
+        tmp.path().to_path_buf(),
+        DEFAULT_SAMPLE_INTERVAL_MS,
+        Arc::new(crate::process_scan::EnvScanCache::new()),
+    );
+    let _ = sampler.sample(SampleCadence::Parked);
+    let Some(after_first) = open_procfs_fds() else {
+        return;
+    };
+    for _ in 0..20 {
+        let _ = sampler.sample(SampleCadence::Parked);
+    }
+    let after_many = open_procfs_fds().unwrap_or(0);
+    // Slack covers handles parallel tests hold briefly.
+    let ceiling = crate::cpu_banner::SYSINFO_OPEN_FILES_LIMIT + 36;
+    assert!(
+        after_many <= ceiling,
+        "{after_many} procfs handles open after 21 walks (ceiling {ceiling})"
+    );
+    assert!(
+        after_many <= after_first + 36,
+        "procfs handles grew from {after_first} to {after_many} across 20 walks"
+    );
+}

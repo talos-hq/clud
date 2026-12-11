@@ -177,11 +177,13 @@ const REBUILD_QUIET_WALKS_BEFORE_BACKOFF: u32 = 2;
 /// process. Its Linux default is half the fd limit, one per indexed process,
 /// so the sampler's periodic full-table walk pinned thousands of handles to
 /// other processes' procfs entries for the session's lifetime (#1981).
-const SYSINFO_OPEN_FILES_LIMIT: usize = 64;
+pub(crate) const SYSINFO_OPEN_FILES_LIMIT: usize = 64;
 
 /// Apply [`SYSINFO_OPEN_FILES_LIMIT`] once, before the first refresh. A no-op
-/// off Linux.
-fn bound_sysinfo_open_files() {
+/// off Linux. Every long-lived `sysinfo::System` in this process must call
+/// it before its first refresh; the daemon's proc sampler skipped it and
+/// pinned one `/proc/<pid>/stat` handle per host process (#3191).
+pub(crate) fn bound_sysinfo_open_files() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         sysinfo::set_open_files_limit(SYSINFO_OPEN_FILES_LIMIT);

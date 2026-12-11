@@ -659,10 +659,6 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-)]
 fn run_dashboard_loop(
     server: Server,
     port: u16,
@@ -682,11 +678,132 @@ fn run_dashboard_loop(
     let gh_broker = Arc::new(crate::gh_broker::service::GhBroker::for_state_dir(
         &state_dir,
     ));
+    let ctx = Arc::new(DashboardCtx {
+        port,
+        access,
+        api_token,
+        state_dir,
+        gc_tx,
+        ipc_port,
+        started_at_unix,
+        live_sessions_provider,
+        stores,
+        activity: activity.clone(),
+        api_lifecycle,
+        gh_broker,
+    });
     for request in server.incoming_requests() {
-        let _connection_guard = activity.as_ref().map(DaemonActivity::start_connection);
-        let _activity_guard = test_activity
+        let connection_guard = activity.as_ref().map(DaemonActivity::start_connection);
+        let activity_guard = test_activity
             .as_ref()
             .map(TestRuntimeActivity::start_request);
+        // #3191: health is answered on the accept thread, so no handler,
+        // however stuck, can make the daemon look dead.
+        if request.method() == &Method::Get && request.url().split('?').next() == Some("/v1/health")
+        {
+            ctx.serve(request);
+            continue;
+        }
+        let Some(slot) = HandlerSlot::try_acquire() else {
+            respond_json(
+                request,
+                503,
+                br#"{"code":"busy","message":"too many requests in flight"}"#,
+            );
+            continue;
+        };
+        let worker_ctx = Arc::clone(&ctx);
+        let spawned = thread::Builder::new()
+            .name("clud-http-handler".to_string())
+            .stack_size(DASHBOARD_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let _slot = slot;
+                let _connection_guard = connection_guard;
+                let _activity_guard = activity_guard;
+                worker_ctx.serve(request);
+            });
+        if let Err(err) = spawned {
+            // The request moved into the failed closure and is dropped,
+            // which closes its socket instead of leaving it in CLOSE-WAIT.
+            eprintln!("[clud] note: dashboard handler thread spawn failed: {err}");
+        }
+    }
+}
+
+/// Most dashboard/API requests handled at once (#3191). The loop used to
+/// serve every request on one thread, so one handler blocked on a client that
+/// sent headers and then stalled its body wedged the whole API; every later
+/// connection was accepted and then sat in CLOSE-WAIT. Each request now runs
+/// on its own thread and a stuck one holds only its slot. Past the cap the
+/// loop answers 503 at once instead of queueing.
+const MAX_IN_FLIGHT_HANDLERS: usize = 64;
+
+fn handler_count() -> &'static Mutex<usize> {
+    static COUNT: std::sync::OnceLock<Mutex<usize>> = std::sync::OnceLock::new();
+    COUNT.get_or_init(|| Mutex::new(0))
+}
+
+struct HandlerSlot;
+
+impl HandlerSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut count = handler_count()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *count >= MAX_IN_FLIGHT_HANDLERS {
+            return None;
+        }
+        *count += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for HandlerSlot {
+    fn drop(&mut self) {
+        let mut count = handler_count()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+    }
+}
+
+/// Everything one dashboard/API request needs, shared by handler threads.
+struct DashboardCtx {
+    port: u16,
+    access: DashboardAccess,
+    api_token: String,
+    state_dir: PathBuf,
+    gc_tx: Option<mpsc::Sender<RegistryMsg>>,
+    ipc_port: u16,
+    started_at_unix: i64,
+    live_sessions_provider: LiveSessionsProvider,
+    stores: DashboardTelemetryStores,
+    activity: Option<DaemonActivity>,
+    api_lifecycle: Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
+    gh_broker: Arc<crate::gh_broker::service::GhBroker>,
+}
+
+impl DashboardCtx {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
+    )]
+    fn serve(&self, request: Request) {
+        let Self {
+            port,
+            access,
+            api_token,
+            state_dir,
+            gc_tx,
+            ipc_port,
+            started_at_unix,
+            live_sessions_provider,
+            stores,
+            activity,
+            api_lifecycle,
+            gh_broker,
+        } = self;
+        let (port, ipc_port, started_at_unix) = (*port, *ipc_port, *started_at_unix);
         let method = request.method().clone();
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
@@ -694,7 +811,7 @@ fn run_dashboard_loop(
         if path.starts_with("/v1/") {
             let authorized = access.allows_host(host.as_deref(), port)
                 && crate::dashboard_auth::allows_bearer(
-                    &api_token,
+                    api_token,
                     request_header(&request, "Authorization").as_deref(),
                 );
             if !authorized {
@@ -703,7 +820,7 @@ fn run_dashboard_loop(
                     401,
                     br#"{"code":"unauthorized","message":"bearer authentication required"}"#,
                 );
-                continue;
+                return;
             }
             match (method.clone(), path.as_str()) {
                 (Method::Get, "/v1/health") => {
@@ -716,30 +833,30 @@ fn run_dashboard_loop(
                 ),
                 _ => {
                     let Some(request) = super::board::handle(request, &method, &path, &url) else {
-                        continue;
+                        return;
                     };
                     let Some(request) = super::souls_http::handle(request, &method, &path, &url)
                     else {
-                        continue;
+                        return;
                     };
                     let Some(request) = super::api_session_inject::handle_http(
                         request,
                         &method,
                         &path,
-                        &api_lifecycle,
+                        api_lifecycle,
                     ) else {
-                        continue;
+                        return;
                     };
                     super::api_session_http::handle(
                         request,
                         method,
                         &path,
                         state_dir.clone(),
-                        &api_lifecycle,
+                        api_lifecycle,
                     )
                 }
             }
-            continue;
+            return;
         }
         let cookie = request_header(&request, "Cookie");
         let query_token = query_parameter(&url, "token");
@@ -751,25 +868,25 @@ fn run_dashboard_loop(
                 403,
                 json_error_bytes("dashboard capability required").as_slice(),
             );
-            continue;
+            return;
         }
         if query_token.as_deref() == Some(access.token()) {
-            respond_capability_bootstrap(request, &access, &path);
-            continue;
+            respond_capability_bootstrap(request, access, &path);
+            return;
         }
         // Telemetry detail route — `/telemetry/by-pid/<u32>`. Matched
         // first so the catch-all SPA fallback below never claims it.
         if method == Method::Get {
             if let Some(rest) = path.strip_prefix("/telemetry/by-pid/") {
                 handle_telemetry_detail(request, rest, &stores.telemetry);
-                continue;
+                return;
             }
         }
         match (method, path.as_str()) {
             (Method::Get, "/state.json") => {
                 handle_state(
                     request,
-                    &state_dir,
+                    state_dir,
                     gc_tx.as_ref(),
                     ipc_port,
                     started_at_unix,
@@ -788,7 +905,7 @@ fn run_dashboard_loop(
                 handle_purge(request, gc_tx.as_ref());
             }
             (Method::Post, "/proc/reap") => {
-                http_proc_reap::handle_reap(request, &state_dir);
+                http_proc_reap::handle_reap(request, state_dir);
             }
             (Method::Post, "/telemetry/log") => {
                 handle_telemetry_log(request, &stores.telemetry);
@@ -798,11 +915,11 @@ fn run_dashboard_loop(
             }
             (Method::Post, crate::gh_broker::READ_PATH) => {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
-                spawn_gh_route(request, Arc::clone(&gh_broker), guard, GhRoute::Read);
+                spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Read);
             }
             (Method::Post, crate::gh_broker::WATCH_PATH) => {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
-                spawn_gh_route(request, Arc::clone(&gh_broker), guard, GhRoute::Watch);
+                spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Watch);
             }
             (Method::Get, crate::gh_broker::LEDGER_PATH) => {
                 let (status, bytes) = gh_broker.handle_ledger();

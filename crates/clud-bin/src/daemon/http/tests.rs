@@ -1959,3 +1959,64 @@ fn dashboard_state_serializes_board_repos_and_deserializes_legacy_json() {
     assert_eq!(idle_row.active_count, 0);
     assert_eq!(idle_row.idle_count, 1);
 }
+
+/// #3191: one client that sent headers and then stalled its body (and one
+/// that disconnected mid-request) used to wedge the single-threaded
+/// dispatcher forever, so every later request queued in CLOSE-WAIT. Both
+/// health and a board read must still answer.
+#[test]
+fn a_stalled_client_does_not_block_a_later_health_request() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let port = spawn_dashboard_with_activity(
+        dir.path().to_path_buf(),
+        None,
+        9999,
+        100,
+        empty_live_provider(),
+        TelemetryStore::new(),
+        ToolTelemetryStore::new(),
+        "stall-capability".to_string(),
+        "stall-token".to_string(),
+        None,
+        None,
+    )
+    .expect("dashboard spawned");
+    // Headers promise a body that never arrives; the socket stays open.
+    // Over 1 KiB so tiny_http hands it to the dispatcher unbuffered.
+    let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stalled
+        .write_all(
+            format!(
+                "POST /v1/board/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer stall-token\r\nContent-Length: 8192\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    // Wait until the dispatcher is reading the stalled body.
+    thread::sleep(Duration::from_millis(300));
+    // A second client hangs up halfway through its headers.
+    {
+        let mut gone = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        gone.write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127")
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let mut health = None;
+    while started.elapsed() < Duration::from_secs(15) {
+        if let Ok(body) = fetch_api_path(port, "/v1/health", Some("Bearer stall-token")) {
+            health = Some(body);
+            break;
+        }
+    }
+    let body = health.expect("/v1/health never answered behind a stalled client");
+    let health: serde_json::Value = serde_json::from_str(&body).expect("health JSON");
+    assert_eq!(health["status"], "ok");
+    let repos: serde_json::Value = serde_json::from_str(
+        &fetch_api_path(port, "/v1/board/repos", Some("Bearer stall-token"))
+            .expect("/v1/board/repos never answered behind a stalled client"),
+    )
+    .expect("repos JSON");
+    assert!(repos["repos"].is_array(), "{repos}");
+    drop(stalled);
+}
