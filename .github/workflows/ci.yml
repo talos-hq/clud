@@ -510,6 +510,10 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
+      # Keep multi-target Clippy/Dylint check trees off the shared 48 GiB Dell
+      # tmpfs workspace (/tmp sits on the 109+ GiB overlay and is emptied on
+      # job-completed).
+      CARGO_TARGET_DIR: /tmp/clud-lint-target
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
     steps:
@@ -614,7 +618,7 @@ jobs:
       - name: Test dylint crates
         env:
           RUSTUP_TOOLCHAIN: nightly-2026-08-15
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/dylint-tests
+          CARGO_TARGET_DIR: /tmp/clud-lint-target/dylint-tests
         run: |
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
           : "${DYLINT_DRIVER_PATH:?}"

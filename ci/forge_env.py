@@ -424,14 +424,30 @@ def _replace_dylint_tree(source: Path | None, dest: Path) -> None:
             _discard_tree(previous)
 
 
-def attach_dylint(runner_temp: Path, workspace: Path, *, reuse: bool = False) -> bool:
-    """Attach ``workspace/target/dylint/{libraries,target}`` to the node slot."""
+def _dylint_target_root(workspace: Path, env: Mapping[str, str] | None = None) -> Path:
+    configured = (env or os.environ).get("CARGO_TARGET_DIR", "").strip()
+    if configured:
+        target_dir = Path(configured)
+        if not target_dir.is_absolute():
+            target_dir = workspace / target_dir
+        return target_dir / "dylint"
+    return workspace / "target" / "dylint"
+
+
+def attach_dylint(
+    runner_temp: Path,
+    workspace: Path,
+    *,
+    reuse: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Attach ``<target>/dylint/{libraries,target}`` to the node slot."""
     try:
         state = runner_temp / STATE_FILE
         if not state.is_file():
             return False
         slot = Path(state.read_text(encoding="utf-8").strip())
-        restored_root = workspace / "target" / "dylint"
+        restored_root = _dylint_target_root(workspace, env)
         if not reuse:
             both_populated = all(
                 _dir_is_populated(restored_root / tree) for tree in DYLINT_TREES
@@ -456,13 +472,19 @@ def attach_dylint(runner_temp: Path, workspace: Path, *, reuse: bool = False) ->
         return False
 
 
-def _reuse_dylint(slot: Path, runner_temp: Path, workspace: Path) -> bool:
+def _reuse_dylint(
+    slot: Path,
+    runner_temp: Path,
+    workspace: Path,
+    env: Mapping[str, str],
+) -> bool:
     warm = _dylint_cache_hit(slot)
     (slot / WARM).unlink(missing_ok=True)
-    if warm and attach_dylint(runner_temp, workspace, reuse=True):
+    if warm and attach_dylint(runner_temp, workspace, reuse=True, env=env):
         return True
+    restored_root = _dylint_target_root(workspace, env)
     for tree in DYLINT_TREES:
-        path = workspace / "target" / "dylint" / tree
+        path = restored_root / tree
         if path.is_symlink():
             path.unlink()
     return False
@@ -535,7 +557,7 @@ def _acquire_node_slot(
     runner_temp.mkdir(parents=True, exist_ok=True)
     (runner_temp / DYLINT_ATTACHED).unlink(missing_ok=True)
     (runner_temp / STATE_FILE).write_text(str(slot), encoding="utf-8")
-    warm = _reuse_dylint(slot, runner_temp, workspace)
+    warm = _reuse_dylint(slot, runner_temp, workspace, env)
     return SlotAcquisition(slot=slot, reason=reason, warm=warm)
 
 

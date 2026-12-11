@@ -877,7 +877,10 @@ def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
         "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
         "&& inputs.compile }}" in build
     )
-    assert "cook-all-targets: ${{ inputs.bundle }}" in build
+    assert (
+        "cook-all-targets: ${{ inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' }}"
+        in build
+    )
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
     )

@@ -309,3 +309,28 @@ def test_probe_relocates_full_node_cache_mounts_to_runner_tool_cache(
     assert Path(exported["ZCCACHE_CACHE_DIR"]).is_relative_to(Path(exported["SOLDR_CACHE_DIR"]))
     assert Path(exported["SETUP_SOLDR_SHARED_COOK_STORE"]).is_relative_to(tool_cache.resolve())
     assert exported["ZCCACHE_CACHE_SIZE_BYTES"] == str(forge_env.FORGE_ZCCACHE_MAX_BYTES)
+
+
+def test_attach_dylint_respects_cargo_target_dir(tmp_path: Path) -> None:
+    zccache_mount = tmp_path / "forge-zccache"
+    zccache_mount.mkdir()
+    runner_temp = tmp_path / "temp"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    custom_target = tmp_path / "overlay-target"
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_TARGET_DIR": str(custom_target),
+        "GITHUB_EVENT_NAME": "push",
+    }
+    contract = forge_env.probe(env, "lint", runner_temp, workspace)
+    assert contract.cache_mode == "node"
+    assert forge_env.attach_dylint(runner_temp, workspace, env=env) is True
+    assert (custom_target / "dylint" / "libraries").is_symlink()
+    assert (custom_target / "dylint" / "target").is_symlink()
+    assert not (workspace / "target" / "dylint").exists()
