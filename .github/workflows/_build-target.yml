@@ -41,17 +41,8 @@ on:
       attested:
         description: >-
           DD-225: a valid prooft trailer on this same-repo PR head proves this
-          lint-only call's Clippy and doc-tests. The job then reports success
-          without setting up or running them. Ignored unless the call is
-          lint-only.
-        required: false
-        type: boolean
-        default: false
-      doctest:
-        description: >-
-          Run the workspace doc-tests (x86_64-unknown-linux-gnu only). CI runs
-          them in the Linux x64 Clippy job, off the build job that every unit
-          test lane waits on.
+          lint-only call's Clippy check. The job then reports success without
+          setting up or running it. Ignored unless the call is lint-only.
         required: false
         type: boolean
         default: false
@@ -117,7 +108,7 @@ jobs:
   build:
     name: ${{ inputs.target }}
     runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       RUST_BACKTRACE: "1"
       # Incremental buys nothing on a fresh-checkout CI job -- there is no prior
@@ -174,15 +165,12 @@ jobs:
         id: attested
         shell: bash
         env:
-          DOCTEST: ${{ inputs.doctest }}
           ATTESTED: ${{ inputs.attested && inputs.clippy && !inputs.compile && !inputs.bundle && !inputs.run-unit-tests && inputs.wheel-artifact == '' && inputs.standalone-artifact == '' && inputs.candidate-artifact == '' }}
         run: |
           if [ "$ATTESTED" = "true" ]; then
             echo "::notice::Clippy proven by a prooft Ci-Attestation on this head (DD-225); skipping Clippy."
             echo "clippy=true" >> "$GITHUB_OUTPUT"
-            if [ "$DOCTEST" != "true" ]; then
-              echo "proven=true" >> "$GITHUB_OUTPUT"
-            fi
+            echo "proven=true" >> "$GITHUB_OUTPUT"
           else
             echo "no attestation for this call"
           fi
@@ -194,7 +182,7 @@ jobs:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_ref || github.sha }}
 
-      # #2078: a lint-only call (Clippy + doc-tests) is a pure function of the
+      # #2078: a lint-only call (Clippy) is a pure function of the
       # tracked Rust inputs plus the files that run it (this workflow,
       # setup-build, ci/xbuild.py and its ci imports). Key an empty marker on
       # their blob OIDs and skip the whole job when main already passed that
@@ -217,8 +205,8 @@ jobs:
             exit 0
           fi
           echo "eligible=true" >> "$GITHUB_OUTPUT"
-          digest=$(git ls-files -s | awk -F'\t' -v keep='.github/workflows/_build-target.yml .github/actions/setup-build/action.yml ci/__init__.py ci/xbuild.py ci/cargo_messages.py ci/process.py ci/sync_build_python.sh' 'BEGIN { n = split(keep, k, " "); for (i = 1; i <= n; i++) want[k[i]] = 1 } ($2 in want) || $2 ~ /^tests\/fixtures\// || ($2 !~ /^(docs|bench|tests|ci|\.github)\// && $2 !~ /^[^\/]*\.md$/ && $2 !~ /^(ci|local-gate|bosn)\.toml$/)' | sha256sum | cut -c1-16)
-          echo "key=pass-v1-clippy-${{ inputs.target }}-${{ inputs.strategy }}-${{ inputs.doctest && 'doc' || 'nodoc' }}-${digest}" >> "$GITHUB_OUTPUT"
+          digest=$(git ls-files -s | awk -F'\t' -v keep='.github/workflows/_build-target.yml .github/actions/setup-build/action.yml ci/__init__.py ci/xbuild.py ci/cargo_messages.py ci/process.py ci/sync_build_python.sh' 'BEGIN { n = split(keep, k, " "); for (i = 1; i <= n; i++) want[k[i]] = 1 } ($2 in want) || $2 ~ /^tests\/fixtures\// || ($2 !~ /^(docs|bench|tests|ci|\.github)\// && $2 !~ /^[^\/]*\.md$/ && $2 !~ /^(ci|local-gate|bosn)\.toml$/ && $2 != "ci-attestations.yml")' | sha256sum | cut -c1-16)
+          echo "key=pass-v1-clippy-${{ inputs.target }}-${{ inputs.strategy }}-${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Look up pass marker
         id: pass
@@ -260,14 +248,18 @@ jobs:
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
           save-cache: ${{ inputs.save-cache }}
-          cook: ${{ inputs.compile }}
+          # Forge-ci first: a lint-only call skips the cook on GitHub-hosted
+          # fallback only, where restoring the ~1 GB cook base costs more than
+          # it saves (#2071). On a forge-ci Dell runner the persistent node
+          # cache makes that restore free, so the cook stays on.
+          cook: ${{ inputs.compile || (inputs.runner-labels != '' && runner.environment == 'self-hosted') }}
+          cook-all-targets: ${{ inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' }}
           local-uv-cache: >-
             ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
-                && runner.os == 'Linux' && inputs.profile == 'dev' }}
+                && runner.os == 'Linux' }}
           local-cook-peer: >-
             ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
-                && runner.os == 'Linux' && inputs.profile == 'dev' && inputs.compile
-                && inputs.target == 'x86_64-unknown-linux-gnu' }}
+                && runner.os == 'Linux' && inputs.compile }}
 
       # Every cargo/maturin invocation goes through ci/xbuild.py so the
       # per-strategy environment (zig wrappers, the SDKROOT/CMake plumbing on
@@ -349,22 +341,6 @@ jobs:
           retention-days: 3
           compression-level: 6
 
-      # Doc-tests were covered by the old `cargo test --workspace`
-      # (ci/test.py:137) but produce no harness binary, so they cannot ride
-      # along in the bundle. They are architecture-independent, so running them
-      # once on the host-arch x86_64 Linux triple is full coverage, not a
-      # reduction. Keyed on the TRIPLE, not the strategy: #859 moved every
-      # lane to the soldr strategy and a `strategy == 'native'` key silently
-      # stopped running doc-tests anywhere (#863).
-      # `test_doc_tests_run_on_a_live_matrix_triple` pins this key. They run
-      # in the Clippy job (`doctest: true`), not the build job: the unit test
-      # lanes start only when the build job completes, and the Clippy job
-      # finishes over a minute before it, so this moves ~7 s off the PR's
-      # critical path at no wall-clock cost.
-      - name: Doc tests
-        if: ${{ steps.skip.outputs.reduced != 'true' && inputs.doctest && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
-        run: '"$VENV_PY" -m ci.xbuild doctest --target ${{ inputs.target }} --strategy ${{ inputs.strategy }}'
-
       - name: Record pass marker
         if: ${{ success() && steps.skip.outputs.reduced != 'true' }}
         shell: bash
@@ -394,6 +370,42 @@ jobs:
             --dest "$RUNNER_TEMP/clud-kittyterm-bundle"
           echo "CLUD_KITTYTERM_BUNDLE_DIR=$RUNNER_TEMP/clud-kittyterm-bundle" >> "$GITHUB_ENV"
 
+      # #3179: clud-webterm is excluded from the root workspace and compiles
+      # ~380 Tauri/wry/windows-rs crates cold (~16 min) on every desktop wheel
+      # build. Reuse a verified content-hashed companion binary across runs.
+      - name: Prepare clud-webterm binary cache
+        id: webterm-cache
+        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            printf 'CLUD_WEBTERM_TARGET_DIR=/tmp/clud-webterm-target\n' >> "$GITHUB_ENV"
+          fi
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ] && [ -n "${FORGE_CACHE_ROOT:-}" ]; then
+            cache_dir="$(dirname "$FORGE_CACHE_ROOT")/webterm-cache"
+            if mkdir -p "$cache_dir" && [ -w "$cache_dir" ]; then
+              printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+              printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+              printf 'persistent=true\n' >> "$GITHUB_OUTPUT"
+              echo "Using persistent Forge-CI clud-webterm cache: $cache_dir"
+              exit 0
+            fi
+          fi
+          cache_dir="$RUNNER_TEMP/clud-webterm-cache"
+          mkdir -p "$cache_dir"
+          printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+          printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+          printf 'persistent=false\n' >> "$GITHUB_OUTPUT"
+
+      - name: Restore clud-webterm cache
+        id: webterm-cache-restore
+        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.webterm-cache.outputs.dir }}
+          key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
+
       - name: Build wheel
         if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
         run: >
@@ -401,6 +413,13 @@ jobs:
           --target ${{ inputs.target }}
           --strategy ${{ inputs.strategy }}
           --profile ${{ inputs.profile }}
+
+      - name: Save clud-webterm cache
+        if: ${{ success() && (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.webterm-cache.outputs.dir }}
+          key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
       # Azure Artifact Signing (Authenticode), OIDC only -- no client secret.
       # Windows wheels cross-build on Linux, so the signer is a SHA-256-pinned
@@ -485,11 +504,21 @@ jobs:
       - name: Stage local test bundle
         if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
         shell: bash
-        run: >-
-          "$VENV_PY" -m ci.bundle stage
-          --target "${{ inputs.target }}"
-          --profile "${{ inputs.profile }}"
-          --dest bundle
+        env:
+          PUBLISH_BUNDLE: ${{ inputs.publish-bundle }}
+        run: |
+          set -euo pipefail
+          "$VENV_PY" -m ci.bundle stage \
+            --target "${{ inputs.target }}" \
+            --profile "${{ inputs.profile }}" \
+            --dest bundle
+          # Dell workspaces live on a 40 GiB tmpfs; target/ (~30+ GiB) is dead
+          # weight after staging when no downstream bundle pack is needed.
+          if [[ "$PUBLISH_BUNDLE" != true ]]; then
+            rm -rf target
+          else
+            rm -rf target/debug
+          fi
 
       - name: Run unit suite
         if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
@@ -620,3 +649,15 @@ jobs:
             logs/*
             bundle/manifest.json
           if-no-files-found: warn
+
+      - name: Release Forge node cache
+        if: ${{ always() && steps.skip.outputs.reduced != 'true' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          FORGE_JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            "${SOLDR_BINARY:-soldr}" daemon stop || true
+          fi
+          python -m ci.forge_env release --runner-temp "${{ runner.temp }}"

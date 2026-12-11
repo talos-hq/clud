@@ -1,7 +1,7 @@
-"""Attest the hosted Clippy and Dylint lanes locally with prooft (DD-225).
+"""Attest the hosted Rust lint lane locally or via Dell remote-gate with prooft.
 
-    python -m ci.attest                 run every lane at once; stamp HEAD for each that passes
-    python -m ci.attest clippy          run only the named lanes
+    python -m ci.attest                 run the unified `rust` lane; stamp HEAD on pass
+    python -m ci.attest rust            run only the named lanes
     python -m ci.attest --serial        one lane at a time (lower peak load)
     python -m ci.attest --list          print the lanes and their commands
     python -m ci.attest --exec LANE     run one lane's commands in this process
@@ -13,12 +13,6 @@ Commit first: prooft refuses a dirty tree, and a lane that changes a tracked
 file or moves HEAD stamps nothing. Each passing lane amends HEAD's message
 with its `Ci-Attestation:` trailers (forge-ci/prooft, pinned in pyproject),
 so run this before the first push, or push with `--force-with-lease` after.
-
-Every lane runs the same commands as the hosted job or Dylint leg it stands
-in for (`tests/test_attest.py` pins them against the workflows). Lint-crate
-formatting and unit/UI tests run in a separate hosted-only `crates` leg;
-Dylint trailers prove workspace linting only. A lane that
-fails, or cannot run on this host, stamps nothing, and CI runs that job.
 
 Every lane declares `inputs` in ci-attestations.yml, so it has an input key.
 A pass is recorded under that key in one ledger shared by every worktree of
@@ -36,11 +30,11 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from running_process import RunningProcess
 
 from ci import process
-from ci.lint import RUSTFMT_ARGS
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "ci-attestations.yml"
@@ -64,10 +58,7 @@ HOST_ONLY_ENV = ("SOLDR_PORCELAIN",)
 # reads replayed output too, and reruns a rejected replay with verdicts off.
 LANE_ENV: tuple[tuple[str, str], ...] = ()
 _VERDICT_REPLAY = "inputs match a passing run"
-_DYLINT_ENV = (
-    ("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),
-    ("SOLDR_DYLINT_TOOLCHAIN", DYLINT_TOOLCHAIN),
-)
+_DYLINT_ENV = (("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),)
 
 
 # A Dylint pass that exits 0 proves nothing unless it loaded every library
@@ -199,13 +190,28 @@ def _dylint_cross_lane(target: str) -> tuple[Step, ...]:
     )
 
 
+LINT_CROSS_TARGETS: tuple[str, ...] = (
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+)
+
+
+def _rust_lane() -> tuple[Step, ...]:
+    """Unified `soldr lint` pass across all 3 OS families (`ci.yml:lint`, RUST-034)."""
+    target_args = tuple(arg for target in LINT_CROSS_TARGETS for arg in ("--target", target))
+    return (
+        Step(
+            ("soldr", "lint", "--check", "--cross-dylint", *target_args),
+            env=_DYLINT_ENV,
+            dylint_guard=True,
+        ),
+    )
+
+
 def lanes(python: str = sys.executable) -> dict[str, tuple[Step, ...]]:
     """Every lane in ci-attestations.yml, by name, in run order."""
-    out = {"clippy": _clippy_lane(python), "dylint": _dylint_host_lane()}
-    out["rustfmt"] = (Step(("soldr", "cargo", *RUSTFMT_ARGS)),)
-    for target in DYLINT_CROSS_TARGETS:
-        out[f"dylint-{target}"] = _dylint_cross_lane(target)
-    return out
+    del python
+    return {"rust": _rust_lane()}
 
 
 def _run_step(step: Step, env: dict[str, str]) -> tuple[int, list[str]]:
@@ -276,16 +282,15 @@ class LaneResult:
 
 
 LEDGER_DIR = "prooft-ledger"
-REMOTE_SOLDR_LANES = frozenset({"clippy", "dylint", "rustfmt"})
+REMOTE_SOLDR_LANES = frozenset({"rust"})
 _REMOTE_SOLDR_ENV = (
     ("SOLDR_REMOTE_BUILD", "1"),
     ("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),
-    ("SOLDR_DYLINT_TOOLCHAIN", DYLINT_TOOLCHAIN),
 )
 
 
 def _remote_soldr_env(base: Mapping[str, str]) -> dict[str, str]:
-    dropped = {*HOST_ONLY_ENV, "RUSTUP_TOOLCHAIN"}
+    dropped = {*HOST_ONLY_ENV}
     env = {key: value for key, value in base.items() if key not in dropped}
     env.update(_REMOTE_SOLDR_ENV)
     return env
@@ -294,20 +299,19 @@ def _remote_soldr_env(base: Mapping[str, str]) -> dict[str, str]:
 def run_remote_soldr_host_lint(
     todo: Sequence[str], log_dir: Path = LOG_DIR
 ) -> tuple[list[LaneResult], list[str]]:
-    """Run host rustfmt, Clippy and Dylint in one paired Forge CI soldr session.
+    """Run unified `soldr lint --check --cross-dylint` in one paired Forge CI soldr session.
 
     Returns `(completed, remaining)` where `completed` holds passing or failed
-    results for the covered host lanes and `remaining` holds lanes still to run
-    individually (such as cross Dylint lanes, or a lane whose Dylint evidence
-    guard rejected a hollow pass).
+    results for the covered rust lane and `remaining` holds lanes still to run
+    individually (or falling back locally if the Dylint guard rejects a hollow pass).
     """
     covered = [name for name in todo if name in REMOTE_SOLDR_LANES]
-    if not ({"clippy", "dylint"} & set(covered)):
+    if not covered:
         return [], list(todo)
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "remote-soldr.log"
     started = time.monotonic()
-    argv = ["soldr", "lint", "rust", "--host-only", "--check"]
+    argv = ["soldr", "lint", "--check", "--cross-dylint"]
     print(
         f"attest: paired soldr remote lint for {', '.join(covered)}: {' '.join(argv)}",
         flush=True,
@@ -331,14 +335,14 @@ def run_remote_soldr_host_lint(
     remaining = [name for name in todo if name not in REMOTE_SOLDR_LANES]
     completed: list[LaneResult] = []
     for name in covered:
-        if name == "dylint":
+        if name == "rust":
             # Remote Forge CI sessions emit `Forge CI lint attestation:`; local
             # fallbacks must pass the Dylint library-load guard.
             remote_attested = any("Forge CI lint attestation:" in line for line in lines)
             problem = None if remote_attested else dylint_pass_problem(lines, dylint_libraries())
             if problem:
                 print(
-                    f"attest: remote-soldr dylint rejected ({problem}); falling back to lane",
+                    f"attest: remote-soldr rust rejected ({problem}); falling back to lane",
                     flush=True,
                 )
                 remaining.append(name)
@@ -410,6 +414,35 @@ def run_lanes(
         return list(pool.map(run, names))
 
 
+def _partition_lanes(
+    names: Sequence[str],
+    policy: Any,
+    valid_gates: set[str],
+    keys: Mapping[str, str],
+    ledger: Any,
+    now: float,
+) -> tuple[list[LaneResult], list[str]]:
+    from prooft.verify import fresh
+
+    reused: list[LaneResult] = []
+    todo: list[str] = []
+    for name in names:
+        lane_gates = policy.lane_gates(name)
+        if lane_gates and all(gate.path in valid_gates for gate in lane_gates):
+            print(f"attest: lane {name} already attested on HEAD", flush=True)
+            continue
+        key = keys.get(name, "")
+        proof = ledger.lookup(name, key) if key else None
+        if proof and fresh(proof.at, now, policy.max_age_seconds(name)):
+            print(
+                f"attest: lane {name} skipped: key {key[:12]} passed ({proof.source})", flush=True
+            )
+            reused.append(LaneResult(name, 0, 0, reused=True))
+        else:
+            todo.append(name)
+    return reused, todo
+
+
 def attest(
     names: Sequence[str],
     *,
@@ -434,7 +467,6 @@ def attest(
     """
     import prooft
     from prooft.ledger import DirLedger
-    from prooft.verify import fresh
 
     repo = prooft.open(root)
     if not repo.git.is_clean():
@@ -442,21 +474,10 @@ def attest(
         return 2
     before = repo.commit().sha
     policy = repo.policy()
+    valid_gates = set(repo.verify(policy=policy).valid)
     keys = repo.keys(policy, before)
     ledger = DirLedger(ledger_dir(root) if ledger_root is None else ledger_root)
-    now = time.time()
-    reused: list[LaneResult] = []
-    todo: list[str] = []
-    for name in names:
-        key = keys.get(name, "")
-        proof = ledger.lookup(name, key) if key else None
-        if proof and fresh(proof.at, now, policy.max_age_seconds(name)):
-            print(
-                f"attest: lane {name} skipped: key {key[:12]} passed ({proof.source})", flush=True
-            )
-            reused.append(LaneResult(name, 0, 0, reused=True))
-        else:
-            todo.append(name)
+    reused, todo = _partition_lanes(names, policy, valid_gates, keys, ledger, time.time())
     todo_results = _run_todo_lanes(
         todo, parallel=parallel, run=run, remote_soldr=remote_soldr, root=root
     )

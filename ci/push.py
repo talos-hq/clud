@@ -45,8 +45,9 @@ from ci import process
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_SLUG = "talos-hq/clud"
-HOST_LANES = ("clippy", "dylint", "rustfmt")
-CROSS_LANES = ("dylint-x86_64-pc-windows-msvc", "dylint-aarch64-apple-darwin")
+PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+HOST_LANES = ("rust",)
+CROSS_LANES: tuple[str, ...] = ()
 PROTECTED = ("main", "master")
 EX_TEMPFAIL = 75
 
@@ -93,6 +94,9 @@ def find_remote_gate(repo_root: Path, env: Mapping[str, str]) -> Path | None:
         candidates.append(Path(gh_runner_root) / "scripts" / "remote-gate.py")
     candidates.append(repo_root.parent / "gh-runner" / "scripts" / "remote-gate.py")
     candidates.append(repo_root.parent / "forge-ci" / "gh-runner" / "scripts" / "remote-gate.py")
+    candidates.append(
+        repo_root.parent.parent / "forge-ci" / "gh-runner" / "scripts" / "remote-gate.py"
+    )
     for candidate in candidates:
         if candidate.is_file():
             return candidate

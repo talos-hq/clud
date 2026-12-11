@@ -60,15 +60,47 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
     # dispatch for provenance and mode resolution, which selects full.
     mapping = "EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}"
     assert text.count(mapping) == 2
-    routing = text.split("linux_x64_runner_labels: >-", 1)[1].split("attested_rustfmt:", 1)[0]
-    assert "!inputs.candidate_sha" in routing
+    routing = text.split("linux_x64_runner_labels: >-", 1)[1].split("reuse:", 1)[0]
+    # #3178: trusted releases route onto Forge-CI Dell runners with caching;
+    # attestation/reuse bypasses remain forbidden via !inputs.candidate_sha below.
+    assert "!inputs.candidate_sha" not in routing
+    assert "!github.event.repository.fork" in routing
     assert "github.event_name == 'workflow_dispatch'" not in text.split("\njobs:", 1)[1]
+
+
+def test_trusted_releases_route_onto_forge_ci_with_caching() -> None:
+    """#3178: trusted Auto Release builds run on Forge-CI Dell runners with save-cache=true."""
+    text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
+    matrix = text.split("  release-matrix:\n", 1)[1].split("\n  build:\n", 1)[0]
+    assert "linux_x64_runner_labels:" in matrix
+    assert "vars.CLUD_LINUX_X64_BUILD_RUNNER != ''" in matrix
+    assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in matrix
+    assert "!github.event.repository.fork" in matrix
+    assert '["self-hosted","clud-linux-x64"]' in matrix
+
+    build = text.split("  build:\n", 1)[1].split("\n  wheel-smoke:\n", 1)[0]
+    musl = text.split("  build-static-musl:\n", 1)[1].split("\n  verify-static-musl-arm64:\n", 1)[
+        0
+    ]
+    expected_runner = "runner-labels: ${{ needs.release-matrix.outputs.linux_x64_runner_labels }}"
+    expected_save = (
+        "save-cache: ${{ needs.release-matrix.outputs.linux_x64_runner_labels != '' "
+        "&& 'true' || 'auto' }}"
+    )
+    for label, block in (("build", build), ("build-static-musl", musl)):
+        assert expected_runner in block, label
+        assert expected_save in block, label
 
 
 def test_a_release_run_consults_no_attestation_or_reuse() -> None:
     # #2202: release ignores attestations, always. Every step that can waive
-    # a job keys on a PR or a main push, which a tag-push call never is.
+    # a job keys on a PR or a main push and guards on `!inputs.candidate_sha`,
+    # which a release tag-push call never satisfies.
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    verify = text.split("- name: Verify lint attestations\n", 1)[1].split("\n      - ", 1)[0]
+    assert "!inputs.candidate_sha" in verify
+    assert "github.event_name == 'merge_group'" in verify
+    assert "github.event_name == 'pull_request'" in verify
     for step in (
         "Default-branch reuse (enforce)",
         "Select jobs to skip on a verified reuse",
