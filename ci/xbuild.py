@@ -230,6 +230,41 @@ def _write_terminated(stream: TextIO, text: str) -> None:
 
 def cmd_clippy(args: argparse.Namespace) -> int:
     env = build_env(args.target, args.strategy)
+    if args.strategy == "soldr":
+        lint_env = {
+            **env,
+            "CLUD_LINT_STATIC_DONE": "1",
+            "SOLDR_DYLINT_CONFIGURED_TOOLCHAIN": "nightly-2026-08-15",
+            "SOLDR_DYLINT_CONFIGURED_RUSTC_RELEASE": "1.99.0-nightly",
+            "SOLDR_DYLINT_CONFIGURED_RUSTC_COMMIT_HASH": (
+                "d453bdd8f092d099bc336f0bda4163f809ad18e0"
+            ),
+            "SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS": "1",
+        }
+        # `build_env()` sets `CARGO_BUILD_TARGET` for cross-compile verbs, but
+        # `soldr lint` itself passes `--host-only` / `--target <triple>` to
+        # Clippy while compiling Dylint libraries for the host. Inheriting
+        # `CARGO_BUILD_TARGET` makes Cargo emit Dylint `.so` libraries under
+        # `target/.../<target>/release/` instead of `target/.../release/` where
+        # `cargo-dylint` looks for them.
+        lint_env.pop("CARGO_BUILD_TARGET", None)
+        # For cross targets, global rustflags (`CARGO_ENCODED_RUSTFLAGS` /
+        # `RUSTFLAGS`, e.g. Windows `-Clinker-flavor=lld-link` and
+        # `-Clink-arg=advapi32.lib`) and Apple's release split-debuginfo setting
+        # would leak into host Dylint library builds that run without `--target`.
+        # `soldr lint` prepares each cross target's own environment for `--target`.
+        if args.target != "x86_64-unknown-linux-gnu":
+            lint_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+            lint_env.pop("RUSTFLAGS", None)
+            lint_env.pop("CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO", None)
+        lint_env.pop("SOLDR_DYLINT_TOOLCHAIN", None)
+        lint_env.pop("SOLDR_PORCELAIN", None)
+        target_args = (
+            ["--host-only"]
+            if args.target == "x86_64-unknown-linux-gnu"
+            else ["--target", args.target]
+        )
+        return run(["soldr", "lint", "rust", "--check", *target_args], lint_env)
     base = cargo_argv(["clippy", "--workspace", "--all-targets"], args.target, args.strategy)
     return run([*base, "--", "-D", "warnings"], env)
 
