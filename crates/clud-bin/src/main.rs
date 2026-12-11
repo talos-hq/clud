@@ -1362,6 +1362,7 @@ fn resolve_launch_target<'a>(
         .or_else(|| auto_selected_harness.map(backend::HarnessSelection::for_backend));
     let targets_antigravity = cli_harness == Some(backend::HarnessSelection::Antigravity)
         || (cli_harness.is_none()
+            && cli_provider.is_none()
             && global_launch_preferences.harness == Some(backend::HarnessSelection::Antigravity));
     let model_inferred_provider = if targets_antigravity {
         None
@@ -2377,10 +2378,8 @@ fn configure_launch_setup(args: &args::Args, launch: LaunchResolution, backend: 
         let explicit_provider = args
             .explicit_model_provider()
             .map(|_| launch_target.model_provider);
-        let explicit_harness = args.harness.or_else(|| {
-            args.antigravity
-                .then_some(backend::HarnessSelection::Antigravity)
-        });
+        let explicit_harness =
+            launch_setup::harness_to_persist_for_global_selection(args, launch.global.harness);
         if let Err(error) = clud_settings::save_global_launch_preferences(
             explicit_provider,
             explicit_harness,

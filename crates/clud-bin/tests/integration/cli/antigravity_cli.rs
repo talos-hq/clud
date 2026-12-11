@@ -506,3 +506,54 @@ fn saved_antigravity_default_harness_allows_daemon_session_commands() {
         "clud top --once --json must succeed when global harness is antigravity:\n{out}"
     );
 }
+
+#[test]
+fn saved_antigravity_default_harness_allows_explicit_cli_providers() {
+    let fx = fixture(true);
+    let clud_dir = fx.home.join(".clud");
+    fs::create_dir_all(&clud_dir).unwrap();
+    fs::write(
+        clud_dir.join("settings.json"),
+        r#"{"backend":{"default":"claude"},"harness":{"default":"antigravity"}}"#,
+    )
+    .unwrap();
+
+    let (dry_exit, dry_out) = run(&fx, &["--dry-run"], None);
+    assert_eq!(dry_exit, 0, "bare dry-run failed:\n{dry_out}");
+    let dry_json: Value = serde_json::from_str(&dry_out).expect("bare dry-run JSON");
+    assert_eq!(dry_json["effective_harness"], "agy", "{dry_json}");
+
+    let (claude_exit, claude_out) = run(&fx, &["--claude", "--dry-run"], None);
+    assert_eq!(
+        claude_exit, 0,
+        "clud --claude --dry-run must succeed when saved harness is antigravity:\n{claude_out}"
+    );
+    let claude_json: Value = serde_json::from_str(&claude_out).expect("claude dry-run JSON");
+    assert_eq!(claude_json["effective_harness"], "claude", "{claude_json}");
+    assert_eq!(claude_json["model_provider"], "claude", "{claude_json}");
+
+    let (codex_exit, codex_out) = run(&fx, &["--codex", "--dry-run"], None);
+    assert_eq!(
+        codex_exit, 0,
+        "clud --codex --dry-run must succeed when saved harness is antigravity:\n{codex_out}"
+    );
+    let codex_json: Value = serde_json::from_str(&codex_out).expect("codex dry-run JSON");
+    assert_eq!(codex_json["effective_harness"], "codex", "{codex_json}");
+    assert_eq!(codex_json["model_provider"], "codex", "{codex_json}");
+
+    // Explicit CLI contradiction still fails loudly.
+    let (bad_exit, bad_out) = run(
+        &fx,
+        &["--claude", "--harness", "antigravity", "--dry-run"],
+        None,
+    );
+    assert_ne!(
+        bad_exit, 0,
+        "explicit --claude --harness antigravity must fail:\n{bad_out}"
+    );
+    assert!(
+        bad_out.contains("unavailable with --antigravity")
+            || bad_out.contains("Antigravity uses its own Google sign-in"),
+        "{bad_out}"
+    );
+}
