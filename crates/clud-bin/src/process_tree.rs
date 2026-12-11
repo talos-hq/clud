@@ -156,6 +156,25 @@ impl TopologySnapshot {
         parents
     }
 
+    /// Snapshot metadata for every observed process: `(pid, image_name, start_time)`.
+    ///
+    /// Skips Linux kernel task rows (`thread_kind().is_some()`) so callers see
+    /// one row per process, matching `crate::process_scan`.
+    pub fn process_summaries(&self) -> Vec<(u32, String, u64)> {
+        self.system
+            .processes()
+            .iter()
+            .filter(|(_, process)| process.thread_kind().is_none())
+            .map(|(pid, process)| {
+                (
+                    pid.as_u32(),
+                    process.name().to_string_lossy().into_owned(),
+                    process.start_time(),
+                )
+            })
+            .collect()
+    }
+
     /// [`kill_tree_filtered`] against this snapshot rather than a fresh walk.
     ///
     /// Selection and termination therefore share one view of the process

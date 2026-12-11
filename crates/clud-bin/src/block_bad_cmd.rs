@@ -2726,6 +2726,10 @@ fn script_level_reason(
     if let Some(reason) = strace_attach_reason(script, command_text, evaluation) {
         return Some(reason);
     }
+    // #3188: an agent must not kill its own ancestor chain or hosting terminal.
+    if let Some(reason) = self_kill_reason(script, command_text, evaluation) {
+        return Some(reason);
+    }
     // #1979: one GitHub mutation per command, never with a watch.
     mutation_chain_reason(script, command_text, evaluation)
 }
@@ -4534,6 +4538,15 @@ use block_bad_cmd_strace_attach::strace_attach_reason;
 #[cfg(test)]
 #[path = "block_bad_cmd_strace_attach_tests.rs"]
 mod block_bad_cmd_strace_attach_tests;
+
+#[path = "block_bad_cmd_self_kill.rs"]
+mod block_bad_cmd_self_kill;
+use block_bad_cmd_self_kill::self_kill_reason;
+pub(crate) use block_bad_cmd_self_kill::REMOTE_CLIENT_PID_ENV;
+
+#[cfg(test)]
+#[path = "block_bad_cmd_self_kill_tests.rs"]
+mod block_bad_cmd_self_kill_tests;
 
 #[path = "block_bad_cmd_mutation_chain.rs"]
 mod block_bad_cmd_mutation_chain;

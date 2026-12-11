@@ -398,6 +398,10 @@ impl Terminal {
         self.command = argv[0].clone();
         let clud_dir = running_clud_dir(&mut self.clud_bin);
         let mut environment = shell_environment(self.environment.clone(), clud_dir.as_deref());
+        environment.push((
+            crate::block_bad_cmd::REMOTE_CLIENT_PID_ENV.into(),
+            std::process::id().to_string(),
+        ));
         let listener = if self.leader_enabled {
             let listener = LeaderListener::bind()
                 .map_err(|e| format!("cannot prepare the remote shell leader: {e}"))?;
