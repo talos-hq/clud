@@ -178,7 +178,7 @@ def test_dylint_trees_attach_seal_and_reuse_across_runs(tmp_path: Path) -> None:
     c1 = forge_env.probe(base_env, "lint", runner_temp_1, workspace_1)
     assert c1.cache_mode == "node"
     assert c1.cache_warm is False
-    assert forge_env.attach_dylint(runner_temp_1, workspace_1) is True
+    assert forge_env.attach_dylint(runner_temp_1, workspace_1, env=base_env) is True
 
     libs = workspace_1 / "target" / "dylint" / "libraries"
     tgt = workspace_1 / "target" / "dylint" / "target"

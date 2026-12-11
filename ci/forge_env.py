@@ -425,7 +425,8 @@ def _replace_dylint_tree(source: Path | None, dest: Path) -> None:
 
 
 def _dylint_target_root(workspace: Path, env: Mapping[str, str] | None = None) -> Path:
-    configured = (env or os.environ).get("CARGO_TARGET_DIR", "").strip()
+    mapping = os.environ if env is None else env
+    configured = mapping.get("CARGO_TARGET_DIR", "").strip()
     if configured:
         target_dir = Path(configured)
         if not target_dir.is_absolute():
