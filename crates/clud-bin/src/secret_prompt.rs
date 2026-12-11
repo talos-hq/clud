@@ -22,6 +22,7 @@ pub(crate) mod sudo;
 mod sudo_cache;
 #[path = "secret_prompt/sudo_grant.rs"]
 mod sudo_grant;
+mod sudo_windows;
 pub use doctor_prompt::run as run_doctor_prompt;
 pub use sudo::{run as run_sudo, SudoOptions};
 

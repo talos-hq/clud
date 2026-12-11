@@ -60,6 +60,9 @@ pub struct SudoOptions {
     /// Internal: serve this session's sudo leader on the given socket.
     #[arg(long, hide = true, value_name = "SOCKET")]
     pub internal_leader: Option<std::path::PathBuf>,
+    /// Internal (Windows): run as the elevated broker described by SPEC.
+    #[arg(long, hide = true, value_name = "SPEC")]
+    pub internal_broker: Option<String>,
     /// The command, optionally preceded by sudo options such as `-u USER`.
     ///
     /// The command's stdin is not the caller's when sudo keeps no ticket
@@ -67,7 +70,7 @@ pub struct SudoOptions {
     /// command sees end of input. Pass sudo's own `-T`/`--command-timeout`
     /// before the command to bound how long it may run.
     #[arg(
-        required_unless_present_any = ["forget", "status", "internal_leader"],
+        required_unless_present_any = ["forget", "status", "internal_leader", "internal_broker"],
         trailing_var_arg = true,
         allow_hyphen_values = true,
         value_name = "COMMAND"
@@ -178,7 +181,7 @@ pub(crate) fn origin_label() -> &'static str {
 }
 
 /// The clud session that asked, when there is one.
-fn requester_label() -> Option<String> {
+pub(crate) fn requester_label() -> Option<String> {
     std::env::var("CLUD_SESSION_ID")
         .ok()
         .filter(|id| !id.trim().is_empty())
@@ -763,7 +766,7 @@ fn has_tty() -> bool {
 }
 
 /// clud's exit code and message for a failure that ran nothing.
-fn failure_message(error: Failure) -> (i32, String) {
+pub(crate) fn failure_message(error: Failure) -> (i32, String) {
     match error {
         Failure::Cancelled => (3, "clud sudo: cancelled; nothing was run.".into()),
         Failure::TimedOut => (
@@ -876,10 +879,8 @@ fn authorize(
 /// `clud sudo [--reason TEXT] -- <command>`.
 pub fn run(options: &SudoOptions) -> i32 {
     if crate::platform::host::WINDOWS {
-        eprintln!(
-            "clud sudo: sudo is a Unix tool; on Windows run the command from an elevated terminal."
-        );
-        return 2;
+        // UAC and an elevated broker, not sudo (#3121 section 6.2).
+        return super::sudo_windows::run(options);
     }
     if let Some(socket) = &options.internal_leader {
         return super::sudo_cache::lead(socket);

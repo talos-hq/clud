@@ -194,8 +194,40 @@ lokr). A sudo or PAM stall past 120 seconds is reported as a stall, not as a
 password problem.
 `clud sudo` refuses `-A`, `-S`, `-p`, `-k`, `-K`, `-v`, `-l`, `-e` and an
 interactive root shell with no command, because it owns those options. Other
-sudo options, such as `-u postgres`, pass through before the command. Windows
-is not supported.
+sudo options, such as `-u postgres`, pass through before the command.
+
+**Windows** ([#3121](https://github.com/talos-hq/clud/issues/3121) section 6.2)
+has no ticket and no password clud could usefully collect, so `clud sudo`
+asks for consent, not a password, and elevates through UAC:
+
+- An already elevated clud (or UAC off) runs the command directly and shows
+  nothing.
+- Otherwise lokr (0.1.4 or newer) opens a **consent** window: the command,
+  the agent's reason and the duration picker, with no password field;
+  Enter continues and Escape cancels (exit 3). An older lokr cannot draw it
+  and the call exits 5 naming lokr.
+- On Continue, clud starts itself elevated with `ShellExecuteExW("runas")` as
+  a broker (`clud sudo --internal-broker <spec>`); Windows shows UAC. No at
+  UAC exits 3, a policy refusal exits 1, and nothing runs in either case.
+- The broker listens on `\\.\pipe\clud-sudo-<user>-<session>`. Its DACL
+  gives the calling user's SID read and write only (no
+  `FILE_CREATE_PIPE_INSTANCE`, so a same-user process cannot add a rogue
+  instance) and Administrators full control; remote clients are rejected.
+  It serves only clients that are the same clud image and descendants of the
+  requesting clud session, and the client checks the server's image too. Each
+  command runs in the caller's directory and environment with the elevated
+  token; stdout, stderr and the exit code are relayed back. stdin is not
+  forwarded. Each command goes to the Application event log (source `clud`).
+- `Just this once` serves one command and exits. `1 hour | 8 hours | 24
+  hours` keep the broker until an absolute deadline (wall clock, so sleep
+  counts), `clud sudo --forget [--all]`, or the clud session's exit. The
+  record `%LOCALAPPDATA%\clud\sudo\<session>.json` is for `--status` and
+  `--forget --all`; it grants nothing.
+- The policy cap is `%ProgramData%\clud\policy.toml`, trusted only when owned
+  by Administrators, SYSTEM or TrustedInstaller with no write ACE for anyone
+  else. A standard user is asked by UAC for an administrator's credentials,
+  and the window says the command runs as that account.
+- sudo options (`-u ...`) are refused: there is no sudo.
 
 **Hook table.** The rule refuses plain `sudo cmd`, `sudo -v`, `sudo -l`,
 `sudo -k cmd`, `sudo -S ...` and `sudo -A ...`, including inside `bash -c`,
