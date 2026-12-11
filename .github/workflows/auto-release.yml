@@ -279,6 +279,13 @@ jobs:
       build: ${{ steps.matrix.outputs.build }}
       static_musl: ${{ steps.matrix.outputs.static_musl }}
       smoke: ${{ steps.matrix.outputs.smoke }}
+      # #3178: trusted releases run on Forge-CI Dell runners with full 50 GiB
+      # persistent + S3 caching unless the hosted kill switch is set.
+      linux_x64_runner_labels: >-
+        ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
+            && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
+            && !github.event.repository.fork
+            && '["self-hosted","clud-linux-x64"]' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -312,8 +319,10 @@ jobs:
       source_ref: ${{ needs.preflight.outputs.candidate_sha }}
       target: ${{ matrix.target }}
       runs-on: ${{ matrix.runs-on }}
+      runner-labels: ${{ needs.release-matrix.outputs.linux_x64_runner_labels }}
       strategy: ${{ matrix.strategy }}
       profile: release
+      save-cache: ${{ needs.release-matrix.outputs.linux_x64_runner_labels != '' && 'true' || 'auto' }}
       sign-windows: ${{ contains(matrix.target, 'windows') }}
       # Release builds ship artifacts; they do not need a test bundle, and
       # clippy already ran on this commit in CI.
@@ -592,8 +601,10 @@ jobs:
       source_ref: ${{ needs.preflight.outputs.candidate_sha }}
       target: ${{ matrix.target }}
       runs-on: ${{ matrix.runs-on }}
+      runner-labels: ${{ needs.release-matrix.outputs.linux_x64_runner_labels }}
       strategy: ${{ matrix.strategy }}
       profile: release
+      save-cache: ${{ needs.release-matrix.outputs.linux_x64_runner_labels != '' && 'true' || 'auto' }}
       bundle: false
       clippy: false
       standalone-artifact: ${{ matrix.artifact }}

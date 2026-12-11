@@ -1,0 +1,789 @@
+"""Single environment probe and persistent Forge node-cache controller (#3177).
+
+Modeled directly on ``forge-ci/soldr/.github/scripts/forge_env.py``:
+- ``probe`` runs once before ``setup-soldr``. It inspects the runner mounts and
+  event payload, acquires a persistent node-cache slot under
+  ``<ZCCACHE_CACHE_DIR>/clud-host-ci/<scope>`` on trusted/internal Forge-CI
+  runners (failing closed on forks), reuses warm Dylint trees when sealed, and
+  emits the ``FORGE_*`` contract (including the 50 GiB zccache budget) to
+  ``GITHUB_ENV`` and ``GITHUB_OUTPUT``.
+- ``select`` runs after ``setup-soldr`` to switch ``SOLDR_CACHE_DIR`` and
+  ``ZCCACHE_CACHE_DIR`` onto the shared node domain (keeping
+  ``ZCCACHE_CACHE_DIR`` strictly inside ``SOLDR_CACHE_DIR`` so soldr's product
+  root check always holds).
+- ``attach-dylint`` symlinks ``target/dylint/{libraries,target}`` into the
+  persistent node slot so Dylint libraries survive across JIT runner slots.
+- ``release`` runs in an ``if: always()`` step to seal ``.warm`` on success and
+  release any slot lease.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+CONTRACT_VERSION = "1"
+FORGE_ZCCACHE_MAX_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB (#3176, #3177)
+MIN_NODE_CACHE_FREE_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB headroom guard (#3174)
+SLOTS = 4
+STALE_SECS = 6 * 3600
+LEASE = ".lease"
+WARM = ".warm"
+STATE_FILE = "forge-node-cache-slot"
+DYLINT_ATTACHED = "forge-node-cache-dylint-attached"
+DYLINT_TREES = ("libraries", "target")
+
+RUNNER_CACHE_DIRS = (
+    "SOLDR_CACHE_DIR",
+    "ZCCACHE_CACHE_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+)
+
+Trust = Literal["trusted", "internal", "fork", "hosted"]
+CacheMode = Literal["node", "actions", "none"]
+
+
+@dataclass(frozen=True)
+class EnvEntry:
+    """One ``KEY=VALUE`` line written to ``GITHUB_ENV`` or ``GITHUB_OUTPUT``."""
+
+    key: str
+    value: str
+
+
+@dataclass(frozen=True)
+class ForgeContract:
+    """Normalized environment contract emitted by ``probe``."""
+
+    version: str
+    forge_ci: bool
+    leased: bool
+    trust: Trust
+    cache_mode: CacheMode
+    cache_root: str
+    cache_warm: bool
+    reason: str
+    extra_env: tuple[EnvEntry, ...] = ()
+
+    def env_entries(self) -> tuple[EnvEntry, ...]:
+        entries: list[EnvEntry] = [
+            EnvEntry("FORGE_ENV_VERSION", self.version),
+            EnvEntry("FORGE_CI", "1" if self.forge_ci else "0"),
+            EnvEntry("FORGE_LEASED", "1" if self.leased else "0"),
+            EnvEntry("FORGE_TRUST", self.trust),
+            EnvEntry("FORGE_CACHE_MODE", self.cache_mode),
+            EnvEntry("FORGE_CACHE_ROOT", self.cache_root),
+            EnvEntry("FORGE_CACHE_WARM", "1" if self.cache_warm else "0"),
+            EnvEntry("FORGE_REASON", self.reason),
+        ]
+        if self.cache_mode == "node" and self.cache_root:
+            entries.append(EnvEntry("ZCCACHE_CACHE_SIZE_BYTES", str(FORGE_ZCCACHE_MAX_BYTES)))
+        entries.extend(self.extra_env)
+        return tuple(entries)
+
+    def output_entries(self) -> tuple[EnvEntry, ...]:
+        return (
+            EnvEntry("FORGE_ENV_VERSION", self.version),
+            EnvEntry("FORGE_CI", "1" if self.forge_ci else "0"),
+            EnvEntry("FORGE_LEASED", "1" if self.leased else "0"),
+            EnvEntry("FORGE_TRUST", self.trust),
+            EnvEntry("FORGE_CACHE_MODE", self.cache_mode),
+            EnvEntry("FORGE_CACHE_WARM", "1" if self.cache_warm else "0"),
+            EnvEntry("FORGE_REASON", self.reason),
+        )
+
+
+@dataclass(frozen=True)
+class SlotAcquisition:
+    slot: Path | None
+    reason: str
+    warm: bool = False
+
+
+def _parse_labels(raw: str) -> tuple[str, ...]:
+    text = raw.strip()
+    if not text:
+        return ()
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return tuple(
+                    item.strip() for item in parsed if isinstance(item, str) and item.strip()
+                )
+        except ValueError:
+            pass
+    return tuple(token for token in re.split(r"[\s,]+", text) if token)
+
+
+def _fork_from_event_payload(env: Mapping[str, str]) -> bool:
+    event_path = env.get("GITHUB_EVENT_PATH", "").strip()
+    if not event_path:
+        return False
+    try:
+        payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    pr = payload.get("pull_request") if isinstance(payload, dict) else None
+    head = pr.get("head") if isinstance(pr, dict) else None
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    head_full = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    if not isinstance(head_full, str) or not head_full.strip():
+        return True
+    repo = payload.get("repository") if isinstance(payload, dict) else None
+    base_full = env.get("GITHUB_REPOSITORY", "").strip() or (
+        repo.get("full_name", "") if isinstance(repo, dict) else ""
+    )
+    if not isinstance(base_full, str) or not base_full.strip():
+        return True
+    return head_full.strip().casefold() != base_full.strip().casefold()
+
+
+def _is_fork_pr(env: Mapping[str, str]) -> bool:
+    if env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower() == "fork":
+        return True
+    if env.get("FORGE_PR_IS_FORK", "").strip() == "1":
+        return True
+    event_name = env.get("GITHUB_EVENT_NAME", "").strip()
+    if event_name == "pull_request_target":
+        return True
+    return event_name == "pull_request" and _fork_from_event_payload(env)
+
+
+def _is_forge_ci(env: Mapping[str, str]) -> bool:
+    if env.get("RUNNER_ENVIRONMENT", "").strip().lower() == "github-hosted":
+        return False
+    for key, value in env.items():
+        if key.startswith("FORGE_NODE_CACHE") and value.strip():
+            return True
+    for key in (
+        "FORGE_REPO_CACHE",
+        "FORGE_REPO_CACHE_SKIPPED",
+        "FORGE_FALLBACK_CACHE",
+        "FORGE_CARGO_MIRROR_CONFIG",
+        "FORGE_LEASE_ID",
+        "OBS_RUNNER_STATE",
+    ):
+        if env.get(key, "").strip():
+            return True
+    if env.get("RUNNER_NAME", "").strip().lower().startswith("dell-"):
+        return True
+    labels = {label.lower() for label in _parse_labels(env.get("RUNNER_LABELS", ""))}
+    return any(
+        label in {"forge-pool", "forge-quick"} or label.startswith(("lease:", "lease-"))
+        for label in labels
+    )
+
+
+def _is_leased(env: Mapping[str, str], *, forge_ci: bool) -> bool:
+    if not forge_ci:
+        return False
+    if env.get("FORGE_REPO_CACHE_SKIPPED", "").strip() == "no-lease":
+        return False
+    if env.get("FORGE_NODE_CACHE_TRUST_FALLBACK", "").strip() == "no-lease-class":
+        return False
+    if env.get("FORGE_LEASE_ID", "").strip() or env.get("FORGE_REPO_CACHE", "").strip() == "1":
+        return True
+    labels = _parse_labels(env.get("RUNNER_LABELS", ""))
+    return any(label.lower().startswith(("lease:", "lease-")) for label in labels)
+
+
+def _resolve_trust(env: Mapping[str, str], *, forge_ci: bool, is_fork: bool) -> Trust:
+    if is_fork:
+        return "fork"
+    if not forge_ci:
+        return "hosted"
+    raw = env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower()
+    if raw == "trusted":
+        return "trusted"
+    if raw == "internal":
+        return "internal"
+    if raw == "fork":
+        return "fork"
+    if env.get("FORGE_NODE_CACHE") == "1":
+        return "internal" if env.get("GITHUB_EVENT_NAME") == "pull_request" else "trusted"
+    return "internal"
+
+
+def _writable_dir(raw: str | None) -> Path | None:
+    if not raw or not raw.strip():
+        return None
+    path = Path(raw.strip())
+    if not path.is_absolute():
+        return None
+    try:
+        if path.is_dir() and os.access(path, os.W_OK | os.X_OK):
+            return path.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def _free_bytes(path: Path) -> int | None:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _has_disk_headroom(path: Path, minimum: int = MIN_NODE_CACHE_FREE_BYTES) -> bool:
+    free = _free_bytes(path)
+    return free is None or free >= minimum
+
+
+def _relocate_full_tool_homes(env: Mapping[str, str]) -> tuple[EnvEntry, ...]:
+    """Relocate env cache dirs off a nearly full mount onto RUNNER_TOOL_CACHE (#3174)."""
+    tool_cache = _writable_dir(env.get("RUNNER_TOOL_CACHE"))
+    if tool_cache is None or not _has_disk_headroom(tool_cache):
+        return ()
+    relocations: list[EnvEntry] = []
+    for key, subdir in (
+        ("RUSTUP_HOME", "clud-rustup"),
+        ("CARGO_HOME", "clud-cargo"),
+        ("SOLDR_CACHE_DIR", "clud-soldr"),
+        ("ZCCACHE_CACHE_DIR", "clud-soldr/cache/zccache"),
+        ("SETUP_SOLDR_SHARED_COOK_STORE", "clud-cook-store"),
+    ):
+        current = _writable_dir(env.get(key))
+        if current is None or _has_disk_headroom(current):
+            continue
+        free_gib = (_free_bytes(current) or 0) / (1024**3)
+        dest = tool_cache / subdir
+        dest.mkdir(parents=True, exist_ok=True)
+        print(
+            f"::warning::forge_env: {key}={current} has only {free_gib:.2f} GiB free "
+            f"(< 5 GiB); relocating to {dest}"
+        )
+        relocations.append(EnvEntry(key, str(dest)))
+    return tuple(relocations)
+
+
+def _zccache_mount_only(env: Mapping[str, str], trust: Trust) -> bool:
+    raw_trust = env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower()
+    if raw_trust not in ("trusted", "internal") or trust not in ("trusted", "internal"):
+        return False
+    return _writable_dir(env.get("ZCCACHE_CACHE_DIR")) is not None
+
+
+def _try_lease(slot: Path, owner: str, now: float) -> bool:
+    lease = slot / LEASE
+    slot.mkdir(parents=True, exist_ok=True)
+    try:
+        lease.mkdir()
+    except FileExistsError:
+        try:
+            age = now - lease.stat().st_mtime
+        except FileNotFoundError:
+            return False
+        if age < STALE_SECS:
+            return False
+        shutil.rmtree(lease, ignore_errors=True)
+        try:
+            lease.mkdir()
+        except FileExistsError:
+            return False
+    (lease / "owner").write_text(owner + "\n", encoding="utf-8")
+    return True
+
+
+def _link(link: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() or link.is_file():
+        link.unlink()
+    elif link.exists():
+        shutil.rmtree(link)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(dest, target_is_directory=True)
+
+
+def _retry_read_only_cleanup(
+    remove: Callable[[str], object],
+    path: str,
+    error: BaseException,
+) -> None:
+    if not isinstance(error, PermissionError) or remove not in (os.unlink, os.rmdir):
+        raise error
+    entry = Path(path)
+    parent = entry.parent
+    parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
+    if os.name == "nt" and remove is os.unlink and not entry.is_symlink():
+        entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
+    remove(path)
+
+
+def _discard_tree(path: Path) -> None:
+    try:
+        if path.is_symlink():
+            path.unlink()
+        elif sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_retry_read_only_cleanup)
+        else:
+            shutil.rmtree(
+                path,
+                onerror=lambda remove, entry, exc_info: _retry_read_only_cleanup(
+                    remove, entry, exc_info[1]
+                ),
+            )
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"::warning::forge_env: could not remove {path}: {exc}")
+
+
+def _dir_is_populated(path: Path) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    try:
+        for _root, _dirs, files in os.walk(path):
+            if files:
+                return True
+        return False
+    except OSError:
+        return False
+
+
+def _dylint_pair_populated(root: Path) -> bool:
+    return all(_dir_is_populated(root / name) for name in DYLINT_TREES)
+
+
+def _dylint_inventory(slot: Path) -> str:
+    root = slot / "dylint-trees"
+    digest = hashlib.sha256()
+
+    def visit(path: Path) -> None:
+        info = path.lstat()
+        mode = info.st_mode
+        value: str | int = 0
+        if stat.S_ISLNK(mode):
+            value = os.readlink(path)
+        elif stat.S_ISREG(mode):
+            value = info.st_size
+        record = (path.relative_to(root).as_posix(), stat.S_IFMT(mode), value)
+        digest.update(json.dumps(record).encode("utf-8") + b"\n")
+        if stat.S_ISDIR(mode):
+            for child in sorted(path.iterdir()):
+                visit(child)
+
+    for name in DYLINT_TREES:
+        tree = root / name
+        if tree.is_symlink() or not tree.is_dir():
+            raise FileNotFoundError(tree)
+        visit(tree)
+    return f"dylint-inventory-v1 {digest.hexdigest()}\n"
+
+
+def _dylint_cache_hit(slot: Path) -> bool:
+    if not _dylint_pair_populated(slot / "dylint-trees"):
+        return False
+    try:
+        return (slot / WARM).read_text(encoding="utf-8") == _dylint_inventory(slot)
+    except (OSError, UnicodeError):
+        return False
+
+
+def _replace_dylint_tree(source: Path | None, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    suffix = uuid4().hex
+    incoming = dest.with_name(f".{dest.name}-{suffix}.incoming")
+    previous = dest.with_name(f".{dest.name}-{suffix}.previous")
+    keep_previous = False
+    try:
+        if source is None:
+            incoming.mkdir()
+        else:
+            shutil.copytree(source, incoming, symlinks=True)
+        if dest.is_symlink() or dest.exists():
+            dest.rename(previous)
+            keep_previous = True
+        try:
+            incoming.rename(dest)
+        except BaseException:
+            if keep_previous:
+                previous.rename(dest)
+                keep_previous = False
+            raise
+        keep_previous = False
+    finally:
+        _discard_tree(incoming)
+        if keep_previous:
+            print(f"::warning::forge_env: previous Dylint tree retained at {previous}")
+        else:
+            _discard_tree(previous)
+
+
+def _dylint_target_root(workspace: Path, env: Mapping[str, str] | None = None) -> Path:
+    mapping = os.environ if env is None else env
+    configured = mapping.get("CARGO_TARGET_DIR", "").strip()
+    if configured:
+        target_dir = Path(configured)
+        if not target_dir.is_absolute():
+            target_dir = workspace / target_dir
+        return target_dir / "dylint"
+    return workspace / "target" / "dylint"
+
+
+def attach_dylint(
+    runner_temp: Path,
+    workspace: Path,
+    *,
+    reuse: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Attach ``<target>/dylint/{libraries,target}`` to the node slot."""
+    try:
+        state = runner_temp / STATE_FILE
+        if not state.is_file():
+            return False
+        slot = Path(state.read_text(encoding="utf-8").strip())
+        restored_root = _dylint_target_root(workspace, env)
+        if not reuse:
+            both_populated = all(
+                _dir_is_populated(restored_root / tree) for tree in DYLINT_TREES
+            )
+            for tree in DYLINT_TREES:
+                path = restored_root / tree
+                dest = slot / "dylint-trees" / tree
+                if path.is_symlink():
+                    path.unlink()
+                restored = path if (both_populated and path.is_dir()) else None
+                _replace_dylint_tree(restored, dest)
+                _link(path, dest)
+        else:
+            for tree in DYLINT_TREES:
+                path = restored_root / tree
+                dest = slot / "dylint-trees" / tree
+                _link(path, dest)
+        (runner_temp / DYLINT_ATTACHED).touch()
+        return True
+    except BaseException as exc:
+        print(f"::warning::forge_env: could not attach Dylint trees: {exc}")
+        return False
+
+
+def _reuse_dylint(
+    slot: Path,
+    runner_temp: Path,
+    workspace: Path,
+    env: Mapping[str, str],
+) -> bool:
+    warm = _dylint_cache_hit(slot)
+    (slot / WARM).unlink(missing_ok=True)
+    if warm and attach_dylint(runner_temp, workspace, reuse=True, env=env):
+        return True
+    restored_root = _dylint_target_root(workspace, env)
+    for tree in DYLINT_TREES:
+        path = restored_root / tree
+        if path.is_symlink():
+            path.unlink()
+    return False
+
+
+def _acquire_node_slot(
+    env: Mapping[str, str],
+    scope: str,
+    runner_temp: Path,
+    workspace: Path,
+    *,
+    trust: Trust,
+) -> SlotAcquisition:
+    cache_enabled = env.get("FORGE_NODE_CACHE") == "1" and bool(env.get("SOLDR_CACHE_DIR"))
+    full_runner_slot = cache_enabled and all(env.get(name) for name in RUNNER_CACHE_DIRS)
+    pr_clone_slot = (not full_runner_slot) and _zccache_mount_only(env, trust)
+    runner_slot = full_runner_slot or pr_clone_slot
+    if not (cache_enabled or runner_slot):
+        return SlotAcquisition(None, "no-node-cache")
+    raw_mount = env.get("ZCCACHE_CACHE_DIR") if runner_slot else env.get("SOLDR_CACHE_DIR")
+    mount = _writable_dir(raw_mount)
+    if mount is None:
+        return SlotAcquisition(None, "unwritable-node-cache")
+    used_toolcache_fallback = False
+    if not _has_disk_headroom(mount):
+        free_gib = (_free_bytes(mount) or 0) / (1024**3)
+        tool_cache = _writable_dir(env.get("RUNNER_TOOL_CACHE"))
+        if tool_cache is not None and _has_disk_headroom(tool_cache):
+            print(
+                f"::warning::forge_env: node cache mount {mount} has only {free_gib:.2f} GiB free "
+                f"(< 5 GiB); using RUNNER_TOOL_CACHE fallback {tool_cache}"
+            )
+            mount = tool_cache
+            runner_slot = True
+            used_toolcache_fallback = True
+        else:
+            print(
+                f"::warning::forge_env: node cache mount {mount} has only {free_gib:.2f} GiB free "
+                "(< 5 GiB) and no healthy RUNNER_TOOL_CACHE fallback"
+            )
+            return SlotAcquisition(None, "node-cache-low-disk")
+    root = mount / "clud-host-ci" / scope
+    if root.is_relative_to(runner_temp.resolve()):
+        print(f"forge_env: ignoring temporary cache root {root}")
+        return SlotAcquisition(None, "temp-cache-root")
+    slot: Path | None
+    if runner_slot:
+        slot = root
+        if used_toolcache_fallback:
+            reason = "node-toolcache-enospc-fallback"
+        else:
+            reason = "node-zccache-slot" if pr_clone_slot else "node-runner-slot"
+        print(f"forge_env: using runner slot {slot}")
+    else:
+        owner = f"{env.get('GITHUB_RUN_ID', '?')}/{env.get('GITHUB_JOB', '?')}"
+        now = time.time()
+        slot = next(
+            (
+                root / f"slot-{i}"
+                for i in range(SLOTS)
+                if _try_lease(root / f"slot-{i}", owner, now)
+            ),
+            None,
+        )
+        if slot is None:
+            print(f"forge_env: all {SLOTS} slots under {root} busy -- falling back")
+            return SlotAcquisition(None, "slots-busy")
+        reason = "node-leased-slot"
+        print(f"forge_env: leased {slot}")
+    runner_temp.mkdir(parents=True, exist_ok=True)
+    (runner_temp / DYLINT_ATTACHED).unlink(missing_ok=True)
+    (runner_temp / STATE_FILE).write_text(str(slot), encoding="utf-8")
+    warm = _reuse_dylint(slot, runner_temp, workspace, env)
+    return SlotAcquisition(slot=slot, reason=reason, warm=warm)
+
+
+def _prepare_domain_dir(domain: Path) -> None:
+    if domain.is_symlink():
+        raise ValueError(f"host CI cache root is a symlink: {domain}")
+    domain.mkdir(parents=True, exist_ok=True)
+    (domain / "cache" / "zccache").mkdir(parents=True, exist_ok=True)
+
+
+def _write_kv_file(path: Path, entries: Sequence[EnvEntry]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        for entry in entries:
+            safe_value = entry.value.replace("\r", " ").replace("\n", " ")
+            handle.write(f"{entry.key}={safe_value}\n")
+
+
+def _emit_contract(env: Mapping[str, str], contract: ForgeContract) -> None:
+    github_env = env.get("GITHUB_ENV", "").strip()
+    if github_env:
+        _write_kv_file(Path(github_env), contract.env_entries())
+    github_output = env.get("GITHUB_OUTPUT", "").strip()
+    if github_output:
+        _write_kv_file(Path(github_output), contract.output_entries())
+
+
+def _safe_error_contract(exc: BaseException) -> ForgeContract:
+    reason = f"probe-error:{type(exc).__name__}"
+    print(f"::warning::forge_env: probe failed ({exc}); using hosted-safe contract ({reason})")
+    return ForgeContract(
+        version=CONTRACT_VERSION,
+        forge_ci=False,
+        leased=False,
+        trust="hosted",
+        cache_mode="actions",
+        cache_root="",
+        cache_warm=False,
+        reason=reason,
+    )
+
+
+def _probe_impl(
+    env: Mapping[str, str],
+    scope: str,
+    runner_temp: Path,
+    workspace: Path,
+) -> ForgeContract:
+    is_fork = _is_fork_pr(env)
+    forge_ci = _is_forge_ci(env)
+    leased = _is_leased(env, forge_ci=forge_ci)
+    trust = _resolve_trust(env, forge_ci=forge_ci, is_fork=is_fork)
+
+    cache_disabled = env.get("FORGE_CACHE_DISABLE", "").strip() == "1"
+    slot_acq = SlotAcquisition(None, "disabled")
+    relocations: tuple[EnvEntry, ...] = ()
+    if not cache_disabled and forge_ci and trust != "fork":
+        slot_acq = _acquire_node_slot(env, scope, runner_temp, workspace, trust=trust)
+        relocations = _relocate_full_tool_homes(env)
+
+    if cache_disabled:
+        return ForgeContract(
+            version=CONTRACT_VERSION,
+            forge_ci=forge_ci,
+            leased=leased,
+            trust=trust,
+            cache_mode="none",
+            cache_root="",
+            cache_warm=False,
+            reason="cache-disabled",
+        )
+
+    if slot_acq.slot is not None:
+        domain = slot_acq.slot / "host-ci"
+        _prepare_domain_dir(domain)
+        prefix = "" if leased else "no-lease:"
+        reason = f"{prefix}{slot_acq.reason}-{trust}"
+        print(f"forge_env: prepared {domain} (persistent node cache, reason={reason})")
+        return ForgeContract(
+            version=CONTRACT_VERSION,
+            forge_ci=forge_ci,
+            leased=leased,
+            trust=trust,
+            cache_mode="node",
+            cache_root=str(domain),
+            cache_warm=slot_acq.warm,
+            reason=reason,
+            extra_env=relocations,
+        )
+
+    if trust == "fork":
+        reason = "fork-pr"
+    elif not forge_ci:
+        reason = "hosted-github"
+    else:
+        reason = f"fallback-{slot_acq.reason}"
+    return ForgeContract(
+        version=CONTRACT_VERSION,
+        forge_ci=forge_ci,
+        leased=leased,
+        trust=trust,
+        cache_mode="actions",
+        cache_root="",
+        cache_warm=False,
+        reason=reason,
+        extra_env=relocations,
+    )
+
+
+def probe(
+    env: Mapping[str, str],
+    scope: str,
+    runner_temp: Path,
+    workspace: Path,
+) -> ForgeContract:
+    """Probe the runner once, emit the contract, and never fail the job."""
+    try:
+        contract = _probe_impl(env, scope, runner_temp, workspace)
+    except Exception as exc:
+        contract = _safe_error_contract(exc)
+    _emit_contract(env, contract)
+    return contract
+
+
+def select(env: Mapping[str, str]) -> Path | None:
+    """Switch ``SOLDR_CACHE_DIR`` and ``ZCCACHE_CACHE_DIR`` onto the node domain.
+
+    No-op unless ``FORGE_CACHE_MODE == "node"`` and ``FORGE_CACHE_ROOT`` is set,
+    so GitHub-hosted and fork runs keep ``setup-soldr``'s Actions-cached dirs.
+    """
+    if env.get("FORGE_CACHE_MODE", "").strip() != "node":
+        print(f"forge_env: select skipped (mode={env.get('FORGE_CACHE_MODE', 'unset')})")
+        return None
+    raw_root = env.get("FORGE_CACHE_ROOT", "").strip()
+    if not raw_root:
+        print("forge_env: select skipped (FORGE_CACHE_ROOT unset)")
+        return None
+    domain = Path(raw_root)
+    _prepare_domain_dir(domain)
+    github_env = env.get("GITHUB_ENV", "").strip()
+    if github_env:
+        _write_kv_file(
+            Path(github_env),
+            (
+                EnvEntry("SOLDR_CACHE_DIR", str(domain)),
+                EnvEntry("ZCCACHE_CACHE_DIR", str(domain / "cache" / "zccache")),
+                EnvEntry("ZCCACHE_CACHE_SIZE_BYTES", str(FORGE_ZCCACHE_MAX_BYTES)),
+            ),
+        )
+    print(f"forge_env: selected shared node cache {domain} (zccache_cap=50GiB)")
+    return domain
+
+
+def release(runner_temp: Path, *, success: bool = False) -> None:
+    """Seal Dylint trees on success and release any acquired node slot lease."""
+    state = runner_temp / STATE_FILE
+    if not state.is_file():
+        return
+    slot = Path(state.read_text(encoding="utf-8").strip())
+    attached = runner_temp / DYLINT_ATTACHED
+    try:
+        if success and attached.is_file():
+            if not _dylint_pair_populated(slot / "dylint-trees"):
+                print(
+                    "::warning::forge_env: skipping .warm seal because Dylint "
+                    "libraries/target pair is incomplete"
+                )
+            else:
+                try:
+                    inventory = _dylint_inventory(slot)
+                except OSError as exc:
+                    print(f"::warning::forge_env: could not seal Dylint trees: {exc}")
+                else:
+                    pending = slot / f".warm-{uuid4().hex}.incoming"
+                    try:
+                        pending.write_text(inventory, encoding="utf-8")
+                        pending.replace(slot / WARM)
+                    finally:
+                        pending.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(slot / LEASE, ignore_errors=True)
+        attached.unlink(missing_ok=True)
+        state.unlink(missing_ok=True)
+    print(f"forge_env: released {slot}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Forge-CI persistent node-cache controller")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_probe = sub.add_parser("probe")
+    p_probe.add_argument("--target", default="lint")
+    p_probe.add_argument("--runner-temp", type=Path, required=True)
+    p_probe.add_argument("--workspace", type=Path, required=True)
+
+    sub.add_parser("select")
+
+    p_attach = sub.add_parser("attach-dylint")
+    p_attach.add_argument("--runner-temp", type=Path, required=True)
+    p_attach.add_argument("--workspace", type=Path, required=True)
+
+    p_release = sub.add_parser("release")
+    p_release.add_argument("--runner-temp", type=Path, required=True)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "probe":
+        probe(os.environ, args.target, args.runner_temp, args.workspace)
+        return 0
+    if args.cmd == "select":
+        select(os.environ)
+        return 0
+    if args.cmd == "attach-dylint":
+        is_cold_node = (
+            os.environ.get("FORGE_CACHE_MODE") == "node"
+            and os.environ.get("FORGE_CACHE_WARM") != "1"
+        )
+        if is_cold_node:
+            attach_dylint(args.runner_temp, args.workspace, reuse=False)
+        return 0
+    if args.cmd == "release":
+        success = os.environ.get("FORGE_JOB_STATUS", "").strip().lower() == "success"
+        release(args.runner_temp, success=success)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -109,10 +109,12 @@ jobs:
       #   CLUD_TEST_BIN_DIR -> the runtime override for the CARGO_BIN_EXE_*
       #        paths baked in at compile time (see docs/architecture/ci.md).
       #
-      # `$VENV_PY` rather than `uv run`: pyproject.toml:1-3 sets
-      # build-backend = "soldr", so `uv run` would sync the project and trigger
-      # a PEP 517 maturin build -- which on this runner hits the removed
-      # toolchain and fails every job. See lint:8-24.
+      # `$VENV_PY` (or `uv run --no-sync`) rather than bare `uv run`:
+      # pyproject.toml:1-3 sets build-backend = "soldr", so bare `uv run`
+      # (without `--no-project`, `--no-sync`, or `--no-install-project`) would
+      # sync the project and trigger a PEP 517 maturin build -- which on this
+      # runner hits the removed toolchain and fails every job. Standalone/stdlib
+      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
       # #1323: the harness suite drives the real Claude Code, pinned so the
       # request shapes the mock backend speaks stay fixed.
       # zackees/ci.yml#404: install into a job-private prefix, never the

@@ -219,9 +219,12 @@ runs:
         path: .venv
         key: ${{ steps.venv-cache.outputs.cache-primary-key }}
 
-    # See the identical step in ../setup-build: `uv run` would sync the project
-    # and trigger a PEP 517 maturin build -- which on an exec runner hits the
-    # poisoned soldr shim below and fails every job.
+    # See the identical step in ../setup-build: bare `uv run` (without
+    # `--no-project`, `--no-sync`, or `--no-install-project`) would sync the
+    # project and trigger a PEP 517 maturin build -- which on an exec runner
+    # hits the poisoned soldr shim below and fails every job. Standalone/stdlib
+    # scripts use `uv run --no-project --python 3.13`; `.venv` steps use
+    # `$VENV_PY` (or `uv run --no-sync`).
     - name: Export venv interpreter
       shell: bash
       run: |

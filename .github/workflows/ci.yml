@@ -85,24 +85,24 @@ jobs:
   cancel-superseded:
     name: Cancel superseded queue runs
     if: ${{ !cancelled() && github.event_name == 'merge_group' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: ci
           persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          python-version: "3.11"
+          version: "0.13.7"
+          enable-cache: "false"
       - name: Cancel
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python -m ci.cancel_superseded
+        run: uv run --no-project --python 3.13 python -m ci.cancel_superseded
 
   # ---------------------------------------------------------------- static --
   # The mode job every other job needs. It installs nothing beyond the
@@ -121,11 +121,12 @@ jobs:
     outputs:
       mode: ${{ steps.mode.outputs.tier }}
       source_ref: ${{ steps.source.outputs.ref }}
-      # Queue on the Dell label even when every runner is busy.
+      # Queue on the Dell label even when every runner is busy. Trusted release
+      # calls (`candidate_sha`) also use Forge-CI Dell runners (#3178); forks
+      # and `pull_request_target` stay hosted.
       linux_x64_runner_labels: >-
         ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
             && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
-            && !inputs.candidate_sha
             && !github.event.repository.fork
             && github.event_name != 'pull_request_target'
             && (github.event_name != 'pull_request'
@@ -139,21 +140,13 @@ jobs:
       reuse_run_url: ${{ steps.reuse.outputs.run_url }}
       reuse_tree: ${{ steps.reuse.outputs.tree }}
       # Only a verified byte-identical main push may reuse validation.
-      # PRs and merge groups execute every selected hosted check.
-      skip_lint-linux-x64: ${{ steps.reuse_skip.outputs.skip_lint-linux-x64 }}
       skip_test-linux-x64-unit: ${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}
       skip_static-checks: ${{ steps.reuse_skip.outputs.skip_static-checks }}
-      # DD-225: a same-repo PR head whose prooft trailers prove a lane runs
-      # that job (or Dylint leg) reduced: it starts and reports success but
-      # skips its checks. Consumers compare to 'true'/a pass name, so an
-      # absent or failed verifier reduces nothing. The queue consumes Dylint proofs.
-      attested_rustfmt: ${{ github.event_name == 'pull_request' && steps.prooft.outputs['skip_rustfmt'] == 'true' }}
-      attested_clippy: ${{ github.event_name == 'pull_request' && steps.prooft.outputs['skip_lint-linux-x64'] == 'true' }}
-      attested_dylint: >-
-        ${{ format(',{0},{1},{2},',
-            (steps.prooft.outputs['skip_dylint-host']) == 'true' && 'host' || '',
-            (steps.prooft.outputs['skip_dylint-x86_64-pc-windows-msvc']) == 'true' && 'x86_64-pc-windows-msvc' || '',
-            (steps.prooft.outputs['skip_dylint-aarch64-apple-darwin']) == 'true' && 'aarch64-apple-darwin' || '') }}
+      # Client-optional lint attestation skip (forge-ci/ci.yml#621, #623, GATE-010):
+      # same-repo PRs and single-PR tree-identical merge_group entries whose
+      # `Ci-Attestation:` trailer proves `rust/all/lint` skip the single `lint` job.
+      # Unattested pushes cleanly run `lint` on the Dell self-hosted runner pool.
+      skip_lint: ${{ steps.gate.outputs.skip_lint }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -216,48 +209,45 @@ jobs:
           git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
           wc -l < "$RUNNER_TEMP/changed-files.txt"
-      # DD-225: judge the head's Ci-Attestation trailers with the pinned,
-      # hash-checked prooft release against the BASE's ci-attestations.yml
-      # (`prooft plan` reads the policy from --base). No head code is
-      # imported: -I plus an explicit path to the installed release. PR
-      # verification is same-repo only. Prooft refuses heads that touch the policy,
-      # .github/, ci.toml or local-gate.toml, or carry a [ci-full] title tag.
-      # A verifier failure is never a CI failure: it reduces nothing.
-      - name: Judge prooft attestations (Clippy, Dylint, rustfmt)
-        id: prooft
+      # Pinned shared verifier for client-optional lint attestations (GATE-010)
+      # and default-branch reuse (GEN-021). Releases (`candidate_sha`) never
+      # consult either mechanism (REL-007).
+      - name: Checkout ci-lint
+        uses: actions/checkout@v4
         if: >-
-          github.event_name == 'merge_group'
-          || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-        continue-on-error: true
+          !inputs.candidate_sha
+          && (github.event_name == 'merge_group'
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository)
+              || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        with:
+          repository: forge-ci/ci.yml
+          ref: f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          path: .ci-lint
+          persist-credentials: false
+          sparse-checkout: ci_lint
+      # Client-optional lint attestation verification (forge-ci/ci.yml#613, #621, #623):
+      # reads `ci-attestations.yml` from the PR/queue base. Missing or stale
+      # attestations exit 0 with `skip_lint=false` so CI cleanly runs `lint` on
+      # Dell runners; malformed or tampered trailers fail closed.
+      - name: Verify lint attestations
+        id: gate
+        if: >-
+          !inputs.candidate_sha
+          && (github.event_name == 'merge_group'
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          GITHUB_TOKEN: ${{ github.token }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
-          GH_TOKEN: ${{ github.token }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          lib="$RUNNER_TEMP/prooft-lib"
-          printf 'prooft==0.2.0 --hash=sha256:4571ead6be9e2c770c051245cd021cd9738091c65bc158e63bace0c791e1d733\n' > "$RUNNER_TEMP/prooft.txt"
-          python -m pip install --quiet --no-deps --require-hashes --only-binary :all: --target "$lib" -r "$RUNNER_TEMP/prooft.txt"
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
-            # DD-227: import the verifier from the trusted base. It checks the
-            # base policy, PR head signature, and exact queue tree before credit.
-            base_lib="$RUNNER_TEMP/prooft-base"
-            mkdir -p "$base_lib"
-            git archive "$BASE_SHA" ci | tar -x -C "$base_lib"
-            pr_number=$(python -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from ci.cancel_superseded import queue_pr; print(queue_pr(sys.argv[2]) or "")' "$base_lib" "$QUEUE_REF")
-            [[ "$pr_number" =~ ^[0-9]+$ ]] || exit 0
-            git fetch --no-tags --quiet origin "refs/pull/$pr_number/head"
-            python -I -c 'import sys; sys.path[:0] = [sys.argv.pop(1), sys.argv.pop(1)]; from ci.attest_queue import main; sys.exit(main())' \
-              "$base_lib" "$lib" --base "$BASE_SHA" --queue-head "$QUEUE_HEAD" --queue-ref "$QUEUE_REF" \
-              --pr-head "$(git rev-parse FETCH_HEAD)" --github-output | tee "$RUNNER_TEMP/prooft-plan.txt"
-          else
-            python -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from prooft.cli import main; sys.exit(main(sys.argv[1:]))' \
-              "$lib" -C . plan --base "$BASE_SHA" --head "$HEAD_SHA" --title "$PR_TITLE" --github-output | tee "$RUNNER_TEMP/prooft-plan.txt"
+            if [[ "$QUEUE_REF" =~ pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+              git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head" || true
+            fi
           fi
-          { echo '### prooft attestations (DD-225)'; echo; echo '```'; cat "$RUNNER_TEMP/prooft-plan.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          PYTHONPATH=.ci-lint python -m ci_lint local-gate verify --repo . --trust --github-output
       - name: Resolve CI mode and candidate SHA
         id: mode
         env:
@@ -268,17 +258,6 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
         run: python -m ci.ci_matrix
-      # Pinned shared verifier for default-branch reuse. No local receipt is
-      # required or accepted to skip a pull-request job.
-      - name: Checkout ci-lint
-        uses: actions/checkout@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        with:
-          repository: zackees/ci.yml
-          ref: 442537be9afba8cdfe7270b83a5493e9910aa522
-          path: .ci-lint
-          persist-credentials: false
-          sparse-checkout: ci_lint
       # zackees/ci.yml#157 (GEN-021): byte-identical merged-tree reuse.
       # zackees/ci.yml#310 + owner directive 2026-10-04: promote immediately.
       # The shadow quota (100 decisive runs, 30 for low-volume) bought
@@ -303,10 +282,7 @@ jobs:
             --workflow ci.yml --mode enforce --queue-evidence --github-output --out reuse-check.json
             --max-age-hours 12
             --required-job 'Static checks'
-            --required-job 'Dylint / Dylint (host)'
-            --required-job 'Dylint / Dylint (x86_64-pc-windows-msvc)'
-            --required-job 'Dylint / Dylint (aarch64-apple-darwin)'
-            --required-job 'Clippy linux-x64 / x86_64-unknown-linux-gnu'
+            --required-job 'Lint'
             --required-job 'Build linux-x64 / x86_64-unknown-linux-gnu'
             --required-job 'CI OK'
           )
@@ -324,7 +300,7 @@ jobs:
           PYTHONPATH=.ci-lint python -m ci_lint reuse-check "${args[@]}"
       # GEN-021 strategy (i) from docs/designs/default-branch-verified-reuse.md
       # section 8: on a reused push, skip the VALIDATION jobs and keep the
-      # CACHE WRITERS. Dylint and Build linux-x64 still run, so every main
+      # CACHE WRITERS. Lint and Build linux-x64 still run, so every main
       # push keeps refreshing the caches PRs restore from; only the work a
       # green PR already proved is skipped.
       #
@@ -348,9 +324,9 @@ jobs:
             echo "reuse is '$REUSE' -- no job is skipped"
             exit 0
           fi
-          # Validation only. dylint and build-linux-x64 are deliberately
+          # Validation only. lint and build-linux-x64 are deliberately
           # absent: they are the default-branch cache writers.
-          for job in static-checks lint-linux-x64 test-linux-x64-unit; do
+          for job in static-checks test-linux-x64-unit; do
             echo "skip_$job=true" >> "$GITHUB_OUTPUT"
           done
           echo "skipping validation jobs on a verified byte-identical merge"
@@ -361,7 +337,7 @@ jobs:
       - name: Nightly runs skip nothing
         if: github.event_name == 'schedule'
         env:
-          SKIPS: ${{ steps.reuse_skip.outputs.skip_lint-linux-x64 }}${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}${{ steps.reuse_skip.outputs.skip_static-checks }}${{ steps.reuse.outputs.reuse }}
+          SKIPS: ${{ steps.gate.outputs.skip_lint }}${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}${{ steps.reuse_skip.outputs.skip_static-checks }}${{ steps.reuse.outputs.reuse }}
           MODE: ${{ steps.mode.outputs.tier }}
         run: |
           set -euo pipefail
@@ -402,47 +378,15 @@ jobs:
           cache-suffix: ${{ env.ACT && 'act-unpruned' || '' }}
       - name: Sync
         run: uv sync --frozen --group dev --no-install-project --python 3.11
-      - name: Setup soldr
-        uses: forge-ci/setup-soldr@6cc3d7195db208bd8705d3c38f167f1c2f7401a5 # main: v0.9.66 + Dell rustup/Dylint cache fix
-        env:
-          SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Remote S3 build cache credentials; absent secrets disable it.
-          SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
-          SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
-        with:
-          version: latest
-          # Remote S3 build cache: bucket forge-ci-cache in DigitalOcean Spaces sfo3.
-          # The 50G high watermark is enforced only on the merge-queue
-          # (merge_group) singleton; unset bucket/creds disables it entirely.
-          s3-bucket: forge-ci-cache
-          s3-endpoint: sfo3.digitaloceanspaces.com
-          s3-region: sfo3
-          s3-cache-limit: 50G
-          cache: true
-          # setup-soldr#559: a failed or cancelled job saves no build outputs
-          # (its store may be partial; an exact-hit key is never re-saved).
-          job-status: ${{ job.status }}
-          build-cache-mode: thin
-          shims: true
-          preserve-source-mtimes: true
-          # #2342 / #2316: the shared solo-toolchain cache entry is poisoned
-          # (key says rustc1.95.0, archive ships 1.98.0-nightly) and setup-soldr
-          # cannot repair it without actions: write. Off until #2316 re-enables it.
-          solo-toolchain-cache: false
-          cache-key-suffix: static
-          prebuild-deps: none
-      # `.venv/bin/python`, not `uv run`: pyproject sets build-backend = "soldr",
-      # so `uv run` would sync the project and kick off a full PEP 517 maturin
-      # build of the Rust binary. See lint:8-24 for the same workaround.
+      # `.venv/bin/python` (or `uv run --no-sync`), not bare `uv run`: pyproject
+      # sets build-backend = "soldr", so bare `uv run` (without `--no-project`,
+      # `--no-sync`, or `--no-install-project`) would sync the project and kick
+      # off a full PEP 517 maturin build of the Rust binary. Standalone/stdlib
+      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
+      # `cargo fmt` runs inside the unified `lint` job (`soldr lint --check --cross-dylint`)
+      # or is attested via `rust/all/lint`, so Static checks stays a fast pure-Python pass.
       - name: Static checks
-        env:
-          ATTESTED_RUSTFMT: ${{ needs.static.outputs.attested_rustfmt }}
-        run: |
-          args=(--static-only)
-          if [[ "$ATTESTED_RUSTFMT" == true ]]; then
-            args+=(--attested-rustfmt)
-          fi
-          .venv/bin/python -m ci.lint "${args[@]}"
+        run: .venv/bin/python -m ci.lint --static-only --attested-rustfmt
 
   # ------------------------------------------------------------ cache-maint --
   # zackees/ci.yml CACHE-004 / rule CACHE-034: `[flow.main]` declares
@@ -481,8 +425,8 @@ jobs:
       # to check out (CT-004).
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: zackees/ci.yml
-          ref: 442537be9afba8cdfe7270b83a5493e9910aa522
+          repository: forge-ci/ci.yml
+          ref: f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
           path: .ci-lint
           persist-credentials: false
           sparse-checkout: ci_lint
@@ -504,29 +448,196 @@ jobs:
       # The superseded/off-branch/LRU sweep moved to `queue-cache-janitor`,
       # the run's final job (GEN-022), so it runs after every cache writer.
 
-  # ---------------------------------------------------------------- dylint --
-  # Dylint is required in every mode. The reusable workflow runs the custom
-  # lint on each supported host's selected Rust source.
+  # ------------------------------------------------------------------ lint --
+  # Unified single-engine Rust lint job (forge-ci/ci.yml#621, #623, RUST-034):
+  # replaces the retired 4-shard `_dylint.yml` matrix, separate `lint-linux-x64`
+  # Clippy job, and cross-build `clippy: true` passes with ONE `soldr lint`
+  # pass covering rustfmt, parallel cross-target Clippy, and Dylint across all
+  # targets declared in `[workspace.metadata.soldr].targets`, plus Dylint
+  # library crate tests on the already-warm nightly runner.
   #
-  # Both default-branch cache writers wait for pre-pruning. PRs skip that
-  # dependency, so always() permits their normal validation. A failed prune
-  # prevents new cache writes and makes the required validation gate fail.
-  dylint:
-    name: Dylint
-    needs: [static, cache-maint]
+  # Forge-ci first (forge-ci/ci.yml RUN-007 / soldr#4651): reserve a Signal-leased
+  # Dell runner (`source: lease`, `lease-class: vars.FORGE_POOL_LEASE_CLASS`) so
+  # trusted runs receive writable tenant caches and per-ref repo-cache snapshots.
+  # A declined lease still falls back to the Dell pool (`clud-linux-x64`), while
+  # forks and hosted mode skip the selector and stay hosted.
+  lint-pool:
+    name: Select Lint runner
+    needs: static
+    if: >-
+      ${{ !cancelled()
+          && needs.static.result == 'success'
+          && needs.static.outputs.mode != ''
+          && needs.static.outputs.skip_lint != 'true' }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && needs.static.outputs.linux_x64_runner_labels != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      id-token: write
+    outputs:
+      # Lease or Dell fallback; empty (hosted) only when the selector is skipped.
+      runner-labels: ${{ steps.select.outputs.runs-on || '' }}
+    steps:
+      - name: Reserve a leased Dell runner or fall back to hosted
+        id: select
+        if: ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != '' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: lint
+          # Forge-ci first: a declined lease falls back to the Dell pool
+          # (legacy JIT, still a Dell), not hosted. Forks and hosted mode
+          # leave the labels empty, skip this step and stay hosted.
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+
+  # Client-optional: attested same-repo PRs and single-PR tree-identical merge
+  # queue entries skip this job (`skip_lint == 'true'`); unattested pushes, main
+  # pushes, nightlies, and releases run it cleanly on the Dell self-hosted pool.
+  lint:
+    name: Lint
+    needs: [static, cache-maint, lint-pool]
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped') }}
-    uses: ./.github/workflows/_dylint.yml
-    with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
-      # DD-225/DD-227: proven legs of a same-repo PR head or verified queue entry.
-      attested_passes: ${{ needs.static.outputs.attested_dylint }}
-    # Reusable workflows get no secrets by default; the remote S3 build cache
-    # in _dylint.yml needs SOLDR_S3_CACHE_ACCESS_KEY / _SECRET_KEY.
-    secrets: inherit
+          && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
+          && needs.static.outputs.mode != ''
+          && needs.static.outputs.skip_lint != 'true' }}
+    runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || needs.static.outputs.linux_x64_runner_labels || '"ubuntu-24.04"') }}
+    # Allow cold all-target soldr lint when CI supplies the missing local proof.
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.static.outputs.source_ref }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.19"
+          enable-cache: false
+      - name: Probe Forge node cache
+        id: forge
+        run: uv run --no-project --python 3.13 python -m ci.forge_env probe --target lint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+      - name: Free runner disk
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h / | tail -1
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do
+            [ -d "$dir" ] && { sudo -n rm -rf "$dir" || true; }
+          done
+          df -h / | tail -1
+      - name: Configure 50 GiB Forge-CI zccache budget
+        if: runner.environment == 'self-hosted'
+        run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
+      - name: Set up soldr
+        uses: forge-ci/setup-soldr@6cc3d7195db208bd8705d3c38f167f1c2f7401a5 # #765 shared cook-store + Dylint nightly + #761 snapshot
+        env:
+          SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
+          SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
+        with:
+          version: latest
+          s3-bucket: forge-ci-cache
+          s3-endpoint: sfo3.digitaloceanspaces.com
+          s3-region: sfo3
+          s3-cache-limit: 50G
+          cache: true
+          solo-toolchain-cache: false
+          job-status: ${{ job.status }}
+          toolchain: 1.98.1
+          dylint: true
+          dylint-cache: true
+          dylint-toolchain: nightly-2026-08-15
+          cargo-dylint-version: 6.2.0
+          dylint-link-version: 6.2.0
+          cache-key-suffix: lint
+          build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}
+          cache-payload-max-bytes: ${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}
+          # Clippy/Dylint check dev targets rather than release binaries, and
+          # setup-soldr's cook defaults to --release; keep cook off on lint so
+          # zccache and persistent toolcache own the warm path (#2071).
+          prebuild-deps: none
+          linker: fast
+          cache-payload-warn-bytes: 2GiB
+      - name: Select shared Forge node cache domain
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            soldr daemon stop || true
+          fi
+          uv run --no-project --python 3.13 python -m ci.forge_env select
+      # setup-soldr's cargo-registry cache can restore extracted crate sources
+      # without non-source `.tar` payloads (`dylint_internal`'s `template.tar`).
+      - name: Repair registry sources missing packaged files
+        run: |
+          for src in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/dylint_internal-*; do
+            [ -d "$src" ] || continue
+            if [ ! -f "$src/template.tar" ]; then
+              echo "::warning::re-extracting $(basename "$src"): template.tar missing from restored registry cache"
+              rm -rf "$src"
+            fi
+          done
+      - name: Prepare verified Dylint prebuilts
+        run: |
+          env -u RUSTUP_TOOLCHAIN soldr dylint prepare 2>&1 | tee "$RUNNER_TEMP/dylint-prepare.log"
+          sed -n 's/^soldr: dylint prepare: tool bin dir //p' "$RUNNER_TEMP/dylint-prepare.log" >> "$GITHUB_PATH"
+      - name: Prepare cross targets
+        run: |
+          soldr prepare --target x86_64-pc-windows-msvc,aarch64-apple-darwin
+          soldr daemon stop || true
+      - name: Attach persistent Dylint trees
+        run: uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+      - name: Run soldr lint
+        env:
+          # Static checks (ruff + repo guards) run in the dedicated `static-checks` job.
+          CLUD_LINT_STATIC_DONE: "1"
+        run: |
+          log="$RUNNER_TEMP/soldr-lint.log"
+          if ! soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin 2>&1 | tee "$log"; then
+            grep -q "lost the connection to the soldr daemon" "$log" || exit 1
+            echo "::warning::soldr daemon disconnected after syslib fetch; retrying once"
+            soldr daemon stop || true
+            soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
+          fi
+      - name: Check dylint formatting
+        run: |
+          soldr rustup component add --toolchain nightly-2026-08-15 rustfmt
+          for manifest in dylints/*/Cargo.toml; do
+            (cd "$(dirname "$manifest")" && soldr cargo fmt --all -- --check)
+          done
+      - name: Test dylint crates
+        env:
+          RUSTUP_TOOLCHAIN: nightly-2026-08-15
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/dylint-tests
+        run: |
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
+          : "${DYLINT_DRIVER_PATH:?}"
+          host="$(RUSTUP_TOOLCHAIN=nightly-2026-08-15 soldr rustc -vV | sed -n 's/^host: //p')"
+          qualified="nightly-2026-08-15-${host}"
+          test -f "$DYLINT_DRIVER_PATH/$qualified/dylint-driver"
+          test -d "${RUSTUP_HOME:?}/toolchains/$qualified"
+          test -f "$DYLINT_DRIVER_PATH/nightly-2026-08-15/dylint-driver"
+          ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-08-15"
+          for manifest in dylints/*/Cargo.toml; do
+            (cd "$(dirname "$manifest")" && soldr cargo test)
+          done
+      - name: Release Forge node cache
+        if: always()
+        continue-on-error: true
+        env:
+          FORGE_JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            soldr daemon stop || true
+          fi
+          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}"
 
   # ----------------------------------------------------------------- core ---
   # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost
@@ -535,46 +646,115 @@ jobs:
   # ci-test also adds Windows x64; ci-full and SHA-pinned dispatches add the
   # other architectures.
 
-  # Clippy used to run inside build-linux-x64, serially ahead of the compile,
-  # so every PR waited ~41 s on it between Static and the unit suite even
-  # though the unit lane consumes none of its output. It now runs beside the
-  # build. It shares the build job's zccache namespace (cache-key-suffix
-  # build-<triple>) read-only: two writers to one immutable key race, and the
-  # build job's outputs are the ones the next run needs.
-  lint-linux-x64:
-    name: Clippy linux-x64
+  # #3181: reserve one independent Signal lease per active build lane so
+  # parallel builds never collide on a single lease and every Dell build job
+  # receives per-ref repo-cache snapshots. A declined lease falls back to the
+  # Dell pool (`clud-linux-x64`), while forks and hosted mode stay hosted.
+  pool-builds:
+    name: Select Build runners
     needs: static
-    # windows mode keeps these routine lanes too (#1652): without a merge
-    # queue, CI OK green must imply Linux passed on the same head SHA.
-    if: needs.static.outputs.mode != '' && needs.static.outputs.skip_lint-linux-x64 != 'true'
-    uses: ./.github/workflows/_build-target.yml
-    # Reusable workflows get no secrets by default; setup-soldr's remote S3
-    # build cache needs SOLDR_S3_CACHE_ACCESS_KEY / _SECRET_KEY.
-    secrets: inherit
-    with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
-      target: x86_64-unknown-linux-gnu
-      runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
-      strategy: soldr
-      clippy: true
-      compile: false
-      bundle: false
-      # Doc-tests ride here, beside the build rather than ahead of the unit
-      # lanes (_build-target.yml's Doc tests step).
-      doctest: true
-      # DD-225: a valid Clippy trailer skips only the Clippy step.
-      attested: ${{ needs.static.outputs.attested_clippy == 'true' }}
-      save-cache: "false"
+    if: >-
+      ${{ !cancelled()
+          && needs.static.result == 'success'
+          && needs.static.outputs.mode != '' }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && needs.static.outputs.linux_x64_runner_labels != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      id-token: write
+    outputs:
+      linux_x64: ${{ steps.linux-x64.outputs.runs-on || '' }}
+      windows_x64: ${{ steps.windows-x64.outputs.runs-on || '' }}
+      macos_arm: ${{ steps.macos-arm.outputs.runs-on || '' }}
+      linux_arm: ${{ steps.linux-arm.outputs.runs-on || '' }}
+      windows_arm: ${{ steps.windows-arm.outputs.runs-on || '' }}
+      macos_x64: ${{ steps.macos-x64.outputs.runs-on || '' }}
+    steps:
+      - name: Reserve linux-x64 builder
+        id: linux-x64
+        if: ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != '' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-linux-x64
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve windows-x64 builder
+        id: windows-x64
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-windows-x64
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve macos-arm builder
+        id: macos-arm
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-macos-arm
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve linux-arm builder
+        id: linux-arm
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && needs.static.outputs.mode == 'full' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-linux-arm
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve windows-arm builder
+        id: windows-arm
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && needs.static.outputs.mode == 'full' }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-windows-arm
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      - name: Reserve macos-x64 builder
+        id: macos-x64
+        if: >-
+          ${{ needs.static.outputs.linux_x64_runner_labels != '' && vars.FORGE_POOL_LEASE_CLASS != ''
+              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-macos-x64
+          fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}
 
   build-linux-x64:
     name: Build linux-x64
     # The second of the two default-branch cache writers; `cache-maint` must
-    # precede it for the same reason it precedes `dylint` (see above).
-    needs: [static, cache-maint]
+    # precede it for the same reason it precedes `lint` (see above).
+    needs: [static, cache-maint, pool-builds]
     # windows mode keeps these routine lanes too (#1652): without a merge
     # queue, CI OK green must imply Linux passed on the same head SHA.
-    # `always() && !cancelled()` for the same reason as `dylint` above: a
+    # `always() && !cancelled()` for the same reason as `lint` above: a
     # skipped cache-maint (every non-push run) must not skip this writer.
     if: >-
       ${{ always() && !cancelled()
@@ -587,7 +767,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_x64 || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       # On the self-hosted Dell pool, run the full unit suite inline in this
       # job to eliminate the bundle pack/upload + 4x shard download roundtrip
@@ -603,7 +783,8 @@ jobs:
               && needs.static.outputs.skip_test-linux-x64-unit != 'true')
             || needs.static.outputs.mode == 'extended'
             || needs.static.outputs.mode == 'full' }}
-      # Linux x64 clippy runs in lint-linux-x64, off this job's critical path.
+      # Clippy across all shipped targets runs in the unified `lint` job;
+      # Rust doc-tests are retired (policy is Clippy + Dylint only).
       clippy: false
 
   # The unit suite is CPU-bound and a hosted runner is two physical cores, so
@@ -676,7 +857,7 @@ jobs:
 
   build-windows-x64:
     name: Build windows-x64
-    needs: static
+    needs: [static, pool-builds]
     # `windows` is the ci-windows iteration mode (#1310).
     if: needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows'
     uses: ./.github/workflows/_build-target.yml
@@ -685,10 +866,10 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-pc-windows-msvc
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.windows_x64 || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
-      # The Windows x64 cfg surface.
-      clippy: true
+      # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
+      clippy: false
 
   test-windows-x64:
     name: Test windows-x64
@@ -713,7 +894,7 @@ jobs:
   # the scarcest runner class, and a ~20 minute tax on every PR push.
   build-macos-arm:
     name: Build macos-arm
-    needs: static
+    needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     if: needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos'
     uses: ./.github/workflows/_build-target.yml
@@ -722,10 +903,10 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: aarch64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.macos_arm || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
-      # macOS-only modules are not covered by Linux's cfg(unix).
-      clippy: true
+      # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
+      clippy: false
 
   test-macos-arm:
     name: Test macos-arm
@@ -747,7 +928,7 @@ jobs:
 
   build-linux-arm:
     name: Build linux-arm
-    needs: static
+    needs: [static, pool-builds]
     if: needs.static.outputs.mode == 'full'
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
@@ -755,7 +936,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: aarch64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_arm || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       clippy: false
 
@@ -775,7 +956,7 @@ jobs:
 
   build-windows-arm:
     name: Build windows-arm
-    needs: static
+    needs: [static, pool-builds]
     if: needs.static.outputs.mode == 'full'
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
@@ -783,14 +964,14 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: aarch64-pc-windows-msvc
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.windows_arm || needs.static.outputs.linux_x64_runner_labels }}
       # The cheapest cross in the set: whisper-rs is cfg-excluded on this
       # triple (crates/clud-bin/Cargo.toml:149), so there is no C++ or CMake
       # at all -- only ring/blake3 need the MSVC CRT that `soldr prepare`
       # provisions.
       strategy: soldr
-      # Windows ARM has target-specific voice worker code.
-      clippy: true
+      # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
+      clippy: false
 
   test-windows-arm:
     name: Test windows-arm
@@ -808,7 +989,7 @@ jobs:
 
   build-macos-x64:
     name: Build macos-x64
-    needs: static
+    needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     if: needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos'
     uses: ./.github/workflows/_build-target.yml
@@ -817,7 +998,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.static.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-builds.outputs.macos_x64 || needs.static.outputs.linux_x64_runner_labels }}
       strategy: soldr
       clippy: false
 
@@ -855,8 +1036,7 @@ jobs:
     needs:
       - static
       - static-checks
-      - dylint
-      - lint-linux-x64
+      - lint
       - build-linux-x64
       - test-linux-x64-unit
       - test-linux-x64-integration
@@ -953,13 +1133,13 @@ jobs:
             echo '### Default-branch verified reuse'
             printf '\nReuse: %s\n\nWould reuse: %s\n\nReason: %s\n\nPR: %s\n\nProving run: %s\n\nTree: %s\n' "$REUSE" "$WOULD_REUSE" "$REASON" "$PR" "$RUN_URL" "$TREE"
             if [ "$REUSE" = "true" ]; then
-              echo 'Validation jobs were skipped; Dylint and Build linux-x64 still ran as cache writers.'
+              echo 'Validation jobs were skipped; Lint and Build linux-x64 still ran as cache writers.'
             else
               echo 'No job was skipped; every selected job ran in full.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
       # The shared verifier derives required jobs from this workflow and
-      # independently verifies hosted results and default-branch reuse.
+      # independently verifies hosted results, lint attestations, and default-branch reuse.
       - name: Check results
         id: verify
         if: steps.superseded.outputs.superseded != 'true'
@@ -967,11 +1147,17 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           REUSE_EVIDENCE: ${{ needs.static.outputs.reuse_evidence }}
           GITHUB_TOKEN: ${{ github.token }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            if [[ "$QUEUE_REF" =~ pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+              git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head" || true
+            fi
+          fi
           printf '%s\n' "$RESULTS" >needs.json
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
-          uvx --from git+https://github.com/zackees/ci.yml@442537be9afba8cdfe7270b83a5493e9910aa522 ci-lint gate --repo . --workflow-plan ci.yml --needs needs.json --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
+          uvx --from git+https://github.com/forge-ci/ci.yml@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7 ci-lint gate --repo . --workflow-plan ci.yml --attested-workflow ci.yml --needs needs.json --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
           echo 'verified=true' >> "$GITHUB_OUTPUT"
 
   # Only the actual post-merge verifier can authorize release intent. A green
@@ -1072,7 +1258,7 @@ jobs:
   # The non-cancelling `cache-janitor` group keeps one sweep at a time.
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, static-checks, cache-maint, dylint, lint-linux-x64, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, nightly-report]
+    needs: [cancel-superseded, static, static-checks, cache-maint, lint-pool, lint, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, nightly-report]
     if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1092,8 +1278,8 @@ jobs:
       # ci.toml's `linter` pin (CT-004).
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: zackees/ci.yml
-          ref: 442537be9afba8cdfe7270b83a5493e9910aa522
+          repository: forge-ci/ci.yml
+          ref: f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
           path: .ci-lint
           persist-credentials: false
           sparse-checkout: ci_lint
