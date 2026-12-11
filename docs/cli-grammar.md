@@ -521,6 +521,7 @@ clud sudo [OPTIONS] [COMMAND]...
 | `--all` | switch |  | With `--forget`: end administrator access for every clud session of this user. |
 | `--status` | switch |  | Show whether administrator access is active for this session, its scope and time left. Conflicts with `--dry-run`. |
 | `--internal-leader` | `<SOCKET>` |  | Internal: serve this session's sudo leader on the given socket. Hidden. |
+| `--internal-broker` | `<SPEC>` |  | Internal (Windows): run as the elevated broker described by SPEC. Hidden. |
 
 ### `clud secrets-mcp` (hidden)
 
