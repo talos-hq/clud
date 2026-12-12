@@ -222,17 +222,18 @@ above. Each name's own argv is that tool's, not clud's.
 |---|---|
 | `clud-cmd-scan` | PreToolUse command scanner (`block_bad_cmd`) |
 | `clud-block-bad-cmd` | PreToolUse command scanner (`block_bad_cmd`) |
-| `clud-shim` | session shim: interpreter, `gh`, `git` and `rm` aliases |
+| `clud-shim` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
 | `clud-secret` | masked credential prompt (`clud secret`) |
 | `clud-askpass` | `GIT_ASKPASS` / `SSH_ASKPASS` helper |
 | `clud-remote-shell` | remote-assistance PTY session leader |
-| `python` | session shim: interpreter, `gh`, `git` and `rm` aliases |
-| `python3` | session shim: interpreter, `gh`, `git` and `rm` aliases | <!-- python-name-lint: allow -->
-| `gh` | session shim: interpreter, `gh`, `git` and `rm` aliases |
-| `git` | session shim: interpreter, `gh`, `git` and `rm` aliases |
-| `rm` | session shim: interpreter, `gh`, `git` and `rm` aliases |
-| `safe-rm` | session shim: interpreter, `gh`, `git` and `rm` aliases |
-| `safe-mktemp` | session shim: interpreter, `gh`, `git` and `rm` aliases |
+| `python` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
+| `python3` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases | <!-- python-name-lint: allow -->
+| `gh` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
+| `git` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
+| `info` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
+| `rm` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
+| `safe-rm` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
+| `safe-mktemp` | session shim: interpreter, `gh`, `git`, `info` and `rm` aliases |
 | `clud-installer` | native installer |
 | `clud-install` | native installer |
 | `clud-setup` | native installer |
