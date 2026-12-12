@@ -121,6 +121,16 @@ pub(super) struct RunFacts {
     /// Worker tasks the planner recorded (`clud grind-facts task`): the
     /// deletion roots of a worker or reviewer in that checkout (#1340).
     pub tasks: Vec<TaskFacts>,
+    /// Draft PR numbers created by `/grind` PR stacking (`stack_drafts`),
+    /// which `grind-chaperone` may promote (tail-of-1 `gh pr ready`) or close
+    /// after the rollup PR merges (#3163).
+    pub stack_drafts: Vec<String>,
+    /// Stacked rollup PR numbers (`stack_rollups`), which `grind-chaperone`
+    /// may ready (`gh pr ready`) (#3163).
+    pub stack_rollups: Vec<String>,
+    /// Held stack branches (`stack_branches`) that `grind-chaperone` may
+    /// delete on `origin` after a rollup PR merges (#3163).
+    pub stack_branches: Vec<String>,
 }
 
 /// One recorded worker task: its checkout and the files it owns.
@@ -199,6 +209,14 @@ fn number_word(word: &str) -> Option<String> {
     (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then(|| num.to_string())
 }
 
+fn pr_number_list(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(pr_number).collect())
+        .unwrap_or_default()
+}
+
 /// The repo scripts recorded in the run facts' optional `scripts` object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RunScripts {
@@ -265,6 +283,21 @@ impl RunFacts {
                                 files,
                             })
                         })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            stack_drafts: pr_number_list(value, "stack_drafts"),
+            stack_rollups: pr_number_list(value, "stack_rollups"),
+            stack_branches: value
+                .get("stack_branches")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -398,7 +431,9 @@ pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<
         return statements
             .iter()
             .map(|words| strip_gh_repo_flag(words))
-            .find_map(|words| chaperone_reason(&words, run));
+            .find_map(|words| {
+                admin_merge_reason(CHAPERONE, &words).or_else(|| chaperone_reason(&words, run))
+            });
     }
     if builds(role) && is_script_retry_loop(&statements) {
         return Some(format!(
@@ -410,8 +445,73 @@ pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<
         .iter()
         .map(|words| strip_gh_repo_flag(words))
         .find_map(|words| {
-            integrator_stash_reason(role, &words).or_else(|| statement_reason(role, &words, run))
+            admin_merge_reason(role, &words)
+                .or_else(|| integrator_stash_reason(role, &words))
+                .or_else(|| worker_pr_push_reason(role, &words))
+                .or_else(|| statement_reason(role, &words, run))
         })
+}
+
+/// #3163 / DD-241: `--admin` merge is banned universally across every grind
+/// role; PRs and stacked rollups land through normal CI and the merge queue.
+/// Scans across transparent wrappers (`env gh ...`) and rejects `--admin=*`.
+fn admin_merge_reason(role: &str, words: &[String]) -> Option<String> {
+    let gh_pos = words.iter().position(|w| program_name(w) == "gh")?;
+    let tail = &words[gh_pos + 1..];
+    let pr_pos = tail.iter().position(|w| w == "pr")?;
+    if tail.get(pr_pos + 1).map(String::as_str) != Some("merge") {
+        return None;
+    }
+    let has_admin = tail.iter().any(|w| {
+        w == "--admin"
+            || w.strip_prefix("--admin=")
+                .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+    });
+    has_admin.then(|| {
+        format!(
+            "{role} may never run `gh pr merge --admin`; land through normal CI and the merge \
+             queue (#3163, DD-241)"
+        )
+    })
+}
+
+fn is_bare_force_push_flag(w: &str) -> bool {
+    w == "--force"
+        || w == "--mirror"
+        || w.starts_with('+')
+        || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('f'))
+}
+
+/// #3163: `grind-worker` owns central-checkout implementation and assembly,
+/// never PR lifecycle transitions (`merge`/`ready`/`close`) or bare force push.
+fn worker_pr_push_reason(role: &str, words: &[String]) -> Option<String> {
+    if role != WORKER {
+        return None;
+    }
+    if let Some(gh_pos) = words.iter().position(|w| program_name(w) == "gh") {
+        let tail = &words[gh_pos + 1..];
+        if let Some(pr_pos) = tail.iter().position(|w| w == "pr") {
+            if let Some(sub) = tail.get(pr_pos + 1).map(String::as_str) {
+                if matches!(sub, "merge" | "ready" | "close") {
+                    return Some(format!(
+                        "{WORKER} never runs `gh pr {sub}`; `grind-chaperone` owns PR lifecycle \
+                         transitions (#3163)"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(git_pos) = words.iter().position(|w| program_name(w) == "git") {
+        let sub = git_subcommand(&words[git_pos..])?;
+        if sub.first().map(String::as_str) == Some("push")
+            && sub[1..].iter().any(|w| is_bare_force_push_flag(w))
+        {
+            return Some(format!(
+                "{WORKER} may not bare force-push; use `--force-with-lease` (#3163)"
+            ));
+        }
+    }
+    None
 }
 
 /// Integrators resolve formatter output locally, never in the shared stash stack (#2451).
@@ -477,7 +577,7 @@ fn is_fixup_slot(path: &str) -> bool {
 
 /// What a chaperone may do to worktrees, branches and history (DD-205): fix one
 /// PR in a pool slot. Slots only, detached only, and never a bare force push.
-fn chaperone_git_reason(sub: &[String]) -> Option<String> {
+fn chaperone_git_reason(sub: &[String], run: &RunFacts) -> Option<String> {
     match sub.first().map(String::as_str) {
         Some("worktree") => match sub.get(1).map(String::as_str) {
             Some("list" | "prune") => None,
@@ -489,11 +589,22 @@ fn chaperone_git_reason(sub: &[String]) -> Option<String> {
                 "{CHAPERONE} may touch only its fixup pool worktrees, `.clud/worktrees/<repo>-wt-grind-fixup-<n>`"
             )),
         },
-        Some("push") if sub[1..].iter().any(|w| {
-            w == "-f" || w == "--force" || w == "--mirror" || w == "--delete" || w == "-d" || w.starts_with('+') || w.starts_with(':')
-        }) => Some(format!(
-            "{CHAPERONE} pushes with `--force-with-lease=<branch>:<head>` only, and deletes nothing"
-        )),
+        Some("push") => {
+            if is_recorded_stack_branch_delete(&sub[1..], run) {
+                return None;
+            }
+            if sub[1..].iter().any(|w| {
+                is_bare_force_push_flag(w)
+                    || w == "--delete"
+                    || w == "-d"
+                    || w.starts_with(':')
+            }) {
+                return Some(format!(
+                    "{CHAPERONE} pushes with `--force-with-lease=<branch>:<head>` only, and deletes only recorded stack branches"
+                ));
+            }
+            None
+        }
         Some("reset") if sub.iter().any(|w| w == "--hard") => Some(format!(
             "{CHAPERONE} recycles a slot with `git switch --detach --discard-changes`, not `git reset --hard`"
         )),
@@ -502,6 +613,25 @@ fn chaperone_git_reason(sub: &[String]) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+fn is_recorded_stack_branch_delete(args: &[String], run: &RunFacts) -> bool {
+    if run.feature.is_some() || run.stack_branches.is_empty() {
+        return false;
+    }
+    let has_delete = args.iter().any(|w| w == "--delete" || w == "-d");
+    if !has_delete || args.iter().any(|w| is_bare_force_push_flag(w)) {
+        return false;
+    }
+    let positionals: Vec<&str> = args
+        .iter()
+        .filter(|w| !w.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    positionals.len() >= 2
+        && positionals[1..]
+            .iter()
+            .all(|b| run.stack_branches.iter().any(|rec| rec == b))
 }
 
 /// What a chaperone may do on GitHub: read, rerun failed jobs and, in a feature
@@ -521,16 +651,64 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
     );
     match sub {
         (Some("run"), Some("rerun")) if words.iter().any(|w| w == "--failed") => None,
+        (Some("pr"), Some("ready")) => {
+            let target = single_pr_target(&words[3..]);
+            let allowed_target = target.as_deref().is_some_and(|t| {
+                run.stack_drafts.iter().any(|p| p == t) || run.stack_rollups.iter().any(|p| p == t)
+            });
+            (!allowed_target).then(|| {
+                format!(
+                    "{CHAPERONE} may run `gh pr ready` only on a recorded stack draft or rollup \
+                     PR (#3163)"
+                )
+            })
+        }
+        (Some("pr"), Some("edit")) => {
+            let target = single_pr_target(&words[3..]);
+            let is_recorded_draft = target
+                .as_deref()
+                .is_some_and(|t| run.stack_drafts.iter().any(|p| p == t));
+            let body_only = words[3..]
+                .iter()
+                .any(|w| matches!(w.as_str(), "-b" | "--body" | "-F" | "--body-file"))
+                && !words[3..].iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "--add-label" | "--remove-label" | "--base" | "-B"
+                    )
+                });
+            (!(is_recorded_draft && body_only)).then(|| {
+                format!("{CHAPERONE} may edit only the body of a recorded stack draft PR (#3163)")
+            })
+        }
+        (Some("pr"), Some("close")) => {
+            let target = single_pr_target(&words[3..]);
+            let allowed_target = target
+                .as_deref()
+                .is_some_and(|t| run.stack_drafts.iter().any(|p| p == t));
+            (!allowed_target).then(|| {
+                format!(
+                    "{CHAPERONE} may run `gh pr close` only on a recorded superseded stack draft \
+                     PR (#3163)"
+                )
+            })
+        }
         (Some("pr"), Some("merge")) => {
+            let has = |flag: &str| words[3..].iter().any(|w| w == flag);
+            if has("--admin") {
+                return Some(format!(
+                    "{CHAPERONE} may never run `gh pr merge --admin`; land through normal CI and \
+                     the merge queue (#3163, DD-241)"
+                ));
+            }
             let goal_pr = run
                 .feature_pr()
                 .is_some_and(|pr| merge_targets_feature(&words[3..], run, pr) == Some(false));
-            let has = |flag: &str| words[3..].iter().any(|w| w == flag);
             // `pr_merge.py`'s own no-queue path: pinned to the head, no `--admin`.
             let is_feature_pr = run
                 .feature_pr()
                 .is_some_and(|pr| merge_targets_feature(&words[3..], run, pr) == Some(true));
-            let pinned = has("--match-head-commit") && !has("--admin") && !is_feature_pr;
+            let pinned = has("--match-head-commit") && !is_feature_pr;
             (!goal_pr && !pinned).then(|| {
                 format!(
                     "{CHAPERONE} merges only pinned to the head without `--admin` \
@@ -570,7 +748,7 @@ fn chaperone_reason(words: &[String], run: &RunFacts) -> Option<String> {
                 "{CHAPERONE} may not pass git global options other than -C"
             ));
         };
-        return chaperone_git_reason(&sub);
+        return chaperone_git_reason(&sub, run);
     }
     statement_reason(CHAPERONE, words, run)
 }
@@ -1392,6 +1570,20 @@ fn merge_targets_feature(args: &[String], run: &RunFacts, feature_pr: &str) -> O
 
 /// The first positional argument after `gh pr <sub>`.
 fn pr_positional(args: &[String]) -> Option<&String> {
+    pr_positionals(args).next()
+}
+
+/// Exactly one normalized PR number positional after `gh pr <sub>` (#3163).
+fn single_pr_target(args: &[String]) -> Option<String> {
+    let mut pos = pr_positionals(args);
+    let first = pos.next()?;
+    if pos.next().is_some() {
+        return None;
+    }
+    number_word(first)
+}
+
+fn pr_positionals(args: &[String]) -> impl Iterator<Item = &String> {
     const VALUE_FLAGS: &[&str] = &[
         "-R",
         "--repo",
@@ -1399,12 +1591,16 @@ fn pr_positional(args: &[String]) -> Option<&String> {
         "--body",
         "-F",
         "--body-file",
+        "-c",
+        "--comment",
         "-t",
+        "--title",
         "--subject",
         "-A",
         "--author-email",
         "--match-head-commit",
     ];
+    let mut out = Vec::new();
     let mut i = 0;
     while let Some(word) = args.get(i) {
         i += 1;
@@ -1414,9 +1610,9 @@ fn pr_positional(args: &[String]) -> Option<&String> {
             }
             continue;
         }
-        return Some(word);
+        out.push(word);
     }
-    None
+    out.into_iter()
 }
 
 /// Feature-branch-mode rules for every grind role: no `grind/*` branch is
@@ -2344,15 +2540,16 @@ mod tests {
             worktree: Some("/w".to_string()),
         });
         for command in [
-            "gh pr merge 5 --admin --merge --repo o/r",
+            "gh pr merge 5 --merge --match-head-commit abc --repo o/r",
             "gh issue comment 5 --repo o/r --body landed",
             "gh pr edit 77 --repo o/r --body x",
         ] {
             assert!(allowed(CHAPERONE, command, &facts), "{command}");
         }
         for command in [
+            "gh pr merge 5 --admin --merge --repo o/r",
             "gh pr merge 77 --merge --repo o/r",
-            "gh pr merge 5 --admin --merge --delete-branch --repo o/r",
+            "gh pr merge 5 --merge --delete-branch --repo o/r",
             "gh pr edit 5 --repo o/r --body x",
             "gh pr ready 77 --repo o/r",
         ] {
@@ -2887,7 +3084,8 @@ mod tests {
             "\"$CLUD_EXE\" tool run github/pr_merge_watch.py 5",
             &facts
         ));
-        assert!(allowed(LANDER, "gh pr merge 5 --admin --squash", &facts));
+        assert!(allowed(LANDER, "gh pr merge 5 --squash", &facts));
+        assert!(!allowed(LANDER, "gh pr merge 5 --admin --squash", &facts));
         assert!(allowed(LANDER, "gh run view 99 --log-failed", &facts));
         assert!(allowed(LANDER, "gh run rerun 99", &facts));
         assert!(!allowed(LANDER, "gh run cancel 99", &facts));
@@ -2908,11 +3106,12 @@ mod tests {
             assert!(bugs.feature.is_none(), "{policy}");
             for command in [
                 "gh pr merge 101 --merge",
-                "gh pr merge 101 --squash --admin",
+                "gh pr merge 101 --squash",
                 "gh pr merge https://github.com/o/r/pull/101 --merge",
             ] {
                 assert!(allowed(LANDER, command, &bugs), "{policy}: {command}");
             }
+            assert!(!allowed(LANDER, "gh pr merge 101 --squash --admin", &bugs));
         }
         // Once the feature stage starts, a goal PR still merges (into the
         // feature branch), but the feature PR follows the policy.
@@ -3328,6 +3527,11 @@ mod tests {
             ));
             assert!(allowed(
                 LANDER,
+                "gh pr merge 5 --squash",
+                &feature_run(policy)
+            ));
+            assert!(!allowed(
+                LANDER,
                 "gh pr merge 5 --admin --squash",
                 &feature_run(policy)
             ));
@@ -3421,8 +3625,10 @@ mod tests {
         let reason = shell_reason(LANDER, "gh pr merge 9", &auto).expect("bare merge allowed");
         assert!(reason.contains("--merge"), "{reason}");
         assert!(allowed(LANDER, "gh pr merge 9 -m", &auto));
-        // Goal PRs are not the feature PR: their method is the lander's call.
-        assert!(allowed(LANDER, "gh pr merge 5 --admin --squash", &auto));
+        // Goal PRs are not the feature PR: their method is the lander's call,
+        // but --admin is always banned (#3163, DD-241).
+        assert!(allowed(LANDER, "gh pr merge 5 --squash", &auto));
+        assert!(!allowed(LANDER, "gh pr merge 5 --admin --squash", &auto));
     }
 
     #[test]
@@ -3430,6 +3636,11 @@ mod tests {
         let auto = feature_run(FeatureMerge::Auto);
         // A goal PR named by its head branch is not the feature PR.
         assert!(allowed(
+            LANDER,
+            "gh pr merge grind/goal-101 --squash",
+            &auto
+        ));
+        assert!(!allowed(
             LANDER,
             "gh pr merge grind/goal-101 --admin --squash",
             &auto
@@ -3625,6 +3836,84 @@ mod tests {
             "gh issue edit 1 --body x",
         ] {
             assert!(!allowed(PLANNER, command, &facts), "planner: {command}");
+        }
+    }
+
+    /// #3163: `--admin` is banned universally across all grind roles (DD-241),
+    /// `grind-worker` never merges/readies/closes PRs or bare-force-pushes, and
+    /// `grind-chaperone` may ready/close only recorded stack draft/rollup PRs.
+    #[test]
+    fn stack_caps_ban_admin_tighten_worker_and_scope_chaperone_drafts() {
+        let plain = RunFacts::from_json(&serde_json::json!({
+            "mode": "sequential",
+            "stack_drafts": [101, "https://github.com/o/r/pull/102"],
+            "stack_rollups": ["#200"],
+            "stack_branches": ["grind/r1/1"]
+        }));
+        let feat = feature_run(FeatureMerge::Auto);
+        for role in [WORKER, CHAPERONE, LANDER, INTEGRATOR] {
+            for facts in [&plain, &feat] {
+                for cmd in [
+                    "gh pr merge 5 --admin --merge --repo o/r",
+                    "gh pr merge 5 --admin=true --merge --repo o/r",
+                    "env gh pr merge 5 --admin --merge --repo o/r",
+                    "gh pr merge 5 --admin --squash --match-head-commit abc",
+                ] {
+                    assert!(!allowed(role, cmd, facts), "{role} must be denied: {cmd}");
+                }
+            }
+        }
+        for cmd in [
+            "git cherry-pick origin/main..grind/r1/101",
+            "git push --force-with-lease=refs/heads/grind/stack-r1-1:abc -u origin HEAD:refs/heads/grind/stack-r1-1",
+            "gh pr create --draft --base main --title t --body b",
+            "clud grind-facts stack --checkout /repo --draft 101 --branch grind/r1/1",
+        ] {
+            assert!(allowed(WORKER, cmd, &plain), "worker should allow: {cmd}");
+        }
+        for cmd in [
+            "gh pr merge 5 --squash --match-head-commit abc",
+            "env gh pr close 999",
+            "gh pr ready 101 --repo o/r",
+            "gh pr close 101 --delete-branch --repo o/r",
+            "git push --force origin feat/x",
+            "env git push --force origin feat/x",
+            "git push -f origin feat/x",
+            "git push -fu origin feat/x",
+            "git push origin +feat/x",
+        ] {
+            assert!(!allowed(WORKER, cmd, &plain), "worker must deny: {cmd}");
+        }
+        for cmd in [
+            "gh pr ready 101 --repo o/r",
+            "gh pr ready 200 --repo o/r",
+            "gh pr edit 101 --body 'Closes #1' --repo o/r",
+            "gh pr close 101 --delete-branch --comment superseded --repo o/r",
+            "gh pr close --comment 'Superseded by #200' 101 --repo o/r",
+            "gh pr close 102 --repo o/r",
+            "git push origin --delete grind/r1/1",
+            "clud grind reconcile",
+        ] {
+            assert!(
+                allowed(CHAPERONE, cmd, &plain),
+                "chaperone should allow: {cmd}"
+            );
+        }
+        for cmd in [
+            "gh pr ready 999 --repo o/r",
+            "gh pr edit 999 --body 'x' --repo o/r",
+            "gh pr edit 101 --add-label foo --body 'x' --repo o/r",
+            "gh pr close 200 --repo o/r",
+            "gh pr close 999 --repo o/r",
+            "gh pr close --comment 101 999 --repo o/r",
+            "gh pr close 101 999 --repo o/r",
+            "git push origin --delete main",
+            "git push -fu origin grind/r1/1",
+        ] {
+            assert!(
+                !allowed(CHAPERONE, cmd, &plain),
+                "chaperone must deny: {cmd}"
+            );
         }
     }
 }

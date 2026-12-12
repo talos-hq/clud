@@ -805,7 +805,7 @@ const featureLandNote = (g) => {
   const original = args.plan && args.plan.original
   const marker = (goalPr) => `<!-- grind:v1 feature-pr=#${fpr} branch=${FEATURE.branch}${goalPr ? ` goal-pr=#${goalPr}` : ''} run=${FEATURE_RUN_ID || '<run-id>'} -->`
   const others = [meta, original].filter(Boolean).map(n => `#${n}`)
-  return `\n\nFeature-stage goal: merge this PR into the feature branch ${FEATURE.branch} with \`gh pr merge <n> --admin --merge --repo ${GITHUB_REPO}\` (never --delete-branch), never into ${MAIN}.\n` +
+  return `\n\nFeature-stage goal: merge this PR into the feature branch ${FEATURE.branch} with \`gh pr merge <n> --merge --match-head-commit <sha> --repo ${GITHUB_REPO}\` (never --admin, never --delete-branch), never into ${MAIN}.\n` +
     `Once it has merged, record the landing so issue #${g.id} is never lost (#1393):\n` +
     `1. gh issue comment ${g.id} --repo ${GITHUB_REPO} --body 'Landed on feature branch ${FEATURE.branch} via #<n>; closes when feature PR #${fpr} merges into ${MAIN}. ${marker('<n>')}'` +
     (others.length ? `. For ${others.join(' and ')}: read its comments (gh issue view <m> --json comments --repo ${GITHUB_REPO}) and, only if none has a marker with feature-pr=#${fpr}, post one: ${marker(null)}` : '') + `.\n` +
