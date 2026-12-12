@@ -287,6 +287,9 @@ impl ProcSampler {
         interval_ms: u64,
         env_scans: Arc<crate::process_scan::EnvScanCache>,
     ) -> Self {
+        // #3191: without the bound, sysinfo keeps one `/proc/<pid>/stat`
+        // handle per indexed process for the daemon's lifetime.
+        crate::cpu_banner::bound_sysinfo_open_files();
         Self {
             state_dir,
             system: System::new(),

@@ -940,7 +940,10 @@ fn response_op(response: &DaemonResponse) -> &'static str {
 fn sample_daemon_cpu_pct() -> f32 {
     static SAMPLER: std::sync::OnceLock<Mutex<System>> = std::sync::OnceLock::new();
     let mut sys = SAMPLER
-        .get_or_init(|| Mutex::new(System::new()))
+        .get_or_init(|| {
+            crate::cpu_banner::bound_sysinfo_open_files();
+            Mutex::new(System::new())
+        })
         .lock()
         .expect("daemon metrics sampler poisoned");
     let pid = Pid::from_u32(std::process::id());
