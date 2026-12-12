@@ -9,7 +9,9 @@
 //! command. See `docs/architecture/secret-catalog.md#sudo`.
 //!
 //! The password goes from lokr's masked prompt to sudo's stdin pipe only. It
-//! is never in argv, the environment, or relayed output. `-A`/`SUDO_ASKPASS`
+//! is never in argv, the environment, a file, or relayed output: one lokr
+//! window per authentication speaks the `--session` protocol over a private
+//! socketpair, and a wrong password is retried in that same window (#3121). `-A`/`SUDO_ASKPASS`
 //! is not used because sudo-rs rejects `-A`; `-S` works on classic sudo,
 //! sudo-rs and macOS sudo alike.
 
@@ -30,8 +32,11 @@ const SUDO: &str = "sudo";
 /// How long sudo may take to answer (PAM delays, lecture); user think time
 /// at the prompt is not counted.
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(120);
-/// sudo prints this (`-S -p`) each time it reads a password, on every flavour.
+/// sudo prints this (`-S -p`) each time it reads a password, on every flavour,
+/// followed by `:` and the account it asks for (`%p`, spec 5.3).
 const PASSWORD_REQUEST: &str = "clud-sudo-password-request";
+/// The `-p` prompt: the marker and sudo's `%p` expansion.
+const PASSWORD_PROMPT: &str = "clud-sudo-password-request:%p\n";
 
 /// Run one command as root, acquiring the sudo password through lokr's
 /// masked prompt only when sudo needs one.
@@ -329,35 +334,217 @@ enum Auth {
     Rejected(u32),
 }
 
+/// When `line` is sudo's password request, the account it names: `%p`
+/// expanded, or `None` where the sudo flavour left it unexpanded.
+pub(crate) fn requested_account(line: &str) -> Option<Option<String>> {
+    let at = line.find(PASSWORD_REQUEST)?;
+    let rest = &line[at + PASSWORD_REQUEST.len()..];
+    Some(
+        rest.strip_prefix(':')
+            .map(str::trim)
+            .filter(|account| !account.is_empty() && *account != "%p")
+            .map(str::to_owned),
+    )
+}
+
+/// The `open` message for this request's window (spec 4.1).
+fn open_message(options: &SudoOptions, account: Option<&str>) -> super::session::Open {
+    let host = if crate::remote_connect::proxy::active() {
+        format!(
+            "{} (requested by a remote operator through clud remote)",
+            host_name()
+        )
+    } else {
+        host_name()
+    };
+    super::session::Open {
+        kind: "elevation",
+        command: Some(kernal_api::arguments::join_posix(&options.command)),
+        host: Some(host),
+        reason: options
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned),
+        account: Some(account.map_or_else(user_name, str::to_owned)),
+        requester: requester_label(),
+        max_attempts: Some(MAX_ATTEMPTS),
+        deadline_secs: Some(super::session::deadline_secs(super::lokr::prompt_timeout())),
+        ..super::session::Open::default()
+    }
+}
+
+/// Where the passwords for one `sudo -S -v` come from, in the fallback
+/// order of spec 5.4: one lokr window, then (Linux) the user's
+/// `SUDO_ASKPASS` program, then nothing (exit 5). Test fixtures keep the
+/// single-shot acquisition.
+struct Asker<'a> {
+    options: &'a SudoOptions,
+    window: Option<super::session::Window>,
+    askpass: Option<std::path::PathBuf>,
+}
+
+impl<'a> Asker<'a> {
+    fn new(options: &'a SudoOptions) -> Self {
+        Self {
+            options,
+            window: None,
+            askpass: None,
+        }
+    }
+
+    /// The password for attempt `attempt` (1-based).
+    fn ask(&mut self, attempt: u32, account: Option<&str>) -> Result<Secret, Failure> {
+        if super::test_mode() && std::env::var_os("CLUD_TEST_LOKR_BINARY").is_none() {
+            return super::acquire_with(&prompt_options(self.options, attempt), super::acquire);
+        }
+        if let Some(program) = &self.askpass {
+            return askpass(program, self.options, account);
+        }
+        if let Some(window) = &mut self.window {
+            window.send(&super::session::Reply::Rejected {
+                attempt,
+                attempts_left: MAX_ATTEMPTS.saturating_sub(attempt) + 1,
+                message: None,
+            })?;
+            return window.answer().map(|answer| answer.secret);
+        }
+        let alert: Box<dyn FnOnce()> = Box::new(|| {
+            super::lokr::alert_user(
+                "clud needs administrator access",
+                "Click the clud password window to type your password.",
+            );
+        });
+        match super::session::Window::open(open_message(self.options, account), Some(alert)) {
+            Ok(mut window) => {
+                let answer = window.answer()?;
+                self.window = Some(window);
+                Ok(answer.secret)
+            }
+            Err(error @ (Failure::Unavailable | Failure::NoLokr)) => {
+                let program = askpass_program().ok_or(error)?;
+                let secret = askpass(&program, self.options, account);
+                self.askpass = Some(program);
+                secret
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Tell the window sudo is checking the password (lokr already shows it
+    /// on `submit`; this keeps the state explicit).
+    fn verifying(&mut self) {
+        if let Some(window) = &mut self.window {
+            let _ = window.send(&super::session::Reply::Verifying);
+        }
+    }
+
+    /// lokr closes the window at once on `accepted`; waiting for its
+    /// `closed` lets it exit cleanly instead of being killed.
+    fn accepted(&mut self) {
+        self.conclude(&super::session::Reply::Accepted);
+    }
+
+    /// Show a final verdict and keep it up until the user closes it.
+    fn conclude(&mut self, reply: &super::session::Reply) {
+        if let Some(window) = &mut self.window {
+            window.conclude(reply);
+        }
+    }
+}
+
+/// `SUDO_ASKPASS`, when set to an executable file (Linux only, spec 5.4).
+fn askpass_program() -> Option<std::path::PathBuf> {
+    // Tests never reach a real desktop dialog through the user's askpass.
+    if !crate::platform::host::LINUX || super::real_ui_disabled() || super::test_mode() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(std::env::var_os("SUDO_ASKPASS")?);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+/// Run the user's askpass program and read one line from its stdout into
+/// memory. It has no picker, so this is `Just this once` only.
+fn askpass(
+    program: &std::path::Path,
+    options: &SudoOptions,
+    account: Option<&str>,
+) -> Result<Secret, Failure> {
+    let prompt = format!(
+        "Password for {} to run as root: {}",
+        account.map_or_else(user_name, str::to_owned),
+        kernal_api::arguments::join_posix(&options.command)
+    );
+    let process = NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(vec![program.to_string_lossy().into_owned(), prompt]),
+        cwd: None,
+        env: None,
+        capture: true,
+        stderr_mode: StderrMode::Pipe,
+        stdin_mode: StdinMode::Null,
+        create_process_group: true,
+        creationflags: None,
+        nice: None,
+        address_space_limit_bytes: None,
+    });
+    process.start().map_err(|_| Failure::Unavailable)?;
+    let timeout = super::lokr::prompt_timeout();
+    let secret = match process.read_stream(StreamKind::Stdout, Some(timeout)) {
+        ReadStatus::Line(mut line) => {
+            let text = String::from_utf8(std::mem::take(&mut line))
+                .map(Zeroizing::new)
+                .map_err(|error| {
+                    error.into_bytes().zeroize();
+                    Failure::Invalid
+                });
+            line.zeroize();
+            text
+        }
+        ReadStatus::Eof => Err(Failure::Cancelled),
+        ReadStatus::Timeout => {
+            let _ = process.kill();
+            return Err(Failure::TimedOut);
+        }
+    };
+    match process.wait(Some(timeout)) {
+        Ok(0) => secret,
+        Ok(_) => Err(Failure::Cancelled),
+        Err(_) => {
+            let _ = process.kill();
+            Err(Failure::TimedOut)
+        }
+    }
+}
+
 /// One `sudo -S -p <marker> -v` session. sudo prints the marker each time it
-/// reads a password, and each request opens one masked prompt. Keeping stdin
-/// open until sudo exits means a wrong password costs exactly one PAM failure:
-/// closing it after one line makes sudo read an empty password too, which
-/// `pam_faillock` (Arch's default) counts against the account.
+/// reads a password; the first request opens one lokr window and each later
+/// one is a retry in that window. Keeping stdin open until sudo exits means a
+/// wrong password costs exactly one PAM failure: closing it after one line
+/// makes sudo read an empty password too, which `pam_faillock` (Arch's
+/// default) counts against the account.
 fn authenticate(options: &SudoOptions) -> Result<Auth, Failure> {
-    let marker = format!("{PASSWORD_REQUEST}\n");
-    let process = captured_sudo(&["-S", "-p", &marker, "-v"]);
+    let process = captured_sudo(&["-S", "-p", PASSWORD_PROMPT, "-v"]);
     process.start().map_err(|_| Failure::Sink)?;
+    let mut asker = Asker::new(options);
     let mut attempts = 0;
     let mut last: Option<Secret> = None;
     loop {
         match process.read_stream(StreamKind::Stdout, Some(VALIDATE_TIMEOUT)) {
             ReadStatus::Line(mut line) => {
-                let asks = String::from_utf8_lossy(&line).contains(PASSWORD_REQUEST);
+                let account = requested_account(&String::from_utf8_lossy(&line));
                 line.zeroize();
-                if !asks {
+                let Some(account) = account else {
                     continue;
-                }
+                };
                 if attempts == MAX_ATTEMPTS {
                     let _ = process.kill();
-                    return Ok(Auth::Rejected(attempts));
+                    break;
                 }
                 attempts += 1;
-                let secret =
-                    super::acquire_with(&prompt_options(options, attempts), super::acquire)
-                        .inspect_err(|_| {
-                            let _ = process.kill();
-                        })?;
+                let secret = asker.ask(attempts, account.as_deref()).inspect_err(|_| {
+                    let _ = process.kill();
+                })?;
                 if process
                     .write_stdin_streaming(&password_line(&secret))
                     .is_err()
@@ -365,11 +552,15 @@ fn authenticate(options: &SudoOptions) -> Result<Auth, Failure> {
                     let _ = process.kill();
                     return Err(Failure::Sink);
                 }
+                asker.verifying();
                 last = Some(secret);
             }
             ReadStatus::Eof => break,
             ReadStatus::Timeout => {
                 let _ = process.kill();
+                asker.conclude(&super::session::Reply::Failed {
+                    reason: "sudo stopped answering. Nothing was run.".into(),
+                });
                 return Err(Failure::Stalled);
             }
         }
@@ -377,11 +568,17 @@ fn authenticate(options: &SudoOptions) -> Result<Auth, Failure> {
     let code = process
         .wait(Some(VALIDATE_TIMEOUT))
         .map_err(|_| Failure::Stalled)?;
-    Ok(if code == 0 {
-        Auth::Granted(last)
+    if code == 0 {
+        asker.accepted();
+        Ok(Auth::Granted(last))
     } else {
-        Auth::Rejected(attempts)
-    })
+        asker.conclude(&super::session::Reply::Rejected {
+            attempt: attempts,
+            attempts_left: 0,
+            message: None,
+        });
+        Ok(Auth::Rejected(attempts))
+    }
 }
 
 /// Replace any occurrence of the password in relayed output.
@@ -790,6 +987,44 @@ mod tests {
         );
         assert_eq!(redact(b"plain", b"pw-123"), b"plain".to_vec());
         assert_eq!(redact(b"plain", b""), b"plain".to_vec());
+    }
+
+    #[test]
+    fn password_request_names_the_account_sudo_asks_for() {
+        assert_eq!(
+            requested_account("clud-sudo-password-request:alice"),
+            Some(Some("alice".into()))
+        );
+        // A flavour that does not expand %p, or prints nothing after it.
+        assert_eq!(
+            requested_account("clud-sudo-password-request:%p"),
+            Some(None)
+        );
+        assert_eq!(requested_account("clud-sudo-password-request:"), Some(None));
+        assert_eq!(requested_account("clud-sudo-password-request"), Some(None));
+        assert_eq!(requested_account("Sorry, try again."), None);
+        assert!(PASSWORD_PROMPT.starts_with(PASSWORD_REQUEST));
+    }
+
+    #[test]
+    fn open_message_carries_command_account_and_a_bounded_deadline() {
+        let options = SudoOptions::try_parse_from([
+            "sudo",
+            "--reason",
+            "  Install foo ",
+            "--",
+            "apt-get",
+            "install",
+        ])
+        .unwrap();
+        let open = open_message(&options, Some("root"));
+        assert_eq!(open.kind, "elevation");
+        assert_eq!(open.command.as_deref(), Some("apt-get install"));
+        assert_eq!(open.reason.as_deref(), Some("Install foo"));
+        assert_eq!(open.account.as_deref(), Some("root"));
+        assert_eq!(open.max_attempts, Some(MAX_ATTEMPTS));
+        assert!(open.deadline_secs.is_some_and(|secs| secs <= 285));
+        assert!(open.durations.is_none());
     }
 
     #[test]

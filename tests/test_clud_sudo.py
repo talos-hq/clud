@@ -94,21 +94,89 @@ os.execvp(command[0], command)
 """
 
 FAKE_LOKR = r"""
-import json, os, pathlib, sys
+import json, os, pathlib, socket, struct, sys, time
 state = pathlib.Path(os.environ["FAKE_SUDO_STATE"])
-with open(state / "lokr.jsonl", "a") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\n")
-answers = (state / "answers").read_text().splitlines()
-if not answers:
-    sys.exit(1)
-(state / "answers").write_text("".join(line + "\n" for line in answers[1:]))
-if answers[0] == "CANCEL":
-    sys.exit(3)
-if answers[0] == "HANG":
-    import time
-    time.sleep(60)
-target = sys.argv[sys.argv.index("--to-file") + 1]
-pathlib.Path(target).write_text(answers[0])
+record = {"argv": sys.argv[1:], "open": None, "replies": [], "submits": 0}
+
+
+def save():
+    with open(state / "lokr.jsonl", "a") as log:
+        log.write(json.dumps(record) + "\n")
+
+
+def pop():
+    answers = (state / "answers").read_text().splitlines()
+    if not answers:
+        return None
+    (state / "answers").write_text("".join(line + "\n" for line in answers[1:]))
+    return answers[0]
+
+
+if "--session" not in sys.argv:
+    save()
+    sys.exit(2)
+channel = socket.socket(fileno=3)
+
+
+def send(kind, payload):
+    channel.sendall(kind + struct.pack(">I", len(payload)) + payload)
+
+
+def send_json(message):
+    send(b"J", json.dumps(message).encode())
+
+
+def receive():
+    header = b""
+    while len(header) < 5:
+        chunk = channel.recv(5 - len(header))
+        if not chunk:
+            return None
+        header += chunk
+    size = struct.unpack(">I", header[1:])[0]
+    payload = b""
+    while len(payload) < size:
+        payload += channel.recv(size - len(payload))
+    assert header[:1] == b"J", "clud never sends a secret frame"
+    return json.loads(payload)
+
+
+send_json({"type": "hello", "protocol": 1, "version": "0.1.3"})
+record["open"] = receive()
+send_json({"type": "status", "event": "mapped"})
+deadline = time.monotonic() + record["open"].get("deadline_secs", 300)
+code = 1
+while True:
+    answer = pop()
+    # Record before the final frame: clud may stop lokr as soon as it reads it.
+    if answer is None or answer == "CANCEL":
+        save()
+        send_json({"type": "cancelled"})
+        code = 3
+        break
+    if answer == "HANG":
+        time.sleep(max(0, deadline - time.monotonic()))
+        save()
+        send_json({"type": "timeout"})
+        code = 4
+        break
+    record["submits"] += 1
+    send_json({"type": "submit", "duration_id": None})
+    send(b"S", answer.encode())
+    reply = receive()
+    while reply is not None and reply["type"] == "verifying":
+        reply = receive()
+    if reply is None:
+        save()
+        break
+    record["replies"].append(reply)
+    if reply["type"] == "rejected" and reply["attempts_left"] > 0:
+        continue
+    save()
+    send_json({"type": "closed"})
+    code = 0 if reply["type"] in ("accepted", "downgraded") else 1
+    break
+sys.exit(code)
 """
 
 COMMAND = ["--", "sh", "-c", "echo RAN-AS-ROOT; cat; echo STDIN-DONE"]
@@ -144,6 +212,8 @@ def _sudo(tmp_path: Path, mode: str, answers: list[str], *args: str, extra_env=N
             "CLUD_INTEGRATION_TESTS": "1",
             "CLUD_TEST_LOKR_BINARY": str(lokr),
             "LOKR_TEST_MODE": "1",
+            # Never fall back to the developer's own askpass dialog.
+            "SUDO_ASKPASS": "",
             # The session cache has its own tests below; keep these in-process.
             "CLUD_SUDO_REMEMBER_SECS": "0",
             **(extra_env or {}),
@@ -164,7 +234,7 @@ def _assert_secret_never_leaked(result, calls, prompts) -> None:
         assert PASSWORD not in " ".join(call["argv"]), call
         assert not call["password_in_env"], call
     for prompt in prompts:
-        assert PASSWORD not in " ".join(prompt), prompt
+        assert PASSWORD not in json.dumps(prompt), prompt
 
 
 def test_password_from_masked_prompt_runs_the_command_once(tmp_path: Path) -> None:
@@ -174,17 +244,19 @@ def test_password_from_masked_prompt_runs_the_command_once(tmp_path: Path) -> No
     # The command keeps the caller's stdin; the password never reaches it.
     assert "AGENT-STDIN" in result.stdout
     assert calls[0]["argv"] == ["-n", "-v"]
-    assert calls[1]["argv"] == ["-S", "-p", "clud-sudo-password-request\n", "-v"]
+    assert calls[1]["argv"] == ["-S", "-p", "clud-sudo-password-request:%p\n", "-v"]
     assert calls[-2]["argv"][:2] == ["-n", "sh"]
     assert calls[-1]["argv"] == ["-k"]
     assert len(prompts) == 1
-    title = prompts[0][prompts[0].index("--title") + 1]
-    assert title.startswith("Administrator (sudo) password for ")
-    message = prompts[0][prompts[0].index("--message") + 1]
-    assert message.startswith("Run as root: sh -c")
-    assert "\nWhere: this computer" in message
-    # lokr shows its administrator-password dialog, kept on top (#3106).
-    assert "--elevation" in prompts[0]
+    # One lokr session over fd 3; nothing of the request is in argv (#3121).
+    assert prompts[0]["argv"] == ["request", "--session"]
+    opened = prompts[0]["open"]
+    assert opened["type"] == "open"
+    assert opened["kind"] == "elevation"
+    assert opened["command"].startswith("sh -c")
+    assert opened["max_attempts"] == 3
+    assert 0 < opened["deadline_secs"] <= 285
+    assert prompts[0]["replies"] == [{"type": "accepted"}]
     _assert_secret_never_leaked(result, calls, prompts)
 
 
@@ -192,9 +264,14 @@ def test_wrong_passwords_reprompt_then_succeed(tmp_path: Path) -> None:
     result, calls, prompts = _sudo(tmp_path, "password", ["wrong-1", "wrong-2", PASSWORD])
     assert result.returncode == 0, result.stderr
     assert "RAN-AS-ROOT" in result.stdout
-    assert len(prompts) == 3
-    second = prompts[1][prompts[1].index("--message") + 1]
-    assert second.startswith("sudo rejected the previous password (attempt 2 of 3).")
+    # Every retry happens in the same window (F7).
+    assert len(prompts) == 1
+    assert prompts[0]["submits"] == 3
+    assert prompts[0]["replies"] == [
+        {"type": "rejected", "attempt": 2, "attempts_left": 2},
+        {"type": "rejected", "attempt": 3, "attempts_left": 1},
+        {"type": "accepted"},
+    ]
     _assert_secret_never_leaked(result, calls, prompts)
 
 
@@ -203,7 +280,9 @@ def test_three_wrong_passwords_run_nothing(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "RAN-AS-ROOT" not in result.stdout
     assert "rejected the password 3 times" in result.stderr
-    assert len(prompts) == 3
+    assert len(prompts) == 1
+    assert prompts[0]["submits"] == 3
+    assert prompts[0]["replies"][-1] == {"type": "rejected", "attempt": 3, "attempts_left": 0}
     assert not any(call["argv"][:2] == ["-n", "sh"] for call in calls)
     # One sudo session read exactly one line per prompt: no extra empty-password
     # attempt for pam_faillock to count.

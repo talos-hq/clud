@@ -32,6 +32,7 @@ pub mod job_orphan_reaper;
 pub mod large_file_guard;
 pub mod log_event;
 pub mod login_env;
+pub mod lokr_session;
 pub mod optimize;
 pub mod path_norm;
 pub mod process_identity;

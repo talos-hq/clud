@@ -92,16 +92,33 @@ So `clud sudo` is the parent of every sudo it runs.
    `sudo -n <command>` and never prompts. If sudo refuses the account
    ("may not run sudo", "not in the sudoers"), clud reports that and does not
    prompt.
-2. clud starts one `sudo -S -p clud-sudo-password-request -v` and discards
-   its output. sudo prints that marker each time it reads a password, on
-   every flavour.
-3. Each marker opens lokr's masked prompt, through the same path as askpass.
-   lokr uses the desktop dialog, or its masked TTY prompt where a controlling
-   terminal exists. clud writes the answer as one line to sudo's stdin pipe
-   and keeps the pipe open, so sudo runs its own retry loop. clud opens at
-   most three prompts. Closing stdin after one line would make sudo also try
-   an empty password, and `pam_faillock` counts that try. On Arch, which
-   ships `deny=3`, two typos then locked the account.
+2. clud starts one `sudo -S -p 'clud-sudo-password-request:%p' -v` and
+   discards its output. sudo prints that marker each time it reads a
+   password, on every flavour, with `%p` expanded to the account it asks for
+   (the root account under `targetpw`/`rootpw`). A flavour that leaves `%p`
+   unexpanded gets the login user's name instead.
+3. The first marker starts one `lokr request --session` (#3121 section 5.3,
+   `secret_prompt/session.rs`). lokr inherits one end of a private
+   `socketpair` as fd 3; clud sends `open` (command, host, account, reason,
+   requester, attempts, a deadline below sudo's `passwd_timeout`) and lokr
+   answers `submit` followed by the password as raw bytes in its own frame.
+   Nothing is written to a file, argv or the environment, and both sides
+   zeroize the buffer. clud writes the password as one line to sudo's stdin
+   pipe and keeps the pipe open, so sudo runs its own retry loop. A later
+   marker is a wrong password: clud sends `rejected` and the same window
+   clears its field and asks again, at most three times in all. sudo's
+   verdict ends the session with `accepted`, or with `rejected` and no
+   attempts left, which the window shows until the user closes it. Closing
+   stdin after one line would make sudo also try an empty password, and
+   `pam_faillock` counts that try. On Arch, which ships `deny=3`, two typos
+   then locked the account. When lokr reports that the window is not focused
+   (`focused:false` or the inactive banner), clud posts a desktop
+   notification (`notify-send` on Linux, `osascript` on macOS) and rings the
+   terminal bell, once per prompt.
+   Fallback order (section 5.4): when lokr reports no window and no terminal
+   is possible, or cannot be started, Linux uses the executable named by
+   `SUDO_ASKPASS`, reading one line from its stdout into memory (`Just this
+   once` only); otherwise clud exits 5 naming what is missing.
 4. clud runs `sudo -n <command>`, inheriting stdin and relaying output line
    by line. If sudo keeps no ticket (`timestamp_timeout=0`), clud runs
    `sudo -S -p '' <command>` with the password as the only stdin line instead,

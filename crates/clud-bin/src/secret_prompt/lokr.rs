@@ -169,11 +169,74 @@ fn announce(options: &Options) {
     if super::test_mode() {
         return;
     }
+    ring_terminal(&options.title);
+}
+
+/// Ring the terminal bell and post an OSC 9 notification on the controlling
+/// terminal, if there is one.
+fn ring_terminal(title: &str) {
     if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
         use std::io::Write;
-        let title: String = options.title.chars().filter(|c| !c.is_control()).collect();
+        let title: String = title.chars().filter(|c| !c.is_control()).collect();
         let _ = write!(tty, "\x07\x1b]9;{title}\x07");
         let _ = tty.flush();
+    }
+}
+
+/// The argv that posts a desktop notification on this host, if it has a
+/// notifier clud knows (`notify-send` on Linux, `osascript` on macOS).
+pub(super) fn notification_argv(title: &str, body: &str) -> Option<Vec<String>> {
+    let clean = |text: &str| -> String { text.chars().filter(|c| !c.is_control()).collect() };
+    let (title, body) = (clean(title), clean(body));
+    if crate::platform::host::MACOS {
+        let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        return Some(vec![
+            "osascript".into(),
+            "-e".into(),
+            format!(
+                "display notification \"{}\" with title \"{}\"",
+                quote(&body),
+                quote(&title)
+            ),
+        ]);
+    }
+    if crate::platform::host::LINUX {
+        let notifier = which::which("notify-send").ok()?;
+        return Some(vec![
+            notifier.to_string_lossy().into_owned(),
+            "--app-name=clud".into(),
+            "--urgency=critical".into(),
+            title,
+            body,
+        ]);
+    }
+    None
+}
+
+/// Post a desktop notification and ring the terminal bell (spec R5). Best
+/// effort: a missing notifier is not an error, and nothing waits long.
+pub(crate) fn alert_user(title: &str, body: &str) {
+    if super::real_ui_disabled() || super::test_mode() {
+        return;
+    }
+    ring_terminal(title);
+    let Some(argv) = notification_argv(title, body) else {
+        return;
+    };
+    let process = NativeProcess::new(ProcessConfig {
+        command: CommandSpec::Argv(argv),
+        cwd: None,
+        env: None,
+        capture: true,
+        stderr_mode: StderrMode::Stdout,
+        stdin_mode: StdinMode::Null,
+        create_process_group: true,
+        creationflags: crate::win_creation_flags::invisible_helper_creationflags(),
+        nice: None,
+        address_space_limit_bytes: None,
+    });
+    if process.start().is_ok() && process.wait(Some(Duration::from_secs(3))).is_err() {
+        let _ = process.kill();
     }
 }
 

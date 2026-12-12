@@ -13,6 +13,8 @@ mod lokr;
 pub(crate) use lokr::catalog;
 #[path = "secret_prompt/doctor_prompt.rs"]
 mod doctor_prompt;
+#[path = "secret_prompt/session.rs"]
+mod session;
 #[path = "secret_prompt/sink.rs"]
 mod sink;
 #[path = "secret_prompt/sudo.rs"]
