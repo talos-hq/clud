@@ -5,7 +5,14 @@
 //! A wheel install ships the bridge next to the `clud` binary, so the venv's
 //! `python` beside the running executable can import it. A native install
 //! (`install.sh`) has no such sibling: it runs the sources embedded in this
-//! binary through `uv`, and registers nothing only when `uv` is absent too.
+//! binary from a persistent venv that `uv` builds once, and registers nothing
+//! only when `uv` is absent too.
+//!
+//! The registered command is that venv's `python`, never a resident `uv run`:
+//! every agent session keeps its bridge alive for hours, and a live `uv run`
+//! holds a shared lock on the uv cache for its whole life, so `uv cache prune`
+//! could never run on a busy machine (#3170). `uv run` remains only as the
+//! fallback when the venv cannot be built.
 
 use std::path::{Path, PathBuf};
 
@@ -200,11 +207,22 @@ fn config_arg_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<S
     Some(format!("--mcp-config={config}"))
 }
 
-/// The server entry for a native install: `uv` supplies Python and the `mcp`
-/// package, and the embedded sources are unpacked for `PYTHONPATH`. `-P` keeps
-/// the launch directory off `sys.path`, so a repository's own `clud/` or
-/// `anyio.py` cannot stand in for the bridge; it needs Python 3.11.
+/// The server entry for a native install: the embedded sources are unpacked
+/// for `PYTHONPATH` and run by the bridge venv's `python`, which `uv` builds
+/// once (#3170). `-P` keeps the launch directory off `sys.path`, so a
+/// repository's own `clud/` or `anyio.py` cannot stand in for the bridge; it
+/// needs Python 3.11.
 fn native_server(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<serde_json::Value> {
+    native_server_with(exe_dir, path_env, state_root, materialize_venv)
+}
+
+/// [`native_server`] with the venv builder injected, so tests never run `uv`.
+fn native_server_with(
+    exe_dir: &Path,
+    path_env: &str,
+    state_root: &Path,
+    materialize: impl FnOnce(&Path, &Path) -> bool,
+) -> Option<serde_json::Value> {
     let uv = crate::shim_uv::discover_uv(path_env, state_root)?;
     let package_root = unpack_bridge(state_root).ok()?;
     let clud = if crate::platform::host::WINDOWS {
@@ -212,18 +230,146 @@ fn native_server(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<se
     } else {
         "clud"
     };
+    let env = serde_json::json!({
+        "PYTHONPATH": package_root.to_string_lossy(),
+        "CLUD_BIN": exe_dir.join(clud).to_string_lossy(),
+    });
+    let venv = bridge_venv_dir(state_root);
+    if venv_ready(&venv) || materialize(&uv, &venv) {
+        return Some(serde_json::json!({
+            "type": "stdio",
+            "command": venv_python(&venv).to_string_lossy(),
+            "args": ["-P", "-m", "clud.mcp_server"],
+            "env": env,
+        }));
+    }
+    // Fallback only: a resident `uv run` pins the uv cache lock (#3170).
     Some(serde_json::json!({
         "type": "stdio",
         "command": uv.to_string_lossy(),
         "args": [
-            "run", "--no-project", "--python", ">=3.11", "--with", BRIDGE_MCP_REQUIREMENT,
-            "python", "-P", "-m", "clud.mcp_server",
+            "run", "--no-project", "--python", BRIDGE_PYTHON_REQUIREMENT,
+            "--with", BRIDGE_MCP_REQUIREMENT, "python", "-P", "-m", "clud.mcp_server",
         ],
-        "env": {
-            "PYTHONPATH": package_root.to_string_lossy(),
-            "CLUD_BIN": exe_dir.join(clud).to_string_lossy(),
-        },
+        "env": env,
     }))
+}
+
+/// The Python the bridge needs (`-P` arrived in 3.11).
+const BRIDGE_PYTHON_REQUIREMENT: &str = ">=3.11";
+
+/// Written last into a finished bridge venv; holds the requirements it was
+/// built for, so a half-built or outdated venv is never registered.
+const VENV_READY_MARKER: &str = ".clud-bridge-ready";
+
+fn venv_ready_stamp() -> String {
+    format!("python{BRIDGE_PYTHON_REQUIREMENT} {BRIDGE_MCP_REQUIREMENT}\n")
+}
+
+/// The persistent bridge venv. Keyed by the `mcp` requirement rather than the
+/// clud version, so upgrades reuse one venv instead of leaving one per release.
+fn bridge_venv_dir(state_root: &Path) -> PathBuf {
+    let key: String = BRIDGE_MCP_REQUIREMENT
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    state_root.join("mcp-bridge").join(format!("venv-{key}"))
+}
+
+fn venv_python(venv: &Path) -> PathBuf {
+    if crate::platform::host::WINDOWS {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    }
+}
+
+/// A finished venv whose base interpreter still exists. A uv-managed Python
+/// that was since removed leaves `pyvenv.cfg`'s `home` dangling; rebuild then.
+fn venv_ready(venv: &Path) -> bool {
+    let stamp = std::fs::read_to_string(venv.join(VENV_READY_MARKER)).unwrap_or_default();
+    if stamp != venv_ready_stamp() || !venv_python(venv).is_file() {
+        return false;
+    }
+    let cfg = std::fs::read_to_string(venv.join("pyvenv.cfg")).unwrap_or_default();
+    cfg.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "home")
+        .is_some_and(|(_, home)| Path::new(home.trim()).is_dir())
+}
+
+/// Builds the bridge venv with two short-lived `uv` calls (`uv venv`, then
+/// `uv pip install`), serialized across concurrent launches by a file lock.
+/// Returns whether the venv is ready. No total deadline: like other installs
+/// it relies on uv's own network timeouts (DD-246).
+fn materialize_venv(uv: &Path, venv: &Path) -> bool {
+    // Unit tests pin argv and must never run a real (or fake) `uv`.
+    if cfg!(test) {
+        return false;
+    }
+    let Some(parent) = venv.parent() else {
+        return false;
+    };
+    let Ok(_lock) = crate::shim_uv::acquire_install_lock(parent) else {
+        return false;
+    };
+    if venv_ready(venv) {
+        return true; // another launch built it while we waited
+    }
+    eprintln!("[clud] preparing the clud MCP bridge environment (one time)...");
+    match std::fs::remove_dir_all(venv) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let uv = uv.to_string_lossy().into_owned();
+    let venv_arg = venv.to_string_lossy().into_owned();
+    let python = venv_python(venv).to_string_lossy().into_owned();
+    let steps = [
+        vec![
+            uv.clone(),
+            "venv".into(),
+            "--no-project".into(),
+            "--python".into(),
+            BRIDGE_PYTHON_REQUIREMENT.into(),
+            venv_arg,
+        ],
+        vec![
+            uv,
+            "pip".into(),
+            "install".into(),
+            "--python".into(),
+            python,
+            BRIDGE_MCP_REQUIREMENT.into(),
+        ],
+    ];
+    for argv in steps {
+        // Run outside any project so a repo's `uv.toml` / `pyproject.toml`
+        // cannot steer the bridge's interpreter or packages.
+        match crate::loop_spec::run_capture(argv, Some(parent)) {
+            Ok((0, _)) => {}
+            Ok((code, output)) => {
+                eprintln!("[clud] building the MCP bridge venv failed ({code}): {output}");
+                return false;
+            }
+            Err(error) => {
+                eprintln!("[clud] building the MCP bridge venv failed: {error}");
+                return false;
+            }
+        }
+    }
+    crate::fs_private::write_private_atomic(
+        &venv.join(VENV_READY_MARKER),
+        venv_ready_stamp().as_bytes(),
+    )
+    .is_ok()
+        && venv_ready(venv)
 }
 
 /// Writes any embedded source that is missing or differs, under a per-version
@@ -354,7 +500,8 @@ mod tests {
     #[test]
     fn a_native_install_runs_the_embedded_bridge_through_uv() {
         // A native `install.sh` binary has no sibling interpreter, and used to
-        // lose every `mcp__clud__*` tool for that reason.
+        // lose every `mcp__clud__*` tool for that reason. Unit tests never
+        // build the venv, so this is the `uv run` fallback.
         let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -389,6 +536,108 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(&*exe_dir.path().to_string_lossy()));
+    }
+
+    /// Lays out what `uv venv` + `uv pip install` leave behind, so the tests
+    /// can stand in for `materialize_venv` without running `uv`.
+    fn fake_ready_venv(venv: &Path, home: &Path) {
+        let python = venv_python(venv);
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, b"").unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}\nversion_info = 3.12.0\n", home.display()),
+        )
+        .unwrap();
+        std::fs::write(venv.join(VENV_READY_MARKER), venv_ready_stamp()).unwrap();
+    }
+
+    fn args_of(server: &serde_json::Value) -> Vec<String> {
+        server["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_native_install_execs_the_bridge_venv_python_not_a_resident_uv_run() {
+        // #3170: a long-lived `uv run` parent held the uv cache lock for the
+        // whole agent session, so `uv cache prune` blocked forever.
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = path_with_fake_uv(uv_dir.path());
+        let mut built = None;
+        let server = native_server_with(exe_dir.path(), &path, state.path(), |uv, venv| {
+            assert!(uv.starts_with(uv_dir.path()), "{uv:?}");
+            fake_ready_venv(venv, uv_dir.path());
+            built = Some(venv.to_path_buf());
+            true
+        })
+        .unwrap();
+        let venv = built.expect("the venv is built on first use");
+        assert!(
+            venv.starts_with(state.path().join("mcp-bridge")),
+            "{venv:?}"
+        );
+        assert_eq!(
+            server["command"].as_str().unwrap(),
+            venv_python(&venv).to_string_lossy()
+        );
+        assert_eq!(args_of(&server), ["-P", "-m", "clud.mcp_server"]);
+        let root = PathBuf::from(server["env"]["PYTHONPATH"].as_str().unwrap());
+        assert!(root.join("clud").join("mcp_server.py").is_file());
+        assert!(server["env"]["CLUD_BIN"]
+            .as_str()
+            .unwrap()
+            .starts_with(&*exe_dir.path().to_string_lossy()));
+    }
+
+    #[test]
+    fn a_ready_bridge_venv_is_reused_without_running_uv() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = path_with_fake_uv(uv_dir.path());
+        let venv = bridge_venv_dir(state.path());
+        fake_ready_venv(&venv, uv_dir.path());
+        let server = native_server_with(exe_dir.path(), &path, state.path(), |_, _| {
+            panic!("a ready venv must not be rebuilt")
+        })
+        .unwrap();
+        assert_eq!(
+            server["command"].as_str().unwrap(),
+            venv_python(&venv).to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn an_unfinished_or_orphaned_bridge_venv_is_not_ready() {
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let venv = bridge_venv_dir(state.path());
+        assert!(!venv_ready(&venv), "missing");
+        fake_ready_venv(&venv, home.path());
+        assert!(venv_ready(&venv));
+        // Built for another `mcp` requirement.
+        std::fs::write(venv.join(VENV_READY_MARKER), "python>=3.11 mcp>=1\n").unwrap();
+        assert!(!venv_ready(&venv), "stale stamp");
+        // Its base interpreter (e.g. a removed uv-managed Python) is gone.
+        fake_ready_venv(&venv, &home.path().join("gone"));
+        assert!(!venv_ready(&venv), "dangling home");
+    }
+
+    #[test]
+    fn a_venv_build_failure_falls_back_to_uv_run() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = path_with_fake_uv(uv_dir.path());
+        let server = native_server_with(exe_dir.path(), &path, state.path(), |_, _| false).unwrap();
+        assert!(server["command"].as_str().unwrap().contains("uv"));
+        assert_eq!(&args_of(&server)[..2], ["run", "--no-project"]);
     }
 
     #[test]

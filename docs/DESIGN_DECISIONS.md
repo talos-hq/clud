@@ -9344,3 +9344,30 @@ removes.
 - **Orthogonal feature-branch mode & universal `--admin` ban:** ban `gh pr merge --admin` across every grind role in `block_bad_cmd_grind_caps.rs`, keep `grind/meta-*` orthogonal to `grind/stack-*`, and unify `clud grind reconcile` across both prefixes with a zero-spam marker-less happy path for `grind/stack-*` while keeping `no_overlap` scoped strictly to `grind/meta-*`.
 
 
+
+## DD-249: the native MCP bridge runs from a persistent venv, never a resident `uv run`
+
+**Status:** Accepted (#3170).
+
+**Context:** A native install (no `python` beside `clud`) registered the
+bridge as `uv run --no-project --python >=3.11 --with mcp>=2.1 python -P -m
+clud.mcp_server`. Every agent session keeps its MCP server alive for hours or
+days, and a live `uv run` holds a shared lock on the uv cache for its whole
+life, so `uv cache prune` waited forever on any busy machine while the cache
+grew past 130 GB.
+
+**Decision:** `command/mcp_config.rs` builds one persistent venv under
+`~/.clud/state/mcp-bridge/venv-<mcp requirement>/` with two short-lived calls
+(`uv venv --no-project --python >=3.11`, then `uv pip install mcp>=2.1`),
+serialized by a file lock and finished by a stamp file written last. The
+registered command is that venv's `python -P -m clud.mcp_server`, so no uv
+process outlives the build. A venv with a stale stamp or a dangling base
+interpreter (`pyvenv.cfg` `home`) is rebuilt. `uv run` stays only as the
+fallback when the build fails, so a first launch still gets the bridge.
+
+**Why not `uv run --no-cache`?** It would download `mcp` and its dependencies
+again on every session start. **Why not exec-replace `uv`?** uv offers no exec
+mode on every platform (Windows has no `exec`), and a clud launcher process
+would add a resident process per session. **Why key the venv by requirement,
+not clud version?** One venv survives upgrades instead of leaving one per
+release, and it only changes when the `mcp` pin does.
