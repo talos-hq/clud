@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -94,9 +95,31 @@ def test_registry_lists_every_alias_the_session_installs() -> None:
     assert {"python", "python3", "gh", "git", "rm", "safe-rm"} <= names  # python-name-lint: allow
     assert "gh" in PASSTHROUGH
     assert "git" in PASSTHROUGH
+    assert "info" in PASSTHROUGH
     assert "rm" in PASSTHROUGH
     assert "safe-rm" in NATIVE
     assert "safe-mktemp" in NATIVE
+
+
+def test_info_snapshot_requires_a_session_and_no_arguments(tmp_path: Path) -> None:
+    shim, real, _ = _world(tmp_path, "info")
+    env = _base_env(tmp_path, shim.parent, real.parent)
+    assert _run(["info"], env, tmp_path).returncode == 37
+    env.update(session_env(SHIM, shim.parent))
+    assert _run(["info", "coreutils"], env, tmp_path).returncode == 37
+    result = _run(["info"], env, tmp_path)
+    assert result.returncode == 0, result
+    assert re.search(r"CPU: .+ \(\d+ logical CPUs\), [\d.]+% load", result.stdout)
+    assert re.search(
+        r"Memory: [\d.]+ GiB total, [\d.]+ GiB allocated, [\d.]+ GiB available",
+        result.stdout,
+    )
+    assert "Overcommitted:" in result.stdout
+    assert "GPU: unavailable (VRAM unavailable)" in result.stdout
+    assert "Disk /:" in result.stdout
+    for session in _stale_sessions(tmp_path, shim).values():
+        stale = _base_env(tmp_path, shim.parent, real.parent) | session
+        assert _run(["info"], stale, tmp_path).returncode == 37
 
 
 @pytest.mark.parametrize("name", PASSTHROUGH)
@@ -136,7 +159,7 @@ def _stale_sessions(tmp_path: Path, shim: Path) -> dict[str, dict[str, str]]:
             if key.endswith("_TARGET"):
                 for label, target in targets.items():
                     stale[label] = {**valid, key: target}
-    if shim.name == "rm":
+    if shim.name in {"rm", "info"}:
         stale["alias dir gone"] = {**valid, REGISTRY["session_dir_key"]: str(tmp_path / "gone")}
     return stale
 

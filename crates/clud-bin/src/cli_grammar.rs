@@ -312,7 +312,7 @@ fn dedup<'a>(items: &[&'a str]) -> Vec<&'a str> {
 fn personality_summary(personality: Personality) -> &'static str {
     match personality {
         Personality::CmdScan => "PreToolUse command scanner (`block_bad_cmd`)",
-        Personality::Shim => "session shim: interpreter, `gh`, `git` and `rm` aliases",
+        Personality::Shim => "session shim: interpreter, `gh`, `git`, `info` and `rm` aliases",
         Personality::Secret => "masked credential prompt (`clud secret`)",
         Personality::Askpass => "`GIT_ASKPASS` / `SSH_ASKPASS` helper",
         Personality::RemoteShell => "remote-assistance PTY session leader",
