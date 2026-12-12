@@ -705,6 +705,19 @@ fn run_fs_kind(state_dir: &Path, spec: GcKindSpec, dry_run: bool) -> Option<i32>
 fn cmd_prune_tmp(dry_run: bool) -> i32 {
     let report = super::session_tmp_cap::enforce_cap(dry_run);
     println!("{}", report.summary_line());
+    // #3200: name the biggest units so an over-cap tree explains itself.
+    if dry_run || report.total_bytes > report.cap {
+        let lines = report.top_unit_lines();
+        if !lines.is_empty() {
+            println!("tmp: biggest units:");
+        }
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    for line in report.ceiling_warnings() {
+        eprintln!("{line}");
+    }
     if let Some(line) = report.undeletable.summary_line() {
         eprintln!("tmp: {line}");
     }

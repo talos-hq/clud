@@ -45,10 +45,18 @@ pub fn maybe_sweep_session_tmp() {
 /// `tmp.max_bytes`. Runs after the age pass so it sizes what survived.
 fn enforce_size_cap(state_dir: Option<&Path>) {
     let report = session_tmp_cap::enforce_cap(false);
-    if report.evicted == 0 && report.failed == 0 && report.liveness_unavailable.is_none() {
+    if report.evicted == 0
+        && report.trimmed == 0
+        && report.failed == 0
+        && report.liveness_unavailable.is_none()
+        && report.over_ceiling.is_empty()
+    {
         return;
     }
     eprintln!("[clud] gc: {}", report.summary_line());
+    for line in report.ceiling_warnings() {
+        eprintln!("[clud] gc: {line}");
+    }
     if let Some(line) = report.undeletable.summary_line() {
         eprintln!("[clud] gc: tmp: {line}");
     }
@@ -61,6 +69,16 @@ fn enforce_size_cap(state_dir: Option<&Path>) {
                 ("cap", json!(report.cap)),
                 ("evicted", json!(report.evicted)),
                 ("reclaimed_bytes", json!(report.reclaimed_bytes)),
+                ("trimmed", json!(report.trimmed)),
+                ("trimmed_bytes", json!(report.trimmed_bytes)),
+                (
+                    "over_ceiling",
+                    json!(report
+                        .over_ceiling
+                        .iter()
+                        .map(|u| json!({"path": u.path, "bytes": u.bytes}))
+                        .collect::<Vec<_>>()),
+                ),
                 ("kept_live", json!(report.kept_live)),
                 ("kept_unknown", json!(report.kept_unknown)),
                 ("liveness_unavailable", json!(report.liveness_unavailable)),

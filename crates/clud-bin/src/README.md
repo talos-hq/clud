@@ -526,6 +526,7 @@ which test tier a change belongs in — lives in
 - `gc/worktree_registrations.rs` — dead `git worktree` registration count + prune (#2397);
   `clud gc prune worktree-registrations` ([contract](../../../docs/architecture/gc-and-registry.md)).
 - `gc/session_tmp_cap.rs` — `tmp.max_bytes` size cap for `~/.clud/tmp` (#2397, DD-194); `clud gc prune tmp`.
+- `gc/session_tmp_ceiling.rs` — `tmp.live_unit_max_bytes`: cold build state evicted from live units over the ceiling (#3200, DD-249).
 - `gc/undeletable.rs` — aggregates deletion failures into the single "N paths could not be removed" line (#2397).
 - `gc/` - `clud gc list` / `prune` / `purge` / `all` / `reconcile` CLI handlers and
   daemon-watch root derivation. The GC registry and its shared watcher live inside

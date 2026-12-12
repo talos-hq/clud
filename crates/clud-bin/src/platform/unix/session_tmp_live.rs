@@ -504,6 +504,12 @@ pub fn task_has_exited(pid: u32) -> bool {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Hard-link count of a regular file (#3200). A shared inode's mtime belongs
+/// to every directory that links it, so the session-temp idle test ignores it.
+pub fn hard_link_count(_path: &Path, meta: &fs::Metadata) -> Option<u64> {
+    Some(meta.nlink())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

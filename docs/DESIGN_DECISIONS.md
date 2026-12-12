@@ -9300,4 +9300,29 @@ removes.
 - **Universal combined-tip receipt & stack hygiene:** every `assemble:`/`fixup:`/`eject:` must return a passing SHA-bound gate receipt (`gate_passed && verified_head_sha === head_sha && gate_commands_run.length > 0`), plus `prooft` attestation when `attestation.mode === "enforcing"`. Isolate trust-surface / `size:L+` / P0 / non-routine CI-tier goals (`standalone: true`), enforce soft diff-size early-flush (~2,000 LOC) and single-PR ejection, never burn GitHub's 10-closer auto-close slots on `Closes #<draft-pr>`, and close `#11+` issues post-merge.
 - **Orthogonal feature-branch mode & universal `--admin` ban:** ban `gh pr merge --admin` across every grind role in `block_bad_cmd_grind_caps.rs`, keep `grind/meta-*` orthogonal to `grind/stack-*`, and unify `clud grind reconcile` across both prefixes with a zero-spam marker-less happy path for `grind/stack-*` while keeping `no_overlap` scoped strictly to `grind/meta-*`.
 
+## DD-249: a live session-temp unit has a ceiling, enforced by evicting cold build state beneath it
 
+**Status:** Accepted (#3200). Extends [DD-194](#dd-194-session-temp-is-capped-by-size-evicting-only-idle-units-oldest-first).
+
+**Context:** `~/.clud/tmp` reached 214 GB against the 10 GiB `tmp.max_bytes` cap. One live
+session scratchpad held 124 GB of private soldr roots and cargo target dirs, and DD-194 never
+touches a live unit. A dead 29 GB unit also stayed "not idle" because soldr hard-links
+toolchain-store objects into its roots, and an in-place rewrite of a shared inode bumped the
+newest mtime of every unit linking it.
+
+**Decision:** the idle measurement ignores regular files with more than one hard link. While the
+tree is still over the cap, a kept unit above `tmp.live_unit_max_bytes` (default 50 GiB) loses
+directories beneath it that carry a build-cache marker, are quiet for 24 h, and contain no process
+cwd or environment path, oldest first until it fits. A unit that cannot be brought under the
+ceiling is reported by name.
+
+**Why markers and not any cold subdirectory:** a live session's plain data (results, notes, a
+cloned repo) is not regenerable, and deleting it is DD-141's failure. Build caches are rebuilt on
+demand, and every tool that writes one marks it.
+
+**Why not evict whole live units past a ceiling:** that deletes the session's recently written
+content; the trim removes only state the build tool regenerates.
+
+**Consequences:** a session whose bulk is plain data can still exceed the ceiling; it is warned
+about, not forced. Contract:
+[gc-and-registry.md](architecture/gc-and-registry.md#filesystem-sweeps-non-registry).

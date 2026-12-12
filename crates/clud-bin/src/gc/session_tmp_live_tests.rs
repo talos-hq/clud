@@ -79,6 +79,7 @@ fn facts(cwd: Option<&str>, env: &[&str]) -> ProcFacts {
     ProcFacts {
         cwd: cwd.map(PathBuf::from),
         environ: env.iter().map(Into::into).collect(),
+        cmd: Vec::new(),
         zombie: false,
         same_user: true,
         desktop_service: false,
