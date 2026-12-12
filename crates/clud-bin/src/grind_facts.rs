@@ -274,7 +274,7 @@ pub fn owners_in(dir: &Path, pr: &str, now: SystemTime) -> Vec<Owner> {
     owners
 }
 
-const USAGE: &str = "usage: clud grind-facts <path|clear|task|owner|directive|directives>
+const USAGE: &str = "usage: clud grind-facts <path|clear|task|stack|owner|directive|directives>
   path   print this session's run-facts file (~/.clud/tmp/grind/<session>.json)
          and mark an existing one as current, so a long run never goes stale
   clear  remove this session's run-facts file and its directives
@@ -285,6 +285,8 @@ const USAGE: &str = "usage: clud grind-facts <path|clear|task|owner|directive|di
          print, as JSON, this run's directives and the agents each reached
   task --checkout <dir> [--] <file>...
          record one worker task's files (the grind planner runs this)
+  stack --checkout <dir> [--draft <pr>]... [--rollup <pr>]... [--branch <name>]...
+         record stacked PR drafts, rollups, and held branches for chaperone caps (#3163)
   owner <pr>
          print, as JSON, every run whose facts record feature PR <pr> and how
          long each has been silent (the /grind router's no-overlap check)";
@@ -311,6 +313,7 @@ fn run_cli_in(
     let action = match args {
         [action] if matches!(action.as_str(), "path" | "clear") => action.as_str(),
         [action, ..] if action == "task" => "task",
+        [action, ..] if action == "stack" => "stack",
         [action, pr] if action == "owner" => {
             let _ = writeln!(out, "{}", owner_report(dir, pr, session_id));
             return 0;
@@ -336,8 +339,123 @@ fn run_cli_in(
     };
     match action {
         "task" => task_cli(&args[1..], &path, out, err),
+        "stack" => stack_cli(&args[1..], &path, out, err),
         "path" => path_cli(dir, &path, out, err),
         _ => clear_cli(dir, &path, out, err),
+    }
+}
+
+#[derive(Default)]
+struct StackRecord {
+    checkout: Option<PathBuf>,
+    drafts: Vec<String>,
+    rollups: Vec<String>,
+    branches: Vec<String>,
+}
+
+fn parse_stack_args(args: &[String]) -> Result<StackRecord, String> {
+    let mut rec = StackRecord::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let val = args
+            .get(i + 1)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        match flag {
+            "--checkout" => rec.checkout = Some(PathBuf::from(val)),
+            "--draft" => rec.drafts.push(val.clone()),
+            "--rollup" => rec.rollups.push(val.clone()),
+            "--branch" => rec.branches.push(val.clone()),
+            _ => return Err(format!("unknown argument `{flag}`")),
+        }
+        i += 2;
+    }
+    if rec.checkout.is_none() {
+        return Err("--checkout <dir> is required".into());
+    }
+    if rec.drafts.is_empty() && rec.rollups.is_empty() && rec.branches.is_empty() {
+        return Err("provide at least one --draft, --rollup, or --branch".into());
+    }
+    Ok(rec)
+}
+
+fn append_unique_strings(
+    object: &mut serde_json::Map<String, Value>,
+    key: &str,
+    items: &[String],
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let arr = object
+        .entry(key)
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| format!("facts' {key} is not an array"))?;
+    for item in items {
+        let v = Value::String(item.clone());
+        if !arr.contains(&v) {
+            arr.push(v);
+        }
+    }
+    Ok(())
+}
+
+fn record_stack(path: &Path, rec: &StackRecord) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let lock_file = acquire_task_lock(&path.with_extension("lock"))?;
+    let checkout = rec.checkout.as_deref().ok_or("missing checkout")?;
+    let result = (|| {
+        let mut facts: Value = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("parse facts: {e}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(error) => return Err(format!("read facts: {error}")),
+        };
+        let object = repo_entry_mut(&mut facts, checkout)?;
+        append_unique_strings(object, "stack_drafts", &rec.drafts)?;
+        append_unique_strings(object, "stack_rollups", &rec.rollups)?;
+        append_unique_strings(object, "stack_branches", &rec.branches)?;
+        let text = serde_json::to_string_pretty(&facts).map_err(|e| e.to_string())?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, text).map_err(|e| format!("write facts: {e}"))?;
+        std::fs::rename(&temp, path).map_err(|e| format!("replace facts: {e}"))?;
+        Ok(())
+    })();
+    drop(lock_file);
+    result
+}
+
+/// `clud grind-facts stack ...`: record stacked drafts, rollups, and held branches (#3163).
+fn stack_cli(
+    args: &[String],
+    path: &Path,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let rec = match parse_stack_args(args) {
+        Ok(rec) => rec,
+        Err(error) => {
+            let _ = writeln!(err, "clud grind-facts stack: {error}\n{USAGE}");
+            return 2;
+        }
+    };
+    match record_stack(path, &rec) {
+        Ok(()) => {
+            let _ = writeln!(
+                out,
+                "recorded stack facts: {} draft(s), {} rollup(s), {} branch(es)",
+                rec.drafts.len(),
+                rec.rollups.len(),
+                rec.branches.len()
+            );
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(err, "clud grind-facts stack: {error}");
+            1
+        }
     }
 }
 
@@ -954,5 +1072,54 @@ pub(crate) mod tests {
         assert!(pending(&dir, A, "w1", SystemTime::now()).is_empty());
         assert_eq!(cli(&["path"], Some(A), &dir).0, 0);
         assert_eq!(pending(&dir, A, "w1", SystemTime::now()).len(), 1);
+    }
+
+    #[test]
+    fn stack_cli_records_and_deduplicates_drafts_rollups_and_branches() {
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dir = root.path().join("grind");
+        std::fs::create_dir_all(&dir).unwrap();
+        let checkout = root.path().join("repo");
+        write(&dir, A, r#"{"mode":"sequential"}"#);
+        let co = checkout.to_string_lossy().into_owned();
+        let (code, _, _) = cli(
+            &[
+                "stack",
+                "--checkout",
+                &co,
+                "--draft",
+                "101",
+                "--rollup",
+                "200",
+                "--branch",
+                "grind/r1/1",
+            ],
+            Some(A),
+            &dir,
+        );
+        assert_eq!(code, 0);
+        let (code2, _, _) = cli(
+            &[
+                "stack",
+                "--checkout",
+                &co,
+                "--draft",
+                "101",
+                "--draft",
+                "102",
+                "--branch",
+                "grind/r1/1",
+            ],
+            Some(A),
+            &dir,
+        );
+        assert_eq!(code2, 0);
+        let Lookup::Found(facts) = lookup_in(&dir, Some(A), SystemTime::now()) else {
+            panic!("expected facts");
+        };
+        assert_eq!(facts["stack_drafts"], serde_json::json!(["101", "102"]));
+        assert_eq!(facts["stack_rollups"], serde_json::json!(["200"]));
+        assert_eq!(facts["stack_branches"], serde_json::json!(["grind/r1/1"]));
+        assert_eq!(cli(&["stack", "--checkout", &co], Some(A), &dir).0, 2);
     }
 }

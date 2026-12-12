@@ -194,3 +194,49 @@ def test_attest_environment_sets_soldr_remote_build_only_when_enabled() -> None:
     assert enabled["CLUD_ATTEST_SOLDR_REMOTE"] == "1"
     explicit = push.attest_environment({"SOLDR_REMOTE_BUILD": "0"}, use_remote_soldr=True)
     assert explicit["SOLDR_REMOTE_BUILD"] == "0"
+
+
+def test_draft_and_replace_remote_head_flags_in_plan() -> None:
+    old_sha = "a" * 40
+    steps = push.plan(
+        "feat/x",
+        python="py",
+        cross=False,
+        test=False,
+        pr=True,
+        draft=True,
+        replace_remote_head=old_sha,
+    )
+    assert [s.name for s in steps] == ["attest", "push", "pr"]
+    expected_push = (
+        f"git push --force-with-lease=refs/heads/feat/x:{old_sha} -u origin HEAD:refs/heads/feat/x"
+    )
+    assert _argv(steps)[1] == expected_push
+    assert _argv(steps)[2] == "gh pr create --draft --fill --base main --head feat/x"
+
+
+def test_replace_remote_head_rejects_invalid_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
+    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    assert push.main(["--replace-remote-head", "not-a-sha"], run=lambda argv: 0) == 2
+    assert push.main(["--replace-remote-head", ""], run=lambda argv: 0) == 2
+
+
+def test_main_forwards_draft_and_replace_remote_head(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    old_sha = "0123456789abcdef" * 2 + "01234567"
+    answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
+    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(push, "soldr_is_paired", lambda env: False)
+    monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
+    seen: list[list[str]] = []
+    rc = push.main(
+        ["--local", "--draft", "--replace-remote-head", old_sha],
+        run=lambda argv: seen.append(list(argv)) or 0,
+        env={},
+        repo_root=tmp_path,
+    )
+    assert rc == 0
+    assert any(f"--force-with-lease=refs/heads/feat/x:{old_sha}" in cmd for cmd in seen)
+    assert any(cmd[:3] == ["gh", "pr", "create"] and "--draft" in cmd for cmd in seen)

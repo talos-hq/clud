@@ -124,9 +124,15 @@ MODELS_Q = _q(
 )
 MERGE_Q = _q("Merge", "What happens to the feature PR when every goal has landed?", MERGE_OPTS)
 PROBLEMS_Q = _q("Problems", "Where do problems found during the run go?", PROBLEM_OPTS)
-CI_Q = _q("Local CI", "Run the ci.yml job locally under act before each push?", ["Yes", "No"])
-SCRIPTS_Q = _q(
-    "Scripts", "Found ./lint and ./test. Run them before each push?", ["Both", "Neither"]
+STACKING_Q = _q(
+    "PR stacking",
+    "Batch compatible PRs into stacked rollups verified as one unit?",
+    ["Up to 5 at a time (Recommended)", "Up to 10 at a time", "Just 1 at a time"],
+)
+LOCAL_GATE_Q = _q(
+    "Local gate",
+    "Which local validation gate should run before each push?",
+    ["./lint + ./test", "Neither"],
 )
 REGROUP_Q = _q(
     "Regroup",
@@ -792,9 +798,9 @@ def test_u10_u12_every_question_in_one_round_and_none_after_prework(
     )
     main = [
         *_route_and_plan(h, meta, docs + cli),
-        # Call 1: the repo and the plan. Call 2: the run's policies.
-        _after(_saw("README.md"), _ask(_dirty_q(carry=True), REGROUP_Q, MODE_Q, MODELS_Q)),
-        _after(_saw("Keep as is"), _ask(CI_Q, SCRIPTS_Q, MERGE_Q, PROBLEMS_Q)),
+        # Call 1: repo and execution shape. Call 2: run policies (#3163).
+        _after(_saw("README.md"), _ask(_dirty_q(carry=True), REGROUP_Q, MODE_Q, STACKING_Q)),
+        _after(_saw("Keep as is"), _ask(MODELS_Q, LOCAL_GATE_Q, MERGE_Q, PROBLEMS_Q)),
         _after(
             _saw("Decide later"),
             _bash(f"git -C {repo} stash push -q -u -m {stash} -- . {EXCLUDE}"),
@@ -814,8 +820,8 @@ def test_u10_u12_every_question_in_one_round_and_none_after_prework(
         "Dirty repo": "Stash it",
         "Regroup": "Keep as is",
         "Mode": "Sequential",
-        "Local CI": "No",
-        "Scripts": "Neither",
+        "PR stacking": "Up to 5 at a time (Recommended)",
+        "Local gate": "Neither",
         "Merge": "Decide later",
         "Problems": PROBLEM_OPTS[0],
     }
@@ -827,7 +833,16 @@ def test_u10_u12_every_question_in_one_round_and_none_after_prework(
     assert all(len(c["tool_input"]["questions"]) <= 4 for c in calls), calls
     headers = [q["header"] for q in _questions(result)]
     assert sorted(headers) == sorted(
-        ["Dirty repo", "Regroup", "Mode", "Models", "Local CI", "Scripts", "Merge", "Problems"]
+        [
+            "Dirty repo",
+            "Regroup",
+            "Mode",
+            "PR stacking",
+            "Models",
+            "Local gate",
+            "Merge",
+            "Problems",
+        ]
     ), headers
     texts = [q["question"] for q in _questions(result)]
     assert len(set(texts)) == len(texts), texts
