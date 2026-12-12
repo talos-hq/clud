@@ -14,7 +14,7 @@ The line above lists the repository's `./lint` and `./test` scripts and the
 files they delegate to. If it still shows a command instead of that report
 (the harness did not run it, or `clud` is missing), run `clud grind-scripts`
 yourself from the repository root. If that fails too, treat the repository as
-having no scripts and skip the scripts question.
+having no scripts and rely on `detect_gate.py` for the Local gate question.
 
 # /grind
 
@@ -102,7 +102,7 @@ included), write no run facts, and create nothing.
 in more than one repository, group them by repository, in order. Each group
 gets its own checkout (a sister checkout per `/clud-extern-repos`, created
 only with the consent rules that skill states), `github_repo` and default
-branch. Ask the Scripts and CI questions once per repository; Mode, Models
+branch. Ask the Local gate question once per repository; Mode, PR stacking, Models
 and Problem reporting stay shared. Record one `repos` entry per group
 (section 3), and in section 4 start one `grind-run` per repository **in the
 same message**, so they run concurrently, each with that repository's
@@ -277,16 +277,27 @@ action right after the round, before prework:
 
 A clean tree records `preflight.action: "none"`.
 
+**Gate & stacking preflight (#3163).** Run
+`clud tool run grind/detect_gate.py -- --repo <checkout> --github-repo <github-repo> --base <main>`
+before section 2 so the question round knows the repo's local gate (`./push`,
+`soldr`, `./lint`/`./test`), `attestation` tier (`enforcing` | `shadow` |
+`none`, `fast_path_pr`, `binding`, `--draft`/`--no-pr`/`--replace-remote-head`),
+`ci_surface` (`pr_workflows`, `draft_guarded_pr_workflows`,
+`merge_group_workflows`, `unfiltered_push_workflows`), and recommended
+`stacking` (`recommended`, `default_size`, `holding_mode`: `draft_pr` |
+`branch_only` | `local_branch`).
+
 **Feature-base CI triggers (#1893).** When the plan has a feature stage,
 check that a goal PR into the feature branch triggers CI at all:
 `"$CLUD_EXE" tool run github/pr_merge_watch.py -- --repo <github-repo> --triggers-for-base grind/meta-<M>-<run-id>`.
 It prints `{pr_workflows, dispatchable}`. An empty `pr_workflows` (every
 `pull_request` workflow filters that base out) goes in the plan comment and
-adds one question to the round, before any work: dispatch CI per goal head
-(`gh workflow run <wf> --ref <goal-branch>` for a `dispatchable` workflow,
-watched with `github/run_watch.py`), widen the workflow's `branches:` filter
-as a bug-stage goal, or validate locally only. Record the answer as
-`preflight.ci_fallback`; the chaperone applies it to `no_trigger_for_base`.
+is handled inside the **Local gate** question below (never as a 9th question):
+dispatch CI per goal head (`gh workflow run <wf> --ref <goal-branch>` for a
+`dispatchable` workflow, watched with `github/run_watch.py`), widen the
+workflow's `branches:` filter as a bug-stage goal, or validate locally only.
+Record the answer as `preflight.ci_fallback`; the chaperone applies it to
+`no_trigger_for_base`.
 
 ## 2. One question round
 
@@ -294,8 +305,8 @@ At most 2 AskUserQuestion calls in total, and nothing is asked twice.
 AskUserQuestion takes at most 4 questions per call and 2-4 options per
 question (the user can always type another answer), so the round is fixed:
 
-- **Call 1, the repo and the plan:** Dirty repo, Regroup or Blocking feature PR, Mode, Models.
-- **Call 2, the run's policies:** Local CI, Scripts, Feature merge policy,
+- **Call 1, the repo and execution shape:** Dirty repo, Regroup or Blocking feature PR, Mode, PR stacking.
+- **Call 2, the run's policies:** Models, Local gate, Feature merge policy,
   Problem reporting.
 
 Skip an item whose condition does not hold. Problem reporting is always
@@ -330,20 +341,42 @@ after it, by the main session or anyone else.
   plans, edits, runs local CI and pushes (`workers` at once, default 1); a chaperone per PR takes it from there.
   Uses GitHub's server-side concurrency. (ii) *Sequential* (the
   coordinator, section 4c): one worker at a time in the central checkout
-  takes each task from `origin/<base>` to a pushed PR, a Sonnet chaperone
-  per PR reports problems, and the coordinator schedules each fixup back
-  through the same checkout before new work; no worktrees or sister clones,
-  so every build reuses one warm cache. Best for C++/Rust or other heavy
-  repos where a cold worktree build is expensive. (iii) *Cron*: one issue per `/loop` tick, each tick a
-  sequential run.
-  For a Rust repo, offer *Sequential* first as "(Recommended)" and state
-  parallel mode's cost in its option text: every worktree starts a cold
-  Cargo target, about 46–72 s and 0.9 GB per worktree for a `check` alone
-  (#1685, #1971).
+  takes each task from `origin/<base>` to a pushed PR (or held draft
+  assembled into stacked rollups of up to `stack_size`), a Sonnet/Haiku
+  chaperone per PR/rollup reports problems, and the coordinator schedules
+  each fixup or single-PR ejection back through the same checkout before new
+  work; no worktrees or sister clones, so every build reuses one warm cache.
+  Best for C++/Rust or other heavy repos where a cold worktree build is
+  expensive, and required for PR stacking (`stack_size > 1`). (iii) *Cron*:
+  one issue per `/loop` tick, each tick a sequential run.
+  For a Rust repo, offer *Sequential* first as "(Recommended)" (likewise for
+  C++ or when PR stacking is recommended) and state parallel mode's cost in
+  its option text:
+  every worktree starts a cold Cargo target, about 46–72 s and 0.9 GB per
+  worktree for a `check` alone (#1685, #1971).
   In parallel mode, keep Cargo targets private while integrators can build or
   test different branches concurrently. An operator may opt in to a shared
   `CARGO_TARGET_DIR` only when builds and tests are serialized, following
   `/clud-git`'s Rust target directory guidance (#1685).
+- **PR stacking** (asked when ≥ 2 runnable, non-human-gated goals exist;
+  skipped with `stack_size: 1` for single-goal runs or when every goal is
+  `standalone: true`): batch compatible changes into one rollup PR verified
+  and re-attested as a single unit before entering the merge queue (#3163).
+  Options (plus the UI's built-in custom/"Other" integer answer):
+  - **Up to 5 at a time** — labelled `(Recommended)` when `detect_gate.py`
+    reports `stacking.recommended == true` (`has_hosted_ci && has_repo_gate`);
+    include the 1-line `stacking.reason` (`holding_mode` + ~5x CI/queue
+    reduction).
+  - **Up to 10 at a time** — higher batching for large homogeneous small-diff
+    runs; soft diff-size early-flush (~2,000 LOC / 40 files) still applies.
+  - **Just 1 at a time** — labelled `(Recommended)` when
+    `stacking.recommended == false`; bypasses draft holding and assembly.
+  Custom integers `N > 10` clamp at `20` and rely on post-merge cleanup plus
+  `clud grind reconcile` to close issues `#11+` beyond GitHub's 10-closer
+  auto-close cap. When a feature stage exists, note that bug-track work lands
+  on `<main>` in stacks of `stack_size` while feature-track work accumulates
+  on the feature PR (`grind/meta-<M>-<run-id>`). Record `stack_size` and
+  `holding_mode` in `<facts>`.
 - **Models**, one question for the worker (one per goal; with the opt-in
   `pipeline: "staged"`, the planner, editor, reviewer and integrator instead;
   the lander shares the integrator's, prework the planner's). Chaperone
@@ -360,31 +393,20 @@ after it, by the main session or anyone else.
   offer the mixes as aliases. A typed full wire id is sent to the gateway
   as is and is billed outside the pin, which clud cannot refuse on that
   route; record such an answer only after saying so in the question.
-- **Local CI**, asked only when both hold:
-  - `bosn --version` succeeds (bosn is the repo's local CI replay, always
-    latest, never pinned). Otherwise print
-    "bosn not installed; local CI replay skipped" and set CI off. Do not
-    gate on Docker or `docker info`: bosn manages its own runners.
-  - `.github/workflows/ci.yml` exists. Otherwise print
-    "No .github/workflows/ci.yml; local GitHub Actions run skipped" and set CI off.
-
-  The question: run the relevant `ci.yml` jobs locally under bosn
-  (`bosn ci run --workspace . --trigger pr`, or `clud ci [JOB]`) before
-  the push? One full plan at most per change; focused `--job` runs
-  otherwise (ci.md "local CI budget"). This choice is local-only. Remote CI always runs: grind only
-  adds testing, so a user's "skip CI" means skip local validation, never a
-  `[skip ci]` marker, a removed CI-lane label or a disabled workflow (the
-  hook refuses those for every grind role, #1429).
-- **Scripts**, asked once per run and only when the `clud grind-scripts`
-  report above found a `./lint` or `./test`: "Found `./lint` and `./test`.
-  Run them before each push?" (name only what was found). Options: lint and
-  test together, each alone when both exist, and up to four test modes (for
-  example `./test --integration`) discovered by *reading*, never executing,
-  the delegation files the report lists; their help text and comments give
-  each option's description. Always include a "Neither" option, and keep the
-  total at 4 options (the most likely ones); the user can type any other.
-  State in the question that only lint runs before each push: a chosen test
-  script is recorded, but the suites run in required CI (DD-205).
+- **Local gate** (asked once when `detect_gate.py`, `clud grind-scripts`,
+  `bosn` + `.github/workflows/ci.yml`, or `#1893` feature-base CI fallback
+  offers a local validation choice; unifies the old Local CI and Scripts
+  questions):
+  - Offer up to 4 concrete options combining the detected gate (`./push`,
+    `soldr lint`/`test`, `./lint` + `./test` modes discovered by *reading*
+    delegation files, never executing them, plus optional `bosn ci run` when
+    `bosn --version` succeeds and `.github/workflows/ci.yml` exists — never
+    gate on `docker info`, never pin bosn) and a "Focused test only / Neither"
+    option.
+  - This choice is local-only. Remote CI always runs: grind only adds testing,
+    so skipping local checks never adds a `[skip ci]` marker, removes a
+    CI-lane label, or disables a workflow (the hook refuses those for every
+    grind role, #1429).
 - **Feature merge policy** (asked once, only when the plan has feature
   children): `auto` merges the feature PR once it is green, respecting
   branch protection; `decide later` leaves the draft feature PR open for the
@@ -447,7 +469,8 @@ is how 1b's no-overlap check finds that PR on later runs.
 Write `<facts>` (the path `clud grind-facts path` printed):
 
 ```json
-{"mode": "parallel", "ci": false, "scripts": {"lint": "./lint", "test": "./test --integration"},
+{"mode": "sequential", "ci": false, "scripts": {"lint": "./lint", "test": "./test --integration"},
+ "stack_size": 5, "holding_mode": "branch_only", "stack_drafts": [], "stack_rollups": [],
  "preflight": {"action": "stash", "branch": "main", "stash": "grind-<run-id>"},
  "feature_merge": "later", "problem_reporting": "issue",
  "tracks": {"12": "bug", "13": "feature"}, "meta": 100,
@@ -569,31 +592,38 @@ agent); after the question round, tailor the run's workflow, check it, then
 launch it. Contract and invariants: `docs/architecture/grind.md`,
 "Coordinator workflow".
 
-1. **Gate.** `clud tool run grind/detect_gate.py -- --repo <checkout>
-   --github-repo <github-repo> --base <base>` and copy its `gate` and
-   `land` into the args (the order it applies is in grind.md, "Coordinator
-   workflow"). Narrow a `./test` command to the mode the user picked.
-2. **Tasks.** One per approved goal: `{id, issue, title, brief, after,
-   gate, gate_reason}`. `after` lists goals it must wait for to MERGE (the
-   graph's `merge` and `semantic` edges); drop `file_overlap` edges, since
-   tasks already run one at a time in one checkout. `gate: "human"` goals and
-   their dependents are reported as waiting and never started.
+1. **Gate.** Reuse the `detect_gate.py` JSON from section 1c (or re-run if
+   missing) and copy `gate` (including `attestation_mode: attestation.mode`)
+   and `land` into the args. Narrow a `./test` command to the mode the user
+   picked.
+2. **Tasks.** One per approved goal: `{id, issue, title, brief, affinity,
+   standalone, after, gate, gate_reason}`. `affinity` and `standalone` come
+   from `grind-orchestrator` (`standalone: true` for trust-surface edits,
+   `size:L+`, P0/main-red, release bumps, or non-routine CI labels). `after`
+   lists dependencies (`merge` and `semantic` edges; intra-stack
+   `file_overlap`/`semantic` deps in the same affinity bucket run sequentially
+   inside the stack). `gate: "human"` goals and their dependents are reported
+   as waiting and never started.
 3. **Base.** Bugs-only and simple plans use `<main>`. A long-horizon plan
    (a feature stage) passes `feature: {branch}`: tasks branch from and
    target the feature branch, the checkout returns to it between tasks, and
-   one final agent opens or updates the feature PR into `<main>`. Create the
-   feature branch (4b step 1) before launch.
+   one final agent opens or updates the feature PR into `<main>` (DD-096
+   single-closer `Closes #N` lines; never `--admin`). Create the feature
+   branch (4b step 1) before launch.
 4. **Tailor.** Copy `~/.claude/workflows/grind-coord.js` to
    `.clud/grind/<run-id>/coord.js` and write the args to
    `.clud/grind/<run-id>/args.json`:
-   `{repo, github_repo, main, land, gate, feature?, policy: {maxInFlight,
-   maxFixups, maxWatches, chaperoneModel}, tasks}`. Defaults: `maxInFlight`
-   6 (lower it when hosted CI or the merge queue is the bottleneck),
-   `maxFixups` 3, chaperones on `sonnet`. Tailor only what the run needs:
-   task briefs, prompt wording for this repo's gate, policy. Keep the
-   label contract (`work:`, `fixup:`, `cleanup:`, `chaperone:`,
-   `feature-pr`, and `expected head <sha>.` in chaperone prompts) and every
-   invariant in the file header.
+   `{run_id, repo, github_repo, main, land, gate, feature?, policy: {maxInFlight,
+   maxFixups, maxWatches, chaperoneModel, stackSize, holdingMode,
+   maxStackLines, maxPendingDrafts, ejectAfterFixups, maxEjections}, tasks}`.
+   Defaults: `stackSize` from the PR stacking question (`1` bypasses stacking;
+   `5` recommended; `10` or custom clamped at `20`), `holdingMode` from
+   `detect_gate.py` (`draft_pr` | `branch_only` | `local_branch`),
+   `maxInFlight` `2` when `stackSize > 1` (else `6`), `maxFixups` `3`,
+   chaperones on `sonnet` (or `haiku`). Keep the label contract (`work:`,
+   `draft:`, `assemble:`, `fixup:`, `eject:`, `cleanup:`, `chaperone:`,
+   `promote:`, `close-drafts:`, `feature-pr`, and `expected head <sha>.` in
+   chaperone prompts) and every invariant in the file header. Never `--admin`.
 5. **Machine check.** `clud tool run grind/lint_workflow.py --
    .clud/grind/<run-id>/coord.js --args .clud/grind/<run-id>/args.json`.
    Fix every finding and run it again; never launch a script with

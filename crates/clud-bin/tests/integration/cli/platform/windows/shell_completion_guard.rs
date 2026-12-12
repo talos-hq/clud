@@ -149,8 +149,12 @@ fn suppression_collapses_the_snapshot_function_count() {
 
     let guarded = captured_function_count(&bash, &overrides);
 
+    // A handful of non-completion helpers (git-prompt, profile utilities) stay
+    // defined with the guard set; newer Git for Windows images leave ~7 (#3197).
+    // Re-enabled completions would put the count back near the baseline (~90),
+    // so this ceiling plus the ratio check below still catch the #753 regression.
     assert!(
-        guarded <= 5,
+        guarded <= 12,
         "expected the login shell to capture almost nothing with {SUPPRESS_KEY} set, \
          got {guarded} (baseline {baseline}). Git for Windows most likely changed the \
          `test -z \"$WINELOADERNOEXEC\"` guard in /etc/profile.d/git-prompt.sh — \

@@ -868,7 +868,28 @@ returns the checkout to it (`switch --discard-changes`, `fetch`,
 `merge --ff-only`), and the final `feature-pr` agent merges `origin/<main>`
 into it when that is clean, then opens or updates the PR into `<main>`.
 
-**Gate** (`grind/detect_gate.py`; this section owns the order). `./push`
+**Gate & PR stacking** (`grind/detect_gate.py`, #3163, [DD-248](../DESIGN_DECISIONS.md#dd-248-grind-batches-compatible-work-into-configurable-pr-stacks-with-a-universal-combined-tip-receipt-and-zero-admin-merges)).
+`detect_gate.py` runs in preflight (before the question round) and reports
+`gate`, `land`, `attestation` (`enforcing` | `shadow` | `none`, `fast_path_pr`,
+`binding`, `./push` flags), `ci_surface` (`pr_workflows`,
+`draft_guarded_pr_workflows`, `merge_group_workflows`,
+`unfiltered_push_workflows`), and `stacking` (`recommended`, `default_size`,
+`holding_mode`: `draft_pr` | `branch_only` | `local_branch`). The single
+`/grind` skill asks **PR stacking** (`Up to 5 at a time`, `Up to 10 at a
+time`, `Just 1 at a time`, or custom `<= 20`) inside its 2×4 question round
+(collapsing `Local CI` + `Scripts` into **Local gate**). `grind-coord.js`
+handles `stackSize === 1` (1 PR per goal) and `stackSize > 1` (holding bay
+`draft:` → `assemble:` / tail-of-1 `promote:` → `chaperone:` → `fixup:` /
+`eject:` → post-merge `close-drafts:`) with the same `grind-worker` and
+`grind-chaperone` roles (zero new skills, agents, or workflows). Every
+`assemble:`/`fixup:`/`eject:` must return a passing SHA-bound combined-tip
+verification receipt (plus `prooft` attestation when `enforcing`) before any
+chaperone starts. `--admin` merge is banned universally across all grind
+roles (resolving DD-241), and `clud grind reconcile` tracks both
+`grind/meta-*` (feature PRs) and `grind/stack-*` (stacked rollups, with a
+zero-spam marker-less happy path and `#11+` closer cleanup).
+
+**Gate order** (`grind/detect_gate.py`; this section owns the order). `./push`
 first: it proves the attested lanes and pushes, so hosted CI can reduce the
 proven work. Then a Rust workspace: `soldr lint --host-only` and the
 workspace tests on the host (`SOLDR_PORCELAIN=1 soldr cargo test
