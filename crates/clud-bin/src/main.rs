@@ -2058,21 +2058,11 @@ fn prepare_launch_host(
         clud::clud_repo_dev::apply(&loop_spec::git_root_from(&cwd));
     }
 
-    // Large-file guard runs only on actual backend launches (bare `clud`,
-    // `clud --claude`, `clud --codex`, or piped/prompted variants). Skip
-    // for every subcommand path: `clud tool run`, `clud loop`, `clud gc`,
-    // `clud attach/kill/list/logs`, etc. — those are utility invocations
-    // (including compatibility hook shims such as `clud tool run ...`)
-    // where the warning would be noise, not signal. The subcommands that
-    // already short-circuit above via `std::process::exit` never reached
-    // this code anyway; this gate also covers `clud loop` and any future
-    // subcommand that falls through.
-    if args.command.is_none() && !args.clean_worktrees && !args.fix_hooks {
+    // Source-size diagnostics are opt-in and apply only to backend launches.
+    if args.verbose && args.command.is_none() && !args.clean_worktrees && !args.fix_hooks {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let root = loop_spec::git_root_from(&cwd);
-        if args.verbose {
-            verbose_log::log("[clud] large-file guard: scanning project");
-        }
+        verbose_log::log("[clud] large-file guard: scanning project");
         large_file_guard::run(&root);
     }
 }
@@ -2619,6 +2609,8 @@ fn launch_and_clean_up(
             plan.cwd.as_deref(),
             plan.iterations,
         );
+        // Announce the soul once. A launch toast would place a Kitty image
+        // before the child owns the screen and can move the parent's cursor.
         emit_plan_soul_notice(plan);
     }
 

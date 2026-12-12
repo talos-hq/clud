@@ -1,7 +1,7 @@
 //! Startup-time nudge: warn when the project contains source files large
 //! enough to cause AI agents to get stuck. See zackees/clud#132.
 //!
-//! On launch we walk the project's git root, honoring `.gitignore`,
+//! On verbose launches we scan the project's git root, honoring `.gitignore`,
 //! `.ignore`, hidden-file rules, and global git excludes via the `ignore`
 //! crate's parallel walker. Files whose size is ≥ [`SIZE_THRESHOLD`] and
 //! whose extension is on a small whitelist of source-code languages are

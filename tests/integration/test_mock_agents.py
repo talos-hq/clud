@@ -1739,7 +1739,7 @@ class TestStdinForwarding:
 
 class TestLargeFileWarningStartup:
     """Regression for zackees/clud#515: the large-source-file warning must
-    list every offending file (path + size) on a *normal* backend launch,
+    list every offending file (path + size) on a verbose backend launch,
     not just the header. The bug wiped the detail lines during Codex PTY
     startup while `--dry-run` (which never starts a backend) showed them.
     """
@@ -1757,7 +1757,7 @@ class TestLargeFileWarningStartup:
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
         repo, name = self._repo_with_big_file(tmp_path)
-        result = _run(clud_binary, "--codex", "-p", "hello", env=mock_env, cwd=repo)
+        result = _run(clud_binary, "--codex", "--verbose", "-p", "hello", env=mock_env, cwd=repo)
         assert result.returncode == 0, f"stderr: {result.stderr}"
         assert "large source files" in result.stderr, (
             f"warning header missing on normal startup:\n{result.stderr}"
@@ -1771,8 +1771,10 @@ class TestLargeFileWarningStartup:
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
         repo, name = self._repo_with_big_file(tmp_path)
-        normal = _run(clud_binary, "--codex", "-p", "hello", env=mock_env, cwd=repo)
-        dry = _run(clud_binary, "--codex", "--dry-run", "-p", "hello", env=mock_env, cwd=repo)
+        normal = _run(clud_binary, "--codex", "--verbose", "-p", "hello", env=mock_env, cwd=repo)
+        dry = _run(
+            clud_binary, "--codex", "--verbose", "--dry-run", "-p", "hello", env=mock_env, cwd=repo
+        )
         # Both paths surface the same file entry — parity is the acceptance
         # criterion: normal startup must not silently drop what dry-run shows.
         assert name in dry.stderr, f"dry-run missing entry:\n{dry.stderr}"
