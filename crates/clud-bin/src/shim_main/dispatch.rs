@@ -81,6 +81,7 @@ pub enum Session {
     Git {
         target: PathBuf,
     },
+    Info,
     Rm,
 }
 
@@ -115,7 +116,7 @@ pub fn run(argv: &[OsString]) -> i32 {
         home: std::env::var_os(home_key).map(PathBuf::from),
         var: &var,
     };
-    match decide(&argv0, &facts) {
+    match decide(&argv0, args, &facts) {
         Decision::Native(kind) => native(kind, args),
         Decision::Session(session) => handle(session, args),
         Decision::Passthrough(name) => match resolve_passthrough(&name, &facts) {
@@ -139,13 +140,17 @@ pub enum Decision {
     Passthrough(String),
 }
 
-pub fn decide(argv0: &OsStr, facts: &Facts) -> Decision {
+pub fn decide(argv0: &OsStr, args: &[OsString], facts: &Facts) -> Decision {
     let Some(spec) = registry::lookup(argv0) else {
         let name = registry::invoked_name(argv0).unwrap_or_default();
         return Decision::Passthrough(name);
     };
     if spec.fallback == Fallback::Native {
         return Decision::Native(spec.kind);
+    }
+    // Keep the system manual reader available for e.g. "info coreutils".
+    if spec.kind == ShimKind::Info && !args.is_empty() {
+        return Decision::Passthrough(spec.name.to_string());
     }
     match session(spec.kind, facts) {
         Some(session) => Decision::Session(session),
@@ -192,6 +197,7 @@ fn session(kind: ShimKind, facts: &Facts) -> Option<Session> {
         ShimKind::Rm if var(crate::runner::UNSAFE_MODE_ENV).as_deref() == Some(OsStr::new("1")) => {
             None
         }
+        ShimKind::Info => session_dir.map(|_| Session::Info),
         ShimKind::Rm => session_dir.map(|_| Session::Rm),
         // Native: never validated here.
         ShimKind::SafeRm | ShimKind::SafeMktemp => None,
@@ -278,6 +284,7 @@ fn handle(session: Session, args: &[OsString]) -> i32 {
             gate_admin_merge(&gh.target, args, |args| super::gh_shim::run(&gh, args))
         }
         Session::Git { target } => super::git_shim::run(&target, args),
+        Session::Info => super::info::run(),
         Session::Rm => super::rm_shim::run(args),
     }
 }
@@ -297,7 +304,7 @@ fn native(kind: ShimKind, args: &[OsString]) -> i32 {
         ShimKind::SafeRm => super::safe_rm::run(args),
         ShimKind::SafeMktemp => crate::safe_mktemp::run(args),
         // A registry test keeps every other kind `Passthrough`.
-        ShimKind::Python | ShimKind::Gh | ShimKind::Git | ShimKind::Rm => {
+        ShimKind::Python | ShimKind::Gh | ShimKind::Git | ShimKind::Info | ShimKind::Rm => {
             unreachable!("{kind:?} is not a native shim")
         }
     }
@@ -388,7 +395,7 @@ mod tests {
                 home: home.map(Path::to_path_buf),
                 var: &var,
             };
-            decide(OsStr::new(name), &facts)
+            decide(OsStr::new(name), &[], &facts)
         }
 
         fn real(&self, name: &str) -> PathBuf {

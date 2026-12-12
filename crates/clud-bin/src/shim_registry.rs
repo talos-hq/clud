@@ -87,6 +87,7 @@ pub enum ShimKind {
     /// In-session `git`: a pass-through that records one telemetry line per
     /// invocation (#1486).
     Git,
+    Info,
     Rm,
     SafeRm,
     /// `safe-mktemp` (#1667): the only creation-ledger writer.
@@ -154,6 +155,13 @@ pub const SHIMS: &[ShimSpec] = &[
         name: "git",
         kind: ShimKind::Git,
         session_keys: &[ABI_KEY, GIT_TARGET_KEY],
+        fallback: Fallback::Passthrough,
+        dirs: &[ShimDir::Session],
+    },
+    ShimSpec {
+        name: "info",
+        kind: ShimKind::Info,
+        session_keys: &[ABI_KEY, SESSION_DIR_KEY],
         fallback: Fallback::Passthrough,
         dirs: &[ShimDir::Session],
     },

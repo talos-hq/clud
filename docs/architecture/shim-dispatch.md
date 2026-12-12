@@ -2,7 +2,7 @@
 
 `clud-shim` is the personality of the one `clud` binary behind every PATH alias
 clud installs: `python` and `python3` in the build directory's `shims` (DD-203), and `rm`, `gh`, `git`, <!-- python-name-lint: allow -->
-`safe-rm`, `safe-mktemp` in its `rm-shim`. Each alias is a hardlink, symlink or copy of `clud`
+`info`, `safe-rm`, `safe-mktemp` in its `rm-shim`. Each alias is a hardlink, symlink or copy of `clud`
 (hardlink first; [DD-121](../DESIGN_DECISIONS.md#dd-121-helper-executables-are-argv0-aliases-of-the-one-clud-binary))
 that `multicall::maybe_run` routes here by argv\[0\] before any other startup
 work. The code is `shim_main.rs` and `shim_main/dispatch.rs`. This doc owns the contract every alias shares (#1546). What an
@@ -11,6 +11,15 @@ alias does *inside* a session is owned elsewhere:
 `safe-rm` and `safe-mktemp`, [gh-watch-shim.md](gh-watch-shim.md) for `gh`, and
 [git-gh-telemetry-shim.md](git-gh-telemetry-shim.md) for the `git` / `gh`
 telemetry pass-through.
+
+## Session system information
+
+Run `! info` in a clud session for sampled CPU usage, physical memory
+(total minus available counts as allocated), swap, GPU and VRAM, and space
+on the system volume. Overcommitted memory is the amount committed above
+the OS commit limit. Unsupported measurements show as unavailable.
+Calls with arguments and calls outside a valid session pass through to
+the system `info` command.
 
 ## The registry
 
