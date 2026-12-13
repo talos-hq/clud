@@ -134,7 +134,11 @@ pub(crate) fn policy_path() -> Option<PathBuf> {
     } else if crate::platform::host::UNIX {
         Some(PathBuf::from("/etc/clud/policy.toml"))
     } else {
-        None
+        let data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        Some(data.join("clud").join("policy.toml"))
     }
 }
 
@@ -155,7 +159,7 @@ pub(crate) fn load_policy_from(path: &Path, trusted: bool) -> Policy {
     };
     if !trusted {
         eprintln!(
-            "clud sudo: ignoring {}: it must be owned by root and writable by root only",
+            "clud sudo: ignoring {}: it must be owned by root (Administrators on Windows) and writable by them only",
             path.display()
         );
         return Policy::default();

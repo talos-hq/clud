@@ -9201,6 +9201,27 @@ command during a grant raise a desktop notification. The threat model above
 is unchanged in kind and longer in time: for a grant's length, any process
 of this user that can reach the leader runs commands as root.
 
+**Amendment (#3121 stage 4, Windows).** Windows has no ticket to keep and no
+password clud could use: UAC elevates one process at a time on the secure
+desktop, and `CreateProcessWithLogonW` with an administrator's password still
+yields a filtered token. So the window clud shows first is lokr's `consent`
+kind (no field; command, reason, picker, Continue) and the "leader" is an
+elevated clud started through `ShellExecuteExW("runas")`: the broker. It is
+gsudo's credentials-cache model without gsudo (not bundled, not called;
+Sudo for Windows is off by default and has no cache). The pipe DACL admits
+the caller's SID for read/write only, deliberately without
+`FILE_CREATE_PIPE_INSTANCE`, so a same-user process cannot plant its own
+instance; Administrators own it, which also covers over-the-shoulder
+elevation where the broker runs as another account. Both ends check the
+peer is the same clud image, and the broker also checks the client descends
+from the session that asked. Output is relayed over the pipe rather than
+handing over console handles, which works the same across accounts and for
+piped agent stdio; the cost is that stdin is not forwarded. The threat model
+is the Unix one restated: for a grant's length, a medium-integrity process of
+this user that reaches the broker runs elevated, which removes the
+separation UAC gives for that time. The same picker text, cap and policy file
+(`%ProgramData%\clud\policy.toml`, Administrators/SYSTEM-owned) apply.
+
 ## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
 
 **Superseded in part by [DD-247](#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front):** no launch downloads the driver any more; only the rule that a server that can never start is not registered remains.

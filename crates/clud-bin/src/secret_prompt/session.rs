@@ -166,6 +166,8 @@ pub(crate) struct Open {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -228,7 +230,8 @@ impl<S: Read + Write> Session<S> {
         let speaks_v1 = match read_frame(&mut stream) {
             Ok(Frame::Json(value)) => matches!(
                 parse_event(&value),
-                Event::Hello { protocol, .. } if protocol == PROTOCOL
+                Event::Hello { protocol, ref version }
+                    if protocol == PROTOCOL && supports_kind(version, open.kind)
             ),
             _ => false,
         };
@@ -299,6 +302,23 @@ impl<S: Read + Write> Session<S> {
     pub(crate) fn stream(&self) -> &S {
         &self.stream
     }
+}
+
+/// The first lokr that draws a `kind`: `consent` (no password field, for
+/// Windows UAC) arrived in 0.1.4; an older lokr rejects it and exits.
+pub(crate) const CONSENT_SINCE: (u64, u64, u64) = (0, 1, 4);
+
+/// Whether lokr `version` can show `kind`.
+pub(crate) fn supports_kind(version: &str, kind: &str) -> bool {
+    if kind != "consent" {
+        return true;
+    }
+    let mut parts = version
+        .trim()
+        .split(['.', '-', '+'])
+        .map(|part| part.parse::<u64>().ok());
+    let mut next = || parts.next().flatten().unwrap_or(0);
+    (next(), next(), next()) >= CONSENT_SINCE
 }
 
 fn is_timeout(error: &io::Error) -> bool {
@@ -411,6 +431,33 @@ mod tests {
             deadline_secs: Some(240),
             ..Open::default()
         }
+    }
+
+    #[test]
+    fn consent_needs_lokr_0_1_4_and_other_kinds_any_v1_lokr() {
+        assert!(supports_kind("0.1.3", "elevation"));
+        assert!(supports_kind("", "secret"));
+        assert!(!supports_kind("0.1.3", "consent"));
+        assert!(!supports_kind("garbage", "consent"));
+        assert!(supports_kind("0.1.4", "consent"));
+        assert!(supports_kind("0.1.10-rc.1", "consent"));
+        assert!(supports_kind("1.0.0", "consent"));
+    }
+
+    #[test]
+    fn an_old_lokr_cannot_host_a_consent_window() {
+        let Some((ours, handle)) = fake_lokr(hello) else {
+            return;
+        };
+        let consent = Open {
+            kind: "consent",
+            ..Open::default()
+        };
+        assert!(matches!(
+            Session::begin(ours, consent, None),
+            Err(Failure::Unavailable)
+        ));
+        handle.join().unwrap();
     }
 
     #[test]
