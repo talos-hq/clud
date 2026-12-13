@@ -278,3 +278,44 @@ fn http_handler_refuses_a_gh_target_that_is_not_a_real_executable() {
     }
     assert_eq!(w.calls.load(Ordering::SeqCst), 0);
 }
+
+/// #3206: a leader whose fetch never returns must not hold joiners forever.
+/// The joiner gives up (the shim then runs the real `gh`), and the dead
+/// flight is dropped so the key can be led again.
+#[test]
+fn a_joiner_gives_up_on_a_hung_leader_and_frees_the_key() {
+    let (release, gate) = mpsc::channel();
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let broker = Arc::new(
+        GhBroker::new(
+            dir.path().join(crate::gh_broker::STORE_FILE),
+            Box::new(FakeUpstream {
+                calls: Arc::new(AtomicUsize::new(0)),
+                conditional: Arc::new(Mutex::new(Vec::new())),
+                status: 200,
+                gate: Some(Mutex::new(gate)),
+            }),
+            Box::new(|| 1_000_000),
+        )
+        .with_flight_wait(Duration::from_millis(300)),
+    );
+    let leader = {
+        let broker = Arc::clone(&broker);
+        std::thread::spawn(move || broker.read(&read("repos/o/r/pulls/9", &[])))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let joined = broker.read(&read("repos/o/r/pulls/9", &[]));
+    assert!(joined.is_err(), "joiner should time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        broker.flights.lock().unwrap().is_empty(),
+        "the dead flight must be dropped"
+    );
+    release.send(()).unwrap();
+    let _ = leader.join();
+}

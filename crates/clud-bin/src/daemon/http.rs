@@ -1114,54 +1114,79 @@ enum GhRoute {
 /// call over the limit is refused (503) and the waiter falls back to its
 /// own interval polling.
 const MAX_GH_WATCHES: usize = 32;
+/// `/gh/read` calls in flight at once (#3206). Each holds a thread while it
+/// reads its body and waits on GitHub; past the cap the shim gets a 503 and
+/// runs the real `gh`, so stuck reads cannot pile up without bound.
+const MAX_GH_READS: usize = 64;
+/// A read that has not answered by now gets a 504 and its socket closed. The
+/// shim's own read timeout is 45 s.
+const GH_READ_DEADLINE: Duration = Duration::from_secs(50);
+/// A watch blocks up to 55 s by design.
+const GH_WATCH_DEADLINE: Duration = Duration::from_secs(70);
 static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GH_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Holds one of the [`MAX_GH_WATCHES`] slots until dropped.
-struct WatchSlot;
+/// Holds one slot of a counted pool until dropped.
+struct CountedSlot(&'static std::sync::atomic::AtomicUsize);
 
-impl WatchSlot {
-    fn take() -> Option<Self> {
+impl CountedSlot {
+    fn take(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        GH_WATCHES
+        counter
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_GH_WATCHES).then_some(n + 1)
+                (n < max).then_some(n + 1)
             })
             .ok()
-            .map(|_| Self)
+            .map(|_| Self(counter))
     }
 }
 
-impl Drop for WatchSlot {
+impl Drop for CountedSlot {
     fn drop(&mut self) {
-        GH_WATCHES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Run `work` on its own thread and wait at most `deadline` for its result.
+/// `None` means it is still running: the caller answers 504 and drops the
+/// connection, while the thread keeps its pool slot until it really ends.
+fn run_bounded<T: Send + 'static>(
+    deadline: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("clud-gh-work".to_string())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    rx.recv_timeout(deadline).ok()
 }
 
 /// #1743: answer one `/gh/read` or `/gh/watch` request on its own thread.
 /// An upstream fetch takes seconds, a watch up to a minute, and concurrent
 /// readers of one key must be able to join one fetch, so the dashboard loop
-/// never waits on the broker.
+/// never waits on the broker. #3206: both routes are counted, and a request
+/// that outlives its deadline is answered 504 so its socket closes.
 fn spawn_gh_route(
     mut request: Request,
     broker: Arc<crate::gh_broker::service::GhBroker>,
     guard: Option<super::activity::ActiveWorkGuard>,
     route: GhRoute,
 ) {
-    let slot = match route {
-        GhRoute::Read => None,
-        GhRoute::Watch => match WatchSlot::take() {
-            Some(slot) => Some(slot),
-            None => {
-                respond_json(request, 503, &json_error_bytes("too many gh watches"));
-                return;
-            }
-        },
+    let (counter, max, deadline) = match route {
+        GhRoute::Read => (&GH_READS, MAX_GH_READS, GH_READ_DEADLINE),
+        GhRoute::Watch => (&GH_WATCHES, MAX_GH_WATCHES, GH_WATCH_DEADLINE),
+    };
+    let Some(slot) = CountedSlot::take(counter, max) else {
+        respond_json(request, 503, &json_error_bytes("too many gh requests"));
+        return;
     };
     let spawned = thread::Builder::new()
         .name("clud-gh-read".to_string())
         .spawn(move || {
             let _guard = guard;
-            let _slot = slot;
             let (status, bytes) = match read_body(&mut request) {
                 Ok(body) => {
                     let self_exe = std::env::current_exe().unwrap_or_default();
@@ -1171,10 +1196,19 @@ fn spawn_gh_route(
                         "HOME"
                     };
                     let home = std::env::var_os(home_key).map(PathBuf::from);
-                    match route {
-                        GhRoute::Read => broker.handle_http(&body, &self_exe, home.as_deref()),
-                        GhRoute::Watch => broker.handle_watch(&body, &self_exe, home.as_deref()),
-                    }
+                    // The slot moves with the work: a hung fetch keeps its
+                    // slot, so the cap bounds hung threads too.
+                    let outcome = run_bounded(deadline, move || {
+                        let _slot = slot;
+                        match route {
+                            GhRoute::Read => broker.handle_http(&body, &self_exe, home.as_deref()),
+                            GhRoute::Watch => {
+                                broker.handle_watch(&body, &self_exe, home.as_deref())
+                            }
+                        }
+                    });
+                    outcome
+                        .unwrap_or_else(|| (504, json_error_bytes("gh broker request timed out")))
                 }
                 Err(err) => (400, json_error_bytes(&format!("read body failed: {err}"))),
             };
