@@ -921,6 +921,9 @@ impl DashboardCtx {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
                 spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Watch);
             }
+            (Method::Get, crate::gh_broker::PING_PATH) => {
+                respond_json(request, 200, br#"{"ok":true}"#);
+            }
             (Method::Get, crate::gh_broker::LEDGER_PATH) => {
                 let (status, bytes) = gh_broker.handle_ledger();
                 respond_json(request, status, &bytes);
