@@ -27,9 +27,10 @@ attempts. Exit 3 means the user cancelled and nothing ran.
 
 - Use one `clud sudo` per privileged command. A plain sudo ticket does not
   carry from one shell tool call to the next, so `sudo -v` followed by
-  `sudo cmd` in a later call still fails. `clud sudo` itself remembers the
-  authorization for the session: after one prompt, the next `clud sudo` calls
-  within 5 idle minutes run without asking again. Run
+  `sudo cmd` in a later call still fails. The person typing the password
+  chooses how long it lasts: Just this once (the default; the next call asks
+  again), 1 hour, 8 hours or 24 hours for this clud session. `clud sudo
+  --status` shows whether access is active and the time left; run
   `clud sudo --forget` when the privileged work is done.
 - Plain `sudo cmd`, `sudo -S`, `sudo -A`/`SUDO_ASKPASS` and `sudo -v` are
   refused by clud's hook (`sudo-prompt`), and the refusal names the exact

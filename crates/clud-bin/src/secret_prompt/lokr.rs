@@ -220,6 +220,14 @@ pub(crate) fn alert_user(title: &str, body: &str) {
         return;
     }
     ring_terminal(title);
+    notify_user(title, body);
+}
+
+/// Post a desktop notification only (grant start and end, spec 6.3).
+pub(crate) fn notify_user(title: &str, body: &str) {
+    if super::real_ui_disabled() || super::test_mode() {
+        return;
+    }
     let Some(argv) = notification_argv(title, body) else {
         return;
     };

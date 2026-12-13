@@ -9179,6 +9179,28 @@ session leader so an operator's *shell* shares its ticket; the agent path has
 no PTY and needs requests, not a shell. Both share the 60-second keepalive and
 4-hour cap constants.
 
+**Amendment (#3121 stage 3, durations).** The idle window is gone. The
+person typing the password now chooses how long access lasts in the lokr
+window: Just this once (default), 1 hour, 8 hours or 24 hours. "Once" is
+truly one-shot: the command runs, `sudo -k`, and the leader exits; the old
+implicit five-minute cache contradicted what the dialog says. A longer
+choice is an absolute deadline counted from approval on a clock that counts
+suspend, not a window that each request extends, and the leader ends it at
+the deadline, on `--forget [--all]`, when the clud session process that
+asked exits, or when sudo refuses a refresh, always with `sudo -k`. The cap
+rises from 4 to 24 hours for local requests; `clud remote` keeps 4 hours
+(DD-216). Because 24 hours overrides the re-authentication interval an
+administrator set in sudoers (MITRE ATT&CK T1548.003), a root-owned
+`policy.toml` can cap it (`sudo.max_remember`) or forbid refreshing
+(`sudo.remember = "sudo-policy"`). clud learns whether sudo keeps a ticket
+at all and whether it is user-wide (`timestamp_type=global`), disables
+options that cannot be honoured with the reason, and says so in the helper
+line. `CLUD_SUDO_REMEMBER_SECS` now means: `0` hides the picker, a positive
+value caps grants. Grant start, end and (rate-limited) each privileged
+command during a grant raise a desktop notification. The threat model above
+is unchanged in kind and longer in time: for a grant's length, any process
+of this user that can reach the leader runs commands as root.
+
 ## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
 
 **Superseded in part by [DD-247](#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front):** no launch downloads the driver any more; only the rule that a server that can never start is not registered remains.

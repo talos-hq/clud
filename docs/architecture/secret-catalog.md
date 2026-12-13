@@ -127,14 +127,54 @@ So `clud sudo` is the parent of every sudo it runs.
    `-T`/`--command-timeout` passes through to bound the command.
 5. clud runs `sudo -k` to drop the ticket.
 
-**Session cache** (#3108, [DD-244](../DESIGN_DECISIONS.md#dd-244-clud-sudo-remembers-authorization-per-session-through-a-leader-process-never-the-password)).
-Inside a clud session the steps above run in a per-session leader process
-(`secret_prompt/sudo_cache.rs`, `platform/<os>/sudo_cache.rs`) that receives
-the caller's stdio by descriptor passing and stays the parent of every `sudo`,
-so one prompt covers follow-up commands for 5 idle minutes
-(`CLUD_SUDO_REMEMBER_SECS`; `0` turns it off; 4-hour cap). `clud sudo --forget`
-drops it at once. The password is never stored. A command the leader runs keeps
-going if its `clud sudo` caller is killed.
+**Durations** (#3121 section 6, [DD-244](../DESIGN_DECISIONS.md#dd-244-clud-sudo-remembers-authorization-per-session-through-a-leader-process-never-the-password)).
+The window offers **Just this once | 1 hour | 8 hours | 24 hours**, default
+once; the last choice is never remembered. Inside a clud session the steps
+above run in a per-session leader process (`secret_prompt/sudo_cache.rs`,
+`platform/<os>/sudo_cache.rs`) that receives the caller's stdio by
+descriptor passing and stays the parent of every `sudo`.
+
+- *Just this once*: the command runs, then `sudo -k`, and the leader exits.
+  No ticket outlives the call.
+- *1, 8 or 24 hours*: after sudo accepts the password, `sudo -n -v` checks
+  that sudo keeps a ticket at all. If it does not (`timestamp_timeout=0`) the
+  window shows Downgraded and the command still runs once. Otherwise the
+  leader keeps the ticket alive (`sudo -n -v` every 60 s) until an absolute
+  deadline counted from approval on `CLOCK_BOOTTIME` (Linux; macOS
+  `CLOCK_MONOTONIC` also counts sleep), then runs `sudo -k` and exits. A
+  follow-up `clud sudo` in the session runs without a prompt.
+- What clud learns (ticket kept or not; `timestamp_type=global`, found by
+  running `sudo -n true` under an intermediate shell, which only a
+  user-wide ticket satisfies) is cached per host and sudo binary in
+  `~/.clud/state/sudo-capabilities.json`. From the next prompt on, options
+  that cannot work are disabled with the reason, and with a global ticket the
+  helper line says `all of your processes on this computer` instead of `this
+  clud session`.
+- Caps: 24 hours for local requests, 4 hours through `clud remote` (8 and
+  24 hours disabled). The root-owned policy file
+  (`/etc/clud/policy.toml`, macOS `/Library/Application Support/clud/policy.toml`)
+  may set `[sudo] max_remember = "once" | "1h" | "8h" | "24h"` (longer options
+  show `Limited by this computer's policy.`) and `remember = "sudo-policy"`
+  (never refresh: sudo's own `timestamp_timeout` ends the grant). A file not
+  owned by root, or writable by group or others, is ignored with a warning;
+  one that does not parse limits everything to once.
+  `CLUD_SUDO_REMEMBER_SECS=0` hides the picker; a positive value caps every
+  grant at that many seconds. Outside a clud session only once is offered.
+- A grant ends at its deadline, on `clud sudo --forget` (this session) or
+  `--forget --all` (every session of this user), when the clud session
+  process that asked exits (the leader watches the `CLUD:<pid>` originator
+  of the first request), or when sudo refuses a refresh. Every end runs
+  `sudo -k`. `clud sudo --status` prints whether a grant is active, its
+  scope and time left. The leader also writes a `0600` metadata file beside
+  its socket (grant id, choice, scope, start, deadline) for `--status` and
+  crash cleanup; it grants nothing.
+- Notifications: one when a grant starts and one when it ends, and during
+  a grant one per privileged command, at most one a minute
+  (`CLUD_SUDO_NOTIFY_COMMANDS=0` turns those off). sudo's own log records
+  each command.
+
+The password is never stored. A command the leader runs keeps going if its
+`clud sudo` caller is killed.
 
 The password never appears in argv, the environment, the relayed output or
 sudo's log. `-A`/`SUDO_ASKPASS` is not used because sudo-rs rejects `-A`; `-S`
