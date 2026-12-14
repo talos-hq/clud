@@ -75,7 +75,7 @@ impl LeaderStream {
         match *self {}
     }
 
-    pub fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+    pub fn read_reply(&mut self, _line: &mut zeroize::Zeroizing<Vec<u8>>) -> io::Result<bool> {
         match *self {}
     }
 }
