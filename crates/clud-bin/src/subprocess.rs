@@ -143,9 +143,11 @@ impl ManagedSubprocess {
 
     pub fn wait(&self, timeout: Option<Duration>) -> Result<i32, String> {
         match &self.0 {
-            ManagedSubprocessInner::Native(process) => {
-                process.wait(timeout).map_err(|error| error.to_string())
+            ManagedSubprocessInner::Native(process) => match timeout {
+                Some(timeout) => process.wait(Some(timeout)),
+                None => wait_for_subprocess_exit(process, Duration::from_secs(5)),
             }
+            .map_err(|error| error.to_string()),
             ManagedSubprocessInner::Suspended(process) => {
                 process.wait(timeout).map_err(|error| error.to_string())
             }
@@ -278,6 +280,20 @@ pub struct CapturedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
+}
+
+/// Observe a supervised child's exit in bounded intervals without imposing
+/// a lifetime on an interactive or daemon-managed process.
+pub(crate) fn wait_for_subprocess_exit(
+    process: &running_process::NativeProcess,
+    interval: std::time::Duration,
+) -> Result<i32, running_process::ProcessError> {
+    loop {
+        match process.wait(Some(interval)) {
+            Err(running_process::ProcessError::Timeout) => continue,
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]

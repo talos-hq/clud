@@ -253,9 +253,9 @@ fn run_editor(argv: Vec<String>) -> Result<(), String> {
     process
         .start()
         .map_err(|error| format!("failed to start editor: {error}"))?;
-    let exit_code = process
-        .wait(None)
-        .map_err(|error| format!("failed to wait for editor: {error}"))?;
+    let exit_code =
+        subprocess::wait_for_subprocess_exit(&process, std::time::Duration::from_secs(10))
+            .map_err(|error| format!("failed to wait for editor: {error}"))?;
     if exit_code == 0 {
         Ok(())
     } else {
