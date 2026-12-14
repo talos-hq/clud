@@ -26,7 +26,7 @@ use crate::sync::{Deadline, DeadlineTcpStream};
 use serde::Deserialize;
 
 use super::classify::ApiRead;
-use super::{ReadReply, ReadRequest, StaleNote, INVALIDATE_PATH, READ_PATH};
+use super::{ReadReply, ReadRequest, StaleNote, INVALIDATE_PATH, PING_PATH, READ_PATH};
 
 /// Every stale mark the shim prints starts with this, so a script that
 /// must not act on a cached copy (a merge gate) can tell from stderr.
@@ -46,6 +46,13 @@ pub fn stale_marker(note: &StaleNote) -> String {
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Covers the daemon's own 30 s upstream timeout plus a queue of readers.
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long the liveness probe may take before the broker counts as down.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// After a failed probe the shim skips the broker for this long, so a burst
+/// of calls pays the probe once, not each time (#3204).
+const DOWN_TTL: Duration = Duration::from_secs(30);
+/// Marker file in the state dir; its mtime is when the probe last failed.
+const DOWN_MARKER: &str = "gh-broker-down";
 const INVALIDATE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_REPLY_BYTES: u64 = 48 * 1024 * 1024;
 
@@ -102,8 +109,49 @@ impl BrokerClient {
             .ok()
     }
 
+    /// True when the daemon listener answers a `GET /gh/ping` within
+    /// [`PROBE_TIMEOUT`]. Any HTTP reply (an older daemon answers 404)
+    /// counts as alive; a connect failure or silence does not. A down
+    /// result is remembered for [`DOWN_TTL`] and warned about once.
+    fn alive(&self) -> bool {
+        let marker = self.state_dir.join(DOWN_MARKER);
+        let recently_down = std::fs::metadata(&marker)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age < DOWN_TTL);
+        if recently_down {
+            return false;
+        }
+        let Some((host, token)) = self.listener() else {
+            return false;
+        };
+        let answered = matches!(
+            ureq::AgentBuilder::new()
+                .timeout(PROBE_TIMEOUT)
+                .build()
+                .get(&format!("http://{host}{PING_PATH}"))
+                .set("Host", &host)
+                .set("Cookie", &format!("clud_dashboard_token={token}"))
+                .call(),
+            Ok(_) | Err(ureq::Error::Status(..))
+        );
+        if !answered {
+            let _ = std::fs::write(&marker, b"");
+            eprintln!(
+                "clud: gh read broker did not answer within {}s; using gh directly for the next {}s",
+                PROBE_TIMEOUT.as_secs(),
+                DOWN_TTL.as_secs()
+            );
+        }
+        answered
+    }
+
     /// The broker's response for `read`, or `None` to run the real `gh`.
     pub fn read(&self, read: &ApiRead) -> Option<Replayable> {
+        if !self.alive() {
+            return None;
+        }
         let request = ReadRequest {
             gh: self.gh.to_str()?.to_string(),
             endpoint: read.endpoint.clone(),
@@ -315,5 +363,42 @@ mod tests {
         assert_eq!(client.read(&read), None);
         assert!(started.elapsed() < Duration::from_secs(5));
         client.invalidate(None);
+    }
+
+    /// #3204: a listener that accepts and never answers must cost about the
+    /// probe bound once, then nothing while the down marker is fresh.
+    #[test]
+    fn an_unresponsive_broker_falls_back_within_the_probe_bound() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        std::fs::write(
+            dir.path().join("daemon.json"),
+            format!(r#"{{"dashboard_port":{port},"dashboard_token":"t"}}"#),
+        )
+        .unwrap();
+        let client = BrokerClient {
+            state_dir: dir.path().to_path_buf(),
+            gh: PathBuf::from("/usr/bin/gh"),
+            env: vec![],
+            session_id: None,
+            fresh: false,
+            gh_repo: None,
+        };
+        let read = super::super::classify::api_read(&["api".into(), "repos/o/r".into()]).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(client.read(&read), None);
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            started.elapsed()
+        );
+        let again = std::time::Instant::now();
+        assert_eq!(client.read(&read), None);
+        assert!(
+            again.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            again.elapsed()
+        );
     }
 }

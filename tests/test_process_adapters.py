@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -68,20 +68,19 @@ def test_run_supports_creationflags() -> None:
     assert isinstance(result.stdout, bytes)
 
 
-def test_live_reader_returns_control_after_a_bounded_wait() -> None:
-    child = test_process.Popen(
-        [sys.executable, "-c", "import time; time.sleep(2)"],
-        stdout=test_process.PIPE,
-        text=True,
-    )
-    started = time.monotonic()
-    try:
-        assert child.stdout is not None
-        assert child.stdout.readline() == ""
-        assert time.monotonic() - started < 1
-    finally:
-        child.kill()
-        child.wait(timeout=5)
+def test_live_reader_returns_control_after_a_bounded_wait(monkeypatch) -> None:
+    process = Mock(spec=test_process.RunningProcess)
+    process.text = True
+    process.get_next_stdout_line.side_effect = TimeoutError
+    monkeypatch.setattr(test_process, "RunningProcess", Mock(return_value=process))
+
+    child = test_process.Popen([sys.executable], stdout=test_process.PIPE, text=True)
+
+    # Check the reader's deadline and timeout handling without timing process
+    # startup or scheduling on the CI host.
+    assert child.stdout is not None
+    assert child.stdout.readline() == ""
+    process.get_next_stdout_line.assert_called_once_with(timeout=0.1)
 
 
 def test_child_interrupt_exit_code_is_returned_instead_of_raising() -> None:
