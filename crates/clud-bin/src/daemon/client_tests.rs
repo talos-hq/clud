@@ -598,6 +598,47 @@ fn a_stalled_admission_times_out_once_instead_of_waiting_forever() {
 }
 
 #[test]
+fn a_dripping_tcp_response_cannot_extend_the_round_trip_budget() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    write_daemon_info(
+        tmp.path(),
+        std::process::id(),
+        listener.local_addr().unwrap().port(),
+    );
+    let peer = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).unwrap();
+        let mut stream = stream.into_inner();
+        // Each byte arrives promptly, but no response line is completed.
+        for _ in 0..100 {
+            if stream.write_all(b"x").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let error = send_daemon_request_over_tcp(
+        tmp.path(),
+        &DaemonRequest::Metrics,
+        Duration::from_millis(150),
+        None,
+    )
+    .expect_err("an incomplete response must expire even while bytes arrive");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    crate::sync::join(peer, Deadline::after(Duration::from_secs(2))).unwrap();
+}
+
+#[test]
 fn the_create_budget_covers_both_worker_phases() {
     let budget = super::super::server::create_session_budget();
     assert!(budget >= Duration::from_secs(30), "{budget:?}");

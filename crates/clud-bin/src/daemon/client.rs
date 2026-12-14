@@ -1,5 +1,7 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
+#[cfg(test)]
+use std::io::{BufRead, BufReader};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command; // running-process: command-builder
@@ -12,6 +14,9 @@ use crate::file_lock::FileExt;
 use sysinfo::Signal;
 
 use crate::gc::InsertInput;
+use crate::sync::Deadline;
+
+mod tcp_rpc;
 
 use super::io_helpers::read_json_file;
 use super::paths::{
@@ -443,7 +448,8 @@ pub(super) fn probe_existing(state_dir: &Path) -> Option<DaemonInfo> {
     if !identity_is_alive(&info.identity()) {
         return None;
     }
-    if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
+    let deadline = Deadline::after(Duration::from_millis(500));
+    if crate::sync::DeadlineTcpStream::connect(&loopback_address(info.port), deadline).is_ok() {
         Some(info)
     } else {
         None
@@ -527,7 +533,9 @@ pub(super) fn send_daemon_request(
     if let Some(response) = super::rp_broker::try_send_via_frame_lane(state_dir, request) {
         return Ok(response);
     }
-    send_daemon_request_over_tcp(state_dir, request, None)
+    // Allow the GC worker its reply window plus time for the local exchange.
+    let budget = super::gc_service::WORKER_REPLY_TIMEOUT + Duration::from_secs(5);
+    send_daemon_request_over_tcp(state_dir, request, budget, None)
 }
 
 /// One TCP round trip bounded by `budget`, with a timeout reported as the
@@ -537,51 +545,48 @@ fn send_admission_over_tcp(
     request: &DaemonRequest,
     budget: Duration,
 ) -> io::Result<DaemonResponse> {
-    send_daemon_request_over_tcp(state_dir, request, Some(budget)).map_err(|err| {
-        if matches!(
-            err.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ) {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "daemon did not admit the session within {}s ({err}); its admission \
+    send_daemon_request_over_tcp(state_dir, request, budget, Some(MAX_RESPONSE_BYTES)).map_err(
+        |err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "daemon did not admit the session within {}s ({err}); its admission \
                      phases are in daemon-events.jsonl",
-                    budget.as_secs()
-                ),
-            )
-        } else {
-            err
-        }
-    })
+                        budget.as_secs()
+                    ),
+                )
+            } else {
+                err
+            }
+        },
+    )
+}
+
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn loopback_address(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 fn send_daemon_request_over_tcp(
     state_dir: &Path,
     request: &DaemonRequest,
-    timeout: Option<Duration>,
+    budget: Duration,
+    response_limit: Option<u64>,
 ) -> io::Result<DaemonResponse> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir))?;
-    let address = SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = match timeout {
-        Some(timeout) => TcpStream::connect_timeout(&address, timeout)?,
-        None => TcpStream::connect(address)?,
-    };
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
-    write_daemon_request(
-        &mut stream,
+    let format = daemon_wire_format_from_env().map_err(wire_error_to_io)?;
+    let line = tcp_rpc::exchange(
+        &loopback_address(info.port),
         request,
-        daemon_wire_format_from_env().map_err(wire_error_to_io)?,
+        format,
+        Deadline::after(budget),
+        response_limit,
     )?;
-    let line = match timeout {
-        Some(timeout) => read_daemon_response_with_deadline(&mut stream, timeout)?,
-        None => {
-            let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line)?;
-            line
-        }
-    };
     if line.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -589,46 +594,6 @@ fn send_daemon_request_over_tcp(
         ));
     }
     decode_daemon_response_line(&line).map_err(wire_error_to_io)
-}
-
-fn read_daemon_response_with_deadline(
-    stream: &mut TcpStream,
-    timeout: Duration,
-) -> io::Result<String> {
-    const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-    let deadline = Instant::now() + timeout;
-    let mut line = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "daemon response exceeded dashboard deadline",
-            ));
-        }
-        stream.set_read_timeout(Some(remaining))?;
-        let bytes = stream.read(&mut chunk)?;
-        if bytes == 0 {
-            break;
-        }
-        let line_end = chunk[..bytes]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|index| index + 1)
-            .unwrap_or(bytes);
-        if line.len() + line_end > MAX_RESPONSE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "daemon response exceeds dashboard size limit",
-            ));
-        }
-        line.extend_from_slice(&chunk[..line_end]);
-        if line_end < bytes || line.last() == Some(&b'\n') {
-            break;
-        }
-    }
-    String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub fn daemon_client_metrics(state_dir: &Path) -> io::Result<(u32, f32)> {
@@ -674,7 +639,8 @@ pub(super) fn daemon_client_proc_snapshot_for_dashboard(
         &DaemonRequest::ProcSnapshot {
             include_dead_since_ms: super::proc_sampler::DEAD_ROW_RETENTION_MS,
         },
-        Some(SNAPSHOT_TIMEOUT),
+        SNAPSHOT_TIMEOUT,
+        Some(MAX_RESPONSE_BYTES),
     )? {
         DaemonResponse::ProcSnapshot { snapshot } => Ok(snapshot),
         DaemonResponse::Error { message } => Err(io::Error::other(message)),
@@ -737,15 +703,6 @@ pub fn try_handoff_kill_to_daemon(state_dir: &Path, pids: &[u32], reason: Option
         Ok(info) => info,
         Err(_) => return false,
     };
-    let mut stream = match TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
-        Duration::from_millis(150),
-    ) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
     let request = DaemonRequest::AdoptKill {
         pids: pids.to_vec(),
         reason: reason.map(|s| s.to_string()),
@@ -753,15 +710,12 @@ pub fn try_handoff_kill_to_daemon(state_dir: &Path, pids: &[u32], reason: Option
     let Ok(format) = daemon_wire_format_from_env() else {
         return false;
     };
-    if write_daemon_request(&mut stream, &request, format).is_err() {
-        return false;
-    }
-    // We could parse the ack here, but the wire contract guarantees the
-    // daemon spawns its worker before replying; receiving any bytes back
-    // means our PIDs are queued.
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    matches!(reader.read_line(&mut line), Ok(n) if n > 0)
+    has_tcp_ack(
+        info.port,
+        &request,
+        format,
+        Deadline::after(Duration::from_millis(150)),
+    )
 }
 
 /// Fire-and-forget: ask the daemon to sweep dead-originator CLUD orphans.
@@ -778,24 +732,15 @@ pub fn try_request_orphan_reap(state_dir: &Path) -> bool {
         Ok(info) => info,
         Err(_) => return false,
     };
-    let mut stream = match TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
-        Duration::from_millis(150),
-    ) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
     let Ok(format) = daemon_wire_format_from_env() else {
         return false;
     };
-    if write_daemon_request(&mut stream, &DaemonRequest::ReapOrphans, format).is_err() {
-        return false;
-    }
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    matches!(reader.read_line(&mut line), Ok(n) if n > 0)
+    has_tcp_ack(
+        info.port,
+        &DaemonRequest::ReapOrphans,
+        format,
+        Deadline::after(Duration::from_millis(150)),
+    )
 }
 
 pub(super) fn request_session_interrupt(
@@ -937,14 +882,20 @@ fn shutdown_connect_error(
     ))
 }
 
-fn write_daemon_request(
-    stream: &mut TcpStream,
+fn has_tcp_ack(
+    port: u16,
     request: &DaemonRequest,
     format: DaemonWireFormat,
-) -> io::Result<()> {
-    let bytes = encode_daemon_request_line(request, format).map_err(wire_error_to_io)?;
-    stream.write_all(&bytes)?;
-    stream.flush()
+    deadline: Deadline,
+) -> bool {
+    tcp_rpc::exchange(
+        &loopback_address(port),
+        request,
+        format,
+        deadline,
+        Some(MAX_RESPONSE_BYTES),
+    )
+    .is_ok_and(|line| !line.is_empty())
 }
 
 fn wire_error_to_io(err: WireError) -> io::Error {
@@ -1166,15 +1117,6 @@ pub fn try_register_gc_watch(state_dir: &Path, roots: &[GcWatchRoot]) -> bool {
         return false;
     };
     for root in roots {
-        let mut stream = match TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
-            Duration::from_millis(150),
-        ) {
-            Ok(stream) => stream,
-            Err(_) => return false,
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
         let request = DaemonRequest::Gc {
             payload: GcOp::Watch {
                 kind: root.kind.clone(),
@@ -1182,12 +1124,8 @@ pub fn try_register_gc_watch(state_dir: &Path, roots: &[GcWatchRoot]) -> bool {
                 repo_root: root.repo_root.clone(),
             },
         };
-        if write_daemon_request(&mut stream, &request, format).is_err() {
-            return false;
-        }
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+        let deadline = Deadline::after(Duration::from_millis(150));
+        if !has_tcp_ack(info.port, &request, format, deadline) {
             return false;
         }
     }
@@ -1262,7 +1200,7 @@ pub fn gc_client_query_created(
             path: path.to_string(),
         },
     };
-    match send_daemon_request_over_tcp(state_dir, &request, Some(timeout))? {
+    match send_daemon_request_over_tcp(state_dir, &request, timeout, Some(MAX_RESPONSE_BYTES))? {
         DaemonResponse::Gc {
             reply: GcReply::CreatedRowsOk { rows },
         } => Ok(rows),

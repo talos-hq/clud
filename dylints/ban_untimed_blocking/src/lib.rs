@@ -397,6 +397,7 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
             "daemon/board.rs"
                 | "daemon/board_client.rs"
                 | "daemon/client_leases.rs"
+                | "daemon/client/tcp_rpc.rs"
                 | "daemon/http.rs"
                 | "daemon/http_dashboard_state.rs"
                 | "daemon/http_info.rs"
