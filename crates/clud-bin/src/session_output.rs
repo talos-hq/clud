@@ -2,7 +2,9 @@
 
 use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use crate::sync::{self, Deadline};
 
 use crate::graphics::GraphicsConfig;
 use crate::toast::compositor::{Compositor, TICK};
@@ -42,17 +44,16 @@ pub(super) fn run_output_writer_composited<W: Write, M: Into<OutputMsg>>(
 ) {
     loop {
         let wants_tick = compositor.as_ref().is_some_and(Compositor::wants_tick);
-        let first = if wants_tick {
-            match rx.recv_timeout(TICK) {
-                Ok(msg) => Some(msg.into()),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
+        let budget = if wants_tick {
+            TICK
         } else {
-            match rx.recv() {
-                Ok(msg) => Some(msg.into()),
-                Err(_) => break,
-            }
+            Duration::from_secs(2)
+        };
+        let first = match sync::recv(&rx, Deadline::after(budget)) {
+            Ok(msg) => Some(msg.into()),
+            Err(RecvTimeoutError::Timeout) if wants_tick => None,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         let now = Instant::now();
         let mut out = Vec::new();

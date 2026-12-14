@@ -44,7 +44,13 @@ pub fn run(
             }
             println!("clud serve listening at {}", bridge.base_url());
             let _ = io::stdout().flush();
-            let _ = receiver.recv();
+            loop {
+                let deadline = crate::sync::Deadline::after(std::time::Duration::from_secs(2));
+                match crate::sync::recv(&receiver, deadline) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
             match bridge.shutdown() {
                 Ok(()) => 0,
                 Err(error) => {
