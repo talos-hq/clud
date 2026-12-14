@@ -8,8 +8,8 @@ use super::RUNNING_PROCESS_DISABLE_ENV;
 /// - [`WireMode::JsonLegacy`]: clud's legacy JSON line wire over the
 ///   direct daemon endpoint (TCP). Selected by `RUNNING_PROCESS_DISABLE=1`.
 /// - [`WireMode::ProstV1`]: running-process v1 `Frame` lane (payload
-///   protocol `0x7C4C`) reached through [`BrokerSession::adopt`] /
-///   Hello-skip, carrying clud prost payloads. The release default.
+///   protocol `0x7C4C`) reached through broker negotiation or
+///   the cached backend endpoint, carrying clud prost payloads. The release default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::daemon) enum WireMode {
     /// Legacy JSON over the direct daemon endpoint (escape hatch).
