@@ -56,6 +56,7 @@ mod watch_service;
 mod wire_prost;
 mod worker;
 mod worker_shared;
+mod worker_wire_io;
 
 pub(crate) use api_http_client::ApiClient;
 pub(crate) use board::MAX_LEASE_TTL_MS as BOARD_MAX_LEASE_TTL_MS;
