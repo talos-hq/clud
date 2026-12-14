@@ -88,7 +88,10 @@ impl ActivationPlan {
         if fs_host::is_reparse_point(&lock_meta) {
             return Err("installer lock is a reparse point".into());
         }
-        lock.lock_exclusive().map_err(|error| error.to_string())?;
+        lock.lock_exclusive_until(crate::sync::Deadline::after(
+            std::time::Duration::from_secs(30),
+        ))
+        .map_err(|error| error.to_string())?;
         super::transaction::inspect_destination(&self.destination, false)?;
         host_activation::apply_and_verify(&self.destination, &self.host, version)
     }

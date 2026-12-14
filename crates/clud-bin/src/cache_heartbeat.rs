@@ -27,8 +27,11 @@
 //! it; `CLUD_CACHE_TTL_SECS` overrides the 300 s default TTL.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 
 /// Kill switch: truthy disables the heartbeat.
 pub const ENV_DISABLE: &str = "NO_CACHE_HEARTBEAT";
@@ -106,7 +109,7 @@ pub struct Target {
 
 struct Slot {
     target: Option<Target>,
-    in_flight: u32,
+    in_flight: Arc<AtomicU32>,
     last_activity: Instant,
     beats_sent: u32,
 }
@@ -118,48 +121,83 @@ pub struct Heartbeats {
     slots: Mutex<HashMap<String, Slot>>,
 }
 
-impl Heartbeats {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+const STATE_BUDGET: Duration = Duration::from_millis(50);
 
-    /// A real request for `conversation` started.
-    pub fn begin(&self, conversation: &str, now: Instant) {
-        let mut slots = self.lock();
-        let slot = slots.entry(conversation.to_string()).or_insert(Slot {
-            target: None,
-            in_flight: 0,
-            last_activity: now,
-            beats_sent: 0,
-        });
-        slot.in_flight += 1;
-        slot.last_activity = now;
-        slot.beats_sent = 0;
-    }
+/// One active request. Even a failed update releases the in-flight count.
+pub struct Flight<'a> {
+    beats: &'a Heartbeats,
+    conversation: &'a str,
+    in_flight: Arc<AtomicU32>,
+}
 
-    /// A real request finished. `target` is `Some` for a success whose
-    /// prefix is worth keeping warm.
-    pub fn finish(&self, conversation: &str, target: Option<Target>, now: Instant) {
-        let mut slots = self.lock();
-        if let Some(slot) = slots.get_mut(conversation) {
-            slot.in_flight = slot.in_flight.saturating_sub(1);
+impl Flight<'_> {
+    /// A successful request can replace the prefix kept warm while idle.
+    pub fn finish(self, target: Option<Target>, now: Instant) -> Result<(), WaitError> {
+        let mut slots = self.beats.lock()?;
+        if let Some(slot) = slots.get_mut(self.conversation) {
             slot.last_activity = now;
             slot.beats_sent = 0;
             if target.is_some() {
                 slot.target = target;
             }
         }
+        Ok(())
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Heartbeats {
+    fn lock(&self) -> Result<MutexGuard<'_, HashMap<String, Slot>>, WaitError> {
+        self.slots
+            .lock_for(Deadline::after(STATE_BUDGET), STATE_BUDGET)
+    }
+
+    /// A real request for `conversation` started.
+    pub fn begin<'a>(
+        &'a self,
+        conversation: &'a str,
+        now: Instant,
+    ) -> Result<Flight<'a>, WaitError> {
+        let mut slots = self.lock()?;
+        let slot = slots
+            .entry(conversation.to_string())
+            .or_insert_with(|| Slot {
+                target: None,
+                in_flight: Arc::new(AtomicU32::new(0)),
+                last_activity: now,
+                beats_sent: 0,
+            });
+        slot.in_flight.fetch_add(1, Ordering::Relaxed);
+        slot.last_activity = now;
+        slot.beats_sent = 0;
+        Ok(Flight {
+            beats: self,
+            conversation,
+            in_flight: Arc::clone(&slot.in_flight),
+        })
     }
 
     /// Conversations due a heartbeat now; each is counted as sent.
     pub fn take_due(&self, now: Instant, ttl: Duration) -> Vec<Target> {
-        let mut slots = self.lock();
+        let Ok(mut slots) = self.lock() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for slot in slots.values_mut() {
             let idle = now.saturating_duration_since(slot.last_activity);
-            if slot.target.is_some() && due(idle, slot.in_flight > 0, slot.beats_sent, ttl) {
+            if slot.target.is_some()
+                && due(
+                    idle,
+                    slot.in_flight.load(Ordering::Relaxed) > 0,
+                    slot.beats_sent,
+                    ttl,
+                )
+            {
                 slot.beats_sent += 1;
                 // The next beat is measured from this one.
                 slot.last_activity = now;
@@ -276,19 +314,22 @@ mod tests {
     fn real_requests_reset_the_clock_and_block_heartbeats_while_in_flight() {
         let beats = Heartbeats::default();
         let t0 = Instant::now();
-        beats.begin("c", t0);
-        beats.finish("c", Some(target()), t0);
+        beats
+            .begin("c", t0)
+            .unwrap()
+            .finish(Some(target()), t0)
+            .unwrap();
         assert!(beats
             .take_due(t0 + Duration::from_secs(200), TTL)
             .is_empty());
         // A request starts before the window: in flight blocks the beat, and
         // its duration does not count as idle.
-        beats.begin("c", t0 + Duration::from_secs(250));
+        let flight = beats.begin("c", t0 + Duration::from_secs(250)).unwrap();
         assert!(beats
             .take_due(t0 + Duration::from_secs(900), TTL)
             .is_empty());
         let done = t0 + Duration::from_secs(1000);
-        beats.finish("c", None, done);
+        flight.finish(None, done).unwrap();
         assert!(beats
             .take_due(done + Duration::from_secs(284), TTL)
             .is_empty());
@@ -312,8 +353,7 @@ mod tests {
     fn a_conversation_without_a_successful_request_is_never_beaten() {
         let beats = Heartbeats::default();
         let t0 = Instant::now();
-        beats.begin("c", t0);
-        beats.finish("c", None, t0);
+        beats.begin("c", t0).unwrap().finish(None, t0).unwrap();
         assert!(beats
             .take_due(t0 + Duration::from_secs(600), TTL)
             .is_empty());

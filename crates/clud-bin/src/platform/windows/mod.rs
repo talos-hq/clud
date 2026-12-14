@@ -72,4 +72,5 @@ pub mod voice;
 pub mod wedge_watchdog;
 #[cfg(test)]
 mod win_creation_flags_tests;
+#[path = "sync/worker_socket.rs"]
 pub mod worker_shared;

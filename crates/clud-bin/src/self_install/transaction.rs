@@ -197,8 +197,10 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
     if fs_host::is_reparse_point(&lock_meta) {
         return Err("installer lock is a reparse point".into());
     }
-    lock.lock_exclusive()
-        .map_err(|error| format!("lock installer: {error}"))?;
+    lock.lock_exclusive_until(crate::sync::Deadline::after(
+        std::time::Duration::from_secs(30),
+    ))
+    .map_err(|error| format!("lock installer: {error}"))?;
     inspect_destination(&plan.destination, false)?;
     recover(&plan.destination)?;
     inspect_destination(&plan.destination, true)?;

@@ -53,7 +53,8 @@ fn max_overlap(locks: &Arc<RepoLocks>, jobs: Vec<ReclaimJob>) -> usize {
                     peak.fetch_max(now, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(100));
                     active.fetch_sub(1, Ordering::SeqCst);
-                });
+                })
+                .unwrap();
             })
         })
         .collect();
@@ -75,7 +76,14 @@ fn two_reclaims_of_one_repo_never_overlap() {
         "#1632: git worktree remove/branch -D/prune on one repo must not run concurrently"
     );
     assert!(
-        locks.map.lock().unwrap().is_empty(),
+        locks
+            .map
+            .lock_for(
+                Deadline::after(Duration::from_secs(1)),
+                Duration::from_secs(1)
+            )
+            .unwrap()
+            .is_empty(),
         "an idle repo keeps no lock entry"
     );
 }
@@ -107,6 +115,7 @@ fn reclaims_of_different_repos_still_run_concurrently() {
                 tx.send(()).unwrap();
                 rx.recv_timeout(Duration::from_secs(10)).is_ok()
             })
+            .unwrap()
         })
     };
     let ha = run(a.path(), tx_a, rx_b);
@@ -121,8 +130,16 @@ fn reservation_rows_take_no_lock() {
     let mut j = job("", "reserved");
     j.row.reservation = true;
     serialize_by_repo(&locks, &j, || {
-        assert!(locks.map.lock().unwrap().is_empty());
-    });
+        assert!(locks
+            .map
+            .lock_for(
+                Deadline::after(Duration::from_secs(1)),
+                Duration::from_secs(1)
+            )
+            .unwrap()
+            .is_empty());
+    })
+    .unwrap();
 }
 
 #[test]

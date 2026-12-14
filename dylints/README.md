@@ -9,25 +9,12 @@ workspace build because they use rustc internals and pin their own nightly.
   kin outside `crates/clud-bin/src/home.rs`, directing callers to
   `clud::home::user_home` (#1836). `ci/banned_home_dir.py` enforces the same
   rule in `bash lint` on every PR, because this lane runs off the PR path.
-- `ban_untimed_blocking` requires deadlines for raw synchronization,
-  child waits, socket I/O and directly awaited network/IPC/child operations.
-  The rollout covers the GH broker, daemon HTTP modules, daemon board, and
-  daemon client lease registry, checkout claims and session flags, TCP request and response handling, and broker
-  frame client, worker and client TCP attach, worker shared state, API session lifecycle, daemon worker registry, and child supervision in `clud-bin`
-  (#3212, #3213). Use `clud::sync`
-  for blocking waits and `tokio::time::timeout` for async I/O. The lint
-  resolves method calls, UFCS and function items. The shared gateway socket
-  registry, Codex bridge and conversation history, toast and statusline state, the remote model bridge, Codex upstream target state, and shared streaming redaction state are also covered.
-  Backend bootstrap, Ctrl+C telemetry and computer-use worker waits are also covered.
-  Remote-shell and sudo-cache Unix socket operations use the deadline boundary.
-  Launch logging, verbose logging, and crash-report registration are covered.
-  The daemon GC registry worker and purge pool also use timed receives.
-  PTY session input, recovery, session indexing, and tool preflight waits are covered.
-  The daemon activity, event writer, handover, login environment, and process sampler are covered.
-  Remote relay DNS, TLS, and verified-peer state also use bounded operations.
-  The runner, PTY output, CLI parser, watchdogs, and installer child waits are covered.
-  Voice capture, transcription, Unix terminal resize, and dashboard diagnostics use bounded waits.
-  As in Soldr, production targets are linted and test harnesses are exempt.
+- `ban_untimed_blocking` requires production synchronization, subprocess
+  waits, and socket I/O to use deadlines (#3212). It resolves method calls,
+  UFCS, and function items to their definitions. Use `clud::sync` for
+  blocking operations, including socket adapters under the platform
+  boundary, and `tokio::time::timeout` for supported async I/O.
+  Soldr's production-target and test-file conventions apply.
 - `enforce_platform_boundary` denies naming a host outside a platform
   boundary, the same rule soldr, zccache and fbuild enforce (#1946, #1953).
   It covers host keys (`windows`, `unix`, `target_os`, ...) in

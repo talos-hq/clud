@@ -1,9 +1,12 @@
 //! Unix half of `crate::provider_auth`: API keys are stored through the
 //! `keyring` crate (macOS Keychain, Linux Secret Service).
 
+use std::time::Duration;
+
 use zeroize::Zeroizing;
 
 use crate::provider_auth::SecretStoreError;
+use crate::sync::{self, Deadline, JoinError};
 
 pub fn get(
     service: &'static str,
@@ -50,5 +53,9 @@ fn with_native_vault<T: Send + 'static>(
             operation(entry)
         })
         .map_err(|_| SecretStoreError::Unavailable)?;
-    worker.join().unwrap_or(Err(SecretStoreError::Unavailable))
+    match sync::join(worker, Deadline::after(Duration::from_secs(15))) {
+        Ok(result) => result,
+        Err(JoinError::TimedOut(_)) => Err(SecretStoreError::TimedOut),
+        Err(JoinError::Panicked(_)) => Err(SecretStoreError::Unavailable),
+    }
 }

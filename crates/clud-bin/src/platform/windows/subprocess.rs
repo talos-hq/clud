@@ -1,36 +1,27 @@
 //! Windows half of `crate::subprocess`: the race-free suspended spawn and
 //! the `.cmd` / `.bat` rewrite through `cmd.exe` (see that module's docs).
 
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command; // running-process: command-builder
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use running_process::ReadStatus;
+
+use crate::sync::{self, Deadline, Mutex};
+
+const CHILD_STATE_BUDGET: Duration = Duration::from_millis(100);
 
 pub struct SuspendedSubprocess {
     pid: u32,
     child: Mutex<SuspendedChildState>,
-    capture: Arc<CaptureState>,
+    capture: Mutex<mpsc::Receiver<Vec<u8>>>,
 }
 
 struct SuspendedChildState {
     child: Option<running_process::SpawnedChild>,
     returncode: Option<i32>,
-}
-
-#[derive(Default)]
-struct CaptureState {
-    inner: Mutex<CaptureInner>,
-    ready: Condvar,
-}
-
-#[derive(Default)]
-struct CaptureInner {
-    stdout: VecDeque<Vec<u8>>,
-    readers_open: usize,
 }
 
 impl SuspendedSubprocess {
@@ -78,17 +69,14 @@ impl SuspendedSubprocess {
         };
         let mut child =
             running_process::spawn_with_env_policy(&mut command, stdio, environment_policy)?;
-        let state = Arc::new(CaptureState::default());
+        let (lines, capture_rx) = mpsc::channel();
         if capture {
             let stdout = child.stdout.take().expect("captured stdout missing");
             let stderr = child.stderr.take().expect("captured stderr missing");
-            state
-                .inner
-                .lock()
-                .expect("capture mutex poisoned")
-                .readers_open = 2;
-            spawn_capture_reader(stdout, Arc::clone(&state));
-            spawn_capture_reader(stderr, Arc::clone(&state));
+            spawn_capture_reader(stdout, lines.clone());
+            spawn_capture_reader(stderr, lines);
+        } else {
+            drop(lines);
         }
         let pid = child.id();
         Ok(Self {
@@ -97,7 +85,7 @@ impl SuspendedSubprocess {
                 child: Some(child),
                 returncode: None,
             }),
-            capture: state,
+            capture: Mutex::new(capture_rx),
         })
     }
 
@@ -106,7 +94,14 @@ impl SuspendedSubprocess {
     }
 
     pub fn poll(&self) -> std::io::Result<Option<i32>> {
-        let mut state = self.child.lock().expect("child mutex poisoned");
+        self.poll_until(Deadline::after(CHILD_STATE_BUDGET))
+    }
+
+    fn poll_until(&self, deadline: Deadline) -> std::io::Result<Option<i32>> {
+        let mut state = self
+            .child
+            .lock_for(deadline, CHILD_STATE_BUDGET)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?;
         if let Some(code) = state.returncode {
             return Ok(Some(code));
         }
@@ -128,23 +123,33 @@ impl SuspendedSubprocess {
     }
 
     pub fn wait(&self, timeout: Option<Duration>) -> std::io::Result<i32> {
-        let deadline = timeout.map(|limit| Instant::now() + limit);
+        let deadline = timeout.map(Deadline::after);
         loop {
-            if let Some(code) = self.poll()? {
+            let state_budget = deadline.map_or(CHILD_STATE_BUDGET, |deadline| {
+                deadline.remaining().min(CHILD_STATE_BUDGET)
+            });
+            if let Some(code) = self.poll_until(Deadline::after(state_budget))? {
                 return Ok(code);
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            let poll_delay = match deadline {
+                Some(deadline) => deadline.remaining().min(Duration::from_millis(10)),
+                None => Duration::from_millis(10),
+            };
+            if poll_delay.is_zero() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "timed out waiting for child",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::park_timeout(poll_delay);
         }
     }
 
     pub fn kill(&self) -> std::io::Result<()> {
-        let mut state = self.child.lock().expect("child mutex poisoned");
+        let mut state = self
+            .child
+            .lock_for(Deadline::after(CHILD_STATE_BUDGET), CHILD_STATE_BUDGET)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?;
         match state.child.as_mut() {
             Some(child) => child.kill(),
             None => Ok(()),
@@ -152,61 +157,31 @@ impl SuspendedSubprocess {
     }
 
     pub fn read_stdout(&self, timeout: Option<Duration>) -> ReadStatus<Vec<u8>> {
-        let deadline = timeout.map(|limit| Instant::now() + limit);
-        let mut inner = self.capture.inner.lock().expect("capture mutex poisoned");
-        loop {
-            if let Some(line) = inner.stdout.pop_front() {
-                return ReadStatus::Line(line);
-            }
-            if inner.readers_open == 0 {
-                return ReadStatus::Eof;
-            }
-            inner = match deadline {
-                Some(deadline) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                        return ReadStatus::Timeout;
-                    };
-                    let (guard, result) = self
-                        .capture
-                        .ready
-                        .wait_timeout(inner, remaining)
-                        .expect("capture mutex poisoned");
-                    if result.timed_out() {
-                        return ReadStatus::Timeout;
-                    }
-                    guard
-                }
-                None => self
-                    .capture
-                    .ready
-                    .wait(inner)
-                    .expect("capture mutex poisoned"),
-            };
+        let budget = timeout.unwrap_or(Duration::from_secs(2));
+        let deadline = Deadline::after(budget);
+        let Ok(capture) = self.capture.lock_for(deadline, budget + CHILD_STATE_BUDGET) else {
+            return ReadStatus::Timeout;
+        };
+        match sync::recv(&capture, deadline) {
+            Ok(line) => ReadStatus::Line(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => ReadStatus::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ReadStatus::Eof,
         }
     }
 }
 
-fn spawn_capture_reader(reader: impl std::io::Read + Send + 'static, state: Arc<CaptureState>) {
+fn spawn_capture_reader(reader: impl std::io::Read + Send + 'static, lines: mpsc::Sender<Vec<u8>>) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(reader);
         loop {
             let mut line = Vec::new();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    state
-                        .inner
-                        .lock()
-                        .expect("capture mutex poisoned")
-                        .stdout
-                        .push_back(line);
-                    state.ready.notify_all();
-                }
+            if !matches!(reader.read_until(b'\n', &mut line), Ok(count) if count > 0) {
+                break;
+            }
+            if lines.send(line).is_err() {
+                break;
             }
         }
-        let mut inner = state.inner.lock().expect("capture mutex poisoned");
-        inner.readers_open = inner.readers_open.saturating_sub(1);
-        state.ready.notify_all();
     });
 }
 

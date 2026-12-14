@@ -2,17 +2,22 @@
 //! master directly, and a polling resize watcher.
 
 use std::io;
+use std::time::Duration;
 
 use running_process::pty::NativePtyProcess;
 use running_process::pty::PtySize;
 
+use crate::sync::{lock_external_mutex, Deadline};
+
 /// `NativePtyProcess::resize_impl` is a deliberate no-op on Windows, so
 /// resize the underlying master directly; see `crate::session::resize_pty`.
 pub fn resize_pty(process: &NativePtyProcess, rows: u16, cols: u16) -> io::Result<()> {
-    let guard = process
-        .handles
-        .lock()
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let guard = lock_external_mutex(
+        &process.handles,
+        Deadline::after(Duration::from_millis(100)),
+        Duration::from_millis(200),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     if let Some(handles) = guard.as_ref() {
         handles
             .master

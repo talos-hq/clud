@@ -56,7 +56,10 @@ pub(super) fn claim(payload: &HookPayloadView, facts: &Value) -> Result<(), Stri
         .create_new(true)
         .open(path(payload)?)
         .map_err(|e| format!("one check attempt per gate agent: {e}"))?;
-    file.lock_exclusive().map_err(|e| e.to_string())?;
+    file.lock_exclusive_until(crate::sync::Deadline::after(
+        std::time::Duration::from_secs(3),
+    ))
+    .map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())
 }
 
@@ -69,7 +72,11 @@ fn wrapped(check: &str, nonce: &str) -> String {
 
 pub(super) fn rewrite(payload: &HookPayloadView, facts: &Value) -> Result<String, String> {
     let mut file = open(payload, false)?;
-    FileExt::lock_shared(&file).map_err(|e| e.to_string())?;
+    FileExt::lock_shared_until(
+        &file,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(3)),
+    )
+    .map_err(|e| e.to_string())?;
     let state = read(&mut file)?;
     if state.get("binding") != Some(&binding(payload, facts)?)
         || state.get("outcome").and_then(Value::as_str) != Some("pending")
@@ -162,7 +169,10 @@ pub(super) fn observe(
         return Ok(());
     }
     let mut file = open(payload, true)?;
-    file.lock_exclusive().map_err(|e| e.to_string())?;
+    file.lock_exclusive_until(crate::sync::Deadline::after(
+        std::time::Duration::from_secs(3),
+    ))
+    .map_err(|e| e.to_string())?;
     let mut state = read(&mut file)?;
     if state.get("binding") != Some(&binding(payload, facts)?)
         || state.get("outcome").and_then(Value::as_str) != Some("pending")
@@ -197,7 +207,11 @@ pub(super) fn report(payload: &HookPayloadView, facts: &Value) -> Result<(), Str
         return Ok(());
     }
     let mut file = open(payload, false)?;
-    FileExt::lock_shared(&file).map_err(|e| e.to_string())?;
+    FileExt::lock_shared_until(
+        &file,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(3)),
+    )
+    .map_err(|e| e.to_string())?;
     let state = read(&mut file)?;
     if state.get("binding") != Some(&expected)
         || state.get("outcome").and_then(Value::as_str) != Some("success")

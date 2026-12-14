@@ -101,7 +101,11 @@ fn sweep_removes_only_a_stale_unleased_build() {
     let fresh = old_build(root, "v1-fresh", NOW - 1);
     let leased = old_build(root, "v1-leased", 0);
     let lease = open_lock_file(&leased.join(LEASE_FILE)).unwrap();
-    FileExt::lock_shared(&lease).unwrap();
+    FileExt::lock_shared_until(
+        &lease,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(2)),
+    )
+    .unwrap();
 
     let summary = sweep(root, &current, NOW, STALE_SECONDS).unwrap();
 
@@ -124,7 +128,11 @@ fn a_dead_process_releases_its_lease() {
     let root = tmp.path();
     let dir = old_build(root, "v1-old", 0);
     let lease = open_lock_file(&dir.join(LEASE_FILE)).unwrap();
-    FileExt::lock_shared(&lease).unwrap();
+    FileExt::lock_shared_until(
+        &lease,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(2)),
+    )
+    .unwrap();
     assert!(is_leased(&dir));
     drop(lease);
     assert!(!is_leased(&dir));

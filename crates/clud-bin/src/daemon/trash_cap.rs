@@ -17,8 +17,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{Deadline, Mutex};
 
 /// Entries younger than this are never evicted for size.
 pub const MIN_AGE: Duration = Duration::from_secs(60 * 60);
@@ -114,10 +115,13 @@ pub fn enforce_at(trash_root: &Path, max_bytes: u64, now: SystemTime) -> CapRepo
         return report;
     };
     let mut facts = Vec::new();
-    let mut cache = SIZE_CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let cache = cache.get_or_insert_with(HashMap::new);
+    let Ok(mut cache_guard) = SIZE_CACHE.lock_for(
+        Deadline::after(Duration::from_millis(250)),
+        Duration::from_secs(30),
+    ) else {
+        return report;
+    };
+    let cache = cache_guard.get_or_insert_with(HashMap::new);
     let mut seen = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();

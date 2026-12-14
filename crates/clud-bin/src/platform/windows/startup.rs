@@ -50,7 +50,9 @@ fn try_register_console_drop_target_pty_with(
     Option<std::sync::mpsc::Receiver<Vec<u8>>>,
 ) {
     use dnd::console_drop_target::{register_console_drop_target, RefreshConfig};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc};
+
+    use crate::sync::Mutex;
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
 

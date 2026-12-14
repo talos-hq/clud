@@ -10,7 +10,10 @@ use std::process::{Child, Command};
 
 /// Run `command` and return its exit code. Only a spawn failure returns 126.
 pub fn exec(label: &str, path: &Path, mut command: Command) -> i32 {
-    match command.status() {
+    match command
+        .spawn()
+        .and_then(|mut child| crate::shim_main::observe_child(&mut child))
+    {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
             eprintln!(
@@ -29,7 +32,7 @@ pub fn wait_child(
     mut child: Child,
     recorder: &crate::shim_telemetry::Recorder,
 ) -> i32 {
-    let code = match child.wait() {
+    let code = match crate::shim_main::observe_child(&mut child) {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
             eprintln!(

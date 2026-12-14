@@ -34,7 +34,9 @@
 //! in `main.rs` don't need a `cfg`. The OSC stripper is platform-agnostic because
 //! the PTY pump runs on every platform.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
+
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -145,14 +147,16 @@ pub struct CpuAlert {
 /// The title we want the console to display, shared between the
 /// foreground thread and the keeper thread. Empty string means
 /// `set_for_current_cwd` was never called and the keeper should idle.
-pub fn title_state_cell() -> &'static Arc<Mutex<TitleState>> {
-    static CELL: OnceLock<Arc<Mutex<TitleState>>> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Arc::new(Mutex::new(TitleState {
+pub(crate) fn lock_title_state() -> Result<MutexGuard<'static, TitleState>, WaitError> {
+    static CELL: OnceLock<Mutex<TitleState>> = OnceLock::new();
+    let state = CELL.get_or_init(|| {
+        Mutex::new(TitleState {
             base_title: String::new(),
             cpu_alert: None,
-        }))
-    })
+        })
+    });
+    let budget = std::time::Duration::from_millis(25);
+    state.lock_for(Deadline::after(budget), budget)
 }
 
 /// Set the console title to `clud <cwd-basename>` for the current
@@ -163,12 +167,10 @@ pub fn title_state_cell() -> &'static Arc<Mutex<TitleState>> {
 pub fn set_for_current_cwd() {
     let basename = current_cwd_basename().unwrap_or_else(|| "?".to_string());
     let title = title_for_cwd_name(&basename);
-    let mut state = title_state_cell()
-        .lock()
-        .expect("title state mutex poisoned");
-    state.base_title = title.clone();
-    state.cpu_alert = None;
-    drop(state);
+    if let Ok(mut state) = lock_title_state() {
+        state.base_title = title.clone();
+        state.cpu_alert = None;
+    }
     crate::platform::console_title::set_title(&title);
 }
 
@@ -536,8 +538,7 @@ mod tests {
         // re-stamp; if the cell stays empty after `set_for_current_cwd`,
         // the keeper would idle forever. Verify the value is captured.
         set_for_current_cwd();
-        let stored = title_state_cell()
-            .lock()
+        let stored = lock_title_state()
             .expect("title state mutex")
             .base_title
             .clone();

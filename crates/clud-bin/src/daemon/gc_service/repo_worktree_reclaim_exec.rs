@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
 use super::extern_repo::{git_discovery_env_is_poisoned, probe_cmd_streams};
@@ -41,6 +41,8 @@ use super::repo_worktree_reclaim::{
 };
 use crate::gc::worktree_root::is_under_worktree_root;
 use crate::platform::repo_worktree_reclaim_exec::make_writable;
+
+use crate::sync::{Deadline, Mutex, WaitError};
 
 const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Removing a worktree deletes its ignored build output too (a `target/` can
@@ -130,27 +132,36 @@ pub(crate) enum ReclaimOutcome {
 /// holds only repos with a reclaim in flight.
 #[derive(Default)]
 pub(crate) struct RepoLocks {
-    map: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    map: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
 }
 
 impl RepoLocks {
     /// Run `f` while holding the lock for `key`.
-    pub(crate) fn with_lock<T>(&self, key: &Path, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_lock<T>(&self, key: &Path, f: impl FnOnce() -> T) -> Result<T, WaitError> {
+        let map_budget = Duration::from_millis(250);
         let repo_lock = {
-            let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(map.entry(key.to_path_buf()).or_default())
+            let mut map = self.map.lock_for(Deadline::after(map_budget), map_budget)?;
+            // A timed-out cleanup or a panicking caller can leave a dead weak entry.
+            map.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                map.insert(key.to_path_buf(), Arc::downgrade(&lock));
+                lock
+            }
         };
-        let result = {
-            // A poisoned repo lock only means an earlier reclaim panicked;
-            // the mutex guards no data, so carry on.
-            let _held = repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            f()
-        };
-        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        // Two references: the map's and ours. Anyone else waiting holds a
-        // third, and their own release will drop the entry instead.
-        if Arc::strong_count(&repo_lock) == 2 {
-            map.remove(key);
+        let result = repo_lock
+            .lock_for(
+                Deadline::after(Duration::from_secs(15)),
+                GIT_REMOVE_TIMEOUT * 2 + GIT_PUSH_TIMEOUT + GIT_QUERY_TIMEOUT * 4,
+            )
+            .map(|_held| f());
+        drop(repo_lock);
+        if let Ok(mut map) = self.map.lock_for(Deadline::after(map_budget), map_budget) {
+            if map.get(key).is_some_and(|lock| lock.strong_count() == 0) {
+                map.remove(key);
+            }
         }
         result
     }
@@ -173,11 +184,16 @@ pub(crate) fn run_reclaim_serialized(
     lookup_prs: &dyn Fn(&Path) -> Option<Vec<PrRecord>>,
 ) -> ReclaimOutcome {
     serialize_by_repo(&RECLAIM_LOCKS, job, || run_reclaim(job, lookup_prs))
+        .unwrap_or_else(|error| ReclaimOutcome::Spared(format!("repository lock: {error}")))
 }
 
-fn serialize_by_repo<T>(locks: &RepoLocks, job: &ReclaimJob, f: impl FnOnce() -> T) -> T {
+fn serialize_by_repo<T>(
+    locks: &RepoLocks,
+    job: &ReclaimJob,
+    f: impl FnOnce() -> T,
+) -> Result<T, WaitError> {
     if job.row.reservation || job.row.repo_root.is_empty() {
-        return f();
+        return Ok(f());
     }
     locks.with_lock(&repo_lock_key(&job.row.repo_root), f)
 }

@@ -304,7 +304,7 @@ pub(crate) fn catalog(command: &str) -> i32 {
     if process.start().is_err() {
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    crate::subprocess::wait_for_subprocess_exit(&process, Duration::from_millis(500)).unwrap_or(1)
 }
 
 #[cfg(test)]
