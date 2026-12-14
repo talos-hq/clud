@@ -450,17 +450,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
                     break;
                 }
                 if now.duration_since(last_client_lease_prune) >= Duration::from_secs(1) {
-                    for identity in client_leases.prune_dead() {
-                        daemon_events::log_event(
-                            state_dir,
-                            "client_lease_pruned",
-                            [
-                                ("client_pid", json!(identity.pid)),
-                                ("client_pid_start", json!(identity.start_time)),
-                                ("lease_count", json!(client_leases.len())),
-                            ],
-                        );
-                    }
+                    prune_client_leases(state_dir, &client_leases);
                     last_client_lease_prune = now;
                 }
                 let worker_count = workers.lock().expect("workers mutex poisoned").len();
@@ -507,13 +497,16 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
                     shutdown_requested.store(true, Ordering::SeqCst);
                     break;
                 }
+                let lease_count = client_leases.len().ok();
                 if !runtime_config.test_mode
-                    && should_idle_shutdown(
-                        production_idle_timeout,
-                        activity_snapshot,
-                        worker_count,
-                        client_leases.len(),
-                    )
+                    && lease_count.is_some_and(|count| {
+                        should_idle_shutdown(
+                            production_idle_timeout,
+                            activity_snapshot,
+                            worker_count,
+                            count,
+                        )
+                    })
                 {
                     daemon_events::log_event(
                         state_dir,
@@ -525,7 +518,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
                             ),
                             ("idle_ms", json!(activity_snapshot.idle_for.as_millis())),
                             ("worker_count", json!(worker_count)),
-                            ("lease_count", json!(client_leases.len())),
+                            ("lease_count", json!(lease_count)),
                             (
                                 "active_connections",
                                 json!(activity_snapshot.active_connections),
@@ -560,6 +553,23 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     }
     daemon_events::log_event(state_dir, "daemon_stopped", []);
     0
+}
+
+fn prune_client_leases(state_dir: &Path, client_leases: &ClientLeaseRegistry) {
+    let Ok((pruned, lease_count)) = client_leases.prune_dead() else {
+        return;
+    };
+    for identity in pruned {
+        daemon_events::log_event(
+            state_dir,
+            "client_lease_pruned",
+            [
+                ("client_pid", json!(identity.pid)),
+                ("client_pid_start", json!(identity.start_time)),
+                ("lease_count", json!(lease_count)),
+            ],
+        );
+    }
 }
 
 struct TcpConnectionServices<'a> {
@@ -842,7 +852,14 @@ fn dispatch_daemon_request_with_id(
             },
         },
         DaemonRequest::ReleaseClientLease { identity } => {
-            let lease_count = client_leases.release(identity);
+            let lease_count = match client_leases.release(identity) {
+                Ok(count) => count,
+                Err(error) => {
+                    return DaemonResponse::Error {
+                        message: error.to_string(),
+                    }
+                }
+            };
             daemon_events::log_event(
                 state_dir,
                 "client_lease_released",
