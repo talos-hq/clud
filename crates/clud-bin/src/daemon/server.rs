@@ -4,8 +4,8 @@ use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,7 @@ use serde_json::json;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System};
 
 use crate::orphan_reaper;
+use crate::sync::{Deadline, Mutex};
 use crate::win_creation_flags::invisible_helper_creationflags;
 
 use super::activity::{should_idle_shutdown, DaemonActivity};
@@ -41,6 +42,7 @@ use super::types::{
     unix_millis_now, CtrlCProfile, DaemonInfo, DaemonRequest, DaemonResponse, GcReply,
     SessionSnapshot, WorkerLaunchSpec,
 };
+use super::worker_registry::{WorkerRegistration, WorkerRegistry};
 mod tcp;
 use tcp::{handle_daemon_connection, TcpConnectionServices};
 
@@ -285,7 +287,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     // its requested file inline, so daemon bringup no longer blocks callers
     // on a full bundled-tool scan.
 
-    let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+    let workers = Arc::new(WorkerRegistry::default());
     let client_leases = ClientLeaseRegistry::default();
     let checkout_claims = CheckoutClaimRegistry::new(Duration::from_secs(2));
     let session_flags = SessionFlagRegistry::default();
@@ -451,7 +453,8 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
                     prune_client_leases(state_dir, &client_leases);
                     last_client_lease_prune = now;
                 }
-                let worker_count = workers.lock().expect("workers mutex poisoned").len();
+                // A busy registry cannot establish that the daemon is idle.
+                let worker_count = workers.len().unwrap_or(1);
                 let activity_snapshot = activity.snapshot(now);
                 if worker_count > 0 {
                     activity.note_activity(now);
@@ -579,7 +582,7 @@ fn prune_client_leases(state_dir: &Path, client_leases: &ClientLeaseRegistry) {
 #[cfg(test)]
 pub(super) fn dispatch_daemon_request(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     gc_tx: Option<&mpsc::Sender<RegistryMsg>>,
     request: DaemonRequest,
 ) -> DaemonResponse {
@@ -590,7 +593,7 @@ pub(super) fn dispatch_daemon_request(
 #[allow(dead_code)]
 pub(super) fn dispatch_daemon_request_with_sampler(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     gc_tx: Option<&mpsc::Sender<RegistryMsg>>,
     proc_sampler: Option<&ProcSamplerHandle>,
     client_leases: &ClientLeaseRegistry,
@@ -612,7 +615,7 @@ pub(super) fn dispatch_daemon_request_with_sampler(
 
 pub(super) fn dispatch_daemon_request_with_sampler_and_lifecycle(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     gc_tx: Option<&mpsc::Sender<RegistryMsg>>,
     proc_sampler: Option<&ProcSamplerHandle>,
     client_leases: &ClientLeaseRegistry,
@@ -639,7 +642,7 @@ pub(super) fn dispatch_daemon_request_with_sampler_and_lifecycle(
 )]
 fn dispatch_daemon_request_with_id(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     gc_tx: Option<&mpsc::Sender<RegistryMsg>>,
     proc_sampler: Option<&ProcSamplerHandle>,
     client_leases: &ClientLeaseRegistry,
@@ -845,20 +848,26 @@ fn response_op(response: &DaemonResponse) -> &'static str {
 
 fn sample_daemon_cpu_pct() -> f32 {
     static SAMPLER: std::sync::OnceLock<Mutex<System>> = std::sync::OnceLock::new();
-    let mut sys = SAMPLER
-        .get_or_init(|| {
-            crate::cpu_banner::bound_sysinfo_open_files();
-            Mutex::new(System::new())
-        })
-        .lock()
-        .expect("daemon metrics sampler poisoned");
+    static LAST_CPU_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+    let sampler = SAMPLER.get_or_init(|| {
+        crate::cpu_banner::bound_sysinfo_open_files();
+        Mutex::new(System::new())
+    });
+    let Ok(mut sys) = sampler.lock_for(
+        Deadline::after(Duration::from_millis(25)),
+        Duration::from_millis(250),
+    ) else {
+        return f32::from_bits(LAST_CPU_BITS.load(Ordering::Relaxed));
+    };
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
         ProcessRefreshKind::nothing().with_cpu(),
     );
-    sys.process(pid).map(|proc| proc.cpu_usage()).unwrap_or(0.0)
+    let cpu = sys.process(pid).map(|proc| proc.cpu_usage()).unwrap_or(0.0);
+    LAST_CPU_BITS.store(cpu.to_bits(), Ordering::Relaxed);
+    cpu
 }
 
 fn gc_reply_op(reply: &GcReply) -> &'static str {
@@ -1025,7 +1034,7 @@ fn log_create_phase(state_dir: &Path, op: &str, session_id: Option<&str>, starte
 )]
 fn daemon_create_session(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     mut spec: WorkerLaunchSpec,
 ) -> io::Result<SessionSnapshot> {
     let admission = super::session_admission::SessionAdmission::acquire()?;
@@ -1052,7 +1061,7 @@ fn daemon_create_session(
     }
 
     let exe = std::env::current_exe()?;
-    let worker = Arc::new(NativeProcess::new(ProcessConfig {
+    let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(vec![
             exe.to_string_lossy().to_string(),
             "__worker".to_string(),
@@ -1084,15 +1093,32 @@ fn daemon_create_session(
         // outlive the daemon on Windows, but the worker already polls
         // `pid_is_alive(daemon_pid)` to clean up if the daemon dies, so
         // the OS-level link only tightens that contract.
-    }));
-    worker
-        .start()
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    });
+    let worker = match workers.register(session_id.clone(), process) {
+        Ok(worker) => worker,
+        Err(error) => {
+            let _ = fs::remove_file(&spec_path);
+            return Err(error);
+        }
+    };
+    if let Err(error) = worker.process.start() {
+        let _ = fs::remove_file(&spec_path);
+        return Err(io::Error::other(error));
+    }
     log_create_phase(
         state_dir,
         "create_worker_started",
         Some(&session_id),
         admission_started,
+    );
+
+    // Track the running worker even if its snapshot or readiness later
+    // times out. A launch that started a child still needs a reaper.
+    reap_worker_when_done(
+        state_dir.to_path_buf(),
+        session_id.clone(),
+        worker,
+        admission,
     );
 
     // Issue #305: each startup phase gets its own budget, measured from its
@@ -1183,17 +1209,6 @@ fn daemon_create_session(
         Some(&session_id),
         admission_started,
     );
-    workers
-        .lock()
-        .expect("workers mutex poisoned")
-        .insert(session_id.clone(), Arc::clone(&worker));
-    reap_worker_when_done(
-        state_dir.to_path_buf(),
-        Arc::clone(workers),
-        session_id.clone(),
-        worker,
-        admission,
-    );
     Ok(snapshot)
 }
 
@@ -1208,9 +1223,8 @@ fn daemon_create_session(
 /// separately asks the daemon not to grow new fixed-interval work.
 fn reap_worker_when_done(
     state_dir: std::path::PathBuf,
-    workers: Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
     session_id: String,
-    worker: Arc<NativeProcess>,
+    worker: Arc<WorkerRegistration>,
     admission: super::session_admission::SessionAdmission,
 ) {
     thread::spawn(move || {
@@ -1222,23 +1236,14 @@ fn reap_worker_when_done(
             [("session_id", json!(session_id))],
         );
         let wait_result =
-            crate::subprocess::wait_for_subprocess_exit(&worker, Duration::from_secs(15));
-        let mut guard = workers.lock().expect("workers mutex poisoned");
-        let removed = if guard
-            .get(&session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &worker))
-        {
-            guard.remove(&session_id);
-            true
-        } else {
-            false
-        };
+            crate::subprocess::wait_for_subprocess_exit(&worker.process, Duration::from_secs(15));
+        drop(worker);
         daemon_events::log_event(
             &state_dir,
             "worker_reaped",
             [
                 ("session_id", json!(session_id)),
-                ("removed", json!(removed)),
+                ("removed", json!(true)),
                 ("duration_ms", json!(started.elapsed().as_millis())),
                 (
                     "wait_error",
@@ -1588,7 +1593,7 @@ fn spawn_adopt_kill_worker(state_dir: std::path::PathBuf, pids: Vec<u32>, reason
 /// daemon still owns one, is immune to the problem and is preferred.
 fn terminate_session_processes(
     session: &SessionSnapshot,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     session_id: &str,
 ) {
     if let Some(root) = session.root_identity() {
@@ -1597,13 +1602,11 @@ fn terminate_session_processes(
         signal_process_tree_as(&root, Signal::Kill);
     }
 
-    if let Some(worker) = workers
-        .lock()
-        .expect("workers mutex poisoned")
-        .remove(session_id)
-    {
-        let _ = worker.kill();
-        let _ = worker.wait(Some(Duration::from_secs(2)));
+    // If the registry is contended, fall back to the snapshot's verified
+    // process identity rather than skipping termination.
+    if let Ok(Some(worker)) = workers.get(session_id) {
+        let _ = worker.process.kill();
+        let _ = worker.process.wait(Some(Duration::from_secs(2)));
     } else {
         let worker = session.worker_identity();
         if identity_is_alive(&worker) {
@@ -1625,7 +1628,7 @@ fn release_worker_board_lease(state_dir: &Path, session_id: &str) {
 
 fn daemon_terminate_session(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     session_id: &str,
 ) -> io::Result<SessionSnapshot> {
     let path = session_snapshot_path(state_dir, session_id);
@@ -1643,7 +1646,7 @@ fn daemon_terminate_session(
 
 fn daemon_interrupt_session(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     session_id: &str,
     profile: CtrlCProfile,
 ) -> io::Result<SessionSnapshot> {
@@ -1666,7 +1669,7 @@ fn daemon_interrupt_session(
 
 fn finish_daemon_interrupt_session(
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     session_id: &str,
 ) {
     let path = session_snapshot_path(state_dir, session_id);
@@ -1908,7 +1911,7 @@ mod tests {
             .unwrap();
         let lifecycle =
             Arc::new(super::super::api_session_lifecycle::ApiSessionLifecycle::new(store.clone()));
-        let workers = Arc::new(Mutex::new(HashMap::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let reply = dispatch_daemon_request_with_sampler_and_lifecycle(
             temp.path(),
             &workers,
@@ -2137,7 +2140,7 @@ mod tests {
     fn noop_insert_dispatch_writes_no_events() {
         let _guard = gc_event_test_lock();
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let tx = test_gc_worker(tmp.path());
 
         let first = dispatch_daemon_request(
@@ -2178,7 +2181,7 @@ mod tests {
         use super::super::types::GcOp;
         let _guard = gc_event_test_lock();
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let tx = test_gc_worker(tmp.path());
         let entry = crate::gc::CreatedEntry {
             session_id: "session-1".into(),
@@ -2303,7 +2306,7 @@ mod tests {
     fn mutating_and_error_ops_still_journal_gc_finished() {
         let _guard = gc_event_test_lock();
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let tx = test_gc_worker(tmp.path());
         let _ = dispatch_daemon_request(
             tmp.path(),
@@ -2341,7 +2344,7 @@ mod tests {
         }
         let _restore = Restore(prior);
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let tx = test_gc_worker(tmp.path());
         let _ = dispatch_daemon_request(
             tmp.path(),
@@ -2936,7 +2939,7 @@ mod tests {
     #[test]
     fn tier1_adopt_kill_request_writes_jsonl_events() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
 
         let response = dispatch_daemon_request(
             tmp.path(),
@@ -2977,7 +2980,7 @@ mod tests {
     #[test]
     fn tier1_reap_orphans_request_writes_jsonl_events() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
 
         let response =
             dispatch_daemon_request(tmp.path(), &workers, None, DaemonRequest::ReapOrphans);
@@ -3012,7 +3015,7 @@ mod tests {
     #[test]
     fn metrics_request_returns_daemon_pid_and_cpu_sample() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
 
         let response = dispatch_daemon_request(tmp.path(), &workers, None, DaemonRequest::Metrics);
         match response {
@@ -3027,7 +3030,7 @@ mod tests {
     #[test]
     fn proc_snapshot_request_returns_cached_shape() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
 
         let response = dispatch_daemon_request(
             tmp.path(),
@@ -3049,7 +3052,7 @@ mod tests {
     #[test]
     fn client_lease_rpc_is_idempotent_for_one_process_identity() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let leases = ClientLeaseRegistry::default();
         let identity = crate::process_identity::ProcessIdentity::new(
             std::process::id(),
