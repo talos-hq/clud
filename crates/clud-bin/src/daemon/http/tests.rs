@@ -3,7 +3,7 @@ use crate::daemon::gc_service::spawn_registry_worker_with;
 use crate::daemon::types::{CtrlCProfile, SessionKind, SessionSnapshot};
 use crate::gc::Registry;
 use crate::launch_log::LaunchRecord;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 
 /// Assert an HTTP status line carries `expected`, showing what it actually
@@ -636,6 +636,7 @@ fn tier1_authenticated_http_claude_turn_captures_identity_resumes_and_holds_acti
         None,
         Some(activity.clone()),
         lifecycle,
+        None,
     );
     let port = port.expect("dashboard spawned");
     let create = format!(
@@ -750,6 +751,7 @@ fn tier1_authenticated_http_codex_turn_captures_thread_identity_and_resumes() {
         None,
         None,
         lifecycle,
+        None,
     )
     .unwrap();
     let create = format!(
@@ -854,6 +856,7 @@ fn tier1_authenticated_http_turn_idempotency_replay_conflict_replace_and_interru
         None,
         None,
         lifecycle,
+        None,
     )
     .unwrap();
     let create = format!(
@@ -1776,6 +1779,7 @@ fn spawn_inject_daemon(
         None,
         None,
         lifecycle,
+        None,
     )
     .unwrap();
     (port, store)
@@ -1989,7 +1993,6 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
     )
     .expect("dashboard spawned");
     // Headers promise a body that never arrives; the socket stays open.
-    // Over 1 KiB so tiny_http hands it to the dispatcher unbuffered.
     let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stalled
         .write_all(
@@ -2000,7 +2003,7 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
             .as_bytes(),
         )
         .unwrap();
-    // Wait until the dispatcher is reading the stalled body.
+    // Let the transport begin reading the stalled body.
     thread::sleep(Duration::from_millis(300));
     // A second client hangs up halfway through its headers.
     {
@@ -2025,5 +2028,10 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
     )
     .expect("repos JSON");
     assert!(repos["repos"].is_array(), "{repos}");
-    drop(stalled);
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    let mut status = String::new();
+    BufReader::new(stalled).read_line(&mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 408 "), "{status:?}");
 }

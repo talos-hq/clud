@@ -13,7 +13,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tiny_http::{Method, Request};
+use tiny_http::Method;
+
+use super::http::Request;
 
 use crate::sync::{wait_until, Condvar, Deadline, Mutex, WaitError};
 
