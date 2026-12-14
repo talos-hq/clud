@@ -6,7 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::subprocess;
+use crate::sync::Mutex;
 
 use running_process::{
     CommandSpec, NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode, StreamKind,
@@ -47,8 +51,18 @@ pub(super) fn driver_env(mode: PermissionMode) -> Vec<(String, String)> {
     )
 }
 
+const DRIVER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+const DRIVER_DOCTOR_BUDGET: Duration = Duration::from_secs(60);
+const PERMISSION_PROMPT_BUDGET: Duration = Duration::from_secs(5 * 60);
+
 /// Runs the driver with inherited stdio and returns its exit code.
-fn run_driver(driver: &Path, args: &[&str], env: Vec<(String, String)>, hidden: bool) -> i32 {
+fn run_driver(
+    driver: &Path,
+    args: &[&str],
+    env: Vec<(String, String)>,
+    hidden: bool,
+    budget: Option<Duration>,
+) -> i32 {
     let mut argv = vec![driver.to_string_lossy().into_owned()];
     argv.extend(args.iter().map(|arg| (*arg).to_string()));
     let process = NativeProcess::new(ProcessConfig {
@@ -71,7 +85,17 @@ fn run_driver(driver: &Path, args: &[&str], env: Vec<(String, String)>, hidden: 
         eprintln!("[clud] computer use: cannot start cua-driver: {error}");
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    let result = match budget {
+        Some(budget) => subprocess::wait_or_terminate(&process, budget),
+        None => subprocess::wait_for_subprocess_exit(&process, Duration::from_secs(5)),
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("[clud] computer use: cua-driver wait failed: {error}");
+            1
+        }
+    }
 }
 
 fn mode_from_env() -> PermissionMode {
@@ -105,7 +129,7 @@ pub fn mcp() -> i32 {
     if host::MACOS {
         request_tcc_once_in_background(&driver.path);
     }
-    run_driver(&driver.path, &["mcp"], driver_env(mode), true)
+    run_driver(&driver.path, &["mcp"], driver_env(mode), true, None)
 }
 
 fn serve_lazily(home: &Path, artifact: &'static Artifact, mode: PermissionMode) -> i32 {
@@ -165,11 +189,15 @@ pub(super) fn spawn_driver_with(
     }));
     process.start().map_err(|error| error.to_string())?;
     let stderr = Arc::clone(&process);
-    std::thread::spawn(move || {
-        while let Some(line) = next_line(&stderr, StreamKind::Stderr) {
-            if echo_stderr {
-                eprintln!("{}", String::from_utf8_lossy(&line));
+    std::thread::spawn(move || loop {
+        match next_line(&stderr, StreamKind::Stderr, lazy_mcp::DRIVER_POLL) {
+            ReadStatus::Line(line) => {
+                if echo_stderr {
+                    eprintln!("{}", String::from_utf8_lossy(&line));
+                }
             }
+            ReadStatus::Timeout => {}
+            ReadStatus::Eof => break,
         }
     });
     let (writer, reader, finisher, exiter) = (
@@ -184,31 +212,36 @@ pub(super) fn spawn_driver_with(
                 .write_stdin_streaming(line)
                 .map_err(std::io::Error::other)
         }),
-        recv: Box::new(move || next_line(&reader, StreamKind::Stdout)),
-        finish: Box::new(move || {
-            let _ = finisher.close_stdin();
-            finisher.wait(None).unwrap_or(1)
-        }),
+        recv: Box::new(move |budget| next_line(&reader, StreamKind::Stdout, budget)),
+        finish: Box::new(move || finish_driver(&finisher)),
         // The driver is the server; when it exits, so does clud's front.
-        on_exit: Box::new(move || std::process::exit(exiter.wait(None).unwrap_or(1))),
+        on_exit: Box::new(move || std::process::exit(finish_driver(&exiter))),
     })
 }
 
-/// The next output line of `stream`, freeing the captured copy as it goes so a
-/// long session does not accumulate every screenshot.
-fn next_line(process: &NativeProcess, stream: StreamKind) -> Option<Vec<u8>> {
-    loop {
-        match process.read_stream(stream, None) {
-            ReadStatus::Line(mut line) => {
-                process.clear_captured_stream(stream);
-                while matches!(line.last(), Some(b'\n' | b'\r')) {
-                    line.pop();
-                }
-                return Some(line);
-            }
-            ReadStatus::Eof => return None,
-            ReadStatus::Timeout => {}
+fn finish_driver(process: &NativeProcess) -> i32 {
+    let _ = process.close_stdin();
+    match subprocess::wait_or_terminate(process, DRIVER_SHUTDOWN_BUDGET) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("[clud] computer use: cua-driver shutdown failed: {error}");
+            1
         }
+    }
+}
+
+/// Free the captured copy after reading so a long session does not accumulate
+/// screenshots. Keep timeout distinct from EOF.
+fn next_line(process: &NativeProcess, stream: StreamKind, budget: Duration) -> ReadStatus<Vec<u8>> {
+    match process.read_stream(stream, Some(budget)) {
+        ReadStatus::Line(mut line) => {
+            process.clear_captured_stream(stream);
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            ReadStatus::Line(line)
+        }
+        status => status,
     }
 }
 
@@ -269,6 +302,7 @@ pub fn doctor() -> i32 {
             &["doctor"],
             driver_env(PermissionMode::Standard),
             false,
+            Some(DRIVER_DOCTOR_BUDGET),
         ),
         Err(error) => {
             eprintln!("computer use: {error}");
@@ -331,7 +365,13 @@ fn run_grant(driver: &Path, env: Vec<(String, String)>, stdin: StdinMode) -> i32
     if process.start().is_err() {
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    match subprocess::wait_or_terminate(&process, PERMISSION_PROMPT_BUDGET) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("[clud] computer use: permission grant wait failed: {error}");
+            1
+        }
+    }
 }
 
 pub fn grant() -> i32 {

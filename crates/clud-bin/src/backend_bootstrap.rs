@@ -8,6 +8,8 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::sync::{Deadline, Mutex};
+
 use crate::backend::{self, Backend};
 use crate::platform::host;
 use crate::subprocess;
@@ -767,8 +769,7 @@ pub(crate) fn run_verified_codex_installer_with_parent_env(
     process
         .start()
         .map_err(|e| format!("cannot start installer: {e}"))?;
-    let code = process
-        .wait(None)
+    let code = subprocess::wait_or_terminate(&process, INSTALL_BUDGET)
         .map_err(|e| format!("cannot wait for installer: {e}"))?;
     if code == 0 {
         Ok(())
@@ -1065,6 +1066,10 @@ fn run_windows_cmd_installer(command: &'static str, backend: Backend) -> Result<
     result
 }
 
+// Installers may download packages or wait for a user prompt, but must
+// eventually release the launch that started them.
+const INSTALL_BUDGET: Duration = Duration::from_secs(30 * 60);
+
 fn run_interactive_command(command: CommandSpec, cwd: Option<PathBuf>) -> Result<(), String> {
     run_interactive_command_with_env(command, cwd, None)
 }
@@ -1074,7 +1079,7 @@ fn run_interactive_command_with_env(
     cwd: Option<PathBuf>,
     env: Option<Vec<(String, String)>>,
 ) -> Result<(), String> {
-    let exit_code = interactive_command_status(command, cwd, env)?;
+    let exit_code = inherited_command_status(command, cwd, env, Some(INSTALL_BUDGET))?;
     if exit_code == 0 {
         Ok(())
     } else {
@@ -1086,6 +1091,15 @@ pub(crate) fn interactive_command_status(
     command: CommandSpec,
     cwd: Option<PathBuf>,
     env: Option<Vec<(String, String)>>,
+) -> Result<i32, String> {
+    inherited_command_status(command, cwd, env, None)
+}
+
+fn inherited_command_status(
+    command: CommandSpec,
+    cwd: Option<PathBuf>,
+    env: Option<Vec<(String, String)>>,
+    budget: Option<Duration>,
 ) -> Result<i32, String> {
     let process = NativeProcess::new(ProcessConfig {
         command,
@@ -1102,9 +1116,11 @@ pub(crate) fn interactive_command_status(
     process
         .start()
         .map_err(|err| format!("failed to start command: {err}"))?;
-    process
-        .wait(None)
-        .map_err(|err| format!("failed to wait for command: {err}"))
+    match budget {
+        Some(budget) => subprocess::wait_or_terminate(&process, budget),
+        None => subprocess::wait_for_subprocess_exit(&process, Duration::from_secs(5)),
+    }
+    .map_err(|err| format!("failed to wait for command: {err}"))
 }
 
 fn verify_backend(backend: Backend, path: &Path) -> Result<(), String> {
@@ -1243,18 +1259,20 @@ pub fn probe_claude_worktree_hooks_support(claude_path: &Path) -> bool {
 #[must_use]
 pub fn probe_claude_code_version(claude_path: &Path) -> Option<ClaudeCodeVersion> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<ClaudeCodeVersion>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    const CACHE_ACQUIRE: Duration = Duration::from_millis(25);
+    const CACHE_HOLD: Duration = Duration::from_millis(100);
     if let Some(found) = cache
-        .lock()
+        .lock_for(Deadline::after(CACHE_ACQUIRE), CACHE_HOLD)
         .ok()
         .and_then(|cache| cache.get(claude_path).copied())
     {
         return found;
     }
     let version = run_version_probe(claude_path);
-    if let Ok(mut cache) = cache.lock() {
+    if let Ok(mut cache) = cache.lock_for(Deadline::after(CACHE_ACQUIRE), CACHE_HOLD) {
         cache.insert(claude_path.to_path_buf(), version);
     }
     version
