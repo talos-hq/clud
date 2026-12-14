@@ -305,6 +305,10 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     // refreshes it, which matters because a parked sampler skips its scan
     // entirely (#720) and leaves the sweep as the only scanner on an idle box.
     let env_scans = Arc::new(crate::process_scan::EnvScanCache::new());
+    // #3206: bound sysinfo's per-process handles for every System the daemon
+    // builds, and warn loudly if the fd count still climbs.
+    crate::cpu_banner::bound_sysinfo_open_files();
+    super::fd_watch::spawn(state_dir.to_path_buf(), Arc::clone(&shutdown_requested));
     let proc_sampler = if runtime_config.host_scans_enabled {
         daemon_events::log_event(state_dir, "proc_sampler_started", []);
         spawn_proc_sampler(

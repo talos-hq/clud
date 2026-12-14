@@ -22,6 +22,7 @@ mod commands;
 mod cpu_alert_publish;
 mod daemon_events;
 mod entry;
+mod fd_watch;
 mod gc_service;
 mod handover_registry;
 mod headless_adapter;

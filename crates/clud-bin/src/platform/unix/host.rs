@@ -41,3 +41,12 @@ pub fn missing_x86_features() -> Vec<&'static str> {
         Vec::new()
     }
 }
+
+/// Open file descriptors of this process (#3206), or `None` where there is no
+/// cheap view of them (everything but Linux).
+pub fn open_fd_count() -> Option<usize> {
+    if !LINUX {
+        return None;
+    }
+    std::fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
+}
