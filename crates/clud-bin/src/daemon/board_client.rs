@@ -5,8 +5,8 @@
 //! blocks agent startup, hooks, or exit.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -21,6 +21,8 @@ use super::types::ENV_STATE_DIR;
 /// daemon turn. Nested `clud` launches compare `CLUD_BOARD_ID` against this
 /// marker so they never steal or release their parent's lease.
 pub(crate) const BOARD_OWNER_ENV: &str = "CLUD_BOARD_OWNER";
+
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
@@ -71,18 +73,64 @@ pub(crate) fn get_board_agents_for_worktree(state_dir: &Path, worktree: &str) ->
     (status == 200).then_some(body)
 }
 
+// Foreground slot access copies only a small record. Board lease RPC access
+// also covers one bounded HTTP request and must allow it to complete.
+const FOREGROUND_SLOT_BUDGET: Duration = Duration::from_millis(50);
+const LEASE_RPC_BUDGET: Duration = Duration::from_millis(800);
+
+#[derive(Default)]
+struct LeaseRpc {
+    closing: AtomicBool,
+    release_sent: Mutex<bool>,
+}
+
+impl LeaseRpc {
+    fn lock(&self) -> Result<MutexGuard<'_, bool>, WaitError> {
+        self.release_sent
+            .lock_for(Deadline::after(LEASE_RPC_BUDGET), LEASE_RPC_BUDGET)
+    }
+
+    fn renew(&self, state_dir: Option<&Path>, id: &str) -> Result<(), WaitError> {
+        let mut sent = self.lock()?;
+        if !self.closing.load(Ordering::Acquire) {
+            let _ = post_board_agent(state_dir, &json!({"id": id, "active": true}));
+        }
+        if self.closing.load(Ordering::Acquire) {
+            Self::send_release(&mut sent, state_dir, id);
+        }
+        Ok(())
+    }
+
+    fn release(&self, state_dir: Option<&Path>, id: &str) -> Result<(), WaitError> {
+        // Even if waiting for a renewal times out, the renewal owns the
+        // final release when it returns and future renewals see this flag.
+        self.closing.store(true, Ordering::Release);
+        let mut sent = self.lock()?;
+        Self::send_release(&mut sent, state_dir, id);
+        Ok(())
+    }
+
+    fn send_release(sent: &mut bool, state_dir: Option<&Path>, id: &str) {
+        if !*sent {
+            *sent = true;
+            let _ = post_board_agent(state_dir, &json!({"id": id, "release": true}));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveForegroundLease {
     state_dir: Option<PathBuf>,
     id: String,
-    /// Strictly orders any in-flight throttled renewal ahead of Drop release
-    /// so a detached renewal thread can never resurrect a released lease.
-    released: Arc<Mutex<bool>>,
+    lease: Arc<LeaseRpc>,
 }
 
-fn foreground_slot() -> &'static Mutex<Option<ActiveForegroundLease>> {
+fn lock_foreground_slot() -> Result<MutexGuard<'static, Option<ActiveForegroundLease>>, WaitError> {
     static SLOT: OnceLock<Mutex<Option<ActiveForegroundLease>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+    SLOT.get_or_init(|| Mutex::new(None)).lock_for(
+        Deadline::after(FOREGROUND_SLOT_BUDGET),
+        FOREGROUND_SLOT_BUDGET,
+    )
 }
 
 static LAST_FOREGROUND_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
@@ -92,29 +140,17 @@ static LAST_FOREGROUND_TOUCH_MS: AtomicU64 = AtomicU64::new(0);
 pub struct ForegroundBoardPresence {
     state_dir: Option<PathBuf>,
     id: String,
-    released: Arc<Mutex<bool>>,
+    lease: Arc<LeaseRpc>,
 }
 
 impl Drop for ForegroundBoardPresence {
     fn drop(&mut self) {
-        {
-            let mut slot = foreground_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(mut slot) = lock_foreground_slot() {
             if slot.as_ref().is_some_and(|active| active.id == self.id) {
                 *slot = None;
             }
         }
-        let mut released = self
-            .released
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *released = true;
-        let payload = json!({
-            "id": self.id,
-            "release": true,
-        });
-        let _ = post_board_agent(self.state_dir.as_deref(), &payload);
+        let _ = self.lease.release(self.state_dir.as_deref(), &self.id);
     }
 }
 
@@ -277,20 +313,20 @@ pub fn start_foreground_board_presence_for(
     let response = post_board_agent(Some(&resolved_dir), &payload)?;
     emit_conflict_notice(&response, identity.parent.as_deref());
 
-    let released = Arc::new(Mutex::new(false));
+    let lease = Arc::new(LeaseRpc::default());
     LAST_FOREGROUND_TOUCH_MS.store(now_ms(), Ordering::Relaxed);
-    *foreground_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveForegroundLease {
-        state_dir: Some(resolved_dir.clone()),
-        id: identity.id.clone(),
-        released: Arc::clone(&released),
-    });
+    if let Ok(mut slot) = lock_foreground_slot() {
+        *slot = Some(ActiveForegroundLease {
+            state_dir: Some(resolved_dir.clone()),
+            id: identity.id.clone(),
+            lease: Arc::clone(&lease),
+        });
+    }
 
     Some(ForegroundBoardPresence {
         state_dir: Some(resolved_dir),
         id: identity.id,
-        released,
+        lease,
     })
 }
 
@@ -341,11 +377,7 @@ pub(crate) fn touch_foreground_board_lease_throttled() {
     if should_throttle_touch(last, now, FOREGROUND_TOUCH_THROTTLE_MS) {
         return;
     }
-    let active = foreground_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let Some(active) = active else {
+    let Some(active) = lock_foreground_slot().ok().and_then(|slot| slot.clone()) else {
         return;
     };
     if LAST_FOREGROUND_TOUCH_MS
@@ -357,18 +389,7 @@ pub(crate) fn touch_foreground_board_lease_throttled() {
     let _ = std::thread::Builder::new()
         .name("clud-board-touch".to_string())
         .spawn(move || {
-            let released = active
-                .released
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *released {
-                return;
-            }
-            let payload = json!({
-                "id": active.id,
-                "active": true,
-            });
-            let _ = post_board_agent(active.state_dir.as_deref(), &payload);
+            let _ = active.lease.renew(active.state_dir.as_deref(), &active.id);
         });
 }
 
@@ -434,7 +455,7 @@ pub(crate) fn apply_worker_board_env(
 pub(crate) struct WorkerBoardLeaseHandle {
     state_dir: PathBuf,
     id: String,
-    released: Arc<Mutex<bool>>,
+    lease: Arc<LeaseRpc>,
     last_touch_ms: Arc<AtomicU64>,
 }
 
@@ -457,36 +478,13 @@ impl WorkerBoardLeaseHandle {
         let _ = std::thread::Builder::new()
             .name("clud-worker-board-touch".to_string())
             .spawn(move || {
-                let released = handle
-                    .released
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *released {
-                    return;
-                }
-                let payload = json!({
-                    "id": handle.id,
-                    "active": true,
-                });
-                let _ = post_board_agent(Some(&handle.state_dir), &payload);
+                let _ = handle.lease.renew(Some(&handle.state_dir), &handle.id);
             });
     }
 
     /// Idempotently release the worker's board lease immediately.
     pub(crate) fn release(&self) {
-        let mut released = self
-            .released
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *released {
-            return;
-        }
-        *released = true;
-        let payload = json!({
-            "id": self.id,
-            "release": true,
-        });
-        let _ = post_board_agent(Some(&self.state_dir), &payload);
+        let _ = self.lease.release(Some(&self.state_dir), &self.id);
     }
 }
 
@@ -516,7 +514,7 @@ impl WorkerBoardPresence {
             handle: WorkerBoardLeaseHandle {
                 state_dir: state_dir.to_path_buf(),
                 id: identity.id.clone(),
-                released: Arc::new(Mutex::new(false)),
+                lease: Arc::new(LeaseRpc::default()),
                 last_touch_ms: Arc::new(AtomicU64::new(now_ms())),
             },
         }
@@ -536,6 +534,23 @@ impl Drop for WorkerBoardPresence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_out_release_prevents_renewal_and_leaves_release_pending() {
+        let state_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let lease = LeaseRpc::default();
+        let active = lease.lock().unwrap();
+        assert_eq!(
+            lease.release(Some(state_dir.path()), "test-lease"),
+            Err(WaitError::TimedOut)
+        );
+        assert!(lease.closing.load(Ordering::Acquire));
+        assert!(!*active);
+        drop(active);
+
+        lease.renew(Some(state_dir.path()), "test-lease").unwrap();
+        assert!(*lease.lock().unwrap());
+    }
 
     #[test]
     fn nested_clud_mints_child_id_with_parent_instead_of_reusing_parent_id() {

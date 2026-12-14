@@ -11,8 +11,8 @@ workspace build because they use rustc internals and pin their own nightly.
   rule in `bash lint` on every PR, because this lane runs off the PR path.
 - `ban_untimed_blocking` requires deadlines for raw synchronization,
   child waits, socket I/O and directly awaited network/IPC/child operations.
-  The initial rollout (#3212) covers the GH broker and daemon HTTP modules
-  in `clud-bin`. Use `clud::sync` for blocking waits and `tokio::time::timeout`
+  The rollout covers the GH broker, daemon HTTP modules, and daemon board
+  in `clud-bin` (#3212, #3213). Use `clud::sync` for blocking waits and `tokio::time::timeout`
   for async I/O. The lint resolves method calls, UFCS and function items.
   As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_platform_boundary` denies naming a host outside a platform
