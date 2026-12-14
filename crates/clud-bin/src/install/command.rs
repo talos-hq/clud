@@ -284,9 +284,10 @@ fn run_bootstrap(
     process.start().map_err(|error| Failure {
         summary: format!("cannot start {}: {error}", script.display()),
     })?;
-    let code = process.wait(None).map_err(|error| Failure {
-        summary: format!("cannot wait for {}: {error}", script.display()),
-    })?;
+    let code = crate::subprocess::wait_or_terminate(&process, std::time::Duration::from_secs(1800))
+        .map_err(|error| Failure {
+            summary: format!("cannot wait for {}: {error}", script.display()),
+        })?;
     if code == 0 {
         Ok(())
     } else {

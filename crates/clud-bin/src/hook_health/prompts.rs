@@ -186,8 +186,7 @@ pub(in crate::hook_health) fn run_backend_prompt(
     process
         .start()
         .map_err(|error| format!("failed to start backend prompt: {error}"))?;
-    process
-        .wait(None)
+    subprocess::wait_or_terminate(&process, std::time::Duration::from_secs(900))
         .map_err(|error| format!("waiting for backend prompt: {error}"))
 }
 

@@ -741,7 +741,6 @@ pub struct BannerWatcher {
     /// Closed by the thread when its body returns, so a `recv_timeout` here
     /// is "wait for the thread to finish, with a deadline" -- something
     /// `JoinHandle::join` cannot express.
-    finished_rx: Option<mpsc::Receiver<()>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -758,7 +757,6 @@ impl BannerWatcher {
     fn inert() -> Self {
         Self {
             stop_tx: None,
-            finished_rx: None,
             handle: None,
         }
     }
@@ -769,19 +767,12 @@ impl BannerWatcher {
     /// for the bounded stop and cannot be provoked on demand.
     fn spawn_body(body: impl FnOnce(mpsc::Receiver<()>) + Send + 'static) -> Self {
         let (stop_tx, stop_rx) = mpsc::channel();
-        let (finished_tx, finished_rx) = mpsc::channel::<()>();
         let handle = thread::Builder::new()
             .name("clud-cpu-banner".into())
-            .spawn(move || {
-                // Moved in so it drops -- closing `finished_rx` -- exactly
-                // when the body returns, panic or not.
-                let _finished = finished_tx;
-                body(stop_rx);
-            })
+            .spawn(move || body(stop_rx))
             .ok();
         Self {
             stop_tx: Some(stop_tx),
-            finished_rx: Some(finished_rx),
             handle,
         }
     }
@@ -802,21 +793,9 @@ impl BannerWatcher {
         let Some(handle) = self.handle.take() else {
             return StopOutcome::Inert;
         };
-        let finished = match self.finished_rx.take() {
-            // `Disconnected` is the thread having returned; `Timeout` is the
-            // thread still running. A value is never sent.
-            Some(rx) => matches!(
-                rx.recv_timeout(budget),
-                Err(mpsc::RecvTimeoutError::Disconnected)
-            ),
-            None => false,
-        };
-        if finished {
-            let _ = handle.join();
-            StopOutcome::Joined
-        } else {
-            drop(handle);
-            StopOutcome::Detached
+        match crate::sync::join(handle, crate::sync::Deadline::after(budget)) {
+            Ok(()) | Err(crate::sync::JoinError::Panicked(_)) => StopOutcome::Joined,
+            Err(crate::sync::JoinError::TimedOut(_)) => StopOutcome::Detached,
         }
     }
 }
