@@ -16,7 +16,8 @@ workspace build because they use rustc internals and pin their own nightly.
   frame client, worker and client TCP attach, worker shared state, API session lifecycle, daemon worker registry, and child supervision in `clud-bin`
   (#3212, #3213). Use `clud::sync`
   for blocking waits and `tokio::time::timeout` for async I/O. The lint
-  resolves method calls, UFCS and function items.
+  resolves method calls, UFCS and function items. The shared gateway socket
+  registry and Codex bridge socket boundary are also covered.
   As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_platform_boundary` denies naming a host outside a platform
   boundary, the same rule soldr, zccache and fbuild enforce (#1946, #1953).

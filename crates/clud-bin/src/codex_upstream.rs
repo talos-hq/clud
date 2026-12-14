@@ -741,7 +741,7 @@ pub struct UpstreamClient<C: CredentialSource> {
     /// Stable upstream cache/session identity.
     session_id: String,
     retry_observer: Option<RetryObserver>,
-    shutdown_sockets: Option<std::sync::Arc<crate::serve_transport::UpstreamSockets>>,
+    shutdown_sockets: Option<std::sync::Arc<crate::serve_transport::SocketRegistry>>,
     /// The bearer actually sent on the last attempt may differ from the
     /// source's initial bearer after a guarded 401 refresh.
     last_target: Mutex<Option<UpstreamTarget>>,
@@ -820,7 +820,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
     /// Track standalone HTTPS connections so shutdown interrupts blocked reads.
     pub(crate) fn with_shutdown_sockets(
         mut self,
-        sockets: std::sync::Arc<crate::serve_transport::UpstreamSockets>,
+        sockets: std::sync::Arc<crate::serve_transport::SocketRegistry>,
     ) -> Self {
         self.shutdown_sockets = Some(sockets);
         self
