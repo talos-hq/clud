@@ -31,8 +31,10 @@ use std::backtrace::Backtrace;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::sync::{Deadline, Mutex, RwLock};
 
 use serde::Serialize;
 
@@ -116,9 +118,13 @@ pub fn install(role: &str) {
     // share the report builder so both read the cached value.
     crate::build_id::prime();
 
-    let lock = CURRENT_ROLE.get_or_init(|| RwLock::new(role.to_string()));
-    if let Ok(mut w) = lock.write() {
-        *w = role.to_string();
+    let role = role.to_string();
+    let lock = CURRENT_ROLE.get_or_init(|| RwLock::new(role.clone()));
+    if let Ok(mut current) = lock.write_for(
+        Deadline::after(Duration::from_millis(25)),
+        Duration::from_millis(100),
+    ) {
+        *current = role;
     }
 
     HOOK_INSTALLED.get_or_init(|| {
@@ -149,8 +155,7 @@ pub fn install(role: &str) {
         }
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let role = current_role();
-            let _ = write_panic_report(&role, info);
+            let _ = write_panic_report(&current_role(), info);
             prev_hook(info);
         }));
     });
@@ -159,7 +164,7 @@ pub fn install(role: &str) {
 fn current_role() -> String {
     CURRENT_ROLE
         .get()
-        .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+        .and_then(RwLock::try_snapshot_in_panic)
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -278,9 +283,11 @@ fn crash_metadata(role: &str) -> kernal_api::crash::CrashMetadata {
 /// JSON report on the next clud start (docs/DESIGN_DECISIONS.md, DD-240).
 pub fn install_native(role: &str) {
     install(role);
-    let mut slot = match NATIVE_GUARD.lock() {
-        Ok(slot) => slot,
-        Err(poisoned) => poisoned.into_inner(),
+    let Ok(mut slot) = NATIVE_GUARD.lock_for(
+        Deadline::after(Duration::from_millis(250)),
+        Duration::from_secs(1),
+    ) else {
+        return;
     };
     let first = NATIVE_INSTALLED.set(()).is_ok();
     match slot.as_ref() {
