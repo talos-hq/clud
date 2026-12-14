@@ -229,6 +229,18 @@ fn lifecycle_error(request: Request, value: LifecycleError) {
             "idempotency_conflict",
             "Idempotency-Key was reused with a different request",
         ),
+        LifecycleError::AdmissionTimeout => error(
+            request,
+            503,
+            super::api_session_lifecycle::LIFECYCLE_TIMEOUT_CODE,
+            "session lifecycle is busy; retry shortly",
+        ),
+        LifecycleError::ReplacementTimeout => error(
+            request,
+            409,
+            "replacement_timeout",
+            "previous turn has not exited",
+        ),
         LifecycleError::KillTimeout => error(
             request,
             409,

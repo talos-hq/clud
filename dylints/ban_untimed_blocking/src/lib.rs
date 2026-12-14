@@ -421,6 +421,7 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
                 | "daemon/api_http_client.rs"
                 | "daemon/api_http_types.rs"
                 | "daemon/api_session_http.rs"
+                | "daemon/api_session_lifecycle.rs"
                 | "daemon/souls_http.rs"
         )
 }

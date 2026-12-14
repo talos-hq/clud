@@ -2,15 +2,16 @@
 //! Legacy attach Ctrl-C and `DaemonRequest::Interrupt` do not use this module.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use running_process::NativeProcess;
 use sysinfo::Signal;
 
 pub use super::headless_adapter::ManagedTurnPlan;
 use crate::command::LaunchPlan;
+use crate::sync::{Deadline, Mutex};
 
 use super::activity::DaemonActivity;
 use super::api_sessions::{ApiSessionState, ApiSessionStore, ApiTurnState, BeginApiTurn};
@@ -23,6 +24,12 @@ pub const DEFAULT_INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 /// receives a durable terminal result within this bound.
 pub const TERMINAL_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const TREE_SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
+const GATE_MAP_BUDGET: Duration = Duration::from_millis(250);
+const SESSION_MUTATION_WAIT: Duration = Duration::from_secs(2);
+const SUBMIT_HOLD_LIMIT: Duration = Duration::from_secs(15);
+const CONTROL_HOLD_LIMIT: Duration = Duration::from_secs(10);
+const EXIT_OBSERVATION_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const LIFECYCLE_TIMEOUT_CODE: &str = "lifecycle_timeout";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleReply {
@@ -39,16 +46,25 @@ pub enum LifecycleError {
     ResumeUnavailable,
     IdempotencyConflict,
     KillTimeout,
+    AdmissionTimeout,
+    ReplacementTimeout,
     Launch(String),
+}
+
+type SessionGate = Mutex<Weak<ActiveTurn>>;
+
+struct ActiveTurn {
+    process: Arc<NativeProcess>,
+    turn_id: String,
 }
 
 #[derive(Clone)]
 pub struct ApiSessionLifecycle {
     store: ApiSessionStore,
-    active: Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
-    /// Logical sessions do not contend with each other. The map is only held
-    /// long enough to find/create a session's own mutation gate.
-    gates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// The map is only held while looking up a session's mutation gate.
+    /// The gate owns the active-turn slot so publishing a launch never
+    /// needs a second lock acquisition after the child has started.
+    gates: Arc<Mutex<HashMap<String, Arc<SessionGate>>>>,
     grace: Duration,
     activity: Option<DaemonActivity>,
 }
@@ -57,7 +73,6 @@ impl ApiSessionLifecycle {
     pub fn new(store: ApiSessionStore) -> Self {
         Self {
             store,
-            active: Arc::new(Mutex::new(HashMap::new())),
             gates: Arc::new(Mutex::new(HashMap::new())),
             grace: DEFAULT_INTERRUPT_GRACE,
             activity: None,
@@ -72,14 +87,17 @@ impl ApiSessionLifecycle {
     pub(super) fn store(&self) -> ApiSessionStore {
         self.store.clone()
     }
-    fn gate_for(&self, session_id: &str) -> Arc<Mutex<()>> {
-        self.gates
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    fn gate_for(&self, session_id: &str) -> Result<Arc<SessionGate>, LifecycleError> {
+        let mut gates = self
+            .gates
+            .lock_for(Deadline::after(GATE_MAP_BUDGET), GATE_MAP_BUDGET)
+            .map_err(|_| LifecycleError::AdmissionTimeout)?;
+        Ok(gates
             .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .or_insert_with(|| Arc::new(Mutex::new(Weak::new())))
+            .clone())
     }
+
     pub fn submit(
         &self,
         session_id: &str,
@@ -106,8 +124,10 @@ impl ApiSessionLifecycle {
         fingerprint: String,
         replace: bool,
     ) -> Result<LifecycleReply, LifecycleError> {
-        let gate = self.gate_for(session_id);
-        let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let gate = self.gate_for(session_id)?;
+        let mut active = gate
+            .lock_for(Deadline::after(SESSION_MUTATION_WAIT), SUBMIT_HOLD_LIMIT)
+            .map_err(|_| LifecycleError::AdmissionTimeout)?;
         let session = self
             .store
             .get(session_id)
@@ -126,41 +146,26 @@ impl ApiSessionLifecycle {
                 };
             }
         }
-        // Keep this guard in a statement-local scope. In an `if let`
-        // scrutinee Rust retains temporary values for the whole branch, so
-        // restoring the handle below would re-lock `active` on the same
-        // thread before returning SessionBusy.
-        let active_process = {
-            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            active.remove(session_id)
-        };
-        if let Some(process) = active_process {
-            // The active-map entry is the admission proof. Do not call into
-            // `NativeProcess::returncode` while holding this session gate:
-            // on a loaded Windows runner that probe can block the duplicate
-            // request indefinitely. The observer owns stale-handle removal;
-            // a just-completed handle may therefore produce one short busy
-            // retry, never a synchronous liveness probe.
-            if !replace
-                && matches!(
-                    session.state,
-                    ApiSessionState::Running | ApiSessionState::Interrupting
-                )
-            {
-                self.active
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(session_id.to_string(), process);
+        // A duplicate checks the cached exit status without probing the OS.
+        // Do not start a replacement while the previous child is still live.
+        match active.upgrade() {
+            Some(turn) if replace => {
+                self.stop(session_id, &turn.process);
+                if !exit_observed_within(&turn.process, TERMINAL_KILL_TIMEOUT) {
+                    return Err(LifecycleError::ReplacementTimeout);
+                }
+            }
+            Some(turn) if turn.process.returncode().is_none() => {
                 return Ok(LifecycleReply::SessionBusy);
             }
-            if replace {
-                self.stop(session_id, &process);
+            _ if matches!(
+                session.state,
+                ApiSessionState::Running | ApiSessionState::Interrupting
+            ) =>
+            {
+                return Ok(LifecycleReply::SessionBusy);
             }
-        } else if matches!(
-            session.state,
-            ApiSessionState::Running | ApiSessionState::Interrupting
-        ) {
-            return Ok(LifecycleReply::SessionBusy);
+            _ => {}
         }
         // Re-read after stopping a previous turn. The drain can publish its
         // native identity while the lifecycle waits for the child to exit.
@@ -204,35 +209,21 @@ impl ApiSessionLifecycle {
                 return Err(LifecycleError::Launch(error.to_string()));
             }
         };
-        self.active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session_id.to_string(), Arc::clone(&process));
-        // The controller owns durable sealing. This observer only releases
-        // transient ownership/idle state; pointer equality prevents an old
-        // generation from removing a newer one for the same logical ID.
-        let active = Arc::clone(&self.active);
-        let observed = Arc::clone(&process);
+        let observed = Arc::new(ActiveTurn {
+            process,
+            turn_id: turn.id.clone(),
+        });
+        *active = Arc::downgrade(&observed);
+        // Dropping the observer's token invalidates this turn without
+        // locking the gate or touching a new turn's slot.
         let observed_id = session_id.to_string();
         let activity = self.activity.as_ref().map(DaemonActivity::start_job);
         let lifecycle = self.clone();
-        let observed_turn = turn.id.clone();
         thread::spawn(move || {
             let _activity = activity;
-            while observed.returncode().is_none() {
-                thread::sleep(Duration::from_millis(25));
-            }
-            {
-                let mut active = active.lock().unwrap_or_else(|p| p.into_inner());
-                if active
-                    .get(&observed_id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &observed))
-                {
-                    active.remove(&observed_id);
-                }
-            }
-            // Turn boundary: hand the next queued operator injection, if
-            // any, its turn (docs/architecture/session-inject.md).
+            while !exit_observed_within(&observed.process, EXIT_OBSERVATION_INTERVAL) {}
+            let observed_turn = observed.turn_id.clone();
+            drop(observed);
             lifecycle.drain_after_turn(
                 &observed_id,
                 &observed_turn,
@@ -245,21 +236,20 @@ impl ApiSessionLifecycle {
         })
     }
     pub fn interrupt(&self, session_id: &str) -> Result<LifecycleReply, LifecycleError> {
-        let gate = self.gate_for(session_id);
-        let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
-        let process = self
-            .active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(session_id)
-            .ok_or(LifecycleError::NotFound)?;
+        let gate = self.gate_for(session_id)?;
+        let active = gate
+            .lock_for(Deadline::after(SESSION_MUTATION_WAIT), CONTROL_HOLD_LIMIT)
+            .map_err(|_| LifecycleError::AdmissionTimeout)?;
+        let turn = active.upgrade().ok_or(LifecycleError::NotFound)?;
         Ok(LifecycleReply::Interrupted {
-            forced: self.stop(session_id, &process),
+            forced: self.stop(session_id, &turn.process),
         })
     }
     pub fn kill(&self, session_id: &str) -> Result<LifecycleReply, LifecycleError> {
-        let gate = self.gate_for(session_id);
-        let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let gate = self.gate_for(session_id)?;
+        let active = gate
+            .lock_for(Deadline::after(SESSION_MUTATION_WAIT), CONTROL_HOLD_LIMIT)
+            .map_err(|_| LifecycleError::AdmissionTimeout)?;
         // Seal terminal intent before any OS signal. The controller waiter
         // may observe the resulting nonzero exit immediately, but its late
         // `finish_turn(exit_-9)` cannot overwrite this terminal record.
@@ -268,30 +258,23 @@ impl ApiSessionLifecycle {
             .begin_terminal_kill(session_id)
             .map_err(|_| LifecycleError::NotFound)?;
         let _ = super::board::release_lease(session_id);
-        let process = {
-            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            active.remove(session_id)
-        };
-        if let Some(process) = process {
+        if let Some(turn) = active.upgrade() {
             if let Some(identity) = sealed_turn.as_ref().and_then(|turn| turn.root_identity) {
                 signal_tree_bounded(identity, Signal::Kill);
             }
-            let root_kill_timed_out = kill_root_bounded(Arc::clone(&process));
-            let started = Instant::now();
-            while process.returncode().is_none() && started.elapsed() < TERMINAL_KILL_TIMEOUT {
-                thread::sleep(Duration::from_millis(25));
-            }
-            let timed_out = root_kill_timed_out || process.returncode().is_none();
-            if let Some(turn) = sealed_turn.as_ref() {
-                let disposition = if timed_out {
-                    "terminal_kill_timeout"
-                } else {
-                    "terminal_kill"
-                };
-                let _ = self
-                    .store
-                    .refine_terminal_kill(session_id, &turn.id, disposition);
-            }
+            let root_kill_timed_out = kill_root_bounded(Arc::clone(&turn.process));
+            let exited = exit_observed_within(&turn.process, TERMINAL_KILL_TIMEOUT);
+            let timed_out = root_kill_timed_out || !exited;
+            let disposition = if timed_out {
+                "terminal_kill_timeout"
+            } else {
+                "terminal_kill"
+            };
+            // Keep the live slot on a timeout so a retry can still kill the
+            // child and refine the existing terminal disposition.
+            let _ = self
+                .store
+                .refine_terminal_kill(session_id, &turn.turn_id, disposition);
             return if timed_out {
                 Err(LifecycleError::KillTimeout)
             } else {
@@ -326,13 +309,9 @@ impl ApiSessionLifecycle {
             .find(|turn| turn.id == turn_id)
             .and_then(|turn| turn.root_identity)
         {
-            signal_process_tree_as(&identity, Signal::Interrupt);
+            signal_tree_bounded(identity, Signal::Interrupt);
         }
-        let started = Instant::now();
-        while process.returncode().is_none() && started.elapsed() < self.grace {
-            thread::sleep(Duration::from_millis(25));
-        }
-        let forced = process.returncode().is_none();
+        let forced = !exit_observed_within(process, self.grace);
         if forced {
             if let Some(identity) = record
                 .turns
@@ -340,9 +319,9 @@ impl ApiSessionLifecycle {
                 .find(|turn| turn.id == turn_id)
                 .and_then(|turn| turn.root_identity)
             {
-                signal_process_tree_as(&identity, Signal::Kill);
+                signal_tree_bounded(identity, Signal::Kill);
             }
-            let _ = process.kill();
+            let _ = kill_root_bounded(Arc::clone(process));
         }
         let disposition = if forced {
             "forced_interrupt"
@@ -357,6 +336,22 @@ impl ApiSessionLifecycle {
         );
         let _ = super::board::release_lease(session_id);
         forced
+    }
+}
+
+/// Observe the exit status without joining the capture drain. The turn
+/// controller owns output completion and the durable exit record.
+fn exit_observed_within(process: &NativeProcess, budget: Duration) -> bool {
+    let deadline = Deadline::after(budget);
+    loop {
+        if process.returncode().is_some() {
+            return true;
+        }
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(25).min(remaining));
     }
 }
 
@@ -392,13 +387,51 @@ mod tests {
         let temp = TemporaryDirectory::new().unwrap();
         let lifecycle = ApiSessionLifecycle::new(ApiSessionStore::new(temp.path()));
         assert!(Arc::ptr_eq(
-            &lifecycle.gate_for("one"),
-            &lifecycle.gate_for("one")
+            &lifecycle.gate_for("one").unwrap(),
+            &lifecycle.gate_for("one").unwrap()
         ));
         assert!(!Arc::ptr_eq(
-            &lifecycle.gate_for("one"),
-            &lifecycle.gate_for("two")
+            &lifecycle.gate_for("one").unwrap(),
+            &lifecycle.gate_for("two").unwrap()
         ));
+    }
+
+    #[test]
+    fn held_session_gate_times_out_before_terminal_intent_is_written() {
+        use super::super::api_sessions::{
+            ApiSessionBackend, CreateApiSession, ResolvedApiSessionSettings,
+        };
+
+        let temp = TemporaryDirectory::new().unwrap();
+        let store = ApiSessionStore::new(temp.path());
+        let session = store
+            .create(CreateApiSession {
+                backend: ApiSessionBackend::Codex,
+                cwd: temp.path().to_owned(),
+                name: None,
+                origin: crate::session_origin::SessionOrigin::Test,
+                resolved_settings: ResolvedApiSessionSettings {
+                    model: None,
+                    safe: false,
+                    model_provider: None,
+                    harness: None,
+                    routing_mode: None,
+                },
+            })
+            .unwrap();
+        let lifecycle = ApiSessionLifecycle::new(store.clone());
+        let gate = lifecycle.gate_for(&session.id).unwrap();
+        let guard = gate
+            .lock_for(Deadline::after(GATE_MAP_BUDGET), CONTROL_HOLD_LIMIT)
+            .unwrap();
+
+        assert_eq!(
+            lifecycle.kill(&session.id),
+            Err(LifecycleError::AdmissionTimeout)
+        );
+        assert_eq!(store.get(&session.id).unwrap().state, session.state);
+        drop(guard);
+        assert_eq!(lifecycle.kill(&session.id), Ok(LifecycleReply::Terminated));
     }
 
     #[test]
