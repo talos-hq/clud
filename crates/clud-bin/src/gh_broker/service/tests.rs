@@ -290,3 +290,32 @@ fn flight_wait_returns_a_typed_timeout_before_publication() {
     let result = flight.wait_until(Deadline::after(Duration::from_secs(1)));
     assert!(matches!(result, Err(ReadError::Deferred)));
 }
+
+
+#[test]
+fn a_joiner_gives_up_on_a_hung_leader_and_frees_the_key() {
+    let mut w = world();
+    Arc::get_mut(&mut w.broker).unwrap().flight_wait = Duration::ZERO;
+    let key = "repos/o/r/pulls/9";
+    let (stalled, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(is_leader);
+    let (joining, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(!is_leader);
+    assert!(Arc::ptr_eq(&stalled, &joining));
+    assert!(matches!(
+        w.broker.await_flight(key, &joining),
+        Err(ReadError::FlightTimedOut)
+    ));
+
+    let (replacement, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(is_leader);
+    assert!(!Arc::ptr_eq(&stalled, &replacement));
+    // A late waiter for the old flight must leave its replacement registered.
+    assert!(matches!(
+        w.broker.await_flight(key, &stalled),
+        Err(ReadError::FlightTimedOut)
+    ));
+    let (joining, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(!is_leader);
+    assert!(Arc::ptr_eq(&replacement, &joining));
+}
