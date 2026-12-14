@@ -1,18 +1,16 @@
 use std::fs;
-use std::io::{self, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
 use running_process::pty::NativePtyProcess;
 use running_process::{NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode};
 
 use crate::foreground_runtime::ForegroundRuntime;
-use crate::graphics::GraphicsConfig;
 use crate::launch_log;
 use crate::process_identity::{self, ProcessIdentity};
 use crate::subprocess;
@@ -27,13 +25,13 @@ use super::io_helpers::{child_env_from_login_base, read_json_file};
 use super::paths::spec_path;
 use super::process_utils::identity_is_alive;
 use super::types::{
-    CtrlCProfile, SessionKind, SessionRuntime, SessionSnapshot, WorkerClientMessage,
-    WorkerLaunchSpec, WorkerServerMessage, DEFAULT_BACKLOG_LIMIT_BYTES,
+    SessionKind, SessionRuntime, SessionSnapshot, WorkerLaunchSpec, DEFAULT_BACKLOG_LIMIT_BYTES,
 };
-use super::wire_prost::{
-    decode_worker_client_line, encode_worker_server_line, DaemonWireFormat, WireError,
-};
+
 use super::worker_shared::WorkerShared;
+
+mod tcp;
+use tcp::handle_worker_client;
 
 #[expect(
     clippy::too_many_lines,
@@ -66,7 +64,10 @@ pub(super) fn run_worker(
             return 1;
         }
     };
-    let _ = listener.set_nonblocking(true);
+    if let Err(err) = listener.set_nonblocking(true) {
+        eprintln!("[clud] failed to make worker listener nonblocking: {err}");
+        return 1;
+    }
     let worker_port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(err) => {
@@ -784,280 +785,6 @@ fn finish_pty_exit<C>(
     broadcast(code);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-)]
-fn handle_worker_client(
-    mut stream: TcpStream,
-    shared: &Arc<WorkerShared>,
-    runtime: &SessionRuntime,
-    graphics: &GraphicsConfig,
-    kind: SessionKind,
-    (default_rows, default_cols): (u16, u16),
-    board_lease: Option<WorkerBoardLeaseHandle>,
-) -> io::Result<()> {
-    let reader_stream = stream.try_clone()?;
-    reader_stream.set_read_timeout(Some(Duration::from_millis(250)))?;
-    let mut reader = BufReader::new(reader_stream);
-    let mut line = String::new();
-    if read_worker_line(&mut reader, &mut line, None)? == 0 {
-        return Ok(());
-    }
-    let (message, format) = decode_worker_client_line(&line).map_err(worker_wire_error_to_io)?;
-    let (terminal, attach_rows, attach_cols) = match message {
-        WorkerClientMessage::Attach {
-            terminal,
-            rows,
-            cols,
-        } => (
-            terminal,
-            rows.unwrap_or(default_rows),
-            cols.unwrap_or(default_cols),
-        ),
-        WorkerClientMessage::Input { .. }
-        | WorkerClientMessage::Resize { .. }
-        | WorkerClientMessage::Interrupt { .. } => {
-            return write_worker_server_line(
-                &mut stream,
-                &WorkerServerMessage::Error {
-                    message: "expected attach handshake".to_string(),
-                },
-                format,
-            );
-        }
-    };
-    let is_pty = matches!(kind, SessionKind::Pty);
-
-    let shutdown_handle = stream.try_clone()?;
-    let (client_id, rx, snapshot, backlog) = match shared.attach_client(shutdown_handle) {
-        Ok(values) => values,
-        Err(message) => {
-            return write_worker_server_line(
-                &mut stream,
-                &WorkerServerMessage::Error { message },
-                format,
-            );
-        }
-    };
-    let mut writer = stream.try_clone()?;
-    write_worker_server_line(
-        &mut writer,
-        &WorkerServerMessage::Attached {
-            session: Box::new(snapshot.clone()),
-        },
-        format,
-    )?;
-    let mut header_restore = None;
-    if is_pty {
-        let decision = crate::graphics::decide_sixel(graphics, terminal.as_ref());
-        if decision.enabled {
-            match crate::graphics::render_header(graphics, attach_rows, attach_cols) {
-                Ok(Some(header)) => {
-                    runtime.resize(header.text_rows, attach_cols);
-                    shared.resize_capture(header.text_rows, attach_cols);
-                    write_worker_server_line(
-                        &mut writer,
-                        &WorkerServerMessage::Output {
-                            data_b64: base64::engine::general_purpose::STANDARD
-                                .encode(&header.bytes),
-                        },
-                        format,
-                    )?;
-                    header_restore = Some(header.restore_bytes);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("[clud] warning: failed to render daemon graphics header: {err}");
-                }
-            }
-        }
-    }
-    for chunk in backlog {
-        write_worker_server_line(
-            &mut writer,
-            &WorkerServerMessage::Output {
-                data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
-            },
-            format,
-        )?;
-    }
-    if let Some(exit_code) = snapshot.exit_code {
-        if let Some(bytes) = header_restore.as_deref() {
-            write_worker_server_line(
-                &mut writer,
-                &WorkerServerMessage::Output {
-                    data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-                },
-                format,
-            )?;
-        }
-        write_worker_server_line(
-            &mut writer,
-            &WorkerServerMessage::Exited { exit_code },
-            format,
-        )?;
-        shared.detach_client(client_id);
-        return Ok(());
-    }
-
-    let shared_for_writer = Arc::clone(shared);
-    let writer_thread = thread::spawn(move || {
-        let mut header_restore = header_restore;
-        while let Ok(message) = rx.recv() {
-            if let WorkerServerMessage::Exited { .. } = &message {
-                if let Some(bytes) = header_restore.take() {
-                    if write_worker_server_line(
-                        &mut writer,
-                        &WorkerServerMessage::Output {
-                            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-                        },
-                        format,
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            if write_worker_server_line(&mut writer, &message, format).is_err() {
-                break;
-            }
-        }
-        shared_for_writer.detach_client(client_id);
-    });
-
-    loop {
-        let mut line = String::new();
-        match read_worker_line(&mut reader, &mut line, Some((shared, client_id)))? {
-            0 => break,
-            _ => {
-                if !shared.owns_client(client_id) {
-                    break;
-                }
-                let Ok((message, _message_format)) = decode_worker_client_line(&line) else {
-                    continue;
-                };
-                match message {
-                    WorkerClientMessage::Attach { .. } => break,
-                    WorkerClientMessage::Input { data_b64, submit } => {
-                        if let Ok(data) =
-                            base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())
-                        {
-                            runtime.write(&data, submit);
-                        }
-                    }
-                    WorkerClientMessage::Resize { rows, cols } => {
-                        let effective_rows = if is_pty
-                            && crate::graphics::decide_sixel(graphics, terminal.as_ref()).enabled
-                        {
-                            match crate::graphics::render_header(graphics, rows, cols) {
-                                Ok(Some(header)) => {
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD
-                                            .encode(&header.bytes),
-                                    });
-                                    header.text_rows
-                                }
-                                Ok(None) => {
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(
-                                            crate::graphics::reset_layout_bytes(rows, true),
-                                        ),
-                                    });
-                                    rows
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[clud] warning: failed to redraw daemon graphics header: {err}"
-                                    );
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(
-                                            crate::graphics::reset_layout_bytes(rows, true),
-                                        ),
-                                    });
-                                    rows
-                                }
-                            }
-                        } else {
-                            rows
-                        };
-                        runtime.resize(effective_rows, cols);
-                        shared.resize_capture(effective_rows, cols);
-                    }
-                    WorkerClientMessage::Interrupt { profile } => {
-                        start_interrupt_fast_path(shared, runtime, profile, board_lease.clone());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    shared.detach_client(client_id);
-    let _ = writer_thread.join();
-    Ok(())
-}
-
-fn write_worker_server_line(
-    writer: &mut TcpStream,
-    message: &WorkerServerMessage,
-    format: DaemonWireFormat,
-) -> io::Result<()> {
-    let bytes = encode_worker_server_line(message, format).map_err(worker_wire_error_to_io)?;
-    writer.write_all(&bytes)?;
-    writer.flush()
-}
-
-fn worker_wire_error_to_io(err: WireError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-fn start_interrupt_fast_path(
-    shared: &Arc<WorkerShared>,
-    runtime: &SessionRuntime,
-    profile: Option<CtrlCProfile>,
-    board_lease: Option<WorkerBoardLeaseHandle>,
-) {
-    shared.record_ctrl_c_handoff(profile.unwrap_or_default());
-    let shared = Arc::clone(shared);
-    let runtime = runtime.clone();
-    thread::spawn(move || {
-        let started_at_ms = shared.record_ctrl_c_kill_started();
-        runtime.cleanup_tree();
-        if let Some(lease) = board_lease {
-            lease.release();
-        }
-        shared.record_ctrl_c_kill_finished(started_at_ms);
-        shared.broadcast_exit(130);
-    });
-}
-
-fn read_worker_line(
-    reader: &mut BufReader<TcpStream>,
-    line: &mut String,
-    active_client: Option<(&Arc<WorkerShared>, u64)>,
-) -> io::Result<usize> {
-    use std::io::BufRead;
-    loop {
-        line.clear();
-        match reader.read_line(line) {
-            Ok(read) => return Ok(read),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                if active_client.is_some_and(|(shared, client_id)| !shared.owns_client(client_id)) {
-                    return Ok(0);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 fn persist_snapshot(
     _state_dir: &Path,
     _session_id: &str,
@@ -1065,11 +792,6 @@ fn persist_snapshot(
 ) -> io::Result<()> {
     shared.persist_current_snapshot()
 }
-
-// Silence import warnings for items consumed only by the `Write` trait or
-// other macros above (none here currently).
-#[allow(unused_imports)]
-use Write as _;
 
 #[cfg(test)]
 #[path = "worker_tests.rs"]
