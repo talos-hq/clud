@@ -96,14 +96,18 @@ fn an_expired_toast_is_never_visible_even_before_expire_runs() {
 fn the_hub_version_moves_on_changes_expiry_and_dismissal_only() {
     let now = t0();
     let hub = ToastHub::new();
-    let v0 = hub.snapshot(now).version;
+    let v0 = hub.snapshot(now).unwrap().version;
     hub.publish(ToastEvent::Show(
         Toast::new("cpu", "hot", Severity::Warn, now).expiring_after(Duration::from_secs(1)),
     ));
-    let v1 = hub.snapshot(now).version;
+    let v1 = hub.snapshot(now).unwrap().version;
     assert_ne!(v0, v1);
-    assert_eq!(hub.snapshot(now).version, v1, "a quiet snapshot is stable");
-    let expired = hub.snapshot(now + Duration::from_secs(2));
+    assert_eq!(
+        hub.snapshot(now).unwrap().version,
+        v1,
+        "a quiet snapshot is stable"
+    );
+    let expired = hub.snapshot(now + Duration::from_secs(2)).unwrap();
     assert_ne!(expired.version, v1);
     assert!(expired.visible.is_none());
     assert!(expired.is_empty);
@@ -114,16 +118,16 @@ fn the_hub_version_moves_on_changes_expiry_and_dismissal_only() {
         Severity::Warn,
         now,
     )));
-    let before = hub.snapshot(now).version;
+    let before = hub.snapshot(now).unwrap().version;
     hub.dismiss_visible(now);
-    let after = hub.snapshot(now);
+    let after = hub.snapshot(now).unwrap();
     assert_ne!(after.version, before);
     assert!(after.visible.is_none());
 }
 
 #[test]
 fn the_recorder_sink_keeps_events_in_order_and_discard_drops_them() {
-    let events = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = ToastSink::Recorder(Arc::clone(&events));
     let now = t0();
     sink.publish(ToastEvent::Show(Toast::new("a", "1", Severity::Info, now)));
@@ -141,7 +145,7 @@ fn a_hub_sink_feeds_the_hub() {
     let sink = ToastSink::Hub(Arc::clone(&hub));
     let now = t0();
     sink.publish(ToastEvent::Show(Toast::new("a", "1", Severity::Info, now)));
-    assert_eq!(hub.snapshot(now).visible.unwrap().text, "1");
+    assert_eq!(hub.snapshot(now).unwrap().visible.unwrap().text, "1");
 }
 
 #[test]
@@ -167,13 +171,13 @@ fn keyed_snapshot_keeps_cpu_and_highest_priority_other_independent() {
         now,
     )));
 
-    let snapshot = hub.snapshot_with_key(now, "cpu");
+    let snapshot = hub.snapshot_with_key(now, "cpu").unwrap();
     assert_eq!(snapshot.keyed.as_ref().unwrap().text, "hot");
     assert_eq!(snapshot.other_visible.as_ref().unwrap().key, "alert");
     assert_eq!(snapshot.visible.as_ref().unwrap().key, "alert");
 
     hub.dismiss_visible_except(now, "cpu");
-    let after = hub.snapshot_with_key(now, "cpu");
+    let after = hub.snapshot_with_key(now, "cpu").unwrap();
     assert_eq!(after.keyed.as_ref().unwrap().key, "cpu");
     assert_eq!(after.other_visible.as_ref().unwrap().key, "info");
 }
