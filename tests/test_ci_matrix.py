@@ -754,7 +754,15 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "!github.event.repository.fork" in static
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
-    assert '["self-hosted","clud-linux-x64"]' in static
+    routing = " ".join(
+        static.split("linux_x64_runner_labels: >-", 1)[1].split("reuse:", 1)[0].split()
+    )
+    assert (
+        "&& ((github.event_name == 'merge_group' "
+        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main')) "
+        """&& '["self-hosted","clud-linux-x64-mq"]' """
+        """|| '["self-hosted","clud-linux-x64"]') || '' }}"""
+    ) in routing
     assert "pool-select" not in text
     routed_jobs = (
         "static-checks",
