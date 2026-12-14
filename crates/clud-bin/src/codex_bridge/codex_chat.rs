@@ -20,7 +20,7 @@ struct Captured {
 
 /// Serve one OpenAI-shaped turn on the Codex route.
 pub(super) fn serve_codex_translated(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     turn: &UnifiedTurn<'_>,
     payload: &[u8],
     chat: ChatTranslation<'_>,
@@ -60,13 +60,37 @@ pub(super) fn serve_codex_translated(
 /// Run the Codex Messages turn into a loopback socket and read its response.
 fn capture_messages(turn: &UnifiedTurn<'_>, payload: &[u8]) -> io::Result<Captured> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let mut reader = TcpStream::connect(listener.local_addr()?)?;
-    let (mut writer, _) = listener.accept()?;
+    listener.set_nonblocking(true)?;
+    let deadline = Deadline::after(DEFAULT_HEADER_TIMEOUT);
+    let mut reader = crate::sync::DeadlineTcpStream::connect(&listener.local_addr()?, deadline)?;
+    let writer = loop {
+        match listener.accept() {
+            Ok((writer, _)) => break writer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(Duration::from_millis(1).min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    writer.set_nonblocking(false)?;
     drop(listener);
     // Nothing is ever sent to the server end, so its post-response drain sees
     // EOF at once instead of waiting out its timeout.
     reader.shutdown(Shutdown::Write)?;
     let (config, shutdown, conversations) = (turn.config, turn.shutdown, turn.conversations);
+    let mut writer = BridgeSocket::new(writer, config.header_timeout);
+    let first_response_budget = if turn.streaming {
+        config.first_frame_timeout
+    } else {
+        config
+            .first_frame_timeout
+            .saturating_add(config.stream_idle_timeout)
+    };
+    reader.set_read_deadline(Deadline::after(first_response_budget));
     let (streaming, conversation_key, route) =
         (turn.streaming, turn.conversation_key, turn.selected_route);
     let (log, cache_health, redaction) = (turn.log, turn.cache_health, turn.redaction);
@@ -87,7 +111,21 @@ fn capture_messages(turn: &UnifiedTurn<'_>, payload: &[u8]) -> io::Result<Captur
                 redaction,
             );
         });
-        reader.read_to_end(&mut raw)
+        let mut chunk = [0; 8192];
+        loop {
+            let length = match reader.read(&mut chunk) {
+                Ok(length) => length,
+                Err(error) => {
+                    let _ = reader.shutdown(Shutdown::Both);
+                    return Err(error);
+                }
+            };
+            if length == 0 {
+                return Ok::<_, io::Error>(());
+            }
+            raw.extend_from_slice(&chunk[..length]);
+            reader.set_read_deadline(Deadline::after(config.stream_idle_timeout));
+        }
     })?;
     parse_captured(&raw)
 }
