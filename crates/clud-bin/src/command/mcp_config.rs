@@ -72,9 +72,9 @@ const BRIDGE_SOURCES: [(&str, &str); 5] = [
 ///
 /// One `=`-bound token on purpose: Claude declares `--mcp-config <configs...>`
 /// as variadic, so the space-separated form would swallow a later `-p` prompt.
-pub(super) fn claude_mcp_config_arg(exe_dir: &Path) -> Option<String> {
+pub(super) fn claude_mcp_config_arg(exe_dir: &Path, dry_run: bool) -> Option<String> {
     let (path_env, state_root) = bridge_host()?;
-    config_arg_for(exe_dir, &path_env, &state_root)
+    config_arg_for(exe_dir, &path_env, &state_root, dry_run)
 }
 
 /// Why the agent will not see `mcp__clud__*` tools, with the fix, or `None`
@@ -109,25 +109,34 @@ pub(crate) fn server_for(
     path_env: &str,
     state_root: &Path,
 ) -> Option<serde_json::Value> {
+    server_for_mode(exe_dir, path_env, state_root, false)
+}
+
+fn server_for_mode(
+    exe_dir: &Path,
+    path_env: &str,
+    state_root: &Path,
+    dry_run: bool,
+) -> Option<serde_json::Value> {
     match bridge_python(exe_dir) {
         Some(python) => Some(serde_json::json!({
             "type": "stdio",
             "command": python.to_string_lossy(),
             "args": ["-m", "clud.mcp_server"],
         })),
-        None => native_server(exe_dir, path_env, state_root),
+        None => native_server(exe_dir, path_env, state_root, dry_run),
     }
 }
 
 /// `-c mcp_servers.clud.*` overrides registering the bridge with Codex, so a
 /// codex agent (e.g. a `session_start` sub-agent) gets the board tools too.
 /// Empty when the bridge cannot run.
-pub(super) fn codex_bridge_overrides() -> Vec<String> {
+pub(super) fn codex_bridge_overrides(dry_run: bool) -> Vec<String> {
     let Some((path_env, state_root)) = bridge_host() else {
         return Vec::new();
     };
     current_exe_dir()
-        .and_then(|exe_dir| server_for(&exe_dir, &path_env, &state_root))
+        .and_then(|exe_dir| server_for_mode(&exe_dir, &path_env, &state_root, dry_run))
         .map(|server| codex_overrides_for(&server))
         .unwrap_or_default()
 }
@@ -201,8 +210,13 @@ const BRIDGE_FORWARDED_ENV_VARS: &[&str] = &[
     "CLUD_SESSION_ID",
 ];
 
-fn config_arg_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<String> {
-    let server = server_for(exe_dir, path_env, state_root)?;
+fn config_arg_for(
+    exe_dir: &Path,
+    path_env: &str,
+    state_root: &Path,
+    dry_run: bool,
+) -> Option<String> {
+    let server = server_for_mode(exe_dir, path_env, state_root, dry_run)?;
     let config = serde_json::json!({ "mcpServers": { SERVER_NAME: server } });
     Some(format!("--mcp-config={config}"))
 }
@@ -212,8 +226,13 @@ fn config_arg_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<S
 /// once (#3170). `-P` keeps the launch directory off `sys.path`, so a
 /// repository's own `clud/` or `anyio.py` cannot stand in for the bridge; it
 /// needs Python 3.11.
-fn native_server(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<serde_json::Value> {
-    native_server_with(exe_dir, path_env, state_root, materialize_venv)
+fn native_server(
+    exe_dir: &Path,
+    path_env: &str,
+    state_root: &Path,
+    dry_run: bool,
+) -> Option<serde_json::Value> {
+    native_server_with(exe_dir, path_env, state_root, dry_run, materialize_venv)
 }
 
 /// [`native_server`] with the venv builder injected, so tests never run `uv`.
@@ -221,10 +240,21 @@ fn native_server_with(
     exe_dir: &Path,
     path_env: &str,
     state_root: &Path,
+    dry_run: bool,
     materialize: impl FnOnce(&Path, &Path) -> bool,
 ) -> Option<serde_json::Value> {
-    let uv = crate::shim_uv::discover_uv(path_env, state_root)?;
-    let package_root = unpack_bridge(state_root).ok()?;
+    let venv = bridge_venv_dir(state_root);
+    let ready = venv_ready(&venv);
+    let uv = if ready {
+        None
+    } else {
+        Some(crate::shim_uv::discover_uv(path_env, state_root)?)
+    };
+    let package_root = if dry_run {
+        bridge_package_root(state_root)
+    } else {
+        unpack_bridge(state_root).ok()?
+    };
     let clud = if crate::platform::host::WINDOWS {
         "clud.exe"
     } else {
@@ -234,8 +264,7 @@ fn native_server_with(
         "PYTHONPATH": package_root.to_string_lossy(),
         "CLUD_BIN": exe_dir.join(clud).to_string_lossy(),
     });
-    let venv = bridge_venv_dir(state_root);
-    if venv_ready(&venv) || materialize(&uv, &venv) {
+    if ready || dry_run || uv.as_deref().is_some_and(|uv| materialize(uv, &venv)) {
         return Some(serde_json::json!({
             "type": "stdio",
             "command": venv_python(&venv).to_string_lossy(),
@@ -243,6 +272,7 @@ fn native_server_with(
             "env": env,
         }));
     }
+    let uv = uv?;
     // Fallback only: a resident `uv run` pins the uv cache lock (#3170).
     Some(serde_json::json!({
         "type": "stdio",
@@ -372,12 +402,16 @@ fn materialize_venv(uv: &Path, venv: &Path) -> bool {
         && venv_ready(venv)
 }
 
+fn bridge_package_root(state_root: &Path) -> PathBuf {
+    state_root
+        .join("mcp-bridge")
+        .join(env!("CARGO_PKG_VERSION"))
+}
+
 /// Writes any embedded source that is missing or differs, under a per-version
 /// directory, and returns the directory to put on `PYTHONPATH`.
 fn unpack_bridge(state_root: &Path) -> std::io::Result<PathBuf> {
-    let root = state_root
-        .join("mcp-bridge")
-        .join(env!("CARGO_PKG_VERSION"));
+    let root = bridge_package_root(state_root);
     let package = root.join("clud");
     std::fs::create_dir_all(&package)?;
     for (name, source) in BRIDGE_SOURCES {
@@ -389,8 +423,16 @@ fn unpack_bridge(state_root: &Path) -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Read-only availability check so diagnostics (`clud doctor`, launch notices)
+/// never unpack files or invoke `uv` to materialize a venv.
+fn bridge_available(exe_dir: &Path, path_env: &str, state_root: &Path) -> bool {
+    bridge_python(exe_dir).is_some()
+        || venv_ready(&bridge_venv_dir(state_root))
+        || crate::shim_uv::discover_uv(path_env, state_root).is_some()
+}
+
 fn notice_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<String> {
-    if config_arg_for(exe_dir, path_env, state_root).is_some() {
+    if bridge_available(exe_dir, path_env, state_root) {
         return None;
     }
     Some(format!(
@@ -474,7 +516,8 @@ mod tests {
     fn no_sibling_python_and_no_uv_registers_nothing() {
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        assert_eq!(config_arg_for(dir.path(), "", state.path()), None);
+        assert_eq!(config_arg_for(dir.path(), "", state.path(), false), None);
+        assert_eq!(config_arg_for(dir.path(), "", state.path(), true), None);
     }
 
     /// A PATH holding a stand-in `uv`, as the `clud.bot` installer leaves a
@@ -507,7 +550,8 @@ mod tests {
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = path_with_fake_uv(uv_dir.path());
 
-        let arg = config_arg_for(exe_dir.path(), &path, state.path()).expect("native bridge");
+        let arg =
+            config_arg_for(exe_dir.path(), &path, state.path(), false).expect("native bridge");
         let server = server_of(&arg);
 
         assert!(server["command"].as_str().unwrap().contains("uv"));
@@ -570,7 +614,7 @@ mod tests {
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = path_with_fake_uv(uv_dir.path());
         let mut built = None;
-        let server = native_server_with(exe_dir.path(), &path, state.path(), |uv, venv| {
+        let server = native_server_with(exe_dir.path(), &path, state.path(), false, |uv, venv| {
             assert!(uv.starts_with(uv_dir.path()), "{uv:?}");
             fake_ready_venv(venv, uv_dir.path());
             built = Some(venv.to_path_buf());
@@ -603,13 +647,66 @@ mod tests {
         let path = path_with_fake_uv(uv_dir.path());
         let venv = bridge_venv_dir(state.path());
         fake_ready_venv(&venv, uv_dir.path());
-        let server = native_server_with(exe_dir.path(), &path, state.path(), |_, _| {
+        let server = native_server_with(exe_dir.path(), &path, state.path(), false, |_, _| {
             panic!("a ready venv must not be rebuilt")
         })
         .unwrap();
         assert_eq!(
             server["command"].as_str().unwrap(),
             venv_python(&venv).to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_ready_bridge_venv_works_even_without_uv_on_path() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let venv = bridge_venv_dir(state.path());
+        fake_ready_venv(&venv, home.path());
+        let server = native_server_with(exe_dir.path(), "", state.path(), false, |_, _| {
+            panic!("a ready venv must not need uv")
+        })
+        .unwrap();
+        assert_eq!(
+            server["command"].as_str().unwrap(),
+            venv_python(&venv).to_string_lossy()
+        );
+        assert_eq!(notice_for(exe_dir.path(), "", state.path()), None);
+    }
+
+    #[test]
+    fn dry_run_plans_the_bridge_venv_without_materializing_or_writing_files() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = path_with_fake_uv(uv_dir.path());
+        let server = native_server_with(exe_dir.path(), &path, state.path(), true, |_, _| {
+            panic!("--dry-run must never build the bridge venv")
+        })
+        .unwrap();
+        let venv = bridge_venv_dir(state.path());
+        assert_eq!(
+            server["command"].as_str().unwrap(),
+            venv_python(&venv).to_string_lossy()
+        );
+        assert_eq!(args_of(&server), ["-P", "-m", "clud.mcp_server"]);
+        assert!(
+            !state.path().join("mcp-bridge").exists(),
+            "--dry-run must not write bridge files or lock files"
+        );
+    }
+
+    #[test]
+    fn notice_for_is_read_only_and_never_materializes_or_unpacks() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = path_with_fake_uv(uv_dir.path());
+        assert_eq!(notice_for(exe_dir.path(), &path, state.path()), None);
+        assert!(
+            !state.path().join("mcp-bridge").exists(),
+            "notice_for must be read-only"
         );
     }
 
@@ -635,7 +732,8 @@ mod tests {
         let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = path_with_fake_uv(uv_dir.path());
-        let server = native_server_with(exe_dir.path(), &path, state.path(), |_, _| false).unwrap();
+        let server =
+            native_server_with(exe_dir.path(), &path, state.path(), false, |_, _| false).unwrap();
         assert!(server["command"].as_str().unwrap().contains("uv"));
         assert_eq!(&args_of(&server)[..2], ["run", "--no-project"]);
     }
@@ -686,7 +784,7 @@ mod tests {
         };
         std::fs::write(exe_dir.path().join(name), b"").unwrap();
         let path = path_with_fake_uv(uv_dir.path());
-        let arg = config_arg_for(exe_dir.path(), &path, state.path()).unwrap();
+        let arg = config_arg_for(exe_dir.path(), &path, state.path(), false).unwrap();
         assert_eq!(
             server_of(&arg)["args"],
             serde_json::json!(["-m", "clud.mcp_server"])
@@ -699,12 +797,12 @@ mod tests {
         let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = path_with_fake_uv(uv_dir.path());
-        let first = config_arg_for(exe_dir.path(), &path, state.path()).unwrap();
+        let first = config_arg_for(exe_dir.path(), &path, state.path(), false).unwrap();
         let root =
             std::path::PathBuf::from(server_of(&first)["env"]["PYTHONPATH"].as_str().unwrap());
         let file = root.join("clud").join("mcp_server.py");
         std::fs::write(&file, b"stale").unwrap();
-        config_arg_for(exe_dir.path(), &path, state.path()).unwrap();
+        config_arg_for(exe_dir.path(), &path, state.path(), false).unwrap();
         assert_ne!(std::fs::read(&file).unwrap(), b"stale");
     }
 
@@ -718,7 +816,7 @@ mod tests {
         };
         std::fs::write(dir.path().join(name), b"").unwrap();
         let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let arg = config_arg_for(dir.path(), "", state.path()).unwrap();
+        let arg = config_arg_for(dir.path(), "", state.path(), false).unwrap();
         let json = arg.strip_prefix("--mcp-config=").unwrap();
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         let server = &value["mcpServers"]["clud"];

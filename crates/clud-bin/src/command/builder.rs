@@ -187,11 +187,15 @@ fn is_codex_claude_bridge(target: ResolvedLaunchTarget) -> bool {
 /// Claude launches get clud's MCP bridge so the agent can spawn Codex
 /// sub-agents. The Codex->Claude bridge is excluded: it already runs on Codex
 /// and allows exactly one Claude process.
-fn claude_mcp_bridge_arg(backend: Backend, target: ResolvedLaunchTarget) -> Option<String> {
+fn claude_mcp_bridge_arg(
+    backend: Backend,
+    target: ResolvedLaunchTarget,
+    dry_run: bool,
+) -> Option<String> {
     if backend != Backend::Claude || is_codex_claude_bridge(target) {
         return None;
     }
-    super::mcp_config::claude_mcp_config_arg(&super::mcp_config::current_exe_dir()?)
+    super::mcp_config::claude_mcp_config_arg(&super::mcp_config::current_exe_dir()?, dry_run)
 }
 
 /// The `--mcp-config` tokens of a Claude launch, each server's directive
@@ -203,7 +207,7 @@ fn claude_mcp_servers(
 ) -> Vec<String> {
     let backend = target.effective_harness;
     let mut tokens = Vec::new();
-    if let Some(bridge) = claude_mcp_bridge_arg(backend, target) {
+    if let Some(bridge) = claude_mcp_bridge_arg(backend, target, args.dry_run) {
         append_instructions(instructions, super::mcp_config::BOARD_DIRECTIVE);
         tokens.push(bridge);
     }
@@ -1260,7 +1264,7 @@ fn build_launch_plan_for_target_at(
         let board_bridge = if crate::subprocess::argv_is_batch_wrapped(&cmd[..1]) {
             Vec::new()
         } else {
-            super::mcp_config::codex_bridge_overrides()
+            super::mcp_config::codex_bridge_overrides(args.dry_run)
         };
         let board_registered = !board_bridge.is_empty();
         cmd.extend(board_bridge);
