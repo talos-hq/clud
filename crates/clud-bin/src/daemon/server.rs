@@ -1879,7 +1879,7 @@ mod tests {
         drop(presence);
         drop(second_presence);
         server.join().unwrap();
-        assert!(observed_claims.who(&key, None).is_empty());
+        assert!(observed_claims.who(&key, None).unwrap().is_empty());
     }
 
     #[test]

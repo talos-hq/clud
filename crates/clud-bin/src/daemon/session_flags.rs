@@ -11,10 +11,10 @@
 //! control in its default (refusing) state.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +23,10 @@ use serde_json::Value;
 use super::io_helpers::read_json_file;
 use super::paths::daemon_info_path;
 use super::types::DaemonInfo;
+use crate::sync::{Deadline, Mutex, WaitError};
 
 const SESSION_FLAG_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const SESSION_FLAG_LOCK_BUDGET: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "session_flag_op", rename_all = "snake_case")]
@@ -49,6 +51,7 @@ pub(super) enum SessionFlagRequest {
 pub(super) enum SessionFlagReply {
     Set,
     Get { value: Option<Value> },
+    Busy,
 }
 
 #[derive(Clone, Default)]
@@ -57,9 +60,12 @@ pub(super) struct SessionFlagRegistry {
 }
 
 impl SessionFlagRegistry {
-    pub(super) fn respond(&self, request: SessionFlagRequest) -> SessionFlagReply {
-        let mut flags = self.flags.lock().expect("session flags poisoned");
-        match request {
+    fn respond(&self, request: SessionFlagRequest) -> Result<SessionFlagReply, WaitError> {
+        let mut flags = self.flags.lock_for(
+            Deadline::after(SESSION_FLAG_LOCK_BUDGET),
+            SESSION_FLAG_LOCK_BUDGET,
+        )?;
+        Ok(match request {
             SessionFlagRequest::LoopPlanMode { session_id, event } => {
                 let session = flags.entry(session_id).or_default();
                 let key = crate::loop_plan_mode::FLAG_KEY;
@@ -82,7 +88,7 @@ impl SessionFlagRegistry {
                     .and_then(|session| session.get(&key))
                     .cloned(),
             },
-        }
+        })
     }
 }
 
@@ -92,7 +98,7 @@ pub(super) fn handle_session_flag_connection(
     flags: &SessionFlagRegistry,
     request: SessionFlagRequest,
 ) -> io::Result<()> {
-    let reply = flags.respond(request);
+    let reply = flags.respond(request).unwrap_or(SessionFlagReply::Busy);
     serde_json::to_writer(&mut *stream, &reply)?;
     stream.write_all(b"\n")?;
     stream.flush()
@@ -115,7 +121,7 @@ pub fn session_flag_set(
         },
     )? {
         SessionFlagReply::Set => Ok(()),
-        SessionFlagReply::Get { .. } => Err(unexpected_reply()),
+        _ => Err(unexpected_reply()),
     }
 }
 
@@ -135,7 +141,7 @@ pub fn session_flag_get(
         },
     )? {
         SessionFlagReply::Get { value } => Ok(value),
-        SessionFlagReply::Set => Err(unexpected_reply()),
+        _ => Err(unexpected_reply()),
     }
 }
 
@@ -158,7 +164,7 @@ pub fn session_loop_event(
         },
     )? {
         SessionFlagReply::Set => Ok(()),
-        SessionFlagReply::Get { .. } => Err(unexpected_reply()),
+        _ => Err(unexpected_reply()),
     }
 }
 
@@ -168,40 +174,78 @@ fn session_flag_rpc(
 ) -> io::Result<SessionFlagReply> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir))?;
     let address = SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = TcpStream::connect_timeout(&address, SESSION_FLAG_RPC_TIMEOUT)?;
-    stream.set_read_timeout(Some(SESSION_FLAG_RPC_TIMEOUT))?;
-    stream.set_write_timeout(Some(SESSION_FLAG_RPC_TIMEOUT))?;
-    serde_json::to_writer(&mut stream, request).map_err(io::Error::other)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line)?;
-    serde_json::from_str(&line).map_err(io::Error::other)
+    let (_, reply) = super::client::tcp_rpc::json_line_exchange(
+        &address,
+        request,
+        Deadline::after(SESSION_FLAG_RPC_TIMEOUT),
+    )?;
+    match reply {
+        SessionFlagReply::Busy => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "session flags registry timed out",
+        )),
+        reply => Ok(reply),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{BufRead, BufReader};
 
     fn get(registry: &SessionFlagRegistry, session: &str, key: &str) -> Option<Value> {
-        match registry.respond(SessionFlagRequest::Get {
-            session_id: session.to_string(),
-            key: key.to_string(),
-        }) {
+        match registry
+            .respond(SessionFlagRequest::Get {
+                session_id: session.to_string(),
+                key: key.to_string(),
+            })
+            .unwrap()
+        {
             SessionFlagReply::Get { value } => value,
-            SessionFlagReply::Set => panic!("a get answered as a set"),
+            other => panic!("unexpected flag reply: {other:?}"),
         }
+    }
+
+    #[test]
+    fn contended_flag_write_reports_busy_without_updating_state() {
+        let registry = SessionFlagRegistry::default();
+        let guard = registry
+            .flags
+            .lock_for(
+                Deadline::after(SESSION_FLAG_LOCK_BUDGET),
+                SESSION_FLAG_LOCK_BUDGET,
+            )
+            .unwrap();
+        let mut reply = Vec::new();
+        handle_session_flag_connection(
+            &mut reply,
+            &registry,
+            SessionFlagRequest::Set {
+                session_id: "test".to_string(),
+                key: "flag".to_string(),
+                value: Value::Bool(true),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&reply).unwrap(),
+            SessionFlagReply::Busy
+        ));
+        drop(guard);
+        assert_eq!(get(&registry, "test", "flag"), None);
     }
 
     #[test]
     fn a_flag_belongs_to_one_session() {
         let registry = SessionFlagRegistry::default();
-        registry.respond(SessionFlagRequest::Set {
-            session_id: "a".into(),
-            key: "worktrees".into(),
-            value: json!(true),
-        });
+        registry
+            .respond(SessionFlagRequest::Set {
+                session_id: "a".into(),
+                key: "worktrees".into(),
+                value: json!(true),
+            })
+            .unwrap();
         assert_eq!(get(&registry, "a", "worktrees"), Some(json!(true)));
         assert_eq!(get(&registry, "b", "worktrees"), None);
         assert_eq!(get(&registry, "a", "other"), None);
@@ -222,7 +266,7 @@ mod tests {
             })
             .collect();
         for worker in workers {
-            worker.join().unwrap();
+            worker.join().unwrap().unwrap();
         }
         let state = get(&registry, "loop", crate::loop_plan_mode::FLAG_KEY).unwrap();
         assert_eq!(state["jobs"].as_array().unwrap().len(), 20);
