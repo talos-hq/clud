@@ -25,7 +25,7 @@ use super::types::{
     SessionKind, SessionRuntime, SessionSnapshot, WorkerLaunchSpec, DEFAULT_BACKLOG_LIMIT_BYTES,
 };
 
-use super::worker_shared::WorkerShared;
+use super::worker_shared::{report_worker_state, WorkerShared};
 
 mod lifecycle;
 #[cfg(test)]
@@ -118,13 +118,14 @@ pub(super) fn run_worker(
         ctrl_c: None,
     };
     let backlog_limit = spec.backlog_bytes.unwrap_or(DEFAULT_BACKLOG_LIMIT_BYTES);
+    let daemon = snapshot.daemon_identity();
     let shared = Arc::new(WorkerShared::new_with_backlog(
         state_dir.to_path_buf(),
         session_id.to_string(),
         snapshot,
         backlog_limit,
     ));
-    shared.init_log_file();
+    report_worker_state(shared.init_log_file());
     if let Some(path) = &spec.transcript_path {
         if let Err(err) = shared.init_transcript_file(path) {
             eprintln!(
@@ -149,7 +150,7 @@ pub(super) fn run_worker(
         };
     let board_lease = board_presence.handle();
 
-    shared.set_root_pid(runtime.root_pid());
+    report_worker_state(shared.set_root_pid(runtime.root_pid()));
     if let Err(err) = persist_snapshot(state_dir, session_id, &shared) {
         eprintln!("[clud] failed to write session metadata: {}", err);
         return 1;
@@ -170,15 +171,17 @@ pub(super) fn run_worker(
         // Issue #558: watch the daemon *process*. Polling a bare PID would
         // keep this worker alive forever if an unrelated process inherited
         // the daemon's number after it died.
-        let daemon = shared.snapshot().daemon_identity();
         thread::spawn(move || loop {
-            if shared.snapshot().exit_code.is_some() {
+            if shared
+                .snapshot()
+                .is_ok_and(|snapshot| snapshot.exit_code.is_some())
+            {
                 break;
             }
             if !identity_is_alive(&daemon) {
                 runtime.cleanup_tree();
                 board_lease.release();
-                shared.broadcast_exit(137);
+                report_worker_state(shared.broadcast_exit(137));
                 let _ = persist_snapshot(&state_dir, &session_id, &shared);
                 let _ = fs::remove_file(spec_path(&state_dir, &session_id));
                 // Order matters: `broadcast_exit` above stops the eviction
@@ -215,12 +218,12 @@ pub(super) fn run_worker(
             if should_stop_accepting(
                 daemon_gone.load(Ordering::Acquire),
                 shared.stop_accepting.load(Ordering::Acquire),
-                shared.has_client(),
-                shared.awaiting_first_client(attach_grace),
+                report_worker_state(shared.has_client()).unwrap_or(true),
+                report_worker_state(shared.awaiting_first_client(attach_grace)).unwrap_or(true),
             ) {
                 break;
             }
-            shared.evict_dead_client();
+            report_worker_state(shared.evict_dead_client());
             thread::sleep(Duration::from_secs(2));
         });
     }
@@ -229,8 +232,8 @@ pub(super) fn run_worker(
         if should_stop_accepting(
             daemon_gone.load(Ordering::Acquire),
             shared.stop_accepting.load(Ordering::Acquire),
-            shared.has_client(),
-            shared.awaiting_first_client(attach_grace),
+            report_worker_state(shared.has_client()).unwrap_or(true),
+            report_worker_state(shared.awaiting_first_client(attach_grace)).unwrap_or(true),
         ) {
             break;
         }
@@ -260,7 +263,7 @@ pub(super) fn run_worker(
             Err(_) => break,
         }
     }
-    shared.close_transcript();
+    report_worker_state(shared.close_transcript());
     let _ = persist_snapshot(state_dir, session_id, &shared);
     let _ = fs::remove_file(spec_path(state_dir, session_id));
     0
@@ -380,13 +383,14 @@ fn run_repeat_worker(
         exited_at: None,
         ctrl_c: None,
     };
+    let daemon = snapshot.daemon_identity();
     let shared = Arc::new(WorkerShared::new_with_backlog(
         state_dir.to_path_buf(),
         session_id.to_string(),
         snapshot,
         spec.backlog_bytes.unwrap_or(DEFAULT_BACKLOG_LIMIT_BYTES),
     ));
-    shared.init_log_file();
+    report_worker_state(shared.init_log_file());
     if let Some(path) = &spec.transcript_path {
         if let Err(err) = shared.init_transcript_file(path) {
             eprintln!(
@@ -406,32 +410,31 @@ fn run_repeat_worker(
     // outlives its daemon must exit; one that keeps running because an
     // unrelated process inherited the daemon's number is an orphan the
     // reapers then have to clean up.
-    let daemon = shared.snapshot().daemon_identity();
 
     loop {
         if !identity_is_alive(&daemon) {
-            shared.set_exit_code(137);
-            shared.close_transcript();
+            report_worker_state(shared.set_exit_code(137));
+            report_worker_state(shared.close_transcript());
             let _ = persist_snapshot(state_dir, session_id, &shared);
             let _ = fs::remove_file(spec_path(state_dir, session_id));
             return 0;
         }
 
-        shared.set_repeat_state(true, None);
+        report_worker_state(shared.set_repeat_state(true, None));
         if !run_repeat_once(&repeat_run_command, spec, &daemon, &shared) {
-            shared.close_transcript();
+            report_worker_state(shared.close_transcript());
             let _ = persist_snapshot(state_dir, session_id, &shared);
             let _ = fs::remove_file(spec_path(state_dir, session_id));
             return 0;
         }
-        shared.set_root_pid(None);
+        report_worker_state(shared.set_root_pid(None));
 
         let next_run_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64
             + repeat_interval_secs.saturating_mul(1000);
-        shared.set_repeat_state(false, Some(next_run_at));
+        report_worker_state(shared.set_repeat_state(false, Some(next_run_at)));
 
         while (SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -440,8 +443,8 @@ fn run_repeat_worker(
             < next_run_at
         {
             if !identity_is_alive(&daemon) {
-                shared.set_exit_code(137);
-                shared.close_transcript();
+                report_worker_state(shared.set_exit_code(137));
+                report_worker_state(shared.close_transcript());
                 let _ = persist_snapshot(state_dir, session_id, &shared);
                 let _ = fs::remove_file(spec_path(state_dir, session_id));
                 return 0;
@@ -534,13 +537,13 @@ fn run_repeat_once(
             .push_output(format!("[clud repeat] failed to start child run: {err}\n").into_bytes());
         return true;
     }
-    shared.set_root_pid(process.pid());
+    report_worker_state(shared.set_root_pid(process.pid()));
 
     loop {
         if !identity_is_alive(daemon) {
             let _ = process.kill();
             let _ = process.wait(Some(Duration::from_secs(2)));
-            shared.set_exit_code(137);
+            report_worker_state(shared.set_exit_code(137));
             return false;
         }
         match process.read_combined(Some(Duration::from_millis(100))) {
