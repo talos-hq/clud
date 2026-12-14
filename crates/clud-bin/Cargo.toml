@@ -208,6 +208,7 @@ rodio = { version = "0.21", default-features = false, features = ["playback"] }
 [target.'cfg(unix)'.dependencies]
 eframe = { version = "=0.37.0", default-features = false, features = ["glow"] }
 libc = "0.2"
+socket2 = "0.6"
 # Ctrl-C / console events, SIGWINCH and the shim's forwarding use kernal-api
 # `process-signal` (`crate::ctrl_c_handler`), as do the termination probe
 # and the remote shell's job-control signals.

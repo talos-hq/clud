@@ -5,7 +5,10 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
+
+use super::local_socket::{normalize_timeout, LocalSocket};
+use crate::sync::Deadline;
 use std::path::{Path, PathBuf};
 use std::process::Command; // running-process: command-builder
 use std::time::Duration;
@@ -13,7 +16,8 @@ use std::time::Duration;
 /// Whether this host can run the cache at all.
 pub const SUPPORTED: bool = true;
 
-pub type Stream = UnixStream;
+pub type Stream = LocalSocket;
+const REQUEST_BUDGET: Duration = Duration::from_secs(2);
 pub type Listener = UnixListener;
 pub type StdioFds = [OwnedFd; 3];
 
@@ -65,20 +69,26 @@ pub fn socket_dir() -> io::Result<PathBuf> {
 
 /// Bind the leader's socket, replacing a stale one.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
-    if path.exists() && UnixStream::connect(path).is_err() {
-        std::fs::remove_file(path)?;
+    if path.exists() {
+        match connect(path, Deadline::after(REQUEST_BUDGET)) {
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path)?;
+            }
+            Ok(_) | Err(_) => {}
+        }
     }
     let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }
 
-pub fn connect(path: &Path) -> io::Result<UnixStream> {
-    UnixStream::connect(path)
+pub fn connect(path: &Path, deadline: Deadline) -> io::Result<Stream> {
+    LocalSocket::connect(path, deadline)
 }
 
 /// Wait up to `timeout` for a connection. `Ok(None)` on timeout.
-pub fn accept(listener: &UnixListener, timeout: Duration) -> io::Result<Option<UnixStream>> {
+pub fn accept(listener: &UnixListener, timeout: Duration) -> io::Result<Option<Stream>> {
     let mut poll = libc::pollfd {
         fd: listener.as_raw_fd(),
         events: libc::POLLIN,
@@ -98,11 +108,21 @@ pub fn accept(listener: &UnixListener, timeout: Duration) -> io::Result<Option<U
     if ready == 0 {
         return Ok(None);
     }
-    listener.accept().map(|(stream, _)| Some(stream))
+    match listener.accept() {
+        Ok((stream, _)) => {
+            stream.set_nonblocking(false)?;
+            Ok(Some(LocalSocket::new(
+                stream,
+                Deadline::after(REQUEST_BUDGET),
+            )))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// True when the peer runs as this process's user.
-pub fn same_user(stream: &UnixStream) -> bool {
+pub fn same_user(stream: &Stream) -> bool {
     peer_uid(stream).is_ok_and(|uid| {
         // SAFETY: getuid has no preconditions.
         uid == unsafe { libc::getuid() }
@@ -110,7 +130,7 @@ pub fn same_user(stream: &UnixStream) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+fn peer_uid(stream: &Stream) -> io::Result<libc::uid_t> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -136,7 +156,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+fn peer_uid(stream: &Stream) -> io::Result<libc::uid_t> {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
     // SAFETY: uid and gid are valid out-pointers.
@@ -148,11 +168,11 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
 }
 
 /// Send this process's stdin, stdout and stderr with one marker byte.
-pub fn send_stdio(stream: &UnixStream) -> io::Result<()> {
+pub fn send_stdio(stream: &Stream) -> io::Result<()> {
     send_fds(stream, &[0, 1, 2])
 }
 
-fn send_fds(stream: &UnixStream, fds: &[RawFd; 3]) -> io::Result<()> {
+fn send_fds(stream: &Stream, fds: &[RawFd; 3]) -> io::Result<()> {
     let payload = *b"F";
     let mut iov = libc::iovec {
         iov_base: payload.as_ptr() as *mut libc::c_void,
@@ -177,15 +197,16 @@ fn send_fds(stream: &UnixStream, fds: &[RawFd; 3]) -> io::Result<()> {
         (*header).cmsg_len = libc::CMSG_LEN(u32::try_from(data_len).unwrap_or(0)) as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(header).cast(), fds.len());
     }
+    stream.prepare_write()?;
     // SAFETY: msg points at live buffers for the duration of the call.
     if unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) } < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(normalize_timeout(io::Error::last_os_error()));
     }
     Ok(())
 }
 
 /// Receive the three descriptors [`send_stdio`] sent.
-pub fn recv_stdio(stream: &UnixStream) -> io::Result<StdioFds> {
+pub fn recv_stdio(stream: &Stream) -> io::Result<StdioFds> {
     let mut payload = [0u8; 1];
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
@@ -201,8 +222,12 @@ pub fn recv_stdio(stream: &UnixStream) -> io::Result<StdioFds> {
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = space as _;
+    stream.prepare_read()?;
     // SAFETY: msg points at live buffers for the duration of the call.
     let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+    if read < 0 {
+        return Err(normalize_timeout(io::Error::last_os_error()));
+    }
     if read != 1 || payload[0] != b'F' {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

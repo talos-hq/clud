@@ -27,11 +27,15 @@ use serde::{Deserialize, Serialize};
 use super::sudo::{self, SudoOptions};
 use super::sudo_grant::{self, Facts};
 use crate::platform::sudo_cache as host;
+use crate::sync::Deadline;
 
 /// Below every packaged `timestamp_timeout` (5 or 15 minutes).
 const KEEPALIVE: Duration = crate::remote_connect::leader::KEEPALIVE;
 /// How long a new leader may take to listen.
 const START_DEADLINE: Duration = Duration::from_secs(5);
+const CONNECT_BUDGET: Duration = Duration::from_millis(250);
+const CONTROL_BUDGET: Duration = Duration::from_secs(2);
+const COMMAND_REPLY_BUDGET: Duration = Duration::from_secs(30 * 60);
 /// How long a leader with no grant waits for the request it was started for.
 const FIRST_REQUEST: Duration = Duration::from_secs(60);
 /// How often a leader checks that its clud session is still alive.
@@ -127,9 +131,13 @@ pub(crate) fn run(options: &SudoOptions) -> Option<i32> {
         return None;
     }
     let path = socket_path()?;
-    let stream = match host::connect(&path) {
+    let stream = match host::connect(&path, Deadline::after(CONNECT_BUDGET)) {
         Ok(stream) => stream,
-        Err(_) => start_leader(&path)?,
+        Err(error) if leader_is_missing(&error) => start_leader(&path)?,
+        Err(error) => {
+            eprintln!("clud sudo: cannot connect to the session leader: {error}");
+            return Some(1);
+        }
     };
     let request = Request::Run {
         command: options.command.clone(),
@@ -139,14 +147,24 @@ pub(crate) fn run(options: &SudoOptions) -> Option<i32> {
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect(),
     };
-    match exchange(stream, &request, true)? {
-        Reply::Done { code, message } => {
+    match exchange(stream, &request, true) {
+        Ok(Reply::Done { code, message }) => {
             if let Some(message) = message {
                 eprintln!("{message}");
             }
             Some(code)
         }
-        Reply::NoPrompt | Reply::Forgotten | Reply::Status(_) => None,
+        Ok(Reply::NoPrompt) => None,
+        Ok(_) => {
+            eprintln!("clud sudo: unexpected response from the session leader");
+            Some(1)
+        }
+        Err(error) => {
+            // The leader may have started the command. Falling back here
+            // could execute the same command twice.
+            eprintln!("clud sudo: session leader command outcome unavailable: {error}");
+            Some(1)
+        }
     }
 }
 
@@ -171,17 +189,25 @@ pub(crate) fn forget(all: bool) -> i32 {
         vec![path]
     };
     let mut forgotten = 0;
+    let mut failed = false;
     for path in &sockets {
-        let ended = host::connect(path)
-            .ok()
-            .and_then(|stream| exchange(stream, &Request::Forget, false))
-            .is_some();
-        if ended {
-            forgotten += 1;
-        } else {
-            // A leader that died left its files; nothing holds a ticket.
-            let _ = std::fs::remove_file(metadata_path(path));
+        match control_exchange(path, &Request::Forget) {
+            Ok(Some(Reply::Forgotten)) => forgotten += 1,
+            Ok(None) => {
+                let _ = std::fs::remove_file(metadata_path(path));
+            }
+            Ok(Some(_)) => {
+                failed = true;
+                eprintln!("clud sudo: unexpected response to grant revocation");
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("clud sudo: grant revocation could not be confirmed: {error}");
+            }
         }
+    }
+    if failed {
+        return 1;
     }
     match (forgotten, all) {
         (0, false) => println!("clud sudo: nothing is remembered for this session."),
@@ -198,11 +224,8 @@ pub(crate) fn status() -> i32 {
         println!("clud sudo: no clud session; no administrator access is remembered.");
         return 0;
     };
-    let info = host::connect(&path)
-        .ok()
-        .and_then(|stream| exchange(stream, &Request::Status, false));
-    match info {
-        Some(Reply::Status(Some(info))) => {
+    match control_exchange(&path, &Request::Status) {
+        Ok(Some(Reply::Status(Some(info)))) => {
             println!(
                 "clud sudo: administrator access is active for {} ({}), {} left. Revoke with: clud sudo --forget",
                 info.scope,
@@ -210,29 +233,59 @@ pub(crate) fn status() -> i32 {
                 sudo_grant::remaining_label(info.remaining_secs)
             );
         }
-        _ => {
+        Ok(None | Some(Reply::Status(None))) => {
             if std::fs::remove_file(metadata_path(&path)).is_ok() {
                 println!("clud sudo: no administrator access is active (removed a stale record from a leader that exited).");
             } else {
                 println!("clud sudo: no administrator access is active for this session.");
             }
         }
+        Ok(Some(_)) => {
+            eprintln!("clud sudo: unexpected response to grant status query");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("clud sudo: grant status is unavailable: {error}");
+            return 1;
+        }
     }
     0
 }
 
-fn exchange(mut stream: host::Stream, request: &Request, stdio: bool) -> Option<Reply> {
-    if stdio {
-        host::send_stdio(&stream).ok()?;
-    } else {
-        stream.write_all(b"N").ok()?;
+fn leader_is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn control_exchange(path: &Path, request: &Request) -> std::io::Result<Option<Reply>> {
+    match host::connect(path, Deadline::after(CONNECT_BUDGET)) {
+        Ok(stream) => exchange(stream, request, false).map(Some),
+        Err(error) if leader_is_missing(&error) => Ok(None),
+        Err(error) => Err(error),
     }
-    let mut line = serde_json::to_vec(request).ok()?;
+}
+
+fn exchange(mut stream: host::Stream, request: &Request, stdio: bool) -> std::io::Result<Reply> {
+    stream.set_write_deadline(Deadline::after(CONTROL_BUDGET));
+    if stdio {
+        host::send_stdio(&stream)?;
+    } else {
+        stream.write_all(b"N")?;
+    }
+    let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
-    stream.write_all(&line).ok()?;
+    stream.write_all(&line)?;
+    let budget = if stdio {
+        COMMAND_REPLY_BUDGET
+    } else {
+        CONTROL_BUDGET
+    };
+    stream.set_read_deadline(Deadline::after(budget));
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).ok()?;
-    serde_json::from_str(reply.trim_end()).ok()
+    BufReader::new(stream).read_line(&mut reply)?;
+    Ok(serde_json::from_str(reply.trim_end())?)
 }
 
 fn start_leader(path: &Path) -> Option<host::Stream> {
@@ -253,13 +306,14 @@ fn start_leader(path: &Path) -> Option<host::Stream> {
     let deadline = Instant::now() + START_DEADLINE;
     let mut pause = Duration::from_millis(10);
     loop {
-        if let Ok(stream) = host::connect(path) {
-            return Some(stream);
-        }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return None;
         }
-        std::thread::sleep(pause);
+        if let Ok(stream) = host::connect(path, Deadline::after(remaining.min(CONNECT_BUDGET))) {
+            return Some(stream);
+        }
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
         pause = (pause * 2).min(Duration::from_millis(200));
     }
 }
@@ -485,7 +539,7 @@ impl Leader {
     fn serve(&mut self, mut stream: host::Stream) -> Served {
         let fds = host::recv_stdio(&stream).ok();
         let mut line = String::new();
-        if BufReader::new(&stream).read_line(&mut line).is_err() {
+        if BufReader::new(&mut stream).read_line(&mut line).is_err() {
             return Served::Other;
         }
         let Ok(request) = serde_json::from_str::<Request>(line.trim_end()) else {
@@ -517,6 +571,7 @@ impl Leader {
             }
         };
         if let Ok(mut text) = serde_json::to_vec(&reply) {
+            stream.set_write_deadline(Deadline::after(CONTROL_BUDGET));
             text.push(b'\n');
             let _ = stream.write_all(&text);
         }
