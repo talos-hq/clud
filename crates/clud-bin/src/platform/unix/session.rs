@@ -16,7 +16,12 @@ pub fn resize_pty(process: &NativePtyProcess, rows: u16, cols: u16) -> io::Resul
 /// The handler unregisters itself once the pump has exited.
 pub fn spawn_os_resize_watcher(resize_tx: std::sync::mpsc::Sender<(u16, u16)>) {
     use kernal_api::process_signal::{self, ProcessSignal, SignalHandlerGuard};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::sync::{Deadline, Mutex};
+
+    const RESIZE_SLOT_BUDGET: Duration = Duration::from_millis(50);
 
     let slot: Arc<Mutex<Option<SignalHandlerGuard>>> = Arc::new(Mutex::new(None));
     let own = Arc::clone(&slot);
@@ -24,15 +29,17 @@ pub fn spawn_os_resize_watcher(resize_tx: std::sync::mpsc::Sender<(u16, u16)>) {
         if let Ok((cols, rows)) = crossterm::terminal::size() {
             if resize_tx.send((rows, cols)).is_err() {
                 // Pump exited; a handler may drop its own guard.
-                let guard = own.lock().ok().and_then(|mut g| g.take());
+                let guard = own
+                    .lock_for(Deadline::after(RESIZE_SLOT_BUDGET), RESIZE_SLOT_BUDGET)
+                    .ok()
+                    .and_then(|mut g| g.take());
                 drop(guard);
             }
         }
     }) else {
         return;
     };
-    let mut held = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *held = Some(guard);
+    if let Ok(mut held) = slot.lock_for(Deadline::after(RESIZE_SLOT_BUDGET), RESIZE_SLOT_BUDGET) {
+        *held = Some(guard);
+    };
 }

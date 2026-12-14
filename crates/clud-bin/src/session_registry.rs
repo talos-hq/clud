@@ -59,6 +59,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -241,12 +242,14 @@ impl LivenessProbe for OsLivenessProbe {
 
 use crate::platform::session_registry::os_probe_is_alive;
 
+#[cfg(test)]
 /// Test-only liveness probe: checks PIDs against an explicit "alive" set.
 #[derive(Debug, Default)]
 pub struct MockLivenessProbe {
     alive: Mutex<std::collections::HashSet<u32>>,
 }
 
+#[cfg(test)]
 impl MockLivenessProbe {
     pub fn new() -> Self {
         Self::default()
@@ -269,6 +272,7 @@ impl MockLivenessProbe {
     }
 }
 
+#[cfg(test)]
 impl LivenessProbe for MockLivenessProbe {
     fn is_alive(&self, pid: u32) -> bool {
         self.alive.lock().unwrap().contains(&pid)
