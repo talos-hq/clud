@@ -8,6 +8,10 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use crate::sync::{self, Deadline, Mutex};
 
 use crate::backend::Backend;
 use crate::clud_settings;
@@ -33,95 +37,108 @@ mod runner_exit;
 mod runner_terminal;
 pub use runner_execution::run_plan_pty;
 
-/// Merge two optional byte channels into one. Used by `run_plan_pty`
-/// to combine the drag-drop side channel with the Windows console-input
-/// reader (issue #141 follow-up) before handing the result to the
-/// pump's `extra_rx` slot.
-///
-/// Zero or one input returns the inputs themselves (no extra thread).
-/// Two inputs spawn a small forwarder thread per channel that drains
-/// each input and forwards bytes to a unified output channel. The
-/// forwarders exit when their input closes or the output drops.
-pub(crate) fn merge_extra_rx(
-    a: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
-    b: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
-) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
+type ByteReceiver = mpsc::Receiver<Vec<u8>>;
+
+/// Merge the drag-drop and console input channels for one PTY iteration.
+/// The returned token owns the forwarding threads' input lifetime.
+fn merge_extra_rx(
+    a: Option<ByteReceiver>,
+    b: Option<ByteReceiver>,
+) -> (Option<ByteReceiver>, Option<Arc<()>>) {
     match (a, b) {
-        (None, None) => None,
-        (Some(rx), None) | (None, Some(rx)) => Some(rx),
+        (None, None) => (None, None),
+        (Some(rx), None) | (None, Some(rx)) => (Some(rx), None),
         (Some(a), Some(b)) => {
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            let lifetime = Arc::new(());
             for input in [a, b] {
                 let tx = tx.clone();
-                std::thread::Builder::new()
+                let lifetime = Arc::downgrade(&lifetime);
+                let _ = std::thread::Builder::new()
                     .name("clud-extra-rx-merge".into())
                     .spawn(move || {
-                        while let Ok(chunk) = input.recv() {
-                            if tx.send(chunk).is_err() {
-                                break;
+                        while lifetime.strong_count() != 0 {
+                            match sync::recv(&input, Deadline::after(Duration::from_millis(250))) {
+                                Ok(chunk) => {
+                                    if tx.send(chunk).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         }
-                    })
-                    .ok();
+                    });
             }
-            Some(rx)
+            (Some(rx), Some(lifetime))
         }
     }
 }
 
-/// Poll interval for [`lease_shared_rx`]'s forwarder; also bounds how long
-/// dropping a [`SharedRxLease`] can block.
-const SHARED_RX_LEASE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+const SHARED_RX_LEASE_POLL: Duration = Duration::from_millis(50);
+const SHARED_RX_JOIN_BUDGET: Duration = Duration::from_millis(250);
 
-/// Guard for one iteration's lease on a shared receiver. Dropping it
-/// stops the forwarder thread and joins it (bounded by
-/// [`SHARED_RX_LEASE_POLL`]), so the next lease is the only reader.
+struct LeasedInput {
+    rx: ByteReceiver,
+    pending: Option<Vec<u8>>,
+}
+
+type SharedRx = Arc<Mutex<LeasedInput>>;
+
+fn shared_receiver(rx: ByteReceiver) -> SharedRx {
+    Arc::new(Mutex::new(LeasedInput { rx, pending: None }))
+}
+
+/// Guard for one PTY iteration's lease on a shared receiver.
 struct SharedRxLease {
-    stop: std::sync::Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for SharedRxLease {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = sync::join(thread, Deadline::after(SHARED_RX_JOIN_BUDGET));
         }
     }
 }
 
-/// Lease a process-lifetime receiver for one PTY iteration (#1360).
-///
-/// The OLE drag-drop receiver outlives every loop iteration, but
-/// [`merge_extra_rx`] moves its inputs into forwarder threads that die
-/// with the iteration's merged output. Moving the drag-drop receiver
-/// there meant only iteration 0 ever saw drops. Instead, each iteration
-/// gets a fresh channel fed by a forwarder that polls the shared receiver
-/// under its mutex and never moves it; the returned [`SharedRxLease`]
-/// stops that forwarder when the iteration ends.
-fn lease_shared_rx(
-    shared: &std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
-) -> (std::sync::mpsc::Receiver<Vec<u8>>, SharedRxLease) {
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let thread_stop = std::sync::Arc::clone(&stop);
-    let shared = std::sync::Arc::clone(shared);
+/// Hand the process-wide drag-drop receiver to one PTY iteration (#1360).
+fn lease_shared_rx(shared: &SharedRx) -> (ByteReceiver, SharedRxLease) {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let shared = Arc::clone(shared);
     let thread = std::thread::Builder::new()
         .name("clud-dnd-lease".into())
         .spawn(move || {
-            while !thread_stop.load(Ordering::SeqCst) {
-                let received = match shared.lock() {
-                    Ok(guard) => guard.recv_timeout(SHARED_RX_LEASE_POLL),
-                    Err(_) => break,
+            while !thread_stop.load(Ordering::Acquire) {
+                let Ok(mut input) =
+                    shared.lock_for(Deadline::after(SHARED_RX_LEASE_POLL), SHARED_RX_JOIN_BUDGET)
+                else {
+                    continue;
+                };
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let received = match input.pending.take() {
+                    Some(chunk) => Ok(chunk),
+                    None => sync::recv(&input.rx, Deadline::after(SHARED_RX_LEASE_POLL)),
                 };
                 match received {
                     Ok(chunk) => {
-                        if tx.send(chunk).is_err() {
+                        if thread_stop.load(Ordering::Acquire) {
+                            input.pending = Some(chunk);
+                            break;
+                        }
+                        if let Err(error) = tx.send(chunk) {
+                            input.pending = Some(error.0);
                             break;
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         })
@@ -554,11 +571,9 @@ mod tests {
             .map(|(_, value)| value.as_str())
     }
 
-    type SharedRx = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>;
-
     fn shared_channel() -> (std::sync::mpsc::Sender<Vec<u8>>, SharedRx) {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        (tx, std::sync::Arc::new(std::sync::Mutex::new(rx)))
+        (tx, shared_receiver(rx))
     }
 
     /// #1360: a drop in iteration N > 0 must reach that iteration's child.
@@ -570,7 +585,8 @@ mod tests {
         // Iteration 0.
         let (_other_tx0, other_rx0) = std::sync::mpsc::channel::<Vec<u8>>();
         let (leased, lease) = lease_shared_rx(&shared);
-        let merged = merge_extra_rx(Some(leased), Some(other_rx0)).expect("merged rx");
+        let (merged, _forwarders) = merge_extra_rx(Some(leased), Some(other_rx0));
+        let merged = merged.expect("merged rx");
         tx.send(b"a".to_vec()).expect("send in iteration 0");
         assert_eq!(
             merged.recv_timeout(timeout).expect("iteration 0 chunk"),
@@ -586,7 +602,8 @@ mod tests {
         // Iteration 1.
         let (_other_tx1, other_rx1) = std::sync::mpsc::channel::<Vec<u8>>();
         let (leased, lease) = lease_shared_rx(&shared);
-        let merged = merge_extra_rx(Some(leased), Some(other_rx1)).expect("merged rx");
+        let (merged, _forwarders) = merge_extra_rx(Some(leased), Some(other_rx1));
+        let merged = merged.expect("merged rx");
         assert_eq!(
             merged.recv_timeout(timeout).expect("iteration 1 chunk"),
             b"b"

@@ -68,7 +68,8 @@ pub(crate) fn install() -> Result<PathBuf, String> {
     std::fs::write(&script, source).map_err(|error| error.to_string())?;
     let process = NativeProcess::new(installer_config(platform, home, &script)?);
     process.start().map_err(|error| error.to_string())?;
-    let exit = process.wait(None).map_err(|error| error.to_string())?;
+    let exit = crate::subprocess::wait_or_terminate(&process, std::time::Duration::from_secs(900))
+        .map_err(|error| error.to_string())?;
     if exit != 0 {
         return Err(format!("Google's Antigravity installer exited with {exit}"));
     }

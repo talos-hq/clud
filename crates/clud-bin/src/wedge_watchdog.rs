@@ -378,14 +378,13 @@ impl WedgeWatchdog {
     }
 
     /// Explicit shutdown. Idempotent; safe to call before `Drop`. Returns
-    /// promptly even mid-tick — the loop blocks on `recv_timeout(tick)`,
-    /// which wakes immediately once the stop signal arrives.
+    /// within the join budget even if a platform probe stalls mid-tick.
     pub fn stop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let _ = crate::sync::join(h, crate::sync::Deadline::after(Duration::from_secs(1)));
         }
     }
 }
