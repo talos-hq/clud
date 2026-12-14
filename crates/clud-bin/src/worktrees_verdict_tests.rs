@@ -15,7 +15,7 @@ use super::super::{
     LockStatus, StalenessInputs, WorktreeStatus,
 };
 use super::*;
-use crate::daemon::repo_worktree_cli::{PrRecord, ProcessCwdSnapshot};
+use crate::daemon::repo_worktree_cli::{with_no_container_mounts, PrRecord, ProcessCwdSnapshot};
 use crate::session_registry::MockLivenessProbe;
 
 const DAY: u64 = 86_400;
@@ -517,7 +517,10 @@ fn a_slow_verdict_source_is_cut_off_at_the_deadline_and_spares() {
 #[test]
 fn the_cli_removes_a_squash_merged_worktree_and_keeps_dirty_and_unmerged_ones() {
     let fx = fixture();
-    assert_eq!(with_env(|env| run_in(&fx.repo, &opts(false), env)), 0);
+    let result = with_no_container_mounts(fx._tmp.path(), || {
+        with_env(|env| run_in(&fx.repo, &opts(false), env))
+    });
+    assert_eq!(result, 0);
 
     assert!(
         !fx.merged.exists(),

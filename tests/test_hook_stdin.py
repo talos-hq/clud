@@ -57,6 +57,7 @@ def _run_hook_with_open_stdin(
     payload: str | None,
     argv: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
+    timeout: float = 5.0,
 ) -> process.CompletedProcess[str]:
     env = _hook_env(tmp_path / "home")
     if extra_env:
@@ -79,7 +80,7 @@ def _run_hook_with_open_stdin(
         proc.stdin.flush()
 
     try:
-        returncode = proc.wait(timeout=5.0)
+        returncode = proc.wait(timeout=timeout)
     except process.TimeoutExpired:
         proc.kill()
         stdout, stderr = proc.communicate(timeout=1.0)
@@ -325,14 +326,23 @@ def test_telemetry_hook_reads_payload_without_waiting_for_stdin_eof(
         }
     )
 
+    # Echo the actual reader result. The process deadline only bounds a
+    # deadlock and allows the interpreter and reader thread to start under load.
+    reader = (
+        "import runpy, sys\n"
+        "read_stdin = runpy.run_path(sys.argv[1])['_read_stdin_bounded']\n"
+        "sys.stdout.write(read_stdin())"
+    )
     result = _run_hook_with_open_stdin(
         tmp_path,
         payload,
-        argv=[sys.executable, str(TELEMETRY)],
-        extra_env={"CLUD_DAEMON_HTTP_SERVER": "not-a-valid-url"},
+        argv=[sys.executable, "-c", reader, str(TELEMETRY)],
+        extra_env={"CLUD_TELEMETRY_STDIN_DEADLINE_SEC": "5"},
+        timeout=30.0,
     )
 
-    assert result.returncode == 0
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == payload
 
 
 def test_tracked_soldr_hooks_read_payload_without_waiting_for_stdin_eof(

@@ -296,43 +296,65 @@ fn summary_counts_unique_originators() {
     assert_eq!(snapshot.summary.total_rss_bytes, 30);
 }
 
-/// Count this process's open fds that point into `/proc`. `None` off Linux.
-fn open_procfs_fds() -> Option<usize> {
+/// Count the procfs stat files cached by a process-table walk. None off Linux.
+fn open_procfs_stat_fds() -> Option<usize> {
     let fds = std::fs::read_dir("/proc/self/fd").ok()?;
     Some(
         fds.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-            .filter(|target| target.starts_with("/proc"))
+            .filter(|target| {
+                target.starts_with("/proc")
+                    && target
+                        .file_name()
+                        .is_some_and(|name| name == "stat" || name == "stat (deleted)")
+            })
             .count(),
     )
 }
 
-/// #3191: the daemon's sampler walks the whole process table every tick.
-/// Repeated walks must not grow the number of `/proc/<pid>/stat` handles this
-/// process holds; an unbounded sysinfo cache leaked one per host process.
 #[test]
 fn repeated_samples_keep_procfs_handles_bounded() {
+    if open_procfs_stat_fds().is_none() {
+        return;
+    }
+    // The sysinfo cache and fd table belong to the process. Other libtest
+    // threads can cache procfs handles while the sampler runs.
+    let output = crate::subprocess::capture_separate(
+        vec![
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            "--ignored".into(),
+            "--exact".into(),
+            "daemon::proc_sampler::tests::procfs_sampler_child".into(),
+        ],
+        Duration::from_secs(90),
+    )
+    .expect("run isolated process sampler test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.exit, 0, "{stdout}\n{stderr}\n{:?}", output.error);
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// #3191: repeated walks must keep the daemon sampler's stat cache within
+/// the configured cap even as the host process table changes.
+#[test]
+#[ignore = "run in a fresh test process by repeated_samples_keep_procfs_handles_bounded"]
+fn procfs_sampler_child() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let mut sampler = ProcSampler::new(
         tmp.path().to_path_buf(),
         DEFAULT_SAMPLE_INTERVAL_MS,
         Arc::new(crate::process_scan::EnvScanCache::new()),
     );
-    let _ = sampler.sample(SampleCadence::Parked);
-    let Some(after_first) = open_procfs_fds() else {
-        return;
-    };
-    for _ in 0..20 {
+    let ceiling = crate::cpu_banner::SYSINFO_OPEN_FILES_LIMIT;
+    for walk in 1..=21 {
         let _ = sampler.sample(SampleCadence::Parked);
+        let open = open_procfs_stat_fds().expect("count sampler stat files");
+        assert!(
+            open <= ceiling,
+            "{open} stat handles open after walk {walk} (ceiling {ceiling})"
+        );
     }
-    let after_many = open_procfs_fds().unwrap_or(0);
-    // Slack covers handles parallel tests hold briefly.
-    let ceiling = crate::cpu_banner::SYSINFO_OPEN_FILES_LIMIT + 36;
-    assert!(
-        after_many <= ceiling,
-        "{after_many} procfs handles open after 21 walks (ceiling {ceiling})"
-    );
-    assert!(
-        after_many <= after_first + 36,
-        "procfs handles grew from {after_first} to {after_many} across 20 walks"
-    );
 }

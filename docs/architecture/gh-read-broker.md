@@ -79,6 +79,10 @@ Every shim-side miss runs the real `gh` with the original argv:
 - the setting is off (`CLUD_GH_READ_BROKER` is set and not `1`, or it is
   absent and `git.gh_read_broker` is `false`; see [Setting](#setting));
 - `daemon.json` is missing or names a dead port (500 ms connect timeout);
+- a `GET /gh/ping` liveness probe gets no HTTP reply within 1 s (a wedged
+  listener that accepts and never answers, #3204): the shim warns once and
+  skips the broker for 30 s via a `gh-broker-down` marker in the state dir;
+  any reply, including an older daemon's 404, counts as alive;
 - an older daemon without the route answers 404;
 - the broker answers non-200: upstream non-2xx (409), a store or transport
   error (502), or a rejected request (400);
