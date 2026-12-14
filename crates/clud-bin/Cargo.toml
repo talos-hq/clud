@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Fast CLI for running Claude Code and Codex in YOLO mode"
 
 [dependencies]
+crossbeam-channel = "0.5"
 event-listener = "5.4"
 parking_lot = "0.12"
 arboard = "3"

@@ -1,11 +1,16 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+
+use crate::sync::{Deadline, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static LAUNCH_START: OnceLock<Instant> = OnceLock::new();
 static LOG_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+const ENABLE_BUDGET: Duration = Duration::from_millis(250);
+const WRITE_LOCK_BUDGET: Duration = Duration::from_millis(25);
+const FILE_HOLD_BUDGET: Duration = Duration::from_secs(1);
 
 const ENV_VERBOSE_LOG_DIR: &str = "CLUD_VERBOSE_LOG_DIR";
 
@@ -15,12 +20,13 @@ pub fn init_launch_clock() {
 
 pub fn enable_file_logging() -> io::Result<PathBuf> {
     let dir = default_log_dir()?;
+    let mut slot = LOG_FILE
+        .get_or_init(|| Mutex::new(None))
+        .lock_for(Deadline::after(ENABLE_BUDGET), FILE_HOLD_BUDGET)
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     std::fs::create_dir_all(&dir)?;
     let (path, file) = create_launch_log_file(&dir)?;
-    let file_slot = LOG_FILE.get_or_init(|| Mutex::new(None));
-    *file_slot
-        .lock()
-        .map_err(|err| io::Error::other(err.to_string()))? = Some(file);
+    *slot = Some(file);
     Ok(path)
 }
 
@@ -28,12 +34,13 @@ pub fn log(message: impl std::fmt::Display) {
     let start = LAUNCH_START.get_or_init(Instant::now);
     let line = format!("{:.2} {}", start.elapsed().as_secs_f64(), message);
     crate::loop_console::eprint_diagnostic(&line);
-    if let Some(file_slot) = LOG_FILE.get() {
-        if let Ok(mut guard) = file_slot.lock() {
-            if let Some(file) = guard.as_mut() {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
-            }
+    let Some(log_file) = LOG_FILE.get() else {
+        return;
+    };
+    if let Ok(mut slot) = log_file.lock_for(Deadline::after(WRITE_LOCK_BUDGET), FILE_HOLD_BUDGET) {
+        if let Some(file) = slot.as_mut() {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
         }
     }
 }

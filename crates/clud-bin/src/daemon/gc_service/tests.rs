@@ -1423,7 +1423,7 @@ fn list_marks_a_row_whose_path_is_gone_as_dangling() {
 
 fn list_rows(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     spare_reasons: &mut SpareReasons,
 ) -> Vec<ListRow> {
