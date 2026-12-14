@@ -218,7 +218,7 @@ fn stalled_worker_handshake_releases_connection() {
         handle.join().unwrap().unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
-    assert!(!shared.has_client());
+    assert!(!shared.has_client().unwrap());
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn worker_attach_live_path_accepts_prost_messages() {
 
     let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(2));
     loop {
-        let snapshot = shared.snapshot();
+        let snapshot = shared.snapshot().unwrap();
         if snapshot
             .ctrl_c
             .as_ref()
@@ -414,22 +414,24 @@ fn the_first_attach_window_opens_at_exit_and_closes_on_attach_or_grace() {
     let tmp = TemporaryDirectory::new().unwrap();
     let shared = test_shared(&tmp);
     let grace = std::time::Duration::from_secs(30);
-    shared.broadcast_exit(0);
+    shared.broadcast_exit(0).unwrap();
     assert!(
-        shared.awaiting_first_client(grace),
+        shared.awaiting_first_client(grace).unwrap(),
         "the child exited before any client attached"
     );
     assert!(
-        !shared.awaiting_first_client(std::time::Duration::ZERO),
+        !shared
+            .awaiting_first_client(std::time::Duration::ZERO)
+            .unwrap(),
         "the wait is bounded, so a --detach session with no client still ends"
     );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (client_id, ..) = shared.attach_client(stream).unwrap();
-    shared.detach_client(client_id);
+    shared.detach_client(client_id).unwrap();
     assert!(
-        !shared.awaiting_first_client(grace),
+        !shared.awaiting_first_client(grace).unwrap(),
         "once a client has attached, the normal drain rule applies"
     );
 }
@@ -441,16 +443,22 @@ fn the_first_attach_window_opens_at_exit_and_closes_on_attach_or_grace() {
 fn a_background_launch_has_no_first_attach_grace() {
     let tmp = TemporaryDirectory::new().unwrap();
     let shared = test_shared(&tmp);
-    shared.broadcast_exit(17);
-    assert!(!shared.awaiting_first_client(first_attach_grace(true)));
+    shared.broadcast_exit(17).unwrap();
+    assert!(!shared
+        .awaiting_first_client(first_attach_grace(true))
+        .unwrap());
     assert!(should_stop_accepting(
         false,
         true,
         false,
-        shared.awaiting_first_client(first_attach_grace(true)),
+        shared
+            .awaiting_first_client(first_attach_grace(true))
+            .unwrap(),
     ));
     assert!(
-        shared.awaiting_first_client(first_attach_grace(false)),
+        shared
+            .awaiting_first_client(first_attach_grace(false))
+            .unwrap(),
         "a foreground launcher is still on its way to attach"
     );
 }
