@@ -93,6 +93,7 @@ fn daemon_subcommand_may_spawn(subcommand: &DaemonSubcommand) -> bool {
     match subcommand {
         DaemonSubcommand::Restart | DaemonSubcommand::ApiInfo { .. } => true,
         DaemonSubcommand::Stop
+        | DaemonSubcommand::Flights
         | DaemonSubcommand::RunningProcess { .. }
         | DaemonSubcommand::OrphanStatus { .. } => false,
     }
@@ -155,6 +156,7 @@ fn run_daemon_command(args: &Args, subcommand: &DaemonSubcommand) -> i32 {
             DaemonSubcommand::Stop => {
                 "stop the running daemon, if any, without starting a replacement"
             }
+            DaemonSubcommand::Flights => "list active GitHub broker flights",
             DaemonSubcommand::ApiInfo { .. } => {
                 "ensure the daemon is running and report API discovery"
             }
@@ -252,7 +254,32 @@ fn run_daemon_subcommand(state_dir: &Path, subcommand: &DaemonSubcommand) -> i32
             run_running_process_diagnostics(state_dir, *json)
         }
         DaemonSubcommand::OrphanStatus { json } => run_orphan_status(state_dir, *json),
+        DaemonSubcommand::Flights => match fetch_flights(state_dir) {
+            Ok(flights) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&flights).expect("serialize flights")
+                );
+                0
+            }
+            Err(error) => {
+                eprintln!("[clud] cannot list gh broker flights: {error}");
+                1
+            }
+        },
     }
+}
+
+fn fetch_flights(state_dir: &Path) -> Result<Vec<crate::gh_broker::service::FlightInfo>, String> {
+    let info = super::http::read_api_info(state_dir).map_err(|error| error.to_string())?;
+    let endpoint = info.endpoint().ok_or("daemon HTTP API unavailable")?;
+    let client =
+        super::api_http_client::ApiClient::with_timeout(endpoint, None, Duration::from_secs(5));
+    let (status, body) = client.get(crate::gh_broker::FLIGHTS_PATH)?;
+    if status != 200 {
+        return Err(format!("daemon returned HTTP {status}"));
+    }
+    serde_json::from_value(body).map_err(|error| format!("invalid flight snapshot: {error}"))
 }
 
 /// The freshness-relevant fields of the most recent `orphan_sweep_finished`

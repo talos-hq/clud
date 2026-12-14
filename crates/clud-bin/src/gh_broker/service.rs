@@ -7,10 +7,9 @@
 //! request runs on its own thread so a slow upstream never blocks the
 //! dashboard, and concurrent reads of one key share one upstream request.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use kernal_api::hash::Sha256Hasher as Sha256;
@@ -22,9 +21,12 @@ use super::store::{LedgerEntry, ObjectMeta, Store};
 use super::upstream::{Response, Upstream, UpstreamRequest};
 use super::{ReadReply, ReadRequest};
 
+mod flights;
 mod merged;
 mod watch;
 
+pub(crate) use flights::FlightInfo;
+use flights::{Flight, Flights, Stage, DEFAULT_FLIGHT_LIMIT};
 pub use watch::{WatchReply, WatchRequest, MAX_WATCH_ENDPOINTS, MAX_WATCH_MS};
 
 /// Workflow runs and jobs change quickly while a run is live.
@@ -72,6 +74,7 @@ pub enum ReadError {
     /// Below the rate-limit floor with nothing stored to serve: the shim
     /// runs the real `gh`.
     Deferred,
+    TimedOut,
     Failed(String),
 }
 
@@ -80,12 +83,13 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::Failed(_) => Outcome::Error,
+            ReadError::TimedOut | ReadError::Failed(_) => Outcome::Error,
         }
     }
 }
 
 /// One answered read and what it cost, for the ledger.
+#[derive(Clone)]
 struct Served {
     result: Result<Response, ReadError>,
     outcome: Outcome,
@@ -111,6 +115,17 @@ pub struct Stale {
 }
 
 impl Served {
+    fn joined(mut self) -> Self {
+        if self.result.is_ok() && self.stale.is_none() {
+            self.outcome = Outcome::Cache;
+        }
+        self.upstream_requests = 0;
+        self.rate = None;
+        self.changed = None;
+        self.removed = None;
+        self
+    }
+
     fn new(
         result: Result<Response, ReadError>,
         outcome: Outcome,
@@ -167,6 +182,14 @@ pub struct BrokerRead<'a> {
 }
 
 impl BrokerRead<'_> {
+    fn can_join(&self, outcome: Outcome) -> bool {
+        match outcome {
+            Outcome::Cache => !self.fresh,
+            Outcome::Deferred => !self.interactive,
+            _ => true,
+        }
+    }
+
     /// The caller's identity alone (forwarded env and `gh` path), hashed:
     /// the rate-limit window it spends from.
     fn identity(&self) -> String {
@@ -179,6 +202,27 @@ impl BrokerRead<'_> {
             self.hostname.unwrap_or(""),
             self.endpoint.trim_start_matches('/')
         )
+    }
+
+    fn diagnostic_label(&self) -> String {
+        let (path, query) = self.endpoint.split_once('?').unwrap_or((self.endpoint, ""));
+        let path: String = path.trim_start_matches('/').chars().take(256).collect();
+        let pagination = query
+            .split('&')
+            .filter(|part| {
+                part.split_once('=').is_some_and(|(key, value)| {
+                    matches!(key, "page" | "per_page") && value.parse::<u64>().is_ok()
+                })
+            })
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("&");
+        let mut label = format!("{}/{path}", self.hostname.unwrap_or(""));
+        if !pagination.is_empty() {
+            label.push('?');
+            label.push_str(&pagination);
+        }
+        label
     }
 
     /// The store key: endpoint and host, plus a hash of the caller's
@@ -225,39 +269,6 @@ pub fn ttl_ms(endpoint: &str) -> u64 {
     }
 }
 
-#[derive(Default)]
-struct Flight {
-    result: Mutex<Option<Result<Response, ReadError>>>,
-    ready: Condvar,
-}
-
-impl Flight {
-    /// The leader's result, or `None` once `limit` passes without one.
-    fn wait(&self, limit: Duration) -> Option<Result<Response, ReadError>> {
-        let deadline = Instant::now() + limit;
-        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
-        loop {
-            if let Some(result) = slot.as_ref() {
-                return Some(result.clone());
-            }
-            let left = deadline.checked_duration_since(Instant::now())?;
-            slot = self
-                .ready
-                .wait_timeout(slot, left)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
-        }
-    }
-
-    fn finish(&self, result: Result<Response, ReadError>) {
-        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_none() {
-            *slot = Some(result);
-        }
-        self.ready.notify_all();
-    }
-}
-
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct GhBroker {
@@ -265,7 +276,7 @@ pub struct GhBroker {
     store: Mutex<Option<Arc<Store>>>,
     upstream: Box<dyn Upstream>,
     clock: Clock,
-    flights: Mutex<HashMap<String, Arc<Flight>>>,
+    flights: Flights,
     budget: Budget,
     reserve_pct: ReservePct,
     /// How a blocked subscription waits (ms); tests advance a fake clock.
@@ -290,8 +301,7 @@ fn reserve_from_settings() -> ReservePct {
     let cache: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     Box::new(move || {
         let now = unix_ms();
-        let mut slot = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, pct)) = *slot {
+        if let Some((at, pct)) = *cache.lock().unwrap_or_else(|p| p.into_inner()) {
             if now.saturating_sub(at) < 60_000 {
                 return pct;
             }
@@ -301,7 +311,7 @@ fn reserve_from_settings() -> ReservePct {
             .ok()
             .flatten();
         let pct = super::budget::reserve_pct_from(env.as_deref(), setting);
-        *slot = Some((now, pct));
+        *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, pct));
         pct
     })
 }
@@ -317,21 +327,38 @@ impl GhBroker {
     /// The daemon's broker: store opened lazily on the first read, real
     /// `gh` upstream, wall clock.
     pub fn for_state_dir(state_dir: &Path) -> Self {
-        Self::new(
+        let limit = std::env::var("CLUD_GH_BROKER_FLIGHT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map_or(DEFAULT_FLIGHT_LIMIT, |seconds| {
+                Duration::from_secs(seconds.into())
+            });
+        Self::with_flight_limit(
             state_dir.join(super::STORE_FILE),
             Box::new(super::upstream::GhCli),
             Box::new(unix_ms),
+            limit,
         )
         .with_reserve(reserve_from_settings())
     }
 
     pub fn new(store_path: PathBuf, upstream: Box<dyn Upstream>, clock: Clock) -> Self {
+        Self::with_flight_limit(store_path, upstream, clock, DEFAULT_FLIGHT_LIMIT)
+    }
+
+    pub(crate) fn with_flight_limit(
+        store_path: PathBuf,
+        upstream: Box<dyn Upstream>,
+        clock: Clock,
+        limit: Duration,
+    ) -> Self {
         Self {
             store_path,
             store: Mutex::new(None),
             upstream,
             clock,
-            flights: Mutex::new(HashMap::new()),
+            flights: Flights::new(limit),
             budget: Budget::default(),
             reserve_pct: Box::new(|| super::budget::DEFAULT_RESERVE_PCT),
             sleep: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
@@ -345,24 +372,8 @@ impl GhBroker {
         self
     }
 
-    /// Wait for the leader of `key`'s flight. If it never lands (a hung
-    /// fetch or store), give up with an error so the shim falls back, and
-    /// drop the dead flight so the next read leads a fresh one instead of
-    /// joining it forever (#3206).
-    fn await_flight(&self, key: &str, flight: &Arc<Flight>) -> Result<Response, ReadError> {
-        if let Some(result) = flight.wait(self.flight_wait) {
-            return result;
-        }
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        if flights
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, flight))
-        {
-            flights.remove(key);
-        }
-        Err(ReadError::Failed(
-            "timed out waiting for the in-flight fetch".into(),
-        ))
+    pub(crate) fn flight_snapshot(&self) -> Vec<FlightInfo> {
+        self.flights.snapshot()
     }
 
     /// Replace how a blocked subscription waits.
@@ -383,8 +394,15 @@ impl GhBroker {
         &self,
         read: &BrokerRead<'_>,
         request: &UpstreamRequest<'_>,
-    ) -> Result<Response, String> {
-        let response = self.upstream.fetch(request)?;
+        flight: &Flight,
+        stage: Stage,
+    ) -> Result<Response, ReadError> {
+        flight.stage(stage)?;
+        let response = self.upstream.fetch_tracked(request, &|process| {
+            flight.stage(stage.with_process(process)).is_ok()
+        });
+        flight.stage(Stage::Budget)?;
+        let response = response.map_err(ReadError::Failed)?;
         self.budget.observe(&read.identity(), &response);
         Ok(response)
     }
@@ -435,10 +453,7 @@ impl GhBroker {
     }
 
     fn detach_flights(&self) {
-        self.flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.flights.detach();
     }
 
     /// The cached body for `key` if no write since its fetch could have
@@ -471,8 +486,18 @@ impl GhBroker {
         read: &BrokerRead<'_>,
     ) -> (Result<Response, ReadError>, Option<Stale>) {
         let served = self.read_inner(read);
-        let skip = read.quiet && served.outcome == Outcome::Cache;
-        if let (false, Ok(store)) = (skip, self.store()) {
+        // A timed-out joiner must bypass the same writer the leader could
+        // be stalled on. The response needs no redb access to fall back.
+        let skip = matches!(served.result, Err(ReadError::TimedOut))
+            || (read.quiet && served.outcome == Outcome::Cache);
+        if !skip {
+            self.record_read(read, &served);
+        }
+        (served.result, served.stale)
+    }
+
+    fn record_read(&self, read: &BrokerRead<'_>, served: &Served) {
+        if let Ok(store) = self.store() {
             let _ = store.append_ledger(&LedgerEntry {
                 ts_ms: (self.clock)(),
                 session_id: read.session_id.map(str::to_string),
@@ -484,49 +509,61 @@ impl GhBroker {
                 removed: served.removed,
             });
         }
-        (served.result, served.stale)
     }
 
     fn read_inner(&self, read: &BrokerRead<'_>) -> Served {
-        let store = match self.store() {
-            Ok(store) => store,
-            Err(error) => return Served::failed(error, 0, None),
-        };
         let mut spent = 0;
         if let Some(plan) = collection::plan(read.endpoint) {
-            match self.read_collection(&store, read, &plan) {
+            match self.read_collection(read, &plan) {
                 merged::Merged::Served(served) => return served,
                 merged::Merged::Fallback(requests) => spent = requests,
             }
         }
-        let mut served = self.read_object(&store, read);
+        let mut served = self.read_object(read);
         served.upstream_requests += spent;
         served
     }
 
-    /// Join the in-flight fetch of `key`, or become its leader (`true`).
-    fn join_flight(&self, key: &str) -> (Arc<Flight>, bool) {
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        match flights.get(key) {
-            Some(flight) => (Arc::clone(flight), false),
-            None => {
-                let flight = Arc::new(Flight::default());
-                flights.insert(key.to_string(), Arc::clone(&flight));
-                (flight, true)
+    /// The phase-1 path: one object keyed by its exact URL.
+    fn read_object(&self, read: &BrokerRead<'_>) -> Served {
+        let key = read.key();
+        let flight = loop {
+            match self.flights.join(&key, || read.diagnostic_label()) {
+                Ok(flight) => break flight,
+                Err(joiner) => {
+                    let served = joiner.wait(self.flight_wait);
+                    if read.can_join(served.outcome) {
+                        return served.joined();
+                    }
+                }
             }
-        }
+        };
+        let landing = Landing::new(self, &flight);
+        let served = match self.store() {
+            Ok(store) => self.fetch(&store, &key, read, &flight),
+            Err(error) => Served::failed(error, 0, None),
+        };
+        landing.finish(served)
     }
 
-    /// The phase-1 path: one object keyed by its exact URL.
-    fn read_object(&self, store: &Store, read: &BrokerRead<'_>) -> Served {
-        let key = read.key();
-        if let Some(hit) = self.fresh_hit(store, &key, read.endpoint, read.fresh) {
+    /// The leader checks the store and budget before refreshing an object.
+    fn fetch(&self, store: &Store, key: &str, read: &BrokerRead<'_>, flight: &Flight) -> Served {
+        if let Err(error) = flight.stage(Stage::StoreGet) {
+            return Served::failed(error, 0, None);
+        }
+        if let Some(hit) = self.fresh_hit(store, key, read.endpoint, read.fresh) {
             return Served::cache(hit);
+        }
+        if let Err(error) = flight.stage(Stage::Budget) {
+            return Served::failed(error, 0, None);
         }
         if let Some(window) = self.deferral(read) {
             // Below the floor: the stored copy, marked stale, or the real
             // `gh`. Never a fetch, never an invented body.
-            return match store.get(&key).ok().flatten() {
+            if let Err(error) = flight.stage(Stage::StoreGet) {
+                return Served::failed(error, 0, None);
+            }
+            return match store.get(key).ok().flatten() {
                 Some((meta, body)) => Served::deferred(
                     Response {
                         status: meta.status,
@@ -539,28 +576,8 @@ impl GhBroker {
                 None => Served::failed(ReadError::Deferred, 0, None),
             };
         }
-        let (flight, leader) = self.join_flight(&key);
-        if !leader {
-            return match self.await_flight(&key, &flight) {
-                Ok(response) => Served::cache(response),
-                Err(error) => Served::failed(error, 0, None),
-            };
-        }
-        let landing = Landing {
-            broker: self,
-            key: &key,
-            flight: &flight,
-        };
-        let served = self.fetch(store, &key, read);
-        landing.finish(served.result.clone());
-        served
-    }
-
-    /// The leader's work: recheck the store, then one conditional request.
-    fn fetch(&self, store: &Store, key: &str, read: &BrokerRead<'_>) -> Served {
-        // Another leader may have landed between our miss and our flight.
-        if let Some(hit) = self.fresh_hit(store, key, read.endpoint, read.fresh) {
-            return Served::cache(hit);
+        if let Err(error) = flight.stage(Stage::StoreGet) {
+            return Served::failed(error, 0, None);
         }
         let cached = store.get(key).ok().flatten();
         let started = (self.clock)();
@@ -575,9 +592,14 @@ impl GhBroker {
                 .filter(|(m, _)| m.etag.is_none())
                 .and_then(|(m, _)| m.last_modified.as_deref()),
         };
-        let response = match self.fetch_upstream(read, &request) {
+        let response = match self.fetch_upstream(
+            read,
+            &request,
+            flight,
+            Stage::FetchUpstream { process: None },
+        ) {
             Ok(response) => response,
-            Err(error) => return Served::failed(ReadError::Failed(error), 1, None),
+            Err(error) => return Served::failed(error, 1, None),
         };
         let rate = response
             .header("x-ratelimit-remaining")
@@ -590,7 +612,10 @@ impl GhBroker {
             if let Some(etag) = response.header("etag") {
                 meta.etag = Some(etag.to_string());
             }
-            let _ = store.put(key, &meta, None);
+            if let Err(error) = flight.stage(Stage::StorePut) {
+                return Served::failed(error, 1, rate);
+            }
+            let _ = store.put_if(key, &meta, None, || flight.stage(Stage::StorePut).is_ok());
             let served = Response {
                 status: meta.status,
                 headers: meta.headers,
@@ -610,14 +635,19 @@ impl GhBroker {
                 last_modified: response.header("last-modified").map(str::to_string),
                 fetched_at_ms: started,
             };
-            let _ = store.put(key, &meta, Some(&response.body));
+            if let Err(error) = flight.stage(Stage::StorePut) {
+                return Served::failed(error, 1, rate);
+            }
+            let _ = store.put_if(key, &meta, Some(&response.body), || {
+                flight.stage(Stage::StorePut).is_ok()
+            });
         }
         Served::new(Ok(response), Outcome::Full, 1, rate)
     }
 
     /// The daemon's `/gh/read` handler body: JSON in, `(status, JSON)` out.
-    /// 200 carries a [`ReadReply`]; 409 means "run the real `gh`"; 400/502
-    /// are errors the shim also answers by running the real `gh`.
+    /// 200 carries a [`ReadReply`]. The shim falls back to the real `gh`
+    /// on errors, including 504 for a flight timeout.
     pub fn handle_http(&self, body: &[u8], self_exe: &Path, home: Option<&Path>) -> (u16, Vec<u8>) {
         let request: ReadRequest = match serde_json::from_slice(body) {
             Ok(request) => request,
@@ -669,6 +699,7 @@ impl GhBroker {
                 409,
                 error_json("deferred below the rate-limit floor; nothing stored"),
             ),
+            (Err(ReadError::TimedOut), _) => (504, error_json("gh broker flight timed out")),
             (Err(ReadError::Failed(error)), _) => (502, error_json(&error)),
         }
     }
@@ -770,30 +801,31 @@ fn error_json(message: &str) -> Vec<u8> {
 /// are released and the key is free for the next read.
 struct Landing<'a> {
     broker: &'a GhBroker,
-    key: &'a str,
-    flight: &'a Arc<Flight>,
+    flight: Option<&'a Arc<Flight>>,
 }
 
-impl Landing<'_> {
-    fn finish(self, result: Result<Response, ReadError>) {
-        self.flight.finish(result);
+impl<'a> Landing<'a> {
+    fn new(broker: &'a GhBroker, flight: &'a Arc<Flight>) -> Self {
+        Self {
+            broker,
+            flight: Some(flight),
+        }
+    }
+
+    fn finish(mut self, served: Served) -> Served {
+        self.broker
+            .flights
+            .complete(self.flight.take().unwrap(), served)
     }
 }
 
 impl Drop for Landing<'_> {
     fn drop(&mut self) {
-        self.flight
-            .finish(Err(ReadError::Failed("broker fetch aborted".into())));
-        let mut flights = self
-            .broker
-            .flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if flights
-            .get(self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, self.flight))
-        {
-            flights.remove(self.key);
+        if let Some(flight) = self.flight {
+            self.broker.flights.complete(
+                flight,
+                Served::failed(ReadError::Failed("broker fetch aborted".into()), 0, None),
+            );
         }
     }
 }

@@ -94,7 +94,10 @@ impl GhBroker {
         if let Err(message) = caller.validate(&endpoints, self_exe, home) {
             return (400, error_json(message));
         }
-        let reply = self.watch(&gh, &request);
+        let (reply, timed_out) = self.watch_inner(&gh, &request);
+        if timed_out {
+            return (504, error_json("gh broker flight timed out"));
+        }
         match serde_json::to_vec(&reply) {
             Ok(bytes) => (200, bytes),
             Err(error) => (502, error_json(&error.to_string())),
@@ -103,6 +106,10 @@ impl GhBroker {
 
     /// Read every endpoint until one changes or the wait runs out.
     pub fn watch(&self, gh: &Path, request: &WatchRequest) -> WatchReply {
+        self.watch_inner(gh, request).0
+    }
+
+    fn watch_inner(&self, gh: &Path, request: &WatchRequest) -> (WatchReply, bool) {
         let deadline = (self.clock)().saturating_add(request.wait_ms.min(MAX_WATCH_MS));
         let baseline = request.seen.len() < request.endpoints.len();
         let count = request.endpoints.len();
@@ -142,6 +149,16 @@ impl GhBroker {
                         retry_at[index] = backoff;
                         None
                     }
+                    Err(ReadError::TimedOut) => {
+                        return (
+                            WatchReply {
+                                digests,
+                                changed: Vec::new(),
+                                deferred_until_s,
+                            },
+                            true,
+                        );
+                    }
                 };
             }
             let changed: Vec<usize> = if baseline {
@@ -157,11 +174,14 @@ impl GhBroker {
             };
             let now = (self.clock)();
             if !changed.is_empty() || now >= deadline {
-                return WatchReply {
-                    digests,
-                    changed,
-                    deferred_until_s,
-                };
+                return (
+                    WatchReply {
+                        digests,
+                        changed,
+                        deferred_until_s,
+                    },
+                    false,
+                );
             }
             // Below the floor nothing refreshes before the window resets:
             // sleep through to it (or the deadline) instead of ticking.
@@ -174,11 +194,14 @@ impl GhBroker {
                 // Slept to the deadline: nothing changed in this call, and
                 // a last round of reads would only re-defer (or re-hit the
                 // cache) for no answer.
-                return WatchReply {
-                    digests,
-                    changed: Vec::new(),
-                    deferred_until_s,
-                };
+                return (
+                    WatchReply {
+                        digests,
+                        changed: Vec::new(),
+                        deferred_until_s,
+                    },
+                    false,
+                );
             }
         }
     }

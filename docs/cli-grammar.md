@@ -149,10 +149,11 @@ clud-tool-ledger = "ledger" , { OPTION } ;
 clud-tool-info = "info" , { OPTION } , [ REFERENCE ] ;
 clud-log = "log" , { OPTION } ;
 clud-optimize = "optimize" , { OPTION } , [ TARGET ] ;
-clud-daemon = "daemon" , { OPTION } , ( clud-daemon-api-info | clud-daemon-restart | clud-daemon-stop | clud-daemon-running-process | clud-daemon-orphan-status ) ;
+clud-daemon = "daemon" , { OPTION } , ( clud-daemon-api-info | clud-daemon-restart | clud-daemon-stop | clud-daemon-flights | clud-daemon-running-process | clud-daemon-orphan-status ) ;
 clud-daemon-api-info = "api-info" , { OPTION } ;
 clud-daemon-restart = "restart" , { OPTION } ;
 clud-daemon-stop = "stop" , { OPTION } ;
+clud-daemon-flights = "flights" , { OPTION } ;
 clud-daemon-running-process = ( "running-process" | "servicedef" ) , { OPTION } ;
 clud-daemon-orphan-status = "orphan-status" , { OPTION } ;
 clud-symbols = "symbols" , { OPTION } , [ clud-symbols-install | clud-symbols-verify ] ;
@@ -1861,7 +1862,7 @@ clud daemon [OPTIONS] <COMMAND>
 |---|---|---|---|
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
 
-Subcommands (required): `api-info`, `restart`, `stop`, `running-process`, `orphan-status`.
+Subcommands (required): `api-info`, `restart`, `stop`, `flights`, `running-process`, `orphan-status`.
 
 ### `clud daemon api-info`
 
@@ -1894,6 +1895,18 @@ Stop the daemon if it is running without starting a replacement
 
 ```text
 clud daemon stop [OPTIONS]
+```
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud daemon flights`
+
+List active GitHub broker flights with their ages, stages and joiner counts
+
+```text
+clud daemon flights [OPTIONS]
 ```
 
 | Flag | Value | Default | Description |

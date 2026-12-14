@@ -122,6 +122,16 @@ fn api_discovery_routes_require_bearer_and_return_json() {
     .expect("OpenAPI JSON");
     assert_eq!(schema["openapi"], "3.1.0");
     assert!(schema["paths"].get("/v1/health").is_some());
+
+    let flights_path = crate::gh_broker::FLIGHTS_PATH;
+    let unauthorized: serde_json::Value =
+        serde_json::from_str(&fetch_api_path(port, flights_path, None).unwrap()).unwrap();
+    assert_eq!(unauthorized["code"], "unauthorized");
+    let flights: Vec<crate::gh_broker::service::FlightInfo> = serde_json::from_str(
+        &fetch_api_path(port, flights_path, Some("Bearer test-api-token")).unwrap(),
+    )
+    .unwrap();
+    assert!(flights.is_empty());
 }
 
 #[test]

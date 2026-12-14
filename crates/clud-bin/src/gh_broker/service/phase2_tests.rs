@@ -10,6 +10,7 @@
 use super::merged::UNMERGEABLE_RETRY_MS;
 use super::*;
 use crate::gh_broker::collection::{format_ts, parse_ts, split_query};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]

@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use super::{BrokerRead, GhBroker, Landing, Outcome, ReadError, Served};
+use super::{BrokerRead, Flight, GhBroker, Landing, Outcome, ReadError, Served, Stage};
 use crate::gh_broker::collection::{self, CollectionState, Plan, StoredPage};
 use crate::gh_broker::scope;
 use crate::gh_broker::store::Store;
@@ -41,6 +41,7 @@ pub(super) enum Merged {
 struct Fetcher<'a, 'b> {
     broker: &'a GhBroker,
     read: &'a BrokerRead<'b>,
+    flight: &'a Flight,
     requests: u32,
     rate: Option<u64>,
 }
@@ -48,22 +49,26 @@ struct Fetcher<'a, 'b> {
 impl Fetcher<'_, '_> {
     /// One upstream GET. `Ok` for a 2xx or a `304`; any other status is
     /// the caller's error, which the shim answers with the real `gh`.
-    fn get(&mut self, endpoint: &str, etag: Option<&str>) -> Result<Response, ReadError> {
+    fn get(
+        &mut self,
+        endpoint: &str,
+        etag: Option<&str>,
+        stage: Stage,
+    ) -> Result<Response, ReadError> {
         self.requests += 1;
-        let response = self
-            .broker
-            .fetch_upstream(
-                self.read,
-                &UpstreamRequest {
-                    gh: self.read.gh,
-                    endpoint,
-                    hostname: self.read.hostname,
-                    env: self.read.env,
-                    if_none_match: etag,
-                    if_modified_since: None,
-                },
-            )
-            .map_err(ReadError::Failed)?;
+        let response = self.broker.fetch_upstream(
+            self.read,
+            &UpstreamRequest {
+                gh: self.read.gh,
+                endpoint,
+                hostname: self.read.hostname,
+                env: self.read.env,
+                if_none_match: etag,
+                if_modified_since: None,
+            },
+            self.flight,
+            stage,
+        )?;
         if let Some(rate) = response
             .header("x-ratelimit-remaining")
             .and_then(|v| v.parse().ok())
@@ -125,28 +130,88 @@ impl GhBroker {
             && (self.clock)().saturating_sub(state.fetched_at_ms) < super::ttl_ms(&plan.path)
     }
 
-    pub(super) fn read_collection(
+    pub(super) fn read_collection(&self, read: &BrokerRead<'_>, plan: &Plan) -> Merged {
+        let label = format!("{}/{}#pages", read.hostname.unwrap_or(""), plan.label());
+        let key = read.key_for(&label);
+        let flight = loop {
+            match self
+                .flights
+                .join(&key, || format!("{}#pages", read.diagnostic_label()))
+            {
+                Ok(flight) => break flight,
+                Err(joiner) => {
+                    let served = joiner.wait(self.flight_wait);
+                    if read.can_join(served.outcome) {
+                        return self.joined_collection(&key, plan, served);
+                    }
+                }
+            }
+        };
+        let landing = Landing::new(self, &flight);
+        let merged = match self.store() {
+            Ok(store) => self.lead_collection(&store, read, plan, &key, &flight),
+            Err(error) => Merged::Served(Served::failed(error, 0, None)),
+        };
+        let served = match &merged {
+            Merged::Served(served) => served.clone(),
+            Merged::Fallback(_) => Served::failed(ReadError::Failed(UNMERGEABLE.into()), 0, None),
+        };
+        let completed = landing.finish(served);
+        match merged {
+            Merged::Fallback(_) if !matches!(completed.result, Err(ReadError::TimedOut)) => merged,
+            _ => Merged::Served(completed),
+        }
+    }
+
+    fn joined_collection(&self, key: &str, plan: &Plan, mut served: Served) -> Merged {
+        // The leader may have answered another page size. Render ours from
+        // its stored pages if they cover this caller's width.
+        match &served.result {
+            Ok(_) => match self
+                .store()
+                .ok()
+                .and_then(|store| store.collection(key).ok().flatten())
+            {
+                Some(state) if !self.unmergeable(&state) && state.width >= plan.width() => {
+                    served.result = Ok(render(plan, &state));
+                    Merged::Served(served.joined())
+                }
+                _ => Merged::Fallback(0),
+            },
+            Err(ReadError::Failed(message)) if message == UNMERGEABLE => Merged::Fallback(0),
+            Err(_) => Merged::Served(served.joined()),
+        }
+    }
+
+    fn lead_collection(
         &self,
         store: &Store,
         read: &BrokerRead<'_>,
         plan: &Plan,
+        key: &str,
+        flight: &Flight,
     ) -> Merged {
-        let label = format!("{}/{}#pages", read.hostname.unwrap_or(""), plan.label());
-        let key = read.key_for(&label);
         let tags = scope::key_tags(&plan.path);
-        if let Some(state) = store.collection(&key).ok().flatten() {
-            if self.unmergeable(&state) {
+        if let Err(error) = flight.stage(Stage::StoreGet) {
+            return Merged::Served(Served::failed(error, 0, None));
+        }
+        let prior = store.collection(key).ok().flatten();
+        if let Some(state) = &prior {
+            if self.unmergeable(state) {
                 return Merged::Fallback(0);
             }
-            if !read.fresh && self.collection_fresh(store, &state, &tags, plan) {
-                return Merged::Served(Served::cache(render(plan, &state)));
+            if !read.fresh && self.collection_fresh(store, state, &tags, plan) {
+                return Merged::Served(Served::cache(render(plan, state)));
             }
+        }
+        if let Err(error) = flight.stage(Stage::Budget) {
+            return Merged::Served(Served::failed(error, 0, None));
         }
         if let Some(window) = self.deferral(read) {
             // Below the rate-limit floor: the stored pages, marked stale.
             // Without them the exact-URL path defers (or runs the real
             // `gh`) in turn.
-            return match store.collection(&key).ok().flatten() {
+            return match prior {
                 Some(state) if state.unmergeable_at_ms.is_none() && state.width >= plan.width() => {
                     Merged::Served(Served::deferred(
                         render(plan, &state),
@@ -157,32 +222,7 @@ impl GhBroker {
                 _ => Merged::Fallback(0),
             };
         }
-        let (flight, leader) = self.join_flight(&key);
-        if !leader {
-            // The leader may have answered another page size: render ours
-            // from the state it stored, if that state is wide enough.
-            return match self.await_flight(&key, &flight) {
-                Ok(_) => match store.collection(&key).ok().flatten() {
-                    Some(state) if !self.unmergeable(&state) && state.width >= plan.width() => {
-                        Merged::Served(Served::cache(render(plan, &state)))
-                    }
-                    _ => Merged::Fallback(0),
-                },
-                Err(ReadError::Failed(message)) if message == UNMERGEABLE => Merged::Fallback(0),
-                Err(error) => Merged::Served(Served::failed(error, 0, None)),
-            };
-        }
-        let landing = Landing {
-            broker: self,
-            key: &key,
-            flight: &flight,
-        };
-        let merged = self.refresh_collection(store, read, plan, &key, &tags);
-        landing.finish(match &merged {
-            Merged::Served(served) => served.result.clone(),
-            Merged::Fallback(_) => Err(ReadError::Failed(UNMERGEABLE.into())),
-        });
-        merged
+        self.refresh_collection(store, read, plan, key, flight, prior)
     }
 
     fn refresh_collection(
@@ -191,28 +231,20 @@ impl GhBroker {
         read: &BrokerRead<'_>,
         plan: &Plan,
         key: &str,
-        tags: &[String],
+        flight: &Flight,
+        prior: Option<CollectionState>,
     ) -> Merged {
-        let prior = store
-            .collection(key)
-            .ok()
-            .flatten()
-            .filter(|state| state.unmergeable_at_ms.is_none());
-        if let Some(state) = &prior {
-            // Another leader may have landed between our miss and our flight.
-            if !read.fresh && self.collection_fresh(store, state, tags, plan) {
-                return Merged::Served(Served::cache(render(plan, state)));
-            }
-        }
         // A caller wider than the stored pages starts over at its width;
         // otherwise the stored width is kept, so a narrower caller never
         // shrinks what a wider one needs.
-        let prior = prior.filter(|state| state.width >= plan.width());
+        let prior =
+            prior.filter(|state| state.unmergeable_at_ms.is_none() && state.width >= plan.width());
         let width = prior.as_ref().map_or(plan.width(), |state| state.width);
         let started = (self.clock)();
         let mut fetcher = Fetcher {
             broker: self,
             read,
+            flight,
             requests: 0,
             rate: None,
         };
@@ -227,7 +259,7 @@ impl GhBroker {
             // refresh revalidates them as usual.
             Ok(Passes::Misfit) => return Merged::Fallback(fetcher.requests),
             Ok(Passes::Unmergeable) => {
-                return self.give_up(store, key, started, fetcher.requests);
+                return self.give_up(store, key, started, &fetcher);
             }
             Err(error) => {
                 return Merged::Served(Served::failed(error, fetcher.requests, fetcher.rate));
@@ -240,8 +272,15 @@ impl GhBroker {
             unmergeable_at_ms: None,
         };
         let size = serde_json::to_vec(&state).map_or(usize::MAX, |bytes| bytes.len());
-        if size > MAX_STATE_BYTES || store.put_collection(key, &state).is_err() {
-            return self.give_up(store, key, started, fetcher.requests);
+        if let Err(error) = flight.stage(Stage::StorePut) {
+            return Merged::Served(Served::failed(error, fetcher.requests, fetcher.rate));
+        }
+        if size > MAX_STATE_BYTES
+            || store
+                .put_collection_if(key, &state, || flight.stage(Stage::StorePut).is_ok())
+                .is_err()
+        {
+            return self.give_up(store, key, started, &fetcher);
         }
         let mut served = Served::new(
             Ok(render(plan, &state)),
@@ -264,14 +303,19 @@ impl GhBroker {
 
     /// Mark the collection unmergeable for [`UNMERGEABLE_RETRY_MS`] and send
     /// the read down the exact-URL path.
-    fn give_up(&self, store: &Store, key: &str, started: u64, spent: u32) -> Merged {
+    fn give_up(&self, store: &Store, key: &str, started: u64, fetcher: &Fetcher<'_, '_>) -> Merged {
         let marker = CollectionState {
             unmergeable_at_ms: Some(started),
             fetched_at_ms: started,
             ..CollectionState::default()
         };
-        let _ = store.put_collection(key, &marker);
-        Merged::Fallback(spent)
+        if let Err(error) = fetcher.flight.stage(Stage::StorePut) {
+            return Merged::Served(Served::failed(error, fetcher.requests, fetcher.rate));
+        }
+        let _ = store.put_collection_if(key, &marker, || {
+            fetcher.flight.stage(Stage::StorePut).is_ok()
+        });
+        Merged::Fallback(fetcher.requests)
     }
 }
 
@@ -327,7 +371,16 @@ fn pass(
     for number in 1..=plan.max_pages() {
         let stored = prior.get(number - 1);
         let etag = stored.and_then(|page| page.etag.as_deref());
-        let response = fetcher.get(&plan.seed_url(number, width), etag)?;
+        let response = fetcher.get(
+            &plan.seed_url(number, width),
+            etag,
+            Stage::CollectionPage {
+                page: number,
+                max_pages: plan.max_pages(),
+                verifying: false,
+                process: None,
+            },
+        )?;
         let page = if response.status == 304 {
             // Only ever an answer to our own If-None-Match.
             stored.cloned().ok_or(ReadError::Passthrough(304))?
@@ -383,7 +436,16 @@ fn verify(
         let Some(etag) = page.etag.as_deref() else {
             return Ok(false);
         };
-        let response = fetcher.get(&plan.seed_url(index + 1, width), Some(etag))?;
+        let response = fetcher.get(
+            &plan.seed_url(index + 1, width),
+            Some(etag),
+            Stage::CollectionPage {
+                page: index + 1,
+                max_pages: pages.len() - 1,
+                verifying: true,
+                process: None,
+            },
+        )?;
         if response.status != 304 {
             return Ok(false);
         }
