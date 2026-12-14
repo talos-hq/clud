@@ -15,7 +15,9 @@ use crate::sync::{Deadline, DeadlineTcpStream};
 
 use super::super::activity::DaemonActivity;
 use super::super::api_session_lifecycle::ApiSessionLifecycle;
-use super::super::checkout_claims::{CheckoutClaimRegistry, CheckoutRequest};
+use super::super::checkout_claims::{
+    CheckoutClaimRegistry, CheckoutReply, CheckoutRequest, CLAIM_REGISTRY_BUSY,
+};
 use super::super::client_leases::ClientLeaseRegistry;
 use super::super::daemon_events;
 use super::super::gc_service::RegistryMsg;
@@ -127,19 +129,25 @@ pub(super) fn handle_checkout_connection(
     shutdown_requested: &AtomicBool,
 ) -> io::Result<()> {
     let connection_id = daemon_events::request_id();
-    let hold_presence = matches!(request, CheckoutRequest::Present { .. });
-    let reply = claims.respond(connection_id, request);
+    let (reply, presence) = claims.respond(connection_id, request).unwrap_or_else(|_| {
+        (
+            CheckoutReply::Refused {
+                reason: CLAIM_REGISTRY_BUSY.into(),
+                holder: None,
+            },
+            None,
+        )
+    });
     let stream = reader.get_mut();
     stream.set_write_deadline(Deadline::after(RESPONSE_WRITE_BUDGET));
     let mut result = serde_json::to_writer(&mut *stream, &reply)
         .map_err(io::Error::from)
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush());
-    if result.is_ok() && hold_presence {
-        result = wait_for_presence_disconnect(reader, shutdown_requested);
-    }
-    if hold_presence {
-        claims.disconnect(connection_id);
+    if result.is_ok() {
+        if let Some(_presence) = presence {
+            result = wait_for_presence_disconnect(reader, shutdown_requested);
+        }
     }
     result
 }

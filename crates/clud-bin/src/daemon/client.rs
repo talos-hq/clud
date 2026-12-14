@@ -15,7 +15,7 @@ use sysinfo::Signal;
 use crate::gc::InsertInput;
 use crate::sync::Deadline;
 
-mod tcp_rpc;
+pub(super) mod tcp_rpc;
 
 use super::io_helpers::read_json_file;
 use super::paths::{
