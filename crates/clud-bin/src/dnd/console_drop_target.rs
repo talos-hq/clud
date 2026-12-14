@@ -113,6 +113,8 @@ pub enum RegisterError {
     /// Spawning the refresh worker thread failed.
     #[error("failed to spawn drag-drop refresh worker thread")]
     WorkerSpawnFailed,
+    #[error("drag-drop refresh worker initialization timed out")]
+    WorkerStartTimedOut,
 }
 
 /// Tunables for the delay-then-refresh registration strategy.
@@ -308,13 +310,11 @@ impl Drop for ConsoleDropTargetGuard {
         if let Some(mut inner) = self.inner.take() {
             inner.shutdown.signal();
             if let Some(handle) = inner.worker.take() {
-                // Best-effort join — if the thread panicked we still
-                // want to clean up.
-                let _ = handle.join();
+                let deadline = crate::sync::Deadline::after(Duration::from_secs(2));
+                let _ = crate::sync::join(handle, deadline);
             }
-            // `keep_alive` is dropped here, after the worker has
-            // joined, so we don't free the registrar out from under a
-            // final refresh-loop call.
+            // The worker owns its own registrar reference, so it can
+            // finish revoking registration after a slow shutdown.
             drop(inner.keep_alive.take());
         }
     }

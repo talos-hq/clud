@@ -610,10 +610,13 @@ pub fn acquire_lock_at(path: &Path) -> Result<LockGuard, RegistryError> {
         .truncate(false)
         .open(path)
         .map_err(|e| RegistryError::Io(format!("open lock {:?}: {e}", path)))?;
-    // Blocks until acquired. The lock auto-releases on fd drop or
+    // The lock auto-releases on fd drop or
     // process death, so a crashed `clud` doesn't deadlock siblings.
-    FileExt::lock_exclusive(&file)
-        .map_err(|e| RegistryError::Io(format!("lock_exclusive: {e}")))?;
+    FileExt::lock_exclusive_until(
+        &file,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(3)),
+    )
+    .map_err(|e| RegistryError::Io(format!("lock_exclusive: {e}")))?;
     Ok(LockGuard { _file: file })
 }
 

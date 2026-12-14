@@ -207,7 +207,12 @@ fn compact_if_needed(path: &Path) {
     else {
         return;
     };
-    if crate::file_lock::FileExt::lock_exclusive(&lock).is_err() {
+    if crate::file_lock::FileExt::lock_exclusive_until(
+        &lock,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(1)),
+    )
+    .is_err()
+    {
         return;
     }
     // Re-read under the lock: the file may have grown since the check above.

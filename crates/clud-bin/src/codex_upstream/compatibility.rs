@@ -1,11 +1,13 @@
 //! The verified subscription wire identity and its refresh budget.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::server_settings::{self, CodexCompatibility};
+use crate::sync::{Deadline, Mutex};
 
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const VERSION_LOCK_BUDGET: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
 pub(super) enum Lookup {
@@ -14,6 +16,7 @@ pub(super) enum Lookup {
 }
 
 struct Compatibility {
+    initial_version: String,
     version: Mutex<String>,
     last_refresh: Mutex<Option<Instant>>,
 }
@@ -21,6 +24,7 @@ struct Compatibility {
 impl Compatibility {
     fn new(version: String) -> Self {
         Self {
+            initial_version: version.clone(),
             version: Mutex::new(version),
             last_refresh: Mutex::new(None),
         }
@@ -28,22 +32,34 @@ impl Compatibility {
 
     fn resolve(&self, lookup: Lookup, fetch: impl FnOnce() -> Option<String>) -> String {
         if matches!(lookup, Lookup::Refresh) {
-            // Recovery requests share one refresh. Ordinary lookups can still
-            // use the current value while the bounded network request runs.
-            let mut last_refresh = lock(&self.last_refresh);
-            if last_refresh.is_none_or(|at| at.elapsed() >= REFRESH_COOLDOWN) {
-                *last_refresh = Some(Instant::now());
-                if let Some(version) = fetch() {
-                    *lock(&self.version) = version;
-                }
+            self.refresh_if_due(fetch);
+        }
+        self.version
+            .lock_for(Deadline::after(VERSION_LOCK_BUDGET), VERSION_LOCK_BUDGET)
+            .map_or_else(|_| self.initial_version.clone(), |version| version.clone())
+    }
+
+    fn refresh_if_due(&self, fetch: impl FnOnce() -> Option<String>) {
+        // Keep recovery requests coalesced while ordinary lookups can continue
+        // reading the last verified version during the bounded request.
+        let budget = server_settings::REFRESH_SECTION_TIMEOUT + VERSION_LOCK_BUDGET;
+        let Ok(mut last_refresh) = self.last_refresh.lock_for(Deadline::after(budget), budget)
+        else {
+            return;
+        };
+        if last_refresh.is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN) {
+            return;
+        }
+        *last_refresh = Some(Instant::now());
+        if let Some(version) = fetch() {
+            if let Ok(mut current) = self
+                .version
+                .lock_for(Deadline::after(VERSION_LOCK_BUDGET), VERSION_LOCK_BUDGET)
+            {
+                *current = version;
             }
         }
-        lock(&self.version).clone()
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
 pub(super) fn subscription_client_version(lookup: Lookup) -> String {

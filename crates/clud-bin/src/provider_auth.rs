@@ -52,6 +52,8 @@ pub fn vault_target(service: &str, account: &str) -> String {
 pub enum SecretStoreError {
     #[error("the native credential vault is unavailable")]
     Unavailable,
+    #[error("the native credential vault did not respond before the deadline")]
+    TimedOut,
     #[error("API key is malformed; re-enter a key without whitespace")]
     Malformed,
     /// The fallback credential file is readable by other users (#1891).

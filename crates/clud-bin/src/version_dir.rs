@@ -25,7 +25,9 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+
+use crate::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
@@ -195,11 +197,17 @@ fn hold_lease(dir: &Path) -> io::Result<()> {
     static HELD: OnceLock<Mutex<HashMap<PathBuf, File>>> = OnceLock::new();
     let mut held = HELD
         .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+        .lock_for(
+            crate::sync::Deadline::after(std::time::Duration::from_secs(3)),
+            std::time::Duration::from_secs(3),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     if !held.contains_key(dir) {
         let file = open_lock_file(&dir.join(LEASE_FILE))?;
-        FileExt::lock_shared(&file)?;
+        FileExt::lock_shared_until(
+            &file,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(2)),
+        )?;
         held.insert(dir.to_path_buf(), file);
     }
     Ok(())
@@ -212,7 +220,10 @@ pub fn place(home: &Path, source: &Path) -> io::Result<VersionDir> {
     let root = root_of(home);
     fs::create_dir_all(&root)?;
     let lock = open_lock_file(&root.join(LOCK_FILE))?;
-    FileExt::lock_exclusive(&lock)?;
+    FileExt::lock_exclusive_until(
+        &lock,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(15)),
+    )?;
     let dir = locate(home, source)?;
     fs::create_dir_all(dir.image().parent().unwrap_or(&dir.root))?;
     // Never a symlink: the image must survive the install being replaced.

@@ -1,3 +1,5 @@
+use std::sync::Mutex;
+
 use super::*;
 
 /// A native vault that is never usable: a headless host with no unlocked
