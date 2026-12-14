@@ -16,8 +16,8 @@
 //! without letting a full uplink fail the call, and reads whatever has
 //! arrived whether or not writes are stuck. `WouldBlock` from `flush` means
 //! records are still queued; from `read`, that nothing has arrived.
+use crate::sync::{Deadline, DeadlineTcpStream};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 use ureq::rustls::pki_types::ServerName;
@@ -105,62 +105,14 @@ impl<S: Read + Write> Write for TlsStream<S> {
     }
 }
 
-/// Bound the whole handshake, including a peer that sends one byte at a time.
-pub(super) struct HandshakeTcp {
-    tcp: TcpStream,
-    deadline: Option<Instant>,
-}
-
-impl HandshakeTcp {
-    pub(super) fn new(tcp: TcpStream, deadline: Instant) -> Self {
-        Self {
-            tcp,
-            deadline: Some(deadline),
-        }
-    }
-
-    fn remaining(&self) -> io::Result<Option<std::time::Duration>> {
-        self.deadline
-            .map(|deadline| {
-                deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|remaining| !remaining.is_zero())
-                    .ok_or_else(|| io::ErrorKind::TimedOut.into())
-            })
-            .transpose()
-    }
-}
-
-impl Read for HandshakeTcp {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(remaining) = self.remaining()? {
-            self.tcp.set_read_timeout(Some(remaining))?;
-        }
-        self.tcp.read(buf)
-    }
-}
-
-impl Write for HandshakeTcp {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(remaining) = self.remaining()? {
-            self.tcp.set_write_timeout(Some(remaining))?;
-        }
-        self.tcp.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.tcp.flush()
-    }
-}
-
 /// The session socket's byte stream: TLS for `wss://`, plain for loopback `ws://`.
 pub(super) enum Stream {
-    Plain(HandshakeTcp),
-    Tls(Box<TlsStream<HandshakeTcp>>),
+    Plain(DeadlineTcpStream),
+    Tls(Box<TlsStream<DeadlineTcpStream>>),
 }
 
 impl Stream {
-    fn handshake_tcp(&mut self) -> &mut HandshakeTcp {
+    fn handshake_tcp(&mut self) -> &mut DeadlineTcpStream {
         match self {
             Self::Plain(tcp) => tcp,
             Self::Tls(tls) => &mut tls.sock,
@@ -168,15 +120,14 @@ impl Stream {
     }
 
     pub(super) fn set_deadline(&mut self, deadline: Instant) {
-        self.handshake_tcp().deadline = Some(deadline);
+        let tcp = self.handshake_tcp();
+        let budget = Deadline::at(deadline);
+        tcp.set_read_deadline(budget);
+        tcp.set_write_deadline(budget);
     }
 
     pub(super) fn finish_handshake(&mut self) -> io::Result<()> {
-        let stream = self.handshake_tcp();
-        stream.tcp.set_nonblocking(true)?;
-        stream.deadline = None;
-        let _ = stream.tcp.set_nodelay(true);
-        Ok(())
+        self.handshake_tcp().make_nonblocking()
     }
 }
 

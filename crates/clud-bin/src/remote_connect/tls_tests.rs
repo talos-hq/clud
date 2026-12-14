@@ -1,6 +1,7 @@
 //! `TlsStream` on a congested uplink, against a real rustls server.
 use super::*;
 use std::net::TcpListener;
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use ureq::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
