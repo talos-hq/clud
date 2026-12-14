@@ -84,7 +84,14 @@ pub(super) fn cleanup(state_path: &Path) {
         .write(true)
         .open(lock_path(state_path));
     if let Ok(lock) = &lock {
-        let _ = lock.lock_exclusive();
+        if lock
+            .lock_exclusive_until(crate::sync::Deadline::after(
+                std::time::Duration::from_secs(1),
+            ))
+            .is_err()
+        {
+            return;
+        }
     }
     let _ = fs::remove_file(snapshot_path(state_path));
     let _ = fs::remove_file(cursor_path(state_path));

@@ -198,7 +198,9 @@ pub fn update<R>(
         .truncate(false)
         .write(true)
         .open(path.with_extension("lock"))?;
-    lock.lock_exclusive()?;
+    lock.lock_exclusive_until(crate::sync::Deadline::after(
+        std::time::Duration::from_secs(3),
+    ))?;
     let mut index = read(state_dir, canonical_cwd);
     let result = change(&mut index);
     index.version = INDEX_VERSION;

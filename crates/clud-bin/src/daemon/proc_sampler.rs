@@ -442,9 +442,13 @@ impl ProcSampler {
         // older than our own interval means we refresh only when the sweep has
         // not already done it for us, and vice versa — one host pass per
         // whichever cadence is tighter, instead of one each.
-        self.originator_cache = self
+        let Ok(scan) = self
             .env_scans
             .get("CLUD", Duration::from_millis(ORIGINATOR_SCAN_INTERVAL_MS))
+        else {
+            return;
+        };
+        self.originator_cache = scan
             .tagged
             .iter()
             .cloned()

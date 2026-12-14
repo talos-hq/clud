@@ -4,7 +4,10 @@ use kernal_api::hash::Sha256Hasher as Sha256;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex};
 
 static SPILLS: OnceLock<Mutex<HashMap<[u8; 32], PathBuf>>> = OnceLock::new();
 
@@ -26,11 +29,14 @@ pub(crate) fn cap(text: &str, limit: usize) -> io::Result<String> {
         return Ok(text.to_owned());
     }
     // Stable pointers keep replayed history byte-identical across turns.
+    let key: [u8; 32] = *Sha256::digest(text.as_bytes()).as_bytes();
     let mut spills = SPILLS
         .get_or_init(Mutex::default)
-        .lock()
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let key: [u8; 32] = *Sha256::digest(text.as_bytes()).as_bytes();
+        .lock_for(
+            Deadline::after(Duration::from_secs(2)),
+            Duration::from_secs(2),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     if let Some(path) = spills.get(&key) {
         if std::fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes()) {
             return Ok(render(text, limit, path));

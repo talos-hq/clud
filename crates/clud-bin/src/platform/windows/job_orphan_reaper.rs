@@ -5,13 +5,16 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::sync::{self, Deadline, JoinError, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -118,8 +121,17 @@ impl Telemetry {
     }
 }
 
+const TRACKER_STATE_WAIT: Duration = Duration::from_millis(200);
+const TRACKER_STATE_HOLD: Duration = Duration::from_millis(500);
+const BACKOFF_WAIT: Duration = Duration::from_millis(50);
+const BACKOFF_HOLD: Duration = Duration::from_millis(50);
+const FACTS_WAIT: Duration = Duration::from_secs(1);
+const FACTS_HOLD: Duration = Duration::from_secs(3);
+
 fn with_telemetry(telemetry: &Mutex<Telemetry>, f: impl FnOnce(&mut Telemetry)) {
-    if let Ok(mut telemetry) = telemetry.lock() {
+    if let Ok(mut telemetry) =
+        telemetry.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+    {
         f(&mut telemetry);
     }
 }
@@ -230,8 +242,8 @@ impl ListenerWait {
 }
 
 pub struct ForegroundJobTracker {
-    job: HANDLE,
-    port: HANDLE,
+    job: Arc<OwnedHandle>,
+    port: Arc<OwnedHandle>,
     stop: Arc<AtomicBool>,
     backends: Arc<Mutex<Vec<RegisteredBackend>>>,
     processes: Arc<Mutex<TrackerProcesses>>,
@@ -250,7 +262,9 @@ impl ForegroundJobTracker {
     fn install_with_options(wait: ListenerWait, assign_current_process: bool) -> Option<Self> {
         unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let job_owner = Arc::new(OwnedHandle::from_raw_handle(job.0));
             let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1).ok()?;
+            let port_owner = Arc::new(OwnedHandle::from_raw_handle(port.0));
             let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
                 CompletionKey: job.0,
                 CompletionPort: port,
@@ -265,8 +279,6 @@ impl ForegroundJobTracker {
                 || (assign_current_process
                     && AssignProcessToJobObject(job, GetCurrentProcess()).is_err())
             {
-                let _ = CloseHandle(port);
-                let _ = CloseHandle(job);
                 return None;
             }
             let stop = Arc::new(AtomicBool::new(false));
@@ -284,13 +296,6 @@ impl ForegroundJobTracker {
                 ..Telemetry::default()
             }));
             let scan_backoff = Arc::new(Mutex::new(ScanBackoff::new()));
-            // windows::Win32::Foundation::HANDLE intentionally does not
-            // implement Send because it wraps a raw pointer. The kernel
-            // handle value itself is process-wide and remains owned by
-            // ForegroundJobTracker, so pass only its integer value across
-            // the thread boundary and reconstruct the typed wrapper there.
-            let port_value = port.0 as usize;
-            let job_value = job.0 as usize;
             // Named so live diagnosis can attribute its CPU without a
             // debugger: #706 was diagnosed off a native stack precisely
             // because this thread showed up unnamed in per-thread
@@ -304,11 +309,13 @@ impl ForegroundJobTracker {
                     let collector = Arc::clone(&collector);
                     let telemetry = Arc::clone(&telemetry);
                     let scan_backoff = Arc::clone(&scan_backoff);
+                    let listener_job = Arc::clone(&job_owner);
+                    let listener_port = Arc::clone(&port_owner);
                     move || {
                         listen(
                             ListenerHandles {
-                                port: HANDLE(port_value as *mut c_void),
-                                job_value,
+                                port: HANDLE(listener_port.as_raw_handle()),
+                                job_value: listener_job.as_raw_handle() as usize,
                                 wait,
                             },
                             stop,
@@ -317,13 +324,14 @@ impl ForegroundJobTracker {
                             collector,
                             telemetry,
                             scan_backoff,
-                        )
+                        );
+                        drop((listener_port, listener_job));
                     }
                 })
-                .expect("spawn clud-reap-listener");
+                .ok()?;
             Some(Self {
-                job,
-                port,
+                job: job_owner,
+                port: port_owner,
                 stop,
                 backends,
                 processes,
@@ -341,7 +349,10 @@ impl ForegroundJobTracker {
     /// being promoted to tool roots.
     pub fn register_backend(&self, pid: u32, executable_name: &str) {
         let start_time = crate::process_identity::start_time_of(pid);
-        if let Ok(mut backends) = self.backends.lock() {
+        if let Ok(mut backends) = self
+            .backends
+            .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+        {
             backends.retain(|backend| backend.pid != pid);
             backends.push(RegisteredBackend::new(pid, executable_name, start_time));
         }
@@ -352,7 +363,10 @@ impl ForegroundJobTracker {
         // listener ordering cannot make cleanup disappear.
         if let Some(mut process) = snapshot_pid(&self.telemetry, pid) {
             process.start_time = start_time;
-            if let Ok(mut processes) = self.processes.lock() {
+            if let Ok(mut processes) = self
+                .processes
+                .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+            {
                 processes.known.entry(pid).or_insert(process);
                 if start_time != crate::process_identity::UNKNOWN_START_TIME {
                     processes.unresolved_new_pids.remove(&pid);
@@ -364,7 +378,7 @@ impl ForegroundJobTracker {
             &self.backends,
             &self.collector,
             &self.telemetry,
-            self.job.0 as usize,
+            self.job.as_raw_handle() as usize,
             false,
         );
     }
@@ -387,7 +401,10 @@ impl ForegroundJobTracker {
     ///
     /// Returns the number of triggers re-planned.
     pub fn sweep_abandoned_at_exit(&self) -> usize {
-        let abandoned = match self.processes.lock() {
+        let abandoned = match self
+            .processes
+            .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+        {
             Ok(mut processes) => processes.take_abandoned(),
             Err(_) => return 0,
         };
@@ -395,14 +412,19 @@ impl ForegroundJobTracker {
             return 0;
         }
 
-        let registered = self
+        let Ok(registered) = self
             .backends
-            .lock()
+            .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
             .map(|backends| backends.clone())
-            .unwrap_or_default();
+        else {
+            return 0;
+        };
         let live = snapshot(&self.telemetry);
 
-        let Ok(mut tracker) = self.processes.lock() else {
+        let Ok(mut tracker) = self
+            .processes
+            .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+        else {
             return 0;
         };
         // Refresh liveness from the fresh table without disturbing the
@@ -431,10 +453,13 @@ impl ForegroundJobTracker {
         let (known, _ledger) = tracker.split();
         let graph = crate::job_orphan_reaper::ProcessGraph::build(known.values(), &registered);
         let facts = {
-            let Ok(mut collector) = self.collector.lock() else {
+            let Ok(mut collector) = self
+                .collector
+                .lock_for(Deadline::after(FACTS_WAIT), FACTS_HOLD)
+            else {
                 return 0;
             };
-            collect_facts(self.job.0 as usize, &graph, &mut collector)
+            collect_facts(self.job.as_raw_handle() as usize, &graph, &mut collector)
         };
         let spares = crate::job_orphan_reaper::build_spare_list(&facts, graph.spare_candidates());
 
@@ -468,7 +493,10 @@ impl ForegroundJobTracker {
     /// row of zeroes. `measure` adds the Phase 0 series, which is what
     /// `--verbose` asks for.
     pub fn finish_and_report(&self, measure: bool) -> Vec<String> {
-        let Ok(mut telemetry) = self.telemetry.lock() else {
+        let Ok(mut telemetry) = self
+            .telemetry
+            .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+        else {
             return Vec::new();
         };
         telemetry.roll_epoch();
@@ -556,7 +584,7 @@ fn explicitly_reap_job_members(
     // ---- resolve image names: known map first, targeted read as fallback ----
     let mut pids_to_resolve: Vec<u32> = Vec::new();
     let mut image_names: HashMap<u32, String> = HashMap::new();
-    if let Ok(guard) = processes.lock() {
+    if let Ok(guard) = processes.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD) {
         for &pid in &members {
             if let Some(meta) = guard.known.get(&pid) {
                 image_names.insert(pid, meta.image_name.clone());
@@ -608,10 +636,12 @@ fn explicitly_reap_job_members(
             .iter()
             .map(|&pid| (pid, crate::process_identity::start_time_of(pid)))
             .collect();
-        let declared_daemons = collector
-            .lock()
+        let Ok(declared_daemons) = collector
+            .lock_for(Deadline::after(FACTS_WAIT), FACTS_HOLD)
             .map(|mut collector| collector.daemon_marker.declared_daemons_among(&identities))
-            .unwrap_or_default();
+        else {
+            return;
+        };
         let facts =
             crate::reaper_facts::collect_host_facts(&remaining, &declared_daemons, spare_images);
         for &pid in &remaining {
@@ -670,18 +700,23 @@ impl Drop for ForegroundJobTracker {
         // reconciliation pass. Under Windows CI process churn that pass
         // can outlive the caller's entire command timeout (#594).
         unsafe {
-            let _ = PostQueuedCompletionStatus(self.port, 0, 0, None);
+            let _ = PostQueuedCompletionStatus(HANDLE(self.port.as_raw_handle()), 0, 0, None);
         }
         if let Some(listener) = self.listener.take() {
-            let _ = listener.join();
+            let deadline = Deadline::after(Duration::from_secs(2));
+            if matches!(sync::join(listener, deadline), Err(JoinError::TimedOut(_))) {
+                // The listener owns both handles while it finishes its current pass.
+                return;
+            }
         }
         // #894: enumerate, spare, and reap job members before closing the
         // tracking job. Persistent members must keep their spare facts.
-        explicitly_reap_job_members(self.job, &self.processes, &self.collector, &self.telemetry);
-        unsafe {
-            let _ = CloseHandle(self.port);
-            let _ = CloseHandle(self.job);
-        }
+        explicitly_reap_job_members(
+            HANDLE(self.job.as_raw_handle()),
+            &self.processes,
+            &self.collector,
+            &self.telemetry,
+        );
     }
 }
 
@@ -841,7 +876,9 @@ fn apply_batch(
         match message {
             NEW_PROCESS => {
                 let observed = table.observe(pid);
-                if let Ok(mut processes) = processes.lock() {
+                if let Ok(mut processes) =
+                    processes.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+                {
                     let TrackerProcesses {
                         known,
                         unresolved_new_pids,
@@ -858,13 +895,15 @@ fn apply_batch(
             }
             EXIT_PROCESS => {
                 let needs_final_observation = processes
-                    .lock()
+                    .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
                     .map(|processes| processes.unresolved_new_pids.contains(&pid))
                     .unwrap_or(false);
                 let final_observation = needs_final_observation
                     .then(|| table.observe(pid))
                     .flatten();
-                let metadata_failed = if let Ok(mut processes) = processes.lock() {
+                let metadata_failed = if let Ok(mut processes) =
+                    processes.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+                {
                     let TrackerProcesses {
                         known,
                         unresolved_new_pids,
@@ -886,7 +925,7 @@ fn apply_batch(
                 // Only shell images become reap triggers, so only they
                 // enter the `shell_exits_observed` denominator.
                 let entered_backlog = processes
-                    .lock()
+                    .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
                     .map(|processes| {
                         crate::job_orphan_reaper::pending_exit_pids(
                             &processes.known,
@@ -904,7 +943,9 @@ fn apply_batch(
                 // This is the *only* clear point, and it never fires while
                 // the backend lives — which is why the incremental purge
                 // sweep exists (#673 Phase 2a).
-                if let Ok(mut processes) = processes.lock() {
+                if let Ok(mut processes) =
+                    processes.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+                {
                     *processes = TrackerProcesses::default();
                 }
                 // Accounting is per-epoch; fold it into the session totals
@@ -968,7 +1009,7 @@ impl<'a> BatchTable<'a> {
         if self.table.is_none() {
             let deferred = self
                 .scan_backoff
-                .lock()
+                .lock_for(Deadline::after(BACKOFF_WAIT), BACKOFF_HOLD)
                 .map(|mut gate| gate.acquire(self.work_items))
                 .unwrap_or(true);
             if deferred {
@@ -989,9 +1030,9 @@ fn retry_unresolved_new_processes(
     scan_backoff: &Mutex<ScanBackoff>,
 ) -> bool {
     let unresolved_empty = processes
-        .lock()
+        .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
         .map(|p| p.unresolved_new_pids.is_empty())
-        .unwrap_or(true);
+        .unwrap_or(false);
     if unresolved_empty {
         return true;
     }
@@ -1003,18 +1044,18 @@ fn retry_unresolved_new_processes(
     // `metadata_complete` is safe: a `false` only delays provisional-empty
     // finalization; it never authorizes a kill.
     let claim = scan_backoff
-        .lock()
+        .lock_for(Deadline::after(BACKOFF_WAIT), BACKOFF_HOLD)
         .map(|mut gate| gate.claim_retry_scan())
-        .unwrap_or(true);
+        .unwrap_or(false);
     if !claim {
         return processes
-            .lock()
+            .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
             .map(|p| p.metadata_complete())
-            .unwrap_or(true);
+            .unwrap_or(false);
     }
 
     let unresolved = processes
-        .lock()
+        .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
         .map(|processes| {
             processes
                 .unresolved_new_pids
@@ -1030,7 +1071,7 @@ fn retry_unresolved_new_processes(
     }
 
     let deferred = scan_backoff
-        .lock()
+        .lock_for(Deadline::after(BACKOFF_WAIT), BACKOFF_HOLD)
         .map(|mut gate| gate.acquire(unresolved.len()))
         .unwrap_or(true);
     if deferred {
@@ -1049,7 +1090,9 @@ fn retry_unresolved_new_processes(
         })
         .collect::<Vec<_>>();
 
-    let Ok(mut processes) = processes.lock() else {
+    let Ok(mut processes) =
+        processes.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+    else {
         return false;
     };
     for (pid, observed) in observations {
@@ -1101,12 +1144,16 @@ fn reconcile_pending(
     job_value: usize,
     finalize_provisional_empty: bool,
 ) {
-    let registered = backends
-        .lock()
+    let Ok(registered) = backends
+        .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
         .map(|backends| backends.clone())
-        .unwrap_or_default();
+    else {
+        return;
+    };
 
-    let Ok(mut tracker) = processes.lock() else {
+    let Ok(mut tracker) =
+        processes.lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+    else {
         return;
     };
     let now = now_ms();
@@ -1143,7 +1190,7 @@ fn reconcile_pending(
 
     let graph = crate::job_orphan_reaper::ProcessGraph::build(known.values(), &registered);
     let facts = {
-        let Ok(mut collector) = collector.lock() else {
+        let Ok(mut collector) = collector.lock_for(Deadline::after(FACTS_WAIT), FACTS_HOLD) else {
             return;
         };
         let facts = collect_facts(job_value, &graph, &mut collector);
@@ -1636,8 +1683,8 @@ fn snapshot(telemetry: &Mutex<Telemetry>) -> HashMap<u32, ProcessMeta> {
 /// Asserting equivalence against `snapshot` pins exactly that.
 #[cfg(test)]
 mod snapshot_pid_tests {
-    use super::{snapshot, snapshot_pid, Telemetry};
-    use std::sync::Mutex;
+    use super::{snapshot, snapshot_pid, Telemetry, TRACKER_STATE_HOLD, TRACKER_STATE_WAIT};
+    use crate::sync::{Deadline, Mutex};
 
     #[test]
     fn targeted_read_matches_the_full_table_for_self() {
@@ -1670,7 +1717,11 @@ mod snapshot_pid_tests {
         let telemetry = Mutex::new(Telemetry::default());
         let _ = snapshot_pid(&telemetry, std::process::id());
         assert_eq!(
-            telemetry.lock().expect("telemetry").epoch.host_scans,
+            telemetry
+                .lock_for(Deadline::after(TRACKER_STATE_WAIT), TRACKER_STATE_HOLD)
+                .expect("telemetry")
+                .epoch
+                .host_scans,
             1,
             "the walk still happens, so it must still be counted"
         );

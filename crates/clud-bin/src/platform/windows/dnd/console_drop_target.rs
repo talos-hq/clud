@@ -11,9 +11,9 @@ use crate::dnd::console_drop_target::{
     RegisterError, DROPEFFECT_COPY_BITS,
 };
 use crate::dnd::drop_host::{resolve_drop_host, DropHost, ProcessEntry};
+use crate::sync::{self, Deadline, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::core::ComObject;
@@ -98,7 +98,10 @@ impl ConsoleDropTarget {
         let Some(buf) = (unsafe { copy_cf_hdrop_bytes(data) }) else {
             return false;
         };
-        let Ok(guard) = self.injector.lock() else {
+        let Ok(guard) = self.injector.lock_for(
+            Deadline::after(std::time::Duration::from_millis(50)),
+            std::time::Duration::from_millis(100),
+        ) else {
             return false;
         };
         // A panic must not unwind across the COM boundary. The
@@ -421,13 +424,20 @@ pub(super) fn register(
     //    success, OLE-init failure, or the channel was dropped
     //    (worker panicked before sending). On failure, join the
     //    worker and surface the error.
-    let init_result = init_rx
-        .recv()
-        .map_err(|_| RegisterError::WorkerSpawnFailed)?;
-
+    let init_deadline = Deadline::after(std::time::Duration::from_secs(5));
+    let init_result = match sync::recv(&init_rx, init_deadline) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(RegisterError::WorkerStartTimedOut),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RegisterError::WorkerSpawnFailed)
+        }
+    };
     if let Err(err) = init_result {
         shutdown.signal();
-        let _ = worker.join();
+        let _ = sync::join(
+            worker,
+            Deadline::after(std::time::Duration::from_millis(250)),
+        );
         return Err(err);
     }
 

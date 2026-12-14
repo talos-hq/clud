@@ -14,9 +14,12 @@
 //! A working vault always wins, so desktop users see no change.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::provider_auth::{CredentialBackend, SecretStore, SecretStoreError};
+use crate::sync::{Deadline, Mutex};
+
+const BACKEND_STATE_BUDGET: Duration = Duration::from_millis(25);
 
 /// `~/.clud/credentials`, or `None` when no home directory resolves.
 pub fn default_credentials_dir() -> Option<PathBuf> {
@@ -64,7 +67,10 @@ impl<V: SecretStore> FallbackSecretStore<V> {
     }
 
     fn record(&self, backend: CredentialBackend) {
-        if let Ok(mut last) = self.last.lock() {
+        if let Ok(mut last) = self
+            .last
+            .lock_for(Deadline::after(BACKEND_STATE_BUDGET), BACKEND_STATE_BUDGET)
+        {
             *last = backend;
         }
     }
@@ -138,7 +144,7 @@ impl<V: SecretStore> SecretStore for FallbackSecretStore<V> {
 
     fn backend(&self) -> CredentialBackend {
         self.last
-            .lock()
+            .lock_for(Deadline::after(BACKEND_STATE_BUDGET), BACKEND_STATE_BUDGET)
             .map_or(CredentialBackend::NativeVault, |last| *last)
     }
 }

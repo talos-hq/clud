@@ -229,13 +229,14 @@ fn install_rm_with(
     proceed: &dyn Fn(&Path) -> bool,
 ) -> std::io::Result<Option<PathBuf>> {
     use crate::file_lock::FileExt;
+    use crate::sync::Mutex;
     use std::fs::OpenOptions;
-    use std::sync::Mutex;
 
     static LOCAL_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    let deadline = crate::sync::Deadline::after(std::time::Duration::from_secs(10));
     let _local_guard = LOCAL_INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+        .lock_for(deadline, std::time::Duration::from_secs(15))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?;
     let state = home.join(".clud/state");
     std::fs::create_dir_all(&state)?;
     let lock = OpenOptions::new()
@@ -244,7 +245,7 @@ fn install_rm_with(
         .write(true)
         .truncate(false)
         .open(state.join(".rm-shim.lock"))?;
-    FileExt::lock_exclusive(&lock)?;
+    FileExt::lock_exclusive_until(&lock, deadline)?;
     if std::fs::metadata(source)?.len() == 0 {
         return Err(std::io::Error::other("packaged shim is empty"));
     }

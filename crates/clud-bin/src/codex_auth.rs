@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::sync::{Deadline, DeadlineTcpStream};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -103,8 +105,10 @@ fn acquire_lock(home: &Path) -> Result<File, String> {
         .truncate(false)
         .open(path)
         .map_err(|error| format!("could not open clud credential lock: {error}"))?;
-    lock.lock_exclusive()
-        .map_err(|error| format!("could not lock clud credentials: {error}"))?;
+    lock.lock_exclusive_until(crate::sync::Deadline::after(
+        std::time::Duration::from_secs(5),
+    ))
+    .map_err(|error| format!("could not lock clud credentials: {error}"))?;
     Ok(lock)
 }
 
@@ -531,7 +535,13 @@ fn wait_for_callback_with(
             return Err("OAuth sign-in cancelled".to_string());
         }
         match listener.accept() {
-            Ok((mut stream, _)) => {
+            Ok((stream, _)) => {
+                let read_deadline =
+                    Deadline::at(deadline.min(Instant::now() + Duration::from_secs(2)));
+                let write_deadline =
+                    Deadline::at(deadline.min(Instant::now() + Duration::from_secs(3)));
+                let mut stream =
+                    DeadlineTcpStream::from_stream(stream, read_deadline, write_deadline);
                 let mut request = [0_u8; 8192];
                 let read = stream
                     .read(&mut request)

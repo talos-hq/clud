@@ -1845,8 +1845,11 @@ fn acquire_lock(path: &Path) -> io::Result<LockGuard> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    FileExt::lock_exclusive(&file)
-        .map_err(|error| io::Error::other(format!("lock {}: {error}", path.display())))?;
+    FileExt::lock_exclusive_until(
+        &file,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .map_err(|error| io::Error::new(error.kind(), format!("lock {}: {error}", path.display())))?;
     Ok(LockGuard { _file: file })
 }
 

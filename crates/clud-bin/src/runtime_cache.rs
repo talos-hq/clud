@@ -290,7 +290,9 @@ pub fn prepare_cached_clud_in(source: &Path, dir: &Path, binary_name: &str) -> i
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    lock_file.lock_exclusive()?;
+    lock_file.lock_exclusive_until(crate::sync::Deadline::after(
+        std::time::Duration::from_secs(30),
+    ))?;
 
     // Double-check: another process may have completed the copy
     // while we were waiting for the lock.

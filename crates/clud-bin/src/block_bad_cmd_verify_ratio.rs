@@ -590,7 +590,13 @@ impl SessionLock {
             .write(true)
             .open(&lock)
             .ok()
-            .filter(|file| FileExt::lock_exclusive(file).is_ok());
+            .filter(|file| {
+                FileExt::lock_exclusive_until(
+                    file,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(1)),
+                )
+                .is_ok()
+            });
         Self(file)
     }
 }

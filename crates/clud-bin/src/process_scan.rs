@@ -42,7 +42,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::{Deadline, Mutex, WaitError};
 use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -204,15 +206,18 @@ impl EnvScanCache {
     /// `max_age` is the *caller's* tolerance, not a property of the cache: the
     /// sampler wants ~its scan interval, the sweep wants ~its sweep interval.
     /// Whoever is tighter ends up doing the refresh, and the other reuses it.
-    pub fn get(&self, tool: &str, max_age: Duration) -> Arc<EnvScan> {
+    pub fn get(&self, tool: &str, max_age: Duration) -> Result<Arc<EnvScan>, WaitError> {
         // Held across the scan on purpose: two threads arriving on a cold
         // cache should produce one pass, not two. The pass is the expensive
         // thing this type exists to avoid duplicating, so a brief wait is the
         // cheaper side of the trade.
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_for(
+            Deadline::after(Duration::from_secs(1)),
+            Duration::from_secs(5),
+        )?;
         if let Some(cached) = guard.as_ref() {
             if cached.at.elapsed() <= max_age {
-                return Arc::clone(&cached.scan);
+                return Ok(Arc::clone(&cached.scan));
             }
         }
         self.passes.fetch_add(1, Ordering::Relaxed);
@@ -221,7 +226,7 @@ impl EnvScanCache {
             at: Instant::now(),
             scan: Arc::clone(&scan),
         });
-        scan
+        Ok(scan)
     }
 
     /// How many full host passes this cache has performed.
@@ -232,7 +237,13 @@ impl EnvScanCache {
     /// Seed the cache without scanning. Test-only.
     #[cfg(test)]
     pub fn seed_for_test(&self, scan: EnvScan, at: Instant) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .inner
+            .lock_for(
+                Deadline::after(Duration::from_secs(1)),
+                Duration::from_secs(1),
+            )
+            .unwrap();
         *guard = Some(CachedScan {
             at,
             scan: Arc::new(scan),
@@ -698,8 +709,8 @@ mod tests {
 
         // Sampler-shaped tolerance (30 s) and sweep-shaped tolerance (60 s):
         // both accept a 5 s-old scan, so neither triggers a host pass.
-        let a = cache.get("CLUD", Duration::from_secs(30));
-        let b = cache.get("CLUD", Duration::from_secs(60));
+        let a = cache.get("CLUD", Duration::from_secs(30)).unwrap();
+        let b = cache.get("CLUD", Duration::from_secs(60)).unwrap();
 
         assert_eq!(cache.passes(), 0, "a fresh-enough cache must not rescan");
         assert_eq!(a.tagged.len(), 1);
@@ -716,20 +727,24 @@ mod tests {
         seeded(&cache, Duration::from_secs(45));
 
         // Sweep-shaped (60 s) is satisfied by a 45 s-old scan...
-        let _ = cache.get("CLUD", Duration::from_secs(60));
+        let _ = cache.get("CLUD", Duration::from_secs(60)).unwrap();
         assert_eq!(cache.passes(), 0);
 
         // ...sampler-shaped (30 s) is not.
-        let _ = cache.get("CLUD", Duration::from_secs(30));
+        let _ = cache.get("CLUD", Duration::from_secs(30)).unwrap();
         assert_eq!(cache.passes(), 1);
     }
 
     #[test]
     fn a_cold_cache_scans_once_and_then_serves_from_memory() {
         let cache = EnvScanCache::new();
-        let _ = cache.get("__NONEXISTENT_TOOL_TEST__", Duration::from_secs(60));
+        let _ = cache
+            .get("__NONEXISTENT_TOOL_TEST__", Duration::from_secs(60))
+            .unwrap();
         assert_eq!(cache.passes(), 1);
-        let _ = cache.get("__NONEXISTENT_TOOL_TEST__", Duration::from_secs(60));
+        let _ = cache
+            .get("__NONEXISTENT_TOOL_TEST__", Duration::from_secs(60))
+            .unwrap();
         assert_eq!(cache.passes(), 1, "the second call must be served cached");
     }
 
@@ -740,7 +755,9 @@ mod tests {
     fn a_zero_tolerance_always_rescans() {
         let cache = EnvScanCache::new();
         seeded(&cache, Duration::ZERO);
-        let _ = cache.get("__NONEXISTENT_TOOL_TEST__", Duration::ZERO);
+        let _ = cache
+            .get("__NONEXISTENT_TOOL_TEST__", Duration::ZERO)
+            .unwrap();
         assert_eq!(cache.passes(), 1);
     }
 }
