@@ -1,8 +1,8 @@
 use super::startup_phases::StartupPhases;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -17,7 +17,7 @@ use crate::orphan_reaper;
 use crate::win_creation_flags::invisible_helper_creationflags;
 
 use super::activity::{should_idle_shutdown, DaemonActivity};
-use super::checkout_claims::{CheckoutClaimRegistry, CheckoutRequest};
+use super::checkout_claims::CheckoutClaimRegistry;
 use super::client::cleanup_stale_state;
 use super::client_leases::ClientLeaseRegistry;
 use super::daemon_events;
@@ -35,17 +35,14 @@ use super::paths::{
 use super::proc_sampler::{spawn_proc_sampler, ProcSamplerHandle, DEFAULT_SAMPLE_INTERVAL_MS};
 use super::process_utils::{identity_is_alive, signal_process_tree_as};
 use super::runtime_config::{DaemonRuntimeConfig, TestExpiryReason, TestRuntimeActivity};
-use super::session_flags::{
-    handle_session_flag_connection, SessionFlagRegistry, SessionFlagRequest,
-};
+use super::session_flags::SessionFlagRegistry;
 use super::sessions::list_live_session_cwds;
 use super::types::{
     unix_millis_now, CtrlCProfile, DaemonInfo, DaemonRequest, DaemonResponse, GcReply,
     SessionSnapshot, WorkerLaunchSpec,
 };
-use super::wire_prost::{
-    decode_daemon_request_line, encode_daemon_response_line, DaemonWireFormat, WireError,
-};
+mod tcp;
+use tcp::{handle_daemon_connection, TcpConnectionServices};
 
 fn current_unix() -> i64 {
     SystemTime::now()
@@ -572,106 +569,6 @@ fn prune_client_leases(state_dir: &Path, client_leases: &ClientLeaseRegistry) {
     }
 }
 
-struct TcpConnectionServices<'a> {
-    state_dir: &'a Path,
-    workers: &'a Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
-    gc_tx: Option<&'a mpsc::Sender<RegistryMsg>>,
-    shutdown_requested: &'a Arc<AtomicBool>,
-    proc_sampler: &'a ProcSamplerHandle,
-    client_leases: &'a ClientLeaseRegistry,
-    checkout_claims: &'a CheckoutClaimRegistry,
-    session_flags: &'a SessionFlagRegistry,
-    activity: &'a DaemonActivity,
-    api_lifecycle: &'a Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
-}
-
-fn handle_daemon_connection(
-    mut stream: TcpStream,
-    services: &TcpConnectionServices<'_>,
-) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Ok(());
-    }
-    if let Ok(request) = serde_json::from_str::<CheckoutRequest>(&line) {
-        return handle_checkout_connection(&mut stream, reader, services.checkout_claims, request);
-    }
-    if let Ok(request) = serde_json::from_str::<SessionFlagRequest>(&line) {
-        return handle_session_flag_connection(&mut stream, services.session_flags, request);
-    }
-    let (request, response_format) = decode_daemon_request_line(&line).map_err(wire_error_to_io)?;
-    let request_id = daemon_events::request_id();
-    daemon_events::log_event(
-        services.state_dir,
-        "request_received",
-        [
-            ("request_id", json!(request_id)),
-            ("request_op", json!(request_op(&request))),
-            ("wire_format", json!(response_format_name(response_format))),
-        ],
-    );
-    let started = Instant::now();
-    let _job_guard = matches!(
-        &request,
-        DaemonRequest::Gc { .. } | DaemonRequest::ReapOrphans | DaemonRequest::AdoptKill { .. }
-    )
-    .then(|| services.activity.start_job());
-    let response = dispatch_daemon_request_with_id(
-        services.state_dir,
-        services.workers,
-        services.gc_tx,
-        Some(services.proc_sampler),
-        services.client_leases,
-        services.api_lifecycle,
-        request_id,
-        request,
-    );
-    let is_shutdown = matches!(response, DaemonResponse::ShutdownAck { .. });
-    let result = write_daemon_response(&mut stream, &response, response_format);
-    daemon_events::log_event(
-        services.state_dir,
-        "request_replied",
-        [
-            ("request_id", json!(request_id)),
-            ("response_op", json!(response_op(&response))),
-            ("duration_ms", json!(started.elapsed().as_millis())),
-            (
-                "write_error",
-                json!(result.as_ref().err().map(|err| err.to_string())),
-            ),
-        ],
-    );
-    if is_shutdown {
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        services.shutdown_requested.store(true, Ordering::SeqCst);
-    }
-    result
-}
-
-fn handle_checkout_connection(
-    stream: &mut TcpStream,
-    mut reader: BufReader<TcpStream>,
-    claims: &CheckoutClaimRegistry,
-    request: CheckoutRequest,
-) -> io::Result<()> {
-    let connection_id = daemon_events::request_id();
-    let hold_presence = matches!(request, CheckoutRequest::Present { .. });
-    let reply = claims.respond(connection_id, request);
-    let result = serde_json::to_writer(&mut *stream, &reply)
-        .map_err(io::Error::other)
-        .and_then(|()| stream.write_all(b"\n"))
-        .and_then(|()| stream.flush());
-    if result.is_ok() && hold_presence {
-        let mut byte = [0u8; 1];
-        while matches!(reader.read(&mut byte), Ok(1)) {}
-    }
-    if hold_presence {
-        claims.disconnect(connection_id);
-    }
-    result
-}
-
 /// Map one decoded [`DaemonRequest`] to its [`DaemonResponse`].
 ///
 /// Shared by both transport lanes — the legacy TCP line wire above and
@@ -899,27 +796,6 @@ fn shutdown_response(
         };
     }
     DaemonResponse::ShutdownAck { pid: actual.pid }
-}
-
-fn write_daemon_response(
-    stream: &mut TcpStream,
-    response: &DaemonResponse,
-    format: DaemonWireFormat,
-) -> io::Result<()> {
-    let bytes = encode_daemon_response_line(response, format).map_err(wire_error_to_io)?;
-    stream.write_all(&bytes)?;
-    stream.flush()
-}
-
-fn wire_error_to_io(err: WireError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-fn response_format_name(format: DaemonWireFormat) -> &'static str {
-    match format {
-        DaemonWireFormat::Json => "json",
-        DaemonWireFormat::Prost => "prost",
-    }
 }
 
 fn request_op(request: &DaemonRequest) -> &'static str {
@@ -1264,7 +1140,12 @@ fn daemon_create_session(
             if snapshot.exit_code.is_some() {
                 break;
             }
-            if TcpStream::connect(("127.0.0.1", snapshot.worker_port)).is_ok() {
+            let remaining = budget.saturating_sub(ready_started.elapsed());
+            let address = SocketAddr::from(([127, 0, 0, 1], snapshot.worker_port));
+            if !remaining.is_zero()
+                && TcpStream::connect_timeout(&address, remaining.min(Duration::from_millis(100)))
+                    .is_ok()
+            {
                 break;
             }
             if let Ok(updated) =
@@ -1845,12 +1726,15 @@ fn merge_ctrl_c_profile_for_daemon(session: &mut SessionSnapshot, mut update: Ct
 
 #[cfg(test)]
 mod tests {
-    use super::super::checkout_claims::{CheckoutKey, CheckoutOccupant, CheckoutReply};
+    use super::super::checkout_claims::{
+        CheckoutKey, CheckoutOccupant, CheckoutReply, CheckoutRequest,
+    };
     use super::super::wire_prost::{
         decode_daemon_response_line, encode_daemon_request_line, DaemonWireFormat,
     };
+    use super::tcp::handle_checkout_connection;
     use super::*;
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1903,14 +1787,23 @@ mod tests {
         let server = thread::spawn(move || {
             let mut workers = Vec::new();
             for _ in 0..5 {
-                let (mut stream, _) = listener.accept().unwrap();
+                let (stream, _) = listener.accept().unwrap();
                 let claims = claims.clone();
                 workers.push(thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let deadline = crate::sync::Deadline::after(Duration::from_secs(5));
+                    let stream =
+                        crate::sync::DeadlineTcpStream::from_stream(stream, deadline, deadline);
+                    let mut reader = BufReader::new(stream);
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     let request = serde_json::from_str(&line).unwrap();
-                    handle_checkout_connection(&mut stream, reader, &claims, request).unwrap();
+                    handle_checkout_connection(
+                        &mut reader,
+                        &claims,
+                        request,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
                 }));
             }
             for worker in workers {
@@ -2568,6 +2461,31 @@ mod tests {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         line
+    }
+
+    #[test]
+    fn daemon_tcp_closes_an_incomplete_request_while_the_peer_is_still_connected() {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let daemon_flag = Arc::clone(&interrupted);
+        let daemon_state_dir = state_dir.clone();
+        let daemon = thread::spawn(move || run_daemon(&daemon_state_dir, &daemon_flag));
+        let info = wait_for_daemon_ready(&state_dir);
+        let mut peer = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        peer.write_all(b"{").unwrap();
+        let mut response = String::new();
+        let result = BufReader::new(&mut peer).read_line(&mut response);
+
+        interrupted.store(true, Ordering::SeqCst);
+        assert_eq!(daemon.join().unwrap(), 0);
+        assert_eq!(
+            result.unwrap(),
+            0,
+            "incomplete requests must close without a reply"
+        );
     }
 
     /// #2142: SIGTERM/SIGHUP/SIGQUIT only flip `interrupted`; the daemon must
