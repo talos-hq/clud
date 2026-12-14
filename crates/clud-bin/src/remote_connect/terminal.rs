@@ -563,7 +563,7 @@ mod tests {
         }
         assert_eq!(queue.push(&frame), Delivery::Dropped);
         // The pump takes one frame; room for exactly one more.
-        let taken = rx.recv().unwrap();
+        let taken = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         pending.fetch_sub(taken.len(), Ordering::Relaxed);
         assert_eq!(queue.push(&frame), Delivery::Queued);
         assert_eq!(queue.push(&frame), Delivery::Dropped);

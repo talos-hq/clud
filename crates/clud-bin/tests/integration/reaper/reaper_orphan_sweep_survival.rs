@@ -118,7 +118,10 @@ fn start_tagged_stub(temp: &Path, label: &str, mode: &str, originator: u32) -> u
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = launcher.spawn().expect("spawn daemon-stub launcher");
-    let _ = child.wait();
+    let _ = clud::sync::wait_child(
+        &mut child,
+        clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    );
     wait_for_pid_file(&pid_path)
 }
 

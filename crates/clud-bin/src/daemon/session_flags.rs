@@ -222,7 +222,12 @@ mod tests {
             })
             .collect();
         for worker in workers {
-            worker.join().unwrap();
+            crate::sync::join(
+                worker,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap();
         }
         let state = get(&registry, "loop", crate::loop_plan_mode::FLAG_KEY).unwrap();
         assert_eq!(state["jobs"].as_array().unwrap().len(), 20);

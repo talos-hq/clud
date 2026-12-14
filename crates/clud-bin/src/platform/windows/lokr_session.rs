@@ -22,6 +22,9 @@ pub const SUPPORTED: bool = true;
 /// Kept for signature parity with Unix; Windows passes `--fd stdio`.
 pub const CHILD_FD: i32 = 3;
 
+/// Default to the five-minute sudo prompt window.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// The extra `lokr request --session` arguments that select this channel.
 const SESSION_ARGS: &[&str] = &["--fd", "stdio"];
 
@@ -64,18 +67,11 @@ impl Channel {
 impl Read for Channel {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.offset >= self.pending.len() {
-            let next = match self.timeout.get() {
-                Some(timeout) => match self.incoming.recv_timeout(timeout) {
-                    Ok(chunk) => chunk,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        return Err(io::ErrorKind::TimedOut.into())
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-                },
-                None => match self.incoming.recv() {
-                    Ok(chunk) => chunk,
-                    Err(_) => return Ok(0),
-                },
+            let timeout = self.timeout.get().unwrap_or(DEFAULT_READ_TIMEOUT);
+            let next = match self.incoming.recv_timeout(timeout) {
+                Ok(chunk) => chunk,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
             };
             self.pending = next;
             self.offset = 0;
@@ -107,7 +103,7 @@ pub fn pair() -> io::Result<(Channel, Channel)> {
     Ok((Channel::new(a_read, a_write), Channel::new(b_read, b_write)))
 }
 
-/// Bound how long one read may block; `None` blocks.
+/// Bound how long one read may block; `None` restores the default bound.
 pub fn set_read_timeout(channel: &Channel, timeout: Option<Duration>) -> io::Result<()> {
     channel.timeout.set(timeout);
     Ok(())

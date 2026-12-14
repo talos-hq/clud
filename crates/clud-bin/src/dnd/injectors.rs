@@ -372,7 +372,7 @@ mod tests {
         let injector = pty_master_injector(master);
         injector(&[r"C:\a.txt".to_string(), r"C:\b.txt".to_string()]);
 
-        let got = captured.lock().unwrap().clone();
+        let got = crate::sync::lock_for_test(&captured).unwrap().clone();
         assert_eq!(got, b"C:\\a.txt\nC:\\b.txt ");
     }
 
@@ -395,7 +395,7 @@ mod tests {
         let injector = pty_master_injector(master);
         injector(&[]);
 
-        assert!(captured.lock().unwrap().is_empty());
+        assert!(crate::sync::lock_for_test(&captured).unwrap().is_empty());
     }
 
     #[test]
@@ -421,7 +421,7 @@ mod tests {
             String::new(),
         ]);
 
-        let got = captured.lock().unwrap().clone();
+        let got = crate::sync::lock_for_test(&captured).unwrap().clone();
         assert_eq!(
             got,
             b"\x1b[200~C:\\pic.png\x1b[201~\x1b[200~\"C:\\My Folder\\shot 1.png\"\x1b[201~"

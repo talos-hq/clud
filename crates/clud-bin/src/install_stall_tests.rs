@@ -19,7 +19,7 @@ impl FakeClock {
 
     fn boxed(&self) -> Clock {
         let inner = Arc::clone(&self.0);
-        Box::new(move || *inner.lock().unwrap())
+        Box::new(move || *crate::sync::lock_for_test(&inner).unwrap())
     }
 }
 
@@ -156,11 +156,15 @@ fn progress_lines_show_bytes_and_rate_at_most_every_two_seconds() {
         .report_to(
             "cua-driver",
             Some(10 * 1024),
-            Box::new(move |line| sink.lock().unwrap().push(line.to_owned())),
+            Box::new(move |line| {
+                crate::sync::lock_for_test(&sink)
+                    .unwrap()
+                    .push(line.to_owned())
+            }),
         )
         .read_to_end(&mut out)
         .unwrap();
-    let lines = lines.lock().unwrap();
+    let lines = crate::sync::lock_for_test(&lines).unwrap();
     assert_eq!(lines.len(), 5, "{lines:?}");
     assert_eq!(lines[0], "cua-driver: 2.0 KiB of 10.0 KiB (1.0 KiB/s)");
 }

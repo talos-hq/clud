@@ -325,7 +325,10 @@ fn telemetry_summary_endpoint_returns_independent_list() {
 /// Tiny HTTP/1.0 client for the test. Mirrors the helper in
 /// `daemon::http::tests` so we don't need a real HTTP client dep.
 fn fetch_path(port: u16, method: &str, path: &str, body: Option<String>) -> io::Result<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(2),
+    )?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut req = format!(

@@ -794,9 +794,12 @@ impl ChannelReader {
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.pending.is_empty() {
-            match self.rx.recv() {
+            match self.rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(chunk) => self.pending = chunk,
-                Err(_) => return Ok(0), // sender dropped -> EOF
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(std::io::ErrorKind::TimedOut.into())
+                }
             }
         }
         let n = buf.len().min(self.pending.len());

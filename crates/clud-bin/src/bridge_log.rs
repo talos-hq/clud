@@ -256,14 +256,19 @@ mod tests {
             let log = std::sync::Arc::clone(&log);
             workers.push(std::thread::spawn(move || {
                 for event in 0..20 {
-                    log.lock()
+                    crate::sync::lock_for_test(&log)
                         .unwrap()
                         .record(serde_json::json!({"worker": worker, "event": event}));
                 }
             }));
         }
         for worker in workers {
-            worker.join().unwrap();
+            crate::sync::join(
+                worker,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap();
         }
         drop(log);
         let text = fs::read_to_string(path).unwrap();

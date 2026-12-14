@@ -39,10 +39,12 @@ fn an_unreaped_zombie_is_not_a_live_identity() {
         ProcessRefreshKind::nothing(),
     );
     let batched = ProcessIdentity::observe_in(&system, identity.pid);
-    assert!(child
-        .wait()
-        .expect("reap child after observations")
-        .success());
+    assert!(crate::sync::wait_child(
+        &mut child,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("reap child after observations")
+    .success());
     assert_eq!(waited, 0, "waitid must leave an exited child unreaped");
     assert!(
         !was_live,

@@ -642,7 +642,10 @@ fn start_subprocess_session(
             // call has landed before we enqueue `Exited`. `read_combined`
             // polls with a 100ms timeout and rechecks `returncode()` on
             // each Timeout, so this join terminates within ~100ms.
-            let _ = read_handle.join();
+            let _ = crate::sync::join(
+                read_handle,
+                crate::sync::Deadline::after(std::time::Duration::from_millis(1000)),
+            );
             // The reader stops at exit, but lines can reach the queue after
             // the exit code; `wait` ran the bounded capture drain, so they
             // are all queued now (#2159).
@@ -736,7 +739,10 @@ fn start_pty_session(
             finish_pty_exit(
                 code,
                 || {
-                    let _ = read_handle.join();
+                    let _ = crate::sync::join(
+                        read_handle,
+                        crate::sync::Deadline::after(std::time::Duration::from_millis(1000)),
+                    );
                 },
                 || {
                     let _ = closer.close_impl();
@@ -903,7 +909,12 @@ fn handle_worker_client(
     let shared_for_writer = Arc::clone(shared);
     let writer_thread = thread::spawn(move || {
         let mut header_restore = header_restore;
-        while let Ok(message) = rx.recv() {
+        loop {
+            let message = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(value) => value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             if let WorkerServerMessage::Exited { .. } = &message {
                 if let Some(bytes) = header_restore.take() {
                     if write_worker_server_line(
@@ -994,7 +1005,10 @@ fn handle_worker_client(
     }
 
     shared.detach_client(client_id);
-    let _ = writer_thread.join();
+    let _ = crate::sync::join(
+        writer_thread,
+        crate::sync::Deadline::after(std::time::Duration::from_millis(2000)),
+    );
     Ok(())
 }
 

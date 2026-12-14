@@ -99,7 +99,11 @@ mod tests {
             .spawn()
             .expect("spawn cmd /c start /b ping");
         let stale_parent = launcher.id();
-        launcher.wait().expect("wait for launcher cmd.exe");
+        crate::sync::wait_child(
+            &mut launcher,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("wait for launcher cmd.exe");
         // Close our handle: Windows keeps a PID reserved while any handle to
         // the dead process is open.
         drop(launcher);
@@ -143,7 +147,10 @@ mod tests {
                 break;
             }
             let _ = candidate.kill();
-            let _ = candidate.wait();
+            let _ = crate::sync::wait_child(
+                &mut candidate,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            );
         }
         let Some(mut holder) = holder else {
             kill_tree(orphan.pid);
@@ -157,7 +164,10 @@ mod tests {
         let survived = live_start_time(orphan.pid) == Some(orphan.start_time);
 
         let _ = holder.kill();
-        let _ = holder.wait();
+        let _ = crate::sync::wait_child(
+            &mut holder,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        );
         if survived {
             kill_tree(orphan.pid);
         }

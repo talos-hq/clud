@@ -679,6 +679,12 @@ pub enum BridgeError {
     Spawn(io::Error),
     #[error("bridge worker panicked during shutdown")]
     Join,
+    #[error("bridge worker disconnected before becoming ready")]
+    StartupDisconnected,
+    #[error("bridge worker did not become ready before its deadline")]
+    StartupTimeout,
+    #[error("bridge worker did not shut down before its deadline")]
+    ShutdownTimeout,
     /// The launch named a model or effort that does not parse. Carries the
     /// selector's own message, which names the valid values.
     #[error("{0}")]
@@ -798,7 +804,14 @@ impl BridgeHandle {
                 )
             })
             .map_err(BridgeError::Spawn)?;
-        ready_rx.recv().map_err(|_| BridgeError::Join)?;
+        let ready_deadline = crate::sync::Deadline::after(Duration::from_secs(5));
+        if let Err(error) = crate::sync::recv(&ready_rx, ready_deadline) {
+            shutdown.store(true, Ordering::Release);
+            return Err(match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => BridgeError::StartupTimeout,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => BridgeError::StartupDisconnected,
+            });
+        }
 
         Ok(Self {
             #[cfg(test)]
@@ -865,7 +878,14 @@ impl BridgeHandle {
         drop(connections);
         let was_running = self.join.is_some();
         if let Some(join) = self.join.take() {
-            join.join().map_err(|_| BridgeError::Join)?;
+            let deadline = crate::sync::Deadline::after(Duration::from_secs(5));
+            match crate::sync::join(join, deadline) {
+                Ok(result) => result.map_err(|_| BridgeError::Join)?,
+                Err(timeout) => {
+                    self.join = Some(timeout.handle);
+                    return Err(BridgeError::ShutdownTimeout);
+                }
+            }
         }
         if was_running {
             self.conversations.clear();
@@ -1028,8 +1048,9 @@ fn serve(
         }
     }
     drop(listener);
+    let deadline = crate::sync::Deadline::after(Duration::from_secs(4));
     for worker in workers {
-        let _ = worker.join();
+        let _ = crate::sync::join(worker, deadline);
     }
 }
 
@@ -6864,7 +6885,11 @@ mod tests {
     fn a_response_survives_closing_with_an_unread_request_body() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (mut server, _) = listener.accept().unwrap();
         client.write_all(&[b'x'; 64 * 1024]).unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -6992,7 +7017,11 @@ mod tests {
     #[test]
     fn rejection_survives_an_unread_request_body() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (mut server, _) = listener.accept().unwrap();
         client.write_all(&[b'x'; 64 * 1024]).unwrap();
         thread::sleep(Duration::from_millis(200));
@@ -7009,7 +7038,11 @@ mod tests {
     #[test]
     fn response_drain_cannot_be_held_open_by_a_silent_client() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let started = Instant::now();
         write_error(&mut server, 404).unwrap();
@@ -7017,7 +7050,8 @@ mod tests {
     }
 
     fn request(addr: SocketAddr, request: &str) -> String {
-        let mut stream = TcpStream::connect(addr).expect("connect to bridge");
+        let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2))
+            .expect("connect to bridge");
         stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -7326,7 +7360,12 @@ mod tests {
         let start = Instant::now();
         bridge.shutdown().unwrap();
         assert!(start.elapsed() < Duration::from_secs(3));
-        client.join().unwrap();
+        crate::sync::join(
+            client,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -7334,7 +7373,9 @@ mod tests {
         let upstream = FakeResponses::start();
         let bridge =
             BridgeHandle::start(bridged_config(&upstream).with_standalone_client_auth()).unwrap();
-        let mut client = TcpStream::connect(bridge.socket_addr()).unwrap();
+        let mut client =
+            TcpStream::connect_timeout(&bridge.socket_addr(), std::time::Duration::from_secs(2))
+                .unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -7846,7 +7887,7 @@ Connection: close
         }
 
         fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
+            crate::sync::lock_for_test(&self.requests).unwrap().clone()
         }
     }
 
@@ -7854,7 +7895,11 @@ Connection: close
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                let _ = crate::sync::join(
+                    handle,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline");
             }
         }
     }
@@ -8397,14 +8442,18 @@ Connection: close
         let session = [("X-Claude-Code-Session-Id", "concurrent-cache-health")];
         let address = bridge.socket_addr();
         let token = bridge.bearer_token().to_owned();
-        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let barrier = Arc::new(crate::sync::Rendezvous::new(5));
         let mut statuses = thread::scope(|scope| {
             let mut turns = Vec::new();
             for _ in 0..5 {
                 let barrier = Arc::clone(&barrier);
                 let token = token.clone();
                 turns.push(scope.spawn(move || {
-                    barrier.wait();
+                    barrier
+                        .wait(crate::sync::Deadline::after(
+                            std::time::Duration::from_secs(5),
+                        ))
+                        .expect("test participants reached the rendezvous");
                     let response = request(
                         address,
                         &authorized_with_headers(
@@ -12392,7 +12441,8 @@ Connection: close
         );
         assert_eq!(status(&oversized_header), 431);
 
-        let mut slow = TcpStream::connect(addr).unwrap();
+        let mut slow =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         slow.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         slow.write_all(b"GET / HTTP/1.1\r\nHost: local").unwrap();
         thread::sleep(Duration::from_millis(175));
@@ -12409,7 +12459,9 @@ Connection: close
             .with_admission_notifier(admitted_tx),
         )
         .unwrap();
-        let mut dripping = TcpStream::connect(bridge.socket_addr()).unwrap();
+        let mut dripping =
+            TcpStream::connect_timeout(&bridge.socket_addr(), std::time::Duration::from_secs(2))
+                .unwrap();
         dripping
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();
@@ -12452,7 +12504,12 @@ Connection: close
         }
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(dripping);
-        writer.join().unwrap();
+        crate::sync::join(
+            writer,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -12472,7 +12529,8 @@ Connection: close
         )
         .unwrap();
         let addr = bridge.socket_addr();
-        let mut slow_drip = TcpStream::connect(addr).unwrap();
+        let mut slow_drip =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         slow_drip
             .write_all(b"GET / HTTP/1.1\r\nHost: local")
             .unwrap();
@@ -12483,7 +12541,8 @@ Connection: close
         // This connection remains in the kernel backlog: the sole worker (see
         // the pinned bound above) is blocked on the slow header and must not
         // create a second worker.
-        let mut queued = TcpStream::connect(addr).unwrap();
+        let mut queued =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         queued
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -12516,7 +12575,8 @@ Connection: close
         // closes the listener through a socket it had already accepted.
         let mut held = {
             let bridge = BridgeHandle::start(BridgeConfig::default()).unwrap();
-            TcpStream::connect(bridge.socket_addr()).unwrap()
+            TcpStream::connect_timeout(&bridge.socket_addr(), std::time::Duration::from_secs(2))
+                .unwrap()
         };
         // macOS refuses setsockopt with EINVAL once the peer has already
         // closed the socket; the read below still observes the close.
@@ -12649,7 +12709,8 @@ Connection: close
         let addr = bridge.socket_addr();
         let token = bridge.bearer_token().to_owned();
 
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -12775,7 +12836,14 @@ Connection: close
             "a quiet socket is not an unavailable gateway: {response}"
         );
         bridge.shutdown().unwrap();
-        drop(upstream.join().unwrap());
+        drop(
+            crate::sync::join(
+                upstream,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+        );
     }
 
     /// #1263 / DD-029: once the first frame is committed the status is spent,
@@ -12824,7 +12892,14 @@ Connection: close
         );
         assert!(response.contains("model request stalled"), "{response}");
         bridge.shutdown().unwrap();
-        drop(upstream.join().unwrap());
+        drop(
+            crate::sync::join(
+                upstream,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+        );
     }
 
     /// #1263: the hop's budget is *idle*, not total -- which is what
@@ -12937,7 +13012,14 @@ Connection: close
             "a healthy long stream must not be reported as stalled: {response}"
         );
         bridge.shutdown().unwrap();
-        drop(upstream.join().unwrap());
+        drop(
+            crate::sync::join(
+                upstream,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+        );
     }
 
     /// The SSE a compat upstream sends for one `Bash` tool call whose
@@ -13093,7 +13175,11 @@ Connection: close
                 let mut bridge =
                     BridgeHandle::start(BridgeConfig::default().with_unified_gateway(gateway))
                         .unwrap();
-                let mut client = TcpStream::connect(bridge.socket_addr()).unwrap();
+                let mut client = TcpStream::connect_timeout(
+                    &bridge.socket_addr(),
+                    std::time::Duration::from_secs(2),
+                )
+                .unwrap();
                 client.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).unwrap();
                 client
                     .write_all(
@@ -13121,7 +13207,12 @@ Connection: close
                     "{route}: the turn must stay on its own route"
                 );
                 bridge.shutdown().unwrap();
-                upstream.join().unwrap();
+                crate::sync::join(
+                    upstream,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline")
+                .unwrap();
             }
         }
     }
@@ -13153,7 +13244,12 @@ Connection: close
 
         assert_eq!(status(&response), 504);
         assert!(!response.contains("text/event-stream"));
-        upstream.join().unwrap();
+        crate::sync::join(
+            upstream,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -13171,7 +13267,9 @@ Connection: close
         let token = bridge.bearer_token().to_owned();
         let body = PROBE_BODY;
 
-        let mut stream = TcpStream::connect(bridge.socket_addr()).unwrap();
+        let mut stream =
+            TcpStream::connect_timeout(&bridge.socket_addr(), std::time::Duration::from_secs(2))
+                .unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -13224,7 +13322,9 @@ Connection: close
             r#"{{"model":"claude-x","messages":[{{"role":"user","content":"hi"}}],"stream":false,"note":"{filler}"}}"#
         );
 
-        let mut stream = TcpStream::connect(bridge.socket_addr()).unwrap();
+        let mut stream =
+            TcpStream::connect_timeout(&bridge.socket_addr(), std::time::Duration::from_secs(2))
+                .unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -13359,7 +13459,12 @@ Connection: close
             .collect();
 
         for handle in handles {
-            let response = handle.join().expect("request thread");
+            let response = crate::sync::join(
+                handle,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .expect("request thread");
             assert_eq!(
                 status(&response),
                 200,
@@ -13447,7 +13552,8 @@ Connection: close
         let addr = bridge.socket_addr();
         let token = bridge.bearer_token().to_owned();
 
-        let mut occupied = TcpStream::connect(addr).unwrap();
+        let mut occupied =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         occupied
             .write_all(authorized("HEAD", "/v1/messages", &token, "").as_bytes())
             .unwrap();
@@ -13467,7 +13573,12 @@ Connection: close
             !queued.is_finished(),
             "the queued socket must outlive the old admission budget"
         );
-        let response = queued.join().expect("queued request thread");
+        let response = crate::sync::join(
+            queued,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .expect("queued request thread");
         assert_eq!(status(&response), 200, "queued request: {response}");
         assert!(!response.contains("bridge busy"));
         assert_eq!(
@@ -13558,8 +13669,18 @@ Connection: close
             )
         });
 
-        let first = first.join().expect("first request thread");
-        let second = second.join().expect("second request thread");
+        let first = crate::sync::join(
+            first,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .expect("first request thread");
+        let second = crate::sync::join(
+            second,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .expect("second request thread");
         assert_eq!(status(&first), 200, "first request: {first}");
         assert_eq!(status(&second), 200, "second request: {second}");
         assert_eq!(
@@ -15059,7 +15180,7 @@ Connection: close
             "Bearer rejected",
         )));
         assert!(recover_marked_credentials(&credentials, &marker).unwrap());
-        assert!(marker.lock().unwrap().is_none());
+        assert!(crate::sync::lock_for_test(&marker).unwrap().is_none());
         assert!(!recover_marked_credentials(&credentials, &marker).unwrap());
         assert_eq!(credentials.0.load(Ordering::SeqCst), 1);
     }

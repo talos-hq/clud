@@ -55,7 +55,11 @@ fn assert_tagged_session_worker_is_reaped(
         // Only this test's process tree, even if the assertion below fails.
         clud::process_tree::kill_tree(worker);
     }
-    let worker_status = leader.wait().expect("wait for session leader");
+    let worker_status = clud::sync::wait_child(
+        &mut leader,
+        clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("wait for session leader");
 
     assert!(
         outcome.reaped_pids.contains(&worker),

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/clud-bin",
+    "crates/clud-sync",
     "crates/tap",
     "testbins/daemon-stub",
     "testbins/mock-agent",
@@ -10,6 +11,7 @@ members = [
 ]
 exclude = [
     "dylints/ban_dirs_home_dir",
+    "dylints/ban_untimed_blocking",
     "dylints/ban_manual_slash_normalize",
     "dylints/enforce_platform_boundary",
     # Phase-1 web-terminal fidelity spike (zackees/clud#929). Kept out of the

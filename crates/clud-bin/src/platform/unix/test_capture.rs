@@ -351,7 +351,13 @@ mod reader_tests {
         drop(receiver);
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done_tx.send(handle.join());
+            let _ = done_tx.send(
+                crate::sync::join(
+                    handle,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline"),
+            );
         });
         assert!(done_rx
             .recv_timeout(Duration::from_secs(2))

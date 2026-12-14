@@ -153,14 +153,12 @@ fn log_http_request(server: &Server, method: &str, path: &str, body_bytes: usize
     if server.script.get("audit_http").and_then(Value::as_bool) != Some(true) {
         return;
     }
-    if let Ok(mut guard) = server.log.lock() {
-        if let Some(file) = guard.as_mut() {
-            let entry = json!({
-                "kind": "http_audit", "method": method, "path": path, "body_bytes": body_bytes,
-            });
-            let _ = writeln!(file, "{entry}");
-        }
-    }
+    log_entry(
+        server,
+        json!({
+            "kind": "http_audit", "method": method, "path": path, "body_bytes": body_bytes,
+        }),
+    );
 }
 
 fn response_status(server: &Server, step: &Value, n: u64) -> u16 {
@@ -515,11 +513,7 @@ fn log_request(server: &Server, request: &Value, body: &[u8], mut entry: Value) 
     entry["tool_results"] = json!(recent_tool_results(&messages));
     entry["system"] = json!(system_text(request));
     entry["messages"] = json!(messages);
-    if let Ok(mut guard) = server.log.lock() {
-        if let Some(file) = guard.as_mut() {
-            let _ = writeln!(file, "{entry}");
-        }
-    }
+    log_entry(server, entry);
 }
 
 #[expect(
@@ -865,4 +859,13 @@ mod tests {
         assert_eq!(step["text"], "END");
         assert!(note.unwrap().contains("not offered"));
     }
+}
+
+fn log_entry(server: &Server, entry: Value) {
+    let deadline = clud_sync::Deadline::after(std::time::Duration::from_secs(1));
+    let _ = clud_sync::with_mutex_until(&server.log, deadline, |file| {
+        if let Some(file) = file.as_mut() {
+            let _ = writeln!(file, "{entry}");
+        }
+    });
 }

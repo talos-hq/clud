@@ -1721,7 +1721,7 @@ mod tests {
         }
 
         fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
+            crate::sync::lock_for_test(&self.requests).unwrap().clone()
         }
     }
 
@@ -1729,7 +1729,11 @@ mod tests {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                let _ = crate::sync::join(
+                    handle,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline");
             }
         }
     }
@@ -2157,7 +2161,12 @@ mod tests {
             seen.is_empty(),
             "a first-frame timeout must not commit output"
         );
-        server.join().unwrap();
+        crate::sync::join(
+            server,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -2262,7 +2271,12 @@ mod tests {
         );
         assert_eq!(seen, b"data: healthy\n\n");
         done.store(true, Ordering::SeqCst);
-        server.join().unwrap();
+        crate::sync::join(
+            server,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]

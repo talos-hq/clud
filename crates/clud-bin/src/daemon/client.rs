@@ -399,7 +399,12 @@ pub(super) fn probe_existing(state_dir: &Path) -> Option<DaemonInfo> {
     if !identity_is_alive(&info.identity()) {
         return None;
     }
-    if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
+    if TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+        Duration::from_millis(500),
+    )
+    .is_ok()
+    {
         Some(info)
     } else {
         None
@@ -483,7 +488,9 @@ pub(super) fn send_daemon_request(
     if let Some(response) = super::rp_broker::try_send_via_frame_lane(state_dir, request) {
         return Ok(response);
     }
-    send_daemon_request_over_tcp(state_dir, request, None)
+    // Ordinary local RPCs return a bounded reply even when the daemon has
+    // accepted the socket but cannot service the request.
+    send_daemon_request_over_tcp(state_dir, request, Duration::from_secs(30))
 }
 
 /// One TCP round trip bounded by `budget`, with a timeout reported as the
@@ -493,7 +500,7 @@ fn send_admission_over_tcp(
     request: &DaemonRequest,
     budget: Duration,
 ) -> io::Result<DaemonResponse> {
-    send_daemon_request_over_tcp(state_dir, request, Some(budget)).map_err(|err| {
+    send_daemon_request_over_tcp(state_dir, request, budget).map_err(|err| {
         if matches!(
             err.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -515,29 +522,19 @@ fn send_admission_over_tcp(
 fn send_daemon_request_over_tcp(
     state_dir: &Path,
     request: &DaemonRequest,
-    timeout: Option<Duration>,
+    timeout: Duration,
 ) -> io::Result<DaemonResponse> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir))?;
     let address = SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = match timeout {
-        Some(timeout) => TcpStream::connect_timeout(&address, timeout)?,
-        None => TcpStream::connect(address)?,
-    };
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_write_timeout(Some(remaining_request_time(deadline)?))?;
     write_daemon_request(
         &mut stream,
         request,
         daemon_wire_format_from_env().map_err(wire_error_to_io)?,
     )?;
-    let line = match timeout {
-        Some(timeout) => read_daemon_response_with_deadline(&mut stream, timeout)?,
-        None => {
-            let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line)?;
-            line
-        }
-    };
+    let line = read_daemon_response_with_deadline(&mut stream, deadline)?;
     if line.trim().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -547,23 +544,27 @@ fn send_daemon_request_over_tcp(
     decode_daemon_response_line(&line).map_err(wire_error_to_io)
 }
 
+fn remaining_request_time(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "daemon request exceeded its deadline",
+        ))
+    } else {
+        Ok(remaining)
+    }
+}
+
 fn read_daemon_response_with_deadline(
     stream: &mut TcpStream,
-    timeout: Duration,
+    deadline: Instant,
 ) -> io::Result<String> {
     const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-    let deadline = Instant::now() + timeout;
     let mut line = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "daemon response exceeded dashboard deadline",
-            ));
-        }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_timeout(Some(remaining_request_time(deadline)?))?;
         let bytes = stream.read(&mut chunk)?;
         if bytes == 0 {
             break;
@@ -630,7 +631,7 @@ pub(super) fn daemon_client_proc_snapshot_for_dashboard(
         &DaemonRequest::ProcSnapshot {
             include_dead_since_ms: super::proc_sampler::DEAD_ROW_RETENTION_MS,
         },
-        Some(SNAPSHOT_TIMEOUT),
+        SNAPSHOT_TIMEOUT,
     )? {
         DaemonResponse::ProcSnapshot { snapshot } => Ok(snapshot),
         DaemonResponse::Error { message } => Err(io::Error::other(message)),
@@ -1218,7 +1219,7 @@ pub fn gc_client_query_created(
             path: path.to_string(),
         },
     };
-    match send_daemon_request_over_tcp(state_dir, &request, Some(timeout))? {
+    match send_daemon_request_over_tcp(state_dir, &request, timeout)? {
         DaemonResponse::Gc {
             reply: GcReply::CreatedRowsOk { rows },
         } => Ok(rows),

@@ -205,7 +205,7 @@ fn dead_rows_are_retained_and_marked_frozen() {
 fn proc_snapshot_filters_dead_rows_by_requested_window() {
     let handle = ProcSamplerHandle::empty(DEFAULT_SAMPLE_INTERVAL_MS);
     {
-        let mut snapshot = handle.snapshot.lock().unwrap();
+        let mut snapshot = crate::sync::lock_for_test(&handle.snapshot).unwrap();
         snapshot.sampled_at_ms = unix_millis_now();
         snapshot.rows.push(ProcRow {
             pid: 10,

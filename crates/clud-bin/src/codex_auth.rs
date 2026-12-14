@@ -724,7 +724,7 @@ fn form_decode(value: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
 
     #[test]
     fn clud_auth_path_is_distinct_from_codex_cli_auth() {
@@ -1005,14 +1005,18 @@ mod tests {
         )
         .unwrap();
         let refreshes = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(6));
+        let barrier = Arc::new(crate::sync::Rendezvous::new(6));
         let mut contenders = Vec::new();
         for _ in 0..6 {
             let home = home.path().to_path_buf();
             let refreshes = Arc::clone(&refreshes);
             let barrier = Arc::clone(&barrier);
             contenders.push(thread::spawn(move || {
-                barrier.wait();
+                barrier
+                    .wait(crate::sync::Deadline::after(
+                        std::time::Duration::from_secs(5),
+                    ))
+                    .expect("test participants reached the rendezvous");
                 refresh_if_needed_at(&home, 100, |_| {
                     refreshes.fetch_add(1, Ordering::SeqCst);
                     Ok((
@@ -1025,7 +1029,16 @@ mod tests {
             }));
         }
         for contender in contenders {
-            assert_eq!(contender.join().unwrap().access_token, "new-access");
+            assert_eq!(
+                crate::sync::join(
+                    contender,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+                )
+                .expect("worker finished before the test deadline")
+                .unwrap()
+                .access_token,
+                "new-access"
+            );
         }
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     }

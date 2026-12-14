@@ -3,6 +3,9 @@
 Custom Dylint lints for clud. Dylint crates are excluded from the stable
 workspace build because they use rustc internals and pin their own nightly.
 
+- `ban_untimed_blocking` requires deadlines for blocking operations. It
+  matches resolved definitions so method syntax, UFCS, aliases, and function
+  items follow the same rule.
 - `ban_manual_slash_normalize` bans hand-rolled `.replace('\\', "/")` path
   separator rewrites and directs callers to `clud::path_norm`.
 - `ban_dirs_home_dir` bans `dirs::home_dir`, `std::env::home_dir` and their

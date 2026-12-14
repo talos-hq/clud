@@ -656,7 +656,7 @@ mod tests {
 
     impl FakeServer {
         fn requests(&self) -> Vec<(String, String)> {
-            self.requests.lock().unwrap().clone()
+            crate::sync::lock_for_test(&self.requests).unwrap().clone()
         }
     }
 
@@ -671,7 +671,7 @@ mod tests {
                     return;
                 };
                 let request = read_request(&mut stream);
-                recorded.lock().unwrap().push(request);
+                crate::sync::lock_for_test(&recorded).unwrap().push(request);
                 let reason = if status == 200 { "OK" } else { "Bad Request" };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

@@ -55,11 +55,14 @@ pub(crate) fn merge_extra_rx(
                 let tx = tx.clone();
                 std::thread::Builder::new()
                     .name("clud-extra-rx-merge".into())
-                    .spawn(move || {
-                        while let Ok(chunk) = input.recv() {
-                            if tx.send(chunk).is_err() {
-                                break;
-                            }
+                    .spawn(move || loop {
+                        let chunk = match input.recv_timeout(std::time::Duration::from_secs(5)) {
+                            Ok(value) => value,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if tx.send(chunk).is_err() {
+                            break;
                         }
                     })
                     .ok();
@@ -85,7 +88,10 @@ impl Drop for SharedRxLease {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = crate::sync::join(
+                thread,
+                crate::sync::Deadline::after(std::time::Duration::from_millis(250)),
+            );
         }
     }
 }

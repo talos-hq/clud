@@ -33,13 +33,16 @@ mod tests {
                     ready.send(()).ok();
                     // Park until the scan has been taken, so the threads are
                     // provably alive across it.
-                    let _ = release.lock().expect("release lock poisoned").recv();
+                    let _ = release
+                        .lock()
+                        .expect("release lock poisoned")
+                        .recv_timeout(std::time::Duration::from_secs(5));
                 })
             })
             .collect();
         for _ in 0..4 {
             ready_rx
-                .recv()
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("spawned thread never reported ready");
         }
 
@@ -56,7 +59,12 @@ mod tests {
 
         drop(release_tx);
         for handle in parked {
-            handle.join().expect("parked thread panicked");
+            crate::sync::join(
+                handle,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .expect("parked thread panicked");
         }
 
         let tgid_of = |pid: u32| -> Option<u32> {

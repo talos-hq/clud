@@ -205,6 +205,7 @@ pub mod startup;
 pub mod stop_repeat;
 pub mod stream_json;
 pub mod subprocess;
+pub mod sync;
 #[cfg(test)]
 pub(crate) mod test_env;
 pub mod version_dir;

@@ -50,5 +50,9 @@ fn with_native_vault<T: Send + 'static>(
             operation(entry)
         })
         .map_err(|_| SecretStoreError::Unavailable)?;
-    worker.join().unwrap_or(Err(SecretStoreError::Unavailable))
+    let deadline = crate::sync::Deadline::after(std::time::Duration::from_secs(3));
+    crate::sync::join(worker, deadline)
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Err(SecretStoreError::Unavailable))
 }

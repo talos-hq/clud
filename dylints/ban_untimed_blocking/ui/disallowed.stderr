@@ -1,0 +1,78 @@
+error: `Condvar::wait` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:13:10
+   |
+LL |     drop(cv.wait(guard));
+   |          ^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_untimed_blocking)]` on by default
+
+error: `Receiver::recv` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:14:13
+   |
+LL |     let _ = mpsc::Receiver::recv(&rx);
+   |             ^^^^^^^^^^^^^^^^^^^^
+
+error: `JoinHandle::join` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:15:13
+   |
+LL |     let _ = thread.join();
+   |             ^^^^^^^^^^^^^
+
+error: `TcpStream::connect` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:16:13
+   |
+LL |     let _ = Socket::connect("127.0.0.1:1");
+   |             ^^^^^^^^^^^^^^^
+
+error: `Condvar::wait_while` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:17:13
+   |
+LL |     let _ = Condition::wait_while::<(), fn(&mut ()) -> bool>;
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Barrier::wait` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:18:5
+   |
+LL |     Barrier::new(2).wait();
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Mutex::lock` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:19:10
+   |
+LL |     drop(Mutex::new(()).lock());
+   |          ^^^^^^^^^^^^^^^^^^^^^
+
+error: `RwLock::write` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:20:10
+   |
+LL |     drop(RwLock::new(()).write());
+   |          ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Child::wait` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:24:13
+   |
+LL |     let _ = child.wait();
+   |             ^^^^^^^^^^^^
+
+error: `Child::wait_with_output` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:25:13
+   |
+LL |     let _ = output_child.wait_with_output();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Read::read` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:29:13
+   |
+LL |       let _ = Socket::connect_timeout(&addr, std::time::Duration::from_secs(1))
+   |  _____________^
+LL | |         .expect("connect")
+LL | |         .read(&mut [0]);
+   | |_______________________^
+
+error: `Read::read` can block indefinitely; pass a deadline to a bounded operation
+  --> $DIR/disallowed.rs:36:5
+   |
+LL |     socket.read(&mut [0])
+   |     ^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 12 previous errors

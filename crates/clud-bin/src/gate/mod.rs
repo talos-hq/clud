@@ -139,9 +139,17 @@ fn execute(item: &Element, repo: &Path, log: &Path) -> io::Result<(i32, String)>
             return Ok((1, error));
         }
     };
+    // CI gate commands can build the repository, but a stuck child must
+    // eventually release the gate and leave its partial log on disk.
+    let deadline = crate::sync::Deadline::after(std::time::Duration::from_secs(30 * 60));
     let mut output = String::new();
     loop {
-        match process.read_stdout(Some(std::time::Duration::from_millis(100))) {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            let _ = process.kill();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "gate command timed out"));
+        }
+        match process.read_stdout(Some(remaining.min(std::time::Duration::from_millis(100)))) {
             ReadStatus::Line(bytes) => {
                 file.write_all(&bytes)?;
                 output.push_str(&String::from_utf8_lossy(&bytes));
@@ -152,7 +160,7 @@ fn execute(item: &Element, repo: &Path, log: &Path) -> io::Result<(i32, String)>
             }
         }
     }
-    let code = process.wait(None).map_err(io::Error::other)?;
+    let code = process.wait(Some(deadline.remaining())).map_err(io::Error::other)?;
     Ok((code, output))
 }
 

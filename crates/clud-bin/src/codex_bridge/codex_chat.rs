@@ -60,7 +60,8 @@ pub(super) fn serve_codex_translated(
 /// Run the Codex Messages turn into a loopback socket and read its response.
 fn capture_messages(turn: &UnifiedTurn<'_>, payload: &[u8]) -> io::Result<Captured> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let mut reader = TcpStream::connect(listener.local_addr()?)?;
+    let mut reader =
+        TcpStream::connect_timeout(&listener.local_addr()?, std::time::Duration::from_secs(1))?;
     let (mut writer, _) = listener.accept()?;
     drop(listener);
     // Nothing is ever sent to the server end, so its post-response drain sees

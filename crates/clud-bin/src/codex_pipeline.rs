@@ -1641,7 +1641,11 @@ mod tests {
         }
 
         fn request(&self) -> serde_json::Value {
-            let raw = self.requests.lock().unwrap().first().cloned().unwrap();
+            let raw = crate::sync::lock_for_test(&self.requests)
+                .unwrap()
+                .first()
+                .cloned()
+                .unwrap();
             serde_json::from_str(&raw).expect("upstream request must be JSON")
         }
     }
@@ -1650,7 +1654,11 @@ mod tests {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
             if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
+                let _ = crate::sync::join(
+                    handle,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline");
             }
         }
     }

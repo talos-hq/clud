@@ -47,7 +47,9 @@ fn fake_driver(seen: Arc<Mutex<Vec<Value>>>) -> DriverLink {
     std::thread::spawn(move || {
         for line in driver_in {
             let message: Value = serde_json::from_slice(&line).unwrap();
-            seen.lock().unwrap().push(message.clone());
+            crate::sync::lock_for_test(&seen)
+                .unwrap()
+                .push(message.clone());
             let result = match message["method"].as_str() {
                 Some("initialize") => json!({ "serverInfo": { "version": "1.2.3" } }),
                 Some("tools/call") => json!({ "content": [{ "type": "text", "text": "real" }] }),
@@ -67,7 +69,11 @@ fn fake_driver(seen: Arc<Mutex<Vec<Value>>>) -> DriverLink {
                 .send(line.to_vec())
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
         }),
-        recv: Box::new(move || from_driver.recv().ok()),
+        recv: Box::new(move || {
+            from_driver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .ok()
+        }),
         finish: Box::new(|| 7),
         on_exit: Box::new(|| {}),
     }
@@ -88,7 +94,7 @@ fn hooks(results: Vec<Result<(), String>>) -> (Hooks, Calls) {
     let mut results = results.into_iter();
     let hooks = Hooks {
         provision: Box::new(move |sink| {
-            *provisions.lock().unwrap() += 1;
+            *crate::sync::lock_for_test(&provisions).unwrap() += 1;
             if let Some(mut sink) = sink {
                 sink("computer use: cua-driver download: 1 MiB of 2 MiB");
             }
@@ -135,7 +141,7 @@ fn listing_tools_never_downloads_the_driver() {
         json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
     ]);
     assert_eq!(serve(lines, buf.out(), &snapshot(), hooks), 0);
-    assert_eq!(*calls.provisions.lock().unwrap(), 0);
+    assert_eq!(*crate::sync::lock_for_test(&calls.provisions).unwrap(), 0);
     let out = buf.messages();
     assert_eq!(out[0]["result"]["serverInfo"]["name"], "cua-driver");
     assert_eq!(
@@ -157,8 +163,8 @@ fn the_first_tool_call_installs_replays_initialize_and_proxies() {
         call(3, None),
     ]);
     assert_eq!(serve(lines, buf.out(), &snapshot(), hooks), 7);
-    assert_eq!(*calls.provisions.lock().unwrap(), 1);
-    let seen = calls.seen.lock().unwrap().clone();
+    assert_eq!(*crate::sync::lock_for_test(&calls.provisions).unwrap(), 1);
+    let seen = crate::sync::lock_for_test(&calls.seen).unwrap().clone();
     let methods: Vec<_> = seen.iter().map(|m| m["method"].clone()).collect();
     assert_eq!(
         methods,
@@ -195,7 +201,7 @@ fn a_failed_install_is_a_tool_error_and_the_next_call_retries() {
     let (hooks, calls) = hooks(vec![Err("stalled for 120 s".into())]);
     let lines = input(&[initialize(), call(2, None), call(3, None)]);
     serve(lines, buf.out(), &snapshot(), hooks);
-    assert_eq!(*calls.provisions.lock().unwrap(), 2);
+    assert_eq!(*crate::sync::lock_for_test(&calls.provisions).unwrap(), 2);
     let out = buf.messages();
     let failed = out.iter().find(|m| m["id"] == 2).unwrap();
     assert_eq!(failed["result"]["isError"], true);

@@ -33,7 +33,7 @@ struct Fake {
 
 impl Upstream for Fake {
     fn fetch(&self, request: &UpstreamRequest<'_>) -> Result<Response, String> {
-        let mut server = self.server.lock().unwrap();
+        let mut server = crate::sync::lock_for_test(&self.server).unwrap();
         let now = self.now.load(Ordering::SeqCst);
         let due: Vec<Change> = server
             .changes
@@ -139,7 +139,7 @@ impl World {
     }
 
     fn requests(&self) -> usize {
-        self.server.lock().unwrap().log.len()
+        crate::sync::lock_for_test(&self.server).unwrap().log.len()
     }
 
     fn elapsed(&self) -> u64 {
@@ -187,7 +187,7 @@ fn a_baseline_returns_at_once_and_a_quiet_wait_costs_nothing_until_the_ttl() {
     assert!(reply.changed.is_empty());
     assert_eq!(reply.digests, baseline.digests);
     assert_eq!(w.elapsed(), 50_000);
-    let log = w.server.lock().unwrap().log.clone();
+    let log = crate::sync::lock_for_test(&w.server).unwrap().log.clone();
     assert_eq!(log.len(), 3);
     assert_eq!(log[2].0, RUN);
     assert!(log[2].1.is_some(), "a conditional revalidation");
@@ -200,11 +200,14 @@ fn a_change_wakes_the_waiter_at_the_next_refresh() {
     let w = world();
     let gh = Path::new("/usr/bin/gh");
     let baseline = w.broker.watch(gh, &w.request(vec![], 50_000));
-    w.server.lock().unwrap().changes.push((
-        T0_MS + 10_000,
-        RUN.to_string(),
-        br#"{"id":7,"status":"completed"}"#.to_vec(),
-    ));
+    crate::sync::lock_for_test(&w.server)
+        .unwrap()
+        .changes
+        .push((
+            T0_MS + 10_000,
+            RUN.to_string(),
+            br#"{"id":7,"status":"completed"}"#.to_vec(),
+        ));
     let reply = w
         .broker
         .watch(gh, &w.request(baseline.digests.clone(), 50_000));
@@ -223,7 +226,10 @@ fn a_wait_is_capped_and_a_failed_read_never_counts_as_a_change() {
     let w = world();
     let gh = Path::new("/usr/bin/gh");
     let baseline = w.broker.watch(gh, &w.request(vec![], 50_000));
-    w.server.lock().unwrap().bodies.remove(PR);
+    crate::sync::lock_for_test(&w.server)
+        .unwrap()
+        .bodies
+        .remove(PR);
     let reply = w
         .broker
         .watch(gh, &w.request(baseline.digests.clone(), 10 * MAX_WATCH_MS));
@@ -241,7 +247,7 @@ fn a_wait_is_capped_and_a_failed_read_never_counts_as_a_change() {
 
 /// Below 10% of the limit in the same window (it resets an hour after T0).
 fn below_floor(w: &World) {
-    w.server.lock().unwrap().remaining = 400;
+    crate::sync::lock_for_test(&w.server).unwrap().remaining = 400;
 }
 
 #[test]

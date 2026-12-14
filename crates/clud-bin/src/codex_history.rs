@@ -523,7 +523,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
     use std::thread;
 
     fn item(kind: &str, fields: serde_json::Value) -> Value {
@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn concurrent_operations_cannot_observe_half_replaced_history() {
         let store = Arc::new(ConversationStore::default());
-        let barrier = Arc::new(Barrier::new(2));
+        let barrier = Arc::new(crate::sync::Rendezvous::new(2));
         let old = item("message", serde_json::json!({"id": "old"}));
         store
             .with_history(BRIDGE_SESSION_CONVERSATION, |history| {
@@ -831,7 +831,11 @@ mod tests {
                         "compaction",
                         serde_json::json!({"id": "compact"}),
                     )])?;
-                    replacing_barrier.wait();
+                    replacing_barrier
+                        .wait(crate::sync::Deadline::after(
+                            std::time::Duration::from_secs(5),
+                        ))
+                        .expect("test participants reached the rendezvous");
                     history.append_successful_turn(
                         &[item("message", serde_json::json!({"id": "pending"}))],
                         &[],
@@ -841,7 +845,11 @@ mod tests {
         });
         let reading_store = Arc::clone(&store);
         let reading = thread::spawn(move || {
-            barrier.wait();
+            barrier
+                .wait(crate::sync::Deadline::after(
+                    std::time::Duration::from_secs(5),
+                ))
+                .expect("test participants reached the rendezvous");
             reading_store
                 .with_history(
                     BRIDGE_SESSION_CONVERSATION,
@@ -849,8 +857,18 @@ mod tests {
                 )
                 .unwrap()
         });
-        replace.join().unwrap();
-        let observed = reading.join().unwrap();
+        crate::sync::join(
+            replace,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
+        let observed = crate::sync::join(
+            reading,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert_eq!(
             observed,
             vec![

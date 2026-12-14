@@ -1385,7 +1385,10 @@ fn query_parameter(url: &str, name: &str) -> Option<String> {
 /// Fetch `/state.json` from the running dashboard. Used by `clud ui --json`.
 pub fn fetch_state_json(port: u16, token: &str) -> io::Result<String> {
     use std::io::Write;
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(5),
+    )?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let req = format!(

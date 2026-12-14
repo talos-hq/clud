@@ -15,7 +15,9 @@ struct FakeUpstream {
 impl Upstream for FakeUpstream {
     fn fetch(&self, request: &UpstreamRequest<'_>) -> Result<Response, String> {
         if let Some(gate) = &self.gate {
-            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            let _ = crate::sync::lock_for_test(&gate)
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.conditional
@@ -138,7 +140,7 @@ fn after_the_ttl_a_304_revalidation_serves_the_cached_body() {
     assert_eq!(first.body, second.body);
     assert_eq!(second.status, 200);
     assert_eq!(
-        *w.conditional.lock().unwrap(),
+        *crate::sync::lock_for_test(&w.conditional).unwrap(),
         [None, Some("\"v1\"".to_string())]
     );
     // The revalidation restarted the TTL.
@@ -164,7 +166,15 @@ fn concurrent_reads_of_one_key_share_one_upstream_request() {
     release.send(()).unwrap();
     let bodies: Vec<_> = threads
         .into_iter()
-        .map(|t| t.join().unwrap().body)
+        .map(|t| {
+            crate::sync::join(
+                t,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap()
+            .body
+        })
         .collect();
     assert_eq!(w.calls.load(Ordering::SeqCst), 1);
     assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
@@ -277,4 +287,17 @@ fn http_handler_refuses_a_gh_target_that_is_not_a_real_executable() {
         assert_eq!(w.broker.handle_http(&sh, &exe, None).0, 400);
     }
     assert_eq!(w.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unfinished_flight_times_out_without_consuming_the_leaders_result() {
+    let flight = Flight::default();
+    let deadline = Deadline::after(Duration::ZERO);
+    assert_eq!(flight.wait(deadline).err(), Some(ReadError::FlightTimedOut));
+
+    flight.finish(Err(ReadError::Passthrough(404)));
+    assert_eq!(
+        flight.wait(deadline).err(),
+        Some(ReadError::Passthrough(404))
+    );
 }

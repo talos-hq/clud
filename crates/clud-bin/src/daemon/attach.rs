@@ -261,7 +261,12 @@ pub(super) fn attach_to_session(
     let started = Instant::now();
     let attach_retry_window = Duration::from_secs(5);
     let (writer, mut reader) = loop {
-        let mut stream = match TcpStream::connect(("127.0.0.1", session.worker_port)) {
+        let mut stream = match TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], session.worker_port)),
+            attach_retry_window
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(1)),
+        ) {
             Ok(stream) => stream,
             Err(err) => {
                 if !identity_is_alive(&session.worker_identity()) {
@@ -499,7 +504,12 @@ pub(super) fn attach_to_session(
     if backgrounded {
         let _ = shutdown_worker_connection(&writer);
     }
-    let _ = reader.join();
+    let deadline = crate::sync::Deadline::after(Duration::from_secs(2));
+    if let Err(pending) = crate::sync::join(reader, deadline) {
+        let _ = shutdown_worker_connection(&writer);
+        let cleanup = crate::sync::Deadline::after(Duration::from_millis(250));
+        let _ = crate::sync::join(pending.handle, cleanup);
+    }
     // The relay has stopped, so every child frame is counted: unwind them,
     // then the attach's own frame, before the shell gets the terminal back.
     drop(keyboard);
@@ -929,7 +939,7 @@ mod tests {
             match self.steps.pop_front() {
                 Some(Step::Poll(poll)) => poll,
                 Some(Step::ExitThen(code, poll)) => {
-                    *self.remote_exit.lock().unwrap() = Some(code);
+                    *crate::sync::lock_for_test(&self.remote_exit).unwrap() = Some(code);
                     poll
                 }
                 // An exhausted script is stdin reaching EOF: the only way

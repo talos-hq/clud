@@ -904,7 +904,7 @@ mod tests {
         }
 
         fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.lock().unwrap().clone()
+            crate::sync::lock_for_test(&self.requests).unwrap().clone()
         }
     }
 
@@ -915,7 +915,7 @@ mod tests {
             form: &[(&str, &str)],
             headers: &[(&str, &str)],
         ) -> Result<HttpReply, KimiAuthError> {
-            self.requests.lock().unwrap().push((
+            crate::sync::lock_for_test(&self.requests).unwrap().push((
                 url.to_string(),
                 form_encode(form),
                 headers
@@ -923,7 +923,7 @@ mod tests {
                     .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
                     .collect(),
             ));
-            let mut replies = self.replies.lock().unwrap();
+            let mut replies = crate::sync::lock_for_test(&self.replies).unwrap();
             if replies.is_empty() {
                 return Err(KimiAuthError::new("test transport exhausted"));
             }
@@ -946,18 +946,20 @@ mod tests {
         }
 
         fn sleeps(&self) -> Vec<u64> {
-            self.sleeps.lock().unwrap().clone()
+            crate::sync::lock_for_test(&self.sleeps).unwrap().clone()
         }
     }
 
     impl OAuthClock for FakeClock {
         fn now_ms(&self) -> u64 {
-            *self.now.lock().unwrap()
+            *crate::sync::lock_for_test(&self.now).unwrap()
         }
 
         fn sleep(&mut self, millis: u64) {
-            self.sleeps.lock().unwrap().push(millis);
-            *self.now.lock().unwrap() += millis;
+            crate::sync::lock_for_test(&self.sleeps)
+                .unwrap()
+                .push(millis);
+            *crate::sync::lock_for_test(&self.now).unwrap() += millis;
         }
     }
 

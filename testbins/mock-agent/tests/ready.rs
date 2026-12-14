@@ -83,7 +83,7 @@ fn readiness_report_is_atomic_and_precedes_release_and_final_report() {
     );
 
     fs::write(&release, "release").expect("release mock agent");
-    assert_eq!(child.wait().expect("wait for child").code(), Some(23));
+    assert_eq!(wait_for_child(&mut child).code(), Some(23));
     assert!(report.is_file(), "final report missing after release");
     fs::remove_dir_all(&dir).expect("remove isolated test directory");
 }
@@ -103,6 +103,8 @@ fn ansi_after_wait_emits_only_after_release() {
     fs::write(&initial, b"MAIN\x1b[?1049hALT").expect("write initial script");
     fs::write(&after, b"\x1b[?1049lRESTORED").expect("write release script");
 
+    let captured_stdout = dir.join("stdout");
+    let stdout = fs::File::create(&captured_stdout).expect("capture stdout");
     let mut child = Command::new(mock_agent_binary())
         .args([
             "--mock-ansi-script",
@@ -115,7 +117,7 @@ fn ansi_after_wait_emits_only_after_release() {
             release.to_str().expect("release path"),
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .spawn()
         .expect("spawn mock agent");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -126,12 +128,10 @@ fn ansi_after_wait_emits_only_after_release() {
     assert!(ready.is_file(), "mock agent did not reach first ANSI stage");
     assert!(!release.exists());
     fs::write(&release, "release").expect("release mock agent");
-    let output = child.wait_with_output().expect("collect output");
-    assert!(output.status.success());
+    assert!(wait_for_child(&mut child).success());
+    let output = fs::read(captured_stdout).expect("collect output");
     assert!(
-        output
-            .stdout
-            .starts_with(b"MAIN\x1b[?1049hALT\x1b[?1049lRESTORED"),
+        output.starts_with(b"MAIN\x1b[?1049hALT\x1b[?1049lRESTORED"),
         "initial and release scripts must remain ordered before the JSON report"
     );
     fs::remove_dir_all(&dir).expect("remove isolated test directory");
@@ -174,7 +174,7 @@ fn stdin_ready_marker_is_atomic_and_precedes_input_capture() {
         .expect("stdin pipe")
         .write_all(b"stdin-after-ready")
         .expect("write input after readiness");
-    assert!(child.wait().expect("wait for mock agent").success());
+    assert!(wait_for_child(&mut child).success());
     let value: serde_json::Value =
         serde_json::from_slice(&fs::read(&report).expect("report")).expect("valid report");
     assert_eq!(value["stdin"], "stdin-after-ready");
@@ -202,4 +202,18 @@ fn mock_agent_binary() -> PathBuf {
 fn exe_file_name(name: &str) -> String {
     let ext = if platform::host::WINDOWS { ".exe" } else { "" };
     format!("{name}{ext}")
+}
+
+fn wait_for_child(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("mock agent did not exit after release");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }

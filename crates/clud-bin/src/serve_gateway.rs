@@ -44,7 +44,9 @@ pub fn run(
             }
             println!("clud serve listening at {}", bridge.base_url());
             let _ = io::stdout().flush();
-            let _ = receiver.recv();
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                receiver.recv_timeout(std::time::Duration::from_secs(30))
+            {}
             match bridge.shutdown() {
                 Ok(()) => 0,
                 Err(error) => {

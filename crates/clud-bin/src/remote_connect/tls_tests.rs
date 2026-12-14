@@ -105,7 +105,7 @@ fn a_full_uplink_queues_large_writes_and_still_delivers_what_arrived() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = serve(listener);
-    let tcp = TcpStream::connect(address).unwrap();
+    let tcp = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let full = Arc::new(AtomicBool::new(false));
     let gate = Gate {
@@ -138,7 +138,15 @@ fn a_full_uplink_queues_large_writes_and_still_delivers_what_arrived() {
     // The network drains: everything queued arrives, whole and in order.
     full.store(false, Ordering::SeqCst);
     until_ready(|| client.flush());
-    assert_eq!(server.join().unwrap(), payload);
+    assert_eq!(
+        crate::sync::join(
+            server,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        payload
+    );
 }
 
 #[test]
@@ -186,7 +194,12 @@ fn a_tls_session_reconnects_using_its_previous_peer_after_dns_fails() {
         resumed.read().unwrap(),
         tungstenite::Message::Text(_)
     ));
-    server.join().unwrap();
+    crate::sync::join(
+        server,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
 }
 
 #[test]
@@ -250,8 +263,18 @@ fn assert_stalled_candidate_falls_back(stalled: TcpListener, healthy: TcpListene
     ));
     assert!(started.elapsed() < Duration::from_secs(5));
     release.send(()).unwrap();
-    blackhole.join().unwrap();
-    server.join().unwrap();
+    crate::sync::join(
+        blackhole,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
+    crate::sync::join(
+        server,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
 }
 
 #[test]
@@ -307,5 +330,10 @@ fn http_can_dial_a_remembered_address_without_changing_the_tls_hostname() {
             .unwrap(),
         "{}"
     );
-    server.join().unwrap();
+    crate::sync::join(
+        server,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
 }

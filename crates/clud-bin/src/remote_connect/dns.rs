@@ -129,7 +129,8 @@ mod tests {
         let new = "[2001:db8::1]:443".parse().unwrap();
         let (release, wait) = mpsc::channel();
         let timed_out = resolver.resolve_with(Duration::ZERO, move || {
-            wait.recv().unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             Ok(vec![old])
         });
         assert_eq!(timed_out.unwrap_err().kind(), io::ErrorKind::TimedOut);

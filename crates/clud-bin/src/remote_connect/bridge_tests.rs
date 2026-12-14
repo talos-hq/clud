@@ -12,7 +12,8 @@ fn call(bridge: &Bridge, path: &str, bearer: &str, body: &str) -> std::thread::J
         body.len()
     );
     std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         let _ = stream.read_to_string(&mut response);
@@ -78,7 +79,12 @@ fn a_streamed_request_round_trips_through_socket_frames() {
         .deliver(&frame(id, RESPONSE_BODY, b"event: b\n\n"))
         .unwrap();
     bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
-    let response = client.join().unwrap();
+    let response = crate::sync::join(
+        client,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("Content-Type: text/event-stream\r\n"));
     assert!(
@@ -100,7 +106,12 @@ fn a_server_error_status_reaches_the_agent_unchanged() {
         .deliver(&frame(id, RESPONSE_BODY, br#"{"detail":"proxy_disabled"}"#))
         .unwrap();
     bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
-    let response = client.join().unwrap();
+    let response = crate::sync::join(
+        client,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
     assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
     assert!(response.contains("proxy_disabled"));
 }
@@ -114,9 +125,21 @@ fn only_the_session_bearer_on_the_proxy_prefix_is_forwarded() {
         "ct_someone_else_entirely_1234",
         "{}",
     );
-    assert!(wrong.join().unwrap().starts_with("HTTP/1.1 401 "));
+    assert!(crate::sync::join(
+        wrong,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .starts_with("HTTP/1.1 401 "));
     let outside = call(&bridge, "/api/admin/sessions", TOKEN, "{}");
-    assert!(outside.join().unwrap().starts_with("HTTP/1.1 404 "));
+    assert!(crate::sync::join(
+        outside,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .starts_with("HTTP/1.1 404 "));
     assert!(
         bridge.next_frame().is_none(),
         "a refused request reached the socket"
@@ -129,7 +152,13 @@ fn a_lost_session_answers_a_waiting_request_with_502() {
     let client = call(&bridge, "/api/proxy/v1/messages", TOKEN, "{}");
     upload(&bridge);
     drop(bridge);
-    assert!(client.join().unwrap().starts_with("HTTP/1.1 502 "));
+    assert!(crate::sync::join(
+        client,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .starts_with("HTTP/1.1 502 "));
 }
 
 #[test]
@@ -151,7 +180,13 @@ fn a_lost_socket_fails_requests_in_flight_and_keeps_serving_new_ones() {
     let (first_id, _, _) = upload(&bridge);
     // Its server half went with the socket: answer now, do not wait 300s.
     bridge.reset();
-    assert!(first.join().unwrap().starts_with("HTTP/1.1 502"));
+    assert!(crate::sync::join(
+        first,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .starts_with("HTTP/1.1 502"));
     // A late frame for it (an old socket's) is dropped, not misrouted.
     bridge.deliver(&frame(first_id, RESPONSE_END, b"")).unwrap();
     let second = call(&bridge, "/api/proxy/v1/messages", TOKEN, "{}");
@@ -163,7 +198,13 @@ fn a_lost_socket_fails_requests_in_flight_and_keeps_serving_new_ones() {
         .unwrap();
     bridge.deliver(&frame(id, RESPONSE_BODY, b"{}")).unwrap();
     bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
-    assert!(second.join().unwrap().starts_with("HTTP/1.1 200"));
+    assert!(crate::sync::join(
+        second,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .starts_with("HTTP/1.1 200"));
 }
 
 /// #3148: resetting the bridge while multi-chunk uploads are queued or in
@@ -185,7 +226,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
         if !saw_frame && bridge.next_frame().is_some() {
             saw_frame = true;
         }
-        let registered = bridge.routes.lock().unwrap().len();
+        let registered = crate::sync::lock_for_test(&bridge.routes).unwrap().len();
         if saw_frame && registered == clients.len() {
             break;
         }
@@ -193,7 +234,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
     }
     assert!(saw_frame, "expected uploads to reach the bridge queue");
     assert_eq!(
-        bridge.routes.lock().unwrap().len(),
+        crate::sync::lock_for_test(&bridge.routes).unwrap().len(),
         clients.len(),
         "expected all workers registered in epoch 0 before reset"
     );
@@ -201,7 +242,12 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
     bridge.reset();
 
     for (idx, client) in clients.into_iter().enumerate() {
-        let response = client.join().unwrap();
+        let response = crate::sync::join(
+            client,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(
             response.starts_with("HTTP/1.1 502 "),
             "client {idx} expected 502 after reset, got: {response:?}"
@@ -221,7 +267,8 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
     let bridge = Bridge::start(TOKEN).unwrap();
     let addr = bridge.addr;
     let client = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream =
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -253,10 +300,16 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
         .unwrap();
     bridge.deliver(&frame(id, RESPONSE_BODY, b"{}")).unwrap();
     bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
-    assert!(client.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(crate::sync::join(
+        client,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .starts_with("HTTP/1.1 200 OK\r\n"));
 
     // Unauthorized Expect: 100-continue must get 401 immediately, never 100 Continue.
-    let mut unauth = TcpStream::connect(addr).unwrap();
+    let mut unauth = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
     unauth
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -270,7 +323,7 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
     assert!(unauth_resp.starts_with("HTTP/1.1 401 "), "{unauth_resp:?}");
 
     // Malformed chunked framing must return 400.
-    let mut bad = TcpStream::connect(addr).unwrap();
+    let mut bad = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
     bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     bad.write_all(
         format!(
@@ -284,7 +337,7 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
     assert!(bad_resp.starts_with("HTTP/1.1 400 "), "{bad_resp:?}");
 
     // Oversized chunked body (> MAX_BODY) must return 413 without queueing frames.
-    let mut huge = TcpStream::connect(addr).unwrap();
+    let mut huge = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
     huge.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let too_big = format!(
         "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
@@ -302,7 +355,7 @@ fn chunked_edge_cases_reject_unsupported_duplicate_and_malformed_requests() {
     let bridge = Bridge::start(TOKEN).unwrap();
     let addr = bridge.addr;
     let send_raw = |raw: &str| -> String {
-        let mut s = TcpStream::connect(addr).unwrap();
+        let mut s = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(raw.as_bytes()).unwrap();
         let mut resp = String::new();

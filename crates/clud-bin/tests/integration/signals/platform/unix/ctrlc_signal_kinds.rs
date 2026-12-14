@@ -50,7 +50,11 @@ fn probe_reports(signal: libc::c_int, expected_kind: &str) {
     reader
         .read_line(&mut sender_line)
         .expect("read reported sender from probe");
-    let status = child.wait().expect("wait for probe");
+    let status = clud::sync::wait_child(
+        &mut child,
+        clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("wait for probe");
     assert!(status.success(), "probe must exit 0, got {status:?}");
 
     assert_eq!(

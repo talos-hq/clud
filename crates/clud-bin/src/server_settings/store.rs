@@ -242,7 +242,12 @@ mod tests {
             wait: LONG_WAIT,
         });
         if let Some(handle) = loaded.refresh {
-            handle.join().unwrap();
+            crate::sync::join(
+                handle,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap();
         }
         loaded.snapshot
     }

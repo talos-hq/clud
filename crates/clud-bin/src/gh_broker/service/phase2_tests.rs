@@ -258,11 +258,17 @@ impl World {
 
     /// What GitHub itself returns for `endpoint` right now.
     fn full(&self, endpoint: &str) -> Vec<u8> {
-        self.server.lock().unwrap().respond(endpoint).1
+        crate::sync::lock_for_test(&self.server)
+            .unwrap()
+            .respond(endpoint)
+            .1
     }
 
     fn log(&self) -> Vec<(String, Option<String>)> {
-        self.server.lock().unwrap().log.clone()
+        crate::sync::lock_for_test(&self.server)
+            .unwrap()
+            .log
+            .clone()
     }
 
     fn requests(&self) -> Vec<String> {
@@ -292,8 +298,8 @@ impl World {
             .collect()
     }
 
-    fn server(&self) -> std::sync::MutexGuard<'_, Server> {
-        self.server.lock().unwrap()
+    fn server(&self) -> crate::sync::Held<std::sync::MutexGuard<'_, Server>> {
+        crate::sync::lock_for_test(&self.server).unwrap()
     }
 }
 
@@ -569,7 +575,9 @@ fn a_waiter_wider_than_the_leaders_page_reads_the_exact_url() {
     }));
     std::thread::scope(|scope| {
         let leader = scope.spawn(|| w.read(narrow));
-        in_upstream.recv().unwrap();
+        in_upstream
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         // Joins the narrow leader's flight; its 10 stored runs cannot
         // answer `per_page=50`.
         let waiter = scope.spawn(|| w.read(wide));

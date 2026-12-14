@@ -911,18 +911,26 @@ mod tests {
             Some(&old),
             &["gpt-6-sol", "gpt-7-luna"].map(str::to_string),
         );
-        let barrier = std::sync::Barrier::new(3);
+        let barrier = crate::sync::Rendezvous::new(3);
         std::thread::scope(|scope| {
             for choice in [&sol, &luna] {
                 let barrier = &barrier;
                 let path = &path;
                 let old = &old;
                 scope.spawn(move || {
-                    barrier.wait();
+                    barrier
+                        .wait(crate::sync::Deadline::after(
+                            std::time::Duration::from_secs(5),
+                        ))
+                        .expect("test participants reached the rendezvous");
                     persist_last_good(path, Some(old), choice).unwrap();
                 });
             }
-            barrier.wait();
+            barrier
+                .wait(crate::sync::Deadline::after(
+                    std::time::Duration::from_secs(5),
+                ))
+                .expect("test participants reached the rendezvous");
         });
         let saved = read_last_good(&path).unwrap();
         assert_eq!(saved.sol.as_deref(), Some("gpt-7-sol"));
@@ -955,7 +963,12 @@ mod tests {
             drop(lock);
         });
         persist_last_good(&path, Some(&old), &choice).expect("waits out the holder");
-        holder.join().unwrap();
+        crate::sync::join(
+            holder,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert_eq!(
             read_last_good(&path).unwrap().sol.as_deref(),
             Some("gpt-7-sol")

@@ -354,7 +354,10 @@ pub fn proxy(mut input: impl BufRead, link: DriverLink, out: Out) -> i32 {
     }
     drop(send);
     let code = finish();
-    let _ = pump.join();
+    let _ = crate::sync::join(
+        pump,
+        crate::sync::Deadline::after(std::time::Duration::from_millis(2000)),
+    );
     code
 }
 

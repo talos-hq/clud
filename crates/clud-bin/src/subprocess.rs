@@ -53,6 +53,19 @@ enum ManagedSubprocessInner {
     Suspended(SuspendedSubprocess),
 }
 
+/// Wait for a child owned by this one-off operation. On timeout, shut it
+/// down before returning the original typed error to the caller.
+pub(crate) fn wait_or_kill(
+    process: &NativeProcess,
+    timeout: Duration,
+) -> Result<i32, running_process::ProcessError> {
+    let result = process.wait(Some(timeout));
+    if matches!(result, Err(running_process::ProcessError::Timeout)) {
+        let _ = process.kill();
+    }
+    result
+}
+
 impl ManagedSubprocess {
     pub fn start(
         argv: Vec<String>,

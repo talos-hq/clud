@@ -280,7 +280,12 @@ mod tests {
         let identity =
             ProcessIdentity::observe(child.id()).expect("child identity before waiting for exit");
         child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
-        assert!(child.wait().expect("wait for child").success());
+        assert!(crate::sync::wait_child(
+            &mut child,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("wait for child")
+        .success());
         assert!(
             !identity.is_live(),
             "a terminated process must be dead before its process handle is dropped"

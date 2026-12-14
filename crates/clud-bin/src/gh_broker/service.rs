@@ -9,8 +9,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::sync::{lock_until, wait_until, with_mutex_until, Deadline};
 
 use base64::Engine as _;
 use kernal_api::hash::Sha256Hasher as Sha256;
@@ -32,6 +35,9 @@ pub const RUNS_TTL_MS: u64 = 30_000;
 pub const DEFAULT_TTL_MS: u64 = 60_000;
 /// Bodies above this are served but not cached.
 const MAX_CACHED_BODY: usize = 2 * 1024 * 1024;
+/// Allow the 30 s upstream request and cache bookkeeping, then release the
+/// follower before the broker client's 45 s HTTP deadline.
+const FLIGHT_WAIT_BUDGET: Duration = Duration::from_secs(35);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum Outcome {
@@ -72,6 +78,9 @@ pub enum ReadError {
     /// Below the rate-limit floor with nothing stored to serve: the shim
     /// runs the real `gh`.
     Deferred,
+    FlightTimedOut,
+    StoreBusy,
+    FlightRegistryBusy,
     Failed(String),
 }
 
@@ -80,7 +89,10 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::Failed(_) => Outcome::Error,
+            ReadError::FlightTimedOut
+            | ReadError::StoreBusy
+            | ReadError::FlightRegistryBusy
+            | ReadError::Failed(_) => Outcome::Error,
         }
     }
 }
@@ -225,29 +237,39 @@ pub fn ttl_ms(endpoint: &str) -> u64 {
     }
 }
 
+type FlightResult = Result<Response, ReadError>;
+
 #[derive(Default)]
 struct Flight {
-    result: Mutex<Option<Result<Response, ReadError>>>,
+    result: Mutex<Option<Arc<FlightResult>>>,
     ready: Condvar,
+    finished: AtomicBool,
 }
 
 impl Flight {
-    fn wait(&self) -> Result<Response, ReadError> {
-        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
-        loop {
-            if let Some(result) = slot.as_ref() {
-                return result.clone();
-            }
-            slot = self.ready.wait(slot).unwrap_or_else(|p| p.into_inner());
-        }
+    fn wait(&self, deadline: Deadline) -> FlightResult {
+        let slot = lock_until(&self.result, deadline)
+            .map_err(|_| ReadError::FlightTimedOut)?
+            .unwrap_or_else(PoisonError::into_inner);
+        let slot = wait_until(&self.ready, slot, deadline, Option::is_none)
+            .map_err(|_| ReadError::FlightTimedOut)?;
+        let result = Arc::clone(slot.as_ref().expect("flight published a result"));
+        drop(slot);
+        (*result).clone()
     }
 
-    fn finish(&self, result: Result<Response, ReadError>) {
-        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_none() {
-            *slot = Some(result);
+    fn finish(&self, result: FlightResult) {
+        let result = Arc::new(result);
+        // The slot protects a pointer and is never held while copying a body.
+        let deadline = Deadline::after(Duration::from_millis(250));
+        if with_mutex_until(&self.result, deadline, |slot| {
+            slot.get_or_insert(result);
+            self.ready.notify_all();
+        })
+        .is_ok()
+        {
+            self.finished.store(true, Ordering::Release);
         }
-        self.ready.notify_all();
     }
 }
 
@@ -277,8 +299,12 @@ fn reserve_from_settings() -> ReservePct {
     let cache: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     Box::new(move || {
         let now = unix_ms();
-        let mut slot = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, pct)) = *slot {
+        let cached = with_mutex_until(&cache, Deadline::after(Duration::from_millis(50)), |slot| {
+            *slot
+        })
+        .ok()
+        .flatten();
+        if let Some((at, pct)) = cached {
             if now.saturating_sub(at) < 60_000 {
                 return pct;
             }
@@ -288,7 +314,9 @@ fn reserve_from_settings() -> ReservePct {
             .ok()
             .flatten();
         let pct = super::budget::reserve_pct_from(env.as_deref(), setting);
-        *slot = Some((now, pct));
+        let _ = with_mutex_until(&cache, Deadline::after(Duration::from_millis(50)), |slot| {
+            *slot = Some((now, pct))
+        });
         pct
     })
 }
@@ -360,13 +388,18 @@ impl GhBroker {
     }
 
     fn store(&self) -> Result<Arc<Store>, ReadError> {
-        let mut slot = self.store.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(store) = slot.as_ref() {
-            return Ok(Arc::clone(store));
-        }
-        let store = Arc::new(Store::open(&self.store_path).map_err(ReadError::Failed)?);
-        *slot = Some(Arc::clone(&store));
-        Ok(store)
+        // Initialization may touch disk. A competing request can give up
+        // before a slow store open exhausts the HTTP worker pool.
+        let deadline = Deadline::after(Duration::from_secs(3));
+        with_mutex_until(&self.store, deadline, |slot| {
+            if let Some(store) = slot.as_ref() {
+                return Ok(Arc::clone(store));
+            }
+            let store = Arc::new(Store::open(&self.store_path).map_err(ReadError::Failed)?);
+            *slot = Some(Arc::clone(&store));
+            Ok(store)
+        })
+        .map_err(|_| ReadError::StoreBusy)?
     }
 
     pub fn ledger(&self) -> Result<Vec<LedgerEntry>, String> {
@@ -381,8 +414,7 @@ impl GhBroker {
     pub fn invalidate(&self) -> Result<(), String> {
         let store = self.store().map_err(|e| format!("{e:?}"))?;
         store.invalidate((self.clock)())?;
-        self.detach_flights();
-        Ok(())
+        self.detach_flights().map_err(|error| format!("{error:?}"))
     }
 
     /// Mark stale only the reads that carry one of `tags`
@@ -390,15 +422,21 @@ impl GhBroker {
     pub fn invalidate_tags(&self, tags: &[String]) -> Result<(), String> {
         let store = self.store().map_err(|e| format!("{e:?}"))?;
         store.invalidate_tags(tags, (self.clock)())?;
-        self.detach_flights();
-        Ok(())
+        self.detach_flights().map_err(|error| format!("{error:?}"))
     }
 
-    fn detach_flights(&self) {
-        self.flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+    fn detach_flights(&self) -> Result<(), ReadError> {
+        self.with_flights(HashMap::clear)
+    }
+
+    fn with_flights<R>(
+        &self,
+        operation: impl FnOnce(&mut HashMap<String, Arc<Flight>>) -> R,
+    ) -> Result<R, ReadError> {
+        // Registry operations touch in-memory entries only.
+        let deadline = Deadline::after(Duration::from_millis(250));
+        with_mutex_until(&self.flights, deadline, operation)
+            .map_err(|_| ReadError::FlightRegistryBusy)
     }
 
     /// The cached body for `key` if no write since its fetch could have
@@ -465,16 +503,17 @@ impl GhBroker {
     }
 
     /// Join the in-flight fetch of `key`, or become its leader (`true`).
-    fn join_flight(&self, key: &str) -> (Arc<Flight>, bool) {
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        match flights.get(key) {
-            Some(flight) => (Arc::clone(flight), false),
-            None => {
-                let flight = Arc::new(Flight::default());
-                flights.insert(key.to_string(), Arc::clone(&flight));
-                (flight, true)
+    fn join_flight(&self, key: &str) -> Result<(Arc<Flight>, bool), ReadError> {
+        self.with_flights(|flights| {
+            if let Some(flight) = flights.get(key) {
+                if !flight.finished.load(Ordering::Acquire) {
+                    return (Arc::clone(flight), false);
+                }
             }
-        }
+            let flight = Arc::new(Flight::default());
+            flights.insert(key.to_string(), Arc::clone(&flight));
+            (flight, true)
+        })
     }
 
     /// The phase-1 path: one object keyed by its exact URL.
@@ -499,9 +538,12 @@ impl GhBroker {
                 None => Served::failed(ReadError::Deferred, 0, None),
             };
         }
-        let (flight, leader) = self.join_flight(&key);
+        let (flight, leader) = match self.join_flight(&key) {
+            Ok(flight) => flight,
+            Err(error) => return Served::failed(error, 0, None),
+        };
         if !leader {
-            return match flight.wait() {
+            return match flight.wait(Deadline::after(FLIGHT_WAIT_BUDGET)) {
                 Ok(response) => Served::cache(response),
                 Err(error) => Served::failed(error, 0, None),
             };
@@ -629,6 +671,13 @@ impl GhBroker {
                 409,
                 error_json("deferred below the rate-limit floor; nothing stored"),
             ),
+            (Err(ReadError::FlightTimedOut), _) => {
+                (504, error_json("timed out waiting for the broker fetch"))
+            }
+            (Err(ReadError::StoreBusy), _) => (503, error_json("broker store is busy")),
+            (Err(ReadError::FlightRegistryBusy), _) => {
+                (503, error_json("broker flight registry is busy"))
+            }
             (Err(ReadError::Failed(error)), _) => (502, error_json(&error)),
         }
     }
@@ -742,19 +791,18 @@ impl Landing<'_> {
 
 impl Drop for Landing<'_> {
     fn drop(&mut self) {
-        self.flight
-            .finish(Err(ReadError::Failed("broker fetch aborted".into())));
-        let mut flights = self
-            .broker
-            .flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if flights
-            .get(self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, self.flight))
-        {
-            flights.remove(self.key);
+        if !self.flight.finished.load(Ordering::Acquire) {
+            self.flight
+                .finish(Err(ReadError::Failed("broker fetch aborted".into())));
         }
+        let _ = self.broker.with_flights(|flights| {
+            if flights
+                .get(self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, self.flight))
+            {
+                flights.remove(self.key);
+            }
+        });
     }
 }
 

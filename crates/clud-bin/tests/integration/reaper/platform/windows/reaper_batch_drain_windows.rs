@@ -75,7 +75,10 @@ fn a_process_burst_shares_one_host_scan_per_batch() {
         "could not spawn enough processes to exercise a burst (got {spawned})"
     );
     for mut child in children {
-        let _ = child.wait();
+        let _ = clud::sync::wait_child(
+            &mut child,
+            clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        );
     }
 
     // Let the listener finish draining. It blocks in 200 ms slices, so give it

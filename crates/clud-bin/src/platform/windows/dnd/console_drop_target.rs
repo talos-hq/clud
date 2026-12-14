@@ -417,17 +417,18 @@ pub(super) fn register(
         })
         .map_err(|_| RegisterError::WorkerSpawnFailed)?;
 
-    // 4. Block until the worker has either signaled OLE-init
-    //    success, OLE-init failure, or the channel was dropped
-    //    (worker panicked before sending). On failure, join the
-    //    worker and surface the error.
-    let init_result = init_rx
-        .recv()
-        .map_err(|_| RegisterError::WorkerSpawnFailed)?;
-
-    if let Err(err) = init_result {
+    // Wait for OLE initialization. A hung apartment must not stall startup.
+    let deadline = crate::sync::Deadline::after(Duration::from_secs(5));
+    let initialized = match crate::sync::recv(&init_rx, deadline) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(RegisterError::WorkerStartupTimeout),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RegisterError::WorkerSpawnFailed)
+        }
+    };
+    if let Err(err) = initialized {
         shutdown.signal();
-        let _ = worker.join();
+        let _ = crate::sync::join(worker, deadline);
         return Err(err);
     }
 

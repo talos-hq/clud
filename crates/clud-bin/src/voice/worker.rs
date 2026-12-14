@@ -24,17 +24,20 @@ impl VoiceWorker {
         let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
-        std::thread::spawn(move || {
-            while let Ok(command) = command_rx.recv() {
-                match command {
-                    WorkerCommand::Transcribe { audio } => {
-                        let result = transcribe_audio(&config, &audio);
-                        let event = match result {
-                            Ok(text) => WorkerEvent::Transcript(text),
-                            Err(err) => WorkerEvent::Error(err),
-                        };
-                        let _ = event_tx.send(event);
-                    }
+        std::thread::spawn(move || loop {
+            let command = match command_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(value) => value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match command {
+                WorkerCommand::Transcribe { audio } => {
+                    let result = transcribe_audio(&config, &audio);
+                    let event = match result {
+                        Ok(text) => WorkerEvent::Transcript(text),
+                        Err(err) => WorkerEvent::Error(err),
+                    };
+                    let _ = event_tx.send(event);
                 }
             }
         });

@@ -1099,11 +1099,14 @@ fn spawn_pump_forwarder<T, F>(
 {
     let spawned = std::thread::Builder::new()
         .name(name.to_string())
-        .spawn(move || {
-            while let Ok(message) = rx.recv() {
-                if tx.send(wrap(message)).is_err() {
-                    break;
-                }
+        .spawn(move || loop {
+            let message = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(value) => value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if tx.send(wrap(message)).is_err() {
+                break;
             }
         });
     if let Err(err) = spawned {

@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ fn job(repo_root: &str, path: &str) -> ReclaimJob {
 fn max_overlap(locks: &Arc<RepoLocks>, jobs: Vec<ReclaimJob>) -> usize {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let start = Arc::new(Barrier::new(jobs.len()));
+    let start = Arc::new(crate::sync::Rendezvous::new(jobs.len()));
     let handles: Vec<_> = jobs
         .into_iter()
         .map(|job| {
@@ -47,7 +47,11 @@ fn max_overlap(locks: &Arc<RepoLocks>, jobs: Vec<ReclaimJob>) -> usize {
                 Arc::clone(&start),
             );
             thread::spawn(move || {
-                start.wait();
+                start
+                    .wait(crate::sync::Deadline::after(
+                        std::time::Duration::from_secs(5),
+                    ))
+                    .expect("test participants reached the rendezvous");
                 serialize_by_repo(&locks, &job, || {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
@@ -58,7 +62,12 @@ fn max_overlap(locks: &Arc<RepoLocks>, jobs: Vec<ReclaimJob>) -> usize {
         })
         .collect();
     for h in handles {
-        h.join().unwrap();
+        crate::sync::join(
+            h,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
     peak.load(Ordering::SeqCst)
 }
@@ -75,7 +84,7 @@ fn two_reclaims_of_one_repo_never_overlap() {
         "#1632: git worktree remove/branch -D/prune on one repo must not run concurrently"
     );
     assert!(
-        locks.map.lock().unwrap().is_empty(),
+        crate::sync::lock_for_test(&locks.map).unwrap().is_empty(),
         "an idle repo keeps no lock entry"
     );
 }
@@ -111,8 +120,24 @@ fn reclaims_of_different_repos_still_run_concurrently() {
     };
     let ha = run(a.path(), tx_a, rx_b);
     let hb = run(b.path(), tx_b, rx_a);
-    assert!(ha.join().unwrap(), "repo A waited behind repo B");
-    assert!(hb.join().unwrap(), "repo B waited behind repo A");
+    assert!(
+        crate::sync::join(
+            ha,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        "repo A waited behind repo B"
+    );
+    assert!(
+        crate::sync::join(
+            hb,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        "repo B waited behind repo A"
+    );
 }
 
 #[test]
@@ -121,7 +146,7 @@ fn reservation_rows_take_no_lock() {
     let mut j = job("", "reserved");
     j.row.reservation = true;
     serialize_by_repo(&locks, &j, || {
-        assert!(locks.map.lock().unwrap().is_empty());
+        assert!(crate::sync::lock_for_test(&locks.map).unwrap().is_empty());
     });
 }
 

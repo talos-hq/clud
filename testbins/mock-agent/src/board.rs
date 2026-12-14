@@ -36,7 +36,11 @@ impl Api {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Option<serde_json::Value> {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        let mut stream = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
+            std::time::Duration::from_secs(2),
+        )
+        .ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
         let body = body.map(ToString::to_string).unwrap_or_default();
         let request = format!(

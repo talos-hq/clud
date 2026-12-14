@@ -99,7 +99,8 @@ impl ClientLeaseRegistry {
 
     #[cfg(test)]
     fn acquire_for_test(&self, identity: ProcessIdentity) -> usize {
-        let mut identities = self.identities.lock().expect("client leases poisoned");
+        let mut identities =
+            crate::sync::lock_for_test(&self.identities).expect("client leases poisoned");
         identities.insert(identity);
         identities.len()
     }

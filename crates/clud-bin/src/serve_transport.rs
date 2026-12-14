@@ -415,7 +415,11 @@ mod tests {
     #[test]
     fn cancellation_interrupts_a_stalled_tls_handshake() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (_server, _) = listener.accept().unwrap();
         let sockets = Arc::new(UpstreamSockets::default());
         let (started_tx, started_rx) = mpsc::channel();
@@ -431,14 +435,23 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         sockets.cancel();
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
-        worker.join().unwrap();
+        crate::sync::join(
+            worker,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(sockets.0.lock().unwrap().sockets.is_empty());
     }
 
     #[test]
     fn rejected_request_drain_is_bounded_when_the_body_never_arrives() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (_server, _) = listener.accept().unwrap();
         let started = Instant::now();
         drain_rejected_body(&mut client, 100, &AtomicBool::new(false)).unwrap();
@@ -448,7 +461,11 @@ mod tests {
     #[test]
     fn cancellation_poll_preserves_the_original_read_deadline_and_timeout() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (_server, _) = listener.accept().unwrap();
         let timeout = Duration::from_millis(250);
         client.set_read_timeout(Some(timeout)).unwrap();
@@ -469,7 +486,11 @@ mod tests {
     #[test]
     fn delayed_data_survives_polling_and_restores_blocking_mode() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -497,13 +518,22 @@ mod tests {
         assert!(stream.inner.read(&mut [0; 1]).is_err());
         assert!(started.elapsed() >= Duration::from_millis(80));
         finished_tx.send(()).unwrap();
-        server.join().unwrap();
+        crate::sync::join(
+            server,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
     fn writes_under_backpressure_preserve_every_byte() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         client
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -522,7 +552,15 @@ mod tests {
         };
         stream.write_all(&payload).unwrap();
         drop(stream);
-        assert_eq!(server.join().unwrap(), payload);
+        assert_eq!(
+            crate::sync::join(
+                server,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            payload
+        );
     }
 
     #[test]
@@ -559,14 +597,23 @@ mod tests {
         assert!(!observed
             .windows(b"tls-secret-canary".len())
             .any(|part| part == b"tls-secret-canary"));
-        server.join().unwrap();
+        crate::sync::join(
+            server,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(sockets.0.lock().unwrap().sockets.is_empty());
     }
 
     #[test]
     fn tracked_connector_closes_its_stream_and_releases_the_lease() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (_server, _) = listener.accept().unwrap();
         let sockets = Arc::new(UpstreamSockets::default());
         let connector = TrackedTlsConnector {
@@ -586,14 +633,23 @@ mod tests {
         sockets.cancel();
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!matches!(result, Ok(count) if count > 0));
-        worker.join().unwrap();
+        crate::sync::join(
+            worker,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(sockets.0.lock().unwrap().sockets.is_empty());
     }
 
     #[test]
     fn cancellation_unblocks_an_upstream_read_and_rejects_late_connections() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &listener.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (server, _) = listener.accept().unwrap();
         let sockets = Arc::new(UpstreamSockets::default());
         let lease = sockets.register(&client).unwrap();
@@ -613,7 +669,12 @@ mod tests {
         sockets.cancel();
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!matches!(result, Ok(count) if count > 0));
-        worker.join().unwrap();
+        crate::sync::join(
+            worker,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         drop(lease);
         assert!(sockets.register(&server).is_err());
         assert!(sockets.0.lock().unwrap().sockets.is_empty());

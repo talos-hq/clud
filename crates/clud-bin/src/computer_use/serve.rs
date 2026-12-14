@@ -174,7 +174,8 @@ fn spawn_driver(driver: &Path, env: Vec<(String, String)>) -> Result<lazy_mcp::D
         recv: Box::new(move || next_line(&reader, StreamKind::Stdout)),
         finish: Box::new(move || {
             let _ = finisher.close_stdin();
-            finisher.wait(None).unwrap_or(1)
+            crate::subprocess::wait_or_kill(&finisher, std::time::Duration::from_secs(5))
+                .unwrap_or(1)
         }),
         // The driver is the server; when it exits, so does clud's front.
         on_exit: Box::new(move || std::process::exit(exiter.wait(None).unwrap_or(1))),

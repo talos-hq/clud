@@ -73,7 +73,8 @@ pub fn run(bucket: &str, target: Option<String>, command: &[String]) -> i32 {
         eprintln!("clud test run: failed to start {:?}", command[0]);
         return 127;
     }
-    let exit_code = process.wait(None).unwrap_or(1);
+    let exit_code = crate::subprocess::wait_or_kill(&process, std::time::Duration::from_secs(3600))
+        .unwrap_or(1);
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

@@ -177,7 +177,7 @@ fn run_shell(command: &str, repo_root: &Path) -> i32 {
         eprintln!("[clud pr-check] failed to start {command:?}: {error}");
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    crate::subprocess::wait_or_kill(&process, std::time::Duration::from_secs(1800)).unwrap_or(1)
 }
 
 /// `clud pr-check`: run the current repo's declared checks.

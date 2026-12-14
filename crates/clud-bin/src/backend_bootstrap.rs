@@ -715,8 +715,7 @@ pub(crate) fn run_verified_codex_installer_with_parent_env(
     process
         .start()
         .map_err(|e| format!("cannot start installer: {e}"))?;
-    let code = process
-        .wait(None)
+    let code = crate::subprocess::wait_or_kill(&process, std::time::Duration::from_secs(900))
         .map_err(|e| format!("cannot wait for installer: {e}"))?;
     if code == 0 {
         Ok(())
@@ -1025,8 +1024,7 @@ pub(crate) fn interactive_command_status(
     process
         .start()
         .map_err(|err| format!("failed to start command: {err}"))?;
-    process
-        .wait(None)
+    crate::subprocess::wait_or_kill(&process, std::time::Duration::from_secs(900))
         .map_err(|err| format!("failed to wait for command: {err}"))
 }
 

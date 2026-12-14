@@ -232,7 +232,7 @@ impl EnvScanCache {
     /// Seed the cache without scanning. Test-only.
     #[cfg(test)]
     pub fn seed_for_test(&self, scan: EnvScan, at: Instant) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = crate::sync::lock_for_test(&self.inner).unwrap_or_else(|e| e.into_inner());
         *guard = Some(CachedScan {
             at,
             scan: Arc::new(scan),

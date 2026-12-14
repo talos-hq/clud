@@ -314,7 +314,12 @@ fn captured_subprocess_output_is_forwardable_before_exit() {
         "first line was not forwardable before exit"
     );
 
-    assert_eq!(process.wait(None).unwrap(), 7);
+    assert_eq!(
+        process
+            .wait(Some(std::time::Duration::from_secs(5)))
+            .unwrap(),
+        7
+    );
     let _ = drain_passthrough_output_to(&process, emitted, &mut stdout, &mut stderr);
     assert!(
         stderr.windows(b"second\n".len()).any(|w| w == b"second\n"),

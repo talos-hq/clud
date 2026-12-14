@@ -604,7 +604,7 @@ fn a_disabled_watcher_stops_inert() {
 #[test]
 fn a_responsive_thread_is_joined() {
     let mut watcher = BannerWatcher::spawn_body(|stop_rx| {
-        let _ = stop_rx.recv();
+        let _ = stop_rx.recv_timeout(std::time::Duration::from_secs(2));
     });
     let started = Instant::now();
     assert_eq!(watcher.stop(), StopOutcome::Joined);
@@ -624,7 +624,7 @@ fn a_thread_that_misses_the_deadline_is_detached_not_waited_for() {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let mut watcher = BannerWatcher::spawn_body(move |_stop_rx| {
         // Stand-in for a sysinfo refresh that outlives the budget.
-        let _ = release_rx.recv();
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
     });
     let budget = Duration::from_millis(50);
     let started = Instant::now();

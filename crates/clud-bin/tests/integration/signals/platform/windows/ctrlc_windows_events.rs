@@ -61,7 +61,11 @@ fn ctrl_break_event_is_reported_as_ctrl_break() {
     reader
         .read_line(&mut kind_line)
         .expect("read reported kind from probe");
-    let status = child.wait().expect("wait for probe");
+    let status = clud::sync::wait_child(
+        &mut child,
+        clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("wait for probe");
     assert!(status.success(), "probe must exit 0, got {status:?}");
 
     assert_eq!(

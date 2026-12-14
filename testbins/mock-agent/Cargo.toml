@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+clud-sync = { path = "../../crates/clud-sync" }
 serde_json = "1"
 terminal_size = "0.4"
 sysinfo = "0.37"

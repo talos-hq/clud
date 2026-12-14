@@ -1232,7 +1232,14 @@ fn daemon_create_session(
             if snapshot.exit_code.is_some() {
                 break;
             }
-            if TcpStream::connect(("127.0.0.1", snapshot.worker_port)).is_ok() {
+            if TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], snapshot.worker_port)),
+                budget
+                    .saturating_sub(ready_started.elapsed())
+                    .clamp(Duration::from_millis(1), Duration::from_millis(250)),
+            )
+            .is_ok()
+            {
                 break;
             }
             if let Ok(updated) =
@@ -1882,7 +1889,12 @@ mod tests {
                 }));
             }
             for worker in workers {
-                worker.join().unwrap();
+                crate::sync::join(
+                    worker,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline")
+                .unwrap();
             }
         });
         let key = CheckoutKey {
@@ -1890,7 +1902,8 @@ mod tests {
             common_git_dir: "/repo/.git".into(),
         };
         let call = |request: CheckoutRequest| {
-            let mut stream = TcpStream::connect(address).unwrap();
+            let mut stream =
+                TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)).unwrap();
             serde_json::to_writer(&mut stream, &request).unwrap();
             stream.write_all(b"\n").unwrap();
             let mut line = String::new();
@@ -1951,7 +1964,12 @@ mod tests {
         );
         drop(presence);
         drop(second_presence);
-        server.join().unwrap();
+        crate::sync::join(
+            server,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(observed_claims.who(&key, None).is_empty());
     }
 
@@ -2401,7 +2419,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok(info) = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)) {
-                if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
+                if TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+                    std::time::Duration::from_secs(2),
+                )
+                .is_ok()
+                {
                     return info;
                 }
             }
@@ -2424,7 +2447,11 @@ mod tests {
         format: DaemonWireFormat,
     ) -> (DaemonResponse, String) {
         let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)).unwrap();
-        let mut stream = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        let mut stream = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let bytes = encode_daemon_request_line(request, format).unwrap();
         stream.write_all(&bytes).unwrap();
         stream.flush().unwrap();
@@ -2458,7 +2485,11 @@ mod tests {
 
     fn send_raw_daemon_request_line(state_dir: &Path, request_line: &str) -> String {
         let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)).unwrap();
-        let mut stream = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        let mut stream = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         stream.write_all(request_line.as_bytes()).unwrap();
         stream.write_all(b"\n").unwrap();
         stream.flush().unwrap();
@@ -2481,7 +2512,15 @@ mod tests {
         wait_for_daemon_ready(&state_dir);
 
         flag.store(true, Ordering::SeqCst);
-        assert_eq!(daemon_thread.join().unwrap(), 0);
+        assert_eq!(
+            crate::sync::join(
+                daemon_thread,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            0
+        );
         assert!(!daemon_info_path(&state_dir).exists());
     }
 
@@ -2497,7 +2536,15 @@ mod tests {
 
         info.pid = std::process::id().wrapping_add(1);
         write_json_file(&daemon_info_path(&state_dir), &info).unwrap();
-        assert_eq!(daemon_thread.join().unwrap(), 0);
+        assert_eq!(
+            crate::sync::join(
+                daemon_thread,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            0
+        );
         let after = read_json_file::<DaemonInfo>(&daemon_info_path(&state_dir)).unwrap();
         assert_eq!(after.pid, info.pid, "successor's daemon.json must survive");
     }
@@ -2527,7 +2574,8 @@ mod tests {
         let daemon = thread::spawn(move || {
             DAEMON_READY.with(|slot| *slot.borrow_mut() = Some(ready_tx));
             if let Some(gate) = gate {
-                gate.recv().unwrap();
+                gate.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
             }
             run_daemon(&dir, &flag)
         });
@@ -2574,7 +2622,9 @@ mod tests {
             address_space_limit_bytes: None,
         });
         process.start().unwrap();
-        let code = process.wait(None).unwrap();
+        let code = process
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let stdout = process.drain_stream_raw(running_process::StreamKind::Stdout);
         let stderr = process.drain_stream_raw(running_process::StreamKind::Stderr);
         assert_eq!(
@@ -2608,16 +2658,39 @@ mod tests {
         let thread_flag = Arc::clone(&flag);
         let (daemon, ready_rx) = spawn_ready_daemon(dir, thread_flag, Some(release_rx));
         let waiter = thread::spawn(move || {
-            result_tx.send(ready_rx.recv().is_ok()).unwrap();
+            result_tx
+                .send(
+                    ready_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .is_ok(),
+                )
+                .unwrap();
         });
         let early = result_rx.recv_timeout(Duration::from_secs(6));
         let stayed_blocked = matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
         release_tx.send(()).unwrap();
-        let ready = early.unwrap_or_else(|_| result_rx.recv().unwrap());
+        let ready = early.unwrap_or_else(|_| {
+            result_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        });
         // Always stop and join our own daemon, including on the RED path.
         flag.store(true, Ordering::SeqCst);
-        assert_eq!(daemon.join().unwrap(), 0);
-        waiter.join().unwrap();
+        assert_eq!(
+            crate::sync::join(
+                daemon,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            0
+        );
+        crate::sync::join(
+            waiter,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(
             stayed_blocked,
             "readiness must wait until startup is released"
@@ -2645,9 +2718,13 @@ mod tests {
             let (dir, thread_flag) = (state_dir.clone(), Arc::clone(&flag));
             let (daemon_thread, ready) = spawn_ready_daemon(dir, thread_flag, None);
             let info = ready
-                .recv()
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .expect("daemon exited before publishing readiness");
-            let _idle = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+            let _idle = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+                std::time::Duration::from_secs(2),
+            )
+            .unwrap();
 
             let started = Instant::now();
             if use_flag {
@@ -2663,7 +2740,15 @@ mod tests {
                 );
                 assert!(matches!(response, DaemonResponse::ShutdownAck { .. }));
             }
-            assert_eq!(daemon_thread.join().unwrap(), 0);
+            assert_eq!(
+                crate::sync::join(
+                    daemon_thread,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+                )
+                .expect("worker finished before the test deadline")
+                .unwrap(),
+                0
+            );
             assert!(
                 started.elapsed() < bound,
                 "daemon took {:?} to stop (use_flag={use_flag})",
@@ -2717,7 +2802,15 @@ mod tests {
             prost_line.starts_with("CLUD-FRAME/1 434c5544 "),
             "prost request should receive a prost daemon response: {prost_line:?}"
         );
-        assert_eq!(daemon_thread.join().unwrap(), 0);
+        assert_eq!(
+            crate::sync::join(
+                daemon_thread,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            0
+        );
         assert!(
             !daemon_info_path(&state_dir).exists(),
             "daemon should remove daemon.json during shutdown"
@@ -2777,7 +2870,15 @@ mod tests {
         let shutdown_json: serde_json::Value = serde_json::from_str(&shutdown_line).unwrap();
         assert_eq!(shutdown_json["op"], "shutdown_ack");
         assert_eq!(shutdown_json["pid"], info.pid);
-        assert_eq!(daemon_thread.join().unwrap(), 0);
+        assert_eq!(
+            crate::sync::join(
+                daemon_thread,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            0
+        );
         assert!(
             !daemon_info_path(&state_dir).exists(),
             "daemon should remove daemon.json during shutdown"
@@ -2894,7 +2995,15 @@ mod tests {
             shutdown_line.starts_with("CLUD-FRAME/1 434c5544 "),
             "prost shutdown should receive a prost daemon response: {shutdown_line:?}"
         );
-        assert_eq!(daemon_thread.join().unwrap(), 0);
+        assert_eq!(
+            crate::sync::join(
+                daemon_thread,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap(),
+            0
+        );
     }
 
     #[test]

@@ -305,7 +305,12 @@ mod tests {
             std::fs::write(target, record(json!("2.1.306"), "session")).unwrap();
         });
         assert!(reason_for(&payload, None).is_none());
-        writer.join().unwrap();
+        crate::sync::join(
+            writer,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]

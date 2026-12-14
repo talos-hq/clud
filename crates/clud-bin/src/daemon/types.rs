@@ -1186,7 +1186,7 @@ mod resize_tests {
         runtime.resize(40, 120);
 
         {
-            let guard = process.handles.lock().expect("handles");
+            let guard = crate::sync::lock_for_test(&process.handles).expect("handles");
             let handles = guard.as_ref().expect("handles present");
             let after = handles.master.get_size().expect("get_size");
             assert_eq!(

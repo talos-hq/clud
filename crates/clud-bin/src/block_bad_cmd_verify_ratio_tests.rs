@@ -311,7 +311,12 @@ fn concurrent_hook_invocations_do_not_lose_ledger_updates() {
         })
         .collect();
     for handle in handles {
-        handle.join().unwrap();
+        crate::sync::join(
+            handle,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
     let (_, ledger) = load(&session_file(dir.path(), "s1"));
     assert_eq!(ledger.window.len(), 8);

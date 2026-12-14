@@ -102,7 +102,12 @@ fn concurrent_updates_do_not_lose_writes() {
         })
         .collect();
     for handle in handles {
-        handle.join().unwrap();
+        crate::sync::join(
+            handle,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
     assert_eq!(read(&dir, "/work/a").sessions.len(), 8);
 }

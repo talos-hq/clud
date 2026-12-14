@@ -315,8 +315,18 @@ fn concurrent_normalization_serializes_via_lock() {
     thread::sleep(Duration::from_millis(5));
     let t2 = thread::spawn(move || run(&clud_dir2, &hooks_path2));
 
-    let (a_outcome, _) = t1.join().unwrap();
-    let (b_outcome, _) = t2.join().unwrap();
+    let (a_outcome, _) = crate::sync::join(
+        t1,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
+    let (b_outcome, _) = crate::sync::join(
+        t2,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
     let total = a_outcome.changed() + b_outcome.changed();
     assert_eq!(
         total, 1,

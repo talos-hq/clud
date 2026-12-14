@@ -159,7 +159,11 @@ fn spawn_worker_handler(
             None,
         )
     });
-    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -187,7 +191,13 @@ fn worker_attach_live_path_preserves_json_wire() {
     assert!(matches!(message, WorkerServerMessage::Attached { .. }));
     drop(reader);
     drop(stream);
-    assert!(handle.join().unwrap().is_ok());
+    assert!(crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .is_ok());
 }
 
 #[test]
@@ -250,7 +260,13 @@ fn worker_attach_live_path_accepts_prost_messages() {
 
     drop(reader);
     drop(stream);
-    assert!(handle.join().unwrap().is_ok());
+    assert!(crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +369,11 @@ fn the_first_attach_window_opens_at_exit_and_closes_on_attach_or_grace() {
     );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let stream = std::net::TcpStream::connect_timeout(
+        &listener.local_addr().unwrap(),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     let (client_id, ..) = shared.attach_client(stream).unwrap();
     shared.detach_client(client_id);
     assert!(

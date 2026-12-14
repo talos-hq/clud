@@ -548,11 +548,13 @@ mod tests {
         console.output(b"operator-1 ");
         console.output(b"operator-2");
         console.settle();
-        let shown = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let shown =
+            String::from_utf8_lossy(&crate::sync::lock_for_test(&written).unwrap()).into_owned();
         assert!(!shown.contains("operator"), "{shown}");
         console.hold(false);
         console.settle();
-        let shown = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let shown =
+            String::from_utf8_lossy(&crate::sync::lock_for_test(&written).unwrap()).into_owned();
         assert!(shown.contains("operator-1 operator-2"), "{shown}");
         assert_eq!(console.pending.load(Ordering::Relaxed), 0);
     }
@@ -562,7 +564,7 @@ mod tests {
 
     impl Write for Stalled {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let _ = self.0.recv();
+            let _ = self.0.recv_timeout(std::time::Duration::from_secs(1));
             self.1.lock().unwrap().extend_from_slice(bytes);
             Ok(bytes.len())
         }
@@ -588,8 +590,9 @@ mod tests {
         drop(console);
         // Drop's wait is bounded, so a loaded machine may still be writing.
         let deadline = Instant::now() + Duration::from_secs(30);
-        let shown =
-            |needle: &str| String::from_utf8_lossy(&written.lock().unwrap()).contains(needle);
+        let shown = |needle: &str| {
+            String::from_utf8_lossy(&crate::sync::lock_for_test(&written).unwrap()).contains(needle)
+        };
         while !(shown("Operator: still here") && shown("were not shown here"))
             && Instant::now() < deadline
         {

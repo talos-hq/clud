@@ -701,10 +701,10 @@ pub(crate) fn reset_for_test() {
     OBSERVED_SIGNAL_ORIGIN.store(ORIGIN_UNRECORDED, Ordering::SeqCst);
     OBSERVED_PRESS_KIND.store(PRESS_KIND_UNRECORDED, Ordering::SeqCst);
     OBSERVED_ELAPSED_SINCE_PRIOR_MS.store(0, Ordering::SeqCst);
-    if let Ok(mut g) = HANDOFF_OUTCOME.lock() {
+    if let Ok(mut g) = crate::sync::lock_for_test(&HANDOFF_OUTCOME) {
         *g = None;
     }
-    if let Ok(mut g) = FORENSICS.lock() {
+    if let Ok(mut g) = crate::sync::lock_for_test(&FORENSICS) {
         *g = None;
     }
 }

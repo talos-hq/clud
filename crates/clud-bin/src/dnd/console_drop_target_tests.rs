@@ -27,13 +27,15 @@ fn dispatch_forwards_parsed_paths_to_injector() {
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured);
     let injector: DropInjector = Box::new(move |paths: &[String]| {
-        captured_clone.lock().unwrap().extend_from_slice(paths);
+        crate::sync::lock_for_test(&captured_clone)
+            .unwrap()
+            .extend_from_slice(paths);
     });
     let bytes = make_dropfiles_wide(&[r"C:\test\a.txt", r"C:\test\b.txt"]);
 
     dispatch_dropfiles_to_injector(&bytes, &injector);
 
-    let got = captured.lock().unwrap().clone();
+    let got = crate::sync::lock_for_test(&captured).unwrap().clone();
     assert_eq!(got, vec![r"C:\test\a.txt", r"C:\test\b.txt"]);
 }
 
@@ -42,12 +44,12 @@ fn dispatch_with_empty_buffer_does_not_invoke_injector() {
     let calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
     let calls_clone = Arc::clone(&calls);
     let injector: DropInjector = Box::new(move |_paths: &[String]| {
-        *calls_clone.lock().unwrap() += 1;
+        *crate::sync::lock_for_test(&calls_clone).unwrap() += 1;
     });
 
     dispatch_dropfiles_to_injector(&[], &injector);
 
-    assert_eq!(*calls.lock().unwrap(), 0);
+    assert_eq!(*crate::sync::lock_for_test(&calls).unwrap(), 0);
 }
 
 #[test]
@@ -57,13 +59,13 @@ fn dispatch_with_malformed_buffer_does_not_invoke_injector() {
     let calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
     let calls_clone = Arc::clone(&calls);
     let injector: DropInjector = Box::new(move |_paths: &[String]| {
-        *calls_clone.lock().unwrap() += 1;
+        *crate::sync::lock_for_test(&calls_clone).unwrap() += 1;
     });
 
     let truncated = vec![0u8; DROPFILES_HEADER_SIZE - 1];
     dispatch_dropfiles_to_injector(&truncated, &injector);
 
-    assert_eq!(*calls.lock().unwrap(), 0);
+    assert_eq!(*crate::sync::lock_for_test(&calls).unwrap(), 0);
 }
 
 #[test]
@@ -71,13 +73,15 @@ fn dispatch_normalizes_paths_before_injection() {
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured);
     let injector: DropInjector = Box::new(move |paths: &[String]| {
-        captured_clone.lock().unwrap().extend_from_slice(paths);
+        crate::sync::lock_for_test(&captured_clone)
+            .unwrap()
+            .extend_from_slice(paths);
     });
 
     let bytes = make_dropfiles_wide(&[r"C:\Users\me\Документы\file.txt"]);
     dispatch_dropfiles_to_injector(&bytes, &injector);
 
-    let got = captured.lock().unwrap().clone();
+    let got = crate::sync::lock_for_test(&captured).unwrap().clone();
     assert_eq!(got, vec![r"C:\Users\me\Документы\file.txt"]);
 }
 
@@ -255,7 +259,12 @@ fn registration_loop_refreshes_periodically() {
         std::thread::sleep(Duration::from_millis(10));
     }
     shutdown.signal();
-    let result = handle.join().expect("worker panicked");
+    let result = crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("worker panicked");
     result.expect("loop ok");
 
     let n = calls.load(Ordering::SeqCst);
@@ -289,7 +298,12 @@ fn registration_loop_exits_promptly_on_shutdown_during_initial_delay() {
     shutdown.signal();
 
     let start = std::time::Instant::now();
-    let _ = handle.join().expect("worker panicked");
+    let _ = crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("worker panicked");
     let elapsed = start.elapsed();
 
     // Worker should exit within 500ms (responsive_sleep wakes

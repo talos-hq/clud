@@ -21,9 +21,14 @@ fn spawn_test_worker_with_tick(
     tick_secs: &str,
 ) -> (
     mpsc::Sender<RegistryMsg>,
-    std::sync::MutexGuard<'static, ()>,
+    crate::sync::Held<std::sync::MutexGuard<'static, ()>>,
 ) {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = crate::sync::lock_until(
+        &TEST_LOCK,
+        crate::sync::Deadline::after(Duration::from_secs(30)),
+    )
+    .expect("GC test fixture became available")
+    .unwrap_or_else(|e| e.into_inner());
     // Bind the worker to this test's file directly: a process-global
     // `CLUD_DATA_DB` set here can be swapped by any other test thread
     // between the set and the open ("Database already open").
@@ -332,13 +337,20 @@ fn a_slow_reply_is_absorbed_by_the_callers_deadline() {
         // Stall past the per-call budget, the way a real worker does while
         // grinding through a bulk purge. The caller abandons this first reply,
         // exactly as in production.
-        let first = rx.recv().expect("a request");
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("a request");
         thread::sleep(Duration::from_millis(120));
         if let RegistryMsg::Op(req) = first {
             let _ = req.reply_tx.send(GcReply::ListOk { rows: Vec::new() });
         }
         // Answer every retry promptly.
-        while let Ok(msg) = rx.recv() {
+        loop {
+            let msg = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(value) => value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             if let RegistryMsg::Op(req) = msg {
                 let _ = req.reply_tx.send(GcReply::ListOk { rows: Vec::new() });
             }
@@ -354,7 +366,11 @@ fn a_slow_reply_is_absorbed_by_the_callers_deadline() {
     );
     assert!(rows.is_empty());
     drop(tx);
-    let _ = worker.join();
+    let _ = crate::sync::join(
+        worker,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline");
 }
 
 #[test]

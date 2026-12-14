@@ -123,7 +123,12 @@ mod tests {
                 "a save exposed an empty registry"
             );
         }
-        writer.join().unwrap();
+        crate::sync::join(
+            writer,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert_eq!(load(&dir), BTreeSet::from([100]));
     }
 

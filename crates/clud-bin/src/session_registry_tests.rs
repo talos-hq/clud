@@ -472,7 +472,12 @@ fn acquire_lock_serializes_callers() {
     let waiter_acquired = now_ms();
     let _guard = acquire_lock_at(&lock_path).expect("waiter lock");
     let waiter_unblocked = now_ms();
-    holder.join().expect("holder join");
+    crate::sync::join(
+        holder,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("holder join");
 
     // The waiter's unblock time should be at or after the holder's
     // release time. Generous epsilon (50ms) for clock skew between

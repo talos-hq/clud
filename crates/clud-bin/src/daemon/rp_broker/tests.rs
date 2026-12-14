@@ -78,7 +78,12 @@ fn wait_for_daemon_ready(state_dir: &Path) -> DaemonInfo {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(info) = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)) {
-            if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
+            if TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+                std::time::Duration::from_secs(2),
+            )
+            .is_ok()
+            {
                 return info;
             }
         }
@@ -136,7 +141,11 @@ fn tier1_identity_sidecar_exists_by_the_time_daemon_reports_ready() {
 
     let info = wait_for_daemon_ready(&state_dir);
     let sidecar = read_daemon_identity_file(&daemon_identity_path(&state_dir));
-    let mut stream = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     use std::io::{BufRead, BufReader, Write as _};
     let request = serde_json::to_string(&DaemonRequest::Shutdown {
         client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -148,7 +157,12 @@ fn tier1_identity_sidecar_exists_by_the_time_daemon_reports_ready() {
     stream.flush().unwrap();
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).unwrap();
-    let joined = daemon_thread.join().unwrap();
+    let joined = crate::sync::join(
+        daemon_thread,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
     assert!(
         sidecar.is_some(),
         "daemon.json was published before the identity sidecar (exit={joined})"
@@ -245,7 +259,15 @@ fn tier1_frame_lane_serves_probe_and_clud_requests_end_to_end() {
     ));
     drop(client);
 
-    assert_eq!(daemon_thread.join().unwrap(), 0);
+    assert_eq!(
+        crate::sync::join(
+            daemon_thread,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        0
+    );
     assert!(
         read_daemon_identity_file(&daemon_identity_path(&state_dir)).is_none(),
         "daemon should remove the identity sidecar during shutdown"
@@ -272,7 +294,11 @@ fn tier1_disable_env_skips_frame_lane_entirely() {
     // versioned and generation-scoped: this test is about the frame lane being
     // disabled, not about shutdown authority, and an unversioned request is now
     // refused on purpose.
-    let mut stream = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     use std::io::{BufRead, BufReader, Write as _};
     let request = serde_json::to_string(&super::super::types::DaemonRequest::Shutdown {
         client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -286,7 +312,15 @@ fn tier1_disable_env_skips_frame_lane_entirely() {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     assert!(line.contains("shutdown_ack"));
-    assert_eq!(daemon_thread.join().unwrap(), 0);
+    assert_eq!(
+        crate::sync::join(
+            daemon_thread,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        0
+    );
 }
 
 /// Client wiring (#385 item 1): `send_daemon_request` uses the
@@ -350,7 +384,15 @@ fn tier1_client_round_trips_via_frame_lane_and_falls_back_to_tcp() {
     )
     .expect("shutdown via TCP fallback");
     assert!(matches!(response, DaemonResponse::ShutdownAck { .. }));
-    assert_eq!(daemon_thread.join().unwrap(), 0);
+    assert_eq!(
+        crate::sync::join(
+            daemon_thread,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        0
+    );
 }
 
 /// The `RUNNING_PROCESS_FAKE_BACKEND` seam redirects the client to
@@ -397,7 +439,15 @@ fn tier1_fake_backend_seam_overrides_cached_endpoint() {
         .expect("shutdown via seam");
         assert!(matches!(response, DaemonResponse::ShutdownAck { .. }));
     }
-    assert_eq!(daemon_thread.join().unwrap(), 0);
+    assert_eq!(
+        crate::sync::join(
+            daemon_thread,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5))
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap(),
+        0
+    );
 }
 
 /// `.servicedef` packaging (#385 item 4): the install helper writes
@@ -631,7 +681,13 @@ fn superseded_lane_cleanup_keeps_the_newer_bound_socket() {
         move || interprocess::local_socket::Stream::connect(local_socket_name(&path).unwrap())
     });
     listener.accept().expect("accept");
-    connect.join().unwrap().expect("connect to newer socket");
+    crate::sync::join(
+        connect,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap()
+    .expect("connect to newer socket");
 }
 
 /// Inode reuse: A's recorded socket identity equals B's real socket, but the

@@ -88,11 +88,10 @@ impl LinuxCapture {
             .map_err(|err| format!("failed to wait for arecord process: {err}"))?;
 
         self.reader_done.store(true, Ordering::Release);
-        let reader_result = self
-            .reader
-            .take()
-            .expect("arecord reader thread exists")
-            .join()
+        let reader = self.reader.take().expect("arecord reader thread exists");
+        let deadline = crate::sync::Deadline::after(Duration::from_secs(2));
+        let reader_result = crate::sync::join(reader, deadline)
+            .map_err(|_| "arecord reader did not stop before its deadline".to_string())?
             .map_err(|_| "arecord reader thread panicked".to_string())?;
 
         let stderr_text = captured_stderr_text(&self.process);

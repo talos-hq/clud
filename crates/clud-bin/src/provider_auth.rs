@@ -946,14 +946,14 @@ mod tests {
             if self.unavailable {
                 return Err(SecretStoreError::Unavailable);
             }
-            Ok(self.secret.lock().unwrap().clone())
+            Ok(crate::sync::lock_for_test(&self.secret).unwrap().clone())
         }
 
         fn set(&self, secret: &str) -> Result<(), SecretStoreError> {
             if self.unavailable {
                 return Err(SecretStoreError::Unavailable);
             }
-            *self.secret.lock().unwrap() = Some(secret.to_string());
+            *crate::sync::lock_for_test(&self.secret).unwrap() = Some(secret.to_string());
             Ok(())
         }
 
@@ -961,7 +961,7 @@ mod tests {
             if self.unavailable {
                 return Err(SecretStoreError::Unavailable);
             }
-            *self.secret.lock().unwrap() = None;
+            *crate::sync::lock_for_test(&self.secret).unwrap() = None;
             Ok(())
         }
     }
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(report.contains("sha256"));
         assert!(!report.contains(good_shape));
 
-        *store.secret.lock().unwrap() =
+        *crate::sync::lock_for_test(&store.secret).unwrap() =
             Some("sk-0123456789abcdef\u{200b}0123456789abcdef".to_string());
         let mut output = Vec::new();
         let code = run_with_probe(
@@ -1081,7 +1081,7 @@ mod tests {
             .unwrap()
             .contains("status: malformed"));
 
-        *store.secret.lock().unwrap() = Some(format!("{good_shape} "));
+        *crate::sync::lock_for_test(&store.secret).unwrap() = Some(format!("{good_shape} "));
         let mut output = Vec::new();
         let code = run_with_probe(
             descriptor,
@@ -1147,7 +1147,12 @@ mod tests {
             .unwrap();
         });
         assert_eq!(probe_key_at(&url, key), ProbeOutcome::Accepted);
-        worker.join().unwrap();
+        crate::sync::join(
+            worker,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/probe", listener.local_addr().unwrap());
@@ -1168,7 +1173,12 @@ mod tests {
             .unwrap();
         });
         let rejected = probe_key_at(&url, key);
-        worker.join().unwrap();
+        crate::sync::join(
+            worker,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(matches!(
             rejected,
             ProbeOutcome::Rejected { status: 401, .. }
@@ -1185,7 +1195,12 @@ mod tests {
             drop(stream);
         });
         assert_eq!(probe_key_at(&url, key), ProbeOutcome::Unavailable);
-        worker.join().unwrap();
+        crate::sync::join(
+            worker,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]

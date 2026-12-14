@@ -316,7 +316,12 @@ impl Drop for ForegroundCheckoutPresence {
         // The session has exited and restored the terminal by now, so the
         // presence thread's notice is printed here rather than over the
         // harness's live screen (#2163).
-        if let Some(Ok(Some(notice))) = self.thread.take().map(JoinHandle::join) {
+        let deadline = crate::sync::Deadline::after(Duration::from_secs(2));
+        let presence = self
+            .thread
+            .take()
+            .map(|thread| crate::sync::join(thread, deadline));
+        if let Some(Ok(Ok(Some(notice)))) = presence {
             eprintln!("{notice}");
         }
         let _ = fs::remove_file(&self.claim_intent_path);
@@ -1077,7 +1082,11 @@ mod tests {
     fn presence_thread_disables_itself_when_a_newer_daemon_replaces_its_own() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let old_daemon = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = TcpStream::connect(old_daemon.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect_timeout(
+            &old_daemon.local_addr().unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         let (old_connection, _) = old_daemon.accept().unwrap();
 
         let (ended_tx, ended_rx) = std::sync::mpsc::channel();
@@ -1108,7 +1117,12 @@ mod tests {
                 stop.store(true, Ordering::SeqCst);
                 panic!("presence thread kept retrying against a newer daemon")
             });
-        presence.join().unwrap();
+        crate::sync::join(
+            presence,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert!(
             matches!(end, PresenceEnd::Disabled(ref error)
                 if super::super::client::is_incompatible_daemon_error(error)),

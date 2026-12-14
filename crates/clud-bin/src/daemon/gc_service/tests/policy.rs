@@ -45,7 +45,7 @@ pub(super) fn spawn_test_worker(
     db_path: &Path,
 ) -> (
     mpsc::Sender<RegistryMsg>,
-    std::sync::MutexGuard<'static, ()>,
+    crate::sync::Held<std::sync::MutexGuard<'static, ()>>,
 ) {
     spawn_test_worker_with_tick(db_path, "0")
 }

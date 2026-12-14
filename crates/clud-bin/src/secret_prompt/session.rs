@@ -457,7 +457,12 @@ mod tests {
             Session::begin(ours, consent, None),
             Err(Failure::Unavailable)
         ));
-        handle.join().unwrap();
+        crate::sync::join(
+            handle,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -568,7 +573,12 @@ mod tests {
         assert_eq!(session.answer().ok().unwrap().secret.as_str(), "right");
         session.send(&Reply::Accepted).unwrap();
         session.wait_closed();
-        lokr.join().unwrap();
+        crate::sync::join(
+            lokr,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -599,7 +609,12 @@ mod tests {
         .unwrap();
         assert_eq!(session.answer().ok().unwrap().secret.as_str(), "pw");
         assert_eq!(count.get(), 1);
-        lokr.join().unwrap();
+        crate::sync::join(
+            lokr,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]
@@ -622,7 +637,12 @@ mod tests {
             };
             let mut session = Session::begin(channel, elevation(), None).ok().unwrap();
             assert_eq!(session.answer().err(), Some(expected));
-            lokr.join().unwrap();
+            crate::sync::join(
+                lokr,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap();
         }
         let Some((channel, lokr)) = fake_lokr(|lokr| {
             hello(lokr);
@@ -631,7 +651,12 @@ mod tests {
             return;
         };
         let mut session = Session::begin(channel, elevation(), None).ok().unwrap();
-        lokr.join().unwrap();
+        crate::sync::join(
+            lokr,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert_eq!(session.answer().err(), Some(Failure::Sink));
     }
 
@@ -649,12 +674,22 @@ mod tests {
             Session::begin(channel, elevation(), None).err(),
             Some(Failure::Unavailable)
         );
-        lokr.join().unwrap();
+        crate::sync::join(
+            lokr,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         // An old lokr that exits without a hello.
         let Some((channel, lokr)) = fake_lokr(|_| {}) else {
             return;
         };
-        lokr.join().unwrap();
+        crate::sync::join(
+            lokr,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert_eq!(
             Session::begin(channel, elevation(), None).err(),
             Some(Failure::Unavailable)
@@ -673,7 +708,12 @@ mod tests {
         host::set_read_timeout(&channel, Some(Duration::from_millis(50))).unwrap();
         let mut session = Session::begin(channel, elevation(), None).ok().unwrap();
         assert_eq!(session.answer().err(), Some(Failure::TimedOut));
-        lokr.join().unwrap();
+        crate::sync::join(
+            lokr,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
     }
 
     #[test]

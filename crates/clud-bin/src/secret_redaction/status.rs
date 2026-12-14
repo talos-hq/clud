@@ -50,7 +50,7 @@ mod tests {
         let token;
         {
             let _report = Report::new(Some(&session), Some(Arc::clone(&writer)));
-            let mut session = session.lock().unwrap();
+            let mut session = crate::sync::lock_for_test(&session).unwrap();
             token = session.redact_text(secret).into_owned();
             session.restore_text("clud_secret_deadbeef0000");
         }

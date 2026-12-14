@@ -969,7 +969,7 @@ mod tests {
         DASHBOARD_ACTIVE.store(true, Ordering::SeqCst);
         eprint_diagnostic("later");
         DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
-        let held = std::mem::take(&mut *DEFERRED_DIAGNOSTICS.lock().unwrap());
+        let held = std::mem::take(&mut *crate::sync::lock_for_test(&DEFERRED_DIAGNOSTICS).unwrap());
         assert!(held.contains(&"later".to_owned()));
     }
 

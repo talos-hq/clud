@@ -279,7 +279,12 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         for w in writers {
-            w.join().unwrap();
+            crate::sync::join(
+                w,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap();
         }
         let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -429,7 +434,14 @@ mod tests {
             .collect();
         let ids: Vec<String> = handles
             .into_iter()
-            .flat_map(|handle| handle.join().expect("id thread"))
+            .flat_map(|handle| {
+                crate::sync::join(
+                    handle,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+                )
+                .expect("worker finished before the test deadline")
+                .expect("id thread")
+            })
             .collect();
 
         let unique: HashSet<&String> = ids.iter().collect();
@@ -823,7 +835,12 @@ mod tests {
             write_json_file(&path, &value).unwrap();
         }
         stop.store(true, Ordering::SeqCst);
-        let reads = reader.join().expect("reader must never see NotFound");
+        let reads = crate::sync::join(
+            reader,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .expect("reader must never see NotFound");
         assert!(reads > 0, "the reader never got a look at the record");
         assert_eq!(read_json_file::<u64>(&path).unwrap(), 500);
     }

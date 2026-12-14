@@ -157,7 +157,7 @@ mod tests {
     fn payload_captures_clud_env_vars_only() {
         // Hermetic — uses temporary env mutations gated by a serial guard
         // so parallel tests don't flake on shared process env.
-        let lock = ENV_LOCK.lock().unwrap();
+        let lock = crate::sync::lock_for_test(&ENV_LOCK).unwrap();
         let prev_marker = std::env::var("CLUD_TEST_MARKER_ONLY").ok();
         let prev_other = std::env::var("PATH_LIKE_FOO").ok();
         // SAFETY: env writes inside a process-wide serial lock; restored below.

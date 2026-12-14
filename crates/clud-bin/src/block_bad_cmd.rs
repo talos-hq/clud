@@ -7149,7 +7149,8 @@ mod tests {
         // Must stay distinct from a rejection: logging every guarded command
         // that nobody tried to bypass would bury the real attempts.
         let key = BAD_CMD_OVERRIDE_ENV;
-        let _guard = OVERRIDE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard =
+            crate::sync::lock_for_test(&OVERRIDE_ENV_LOCK).unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var(key).ok();
         std::env::remove_var(key);
         assert_eq!(classify_override("any-rule"), OverrideOutcome::NotAttempted);
@@ -7242,7 +7243,8 @@ mod tests {
     }
 
     pub(super) fn temp_env(key: &str, value: &str, f: impl FnOnce()) {
-        let _guard = OVERRIDE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard =
+            crate::sync::lock_for_test(&OVERRIDE_ENV_LOCK).unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var(key).ok();
         std::env::set_var(key, value);
         f();

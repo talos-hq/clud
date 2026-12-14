@@ -691,7 +691,9 @@ struct CountingSink {
 impl io::Write for CountingSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.write_calls.fetch_add(1, Ordering::SeqCst);
-        self.received.lock().expect("lock").extend_from_slice(buf);
+        crate::sync::lock_for_test(&self.received)
+            .expect("lock")
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -725,7 +727,12 @@ fn output_writer_coalesces_a_burst_into_one_write_and_one_flush() {
 
     let sink_for_writer = sink.clone();
     let handle = std::thread::spawn(move || run_output_writer(rx, sink_for_writer));
-    handle.join().expect("writer thread panicked");
+    crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("writer thread panicked");
 
     assert_eq!(
         sink.write_calls.load(Ordering::SeqCst),
@@ -755,11 +762,19 @@ fn output_writer_single_chunk_is_one_write_and_one_flush() {
 
     let sink_for_writer = sink.clone();
     let handle = std::thread::spawn(move || run_output_writer(rx, sink_for_writer));
-    handle.join().expect("writer thread panicked");
+    crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("writer thread panicked");
 
     assert_eq!(sink.write_calls.load(Ordering::SeqCst), 1);
     assert_eq!(sink.flush_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(*sink.received.lock().expect("lock"), b"hello");
+    assert_eq!(
+        *crate::sync::lock_for_test(&sink.received).expect("lock"),
+        b"hello"
+    );
 }
 
 /// Empty chunks must not trigger a write/flush at all (mirrors the old
@@ -774,7 +789,12 @@ fn output_writer_skips_write_for_all_empty_chunks() {
 
     let sink_for_writer = sink.clone();
     let handle = std::thread::spawn(move || run_output_writer(rx, sink_for_writer));
-    handle.join().expect("writer thread panicked");
+    crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("writer thread panicked");
 
     assert_eq!(sink.write_calls.load(Ordering::SeqCst), 0);
     assert_eq!(sink.flush_calls.load(Ordering::SeqCst), 0);
@@ -794,7 +814,12 @@ fn output_writer_flushes_remaining_chunks_before_exiting() {
 
     let sink_for_writer = sink.clone();
     let handle = std::thread::spawn(move || run_output_writer(rx, sink_for_writer));
-    handle.join().expect("writer thread panicked");
+    crate::sync::join(
+        handle,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .expect("writer thread panicked");
 
     assert_eq!(
         *sink.received.lock().expect("lock"),

@@ -13,12 +13,18 @@
 //! cannot reproduce exactly falls back to the phase-1 exact-URL read.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::{BrokerRead, GhBroker, Landing, Outcome, ReadError, Served};
 use crate::gh_broker::collection::{self, CollectionState, Plan, StoredPage};
 use crate::gh_broker::scope;
 use crate::gh_broker::store::Store;
 use crate::gh_broker::upstream::{Response, UpstreamRequest};
+use crate::sync::Deadline;
+
+/// Merged reads can spend longer reconciling multiple pages. Leave five seconds
+/// for the HTTP response before the normal client's 45 s deadline.
+const MERGED_FLIGHT_WAIT_BUDGET: Duration = Duration::from_secs(40);
 
 /// A collection found unmergeable takes the exact-URL path this long before
 /// the merge is tried again.
@@ -157,11 +163,14 @@ impl GhBroker {
                 _ => Merged::Fallback(0),
             };
         }
-        let (flight, leader) = self.join_flight(&key);
+        let (flight, leader) = match self.join_flight(&key) {
+            Ok(flight) => flight,
+            Err(error) => return Merged::Served(Served::failed(error, 0, None)),
+        };
         if !leader {
             // The leader may have answered another page size: render ours
             // from the state it stored, if that state is wide enough.
-            return match flight.wait() {
+            return match flight.wait(Deadline::after(MERGED_FLIGHT_WAIT_BUDGET)) {
                 Ok(_) => match store.collection(&key).ok().flatten() {
                     Some(state) if !self.unmergeable(&state) && state.width >= plan.width() => {
                         Merged::Served(Served::cache(render(plan, &state)))

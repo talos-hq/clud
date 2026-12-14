@@ -128,7 +128,7 @@ fn the_recorder_sink_keeps_events_in_order_and_discard_drops_them() {
     let now = t0();
     sink.publish(ToastEvent::Show(Toast::new("a", "1", Severity::Info, now)));
     sink.publish(ToastEvent::Close { key: "a".into() });
-    let recorded = events.lock().unwrap();
+    let recorded = crate::sync::lock_for_test(&events).unwrap();
     assert_eq!(recorded.len(), 2);
     assert!(matches!(recorded[1], ToastEvent::Close { .. }));
     ToastSink::Discard.publish(ToastEvent::Close { key: "a".into() });

@@ -193,8 +193,13 @@ impl WorkerShared {
             .take();
         let Some(sink) = sink else { return };
         let _ = self.transcript_tees.remove(sink.handle);
-        if sink.worker.join().is_err() {
-            eprintln!("[clud] warning: transcript writer thread panicked");
+        let deadline = crate::sync::Deadline::after(std::time::Duration::from_secs(2));
+        match crate::sync::join(sink.worker, deadline) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => eprintln!("[clud] warning: transcript writer thread panicked"),
+            Err(_) => {
+                eprintln!("[clud] warning: transcript writer did not stop before its deadline")
+            }
         }
     }
 
@@ -550,7 +555,12 @@ impl Drop for WorkerShared {
 }
 
 fn transcript_file_worker(file: &mut fs::File, receiver: mpsc::Receiver<TeeEvent>) {
-    while let Ok(event) = receiver.recv() {
+    loop {
+        let event = match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(value) => value,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let result = match event {
             TeeEvent::Bytes(bytes) => file.write_all(&bytes),
             TeeEvent::MissedBytes(n) => file.write_all(&transcript_missed_marker(n)),
@@ -584,7 +594,11 @@ mod tests {
     fn loopback_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local_addr").port();
-        let client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let client = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(2),
+        )
+        .expect("connect");
         let (server, _) = listener.accept().expect("accept");
         (client, server)
     }
@@ -920,7 +934,7 @@ mod tests {
         shared.push_output(b"AAAAA".to_vec());
         shared.push_output(b"BBBBB".to_vec());
         shared.push_output(b"CCCCC".to_vec());
-        let backlog = shared.backlog.lock().unwrap();
+        let backlog = crate::sync::lock_for_test(&shared.backlog).unwrap();
         assert!(
             backlog.total_bytes <= 10,
             "backlog exceeded cap: {} > 10",

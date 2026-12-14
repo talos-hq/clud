@@ -201,7 +201,12 @@ mod tests {
         master.write_all(b"y\r").unwrap();
         master.flush().unwrap();
 
-        let line = reader.join().unwrap();
+        let line = crate::sync::join(
+            reader,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
         assert_eq!(line, "y\n");
     }
 }

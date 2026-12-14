@@ -185,7 +185,17 @@ fn concurrent_allocations_never_share_a_path() {
             std::thread::spawn(move || alloc_wt_path_in(&root, "clud", "1").unwrap())
         })
         .collect();
-    let mut paths: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let mut paths: Vec<PathBuf> = handles
+        .into_iter()
+        .map(|h| {
+            crate::sync::join(
+                h,
+                crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("worker finished before the test deadline")
+            .unwrap()
+        })
+        .collect();
     assert!(paths.iter().all(|p| p.is_dir()));
     paths.sort();
     paths.dedup();

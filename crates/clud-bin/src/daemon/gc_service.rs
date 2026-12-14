@@ -203,9 +203,13 @@ fn purge_pool_worker(rx: Arc<Mutex<mpsc::Receiver<PurgeJob>>>) {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            guard.recv()
+            guard.recv_timeout(Duration::from_secs(5))
         };
-        let Ok(job) = job else { return };
+        let job = match job {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         let entry = match job.work {
             PurgeWork::Tracked(entry) => entry,
             PurgeWork::RepoWorktree(reclaim) => {
@@ -529,7 +533,12 @@ fn run_worker_loop(
             &mut spare_reasons,
             &config.live_cwds_provider,
         );
-        while let Ok(msg) = rx.recv() {
+        loop {
+            let msg = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(value) => value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             handle_registry_msg(
                 &registry,
                 &pool_tx,

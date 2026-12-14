@@ -1051,7 +1051,12 @@ fn dashboard_state_does_not_wait_for_a_silent_daemon_snapshot_peer() {
     let state = build_dashboard_state(dir.path(), None, 9999, 100, Vec::new()).unwrap();
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
-    peer.join().unwrap();
+    crate::sync::join(
+        peer,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
     assert!(state.process_tree.is_null());
     assert!(
         elapsed < Duration::from_secs(1),
@@ -1096,7 +1101,12 @@ fn dashboard_state_does_not_wait_for_a_trickling_daemon_snapshot_peer() {
     let state = build_dashboard_state(dir.path(), None, 9999, 100, Vec::new()).unwrap();
     let elapsed = started.elapsed();
     let _ = release_tx.send(());
-    peer.join().unwrap();
+    crate::sync::join(
+        peer,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+    )
+    .expect("worker finished before the test deadline")
+    .unwrap();
     assert!(state.process_tree.is_null());
     assert!(
         elapsed < Duration::from_secs(1),
@@ -1622,7 +1632,10 @@ fn end_to_end_per_row_delete_only_targets_requested_id() {
 /// Tiny HTTP/1.0 client for tests. Connect, send a request, read the
 /// body. Avoids pulling in a real HTTP client dep just for tests.
 fn fetch_path(port: u16, method: &str, path: &str, body: Option<String>) -> io::Result<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(2),
+    )?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut req = format!(
@@ -1648,7 +1661,10 @@ fn fetch_path(port: u16, method: &str, path: &str, body: Option<String>) -> io::
 }
 
 fn fetch_api_path(port: u16, path: &str, authorization: Option<&str>) -> io::Result<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(2),
+    )?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut request =
@@ -1696,7 +1712,10 @@ fn fetch_api_request_with_headers(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> io::Result<(String, String, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(2),
+    )?;
     // Replacement and interruption may intentionally wait through the
     // lifecycle's five-second graceful-stop window before forcing the tree.
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -1983,7 +2002,11 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
     .expect("dashboard spawned");
     // Headers promise a body that never arrives; the socket stays open.
     // Over 1 KiB so tiny_http hands it to the dispatcher unbuffered.
-    let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut stalled = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
     stalled
         .write_all(
             format!(
@@ -1997,7 +2020,11 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
     thread::sleep(Duration::from_millis(300));
     // A second client hangs up halfway through its headers.
     {
-        let mut gone = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut gone = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
         gone.write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127")
             .unwrap();
     }

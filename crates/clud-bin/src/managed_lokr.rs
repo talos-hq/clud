@@ -479,12 +479,16 @@ mod tests {
             bytes: &bytes,
             remote: None,
         };
-        let barrier = std::sync::Barrier::new(8);
+        let barrier = crate::sync::Rendezvous::new(8);
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
-                        barrier.wait();
+                        barrier
+                            .wait(crate::sync::Deadline::after(
+                                std::time::Duration::from_secs(5),
+                            ))
+                            .expect("test participants reached the rendezvous");
                         install(&home, &bundle)
                     })
                 })

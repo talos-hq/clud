@@ -8,11 +8,14 @@
 //! actively working in which checkout and avoid stomping each other.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Method, Request};
+
+use crate::sync::{lock_until, wait_for_change, with_mutex_until, Deadline, TimedOut};
 
 pub(crate) use super::board_agents::{
     AgentCard, AgentCardView, AgentFilter, AgentUpdate, Agents, RepoOccupancy, StateFilter,
@@ -63,21 +66,27 @@ fn agents() -> &'static Mutex<Agents> {
     AGENTS.get_or_init(|| Mutex::new(Agents::default()))
 }
 
+// These guards protect only bounded in-memory board pages and agent records.
+const BOARD_LOCK_BUDGET: Duration = Duration::from_millis(250);
+const BOARD_BUSY: &str = "board state is busy";
+
+fn with_agents<R>(operation: impl FnOnce(&mut Agents) -> R) -> Result<R, TimedOut> {
+    with_mutex_until(agents(), Deadline::after(BOARD_LOCK_BUDGET), operation)
+}
+
+fn board_busy(request: Request) {
+    error(request, 503, "board_busy", BOARD_BUSY);
+}
+
 /// Record (or merge) an agent's card. Used by the daemon when it creates a
 /// sub-agent session or handles `POST /v1/board/agents`.
 pub(crate) fn register_agent(update: AgentUpdate) -> Result<UpsertResponse, &'static str> {
-    agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .upsert(update, now_ms())
+    with_agents(|agents| agents.upsert(update, now_ms())).map_err(|_| BOARD_BUSY)?
 }
 
 /// The stored card for `id`, if any.
 pub(crate) fn agent_card(id: &str) -> Option<AgentCard> {
-    agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(id)
+    with_agents(|agents| agents.get(id)).ok().flatten()
 }
 
 /// Activate (or re-hydrate) a daemon API session's board lease for `turn_id`.
@@ -91,34 +100,24 @@ pub(crate) fn activate_session_turn(record: &super::api_sessions::ApiSessionReco
         kind: Some(record.backend.as_str().to_string()),
         ..AgentUpdate::default()
     };
-    let _ = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .activate_turn(update, turn_id, now_ms());
+    let _ = with_agents(|agents| agents.activate_turn(update, turn_id, now_ms()));
 }
 
 /// Throttled lease renewal while `turn_id` is streaming output.
 pub(crate) fn touch_session_turn(session_id: &str, turn_id: &str) {
-    let _ = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .touch_turn(session_id, turn_id, now_ms());
+    let _ = with_agents(|agents| agents.touch_turn(session_id, turn_id, now_ms()));
 }
 
 /// Release a daemon session's lease if `turn_id` is still its active turn.
 pub(crate) fn release_session_turn(session_id: &str, turn_id: &str) {
-    let _ = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .release_turn(session_id, turn_id, now_ms());
+    let _ = with_agents(|agents| agents.release_turn(session_id, turn_id, now_ms()));
 }
 
 /// Unconditionally release an agent's lease (e.g. on `kill` or `interrupt`).
 pub(crate) fn release_lease(id: &str) -> Option<AgentCardView> {
-    agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .release(id, now_ms())
+    with_agents(|agents| agents.release(id, now_ms()))
+        .ok()
+        .flatten()
 }
 
 /// Options governing event-driven hook delivery, deduplicated reads, and peeks (#2955).
@@ -334,32 +333,31 @@ fn board_signal() -> &'static (Mutex<Board>, Condvar) {
     BOARD.get_or_init(|| (Mutex::new(Board::default()), Condvar::new()))
 }
 
-fn waiter_count() -> &'static Mutex<usize> {
-    static COUNT: OnceLock<Mutex<usize>> = OnceLock::new();
-    COUNT.get_or_init(|| Mutex::new(0))
-}
+static WAITER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct BoardWaiterSlot;
 
 impl BoardWaiterSlot {
     fn try_acquire() -> Option<Self> {
-        let mut count = waiter_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *count >= MAX_BOARD_WAITERS {
-            return None;
+        let mut count = WAITER_COUNT.load(Ordering::Relaxed);
+        while count < MAX_BOARD_WAITERS {
+            match WAITER_COUNT.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(current) => count = current,
+            }
         }
-        *count += 1;
-        Some(Self)
+        None
     }
 }
 
 impl Drop for BoardWaiterSlot {
     fn drop(&mut self) {
-        let mut count = waiter_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count = count.saturating_sub(1);
+        WAITER_COUNT.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -367,11 +365,10 @@ impl Drop for BoardWaiterSlot {
 pub(super) fn notify(to: &str, body: &str) {
     if to.trim() != "all" {
         let (lock, cv) = board_signal();
-        let posted = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .post("clud", to, body, now_ms())
-            .is_ok();
+        let posted = with_mutex_until(lock, Deadline::after(BOARD_LOCK_BUDGET), |board| {
+            board.post("clud", to, body, now_ms())
+        });
+        let posted = matches!(posted, Ok(Ok(_)));
         if posted {
             cv.notify_all();
         }
@@ -468,16 +465,16 @@ fn handle_post_message(mut request: Request) {
         return;
     };
     let (lock, cv) = board_signal();
-    let posted = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .post(&dto.from, &dto.to, &dto.body, now_ms());
+    let posted = with_mutex_until(lock, Deadline::after(BOARD_LOCK_BUDGET), |board| {
+        board.post(&dto.from, &dto.to, &dto.body, now_ms())
+    });
     match posted {
-        Ok(message) => {
+        Ok(Ok(message)) => {
             cv.notify_all();
             respond_serialized(request, 201, &message);
         }
-        Err(message) => error(request, 400, "invalid_request", message),
+        Ok(Err(message)) => error(request, 400, "invalid_request", message),
+        Err(_) => board_busy(request),
     }
 }
 
@@ -516,10 +513,13 @@ fn handle_get_messages(request: Request, url: &str) {
 
     let claimed = (opts.claim && !opts.peek).then_some(true);
     let (lock, _) = board_signal();
-    let (messages, next_cursor) = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .read_with_options(&to, after, limit, &opts);
+    let Ok((messages, next_cursor)) =
+        with_mutex_until(lock, Deadline::after(BOARD_LOCK_BUDGET), |board| {
+            board.read_with_options(&to, after, limit, &opts)
+        })
+    else {
+        return board_busy(request);
+    };
     if !messages.is_empty() || wait_ms == 0 {
         respond_serialized(
             request,
@@ -566,67 +566,39 @@ fn wait_for_messages_and_respond(
     wait_ms: u64,
 ) {
     let claimed = (opts.claim && !opts.peek).then_some(true);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let deadline = Deadline::after(Duration::from_millis(wait_ms));
     let (lock, cv) = board_signal();
-    let mut guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    loop {
-        let (messages, next_cursor) = guard.read_with_options(&to, after, limit, &opts);
-        if !messages.is_empty() {
-            drop(guard);
-            respond_serialized(
-                request,
-                200,
-                &PageDto {
-                    messages,
-                    next_cursor,
-                    claimed,
-                },
-            );
-            return;
+    let Ok(guard) = lock_until(
+        lock,
+        Deadline::after(BOARD_LOCK_BUDGET.min(deadline.remaining())),
+    ) else {
+        return board_busy(request);
+    };
+    let mut guard = guard.unwrap_or_else(PoisonError::into_inner);
+    let (messages, next_cursor) = loop {
+        let page = guard.read_with_options(&to, after, limit, &opts);
+        if !page.0.is_empty() || deadline.remaining().is_zero() {
+            break page;
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            drop(guard);
-            respond_serialized(
-                request,
-                200,
-                &PageDto {
-                    messages,
-                    next_cursor,
-                    claimed,
-                },
-            );
-            return;
-        };
-        let (next_guard, wait_res) = cv
-            .wait_timeout(guard, remaining)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next_guard;
-        if wait_res.timed_out() {
-            let (messages, next_cursor) = guard.read_with_options(&to, after, limit, &opts);
-            drop(guard);
-            respond_serialized(
-                request,
-                200,
-                &PageDto {
-                    messages,
-                    next_cursor,
-                    claimed,
-                },
-            );
-            return;
-        }
-    }
+        let (next, _) = wait_for_change(cv, guard, deadline, BOARD_LOCK_BUDGET);
+        guard = next;
+    };
+    drop(guard);
+    respond_serialized(
+        request,
+        200,
+        &PageDto {
+            messages,
+            next_cursor,
+            claimed,
+        },
+    );
 }
 
 /// Snapshot live worktree occupancy directly from the in-memory board directory
 /// for `DashboardState` (`/state.json`) without doing any extra I/O.
 pub(super) fn snapshot_repos() -> Vec<RepoOccupancy> {
-    agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .repos(&AgentFilter::default(), now_ms())
+    with_agents(|agents| agents.repos(&AgentFilter::default(), now_ms())).unwrap_or_default()
 }
 
 fn handle_repos(request: Request, method: &Method, url: &str) {
@@ -651,10 +623,9 @@ fn handle_repos(request: Request, method: &Method, url: &str) {
         worktree: worktree.as_deref(),
         state,
     };
-    let repos = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .repos(&filter, now_ms());
+    let Ok(repos) = with_agents(|agents| agents.repos(&filter, now_ms())) else {
+        return board_busy(request);
+    };
     let body = serde_json::json!({ "repos": repos });
     respond_json(request, 200, body.to_string().as_bytes());
 }
@@ -680,19 +651,19 @@ fn handle_agents(mut request: Request, method: &Method, path: &str, url: &str) {
     let sub = parse_agent_subpath(path);
     match (method, sub) {
         (Method::Get, Some((id, false))) => {
-            let view = agents()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_view(&id, now_ms());
-            match view {
-                Some(card) => respond_serialized(request, 200, &card),
-                None => error(request, 404, "not_found", "no such agent"),
+            match with_agents(|agents| agents.get_view(&id, now_ms())) {
+                Ok(Some(card)) => respond_serialized(request, 200, &card),
+                Ok(None) => error(request, 404, "not_found", "no such agent"),
+                Err(_) => board_busy(request),
             }
         }
-        (Method::Delete, Some((id, true))) => match release_lease(&id) {
-            Some(card) => respond_serialized(request, 200, &card),
-            None => error(request, 404, "not_found", "no such agent"),
-        },
+        (Method::Delete, Some((id, true))) => {
+            match with_agents(|agents| agents.release(&id, now_ms())) {
+                Ok(Some(card)) => respond_serialized(request, 200, &card),
+                Ok(None) => error(request, 404, "not_found", "no such agent"),
+                Err(_) => board_busy(request),
+            }
+        }
         (Method::Get, None) => handle_list_agents(request, url),
         (Method::Post, None) => {
             let Some(update) = read_body(&mut request)
@@ -709,6 +680,7 @@ fn handle_agents(mut request: Request, method: &Method, path: &str, url: &str) {
             };
             match register_agent(update) {
                 Ok(response) => respond_serialized(request, 200, &response),
+                Err(BOARD_BUSY) => board_busy(request),
                 Err(message) => error(request, 400, "invalid_request", message),
             }
         }
@@ -740,10 +712,11 @@ fn handle_list_agents(request: Request, url: &str) {
         worktree: worktree.as_deref(),
         state,
     };
-    let (cards, active_count, idle_count) = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .list_views(&filter, now_ms());
+    let Ok((cards, active_count, idle_count)) =
+        with_agents(|agents| agents.list_views(&filter, now_ms()))
+    else {
+        return board_busy(request);
+    };
     let body = serde_json::json!({
         "agents": cards,
         "active_count": active_count,
@@ -783,6 +756,7 @@ fn percent_decode(raw: &str, plus_as_space: bool) -> String {
 mod tests {
     use super::*;
     use crate::daemon::board_agents::MAX_AGENTS;
+    use std::time::Instant;
 
     fn update(id: &str) -> AgentUpdate {
         AgentUpdate {
@@ -1059,7 +1033,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(40));
             let (lock, cv) = &*poster;
-            lock.lock()
+            crate::sync::lock_for_test(lock)
                 .unwrap()
                 .post("clud", "waiter", "ping", 10)
                 .unwrap();
@@ -1068,20 +1042,20 @@ mod tests {
 
         let started = Instant::now();
         let (lock, cv) = &*pair;
-        let mut guard = lock.lock().unwrap();
-        let deadline = started + Duration::from_secs(5);
-        let received = loop {
-            let (msgs, _) = guard.read("waiter", 0, 10);
-            if !msgs.is_empty() {
-                break msgs;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for board wakeup");
-            let (next_guard, _) = cv.wait_timeout(guard, remaining).unwrap();
-            guard = next_guard;
-        };
+        let guard = crate::sync::lock_for_test(lock).unwrap();
+        let deadline = crate::sync::Deadline::after(Duration::from_secs(5));
+        let guard = crate::sync::wait_until(cv, guard, deadline, |board| {
+            board.read("waiter", 0, 10).0.is_empty()
+        })
+        .expect("timed out waiting for board wakeup");
+        let (received, _) = guard.read("waiter", 0, 10);
         drop(guard);
-        handle.join().unwrap();
+        crate::sync::join(
+            handle,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("worker finished before the test deadline")
+        .unwrap();
 
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].body, "ping");

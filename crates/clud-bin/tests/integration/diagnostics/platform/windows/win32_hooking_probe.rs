@@ -315,13 +315,20 @@ mod win32 {
                 pipe.read_to_string(&mut stderr)
                     .expect("read remaining stderr");
             }
-            let status = self.child.wait().expect("wait probe-target");
+            let status = clud::sync::wait_child(
+                &mut self.child,
+                clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            )
+            .expect("wait probe-target");
             (status, stdout, stderr)
         }
 
         fn kill_and_wait(&mut self) {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = clud::sync::wait_child(
+                &mut self.child,
+                clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+            );
         }
     }
 
@@ -398,7 +405,11 @@ mod win32 {
             }
         }
 
-        let status = probe.child.wait().expect("wait root child");
+        let status = clud::sync::wait_child(
+            &mut probe.child,
+            clud::sync::Deadline::after(std::time::Duration::from_secs(5)),
+        )
+        .expect("wait root child");
         assert!(status.success(), "root child status: {status}");
         assert!(
             active_zero,
