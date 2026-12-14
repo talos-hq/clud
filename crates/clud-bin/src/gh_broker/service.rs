@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use kernal_api::hash::Sha256Hasher as Sha256;
@@ -232,13 +232,20 @@ struct Flight {
 }
 
 impl Flight {
-    fn wait(&self) -> Result<Response, ReadError> {
+    /// The leader's result, or `None` once `limit` passes without one.
+    fn wait(&self, limit: Duration) -> Option<Result<Response, ReadError>> {
+        let deadline = Instant::now() + limit;
         let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(result) = slot.as_ref() {
-                return result.clone();
+                return Some(result.clone());
             }
-            slot = self.ready.wait(slot).unwrap_or_else(|p| p.into_inner());
+            let left = deadline.checked_duration_since(Instant::now())?;
+            slot = self
+                .ready
+                .wait_timeout(slot, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
     }
 
@@ -263,7 +270,13 @@ pub struct GhBroker {
     reserve_pct: ReservePct,
     /// How a blocked subscription waits (ms); tests advance a fake clock.
     sleep: Sleep,
+    /// How long a read joining another read's fetch waits for it (#3206).
+    flight_wait: Duration,
 }
+
+/// Longer than the upstream `gh` deadline (30 s), so a healthy leader always
+/// lands first; only a hung leader makes a waiter give up.
+const FLIGHT_WAIT: Duration = Duration::from_secs(40);
 
 pub type Sleep = Box<dyn Fn(u64) + Send + Sync>;
 
@@ -322,7 +335,34 @@ impl GhBroker {
             budget: Budget::default(),
             reserve_pct: Box::new(|| super::budget::DEFAULT_RESERVE_PCT),
             sleep: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
+            flight_wait: FLIGHT_WAIT,
         }
+    }
+
+    /// Replace how long a joiner waits for the leader's fetch.
+    pub fn with_flight_wait(mut self, flight_wait: Duration) -> Self {
+        self.flight_wait = flight_wait;
+        self
+    }
+
+    /// Wait for the leader of `key`'s flight. If it never lands (a hung
+    /// fetch or store), give up with an error so the shim falls back, and
+    /// drop the dead flight so the next read leads a fresh one instead of
+    /// joining it forever (#3206).
+    fn await_flight(&self, key: &str, flight: &Arc<Flight>) -> Result<Response, ReadError> {
+        if let Some(result) = flight.wait(self.flight_wait) {
+            return result;
+        }
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        if flights
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(key);
+        }
+        Err(ReadError::Failed(
+            "timed out waiting for the in-flight fetch".into(),
+        ))
     }
 
     /// Replace how a blocked subscription waits.
@@ -501,7 +541,7 @@ impl GhBroker {
         }
         let (flight, leader) = self.join_flight(&key);
         if !leader {
-            return match flight.wait() {
+            return match self.await_flight(&key, &flight) {
                 Ok(response) => Served::cache(response),
                 Err(error) => Served::failed(error, 0, None),
             };

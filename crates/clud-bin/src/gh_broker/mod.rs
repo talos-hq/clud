@@ -39,6 +39,10 @@ pub const WATCH_PATH: &str = "/gh/watch";
 /// Daemon route (GET) that returns the newest ledger rows, oldest first, as
 /// a JSON array: what each brokered read cost upstream.
 pub const LEDGER_PATH: &str = "/gh/ledger";
+/// Daemon route (GET) that answers `{"ok":true}` at once. The shim probes it
+/// with a short timeout before a read, so a wedged listener costs about a
+/// second, not the read timeout (#3204).
+pub const PING_PATH: &str = "/gh/ping";
 /// Rows the ledger route returns at most.
 pub const LEDGER_ROWS: usize = 1000;
 /// The broker's store, under the daemon state dir.
