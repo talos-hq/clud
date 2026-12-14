@@ -17,12 +17,22 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex, MutexGuard};
 
 const REGISTRY_FILE: &str = "handover-registry.json";
 
 /// Serializes the read-modify-write in [`register`] and [`prune`], so a
 /// concurrent prune cannot drop a PID that was just registered (#1912).
-static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
+#[track_caller]
+fn lock_registry(budget: Duration) -> std::io::Result<MutexGuard<'static, ()>> {
+    REGISTRY_LOCK
+        .lock_for(Deadline::after(budget), Duration::from_secs(1))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))
+}
 
 pub(super) fn registry_path(state_dir: &Path) -> PathBuf {
     state_dir.join(REGISTRY_FILE)
@@ -65,14 +75,13 @@ pub(super) fn save(state_dir: &Path, pids: &BTreeSet<u32>) -> std::io::Result<()
 
 /// Record `origin_pid` as protected (idempotent). Called when a detached
 /// session is created, with the launching daemon's own PID.
-pub(super) fn register(state_dir: &Path, origin_pid: u32) {
-    let _guard = REGISTRY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+pub(super) fn register(state_dir: &Path, origin_pid: u32) -> std::io::Result<()> {
+    let _guard = lock_registry(Duration::from_millis(500))?;
     let mut set = load(state_dir);
     if set.insert(origin_pid) {
-        let _ = save(state_dir, &set);
+        save(state_dir, &set)?;
     }
+    Ok(())
 }
 
 /// Drop protected entries no longer referenced by any live originator tag, so a
@@ -80,9 +89,9 @@ pub(super) fn register(state_dir: &Path, origin_pid: u32) {
 /// `live_origins` is the set of originator PIDs currently present on
 /// CLUD-tagged processes (the sweep already enumerates these).
 pub(super) fn prune(state_dir: &Path, live_origins: &BTreeSet<u32>) {
-    let _guard = REGISTRY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(_guard) = lock_registry(Duration::from_millis(25)) else {
+        return;
+    };
     let set = load(state_dir);
     let kept: BTreeSet<u32> = set.intersection(live_origins).copied().collect();
     if kept.len() != set.len() {
@@ -98,10 +107,10 @@ mod tests {
     #[test]
     fn round_trips_through_disk_and_survives_reload() {
         let tmp = TemporaryDirectory::new().unwrap();
-        register(tmp.path(), 100);
-        register(tmp.path(), 200);
-        register(tmp.path(), 100); // idempotent
-                                   // A fresh load (models a successor daemon reading the persisted file).
+        register(tmp.path(), 100).unwrap();
+        register(tmp.path(), 200).unwrap();
+        register(tmp.path(), 100).unwrap(); // idempotent
+                                            // A fresh load (models a successor daemon reading the persisted file).
         assert_eq!(load(tmp.path()), BTreeSet::from([100, 200]));
     }
 
@@ -109,11 +118,11 @@ mod tests {
     fn concurrent_saves_never_expose_a_missing_registry() {
         let tmp = TemporaryDirectory::new().unwrap();
         let dir = tmp.path().to_path_buf();
-        register(&dir, 100);
+        register(&dir, 100).unwrap();
         let writer_dir = dir.clone();
         let writer = std::thread::spawn(move || {
             for pid in 1000..1500 {
-                register(&writer_dir, pid);
+                register(&writer_dir, pid).unwrap();
                 prune(&writer_dir, &BTreeSet::from([100]));
             }
         });
@@ -147,9 +156,9 @@ mod tests {
     #[test]
     fn prune_drops_entries_with_no_live_originator() {
         let tmp = TemporaryDirectory::new().unwrap();
-        register(tmp.path(), 100);
-        register(tmp.path(), 200);
-        register(tmp.path(), 300);
+        register(tmp.path(), 100).unwrap();
+        register(tmp.path(), 200).unwrap();
+        register(tmp.path(), 300).unwrap();
         // Only 200 still has live descendants tagged with it.
         prune(tmp.path(), &BTreeSet::from([200, 999]));
         assert_eq!(load(tmp.path()), BTreeSet::from([200]));
@@ -158,8 +167,8 @@ mod tests {
     #[test]
     fn prune_is_a_noop_when_all_entries_are_live() {
         let tmp = TemporaryDirectory::new().unwrap();
-        register(tmp.path(), 100);
-        register(tmp.path(), 200);
+        register(tmp.path(), 100).unwrap();
+        register(tmp.path(), 200).unwrap();
         prune(tmp.path(), &BTreeSet::from([100, 200, 300]));
         assert_eq!(load(tmp.path()), BTreeSet::from([100, 200]));
     }

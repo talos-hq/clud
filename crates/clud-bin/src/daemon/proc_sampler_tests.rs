@@ -205,7 +205,11 @@ fn dead_rows_are_retained_and_marked_frozen() {
 fn proc_snapshot_filters_dead_rows_by_requested_window() {
     let handle = ProcSamplerHandle::empty(DEFAULT_SAMPLE_INTERVAL_MS);
     {
-        let mut snapshot = handle.snapshot.lock().unwrap();
+        let mut slot = handle
+            .snapshot
+            .lock_for(Deadline::after(SNAPSHOT_LOCK_BUDGET), SNAPSHOT_HOLD_BUDGET)
+            .unwrap();
+        let snapshot = Arc::make_mut(&mut slot);
         snapshot.sampled_at_ms = unix_millis_now();
         snapshot.rows.push(ProcRow {
             pid: 10,
@@ -232,11 +236,11 @@ fn proc_snapshot_filters_dead_rows_by_requested_window() {
         snapshot.rows.push(zombie);
     }
 
-    let current = handle.snapshot(0);
+    let current = handle.snapshot(0).unwrap();
     assert_eq!(current.rows.len(), 1);
     assert_eq!(current.rows[0].pid, 11);
     assert!(!current.rows[0].live);
-    assert_eq!(handle.snapshot(5_000).rows.len(), 2);
+    assert_eq!(handle.snapshot(5_000).unwrap().rows.len(), 2);
 }
 
 #[test]
@@ -335,4 +339,19 @@ fn repeated_samples_keep_procfs_handles_bounded() {
         after_many <= after_first + 36,
         "procfs handles grew from {after_first} to {after_many} across 20 walks"
     );
+}
+
+#[test]
+fn contended_process_snapshot_returns_a_timeout() {
+    let handle = ProcSamplerHandle::empty(DEFAULT_SAMPLE_INTERVAL_MS);
+    let slot = handle
+        .snapshot
+        .lock_for(
+            Deadline::after(SNAPSHOT_LOCK_BUDGET),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(matches!(handle.snapshot(0), Err(WaitError::TimedOut)));
+    drop(slot);
+    assert!(handle.snapshot(0).is_ok());
 }

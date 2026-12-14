@@ -731,7 +731,12 @@ fn dispatch_daemon_request_with_id(
                 .cloned()
                 .unwrap_or_else(|| ProcSamplerHandle::empty(DEFAULT_SAMPLE_INTERVAL_MS))
                 .snapshot(include_dead_since_ms);
-            DaemonResponse::ProcSnapshot { snapshot }
+            match snapshot {
+                Ok(snapshot) => DaemonResponse::ProcSnapshot { snapshot },
+                Err(error) => DaemonResponse::Error {
+                    message: format!("process snapshot unavailable: {error}"),
+                },
+            }
         }
         DaemonRequest::AcquireClientLease { identity } => match client_leases.acquire(identity) {
             Ok(lease_count) => {
@@ -1026,24 +1031,24 @@ fn daemon_create_session(
     // Refresh before each admission as the low-latency path after an installer
     // or `setx` update. The timer is only the idle-daemon backstop.
     let admission_started = Instant::now();
-    spec.login_env = super::login_env::snapshot_for_new_session();
+    spec.login_env = super::login_env::snapshot_for_new_session()?;
     // #2000: each admission phase leaves an event, so a launcher that timed
     // out can be matched to the phase the daemon was in.
     log_create_phase(state_dir, "create_login_env", None, admission_started);
     fs::create_dir_all(specs_dir(state_dir))?;
     fs::create_dir_all(sessions_dir(state_dir))?;
 
-    let session_id = new_session_id();
-    let spec_path = spec_path(state_dir, &session_id);
-    write_json_file(&spec_path, &spec)?;
-
     // #465 handover registry: a daemon-launched detached/background session's
     // descendants are tagged with this daemon's PID as originator. Persist that
     // PID so a *successor* daemon (after a restart) spares the still-live
     // session instead of reaping it as a dead-originator orphan.
     if spec.detachable || spec.background_on_launch {
-        super::handover_registry::register(state_dir, std::process::id());
+        super::handover_registry::register(state_dir, std::process::id())?;
     }
+
+    let session_id = new_session_id();
+    let spec_path = spec_path(state_dir, &session_id);
+    write_json_file(&spec_path, &spec)?;
 
     let exe = std::env::current_exe()?;
     let process = NativeProcess::new(ProcessConfig {
