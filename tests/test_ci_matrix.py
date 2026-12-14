@@ -759,7 +759,8 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     )
     assert (
         "&& ((github.event_name == 'merge_group' "
-        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main')) "
+        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main') "
+        "|| (github.event_name == 'pull_request' && github.event.pull_request.auto_merge != null)) "
         """&& '["self-hosted","clud-linux-x64-mq"]' """
         """|| '["self-hosted","clud-linux-x64"]') || '' }}"""
     ) in routing

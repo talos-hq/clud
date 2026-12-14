@@ -122,6 +122,7 @@ jobs:
       mode: ${{ steps.mode.outputs.tier }}
       source_ref: ${{ steps.source.outputs.ref }}
       # Queue on the Dell label even when every runner is busy.
+      # Auto-merge PRs need the priority lane for the checks that admit them to the queue.
       linux_x64_runner_labels: >-
         ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
             && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
@@ -131,7 +132,8 @@ jobs:
             && (github.event_name != 'pull_request'
                 || github.event.pull_request.head.repo.full_name == github.repository)
             && ((github.event_name == 'merge_group'
-                 || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+                 || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                 || (github.event_name == 'pull_request' && github.event.pull_request.auto_merge != null))
                 && '["self-hosted","clud-linux-x64-mq"]'
                 || '["self-hosted","clud-linux-x64"]') || '' }}
       reuse: ${{ steps.reuse.outputs.reuse }}
