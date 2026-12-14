@@ -16,7 +16,7 @@ use crate::win_creation_flags::invisible_helper_creationflags;
 
 use super::super::board_client::WorkerBoardLeaseHandle;
 use super::super::types::{SessionRuntime, WorkerLaunchSpec};
-use super::super::worker_shared::WorkerShared;
+use super::super::worker_shared::{report_worker_state, WorkerShared};
 
 // A dedicated supervisor stays with the child for its lifetime. Each
 // observation returns within this window while the child is still running.
@@ -104,7 +104,7 @@ pub(super) fn start_subprocess_session(
                 shared.push_output(chunk);
             }
             board_lease.release();
-            shared.broadcast_exit(code);
+            report_worker_state(shared.broadcast_exit(code));
         });
     }
 
@@ -134,7 +134,7 @@ pub(super) fn start_pty_session(
     // (launch banners, first frame of a TUI) lands in the grid from byte 0.
     // Without this, a client that attaches before any resize happens would
     // see a repaint of an empty 0x0 grid.
-    shared.init_capture(spec.rows, spec.cols);
+    shared.init_capture(spec.rows, spec.cols)?;
     process
         .start_impl()
         .map_err(|err| io::Error::other(err.to_string()))?;
@@ -155,7 +155,11 @@ pub(super) fn start_pty_session(
                     // may block on its own capability probes. A `--detach`
                     // session has no client to answer, so the worker answers
                     // while nobody is attached.
-                    let replies = detached_query_replies(&mut queries, &chunk, shared.has_client());
+                    let replies = detached_query_replies(
+                        &mut queries,
+                        &chunk,
+                        report_worker_state(shared.has_client()).unwrap_or(true),
+                    );
                     shared.push_output(chunk);
                     board_lease.touch_throttled();
                     if !replies.is_empty() {
@@ -199,7 +203,7 @@ pub(super) fn start_pty_session(
                 },
                 |code| {
                     board_lease.release();
-                    shared.broadcast_exit(code);
+                    report_worker_state(shared.broadcast_exit(code));
                 },
             );
         });

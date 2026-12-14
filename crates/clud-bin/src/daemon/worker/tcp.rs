@@ -18,7 +18,7 @@ use super::super::types::{
 use super::super::wire_prost::{
     decode_worker_client_line, encode_worker_server_line, DaemonWireFormat, WireError,
 };
-use super::super::worker_shared::WorkerShared;
+use super::super::worker_shared::{report_worker_state, WorkerShared};
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const ATTACH_WRITE_BUDGET: Duration = Duration::from_secs(5);
@@ -82,12 +82,18 @@ pub(super) fn handle_worker_client(
     let shutdown_handle = stream.try_clone()?;
     let (client_id, rx, snapshot, backlog) = match shared.attach_client(shutdown_handle) {
         Ok(values) => values,
-        Err(message) => {
-            return write_worker_server_line(
+        Err(error) => {
+            write_worker_server_line(
                 &mut writer,
-                &WorkerServerMessage::Error { message },
+                &WorkerServerMessage::Error {
+                    message: error.to_string(),
+                },
                 format,
-            );
+            )?;
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(());
+            }
+            return Err(error);
         }
     };
     let attachment = ClientAttachment {
@@ -108,7 +114,7 @@ pub(super) fn handle_worker_client(
             match crate::graphics::render_header(graphics, attach_rows, attach_cols) {
                 Ok(Some(header)) => {
                     runtime.resize(header.text_rows, attach_cols);
-                    shared.resize_capture(header.text_rows, attach_cols);
+                    shared.resize_capture(header.text_rows, attach_cols)?;
                     write_worker_server_line(
                         &mut writer,
                         &WorkerServerMessage::Output {
@@ -159,10 +165,12 @@ pub(super) fn handle_worker_client(
         let result = loop {
             let message = match sync::recv(&rx, Deadline::after(ATTACH_POLL_INTERVAL)) {
                 Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) if shared_for_writer.owns_client(client_id) => {
-                    continue
-                }
-                Err(_) => break Ok(()),
+                Err(RecvTimeoutError::Timeout) => match shared_for_writer.owns_client(client_id) {
+                    Ok(true) => continue,
+                    Ok(false) => break Ok(()),
+                    Err(error) => break Err(error),
+                },
+                Err(RecvTimeoutError::Disconnected) => break Ok(()),
             };
             writer.set_write_deadline(Deadline::after(OUTPUT_WRITE_BUDGET));
             if matches!(message, WorkerServerMessage::Exited { .. }) {
@@ -193,9 +201,6 @@ pub(super) fn handle_worker_client(
             Ok(0) => break Ok(()),
             Err(error) => break Err(error),
             Ok(_) => {
-                if !shared.owns_client(client_id) {
-                    break Ok(());
-                }
                 let Ok(line) = std::str::from_utf8(&line) else {
                     break Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -220,29 +225,37 @@ pub(super) fn handle_worker_client(
                         {
                             match crate::graphics::render_header(graphics, rows, cols) {
                                 Ok(Some(header)) => {
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD
-                                            .encode(&header.bytes),
-                                    });
+                                    report_worker_state(
+                                        shared.send_to_client(WorkerServerMessage::Output {
+                                            data_b64: base64::engine::general_purpose::STANDARD
+                                                .encode(&header.bytes),
+                                        }),
+                                    );
                                     header.text_rows
                                 }
                                 Ok(None) => {
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(
-                                            crate::graphics::reset_layout_bytes(rows, true),
-                                        ),
-                                    });
+                                    report_worker_state(shared.send_to_client(
+                                        WorkerServerMessage::Output {
+                                            data_b64:
+                                                base64::engine::general_purpose::STANDARD.encode(
+                                                    crate::graphics::reset_layout_bytes(rows, true),
+                                                ),
+                                        },
+                                    ));
                                     rows
                                 }
                                 Err(err) => {
                                     eprintln!(
                                         "[clud] warning: failed to redraw daemon graphics header: {err}"
                                     );
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(
-                                            crate::graphics::reset_layout_bytes(rows, true),
-                                        ),
-                                    });
+                                    report_worker_state(shared.send_to_client(
+                                        WorkerServerMessage::Output {
+                                            data_b64:
+                                                base64::engine::general_purpose::STANDARD.encode(
+                                                    crate::graphics::reset_layout_bytes(rows, true),
+                                                ),
+                                        },
+                                    ));
                                     rows
                                 }
                             }
@@ -250,7 +263,7 @@ pub(super) fn handle_worker_client(
                             rows
                         };
                         runtime.resize(effective_rows, cols);
-                        shared.resize_capture(effective_rows, cols);
+                        report_worker_state(shared.resize_capture(effective_rows, cols));
                     }
                     WorkerClientMessage::Interrupt { profile } => {
                         start_interrupt_fast_path(shared, runtime, profile, board_lease.clone());
@@ -282,7 +295,7 @@ struct ClientAttachment<'a> {
 
 impl Drop for ClientAttachment<'_> {
     fn drop(&mut self) {
-        self.shared.detach_client(self.id);
+        report_worker_state(self.shared.detach_client(self.id));
     }
 }
 
@@ -306,17 +319,19 @@ fn start_interrupt_fast_path(
     profile: Option<CtrlCProfile>,
     board_lease: Option<WorkerBoardLeaseHandle>,
 ) {
-    shared.record_ctrl_c_handoff(profile.unwrap_or_default());
+    report_worker_state(shared.record_ctrl_c_handoff(profile.unwrap_or_default()));
     let shared = Arc::clone(shared);
     let runtime = runtime.clone();
     thread::spawn(move || {
-        let started_at_ms = shared.record_ctrl_c_kill_started();
+        let started_at_ms = report_worker_state(shared.record_ctrl_c_kill_started());
         runtime.cleanup_tree();
         if let Some(lease) = board_lease {
             lease.release();
         }
-        shared.record_ctrl_c_kill_finished(started_at_ms);
-        shared.broadcast_exit(130);
+        if let Some(started_at_ms) = started_at_ms {
+            report_worker_state(shared.record_ctrl_c_kill_finished(started_at_ms));
+        }
+        report_worker_state(shared.broadcast_exit(130));
     });
 }
 
@@ -329,13 +344,17 @@ fn read_attached_line(
     client_id: u64,
 ) -> io::Result<usize> {
     let mut completion: Option<Deadline> = None;
-    while shared.owns_client(client_id) {
+    while shared.owns_client(client_id)? {
         let budget = completion.map_or(ATTACH_POLL_INTERVAL, |deadline| {
             deadline.remaining().min(ATTACH_POLL_INTERVAL)
         });
         reader.get_mut().set_read_deadline(Deadline::after(budget));
         match reader.read_until(b'\n', line) {
-            Ok(_) => return Ok(line.len()),
+            Ok(_) => {
+                return shared
+                    .owns_client(client_id)
+                    .map(|owns| if owns { line.len() } else { 0 })
+            }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 if !line.is_empty() {
                     let deadline =

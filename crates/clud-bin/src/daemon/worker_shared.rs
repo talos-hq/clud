@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -13,6 +13,7 @@ use running_process::telemetry::{
 
 use crate::capture::TerminalCapture;
 use crate::process_identity;
+use crate::sync::{self, Deadline, Mutex, MutexGuard};
 
 use super::io_helpers::{read_json_file, write_json_file};
 use super::paths::{session_log_path, session_snapshot_path};
@@ -25,11 +26,36 @@ use super::types::{
 
 use crate::platform::worker_shared::probe_socket_dead;
 
+const STATE_LOCK_BUDGET: Duration = Duration::from_millis(250);
+const STATE_HOLD_LIMIT: Duration = Duration::from_millis(500);
+const REPLAY_LOCK_BUDGET: Duration = Duration::from_secs(2);
+const LOG_LOCK_BUDGET: Duration = Duration::from_secs(1);
+const TRANSCRIPT_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+
+#[track_caller]
+fn lock_state<T>(mutex: &Mutex<T>, budget: Duration) -> io::Result<MutexGuard<'_, T>> {
+    mutex
+        .lock_for(Deadline::after(budget), STATE_HOLD_LIMIT)
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))
+}
+
+/// Background sinks and telemetry may fail independently of the session.
+pub(super) fn report_worker_state<T>(result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            eprintln!("[clud] worker state: {error}");
+            None
+        }
+    }
+}
+
 pub(super) struct WorkerShared {
     pub(super) state_dir: PathBuf,
     pub(super) session_id: String,
     snapshot: Mutex<SessionSnapshot>,
-    pub(super) backlog: Mutex<BacklogState>,
+    snapshot_writer: Mutex<()>,
+    backlog: Mutex<BacklogState>,
     backlog_limit_bytes: usize,
     /// Server-side terminal emulator for PTY sessions. `Some` when the session
     /// kind is `Pty` and issue #34 attach-replay is active. The parser tracks
@@ -84,6 +110,7 @@ impl WorkerShared {
             state_dir,
             session_id,
             snapshot: Mutex::new(snapshot),
+            snapshot_writer: Mutex::new(()),
             backlog: Mutex::new(BacklogState::default()),
             backlog_limit_bytes: backlog_limit_bytes.max(1),
             capture: Mutex::new(None),
@@ -102,60 +129,46 @@ impl WorkerShared {
     /// Open the session's log file for append. Called once during worker
     /// startup. A failure here is non-fatal: we log a warning and continue
     /// without a log file rather than killing the session.
-    pub(super) fn init_log_file(&self) {
+    pub(super) fn init_log_file(&self) -> io::Result<()> {
         let path = session_log_path(&self.state_dir, &self.session_id);
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        match fs::OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(file) => {
-                *self.log_file.lock().expect("log_file mutex poisoned") = Some(file);
-            }
-            Err(err) => {
-                eprintln!(
-                    "[clud] warning: cannot open session log {}: {}",
-                    path.display(),
-                    err
-                );
-            }
-        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        *lock_state(&self.log_file, LOG_LOCK_BUDGET)? = Some(file);
+        Ok(())
     }
 
     /// Append `chunk` to the session log, rotating at the soft size cap.
-    fn append_log(&self, chunk: &[u8]) {
-        let mut guard = self.log_file.lock().expect("log_file mutex poisoned");
-        let Some(file) = guard.as_mut() else { return };
-        if file.write_all(chunk).is_err() {
-            return;
-        }
-        let _ = file.flush();
-        if let Ok(meta) = file.metadata() {
-            if meta.len() >= LOG_ROTATE_BYTES {
-                drop(guard);
-                self.rotate_log();
-            }
-        }
-    }
-
-    fn rotate_log(&self) {
-        let primary = session_log_path(&self.state_dir, &self.session_id);
-        let backup = primary.with_extension("log.1");
-        // Close the current handle first so Windows lets us rename it.
+    fn append_log(&self, chunk: &[u8]) -> io::Result<()> {
+        let mut guard = lock_state(&self.log_file, LOG_LOCK_BUDGET)?;
+        let Some(file) = guard.as_mut() else {
+            return Ok(());
+        };
+        file.write_all(chunk)?;
+        file.flush()?;
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() >= LOG_ROTATE_BYTES)
         {
-            let mut guard = self.log_file.lock().expect("log_file mutex poisoned");
+            // Close the handle before rename on Windows, holding the lock
+            // until reopen so concurrent output cannot observe an empty sink.
             *guard = None;
+            let primary = session_log_path(&self.state_dir, &self.session_id);
+            let backup = primary.with_extension("log.1");
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&primary, &backup);
+            *guard = Some(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(primary)?,
+            );
         }
-        let _ = fs::remove_file(&backup);
-        if fs::rename(&primary, &backup).is_err() {
-            // Rename failed (file in use, etc.) — reopen primary anyway.
-        }
-        if let Ok(file) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&primary)
-        {
-            *self.log_file.lock().expect("log_file mutex poisoned") = Some(file);
-        }
+        Ok(())
     }
 
     pub(super) fn init_transcript_file(&self, path: &Path) -> io::Result<()> {
@@ -167,6 +180,7 @@ impl WorkerShared {
             .write(true)
             .truncate(true)
             .open(path)?;
+        let mut sink = lock_state(&self.transcript_sink, STATE_LOCK_BUDGET)?;
         let (handle, receiver) = self.transcript_tees.add_channel_with_options(
             self.transcript_stream,
             1024,
@@ -174,57 +188,66 @@ impl WorkerShared {
                 backpressure: TeeBackpressure::DropOldest,
             },
         );
-        let worker = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("clud-transcript-tee".into())
             .spawn(move || transcript_file_worker(&mut file, receiver))
-            .map_err(io::Error::other)?;
-        self.transcript_sink
-            .lock()
-            .expect("transcript_sink mutex poisoned")
-            .replace(TranscriptSink { handle, worker });
+        {
+            Ok(worker) => worker,
+            Err(error) => {
+                let _ = self.transcript_tees.remove(handle);
+                return Err(error);
+            }
+        };
+        let previous = sink.replace(TranscriptSink { handle, worker });
+        drop(sink);
+        if let Some(previous) = previous {
+            report_worker_state(self.finish_transcript(previous));
+        }
         Ok(())
     }
 
-    pub(super) fn close_transcript(&self) {
-        let sink = self
-            .transcript_sink
-            .lock()
-            .expect("transcript_sink mutex poisoned")
-            .take();
-        let Some(sink) = sink else { return };
+    pub(super) fn close_transcript(&self) -> io::Result<()> {
+        let sink = lock_state(&self.transcript_sink, STATE_LOCK_BUDGET)?.take();
+        if let Some(sink) = sink {
+            self.finish_transcript(sink)?;
+        }
+        Ok(())
+    }
+
+    fn finish_transcript(&self, sink: TranscriptSink) -> io::Result<()> {
         let _ = self.transcript_tees.remove(sink.handle);
-        if sink.worker.join().is_err() {
-            eprintln!("[clud] warning: transcript writer thread panicked");
+        match sync::join(sink.worker, Deadline::after(TRANSCRIPT_DRAIN_BUDGET)) {
+            Ok(()) => Ok(()),
+            Err(sync::JoinError::TimedOut(_)) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "transcript drain timed out",
+            )),
+            Err(sync::JoinError::Panicked(_)) => {
+                Err(io::Error::other("transcript writer panicked"))
+            }
         }
     }
 
     /// Activate terminal capture for a PTY session. No-op for subprocess
     /// sessions, whose output is line-oriented and doesn't benefit from grid
     /// replay (and would pay parser cost for nothing).
-    pub(super) fn init_capture(&self, rows: u16, cols: u16) {
-        *self.capture.lock().expect("capture mutex poisoned") =
-            Some(TerminalCapture::new(rows, cols));
+    pub(super) fn init_capture(&self, rows: u16, cols: u16) -> io::Result<()> {
+        *lock_state(&self.capture, REPLAY_LOCK_BUDGET)? = Some(TerminalCapture::new(rows, cols));
+        Ok(())
     }
 
-    pub(super) fn resize_capture(&self, rows: u16, cols: u16) {
-        if let Some(capture) = self
-            .capture
-            .lock()
-            .expect("capture mutex poisoned")
-            .as_mut()
-        {
+    pub(super) fn resize_capture(&self, rows: u16, cols: u16) -> io::Result<()> {
+        if let Some(capture) = lock_state(&self.capture, REPLAY_LOCK_BUDGET)?.as_mut() {
             capture.resize(rows, cols);
         }
+        Ok(())
     }
 
-    pub(super) fn snapshot(&self) -> SessionSnapshot {
-        self.snapshot
-            .lock()
-            .expect("snapshot mutex poisoned")
-            .clone()
+    pub(super) fn snapshot(&self) -> io::Result<SessionSnapshot> {
+        Ok(lock_state(&self.snapshot, STATE_LOCK_BUDGET)?.clone())
     }
 
-    pub(super) fn set_root_pid(&self, root_pid: Option<u32>) {
+    pub(super) fn set_root_pid(&self, root_pid: Option<u32>) -> io::Result<()> {
         // Issue #558: capture the start time in the same breath as the PID,
         // and outside the lock -- the process-table walk is the expensive
         // part, and only this method writes `root_pid`.
@@ -232,69 +255,58 @@ impl WorkerShared {
             Some(pid) => process_identity::start_time_of(pid),
             None => process_identity::UNKNOWN_START_TIME,
         };
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+        {
+            let mut guard = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
             guard.root_pid = root_pid;
             guard.root_pid_start = root_pid_start;
-            guard.clone()
-        };
-        let _ = self.persist_snapshot(&snapshot);
+        }
+        self.persist_current_snapshot()
     }
 
-    pub(super) fn set_exit_code(&self, exit_code: i32) -> i32 {
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+    pub(super) fn set_exit_code(&self, exit_code: i32) -> io::Result<i32> {
+        let exit_code = {
+            let mut guard = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
             if guard.exit_code.is_none() {
                 guard.exit_code = Some(exit_code);
                 guard.exited_at = Some(unix_millis_now());
             }
-            guard.clone()
+            guard.exit_code.unwrap_or(exit_code)
         };
-        let _ = self.persist_snapshot(&snapshot);
-        snapshot.exit_code.unwrap_or(exit_code)
+        report_worker_state(self.persist_current_snapshot());
+        Ok(exit_code)
     }
 
-    pub(super) fn set_background(&self, background: bool) {
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
-            if guard.background == background {
-                return;
-            }
-            guard.background = background;
-            guard.clone()
-        };
-        let _ = self.persist_snapshot(&snapshot);
-    }
-
-    pub(super) fn set_repeat_state(&self, running: bool, next_run_at: Option<u64>) {
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+    pub(super) fn set_repeat_state(
+        &self,
+        running: bool,
+        next_run_at: Option<u64>,
+    ) -> io::Result<()> {
+        {
+            let mut guard = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
             guard.repeat_running = running;
             guard.repeat_next_run_at = next_run_at;
-            guard.clone()
-        };
-        let _ = self.persist_snapshot(&snapshot);
+        }
+        self.persist_current_snapshot()
     }
 
-    pub(super) fn record_ctrl_c_handoff(&self, mut profile: CtrlCProfile) {
+    pub(super) fn record_ctrl_c_handoff(&self, mut profile: CtrlCProfile) -> io::Result<()> {
         profile.fast_path = true;
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+        {
+            let mut guard = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
             let current = guard.ctrl_c.get_or_insert_with(CtrlCProfile::default);
             merge_ctrl_c_profile(current, profile);
             if current.daemon_received_at_ms.is_none() {
                 current.daemon_received_at_ms = Some(unix_millis_now());
             }
             current.fast_path = true;
-            guard.clone()
-        };
-        let _ = self.persist_snapshot(&snapshot);
+        }
+        self.persist_current_snapshot()
     }
 
-    pub(super) fn record_ctrl_c_kill_started(&self) -> u64 {
+    pub(super) fn record_ctrl_c_kill_started(&self) -> io::Result<u64> {
         let now = unix_millis_now();
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+        {
+            let mut guard = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
             let current = guard.ctrl_c.get_or_insert_with(CtrlCProfile::default);
             if current.daemon_received_at_ms.is_none() {
                 current.daemon_received_at_ms = Some(now);
@@ -303,16 +315,15 @@ impl WorkerShared {
                 current.daemon_kill_started_at_ms = Some(now);
             }
             current.fast_path = true;
-            guard.clone()
-        };
-        let _ = self.persist_snapshot(&snapshot);
-        now
+        }
+        report_worker_state(self.persist_current_snapshot());
+        Ok(now)
     }
 
-    pub(super) fn record_ctrl_c_kill_finished(&self, started_at_ms: u64) {
+    pub(super) fn record_ctrl_c_kill_finished(&self, started_at_ms: u64) -> io::Result<()> {
         let now = unix_millis_now();
-        let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+        {
+            let mut guard = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
             let current = guard.ctrl_c.get_or_insert_with(CtrlCProfile::default);
             if current.daemon_kill_started_at_ms.is_none() {
                 current.daemon_kill_started_at_ms = Some(started_at_ms);
@@ -320,102 +331,107 @@ impl WorkerShared {
             current.daemon_kill_finished_at_ms = Some(now);
             current.daemon_kill_ms = Some(now.saturating_sub(started_at_ms));
             current.fast_path = true;
-            guard.clone()
-        };
-        let _ = self.persist_snapshot(&snapshot);
+        }
+        self.persist_current_snapshot()
     }
 
-    pub(super) fn attach_client(&self, shutdown: TcpStream) -> Result<AttachClientResult, String> {
-        // First, try to evict any dead client before checking occupancy.
-        self.evict_dead_client();
-        let mut guard = self.client.lock().expect("client mutex poisoned");
-        if guard.is_some() {
-            return Err("session already has an attached client".to_string());
+    pub(super) fn attach_client(&self, shutdown: TcpStream) -> io::Result<AttachClientResult> {
+        self.evict_dead_client()?;
+        let mut client = lock_state(&self.client, STATE_LOCK_BUDGET)?;
+        if client.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "session already has an attached client",
+            ));
         }
+        // Finish preparing replay before registering the connection. A timeout
+        // here leaves the slot available for a retry.
+        let replay = self.attach_replay()?;
+        let snapshot = {
+            let mut snapshot = lock_state(&self.snapshot, STATE_LOCK_BUDGET)?;
+            snapshot.background = false;
+            snapshot.clone()
+        };
         let (tx, rx) = mpsc::channel();
         let client_id = self.next_client_id.fetch_add(1, Ordering::AcqRel);
-        guard.replace(AttachedClient {
+        *client = Some(AttachedClient {
             id: client_id,
             sender: tx,
             shutdown,
             attached_at: Instant::now(),
         });
-        drop(guard);
         self.ever_attached.store(true, Ordering::Release);
-        self.set_background(false);
-        let snapshot = self.snapshot();
-        // For PTY sessions with terminal capture, emit a single synthesized
-        // repaint — cells + cursor + alt-screen + mode flags — that reproduces
-        // the current display on a fresh terminal. Raw backlog cannot do this
-        // for TUIs because cursor moves and partial redraws stack into garbage
-        // when played from the middle of a session. See issue #34.
-        //
-        // For subprocess (line-oriented) sessions we keep the raw-backlog
-        // replay: each line is complete on its own and a history dump is
-        // what a user attaching mid-run actually wants to see.
-        let replay = {
-            let capture = self.capture.lock().expect("capture mutex poisoned");
-            if let Some(capture) = capture.as_ref() {
-                vec![capture.snapshot_bytes()]
-            } else {
-                self.backlog
-                    .lock()
-                    .expect("backlog mutex poisoned")
-                    .chunks
-                    .iter()
-                    .cloned()
-                    .collect()
-            }
-        };
+        drop(client);
+        report_worker_state(self.persist_current_snapshot());
         Ok((client_id, rx, snapshot, replay))
     }
 
-    pub(super) fn detach_client(&self, client_id: u64) {
-        let mut guard = self.client.lock().expect("client mutex poisoned");
-        if guard.as_ref().is_some_and(|client| client.id == client_id) {
-            *guard = None;
+    fn attach_replay(&self) -> io::Result<Vec<Vec<u8>>> {
+        // PTYs replay a synthesized screen, while subprocesses replay lines.
+        if let Some(capture) = lock_state(&self.capture, REPLAY_LOCK_BUDGET)?.as_ref() {
+            return Ok(vec![capture.snapshot_bytes()]);
         }
-        drop(guard);
-        if self.snapshot().exit_code.is_none() {
-            self.set_background(true);
-        }
+        Ok(lock_state(&self.backlog, REPLAY_LOCK_BUDGET)?
+            .chunks
+            .iter()
+            .cloned()
+            .collect())
     }
 
-    pub(super) fn owns_client(&self, client_id: u64) -> bool {
-        self.client
-            .lock()
-            .expect("client mutex poisoned")
+    pub(super) fn detach_client(&self, client_id: u64) -> io::Result<()> {
+        self.remove_client_if(false, |client| client.id == client_id)
+    }
+
+    pub(super) fn owns_client(&self, client_id: u64) -> io::Result<bool> {
+        Ok(lock_state(&self.client, STATE_LOCK_BUDGET)?
             .as_ref()
-            .is_some_and(|client| client.id == client_id)
+            .is_some_and(|client| client.id == client_id))
     }
 
-    pub(super) fn has_client(&self) -> bool {
-        self.client.lock().expect("client mutex poisoned").is_some()
+    pub(super) fn has_client(&self) -> io::Result<bool> {
+        Ok(lock_state(&self.client, STATE_LOCK_BUDGET)?.is_some())
     }
 
-    /// Check if the attached client's TCP connection is still alive.
-    /// If the peer has disconnected, evict the dead client so new attaches succeed.
-    pub(super) fn evict_dead_client(&self) {
-        let mut guard = self.client.lock().expect("client mutex poisoned");
-        let should_evict = if let Some(client) = guard.as_ref() {
+    /// Evict only the peer that was observed to have disconnected.
+    pub(super) fn evict_dead_client(&self) -> io::Result<()> {
+        self.remove_client_if(true, |client| {
             probe_socket_dead(&client.shutdown, client.attached_at)
-        } else {
-            false
-        };
-        if should_evict {
-            if let Some(old) = guard.take() {
-                let _ = old.shutdown.shutdown(Shutdown::Both);
+        })
+    }
+
+    fn remove_client_if(
+        &self,
+        shutdown: bool,
+        predicate: impl FnOnce(&AttachedClient) -> bool,
+    ) -> io::Result<()> {
+        let mut client = lock_state(&self.client, STATE_LOCK_BUDGET)?;
+        if !client.as_ref().is_some_and(predicate) {
+            return Ok(());
+        }
+        let removed = client.take();
+        let changed = lock_state(&self.snapshot, STATE_LOCK_BUDGET).map(|mut snapshot| {
+            if snapshot.exit_code.is_none() && !snapshot.background {
+                snapshot.background = true;
+                return true;
             }
-            drop(guard);
-            if self.snapshot().exit_code.is_none() {
-                self.set_background(true);
+            false
+        });
+        drop(client);
+        if let Some(removed) = removed {
+            if shutdown {
+                let _ = removed.shutdown.shutdown(Shutdown::Both);
             }
         }
+        if changed? {
+            self.persist_current_snapshot()?;
+        }
+        Ok(())
     }
 
     pub(super) fn push_output(&self, chunk: Vec<u8>) {
+        if let Some(mut backlog) =
+            report_worker_state(lock_state(&self.backlog, REPLAY_LOCK_BUDGET))
         {
-            let mut backlog = self.backlog.lock().expect("backlog mutex poisoned");
             backlog.total_bytes += chunk.len();
             backlog.chunks.push_back(chunk.clone());
             while backlog.total_bytes > self.backlog_limit_bytes {
@@ -430,32 +446,30 @@ impl WorkerShared {
         // with what the backend is rendering. Cheap enough to do on the hot
         // path (vt100 is a streaming VTE-based parser); the expensive part,
         // snapshot synthesis, only runs on attach.
-        if let Some(capture) = self
-            .capture
-            .lock()
-            .expect("capture mutex poisoned")
-            .as_mut()
+        if let Some(mut capture) =
+            report_worker_state(lock_state(&self.capture, REPLAY_LOCK_BUDGET))
         {
-            capture.feed(&chunk);
+            if let Some(capture) = capture.as_mut() {
+                capture.feed(&chunk);
+            }
         }
         // pm2-style persistent log: every byte that the session produces gets
         // appended to `<state_dir>/logs/<session_id>.log`, so `clud logs` can
         // show output that scrolled off the 256 KiB in-memory backlog.
-        self.append_log(&chunk);
+        report_worker_state(self.append_log(&chunk));
         self.transcript_tees.write(self.transcript_stream, &chunk);
-        self.send_to_client(WorkerServerMessage::Output {
+        report_worker_state(self.send_to_client(WorkerServerMessage::Output {
             data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
-        });
+        }));
     }
 
-    pub(super) fn broadcast_exit(&self, exit_code: i32) {
-        let exit_code = self.set_exit_code(exit_code);
-        self.exit_broadcast_at
-            .lock()
-            .expect("exit_broadcast_at mutex poisoned")
-            .get_or_insert_with(Instant::now);
+    pub(super) fn broadcast_exit(&self, exit_code: i32) -> io::Result<()> {
+        let persisted = self.set_exit_code(exit_code);
+        let exit_code = persisted.as_ref().copied().unwrap_or(exit_code);
+        lock_state(&self.exit_broadcast_at, STATE_LOCK_BUDGET)?.get_or_insert_with(Instant::now);
         self.stop_accepting.store(true, Ordering::Release);
-        self.send_to_client(WorkerServerMessage::Exited { exit_code });
+        let sent = self.send_to_client(WorkerServerMessage::Exited { exit_code });
+        persisted.and(sent)
     }
 
     /// #1582: true while no client has ever attached and the child exited
@@ -463,40 +477,30 @@ impl WorkerShared {
     /// so a worker that quit here would turn a successful short session into
     /// a client-side "worker has died" failure for the client still
     /// connecting to it.
-    pub(super) fn awaiting_first_client(&self, grace: Duration) -> bool {
+    pub(super) fn awaiting_first_client(&self, grace: Duration) -> io::Result<bool> {
         if self.ever_attached.load(Ordering::Acquire) {
-            return false;
+            return Ok(false);
         }
-        match *self
-            .exit_broadcast_at
-            .lock()
-            .expect("exit_broadcast_at mutex poisoned")
-        {
-            Some(at) => at.elapsed() < grace,
-            None => true,
-        }
+        Ok(lock_state(&self.exit_broadcast_at, STATE_LOCK_BUDGET)?
+            .is_none_or(|at| at.elapsed() < grace))
     }
 
-    pub(super) fn send_to_client(&self, message: WorkerServerMessage) {
-        let sender = self
-            .client
-            .lock()
-            .expect("client mutex poisoned")
+    pub(super) fn send_to_client(&self, message: WorkerServerMessage) -> io::Result<()> {
+        let sender = lock_state(&self.client, STATE_LOCK_BUDGET)?
             .as_ref()
             .map(|client| client.sender.clone());
         if let Some(sender) = sender {
             let _ = sender.send(message);
         }
+        Ok(())
     }
 
     pub(super) fn persist_current_snapshot(&self) -> io::Result<()> {
-        let snapshot = self.snapshot();
-        self.persist_snapshot(&snapshot)
-    }
-
-    fn persist_snapshot(&self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        // Read the latest state after acquiring the writer lock. A delayed
+        // detach must not write an older snapshot over a replacement attach.
+        let _writer = lock_state(&self.snapshot_writer, LOG_LOCK_BUDGET)?;
+        let mut snapshot = self.snapshot()?;
         let path = session_snapshot_path(&self.state_dir, &self.session_id);
-        let mut snapshot = snapshot.clone();
         if let Ok(current) = read_json_file::<SessionSnapshot>(&path) {
             if let Some(profile) = current.ctrl_c {
                 let target = snapshot.ctrl_c.get_or_insert_with(CtrlCProfile::default);
@@ -545,12 +549,17 @@ fn merge_ctrl_c_profile(current: &mut CtrlCProfile, update: CtrlCProfile) {
 
 impl Drop for WorkerShared {
     fn drop(&mut self) {
-        self.close_transcript();
+        report_worker_state(self.close_transcript());
     }
 }
 
 fn transcript_file_worker(file: &mut fs::File, receiver: mpsc::Receiver<TeeEvent>) {
-    while let Ok(event) = receiver.recv() {
+    loop {
+        let event = match sync::recv(&receiver, Deadline::after(Duration::from_secs(1))) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let result = match event {
             TeeEvent::Bytes(bytes) => file.write_all(&bytes),
             TeeEvent::MissedBytes(n) => file.write_all(&transcript_missed_marker(n)),
@@ -653,7 +662,7 @@ mod tests {
             ctrl_c: None,
         };
         let shared = Arc::new(WorkerShared::new(tmp.path().to_path_buf(), id.into(), snap));
-        shared.init_log_file();
+        shared.init_log_file().unwrap();
         shared
     }
 
@@ -661,7 +670,7 @@ mod tests {
     fn pty_attach_returns_single_synthesized_snapshot() {
         let tmp = TemporaryDirectory::new().expect("tempdir");
         let shared = test_shared(tmp.path(), SessionKind::Pty);
-        shared.init_capture(24, 80);
+        shared.init_capture(24, 80).unwrap();
         shared.push_output(b"\x1b[1;1HHEADER\x1b[5;1HFOOTER".to_vec());
 
         let (_client, server) = loopback_pair();
@@ -702,12 +711,12 @@ mod tests {
         // client connected.
         let tmp = TemporaryDirectory::new().expect("tempdir");
         let shared = test_shared(tmp.path(), SessionKind::Pty);
-        shared.init_capture(24, 80);
+        shared.init_capture(24, 80).unwrap();
         shared.push_output(b"\x1b[1;1HBEFORE".to_vec());
 
         let (_c1, s1) = loopback_pair();
         let (cid1, _, _, _) = shared.attach_client(s1).expect("first attach");
-        shared.detach_client(cid1);
+        shared.detach_client(cid1).unwrap();
 
         shared.push_output(b"\x1b[2;1HAFTER".to_vec());
 
@@ -721,6 +730,36 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_contention_does_not_reserve_attach_slot() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let shared = test_shared(tmp.path(), SessionKind::Subprocess);
+        let (_client, server) = loopback_pair();
+        let snapshot = lock_state(&shared.snapshot, STATE_LOCK_BUDGET).unwrap();
+
+        let error = shared.attach_client(server).expect_err("snapshot is held");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(snapshot);
+
+        let (_client, server) = loopback_pair();
+        assert!(shared.attach_client(server).is_ok());
+    }
+
+    #[test]
+    fn stale_detach_does_not_background_replacement_client() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let shared = test_shared(tmp.path(), SessionKind::Subprocess);
+        let (_client, server) = loopback_pair();
+        let (first, _, _, _) = shared.attach_client(server).unwrap();
+        shared.detach_client(first).unwrap();
+        let (_client, server) = loopback_pair();
+        let (second, _, _, _) = shared.attach_client(server).unwrap();
+        shared.detach_client(first).unwrap();
+
+        assert!(shared.owns_client(second).unwrap());
+        assert!(!shared.snapshot().unwrap().background);
+    }
+
+    #[test]
     fn live_attached_client_blocks_second_attach() {
         let tmp = TemporaryDirectory::new().expect("tempdir");
         let shared = test_shared(tmp.path(), SessionKind::Subprocess);
@@ -731,7 +770,7 @@ mod tests {
 
         let (_client2, server2) = loopback_pair();
         let err = shared.attach_client(server2).expect_err("second attach");
-        assert_eq!(err, "session already has an attached client");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]
@@ -755,8 +794,8 @@ mod tests {
         // replay reflects it.
         let tmp = TemporaryDirectory::new().expect("tempdir");
         let shared = test_shared(tmp.path(), SessionKind::Pty);
-        shared.init_capture(24, 80);
-        shared.resize_capture(40, 120);
+        shared.init_capture(24, 80).unwrap();
+        shared.resize_capture(40, 120).unwrap();
         shared.push_output(b"\x1b[1;100HEDGE".to_vec());
 
         let (_c, s) = loopback_pair();
@@ -790,19 +829,21 @@ mod tests {
     fn ctrl_c_profile_records_handoff_and_daemon_kill_timings() {
         let tmp = TemporaryDirectory::new().unwrap();
         let shared = test_shared(tmp.path(), SessionKind::Subprocess);
-        shared.record_ctrl_c_handoff(CtrlCProfile {
-            cli_pid: Some(123),
-            cli_observed_at_ms: Some(1000),
-            cli_handoff_at_ms: Some(1015),
-            cli_return_ready_at_ms: Some(1015),
-            cli_handoff_ms: Some(15),
-            fast_path: true,
-            ..CtrlCProfile::default()
-        });
-        let started_at_ms = shared.record_ctrl_c_kill_started();
-        shared.record_ctrl_c_kill_finished(started_at_ms);
+        shared
+            .record_ctrl_c_handoff(CtrlCProfile {
+                cli_pid: Some(123),
+                cli_observed_at_ms: Some(1000),
+                cli_handoff_at_ms: Some(1015),
+                cli_return_ready_at_ms: Some(1015),
+                cli_handoff_ms: Some(15),
+                fast_path: true,
+                ..CtrlCProfile::default()
+            })
+            .unwrap();
+        let started_at_ms = shared.record_ctrl_c_kill_started().unwrap();
+        shared.record_ctrl_c_kill_finished(started_at_ms).unwrap();
 
-        let profile = shared.snapshot().ctrl_c.expect("ctrl-c profile");
+        let profile = shared.snapshot().unwrap().ctrl_c.expect("ctrl-c profile");
         assert_eq!(profile.cli_pid, Some(123));
         assert_eq!(profile.cli_handoff_ms, Some(15));
         assert!(profile.daemon_received_at_ms.is_some());
@@ -819,7 +860,7 @@ mod tests {
         shared.persist_current_snapshot().unwrap();
 
         let path = session_snapshot_path(tmp.path(), "test-session");
-        let mut daemon_snapshot = shared.snapshot();
+        let mut daemon_snapshot = shared.snapshot().unwrap();
         daemon_snapshot.exit_code = Some(130);
         daemon_snapshot.background = false;
         daemon_snapshot.ctrl_c = Some(CtrlCProfile {
@@ -831,7 +872,7 @@ mod tests {
         });
         write_json_file(&path, &daemon_snapshot).unwrap();
 
-        shared.set_exit_code(1);
+        shared.set_exit_code(1).unwrap();
 
         let persisted: SessionSnapshot = read_json_file(&path).unwrap();
         assert_eq!(persisted.exit_code, Some(130));
@@ -849,7 +890,7 @@ mod tests {
         let transcript = tmp.path().join("session.transcript");
         shared.init_transcript_file(&transcript).unwrap();
         shared.push_output(b"hello transcript\n".to_vec());
-        shared.close_transcript();
+        shared.close_transcript().unwrap();
 
         let contents = fs::read(&transcript).expect("read transcript");
         assert_eq!(contents, b"hello transcript\n");
@@ -920,7 +961,7 @@ mod tests {
         shared.push_output(b"AAAAA".to_vec());
         shared.push_output(b"BBBBB".to_vec());
         shared.push_output(b"CCCCC".to_vec());
-        let backlog = shared.backlog.lock().unwrap();
+        let backlog = lock_state(&shared.backlog, REPLAY_LOCK_BUDGET).unwrap();
         assert!(
             backlog.total_bytes <= 10,
             "backlog exceeded cap: {} > 10",
