@@ -18,6 +18,7 @@ workspace build because they use rustc internals and pin their own nightly.
   for blocking waits and `tokio::time::timeout` for async I/O. The lint
   resolves method calls, UFCS and function items. The shared gateway socket
   registry, Codex bridge and conversation history, toast and statusline state, the remote model bridge, Codex upstream target state, and shared streaming redaction state are also covered.
+  Backend bootstrap, Ctrl+C telemetry and computer-use worker waits are also covered.
   As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_platform_boundary` denies naming a host outside a platform
   boundary, the same rule soldr, zccache and fbuild enforce (#1946, #1953).

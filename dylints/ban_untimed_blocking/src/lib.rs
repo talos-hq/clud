@@ -396,6 +396,10 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
         || source.starts_with("toast/")
         || source == "remote_connect/bridge.rs"
         || source == "codex_upstream.rs"
+        || source == "backend_bootstrap.rs"
+        || source == "ctrl_c_track.rs"
+        || source == "computer_use/serve.rs"
+        || source == "computer_use/lazy_mcp.rs"
         || source == "secret_redaction/status.rs"
         || source == "secret_redaction/stream.rs"
         || source == "codex_bridge/socket.rs"

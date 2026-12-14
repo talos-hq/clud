@@ -23,7 +23,12 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
+
+use running_process::ReadStatus;
+
+use crate::sync::{self, Deadline, Mutex};
 
 use serde_json::{json, Value};
 
@@ -34,6 +39,11 @@ pub const SNAPSHOT_JSON: &str = include_str!("../../assets/computer-use/mcp-snap
 
 /// The id clud uses when it replays `initialize` to a freshly started driver.
 const REPLAY_ID: &str = "clud-lazy-initialize";
+pub(super) const DRIVER_POLL: Duration = Duration::from_millis(250);
+const DRIVER_REPLY_BUDGET: Duration = Duration::from_secs(30);
+const CLIENT_OUTPUT_LOCK_BUDGET: Duration = Duration::from_secs(2);
+const CLIENT_OUTPUT_HOLD_BUDGET: Duration = Duration::from_secs(2);
+const PUMP_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
 /// Shared, line-oriented JSON-RPC output (the MCP stdout channel).
 pub type Out = Arc<Mutex<Box<dyn Write + Send>>>;
@@ -99,11 +109,11 @@ impl Snapshot {
     }
 }
 
-/// A started driver. `recv` returns its next stdout line (no newline) and
-/// `None` at EOF; `on_exit` runs on the pump thread after that EOF.
+/// A started driver. `recv` reads the next line without its newline and
+/// distinguishes an empty wait from EOF. `on_exit` runs when the pump stops.
 pub struct DriverLink {
     pub send: SendFn,
-    pub recv: Box<dyn FnMut() -> Option<Vec<u8>> + Send>,
+    pub recv: Box<dyn FnMut(Duration) -> ReadStatus<Vec<u8>> + Send>,
     pub finish: Box<dyn FnOnce() -> i32 + Send>,
     pub on_exit: Box<dyn FnOnce() + Send>,
 }
@@ -121,7 +131,12 @@ pub fn emit(out: &Out, message: &Value) -> io::Result<()> {
 }
 
 fn emit_raw(out: &Out, line: &[u8]) -> io::Result<()> {
-    let mut out = out.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut out = out
+        .lock_for(
+            Deadline::after(CLIENT_OUTPUT_LOCK_BUDGET),
+            CLIENT_OUTPUT_HOLD_BUDGET,
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     out.write_all(line)?;
     out.flush()
 }
@@ -210,8 +225,13 @@ impl Front<'_> {
                 .map_err(|error| format!("could not install the cua driver: {error}"))?;
             let mut link = (hooks.spawn)(&path)
                 .map_err(|error| format!("could not start the cua driver: {error}"))?;
-            replay_initialize(&mut link, &self.out, self.replay_params())?;
-            send_line(&mut link, raw)?;
+            let initialized = replay_initialize(&mut link, &self.out, self.replay_params())
+                .and_then(|()| send_line(&mut link, raw));
+            if let Err(error) = initialized {
+                drop(link.send);
+                let _ = (link.finish)();
+                return Err(error);
+            }
             Ok::<_, String>(link)
         })();
         match attempt {
@@ -262,8 +282,17 @@ fn replay_initialize(link: &mut DriverLink, out: &Out, params: Value) -> Result<
 }
 
 fn wait_for_reply(link: &mut DriverLink, out: &Out, id: &str) -> Result<Value, String> {
+    let deadline = Deadline::after(DRIVER_REPLY_BUDGET);
     loop {
-        let line = (link.recv)().ok_or("the cua driver exited before it answered")?;
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err("the cua driver reply timed out".into());
+        }
+        let line = match (link.recv)(remaining) {
+            ReadStatus::Line(line) => line,
+            ReadStatus::Eof => return Err("the cua driver exited before it answered".into()),
+            ReadStatus::Timeout => return Err("the cua driver reply timed out".into()),
+        };
         match serde_json::from_slice::<Value>(&line) {
             Ok(message) if message["id"] == id => return Ok(message),
             _ => {
@@ -338,7 +367,12 @@ pub fn proxy(mut input: impl BufRead, link: DriverLink, out: Out) -> i32 {
         on_exit,
     } = link;
     let pump = std::thread::spawn(move || {
-        while let Some(mut line) = recv() {
+        loop {
+            let mut line = match recv(DRIVER_POLL) {
+                ReadStatus::Line(line) => line,
+                ReadStatus::Timeout => continue,
+                ReadStatus::Eof => break,
+            };
             line.push(b'\n');
             if emit_raw(&out, &line).is_err() {
                 break;
@@ -354,8 +388,17 @@ pub fn proxy(mut input: impl BufRead, link: DriverLink, out: Out) -> i32 {
     }
     drop(send);
     let code = finish();
-    let _ = pump.join();
-    code
+    match sync::join(pump, Deadline::after(PUMP_SHUTDOWN_BUDGET)) {
+        Ok(()) => code,
+        Err(_) => {
+            eprintln!("[clud] computer use: stdout pump did not shut down cleanly");
+            if code == 0 {
+                1
+            } else {
+                code
+            }
+        }
+    }
 }
 
 fn ask(link: &mut DriverLink, id: &str, method: &str, params: Value) -> Result<Value, String> {
