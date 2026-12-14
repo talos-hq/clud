@@ -35,7 +35,9 @@ pub mod tracker;
 mod usage_ledger;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -200,13 +202,25 @@ pub struct KeyedHubSnapshot {
     pub is_empty: bool,
 }
 
+// PTY rendering and mouse input share this state. A stalled update must not
+// consume the compositor's 100 ms tick.
+#[track_caller]
+fn lock_pty<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WaitError> {
+    mutex.lock_for(
+        Deadline::after(Duration::from_millis(10)),
+        Duration::from_millis(50),
+    )
+}
+
 impl ToastHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
     pub fn publish(&self, event: ToastEvent) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = lock_pty(&self.state) else {
+            return;
+        };
         if state.board.apply(event) {
             state.version = state.version.wrapping_add(1);
         }
@@ -214,7 +228,9 @@ impl ToastHub {
 
     /// Close whatever is visible now — the click-to-dismiss path.
     pub fn dismiss_visible(&self, now: Instant) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = lock_pty(&self.state) else {
+            return;
+        };
         let Some(key) = state.board.visible(now).map(|toast| toast.key.clone()) else {
             return;
         };
@@ -225,7 +241,9 @@ impl ToastHub {
 
     /// Dismiss the ordinary visible toast without closing a dedicated HUD.
     pub fn dismiss_visible_except(&self, now: Instant, excluded_key: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = lock_pty(&self.state) else {
+            return;
+        };
         let Some(key) = state
             .board
             .visible_except(now, excluded_key)
@@ -239,32 +257,36 @@ impl ToastHub {
     }
 
     /// Expire due toasts and report the visible one.
-    pub fn snapshot(&self, now: Instant) -> HubSnapshot {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn snapshot(&self, now: Instant) -> Result<HubSnapshot, WaitError> {
+        let mut state = lock_pty(&self.state)?;
         if state.board.expire(now) {
             state.version = state.version.wrapping_add(1);
         }
-        HubSnapshot {
+        Ok(HubSnapshot {
             version: state.version,
             visible: state.board.visible(now).cloned(),
             is_empty: state.board.is_empty(),
-        }
+        })
     }
 
     /// Expire due toasts and read both the keyed HUD and ordinary toast in
     /// one lock acquisition, so their ordering cannot disagree.
-    pub fn snapshot_with_key(&self, now: Instant, key: &str) -> KeyedHubSnapshot {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn snapshot_with_key(
+        &self,
+        now: Instant,
+        key: &str,
+    ) -> Result<KeyedHubSnapshot, WaitError> {
+        let mut state = lock_pty(&self.state)?;
         if state.board.expire(now) {
             state.version = state.version.wrapping_add(1);
         }
-        KeyedHubSnapshot {
+        Ok(KeyedHubSnapshot {
             version: state.version,
             keyed: state.board.get(now, key).cloned(),
             other_visible: state.board.visible_except(now, key).cloned(),
             visible: state.board.visible(now).cloned(),
             is_empty: state.board.is_empty(),
-        }
+        })
     }
 }
 
@@ -280,7 +302,8 @@ pub enum ToastSink {
     /// Subprocess mode: `clud statusline` renders from this state file.
     StatusFile(Arc<statusline::StatusStateWriter>),
     /// Tests: record every event in order.
-    Recorder(Arc<Mutex<Vec<ToastEvent>>>),
+    #[cfg(test)]
+    Recorder(Arc<std::sync::Mutex<Vec<ToastEvent>>>),
 }
 
 impl ToastSink {
@@ -289,6 +312,7 @@ impl ToastSink {
             Self::Discard => {}
             Self::Hub(hub) => hub.publish(event),
             Self::StatusFile(writer) => writer.publish(event),
+            #[cfg(test)]
             Self::Recorder(events) => events.lock().unwrap_or_else(|e| e.into_inner()).push(event),
         }
     }
@@ -304,6 +328,7 @@ impl std::fmt::Debug for ToastSink {
             Self::Discard => "Discard",
             Self::Hub(_) => "Hub",
             Self::StatusFile(_) => "StatusFile",
+            #[cfg(test)]
             Self::Recorder(_) => "Recorder",
         };
         f.write_str(name)
