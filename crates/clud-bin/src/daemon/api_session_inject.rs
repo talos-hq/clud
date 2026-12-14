@@ -582,7 +582,9 @@ impl ApiSessionLifecycle {
                 Ok(turn_id)
             }
             // Someone else's turn is running; its drain delivers this one.
-            Ok(_) => return store.release_claim(session_id, entry.seq),
+            Ok(_) | Err(LifecycleError::AdmissionTimeout | LifecycleError::ReplacementTimeout) => {
+                return store.release_claim(session_id, entry.seq)
+            }
             Err(LifecycleError::Terminated) => Err("session terminated".to_string()),
             Err(LifecycleError::Launch(error)) => Err(error),
             Err(error) => Err(format!("{error:?}")),

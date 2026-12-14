@@ -13,7 +13,7 @@ workspace build because they use rustc internals and pin their own nightly.
   child waits, socket I/O and directly awaited network/IPC/child operations.
   The rollout covers the GH broker, daemon HTTP modules, daemon board, and
   daemon client lease registry, checkout claims and session flags, TCP request and response handling, and broker
-  frame client, worker and client TCP attach, worker shared state, and child supervision in `clud-bin`
+  frame client, worker and client TCP attach, worker shared state, API session lifecycle, and child supervision in `clud-bin`
   (#3212, #3213). Use `clud::sync`
   for blocking waits and `tokio::time::timeout` for async I/O. The lint
   resolves method calls, UFCS and function items.

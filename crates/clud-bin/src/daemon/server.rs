@@ -678,6 +678,11 @@ fn dispatch_daemon_request_with_id(
         },
         DaemonRequest::ApiSessionKill { session_id } => match api_lifecycle.kill(&session_id) {
             Ok(_) => DaemonResponse::ApiSessionKilled { session_id },
+            Err(super::api_session_lifecycle::LifecycleError::AdmissionTimeout) => {
+                DaemonResponse::Error {
+                    message: super::api_session_lifecycle::LIFECYCLE_TIMEOUT_CODE.into(),
+                }
+            }
             Err(error) => DaemonResponse::Error {
                 message: format!("{error:?}"),
             },
