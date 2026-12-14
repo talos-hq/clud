@@ -24,7 +24,9 @@ fix what fails ([DD-205](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_
 1. **Choose the wait budget and scope.** Check the declared execution tools
    and the slowest selected CI lane, including queue/setup time. With a
    persistent session or supported background completion, a typical bounded
-   watch is `clud tool run github/pr_merge_watch.py -- <n> --repo <github-repo> --timeout 1080`.
+   watch is `clud tool run github/pr_merge_watch.py -- <n> --repo <github-repo> --legacy --timeout 1080`.
+   The landing gate uses clud's review and mergeability checks. For status
+   alone, use a bounded `pr_merge_watch` or `ghd pr-wait`. Never poll.
    Keep its deadline within the verified clud wrapper/runtime limit. With
    foreground execution only, choose a deadline below that tool's actual cap;
    do not assume every environment has a 600-second cap. A long-running lane

@@ -27,6 +27,11 @@ Once the PR head matches, confirm the feature branch still points at that commit
 
 Pass the PR URL and verified head SHA to the repository's merge mechanism or authorized watcher. Queue admission, auto-merge and direct merges each follow repository policy and user authorization. Auto-merge enabled and queue admission are intermediate states. When the task requires a merge, observe the PR by explicit repository and number until it merges or a blocker requires intervention. Recheck the PR head before any merge or queue action. On fixup, confirm ownership and check out the feature branch again, fix and validate, then repeat publication and handoff for the new SHA. After merge, retire the branch from the checkout with `"$CLUD_EXE" gc branches --retire`. For PR-only work, return the verified URL once publication and checkout release have been handled.
 
+For GitHub PR status, use the bounded `pr_merge_watch` tool or
+`ghd pr-wait OWNER/REPO#N --timeout SECONDS` with ghd 0.3.0 or newer. Never
+poll GitHub status in an agent loop. Use `pr_merge_watch --until merged`
+when the task requires confirmation that the merge landed.
+
 ## Do you need a worktree at all?
 
 Default: **no**. Work in the current checkout, on a branch: `git fetch origin && git switch -c <branch> origin/main` when the tree is clean. A fresh worktree starts with a cold Cargo `target/`: on clud, 46–72 s and 889 MB for a `check` alone, more for a test build (#1685, `docs/architecture/skill-system.md`). Read-only work (triage, review, investigation) reads at a revision with `git show <rev>:<path>`, `git grep <pattern> <rev>` and `gh`, and never needs a checkout.
