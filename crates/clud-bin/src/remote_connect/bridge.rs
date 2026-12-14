@@ -7,12 +7,13 @@
 //! /login". WebSocket frames are not inspected, so this route cannot be
 //! dropped by it. Frame layout: `0x02 | request id (u32 BE) | kind | payload`.
 use crate::codex_bridge::{self as http, ABANDON};
+use crate::sync::{self, Deadline, DeadlineTcpStream, Mutex, MutexGuard, WaitError};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -26,6 +27,11 @@ const MAX_HEADERS: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Silence allowed between response frames, as for a direct connection.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+const ACCEPT_POLL: Duration = Duration::from_millis(5);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+const ROUTES_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const ROUTES_HOLD_BUDGET: Duration = Duration::from_millis(250);
 const PREFIX: &str = "/api/proxy/v1/";
 /// Frames waiting for the socket loop; a full queue holds request uploads back.
 const QUEUE: usize = 64;
@@ -98,7 +104,18 @@ enum Reply {
     End,
 }
 
-type Routes = Arc<Mutex<HashMap<u32, mpsc::Sender<Reply>>>>;
+struct Route {
+    epoch: u64,
+    replies: mpsc::Sender<Reply>,
+}
+
+type RouteTable = HashMap<u32, Route>;
+type Routes = Arc<Mutex<RouteTable>>;
+
+#[track_caller]
+fn lock_routes(routes: &Routes) -> Result<MutexGuard<'_, RouteTable>, WaitError> {
+    routes.lock_for(Deadline::after(ROUTES_LOCK_BUDGET), ROUTES_HOLD_BUDGET)
+}
 
 struct Shared {
     token: Zeroizing<String>,
@@ -120,7 +137,7 @@ impl Shared {
     }
 
     fn forget(&self, id: u32) {
-        if let Ok(mut routes) = self.routes.lock() {
+        if let Ok(mut routes) = lock_routes(&self.routes) {
             routes.remove(&id);
         }
     }
@@ -139,6 +156,9 @@ impl Bridge {
     pub(super) fn start(token: &str) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|_| "cannot open the local model endpoint")?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| "cannot configure the local model endpoint")?;
         let addr = listener
             .local_addr()
             .map_err(|_| "cannot open the local model endpoint")?;
@@ -182,18 +202,13 @@ impl Bridge {
         None
     }
 
-    /// The socket was lost: the server-side half of every request in flight
-    /// went with it. Advance the epoch, clear routes, and drain queued frames
-    /// under the routes lock so no new-epoch request can be drained or emit
-    /// orphaned frames onto the resumed WebSocket (#3148).
+    /// Invalidate the lost socket's requests even if the table is contended.
+    /// The socket loop filters queued frames by epoch, so a new request can
+    /// publish immediately without having its frames drained by the reset.
     pub(super) fn reset(&self) {
-        if let Ok(mut routes) = self.routes.lock() {
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            routes.clear();
-            while self.frames.try_recv().is_ok() {}
-        } else {
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            while self.frames.try_recv().is_ok() {}
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if let Ok(mut routes) = lock_routes(&self.routes) {
+            routes.retain(|_, route| route.epoch == epoch);
         }
     }
 
@@ -223,14 +238,13 @@ impl Bridge {
             RESPONSE_END => Reply::End,
             _ => return Err("invalid remote model frame".into()),
         };
-        let mut routes = self
-            .routes
-            .lock()
-            .map_err(|_| "remote model bridge failed")?;
+        let mut routes =
+            lock_routes(&self.routes).map_err(|_| "remote model bridge route lookup timed out")?;
+        let epoch = self.epoch.load(Ordering::Acquire);
         let end = matches!(reply, Reply::End);
         // A request the agent abandoned has no route; its late frames are dropped.
         if let Some(route) = routes.get(&id) {
-            if route.send(reply).is_err() || end {
+            if route.epoch != epoch || route.replies.send(reply).is_err() || end {
                 routes.remove(&id);
             }
         }
@@ -241,29 +255,24 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Dropping the routes and advancing the epoch under the lock answers
-        // waiting requests and unblocks any upload waiting on a full queue.
-        if let Ok(mut routes) = self.routes.lock() {
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            routes.clear();
-            while self.frames.try_recv().is_ok() {}
-        } else {
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            while self.frames.try_recv().is_ok() {}
-        }
-        // Wake the accept loop so it sees the shutdown flag.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        self.reset();
     }
 }
 
 fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
-    for stream in listener.incoming() {
-        if shared.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        if let Ok(stream) = stream {
-            let shared = Arc::clone(shared);
-            std::thread::spawn(move || serve(stream, &shared));
+    while !shared.shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_ok() {
+                    let shared = Arc::clone(shared);
+                    std::thread::spawn(move || serve(stream, &shared));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::park_timeout(ACCEPT_POLL);
+            }
+            Err(_) => break,
         }
     }
 }
@@ -316,7 +325,7 @@ fn transfer_encoding_chunked(request: &http::ParsedRequest) -> Result<bool, u16>
 
 /// Bounded HTTP/1.1 chunked body reader (#3149).
 struct ChunkReader<'a> {
-    stream: &'a mut TcpStream,
+    stream: DeadlineTcpStream,
     buf: Vec<u8>,
     pos: usize,
     deadline: Instant,
@@ -342,8 +351,7 @@ impl<'a> ChunkReader<'a> {
                 .filter(|d| !d.is_zero())
                 .ok_or(408_u16)?;
             self.stream
-                .set_read_timeout(Some(remaining.min(Duration::from_millis(50))))
-                .map_err(|_| 400_u16)?;
+                .set_read_deadline(Deadline::after(remaining.min(CANCEL_POLL)));
             let mut tmp = [0_u8; 4096];
             match self.stream.read(&mut tmp) {
                 Ok(0) => return Err(400),
@@ -415,8 +423,13 @@ fn read_chunked_body(
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> Result<Vec<u8>, u16> {
+    let read = Deadline::after(deadline.saturating_duration_since(Instant::now()));
     let mut reader = ChunkReader {
-        stream,
+        stream: DeadlineTcpStream::from_stream(
+            stream.try_clone().map_err(|_| 400_u16)?,
+            read,
+            read,
+        ),
         buf: prefix,
         pos: 0,
         deadline,
@@ -465,6 +478,12 @@ fn admit(stream: &mut TcpStream, shared: &Shared) -> Result<(String, Value, Vec<
         return Err(413);
     }
     if has_expect_continue(&request) {
+        let budget = Deadline::after(deadline.saturating_duration_since(Instant::now()));
+        let mut stream = DeadlineTcpStream::from_stream(
+            stream.try_clone().map_err(|_| ABANDON)?,
+            budget,
+            budget,
+        );
         stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .and_then(|()| stream.flush())
@@ -500,19 +519,12 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
             return;
         }
     };
-    let (id, epoch, rx) = {
-        let Ok(mut routes) = shared.routes.lock() else {
-            return;
-        };
-        if shared.shutdown.load(Ordering::Acquire) {
-            let _ = http::write_error(&mut stream, 502);
+    let (id, epoch, rx) = match register(shared) {
+        Ok(route) => route,
+        Err(status) => {
+            let _ = http::write_error(&mut stream, status);
             return;
         }
-        let id = shared.next.fetch_add(1, Ordering::Relaxed);
-        let epoch = shared.epoch.load(Ordering::Acquire);
-        let (tx, rx) = mpsc::channel();
-        routes.insert(id, tx);
-        (id, epoch, rx)
     };
     if upload(shared, epoch, id, &head, &body).is_err() {
         shared.cancel(epoch, id);
@@ -521,6 +533,19 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
     }
     relay(&mut stream, &rx, shared, epoch, id);
     shared.forget(id);
+}
+
+fn register(shared: &Shared) -> Result<(u32, u64, mpsc::Receiver<Reply>), u16> {
+    let mut routes = lock_routes(&shared.routes).map_err(|_| 503_u16)?;
+    if shared.shutdown.load(Ordering::Acquire) {
+        return Err(502);
+    }
+    let id = shared.next.fetch_add(1, Ordering::Relaxed);
+    let epoch = shared.epoch.load(Ordering::Acquire);
+    routes.retain(|_, route| route.epoch == epoch);
+    let (replies, receiver) = mpsc::channel();
+    routes.insert(id, Route { epoch, replies });
+    Ok((id, epoch, receiver))
 }
 
 fn upload(shared: &Shared, epoch: u64, id: u32, head: &Value, body: &[u8]) -> Result<(), String> {
@@ -564,17 +589,25 @@ fn relay(
     epoch: u64,
     id: u32,
 ) {
+    let Ok(socket) = stream.try_clone() else {
+        shared.cancel(epoch, id);
+        return;
+    };
+    let budget = Deadline::after(CLIENT_WRITE_TIMEOUT);
+    let mut output = DeadlineTcpStream::from_stream(socket, budget, budget);
     let mut started = false;
     loop {
-        let written = match replies.recv_timeout(REPLY_TIMEOUT) {
+        let reply = wait_reply(replies, shared, epoch);
+        output.set_write_deadline(Deadline::after(CLIENT_WRITE_TIMEOUT));
+        let written = match reply {
             Ok(Reply::Head(status, content_type)) if !started => {
                 started = true;
-                write_head(stream, status, &content_type)
+                write_head(&mut output, status, &content_type)
             }
-            Ok(Reply::Body(chunk)) if started => write_chunk(stream, &chunk),
+            Ok(Reply::Body(chunk)) if started => write_chunk(&mut output, &chunk),
             Ok(Reply::End) if started => {
-                let _ = stream.write_all(b"0\r\n\r\n").and_then(|()| stream.flush());
-                let _ = stream.shutdown(Shutdown::Both);
+                let _ = output.write_all(b"0\r\n\r\n").and_then(|()| output.flush());
+                let _ = output.shutdown(Shutdown::Both);
                 return;
             }
             // An out-of-order frame, a timeout or a lost session.
@@ -596,13 +629,39 @@ fn relay(
     }
 }
 
-fn write_head(stream: &mut TcpStream, status: u16, content_type: &str) -> io::Result<()> {
+fn wait_reply(
+    replies: &mpsc::Receiver<Reply>,
+    shared: &Shared,
+    epoch: u64,
+) -> Result<Reply, mpsc::RecvTimeoutError> {
+    let deadline = Deadline::after(REPLY_TIMEOUT);
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) || shared.epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(mpsc::RecvTimeoutError::Disconnected);
+        }
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(mpsc::RecvTimeoutError::Timeout);
+        }
+        match sync::recv(replies, Deadline::after(remaining.min(CANCEL_POLL))) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            _ if shared.shutdown.load(Ordering::Acquire)
+                || shared.epoch.load(Ordering::Acquire) != epoch =>
+            {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn write_head(stream: &mut DeadlineTcpStream, status: u16, content_type: &str) -> io::Result<()> {
     let reason = if (200..300).contains(&status) {
         "OK"
     } else {
         "Error"
     };
-    stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
     write!(
         stream,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -611,7 +670,7 @@ fn write_head(stream: &mut TcpStream, status: u16, content_type: &str) -> io::Re
 }
 
 /// One chunked-encoding chunk. An empty one would end the body, so it is skipped.
-fn write_chunk(stream: &mut TcpStream, chunk: &[u8]) -> io::Result<()> {
+fn write_chunk(stream: &mut DeadlineTcpStream, chunk: &[u8]) -> io::Result<()> {
     if chunk.is_empty() {
         return Ok(());
     }

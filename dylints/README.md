@@ -17,7 +17,7 @@ workspace build because they use rustc internals and pin their own nightly.
   (#3212, #3213). Use `clud::sync`
   for blocking waits and `tokio::time::timeout` for async I/O. The lint
   resolves method calls, UFCS and function items. The shared gateway socket
-  registry, Codex bridge and conversation history, toast and statusline state, and shared streaming redaction state are also covered.
+  registry, Codex bridge and conversation history, toast and statusline state, the remote model bridge, Codex upstream target state, and shared streaming redaction state are also covered.
   As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_lokr_boundary` denies direct `sudo`/`gsudo`/`doas`/`pkexec`
   spawning or lookups, OS keyring / ad-hoc secret-prompt crate usage
