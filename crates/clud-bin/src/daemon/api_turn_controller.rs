@@ -279,23 +279,42 @@ pub(super) fn launch_claimed_turn_with_client_env(
     let wait_turn = turn.id;
     thread::spawn(move || {
         let _overlay = overlay;
-        let code = wait_process.wait(None).unwrap_or(1);
+        let code =
+            crate::subprocess::wait_for_subprocess_exit(&wait_process, Duration::from_secs(5))
+                .unwrap_or(1);
         drop(admission);
-        let result = drain_handle.join().ok().flatten();
-        let (state, reason) = match (code, backend, result) {
-            (0, ApiSessionBackend::Antigravity, None) => {
-                (ApiTurnState::Failed, "missing_result".into())
-            }
-            (0, ApiSessionBackend::Antigravity, Some(true)) => {
-                (ApiTurnState::Failed, "backend_result_error".into())
-            }
-            (0, _, _) => (ApiTurnState::Completed, "exit_0".into()),
-            (code, _, _) => (ApiTurnState::Failed, format!("exit_{code}")),
-        };
+        let (state, reason) = turn_completion(code, backend, drain_handle);
         let _ = wait_store.finish_turn(&wait_session, &wait_turn, state, Some(reason));
         super::board::release_session_turn(&wait_session, &wait_turn);
     });
     Ok(process)
+}
+
+fn turn_completion(
+    code: i32,
+    backend: ApiSessionBackend,
+    drain_handle: thread::JoinHandle<Option<bool>>,
+) -> (ApiTurnState, String) {
+    let drain = crate::sync::join(
+        drain_handle,
+        crate::sync::Deadline::after(Duration::from_secs(5)),
+    );
+    match (code, backend, drain) {
+        (0, _, Err(crate::sync::JoinError::TimedOut(_))) => {
+            (ApiTurnState::Failed, "output_drain_timeout".into())
+        }
+        (0, _, Err(crate::sync::JoinError::Panicked(_))) => {
+            (ApiTurnState::Failed, "output_drain_panicked".into())
+        }
+        (0, ApiSessionBackend::Antigravity, Ok(None)) => {
+            (ApiTurnState::Failed, "missing_result".into())
+        }
+        (0, ApiSessionBackend::Antigravity, Ok(Some(true))) => {
+            (ApiTurnState::Failed, "backend_result_error".into())
+        }
+        (0, _, _) => (ApiTurnState::Completed, "exit_0".into()),
+        (code, _, _) => (ApiTurnState::Failed, format!("exit_{code}")),
+    }
 }
 
 fn drain_jsonl(
@@ -337,7 +356,7 @@ fn drain_jsonl(
     // Exit is not end of output: the last lines can reach the capture queue
     // after the exit code on a loaded machine. `wait` runs running-process's
     // bounded capture drain, so the queue is complete once it returns (#2159).
-    let _ = process.wait(None);
+    let _ = process.wait(Some(Duration::from_secs(2)));
     process.drain_combined().into_iter().for_each(observe);
     result
 }

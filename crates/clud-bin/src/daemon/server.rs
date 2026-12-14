@@ -1200,7 +1200,8 @@ fn reap_worker_when_done(
             "worker_reap_wait_started",
             [("session_id", json!(session_id))],
         );
-        let wait_result = worker.wait(None);
+        let wait_result =
+            crate::subprocess::wait_for_subprocess_exit(&worker, Duration::from_secs(15));
         let mut guard = workers.lock().expect("workers mutex poisoned");
         let removed = if guard
             .get(&session_id)

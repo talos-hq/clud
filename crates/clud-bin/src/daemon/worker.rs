@@ -7,19 +7,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use running_process::pty::NativePtyProcess;
 use running_process::{NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode};
 
 use crate::foreground_runtime::ForegroundRuntime;
 use crate::launch_log;
 use crate::process_identity::{self, ProcessIdentity};
 use crate::subprocess;
-use crate::terminal_queries::TerminalQueryScanner;
 use crate::win_creation_flags::invisible_helper_creationflags;
 
 use super::board_client::{
-    apply_worker_board_env, resolve_worker_board_identity, WorkerBoardIdentity,
-    WorkerBoardLeaseHandle, WorkerBoardPresence,
+    apply_worker_board_env, resolve_worker_board_identity, WorkerBoardIdentity, WorkerBoardPresence,
 };
 use super::io_helpers::{child_env_from_login_base, read_json_file};
 use super::paths::spec_path;
@@ -29,6 +26,11 @@ use super::types::{
 };
 
 use super::worker_shared::WorkerShared;
+
+mod lifecycle;
+#[cfg(test)]
+use lifecycle::{detached_query_replies, finish_pty_exit};
+use lifecycle::{start_pty_session, start_subprocess_session};
 
 mod tcp;
 use tcp::handle_worker_client;
@@ -569,219 +571,6 @@ fn run_repeat_once(
         shared.push_output(chunk);
     }
     true
-}
-
-fn start_subprocess_session(
-    spec: &WorkerLaunchSpec,
-    command: Vec<String>,
-    shared: &Arc<WorkerShared>,
-    env: Vec<(String, String)>,
-    board_lease: WorkerBoardLeaseHandle,
-) -> io::Result<SessionRuntime> {
-    let process = Arc::new(NativeProcess::new(ProcessConfig {
-        command: subprocess::command_spec_for_subprocess(command),
-        cwd: spec.plan.cwd.as_ref().map(PathBuf::from),
-        env: Some(env),
-        capture: true,
-        stderr_mode: StderrMode::Stdout,
-        // Issue #55: daemon-managed subprocess session — stdio is fully
-        // piped and routed via TCP to attaching clients. The child's
-        // console would never be the user's interaction surface, so
-        // suppress the conhost window on Windows. No-op elsewhere.
-        creationflags: invisible_helper_creationflags(),
-        create_process_group: true,
-        stdin_mode: StdinMode::Null,
-        nice: None,
-        address_space_limit_bytes: None,
-    }));
-    process
-        .start()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-
-    // Drain stdout in a dedicated thread. We must NOT broadcast the
-    // backend's exit until this drain has fully completed, otherwise
-    // a race lets the wait-thread enqueue `Exited` ahead of an
-    // unflushed final `Output` chunk on the worker→client channel —
-    // an attaching client then breaks on Exited and silently drops
-    // the backend's last line of output. macOS-ARM hit this most
-    // often in `test_attach_last` (PR #136); the equivalent flake on
-    // other platforms is harder to trigger but the bug is pre-existing.
-    let read_handle = {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        let board_lease = board_lease.clone();
-        thread::spawn(move || loop {
-            match process.read_combined(Some(Duration::from_millis(100))) {
-                ReadStatus::Line(event) => {
-                    let mut chunk = event.line;
-                    chunk.push(b'\n');
-                    shared.push_output(chunk);
-                    board_lease.touch_throttled();
-                }
-                ReadStatus::Timeout => {
-                    if process.returncode().is_some() {
-                        break;
-                    }
-                }
-                ReadStatus::Eof => break,
-            }
-        })
-    };
-
-    {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        thread::spawn(move || {
-            let code = match process.wait(None) {
-                Ok(code) => code,
-                Err(_) => {
-                    board_lease.release();
-                    return;
-                }
-            };
-            // Wait for the stdout drain to finish so every `push_output`
-            // call has landed before we enqueue `Exited`. `read_combined`
-            // polls with a 100ms timeout and rechecks `returncode()` on
-            // each Timeout, so this join terminates within ~100ms.
-            let _ = read_handle.join();
-            // The reader stops at exit, but lines can reach the queue after
-            // the exit code; `wait` ran the bounded capture drain, so they
-            // are all queued now (#2159).
-            for event in process.drain_combined() {
-                let mut chunk = event.line;
-                chunk.push(b'\n');
-                shared.push_output(chunk);
-            }
-            board_lease.release();
-            shared.broadcast_exit(code);
-        });
-    }
-
-    Ok(SessionRuntime::Subprocess(process))
-}
-
-fn start_pty_session(
-    spec: &WorkerLaunchSpec,
-    command: Vec<String>,
-    shared: &Arc<WorkerShared>,
-    env: Vec<(String, String)>,
-    board_lease: WorkerBoardLeaseHandle,
-) -> io::Result<SessionRuntime> {
-    let process = Arc::new(
-        NativePtyProcess::new(
-            command,
-            spec.plan.cwd.clone(),
-            Some(env),
-            spec.rows,
-            spec.cols,
-            None,
-        )
-        .map_err(|err| io::Error::other(err.to_string()))?,
-    );
-    process.set_echo(false);
-    // Start the terminal emulator at the same dims as the PTY so early output
-    // (launch banners, first frame of a TUI) lands in the grid from byte 0.
-    // Without this, a client that attaches before any resize happens would
-    // see a repaint of an empty 0x0 grid.
-    shared.init_capture(spec.rows, spec.cols);
-    process
-        .start_impl()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-
-    // Same Output-vs-Exited race fix as `start_subprocess_session`:
-    // join the PTY-read thread before broadcasting exit so the
-    // final chunk can never be enqueued after `Exited`.
-    let read_handle = {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        let board_lease = board_lease.clone();
-        let mut queries = TerminalQueryScanner::default();
-        thread::spawn(move || loop {
-            match process.read_chunk_impl(Some(0.1)) {
-                Ok(Some(chunk)) => {
-                    // #1366 / #1702: ConPTY emits ESC[6n at startup and
-                    // blocks until it gets a cursor report, and a child TUI
-                    // may block on its own capability probes. A `--detach`
-                    // session has no client to answer, so the worker answers
-                    // while nobody is attached.
-                    let replies = detached_query_replies(&mut queries, &chunk, shared.has_client());
-                    shared.push_output(chunk);
-                    board_lease.touch_throttled();
-                    if !replies.is_empty() {
-                        let _ = process.write_impl(&replies, false);
-                    }
-                }
-                Ok(None) => {
-                    if process.wait_impl(Some(0.0)).is_ok() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        })
-    };
-
-    {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        thread::spawn(move || {
-            let code = match process.wait_impl(None) {
-                Ok(code) => code,
-                Err(_) => {
-                    board_lease.release();
-                    return;
-                }
-            };
-            // #1354: release the ConPTY after the reader drains, or conhost leaks.
-            let closer = Arc::clone(&process);
-            finish_pty_exit(
-                code,
-                || {
-                    let _ = read_handle.join();
-                },
-                || {
-                    let _ = closer.close_impl();
-                },
-                |code| {
-                    board_lease.release();
-                    shared.broadcast_exit(code);
-                },
-            );
-        });
-    }
-
-    Ok(SessionRuntime::Pty(process))
-}
-
-/// The stub replies a detached worker owes its child for `chunk` (#1366,
-/// #1702). The scanner sees every chunk, so a query split across reads stays
-/// tracked while a client is attached; only an unattended worker answers,
-/// since an attached client's terminal (or its pump) owns the reply.
-fn detached_query_replies(
-    scanner: &mut TerminalQueryScanner,
-    chunk: &[u8],
-    has_client: bool,
-) -> Vec<u8> {
-    let replies = scanner.replies(chunk);
-    if has_client {
-        Vec::new()
-    } else {
-        replies
-    }
-}
-
-/// Post-exit sequence for a PTY session: drain the reader, release the
-/// pseudo-console, then broadcast `Exited`. Close must follow the reader
-/// join so the final chunk is never lost (#1354).
-fn finish_pty_exit<C>(
-    code: C,
-    join_reader: impl FnOnce(),
-    close_pty: impl FnOnce(),
-    broadcast: impl FnOnce(C),
-) {
-    join_reader();
-    close_pty();
-    broadcast(code);
 }
 
 fn persist_snapshot(

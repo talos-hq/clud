@@ -173,7 +173,7 @@ fn check_call<'tcx>(
         *krate == crate_name.as_str() && *ty == owner.as_str() && methods.contains(&method)
     });
     let optional_child = crate_name.as_str() == "running_process"
-        && method == "wait"
+        && matches!(method, "wait" | "wait_impl")
         && has_optional_budget(cx, id)
         && !args.first().is_some_and(|arg| explicit_some(cx, arg));
     let raw_socket = is_socket_io(&path)
@@ -400,7 +400,13 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
                 | "daemon/client/tcp_rpc.rs"
                 | "daemon/rp_broker/client.rs"
                 | "daemon/server/tcp.rs"
+                | "daemon/worker/lifecycle.rs"
                 | "daemon/worker/tcp.rs"
+                | "subprocess.rs"
+                | "config.rs"
+                | "daemon/api_turn_controller.rs"
+                | "pr_checks.rs"
+                | "test_runtime/cli.rs"
                 | "daemon/http.rs"
                 | "daemon/http_dashboard_state.rs"
                 | "daemon/http_info.rs"
