@@ -2,13 +2,29 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 
 use super::reversible::Session;
 
 pub type SharedSession = Arc<Mutex<Session>>;
+
+// One caller may be rewriting a complete request or response while streaming
+// siblings wait for the same launch's token mapping.
+const SESSION_LOCK_BUDGET: Duration = Duration::from_secs(2);
+const SESSION_HOLD_BUDGET: Duration = Duration::from_secs(2);
+
+#[track_caller]
+pub(crate) fn lock_session(session: &SharedSession) -> io::Result<MutexGuard<'_, Session>> {
+    session
+        .lock_for(Deadline::after(SESSION_LOCK_BUDGET), SESSION_HOLD_BUDGET)
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))
+}
+
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,9 +80,7 @@ impl Frames {
             return Ok(frame.to_string());
         };
         let shared = Arc::clone(&self.session);
-        let mut session = shared
-            .lock()
-            .map_err(|_| io::Error::other("secret redaction state unavailable"))?;
+        let mut session = lock_session(&shared)?;
         let mut before = String::new();
         let changed = match document.get("type").and_then(Value::as_str) {
             Some("content_block_delta") => self.delta(&mut document, &mut session)?,
@@ -187,9 +201,7 @@ impl Frames {
 
     pub fn finish(&mut self) -> io::Result<String> {
         let shared = Arc::clone(&self.session);
-        let mut session = shared
-            .lock()
-            .map_err(|_| io::Error::other("secret redaction state unavailable"))?;
+        let mut session = lock_session(&shared)?;
         Ok(self.flush(&mut session, None))
     }
 }

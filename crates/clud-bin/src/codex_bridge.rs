@@ -17,9 +17,9 @@ use crate::failover::{FailoverLadder, FailoverRung};
 use crate::provider_catalog;
 use crate::provider_registry::AnthropicCompatRoute;
 use crate::route_health::{RouteLedger, RouteState, RouteVerdict};
-use crate::secret_redaction::stream::SharedSession;
+use crate::secret_redaction::stream::{lock_session, SharedSession};
 use crate::serve_transport::SocketRegistry;
-use crate::sync::{self, Deadline, JoinError};
+use crate::sync::{self, Deadline, JoinError, Mutex, MutexGuard, WaitError};
 
 mod socket;
 use base64::Engine as _;
@@ -28,7 +28,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,18 @@ pub(crate) const ABANDON: u16 = 0;
 const BRIDGE_START_BUDGET: Duration = Duration::from_secs(5);
 const BRIDGE_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 const REQUEST_SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
+// Route, status and cache bookkeeping should release in-memory state quickly.
+const STATE_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const STATE_HOLD_BUDGET: Duration = Duration::from_millis(250);
+// The log serializes filesystem output, but a stalled disk must not park turns.
+const LOG_LOCK_BUDGET: Duration = Duration::from_millis(500);
+const LOG_HOLD_BUDGET: Duration = Duration::from_secs(1);
+
+#[track_caller]
+fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>, WaitError> {
+    state.lock_for(Deadline::after(STATE_LOCK_BUDGET), STATE_HOLD_BUDGET)
+}
+
 type SharedBridgeLog = Arc<Mutex<BridgeLog>>;
 type SharedCacheHealth = Arc<Mutex<CacheHealthTracker>>;
 /// Launch-wide terminal usage is deliberately separate from the per-agent
@@ -385,23 +397,23 @@ impl UnifiedGatewayConfig {
     }
 
     /// Record a verdict against a route and report the state it leaves behind.
-    /// A poisoned ledger degrades to "no health known" rather than killing the
+    /// An unavailable ledger degrades to "no health known" rather than killing the
     /// turn: failover is a recovery mechanism and must not become a new way to
     /// fail.
     fn record_route(&self, route: ConversationRoute, verdict: RouteVerdict) -> Option<RouteState> {
-        let mut ledger = self.route_ledger.lock().ok()?;
+        let mut ledger = lock_state(&self.route_ledger).ok()?;
         Some(ledger.record(route, verdict, Instant::now()))
     }
 
     fn record_route_success(&self, route: ConversationRoute) {
-        if let Ok(mut ledger) = self.route_ledger.lock() {
+        if let Ok(mut ledger) = lock_state(&self.route_ledger) {
             ledger.record_success(route);
         }
     }
 
     /// The next rung below `after` that the ledger says can serve.
     fn next_rung(&self, after: Option<&str>, current: ConversationRoute) -> Option<FailoverRung> {
-        let ledger = self.route_ledger.lock().ok()?;
+        let ledger = lock_state(&self.route_ledger).ok()?;
         self.failover
             .next_available_excluding(after, Some(current), &ledger, Instant::now())
             .cloned()
@@ -731,6 +743,7 @@ pub struct BridgeHandle {
     log: Option<SharedBridgeLog>,
     turn_requests: Arc<AtomicUsize>,
     status_usage: SharedStatusUsage,
+    cleanup_pending: bool,
     join: Option<JoinHandle<Result<(), BridgeError>>>,
 }
 
@@ -832,6 +845,7 @@ impl BridgeHandle {
             log,
             turn_requests,
             status_usage,
+            cleanup_pending: true,
             join: Some(join),
         })
     }
@@ -863,10 +877,9 @@ impl BridgeHandle {
         &self,
         writer: Arc<crate::toast::statusline::StatusStateWriter>,
     ) {
-        self.status_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writer = Some(writer);
+        if let Ok(mut status) = lock_state(&self.status_usage) {
+            status.writer = Some(writer);
+        }
     }
 
     #[cfg(test)]
@@ -878,7 +891,6 @@ impl BridgeHandle {
         self.shutdown.store(true, Ordering::Release);
         let downstream = self.connections.cancel();
         let upstream = self.upstream_sockets.cancel();
-        let was_running = self.join.is_some();
         if let Some(join) = self.join.take() {
             match sync::join(join, Deadline::after(BRIDGE_SHUTDOWN_BUDGET)) {
                 Ok(result) => result?,
@@ -890,18 +902,20 @@ impl BridgeHandle {
             }
         }
         downstream.and(upstream).map_err(BridgeError::Cancel)?;
-        if was_running {
-            self.conversations.clear();
+        if self.cleanup_pending {
+            self.conversations
+                .clear()
+                .map_err(|_| BridgeError::Timeout("history cleanup"))?;
             if let Some(log) = &self.log {
-                let mut log = lock_log(log);
+                let mut log = lock_log(log).map_err(|_| BridgeError::Timeout("log flush"))?;
                 log.flush();
-                if log.has_notable_records() {
-                    crate::loop_console::diagnostic!(
-                        "[clud] codex bridge log: {}",
-                        log.path().display()
-                    );
+                let notable_path = log.has_notable_records().then(|| log.path().to_path_buf());
+                drop(log);
+                if let Some(path) = notable_path {
+                    crate::loop_console::diagnostic!("[clud] codex bridge log: {}", path.display());
                 }
             }
+            self.cleanup_pending = false;
         }
         Ok(())
     }
@@ -2602,17 +2616,17 @@ fn serve_health(stream: &mut BridgeSocket, head_only: bool) {
 /// requirement. Deliberately names only the public route, its cost owner, and a
 /// reset clock: never a credential, base URL, prompt, or response body.
 fn serve_route_status(stream: &mut BridgeSocket, unified: &UnifiedGatewayConfig) {
+    let Ok(ledger) = lock_state(&unified.route_ledger) else {
+        let _ = write_bridge_error(stream, 503);
+        return;
+    };
     let now = Instant::now();
     let ladder: Vec<serde_json::Value> = unified
         .failover
         .rungs()
         .iter()
         .map(|rung| {
-            let state = unified
-                .route_ledger
-                .lock()
-                .map(|ledger| ledger.state(rung.route, now))
-                .unwrap_or(RouteState::Available);
+            let state = ledger.state(rung.route, now);
             serde_json::json!({
                 "spec": rung.spec,
                 "route": rung.route.as_str(),
@@ -2623,22 +2637,17 @@ fn serve_route_status(stream: &mut BridgeSocket, unified: &UnifiedGatewayConfig)
             })
         })
         .collect();
-    let routes: Vec<serde_json::Value> = unified
-        .route_ledger
-        .lock()
-        .map(|ledger| {
-            ledger
-                .snapshot(now)
-                .into_iter()
-                .map(|(route, state)| {
-                    serde_json::json!({
-                        "route": route.as_str(),
-                        "state": route_state_json(state),
-                    })
-                })
-                .collect()
+    let routes: Vec<_> = ledger
+        .snapshot(now)
+        .into_iter()
+        .map(|(route, state)| {
+            serde_json::json!({
+                "route": route.as_str(),
+                "state": route_state_json(state),
+            })
         })
-        .unwrap_or_default();
+        .collect();
+    drop(ledger);
     let body = serde_json::json!({ "ladder": ladder, "routes": routes }).to_string();
     let _ = write_response(stream, 200, "application/json", body.as_bytes(), false);
 }
@@ -2690,9 +2699,12 @@ fn serve_route_clear(stream: &mut BridgeSocket, unified: &UnifiedGatewayConfig, 
         );
         return;
     };
-    if let Ok(mut ledger) = unified.route_ledger.lock() {
-        ledger.clear(route);
-    }
+    let Ok(mut ledger) = lock_state(&unified.route_ledger) else {
+        let _ = write_bridge_error(stream, 503);
+        return;
+    };
+    ledger.clear(route);
+    drop(ledger);
     let body = serde_json::json!({"cleared": route.as_str()}).to_string();
     let _ = write_response(stream, 200, "application/json", body.as_bytes(), false);
 }
@@ -3105,17 +3117,16 @@ fn serve_context_compact(
     });
     match operation {
         Ok(Ok(())) => {
-            lock_cache_health(cache_health).mark_boundary(&conversation_key.id);
+            if let Ok(mut health) = lock_state(cache_health) {
+                health.mark_boundary(&conversation_key.id);
+            }
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Ok(Err(error)) => {
             let _ = write_pipeline_error(stream, &error, log);
         }
         Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let _ = write_pipeline_error(stream, &failure, log);
+            write_history_error(stream, error, log);
         }
     }
 }
@@ -3133,20 +3144,19 @@ fn serve_context_compact_finished(
         Ok(reset) => {
             if reset {
                 if let Some(log) = log {
-                    lock_log(log).record(serde_json::json!({
-                        "ts_ms": unix_ms(),
-                        "event": "context_compact_fallback_finished",
-                        "conversation_scope": conversation_key.scope(),
-                    }));
+                    with_log(log, |log| {
+                        log.record(serde_json::json!({
+                            "ts_ms": unix_ms(),
+                            "event": "context_compact_fallback_finished",
+                            "conversation_scope": conversation_key.scope(),
+                        }))
+                    });
                 }
             }
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let _ = write_pipeline_error(stream, &failure, log);
+            write_history_error(stream, error, log);
         }
     }
 }
@@ -3172,7 +3182,7 @@ fn log_context_compact_fallback(
     if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
         add_failure_fields(&mut event, failure);
     }
-    lock_log(log).record(event);
+    with_log(log, |log| log.record(event));
 }
 
 fn serve_context_clear(
@@ -3182,21 +3192,25 @@ fn serve_context_clear(
     cache_health: &SharedCacheHealth,
     status_usage: &SharedStatusUsage,
 ) {
-    conversations.clear_session(&conversation_key.session_prefix);
-    reset_status_usage(status_usage);
-    let result = Ok::<(), crate::codex_history::HistoryError>(());
-    match result {
-        Ok(()) => {
-            lock_cache_health(cache_health).clear_session(&conversation_key.session_prefix);
-            let _ = write_response(stream, 204, "application/json", b"", false);
-        }
-        Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let _ = write_pipeline_error(stream, &failure, None);
-        }
+    let state = (|| {
+        let mut health = lock_state(cache_health)
+            .map_err(crate::codex_history::HistoryError::Synchronization)?;
+        let mut status = lock_state(status_usage)
+            .map_err(crate::codex_history::HistoryError::Synchronization)?;
+        conversations.clear_session(&conversation_key.session_prefix)?;
+        health.clear_session(&conversation_key.session_prefix);
+        status.totals = UsageTotals::default();
+        status.generation = status.generation.saturating_add(1);
+        Ok::<_, crate::codex_history::HistoryError>((status.writer.clone(), status.generation))
+    })();
+    let Ok((writer, generation)) = state else {
+        let _ = write_bridge_error(stream, 503);
+        return;
+    };
+    if let Some(writer) = writer {
+        writer.reset_usage(generation);
     }
+    let _ = write_response(stream, 204, "application/json", b"", false);
 }
 
 /// Build the pipeline for one request.
@@ -3275,16 +3289,15 @@ fn recover_marked_credentials<C: CredentialSource>(
     credentials: &C,
     marker: &Mutex<Option<UpstreamTarget>>,
 ) -> Result<bool, UpstreamError> {
-    let Some(rejected) = marker
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take()
-    else {
+    let rejected = lock_state(marker)
+        .map_err(|_| UpstreamError::Timeout)?
+        .take();
+    let Some(rejected) = rejected else {
         return Ok(false);
     };
     let result = credentials.recover_after_unauthorized(&rejected);
     if result.is_err() {
-        let mut pending = marker.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut pending = lock_state(marker).map_err(|_| UpstreamError::Timeout)?;
         if pending.is_none() {
             *pending = Some(rejected);
         }
@@ -3297,7 +3310,9 @@ fn mark_auth_recheck(
     pipeline: &Pipeline<ResolvedCredentials>,
 ) {
     if let Ok(target) = pipeline.credential_target() {
-        *marker.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(target);
+        if let Ok(mut pending) = lock_state(marker) {
+            *pending = Some(target);
+        }
     }
 }
 
@@ -3467,12 +3482,9 @@ fn redaction_launch_report(
 ) -> crate::secret_redaction::status::Report {
     crate::secret_redaction::status::Report::new(
         unified.redaction.as_ref(),
-        config
-            .status_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writer
-            .clone(),
+        lock_state(&config.status_usage)
+            .ok()
+            .and_then(|status| status.writer.clone()),
     )
 }
 
@@ -3957,8 +3969,12 @@ fn serve_unified_anthropic_proxy(
     }
     let routed = conversations.with_history(&conversation_key.id, |history| {
         // Automatic descent and recovery retain the caller's route epoch.
-        if history.enter_route(selected_route) {
-            lock_cache_health(cache_health).mark_boundary(&conversation_key.id);
+        {
+            let mut health = lock_state(cache_health)
+                .map_err(crate::codex_history::HistoryError::Synchronization)?;
+            if history.enter_route(selected_route) {
+                health.mark_boundary(&conversation_key.id);
+            }
         }
         let mut usage = StreamingUsage::new(provider);
         outcome = serve_anthropic_proxy(
@@ -4001,11 +4017,7 @@ fn serve_unified_anthropic_proxy(
         beats.finish(&conversation_key.id, target, Instant::now());
     }
     if let Err(error) = routed {
-        let failure = PipelineError::Translate(crate::codex_translate::TranslateError::Invalid(
-            error.to_string(),
-        ));
-        let _ = write_pipeline_error(stream, &failure, None);
-        return ProxyOutcome::local(500);
+        return ProxyOutcome::local(write_history_error(stream, error, None));
     }
     outcome
 }
@@ -4262,9 +4274,7 @@ fn redact_request<'a>(
     let Some(session) = session else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
-    session
-        .lock()
-        .map_err(|_| io::Error::other("secret redaction state unavailable"))?
+    lock_session(session)?
         .redact_body(body)
         .map_err(|_| io::Error::other("invalid request for secret redaction"))
 }
@@ -4454,9 +4464,7 @@ fn serve_anthropic_proxy(
 }
 
 fn restore_response(body: &[u8], session: &SharedSession) -> io::Result<Vec<u8>> {
-    session
-        .lock()
-        .map_err(|_| io::Error::other("secret redaction state unavailable"))?
+    lock_session(session)?
         .restore_body(body)
         .map(|body| body.into_owned())
         .map_err(|_| io::Error::other("invalid response for secret restoration"))
@@ -5461,17 +5469,19 @@ fn codex_pre_commit_failover_verdict(error: &PipelineError) -> Option<RouteVerdi
 fn cache_fuse_tripped_on_entry(
     history: &mut crate::codex_history::ConversationHistory,
     turn: &MessagesTurn<'_>,
-) -> bool {
+) -> Result<bool, crate::codex_history::HistoryError> {
     let conversation_id = &turn.conversation_key.id;
+    let mut health = lock_state(turn.cache_health)
+        .map_err(crate::codex_history::HistoryError::Synchronization)?;
     if let Some(route) = turn.unified_route {
         if history.enter_route(route) {
-            lock_cache_health(turn.cache_health).mark_boundary(conversation_id);
+            health.mark_boundary(conversation_id);
         }
     }
     if std::env::var("CLUD_CACHE_HEALTH_FUSE").ok().as_deref() == Some("0") {
-        return false;
+        return Ok(false);
     }
-    lock_cache_health(turn.cache_health).health(conversation_id) == CacheHealth::FuseTripped
+    Ok(health.health(conversation_id) == CacheHealth::FuseTripped)
 }
 
 /// Restore translated frames and drain a partial token even on terminal errors.
@@ -5526,7 +5536,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
     let streamed = turn
         .conversations
         .with_history(&conversation_key.id, |history| {
-            if cache_fuse_tripped_on_entry(history, turn) {
+            if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
             let streamed = stream_with_redaction(turn, &mut writer, history);
@@ -5594,12 +5604,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
             }
         }
         Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let status = failure.http_status();
-            let _ = write_pipeline_error(stream, &failure, log);
-            ProxyOutcome::local(status)
+            ProxyOutcome::local(write_history_error(stream, error, log))
         }
         Ok(None) => {
             write_cache_fuse_refusal(stream, log, conversation_key);
@@ -5657,7 +5662,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
     match turn
         .conversations
         .with_history(&conversation_key.id, |history| {
-            if cache_fuse_tripped_on_entry(history, turn) {
+            if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
             let completed = turn
@@ -5724,12 +5729,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
             ProxyOutcome::local(status)
         }
         Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let status = failure.http_status();
-            let _ = write_pipeline_error(stream, &failure, log);
-            ProxyOutcome::local(status)
+            ProxyOutcome::local(write_history_error(stream, error, log))
         }
         Ok(None) => {
             write_cache_fuse_refusal(stream, log, conversation_key);
@@ -5820,12 +5820,14 @@ fn record_model_substitution(log: Option<&SharedBridgeLog>, requested: &str, ser
             .chars()
             .take(MAX_LOGGED_MODEL_CHARS)
             .collect::<String>();
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "model_substituted",
-            "requested": requested,
-            "served": served,
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "model_substituted",
+                "requested": requested,
+                "served": served,
+            }))
+        });
     }
 }
 
@@ -5844,7 +5846,7 @@ fn log_pipeline_error(error: &PipelineError, log: Option<&SharedBridgeLog>) {
         if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
             add_failure_fields(&mut event, failure);
         }
-        lock_log(log).record(event);
+        with_log(log, |log| log.record(event));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!(
@@ -5882,7 +5884,7 @@ fn log_continuation_invariant(
         "source": failure.source,
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {event}");
@@ -5903,7 +5905,7 @@ fn log_orphaned_outputs_repaired(log: Option<&SharedBridgeLog>, repaired: usize)
         "reason": "history_compaction_elided_the_originating_call",
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {event}");
@@ -5925,7 +5927,7 @@ fn log_pending_outputs_recovered(
         "recovered_count": recovered,
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {event}");
@@ -5949,7 +5951,7 @@ fn log_in_band_failure(
         "request_shape": request_shape,
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {}", event);
@@ -5973,6 +5975,26 @@ fn request_phase(body: &[u8]) -> &'static str {
     } else {
         "initial"
     }
+}
+
+fn write_history_error(
+    stream: &mut BridgeSocket,
+    error: crate::codex_history::HistoryError,
+    log: Option<&SharedBridgeLog>,
+) -> u16 {
+    if matches!(
+        error,
+        crate::codex_history::HistoryError::Synchronization(_)
+    ) {
+        let _ = write_bridge_error(stream, 503);
+        return 503;
+    }
+    let failure = PipelineError::Translate(crate::codex_translate::TranslateError::Invalid(
+        error.to_string(),
+    ));
+    let status = failure.http_status();
+    let _ = write_pipeline_error(stream, &failure, log);
+    status
 }
 
 fn write_pipeline_error(
@@ -6026,14 +6048,16 @@ fn retry_after_header(error: &PipelineError) -> Vec<(String, String)> {
     }
 }
 
-fn lock_log(log: &SharedBridgeLog) -> std::sync::MutexGuard<'_, BridgeLog> {
-    log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+#[track_caller]
+fn lock_log(log: &SharedBridgeLog) -> Result<MutexGuard<'_, BridgeLog>, WaitError> {
+    log.lock_for(Deadline::after(LOG_LOCK_BUDGET), LOG_HOLD_BUDGET)
 }
 
-fn lock_cache_health(health: &SharedCacheHealth) -> std::sync::MutexGuard<'_, CacheHealthTracker> {
-    health
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+#[track_caller]
+fn with_log(log: &SharedBridgeLog, record: impl FnOnce(&mut BridgeLog)) {
+    if let Ok(mut log) = lock_log(log) {
+        record(&mut log);
+    }
 }
 
 /// Feed the request's `output_config.effort` to the status line (#1464).
@@ -6045,28 +6069,11 @@ fn record_request_effort(status_usage: &SharedStatusUsage, json: &serde_json::Va
     else {
         return;
     };
-    let writer = status_usage
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .writer
-        .clone();
+    let writer = lock_state(status_usage)
+        .ok()
+        .and_then(|status| status.writer.clone());
     if let Some(writer) = writer {
         writer.record_effort(effort, agent);
-    }
-}
-
-/// `/clear` starts a new conversation, so the status line drops the previous
-/// one's totals instead of carrying them for the rest of the launch (#2045).
-fn reset_status_usage(status_usage: &SharedStatusUsage) {
-    let reset = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
-        status.totals = UsageTotals::default();
-        status.generation = status.generation.saturating_add(1);
-        let generation = status.generation;
-        status.writer.clone().map(|writer| (writer, generation))
-    };
-    if let Some((writer, generation)) = reset {
-        writer.reset_usage(generation);
     }
 }
 
@@ -6088,7 +6095,9 @@ fn publish_status_usage(
         AnthropicUsageProvider::OpenRouter => "openrouter",
     };
     let published = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut status) = lock_state(status_usage) else {
+            return;
+        };
         status.totals.request_count = status.totals.request_count.saturating_add(1);
         status.totals.input_tokens = status
             .totals
@@ -6137,13 +6146,17 @@ fn record_cache_usage(
     let Some(usage) = usage else {
         return;
     };
-    let mut health = lock_cache_health(health);
+    let Ok(mut health) = lock_state(health) else {
+        return;
+    };
     let before = health.health(&conversation_key.id);
     let after = health.record(&conversation_key.id, usage);
     let totals = health.totals(&conversation_key.id);
     drop(health);
     let published = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut status) = lock_state(status_usage) else {
+            return;
+        };
         status.totals.request_count = status.totals.request_count.saturating_add(1);
         status.totals.input_tokens = status
             .totals
@@ -6183,20 +6196,22 @@ fn record_cache_usage(
         return;
     }
     if let Some(log) = log {
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "cache_health",
-            "conversation_scope": conversation_key.scope(),
-            "state": cache_health_name(after),
-            "input_tokens": usage.input_tokens,
-            "cached_input_tokens": usage.cached_input_tokens,
-            "uncached_input_tokens": usage.uncached_input_tokens(),
-            "output_tokens": usage.output_tokens,
-            "request_count": totals.request_count,
-            "total_input_tokens": totals.input_tokens,
-            "total_cached_input_tokens": totals.cached_input_tokens,
-            "total_output_tokens": totals.output_tokens,
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "cache_health",
+                "conversation_scope": conversation_key.scope(),
+                "state": cache_health_name(after),
+                "input_tokens": usage.input_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+                "uncached_input_tokens": usage.uncached_input_tokens(),
+                "output_tokens": usage.output_tokens,
+                "request_count": totals.request_count,
+                "total_input_tokens": totals.input_tokens,
+                "total_cached_input_tokens": totals.cached_input_tokens,
+                "total_output_tokens": totals.output_tokens,
+            }))
+        });
     }
     match after {
         CacheHealth::Degraded => crate::loop_console::diagnostic!(
@@ -6211,11 +6226,13 @@ fn record_cache_usage(
 
 fn record_cache_fuse_refusal(log: Option<&SharedBridgeLog>, conversation_key: &ConversationKey) {
     if let Some(log) = log {
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "cache_health_fuse_refused",
-            "conversation_scope": conversation_key.scope(),
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "cache_health_fuse_refused",
+                "conversation_scope": conversation_key.scope(),
+            }))
+        });
     }
 }
 
@@ -6252,12 +6269,14 @@ fn cache_health_name(health: CacheHealth) -> &'static str {
 
 fn record_rejection(log: Option<&SharedBridgeLog>, status: u16, reason: &'static str) {
     if let Some(log) = log {
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "request_rejected",
-            "downstream_status": status,
-            "reason": reason,
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "request_rejected",
+                "downstream_status": status,
+                "reason": reason,
+            }))
+        });
     }
 }
 
@@ -6265,10 +6284,12 @@ fn record_rejection(log: Option<&SharedBridgeLog>, status: u16, reason: &'static
 /// listener backlog. No request-derived field enters this event.
 fn record_admission_queued(log: Option<&SharedBridgeLog>) {
     if let Some(log) = log {
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "admission_queued",
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "admission_queued",
+            }))
+        });
     }
 }
 
@@ -6278,11 +6299,13 @@ fn record_admission_queued(log: Option<&SharedBridgeLog>) {
 /// identity, header, token, or request content.
 fn record_admission_acquired(log: Option<&SharedBridgeLog>, wait: Duration) {
     if let Some(log) = log {
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "admission_acquired",
-            "wait_ms": wait.as_millis() as u64,
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "admission_acquired",
+                "wait_ms": wait.as_millis() as u64,
+            }))
+        });
     }
 }
 
@@ -6306,13 +6329,15 @@ fn record_model_rejection(
             .chars()
             .take(MAX_LOGGED_MODEL_CHARS)
             .collect::<String>();
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "request_rejected",
-            "downstream_status": status,
-            "reason": reason,
-            "model": model,
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "request_rejected",
+                "downstream_status": status,
+                "reason": reason,
+                "model": model,
+            }))
+        });
     }
 }
 
@@ -6378,11 +6403,13 @@ fn refuse_if_outside_allowlist(
 /// through the shutdown hint.
 fn record_catalog_advertised(log: Option<&SharedBridgeLog>, model_ids: &[&str]) {
     if let Some(log) = log {
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "catalog_advertised",
-            "model_ids": model_ids,
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "catalog_advertised",
+                "model_ids": model_ids,
+            }))
+        });
     }
 }
 
@@ -6405,7 +6432,7 @@ fn record_retry(
     if let UpstreamError::Status(failure) = error {
         add_failure_fields(&mut event, failure);
     }
-    lock_log(log).record(event);
+    with_log(log, |log| log.record(event));
 }
 
 fn add_failure_fields(event: &mut serde_json::Value, failure: &UpstreamFailure) {
@@ -6709,6 +6736,7 @@ fn write_bridge_error(stream: &mut BridgeSocket, status: u16) -> io::Result<()> 
         408 => ("timeout_error", "request timeout"),
         413 => ("invalid_request_error", "request body too large"),
         431 => ("invalid_request_error", "request headers too large"),
+        503 => ("api_error", "bridge state temporarily unavailable"),
         // No 502 arm: an upstream failure is written by `write_pipeline_error`,
         // which carries the classified message. This path only serves statuses
         // the connection layer itself chooses.
@@ -7050,7 +7078,7 @@ mod tests {
     #[test]
     fn heartbeat_replays_the_redacted_body_the_upstream_received() {
         let secret = "FAKE_HEARTBEAT_VAULT_KEY_FIXTURE_2552";
-        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(
+        let session: SharedSession = std::sync::Arc::new(Mutex::new(
             crate::secret_redaction::reversible::Session::new(vec![secret.into()]).unwrap(),
         ));
         let body =
@@ -7828,7 +7856,7 @@ mod tests {
     /// records what it was actually sent.
     struct FakeResponses {
         base_url: String,
-        requests: std::sync::Arc<Mutex<Vec<String>>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         shutdown: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
@@ -7857,8 +7885,8 @@ mod tests {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
-            let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
-            let scripted = std::sync::Arc::new(Mutex::new(
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let scripted = std::sync::Arc::new(std::sync::Mutex::new(
                 scripted
                     .into_iter()
                     .collect::<std::collections::VecDeque<Option<Vec<u8>>>>(),
@@ -9697,7 +9725,7 @@ Connection: close
         // Ambient: the session kept working, so it must not end on a
         // "problems were recorded" hint the terminal line already covered.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(!lock_log(log).has_notable_records(), "{text}");
+        assert!(!lock_log(log).unwrap().has_notable_records(), "{text}");
     }
 
     /// The harness's own side-model calls share the `claude` prefix and must
@@ -9812,7 +9840,7 @@ Connection: close
         // Ambient context only: the shutdown hint stays a signal that this
         // launch left something worth reading, not a footer on every session.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(!lock_log(log).has_notable_records());
+        assert!(!lock_log(log).unwrap().has_notable_records());
     }
 
     /// Issue #1010 item 2: the unified route kept #1000's message after #1009
@@ -9969,7 +9997,7 @@ Connection: close
         // Ambient, exactly as on the direct route: this is context to read a
         // failure against, not a reason to look on its own.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(!lock_log(log).has_notable_records());
+        assert!(!lock_log(log).unwrap().has_notable_records());
     }
 
     /// Issue #1021: the direct route has recorded its refusals since #1000;
@@ -10012,7 +10040,7 @@ Connection: close
         );
         // A refusal *is* worth an operator's attention, unlike the catalog.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(lock_log(log).has_notable_records());
+        assert!(lock_log(log).unwrap().has_notable_records());
     }
 
     /// Issue #999: the refusal added by #1005 named the model to the user but
@@ -15142,7 +15170,7 @@ Connection: close
         assert_eq!(status(&response), 200, "{response}");
         assert!(response.contains("authentication_error"), "{response}");
         assert!(!response.contains("secret-token"), "{response}");
-        assert!(marker.lock().unwrap().is_some());
+        assert!(lock_state(&marker).unwrap().is_some());
         assert_eq!(
             upstream.requests().len(),
             1,
@@ -15167,7 +15195,7 @@ Connection: close
 
         assert_eq!(status(&response), 502, "{response}");
         assert!(!response.contains("secret-token"), "{response}");
-        assert!(marker.lock().unwrap().is_some());
+        assert!(lock_state(&marker).unwrap().is_some());
         assert_eq!(upstream.requests().len(), 1);
     }
 
@@ -15200,7 +15228,7 @@ Connection: close
             "Bearer rejected",
         )));
         assert!(recover_marked_credentials(&credentials, &marker).unwrap());
-        assert!(marker.lock().unwrap().is_none());
+        assert!(lock_state(&marker).unwrap().is_none());
         assert!(!recover_marked_credentials(&credentials, &marker).unwrap());
         assert_eq!(credentials.0.load(Ordering::SeqCst), 1);
     }
