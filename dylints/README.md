@@ -24,6 +24,7 @@ workspace build because they use rustc internals and pin their own nightly.
   The daemon GC registry worker and purge pool also use timed receives.
   PTY session input, recovery, session indexing, and tool preflight waits are covered.
   The daemon activity, event writer, handover, login environment, and process sampler are covered.
+  Remote relay DNS, TLS, and verified-peer state also use bounded operations.
   As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_platform_boundary` denies naming a host outside a platform
   boundary, the same rule soldr, zccache and fbuild enforce (#1946, #1953).

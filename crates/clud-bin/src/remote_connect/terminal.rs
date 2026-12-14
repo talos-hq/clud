@@ -1,8 +1,10 @@
 //! Bounded terminal pumps over the existing running-process PTY boundary.
 use super::paste::{InputFilter, OutputTracker, PasteMode};
 use crate::platform::remote_shell::{LeaderListener, LeaderStream};
+use crate::sync::{lock_external_mutex, Deadline};
 use running_process::pty::NativePtyProcess;
 use serde_json::{json, Value};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -128,6 +130,9 @@ fn without_startup_query(chunk: &[u8]) -> Option<Vec<u8>> {
 pub(super) const OUTPUT_DRAIN: usize = OUTPUT_FRAMES;
 /// How often a pump held back by a full output queue rechecks it.
 const BACKPRESSURE_RECHECK: Duration = Duration::from_millis(2);
+// Allow a complete relay resume window with room for the queue to drain.
+const BACKPRESSURE_BUDGET: Duration = Duration::from_secs(600);
+const PTY_READER_LOCK_BUDGET: Duration = Duration::from_millis(250);
 
 /// Coalesce output already waiting into `bytes`, up to one frame. A burst of
 /// small writes (a progress bar) otherwise costs a frame per write.
@@ -146,26 +151,41 @@ fn gather(process: &NativePtyProcess, bytes: &mut Vec<u8>) {
 /// to the socket's pace instead of ending the session, and memory stays at the
 /// queue plus one read. `false` once the terminal is stopped: the receiver is
 /// gone, or `close_impl` has taken the handles and needs this lock to finish.
-fn deliver(process: &NativePtyProcess, tx: &mpsc::SyncSender<Message>, message: Message) -> bool {
+fn deliver(
+    process: &NativePtyProcess,
+    tx: &mpsc::SyncSender<Message>,
+    message: Message,
+) -> io::Result<bool> {
     let mut message = match tx.try_send(message) {
-        Ok(()) => return true,
-        Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        Ok(()) => return Ok(true),
+        Err(mpsc::TrySendError::Disconnected(_)) => return Ok(false),
         Err(mpsc::TrySendError::Full(message)) => message,
     };
-    let _reader = process.reader.state.lock();
+    let _reader = lock_external_mutex(
+        &process.reader.state,
+        Deadline::after(PTY_READER_LOCK_BUDGET),
+        BACKPRESSURE_BUDGET + Duration::from_secs(1),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+    let deadline = Deadline::after(BACKPRESSURE_BUDGET);
     loop {
-        let closing = process
-            .handles
-            .lock()
-            .ok()
-            .is_none_or(|handles| handles.is_none());
-        if closing {
-            return false;
+        let closed = lock_external_mutex(
+            &process.handles,
+            Deadline::after(Duration::ZERO),
+            Duration::from_millis(100),
+        )
+        .is_ok_and(|handles| handles.is_none());
+        if closed {
+            return Ok(false);
         }
-        std::thread::sleep(BACKPRESSURE_RECHECK);
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::park_timeout(BACKPRESSURE_RECHECK.min(remaining));
         message = match tx.try_send(message) {
-            Ok(()) => return true,
-            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Ok(()) => return Ok(true),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Ok(false),
             Err(mpsc::TrySendError::Full(message)) => message,
         };
     }
@@ -182,14 +202,17 @@ fn forward(
     tx: &mpsc::SyncSender<Message>,
     paste: &mut OutputTracker,
     mut bytes: Vec<u8>,
-) -> bool {
+) -> io::Result<bool> {
     gather(process, &mut bytes);
     paste.observe(&bytes);
-    bytes.chunks(FRAME_BYTES).all(|chunk| {
+    for chunk in bytes.chunks(FRAME_BYTES) {
         let mut frame = vec![0];
         frame.extend_from_slice(chunk);
-        deliver(process, tx, Message::Binary(frame.into()))
-    })
+        if !deliver(process, tx, Message::Binary(frame.into()))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn output_pump(
@@ -212,8 +235,10 @@ fn output_pump(
                         awaiting_startup_query = false;
                     }
                 }
-                if !forward(&process, &tx, &mut paste, bytes) {
-                    break false;
+                match forward(&process, &tx, &mut paste, bytes) {
+                    Ok(true) => {}
+                    Ok(false) => break false,
+                    Err(_) => break true,
                 }
             }
             // ConPTY keeps its output open after the child exits, so a reader
@@ -222,19 +247,21 @@ fn output_pump(
                 let exited =
                     running_process::pty::poll_pty_process(&process.handles, &process.returncode);
                 if let Ok(Some(code)) = exited {
-                    if deliver(&process, &tx, exit_event(&id, Some(code))) {
-                        return;
+                    match deliver(&process, &tx, exit_event(&id, Some(code))) {
+                        Ok(true) => return,
+                        Ok(false) => break false,
+                        Err(_) => break true,
                     }
-                    break false;
                 }
             }
             Err(_) if process.wait_for_reader_closed_impl(Some(0.0)) => {
                 // Closed-stream is EOF, not a failed session. Preserve shell status.
                 let code = process.wait_impl(Some(2.0)).ok();
-                if deliver(&process, &tx, exit_event(&id, code)) {
-                    return;
+                match deliver(&process, &tx, exit_event(&id, code)) {
+                    Ok(true) => return,
+                    Ok(false) => break false,
+                    Err(_) => break true,
                 }
-                break false;
             }
             Err(_) => break true,
         }
