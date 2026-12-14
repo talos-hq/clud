@@ -62,6 +62,7 @@ kernal-api = { workspace = true, features = [
     "crash",
     "process-signal",
     "http-client-rustls",
+    "http-server",
 ] }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,

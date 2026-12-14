@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
-use tiny_http::{Method, Request};
+use tiny_http::Method;
+
+use super::http::Request;
 
 use crate::args::Args;
 use crate::backend::{
@@ -172,11 +174,7 @@ fn error(request: Request, status: u16, code: &str, message: &str) {
     );
 }
 fn header(request: &Request, name: &'static str) -> Option<String> {
-    request
-        .headers()
-        .iter()
-        .find(|value| value.field.equiv(name))
-        .map(|value| value.value.as_str().to_string())
+    request.header(name).map(str::to_owned)
 }
 
 fn store_error(request: Request, value: ApiSessionStoreError) {

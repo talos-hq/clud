@@ -597,11 +597,11 @@ const MAX_INJECT_BYTES: usize = 64 * 1024;
 /// `POST /v1/sessions/{id}/inject`. Returns the request untouched for any
 /// other route so the caller can continue dispatching.
 pub(super) fn handle_http(
-    mut request: tiny_http::Request,
+    mut request: super::http::Request,
     method: &tiny_http::Method,
     path: &str,
     lifecycle: &ApiSessionLifecycle,
-) -> Option<tiny_http::Request> {
+) -> Option<super::http::Request> {
     use super::http::http_response::{read_body, respond_json};
     let id = path
         .strip_prefix("/v1/sessions/")

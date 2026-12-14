@@ -11,8 +11,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use super::Request;
 use serde::Deserialize;
-use tiny_http::Request;
 
 use super::super::types::ProcTreeSnapshot;
 use super::{json_error_bytes, read_body, respond_json};

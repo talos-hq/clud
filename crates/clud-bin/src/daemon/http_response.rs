@@ -1,67 +1,45 @@
 use super::*;
-use tiny_http::{Header, Response};
 
 pub(super) fn respond_capability_bootstrap(request: Request, access: &DashboardAccess, path: &str) {
     let location = if path.is_empty() { "/" } else { path };
-    let response = Response::empty(302)
-        .with_header(
-            Header::from_bytes(&b"Location"[..], location.as_bytes())
-                .expect("redirect path is a valid header"),
-        )
-        .with_header(
-            Header::from_bytes(&b"Set-Cookie"[..], access.cookie_header_value().as_bytes())
-                .expect("capability cookie is a valid header"),
-        )
-        .with_header(no_cache_header());
-    let _ = request.respond(response);
+    request.respond(
+        302,
+        Vec::new(),
+        &[
+            ("Location", location),
+            ("Set-Cookie", &access.cookie_header_value()),
+            ("Cache-Control", "no-store"),
+        ],
+    );
 }
 
 pub(super) fn respond_html(request: Request, status: u16, body: &[u8]) {
-    respond_with_content_type(request, status, body, html_content_type());
+    respond_with_content_type(request, status, body, "text/html; charset=utf-8");
 }
 
-pub(crate) fn respond_json(request: Request, status: u16, body: &[u8]) {
-    respond_with_content_type(request, status, body, json_content_type());
+pub(in crate::daemon) fn respond_json(request: Request, status: u16, body: &[u8]) {
+    respond_with_content_type(request, status, body, "application/json");
 }
 
 pub(super) fn respond_text(request: Request, status: u16, body: &[u8]) {
-    respond_with_content_type(request, status, body, text_content_type());
+    respond_with_content_type(request, status, body, "text/plain; charset=utf-8");
 }
 
-fn respond_with_content_type(request: Request, status: u16, body: &[u8], content_type: Header) {
-    let response = Response::from_data(body.to_vec())
-        .with_status_code(status)
-        .with_header(content_type)
-        .with_header(no_cache_header());
-    let _ = request.respond(response);
+fn respond_with_content_type(request: Request, status: u16, body: &[u8], content_type: &str) {
+    request.respond(
+        status,
+        body.to_vec(),
+        &[
+            ("Content-Type", content_type),
+            ("Cache-Control", "no-store"),
+        ],
+    );
 }
 
-fn html_content_type() -> Header {
-    Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
-        .expect("static content-type header")
-}
-
-fn json_content_type() -> Header {
-    Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-        .expect("static content-type header")
-}
-
-fn text_content_type() -> Header {
-    Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..])
-        .expect("static content-type header")
-}
-
-fn no_cache_header() -> Header {
-    Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).expect("static cache header")
-}
-
-pub(crate) fn read_body(request: &mut Request) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    request
-        .as_reader()
-        .take(MAX_REQUEST_BODY_BYTES as u64)
-        .read_to_end(&mut buf)?;
-    Ok(buf)
+pub(in crate::daemon) fn read_body(request: &mut Request) -> io::Result<Vec<u8>> {
+    // The HTTP server buffers the complete body within its deadline before
+    // dispatch and rejects any body over the configured size limit.
+    Ok(request.body().to_vec())
 }
 
 pub(super) fn json_error_bytes(message: &str) -> Vec<u8> {

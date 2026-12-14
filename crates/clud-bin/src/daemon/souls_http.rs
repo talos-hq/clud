@@ -14,7 +14,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
-use tiny_http::{Header, Method, Request, Response};
+use tiny_http::Method;
+
+use super::http::Request;
 
 use crate::soul::{cache, config, remote_org, SoulBinding, SoulKind};
 
@@ -266,18 +268,14 @@ fn handle_content(request: Request, method: &Method, tail: &str) {
     // Single percent-decode on path segment (keeping literal `+` per RFC 3986).
     let decoded_rel = percent_decode(raw_rel, false);
     match cache::read_cached_content(&home, raw_key, &decoded_rel) {
-        Ok(bytes) => {
-            let mut response = Response::from_data(bytes).with_status_code(200);
-            if let Ok(h) =
-                Header::from_bytes(&b"Content-Type"[..], &b"text/markdown; charset=utf-8"[..])
-            {
-                response.add_header(h);
-            }
-            if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
-                response.add_header(h);
-            }
-            let _ = request.respond(response);
-        }
+        Ok(bytes) => request.respond(
+            200,
+            bytes,
+            &[
+                ("Content-Type", "text/markdown; charset=utf-8"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        ),
         Err(
             reason @ ("invalid cache key" | "invalid relative path" | "path escapes cache root"),
         ) => {
