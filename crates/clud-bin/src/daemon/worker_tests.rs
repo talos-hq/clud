@@ -3,11 +3,15 @@ use crate::backend::{
     Backend, HarnessSelection, LaunchMode, ModelProvider, PreferenceSource, RoutingMode,
 };
 use crate::command::LaunchPlan;
+use crate::daemon::types::{CtrlCProfile, WorkerClientMessage, WorkerServerMessage};
 use crate::daemon::wire_prost::{
     decode_worker_server_line, encode_worker_client_line, DaemonWireFormat,
 };
+use crate::graphics::GraphicsConfig;
+use base64::Engine;
 use kernal_api::platform::fs::TemporaryDirectory;
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -171,6 +175,51 @@ fn read_server_message(reader: &mut BufReader<TcpStream>) -> (String, WorkerServ
     reader.read_line(&mut line).unwrap();
     let message = decode_worker_server_line(&line).unwrap();
     (line, message)
+}
+
+#[test]
+fn stalled_worker_handshake_releases_connection() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let shared = test_shared(&tmp);
+    let (mut stream, handle) = spawn_worker_handler(shared.clone());
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(b"{").unwrap();
+
+    let mut line = String::new();
+    let result = BufReader::new(&mut stream).read_line(&mut line);
+    drop(stream);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(
+        handle.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!shared.has_client());
+}
+
+#[test]
+fn attached_input_line_survives_a_read_poll_timeout() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let shared = test_shared(&tmp);
+    let (mut stream, handle) = spawn_worker_handler(shared);
+    write_client_message(&mut stream, &attach_message(), DaemonWireFormat::Json);
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    assert!(matches!(
+        read_server_message(&mut reader).1,
+        WorkerServerMessage::Attached { .. }
+    ));
+
+    // A second attach on the same socket tells the handler to close it.
+    let message = encode_worker_client_line(&attach_message(), DaemonWireFormat::Json).unwrap();
+    stream.write_all(&message[..message.len() / 2]).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    stream.write_all(&message[message.len() / 2..]).unwrap();
+    let result = reader.read_line(&mut String::new());
+    drop(reader);
+    drop(stream);
+    assert_eq!(result.unwrap(), 0);
+    assert!(handle.join().unwrap().is_ok());
 }
 
 #[test]
