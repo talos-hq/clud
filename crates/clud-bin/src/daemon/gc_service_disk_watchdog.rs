@@ -28,7 +28,7 @@ fn tracked_entry_root(entry: &TrackedEntry) -> PathBuf {
 
 pub(super) fn purge_old_reclaimable_entries_for_roots(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     live_cwds_provider: &LiveCwdsProvider,
     roots: &[PathBuf],

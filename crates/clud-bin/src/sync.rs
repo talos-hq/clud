@@ -177,6 +177,16 @@ impl<T> RwLock<T> {
         Self(parking_lot::RwLock::new(value))
     }
 
+    /// Copy crash metadata when its lock is immediately available. A panic can
+    /// originate in the watchdog itself, so do not register another holder
+    /// from the panic hook.
+    pub(crate) fn try_snapshot_in_panic(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.0.try_read().map(|guard| guard.clone())
+    }
+
     #[track_caller]
     pub fn read_for(
         &self,
