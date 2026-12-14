@@ -3,12 +3,13 @@ use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use crossterm::{cursor, execute, queue, style, terminal};
 use unicode_width::UnicodeWidthChar;
+
+use crate::sync::{Deadline, Mutex};
 
 const MAX_LOGICAL_LINES: usize = 10_000;
 /// Bounds one tick so a mouse-motion flood cannot starve the child's output.
@@ -40,7 +41,10 @@ pub(crate) fn eprint_diagnostic(line: &str) {
         eprintln!("{line}");
         return;
     }
-    match DEFERRED_DIAGNOSTICS.lock() {
+    match DEFERRED_DIAGNOSTICS.lock_for(
+        Deadline::after(Duration::from_millis(5)),
+        Duration::from_millis(25),
+    ) {
         Ok(mut deferred) if deferred.len() < MAX_DEFERRED_DIAGNOSTICS => {
             deferred.push(line.to_owned());
         }
@@ -60,7 +64,10 @@ pub(crate) use diagnostic;
 
 fn take_deferred_diagnostics() -> Vec<String> {
     DEFERRED_DIAGNOSTICS
-        .lock()
+        .lock_for(
+            Deadline::after(Duration::from_millis(20)),
+            Duration::from_millis(25),
+        )
         .map(|mut deferred| std::mem::take(&mut *deferred))
         .unwrap_or_default()
 }
@@ -969,7 +976,7 @@ mod tests {
         DASHBOARD_ACTIVE.store(true, Ordering::SeqCst);
         eprint_diagnostic("later");
         DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
-        let held = std::mem::take(&mut *DEFERRED_DIAGNOSTICS.lock().unwrap());
+        let held = take_deferred_diagnostics();
         assert!(held.contains(&"later".to_owned()));
     }
 

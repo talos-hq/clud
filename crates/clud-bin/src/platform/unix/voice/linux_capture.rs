@@ -5,12 +5,14 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use running_process::{
     CommandSpec, NativeProcess, ProcessConfig, ProcessError, StderrMode, StdinMode,
 };
+
+use crate::sync::{self, Deadline, JoinError, Mutex};
 
 pub(super) struct LinuxCapture {
     process: NativeProcess,
@@ -88,17 +90,19 @@ impl LinuxCapture {
             .map_err(|err| format!("failed to wait for arecord process: {err}"))?;
 
         self.reader_done.store(true, Ordering::Release);
-        let reader_result = self
-            .reader
-            .take()
-            .expect("arecord reader thread exists")
-            .join()
-            .map_err(|_| "arecord reader thread panicked".to_string())?;
+        let reader = self.reader.take().expect("arecord reader thread exists");
+        let reader_result = sync::join(reader, Deadline::after(Duration::from_secs(2)));
 
         let stderr_text = captured_stderr_text(&self.process);
         let _ = fs::remove_dir_all(&self.capture_dir);
 
-        reader_result?;
+        match reader_result {
+            Ok(result) => result?,
+            Err(JoinError::Panicked(_)) => return Err("arecord reader thread panicked".to_string()),
+            Err(JoinError::TimedOut(_)) => {
+                return Err("arecord reader shutdown timed out".to_string())
+            }
+        }
 
         if exit_code <= 0 {
             return Ok(());
@@ -216,8 +220,11 @@ fn append_pcm16le_samples(
 
     if !converted.is_empty() {
         samples
-            .lock()
-            .map_err(|_| "microphone sample buffer lock poisoned".to_string())?
+            .lock_for(
+                Deadline::after(Duration::from_millis(100)),
+                Duration::from_millis(50),
+            )
+            .map_err(|error| format!("failed to append microphone samples: {error}"))?
             .extend(converted);
     }
 

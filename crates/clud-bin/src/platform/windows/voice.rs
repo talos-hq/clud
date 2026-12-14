@@ -7,11 +7,16 @@
 //! loaded into the main process there.
 
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rodio::{OutputStreamBuilder, Sink, Source};
+
+use crate::sync::{Deadline, Mutex};
+
+const CALLBACK_LOCK_BUDGET: Duration = Duration::from_millis(2);
+const CALLBACK_HOLD_BUDGET: Duration = Duration::from_millis(20);
 
 /// Play a sine cue of `freq_hz` for `duration` on a background thread,
 /// falling back to the terminal bell when no output device opens.
@@ -96,7 +101,9 @@ fn build_input_stream_f32(
         .build_input_stream(
             config,
             move |data: &[f32], _| {
-                if let Ok(mut buffer) = samples.lock() {
+                if let Ok(mut buffer) =
+                    samples.lock_for(Deadline::after(CALLBACK_LOCK_BUDGET), CALLBACK_HOLD_BUDGET)
+                {
                     buffer.extend_from_slice(data);
                 }
             },
@@ -116,7 +123,9 @@ fn build_input_stream_i16(
         .build_input_stream(
             config,
             move |data: &[i16], _| {
-                if let Ok(mut buffer) = samples.lock() {
+                if let Ok(mut buffer) =
+                    samples.lock_for(Deadline::after(CALLBACK_LOCK_BUDGET), CALLBACK_HOLD_BUDGET)
+                {
                     buffer.extend(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                 }
             },
@@ -136,7 +145,9 @@ fn build_input_stream_u16(
         .build_input_stream(
             config,
             move |data: &[u16], _| {
-                if let Ok(mut buffer) = samples.lock() {
+                if let Ok(mut buffer) =
+                    samples.lock_for(Deadline::after(CALLBACK_LOCK_BUDGET), CALLBACK_HOLD_BUDGET)
+                {
                     buffer.extend(
                         data.iter()
                             .map(|sample| (*sample as f32 / u16::MAX as f32) * 2.0 - 1.0),
