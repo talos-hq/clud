@@ -10,6 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
+use std::process::Command; // running-process: command-builder
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -162,6 +163,9 @@ pub enum Elevation {
 /// Start `exe args...` elevated through UAC (`runas`), or plainly when
 /// `elevate` is false (tests). Returns once the UAC prompt was answered.
 pub fn start(exe: &Path, args: &[String], elevate: bool) -> Elevation {
+    if !elevate {
+        return start_detached(exe, args);
+    }
     let file = wide(exe.as_os_str());
     let params = wide(OsStr::new(&join_command_line(args)));
     let verb = wide(OsStr::new(if elevate { "runas" } else { "open" }));
@@ -182,6 +186,28 @@ pub fn start(exe: &Path, args: &[String], elevate: bool) -> Elevation {
         }
         Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Elevation::Declined,
         Err(error) => Elevation::Refused(error.message()),
+    }
+}
+
+/// The unelevated start, detached the way the Unix leader is.
+///
+/// A `runas` broker is created by the AppInfo service, outside any Job
+/// Object of its caller. A plain `ShellExecuteExW("open")` child inherits
+/// the caller's job instead, so under a kill-on-close job (running-process,
+/// which the test suite launches every clud through) the broker died with
+/// the first `clud sudo` and a "1 hour" grant never served a second command.
+/// Breakaway keeps the unelevated broker's lifetime the same as the elevated one's.
+fn start_detached(exe: &Path, args: &[String]) -> Elevation {
+    let mut command = Command::new(exe); // running-process: command-builder
+    command.args(args);
+    // As on Unix: the session pid travels in the spec, not in the tag.
+    command.env_remove(running_process::ORIGINATOR_ENV_VAR);
+    match running_process::spawn_daemon_breaking_away_with_env_policy(
+        &mut command,
+        running_process::EnvironmentPolicy::Inherit,
+    ) {
+        Ok(_daemon) => Elevation::Started,
+        Err(error) => Elevation::Refused(error.to_string()),
     }
 }
 
