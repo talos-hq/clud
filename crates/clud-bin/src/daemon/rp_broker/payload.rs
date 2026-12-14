@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 
 use running_process::broker::protocol::Frame;
-use running_process::NativeProcess;
 
 use super::super::api_session_lifecycle::ApiSessionLifecycle;
 use super::super::client_leases::ClientLeaseRegistry;
@@ -14,6 +12,7 @@ use super::super::types::DaemonResponse;
 use super::super::wire_prost::{
     decode_daemon_request, encode_daemon_response_prost, WireFrame, CLUD_PROST_PAYLOAD_PROTOCOL,
 };
+use super::super::worker_registry::WorkerRegistry;
 
 pub(super) struct PayloadAnswer {
     pub(super) payload: Vec<u8>,
@@ -27,7 +26,7 @@ pub(super) struct PayloadAnswer {
 pub(super) fn answer_payload_frame(
     frame: &Frame,
     state_dir: &Path,
-    workers: &Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &Arc<WorkerRegistry>,
     gc_tx: Option<&mpsc::Sender<RegistryMsg>>,
     proc_sampler: Option<&ProcSamplerHandle>,
     client_leases: &ClientLeaseRegistry,

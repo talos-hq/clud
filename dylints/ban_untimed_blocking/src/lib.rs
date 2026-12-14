@@ -403,6 +403,8 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
                 | "daemon/client/tcp_rpc.rs"
                 | "daemon/rp_broker/client.rs"
                 | "daemon/server/tcp.rs"
+                | "daemon/server.rs"
+                | "daemon/worker_registry.rs"
                 | "daemon/worker/lifecycle.rs"
                 | "daemon/worker/tcp.rs"
                 | "daemon/worker_shared.rs"
