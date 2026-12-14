@@ -2027,3 +2027,90 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
     assert!(repos["repos"].is_array(), "{repos}");
     drop(stalled);
 }
+
+/// #3206: a worker that outlives its deadline is abandoned (the caller
+/// answers 504 and closes the socket); one that finishes returns its value.
+#[test]
+fn run_bounded_abandons_work_past_its_deadline() {
+    assert_eq!(run_bounded(Duration::from_secs(30), || 7), Some(7));
+    let (release, gate) = mpsc::channel::<()>();
+    let pending = run_bounded(Duration::ZERO, move || {
+        // The caller holds the sender until the already-expired wait returns.
+        // A finite receive bounds this test even if that wait regresses.
+        let _ = gate.recv_timeout(Duration::from_secs(30));
+        1
+    });
+    drop(release);
+    assert_eq!(pending, None);
+}
+
+/// #3206: counted pools refuse past their cap and free on drop.
+#[test]
+fn counted_slots_refuse_past_the_cap_and_free_on_drop() {
+    static POOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let a = HandlerSlot::try_acquire(&POOL, 2).unwrap();
+    let _b = HandlerSlot::try_acquire(&POOL, 2).unwrap();
+    assert!(HandlerSlot::try_acquire(&POOL, 2).is_none());
+    drop(a);
+    assert!(HandlerSlot::try_acquire(&POOL, 2).is_some());
+}
+
+/// #3206 soak: hundreds of clients that connect and vanish (before any bytes,
+/// mid-headers, mid-body) must not leave the daemon holding their sockets.
+#[test]
+fn many_dropped_clients_leave_the_fd_count_bounded() {
+    if !crate::platform::host::LINUX {
+        return;
+    }
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let port = spawn_dashboard_with_activity(
+        dir.path().to_path_buf(),
+        None,
+        9999,
+        100,
+        empty_live_provider(),
+        TelemetryStore::new(),
+        ToolTelemetryStore::new(),
+        "soak-capability".to_string(),
+        "soak-token".to_string(),
+        None,
+        None,
+    )
+    .expect("dashboard spawned");
+    let fds = || crate::platform::host::open_fd_count().unwrap();
+    // Warm up so lazily opened handles are in the baseline.
+    let _ = fetch_api_path(port, "/v1/health", Some("Bearer soak-token"));
+    let before = fds();
+    for round in 0..400 {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        match round % 3 {
+            0 => {}
+            1 => {
+                let _ = client.write_all(b"GET /v1/board/repos HTTP/1.1\r\nHost: 127");
+            }
+            _ => {
+                let _ = client.write_all(
+                    format!(
+                        "POST /v1/board/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                         Authorization: Bearer soak-token\r\nContent-Length: 8192\r\n\r\n{{"
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        drop(client);
+    }
+    // The server must still answer, and the sockets must drain.
+    let answered = fetch_api_path(port, "/v1/health", Some("Bearer soak-token"));
+    assert!(answered.is_ok(), "health stopped answering after the soak");
+    let started = std::time::Instant::now();
+    let mut after = fds();
+    while after > before + 40 && started.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(250));
+        after = fds();
+    }
+    assert!(
+        after <= before + 40,
+        "fd count grew from {before} to {after} after 400 dropped clients"
+    );
+}

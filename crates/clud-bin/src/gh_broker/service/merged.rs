@@ -165,7 +165,7 @@ impl GhBroker {
         if !leader {
             // The leader may have answered another page size: render ours
             // from the state it stored, if that state is wide enough.
-            return match flight.wait() {
+            return match self.await_flight(&key, &flight) {
                 Ok(_) => match store.collection(&key).ok().flatten() {
                     Some(state) if !self.unmergeable(&state) && state.width >= plan.width() => {
                         Merged::Served(Served::cache(render(plan, &state)))

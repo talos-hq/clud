@@ -238,11 +238,6 @@ struct Flight {
 }
 
 impl Flight {
-    fn wait(&self) -> Result<Response, ReadError> {
-        // Leave five seconds for the daemon to reply before the shim gives up.
-        self.wait_until(Deadline::after(Duration::from_secs(40)))
-    }
-
     fn wait_until(&self, deadline: Deadline) -> Result<Response, ReadError> {
         let mut slot = self
             .result
@@ -281,7 +276,13 @@ pub struct GhBroker {
     reserve_pct: SettingsReserve,
     /// How a blocked subscription waits (ms); tests advance a fake clock.
     sleep: Sleep,
+    /// How long a read joining another read's fetch waits for it (#3206).
+    flight_wait: Duration,
 }
+
+/// Longer than the upstream `gh` deadline (30 s), so a healthy leader always
+/// lands first; only a hung leader makes a waiter give up.
+const FLIGHT_WAIT: Duration = Duration::from_secs(40);
 
 pub type Sleep = Box<dyn Fn(u64) + Send + Sync>;
 
@@ -351,7 +352,40 @@ impl GhBroker {
             budget: Budget::default(),
             reserve_pct: Box::new(|| Ok(super::budget::DEFAULT_RESERVE_PCT)),
             sleep: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
+            flight_wait: FLIGHT_WAIT,
         }
+    }
+
+    /// Replace how long a joiner waits for the leader's fetch.
+    pub fn with_flight_wait(mut self, flight_wait: Duration) -> Self {
+        self.flight_wait = flight_wait;
+        self
+    }
+
+    /// Wait for the leader of `key`'s flight. If it never lands (a hung
+    /// fetch or store), give up with an error so the shim falls back, and
+    /// drop the dead flight so the next read leads a fresh one instead of
+    /// joining it forever (#3206).
+    fn await_flight(&self, key: &str, flight: &Arc<Flight>) -> Result<Response, ReadError> {
+        let result = flight.wait_until(Deadline::after(self.flight_wait));
+        if matches!(result, Err(ReadError::FlightTimedOut)) {
+            self.remove_flight(key, flight)
+                .map_err(ReadError::Synchronization)?;
+        }
+        result
+    }
+
+    fn remove_flight(&self, key: &str, flight: &Arc<Flight>) -> Result<(), WaitError> {
+        let mut flights = self
+            .flights
+            .lock_for(Deadline::after(FLIGHT_STATE_BUDGET), FLIGHT_STATE_BUDGET)?;
+        if flights
+            .get(key)
+            .is_some_and(|current| current.as_ptr() == Arc::as_ptr(flight))
+        {
+            flights.remove(key);
+        }
+        Ok(())
     }
 
     /// Replace how a blocked subscription waits.
@@ -543,7 +577,7 @@ impl GhBroker {
             Err(error) => return Served::failed(error, 0, None),
         };
         if !leader {
-            return match flight.wait() {
+            return match self.await_flight(&key, &flight) {
                 Ok(response) => Served::cache(response),
                 Err(error) => Served::failed(error, 0, None),
             };
@@ -796,22 +830,8 @@ impl Drop for Landing<'_> {
         {
             eprintln!("[clud] releasing gh broker flight: {error}");
         }
-        let mut flights = match self
-            .broker
-            .flights
-            .lock_for(Deadline::after(FLIGHT_STATE_BUDGET), FLIGHT_STATE_BUDGET)
-        {
-            Ok(flights) => flights,
-            Err(error) => {
-                eprintln!("[clud] removing gh broker flight: {error}");
-                return;
-            }
-        };
-        if flights
-            .get(self.key)
-            .is_some_and(|current| current.as_ptr() == Arc::as_ptr(self.flight))
-        {
-            flights.remove(self.key);
+        if let Err(error) = self.broker.remove_flight(self.key, self.flight) {
+            eprintln!("[clud] removing gh broker flight: {error}");
         }
     }
 }

@@ -41,3 +41,8 @@ pub fn missing_x86_features() -> Vec<&'static str> {
         Vec::new()
     }
 }
+
+/// Open handles of this process (#3206): no cheap view on Windows.
+pub fn open_fd_count() -> Option<usize> {
+    None
+}
