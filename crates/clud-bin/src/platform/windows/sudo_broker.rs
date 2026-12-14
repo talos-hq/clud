@@ -10,6 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
+use std::process::Command; // running-process: command-builder
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -197,7 +198,7 @@ pub fn start(exe: &Path, args: &[String], elevate: bool) -> Elevation {
 /// the first `clud sudo` and a "1 hour" grant never served a second command.
 /// Breakaway keeps the unelevated broker's lifetime the same as the elevated one's.
 fn start_detached(exe: &Path, args: &[String]) -> Elevation {
-    let mut command = std::process::Command::new(exe); // running-process: command-builder
+    let mut command = Command::new(exe); // running-process: command-builder
     command.args(args);
     // As on Unix: the session pid travels in the spec, not in the tag.
     command.env_remove(running_process::ORIGINATOR_ENV_VAR);
