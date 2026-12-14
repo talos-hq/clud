@@ -27,7 +27,12 @@
 //! [`write_to_console_input`].
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex};
+
+const PTY_INJECT_BUDGET: Duration = Duration::from_millis(50);
 
 use super::console_drop_target::DropInjector;
 
@@ -141,7 +146,9 @@ pub fn pty_master_injector(master: Arc<Mutex<Box<dyn Write + Send>>>) -> DropInj
             return;
         }
         let payload = join_paths_for_injection(paths);
-        if let Ok(mut guard) = master.lock() {
+        if let Ok(mut guard) =
+            master.lock_for(Deadline::after(PTY_INJECT_BUDGET), PTY_INJECT_BUDGET)
+        {
             // Best-effort: a failed write here can't be surfaced to the
             // user from inside the OLE callback. Drop silently.
             let _ = guard.write_all(payload.as_bytes());
@@ -173,7 +180,9 @@ pub fn bracketed_pty_master_injector(master: Arc<Mutex<Box<dyn Write + Send>>>) 
         if payload.is_empty() {
             return;
         }
-        if let Ok(mut guard) = master.lock() {
+        if let Ok(mut guard) =
+            master.lock_for(Deadline::after(PTY_INJECT_BUDGET), PTY_INJECT_BUDGET)
+        {
             let _ = guard.write_all(&payload);
             let _ = guard.flush();
         }
@@ -354,7 +363,7 @@ mod tests {
     #[test]
     fn pty_master_injector_writes_normalized_path_with_trailing_space() {
         // Fake PTY master: an in-memory Vec<u8> behind Arc<Mutex<Box<dyn Write + Send>>>.
-        struct VecWriter(Arc<Mutex<Vec<u8>>>);
+        struct VecWriter(Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for VecWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
@@ -365,7 +374,7 @@ mod tests {
             }
         }
 
-        let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer: Box<dyn Write + Send> = Box::new(VecWriter(Arc::clone(&captured)));
         let master = Arc::new(Mutex::new(writer));
 
@@ -378,7 +387,7 @@ mod tests {
 
     #[test]
     fn pty_master_injector_empty_paths_writes_nothing() {
-        struct VecWriter(Arc<Mutex<Vec<u8>>>);
+        struct VecWriter(Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for VecWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
@@ -388,7 +397,7 @@ mod tests {
                 Ok(())
             }
         }
-        let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer: Box<dyn Write + Send> = Box::new(VecWriter(Arc::clone(&captured)));
         let master = Arc::new(Mutex::new(writer));
 
@@ -400,7 +409,7 @@ mod tests {
 
     #[test]
     fn bracketed_pty_master_injector_emits_one_bracketed_block_per_path_and_quotes_spaces() {
-        struct VecWriter(Arc<Mutex<Vec<u8>>>);
+        struct VecWriter(Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for VecWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
@@ -410,7 +419,7 @@ mod tests {
                 Ok(())
             }
         }
-        let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer: Box<dyn Write + Send> = Box::new(VecWriter(Arc::clone(&captured)));
         let master = Arc::new(Mutex::new(writer));
 

@@ -509,7 +509,10 @@ fn acquire_bringup_lock(state_dir: &Path) -> io::Result<fs::File> {
         .create(true)
         .truncate(false)
         .open(daemon_lock_path(state_dir))?;
-    FileExt::lock_exclusive(&file)?;
+    FileExt::lock_exclusive_until(
+        &file,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(30)),
+    )?;
     Ok(file)
 }
 

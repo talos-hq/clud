@@ -80,4 +80,5 @@ pub mod wedge_watchdog;
 mod win_creation_flags_tests;
 pub mod worker_shared;
 
+#[path = "sync/local_socket.rs"]
 mod local_socket;

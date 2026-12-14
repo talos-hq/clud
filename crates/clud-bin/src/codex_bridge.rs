@@ -3963,10 +3963,8 @@ fn serve_unified_anthropic_proxy(
     // #2046: compat routes get an out-of-band cache heartbeat while idle.
     let heartbeat = (route != ConversationRoute::Claude && path == "/v1/messages")
         .then(crate::cache_heartbeat::shared)
-        .flatten();
-    if let Some(beats) = heartbeat {
-        beats.begin(&conversation_key.id, Instant::now());
-    }
+        .flatten()
+        .and_then(|beats| beats.begin(&conversation_key.id, Instant::now()).ok());
     let routed = conversations.with_history(&conversation_key.id, |history| {
         // Automatic descent and recovery retain the caller's route epoch.
         {
@@ -4009,12 +4007,12 @@ fn serve_unified_anthropic_proxy(
         }
         Ok(())
     });
-    if let Some(beats) = heartbeat {
+    if let Some(flight) = heartbeat {
         let succeeded = matches!(outcome, ProxyOutcome::Committed { status } if status < 400);
         let target = succeeded
             .then(|| heartbeat_replay(base_url, path, body, headers, injected_api_key, redaction))
             .flatten();
-        beats.finish(&conversation_key.id, target, Instant::now());
+        let _ = flight.finish(target, Instant::now());
     }
     if let Err(error) = routed {
         return ProxyOutcome::local(write_history_error(stream, error, None));

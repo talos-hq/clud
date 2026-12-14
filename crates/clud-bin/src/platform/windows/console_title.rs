@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use crate::console_title::{
-    classify_snapshot, code_page_means_console, current_desired_title_locked, should_spawn_keeper,
-    title_state_cell, update_cpu_alert_locked, KeeperCadence, SnapshotCheck,
+    classify_snapshot, code_page_means_console, current_desired_title_locked, lock_title_state,
+    should_spawn_keeper, update_cpu_alert_locked, KeeperCadence, SnapshotCheck,
     CPU_METRICS_FALLBACK_POLL_INTERVAL,
 };
 
@@ -112,10 +112,9 @@ fn read_console_title() -> Option<String> {
 }
 
 fn current_desired_title(now: Instant) -> String {
-    let mut state = title_state_cell()
-        .lock()
-        .expect("title state mutex poisoned");
-    current_desired_title_locked(&mut state, now)
+    lock_title_state()
+        .map(|mut state| current_desired_title_locked(&mut state, now))
+        .unwrap_or_default()
 }
 
 /// Refresh the CPU alert, preferring the published snapshot over an RPC (#547).
@@ -164,17 +163,15 @@ fn refresh_cpu_alert_from_daemon(now: Instant) {
 }
 
 fn update_cpu_alert(cpu_pct: f32, now: Instant) {
-    let mut state = title_state_cell()
-        .lock()
-        .expect("title state mutex poisoned");
-    update_cpu_alert_locked(&mut state, cpu_pct, now);
+    if let Ok(mut state) = lock_title_state() {
+        update_cpu_alert_locked(&mut state, cpu_pct, now);
+    }
 }
 
 fn clear_cpu_alert() {
-    title_state_cell()
-        .lock()
-        .expect("title state mutex poisoned")
-        .cpu_alert = None;
+    if let Ok(mut state) = lock_title_state() {
+        state.cpu_alert = None;
+    }
 }
 
 pub fn set_title(title: &str) {

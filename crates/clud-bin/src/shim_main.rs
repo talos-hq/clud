@@ -20,7 +20,20 @@ mod ghd_watch;
 mod info;
 
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
+
+/// Observe an arbitrary user command without setting a limit on its lifetime.
+pub(crate) fn observe_child(child: &mut Child) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::park_timeout(Duration::from_millis(25));
+    }
+}
 
 /// Run the shim named by `argv[0]` and return its exit code.
 pub fn run(argv: &[OsString]) -> i32 {

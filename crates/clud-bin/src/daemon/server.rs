@@ -1492,7 +1492,20 @@ fn run_orphan_sweep(
                 admitted
             };
             let mut scan = match env_scans {
-                Some((cache, max_age)) => (*cache.get("CLUD", max_age)).clone(),
+                Some((cache, max_age)) => match cache.get("CLUD", max_age) {
+                    Ok(scan) => (*scan).clone(),
+                    Err(error) => {
+                        daemon_events::log_event(
+                            state_dir,
+                            "orphan_sweep_deferred",
+                            [
+                                ("trigger", json!(trigger)),
+                                ("error", json!(error.to_string())),
+                            ],
+                        );
+                        return;
+                    }
+                },
                 None => crate::process_scan::scan_env("CLUD"),
             };
             super::orphan_census::expand_stale_groups(

@@ -123,7 +123,8 @@ pub(crate) fn capture_with_writer<W: Write>(
     }
     stop.store(true, Ordering::Release);
     drop(rx);
-    if reader_handle.join().is_err() && state == "complete" {
+    let reader_deadline = crate::sync::Deadline::after(Duration::from_secs(1));
+    if crate::sync::join(reader_handle, reader_deadline).is_err() && state == "complete" {
         state = "read_error";
     }
     Ok(CaptureResult {
@@ -212,7 +213,8 @@ fn spawn_capture(command: &[String]) -> io::Result<(SpawnedChild, CaptureReader)
             stop.store(true, Ordering::Release);
             drop(writer);
             drop(rx);
-            let _ = reader_handle.join();
+            let deadline = crate::sync::Deadline::after(Duration::from_millis(250));
+            let _ = crate::sync::join(reader_handle, deadline);
             return Err(error);
         }
     };

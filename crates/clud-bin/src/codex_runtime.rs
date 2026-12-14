@@ -1510,7 +1510,11 @@ mod tests {
             .truncate(false)
             .open(path.with_extension("json.lock"))
             .unwrap();
-        FileExt::lock_exclusive(&lock).unwrap();
+        FileExt::lock_exclusive_until(
+            &lock,
+            crate::sync::Deadline::after(std::time::Duration::from_secs(3)),
+        )
+        .unwrap();
         let holder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
             drop(lock);

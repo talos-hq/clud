@@ -780,7 +780,7 @@ fn run_privileged(command: &[String], secret: Option<&Secret>, context: &Context
             ReadStatus::Timeout => {}
         }
     }
-    process.wait(None).unwrap_or(1)
+    crate::subprocess::wait_for_subprocess_exit(&process, Duration::from_millis(250)).unwrap_or(1)
 }
 
 fn write_line(writer: &mut dyn Write, line: &[u8]) -> std::io::Result<()> {

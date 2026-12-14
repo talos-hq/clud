@@ -243,7 +243,7 @@ fn run_direct(command: &[String]) -> i32 {
         eprintln!("clud sudo: could not start {}: {error}", command[0]);
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    crate::subprocess::wait_for_subprocess_exit(&process, Duration::from_millis(250)).unwrap_or(1)
 }
 
 /// Resolve argv[0] against the caller's PATH and directory: the broker
@@ -912,7 +912,7 @@ fn run_relayed(
             ReadStatus::Timeout => {}
         }
     }
-    process.wait(None).unwrap_or(1)
+    crate::subprocess::wait_for_subprocess_exit(&process, Duration::from_millis(250)).unwrap_or(1)
 }
 
 #[cfg(test)]
