@@ -394,7 +394,9 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
         || source.starts_with("daemon/http/")
         || matches!(
             source,
-            "daemon/http.rs"
+            "daemon/board.rs"
+                | "daemon/board_client.rs"
+                | "daemon/http.rs"
                 | "daemon/http_dashboard_state.rs"
                 | "daemon/http_info.rs"
                 | "daemon/http_proc_reap.rs"
