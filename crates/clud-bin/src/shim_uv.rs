@@ -23,6 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::file_lock::FileExt;
+use crate::sync::Deadline;
 
 use crate::shim_resolve::which_python_default;
 
@@ -62,8 +63,8 @@ pub fn managed_uv_path(state_root: &Path) -> PathBuf {
 
 /// Acquire the cross-process install lock at
 /// `<install_dir>/.install.lock`. Holds the lock for the lifetime of
-/// the returned guard; concurrent shim invocations block until the
-/// install completes (or fails).
+/// the returned guard. A concurrent installer has up to twenty minutes to
+/// finish or release the lock.
 ///
 /// The lock file is created if missing. The parent dir is `mkdir -p`'d.
 pub fn acquire_install_lock(install_dir: &Path) -> io::Result<InstallLockGuard> {
@@ -75,7 +76,10 @@ pub fn acquire_install_lock(install_dir: &Path) -> io::Result<InstallLockGuard> 
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    FileExt::lock_exclusive(&file)?;
+    FileExt::lock_exclusive_until(
+        &file,
+        Deadline::after(std::time::Duration::from_secs(20 * 60)),
+    )?;
     Ok(InstallLockGuard {
         _file: file,
         path: lock_path,

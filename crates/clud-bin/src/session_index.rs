@@ -15,11 +15,11 @@
 //! interaction — tools still run, just without lifecycle tracking. This
 //! keeps `clud tool run` runnable in CI / minimal containers.
 
+use crate::sync::{Deadline, Mutex};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
 use serde::Serialize;
@@ -192,7 +192,7 @@ pub fn allocate_next_id(ctx: &SessionContext) -> io::Result<u32> {
         .create(true)
         .truncate(false)
         .open(&counter_path)?;
-    FileExt::lock_exclusive(&file)?;
+    FileExt::lock_exclusive_until(&file, Deadline::after(Duration::from_secs(2)))?;
     // Hold the exclusive lock across the read-modify-write. Concurrent
     // callers serialize cleanly here.
     let mut buf = String::new();
@@ -218,9 +218,6 @@ pub fn allocate_next_id(ctx: &SessionContext) -> io::Result<u32> {
 /// `daemon_events::append_event_line` (#373) so a concurrent reader doing
 /// `read_to_string` cannot hit EOF mid-object.
 pub fn append_event(ctx: &SessionContext, event: &IndexEvent) -> io::Result<()> {
-    let _guard = APPEND_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("session index append lock poisoned"))?;
     fs::create_dir_all(ctx.tools_dir())?;
     // Buffer schema-versioned payload + trailing newline into one allocation
     // so we issue a single `write_all` per the #373 race fix.
@@ -239,6 +236,12 @@ pub fn append_event(ctx: &SessionContext, event: &IndexEvent) -> io::Result<()> 
     let mut buf = serde_json::to_vec(&value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     buf.push(b'\n');
+    let _guard = APPEND_LOCK
+        .lock_for(
+            Deadline::after(Duration::from_secs(1)),
+            Duration::from_secs(2),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)

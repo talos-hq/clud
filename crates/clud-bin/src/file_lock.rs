@@ -11,9 +11,12 @@ use std::fs::File;
 use std::io;
 use std::time::Duration;
 
+use crate::sync::Deadline;
+
 /// Lock methods on [`File`]; import the trait to call them.
 pub trait FileExt {
     fn lock_exclusive(&self) -> io::Result<()>;
+    fn lock_exclusive_until(&self, deadline: Deadline) -> io::Result<()>;
     fn lock_shared(&self) -> io::Result<()>;
     fn try_lock_exclusive(&self) -> io::Result<bool>;
     fn try_lock_shared(&self) -> io::Result<bool>;
@@ -31,24 +34,43 @@ fn contended(result: io::Result<()>) -> io::Result<bool> {
 /// Wait for a whole-file lock. kernal-api offers whole-file mode only as
 /// non-blocking or bounded calls, so retry the non-blocking form with a short
 /// capped backoff until it succeeds or fails for a real reason.
-fn wait_for(file: &File, attempt: fn(&File) -> io::Result<()>) -> io::Result<()> {
+fn wait_for(
+    file: &File,
+    attempt: fn(&File) -> io::Result<()>,
+    deadline: Option<Deadline>,
+) -> io::Result<()> {
     let mut pause = Duration::from_millis(1);
     loop {
         if contended(attempt(file))? {
             return Ok(());
         }
-        std::thread::sleep(pause);
+        let sleep = match deadline {
+            Some(deadline) if deadline.remaining().is_zero() => {
+                return Err(io::ErrorKind::TimedOut.into())
+            }
+            Some(deadline) => pause.min(deadline.remaining()),
+            None => pause,
+        };
+        std::thread::sleep(sleep);
         pause = (pause * 2).min(Duration::from_millis(20));
     }
 }
 
 impl FileExt for File {
     fn lock_exclusive(&self) -> io::Result<()> {
-        wait_for(self, kernal_api::fs_try_lock_exclusive_whole)
+        wait_for(self, kernal_api::fs_try_lock_exclusive_whole, None)
+    }
+
+    fn lock_exclusive_until(&self, deadline: Deadline) -> io::Result<()> {
+        wait_for(
+            self,
+            kernal_api::fs_try_lock_exclusive_whole,
+            Some(deadline),
+        )
     }
 
     fn lock_shared(&self) -> io::Result<()> {
-        wait_for(self, kernal_api::fs_try_lock_shared_whole)
+        wait_for(self, kernal_api::fs_try_lock_shared_whole, None)
     }
 
     fn try_lock_exclusive(&self) -> io::Result<bool> {
