@@ -1,7 +1,8 @@
 use super::*;
+use std::io::Write;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 /// Issue #192: a daemon whose `daemon.json` reports the same version
 /// as the spawning binary must NOT be restarted. This is the steady-

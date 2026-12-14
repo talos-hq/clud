@@ -1,8 +1,8 @@
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,10 +10,7 @@ use base64::Engine;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 
 use super::attach_input::{InputPoll, RawInput, RemoteInputFilter};
-use super::client::{
-    ensure_daemon, request_session_interrupt, send_daemon_request, send_worker_message,
-    shutdown_worker_connection, write_worker_message,
-};
+use super::client::{ensure_daemon, request_session_interrupt, send_daemon_request};
 use super::process_utils::identity_is_alive;
 use super::sessions::resolve_session_id;
 use super::types::{
@@ -21,12 +18,17 @@ use super::types::{
     LocalAttachResult, LocalInterruptProfile, RawTerminalGuard, SessionKind, SessionSnapshot,
     WorkerClientMessage, WorkerServerMessage, BACKGROUND_PROMPT_TIMEOUT,
 };
-use super::wire_prost::{daemon_wire_format_from_env, decode_worker_server_line, DaemonWireFormat};
+use super::wire_prost::{
+    daemon_wire_format_from_env, decode_worker_server_line, encode_worker_client_line,
+    DaemonWireFormat,
+};
+use super::worker_wire_io::read_attached_line;
 use crate::console_title::OscTitleStripper;
 use crate::ctrl_c_track::CtrlEventKind;
 use crate::session::{
     F3Events, InteractiveHooks, KeyboardEnhancementGuard, KeyboardEnhancementTracker, PtyInputSink,
 };
+use crate::sync::{self, Deadline, DeadlineTcpStream, Mutex};
 use crate::voice::VoiceMode;
 
 const INTERRUPT_EXIT_GRACE: Duration = Duration::from_millis(500);
@@ -159,6 +161,69 @@ fn announce_skipped_background_prompt(
     ));
 }
 
+const WORKER_HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
+const WORKER_COMMAND_BUDGET: Duration = Duration::from_secs(2);
+const WORKER_RELAY_JOIN_BUDGET: Duration = Duration::from_secs(2);
+
+struct WorkerWriter {
+    stream: Mutex<DeadlineTcpStream>,
+    shutdown: DeadlineTcpStream,
+}
+
+impl WorkerWriter {
+    fn new(stream: &DeadlineTcpStream) -> io::Result<Self> {
+        Ok(Self {
+            stream: Mutex::new(stream.try_clone()?),
+            shutdown: stream.try_clone()?,
+        })
+    }
+
+    fn send(&self, message: &WorkerClientMessage, format: DaemonWireFormat) -> io::Result<()> {
+        self.send_with_deadline(message, format, Deadline::after(WORKER_COMMAND_BUDGET))
+    }
+
+    fn send_with_deadline(
+        &self,
+        message: &WorkerClientMessage,
+        format: DaemonWireFormat,
+        deadline: Deadline,
+    ) -> io::Result<()> {
+        let bytes = encode_worker_client_line(message, format)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut stream = self
+            .stream
+            .lock_for(deadline, WORKER_COMMAND_BUDGET)
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        stream.set_write_deadline(deadline);
+        let result = stream.write_all(&bytes).and_then(|()| stream.flush());
+        if result.is_err() {
+            // A partial message cannot be retried on the same byte stream.
+            self.shutdown();
+        }
+        result
+    }
+
+    fn shutdown(&self) {
+        let _ = self.shutdown.shutdown(Shutdown::Both);
+    }
+}
+
+struct RemoteExit(AtomicI64);
+
+impl RemoteExit {
+    fn new() -> Self {
+        Self(AtomicI64::new(i64::MIN))
+    }
+
+    fn finish(&self, code: i32) {
+        self.0.store(i64::from(code), Ordering::Release);
+    }
+
+    fn code(&self) -> Option<i32> {
+        i32::try_from(self.0.load(Ordering::Acquire)).ok()
+    }
+}
+
 /// `PtyInputSink` impl that forwards bytes to the daemon-owned PTY as a
 /// `WorkerClientMessage::Input` TCP frame. This is what lets centralized
 /// mode wire `VoiceMode` (and other `InteractiveHooks` impls) without
@@ -166,7 +231,7 @@ fn announce_skipped_background_prompt(
 /// voice transcripts, drag-drop paths, etc. lands at the daemon worker
 /// and is forwarded to the PTY master alongside real keystrokes.
 struct WorkerInputSink {
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<WorkerWriter>,
     format: DaemonWireFormat,
 }
 
@@ -176,7 +241,7 @@ impl PtyInputSink for WorkerInputSink {
             data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
             submit,
         };
-        send_worker_message(&self.writer, &msg, self.format)
+        self.writer.send(&msg, self.format)
     }
 }
 
@@ -258,10 +323,10 @@ pub(super) fn attach_to_session(
             return 1;
         }
     };
-    let started = Instant::now();
-    let attach_retry_window = Duration::from_secs(5);
+    let deadline = Deadline::after(WORKER_HANDSHAKE_BUDGET);
+    let address = SocketAddr::from(([127, 0, 0, 1], session.worker_port));
     let (writer, mut reader) = loop {
-        let mut stream = match TcpStream::connect(("127.0.0.1", session.worker_port)) {
+        let stream = match DeadlineTcpStream::connect(&address, deadline) {
             Ok(stream) => stream,
             Err(err) => {
                 if !identity_is_alive(&session.worker_identity()) {
@@ -281,30 +346,26 @@ pub(super) fn attach_to_session(
         let terminal =
             matches!(session.kind, SessionKind::Pty).then(crate::graphics::detect_current_terminal);
         let (rows, cols) = super::io_helpers::terminal_dimensions();
-        if let Err(err) = write_worker_message(
-            &mut stream,
-            &WorkerClientMessage::Attach {
-                terminal,
-                rows: Some(rows),
-                cols: Some(cols),
-            },
-            format,
-        ) {
-            if is_transient_attach_error(&err) && started.elapsed() < attach_retry_window {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            eprintln!("[clud] failed to attach to session {}: {}", session.id, err);
-            return 1;
-        }
-
-        let writer = match stream.try_clone() {
-            Ok(writer) => Arc::new(Mutex::new(writer)),
+        let writer = match WorkerWriter::new(&stream) {
+            Ok(writer) => Arc::new(writer),
             Err(err) => {
-                eprintln!("[clud] failed to clone session writer: {}", err);
+                eprintln!("[clud] failed to clone session writer: {err}");
                 return 1;
             }
         };
+        let message = WorkerClientMessage::Attach {
+            terminal,
+            rows: Some(rows),
+            cols: Some(cols),
+        };
+        if let Err(err) = writer.send_with_deadline(&message, format, deadline) {
+            if is_transient_attach_error(&err) && !deadline.remaining().is_zero() {
+                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
+                continue;
+            }
+            eprintln!("[clud] failed to attach to session {}: {err}", session.id);
+            return 1;
+        }
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -319,8 +380,8 @@ pub(super) fn attach_to_session(
                 // Within the retry window, give the worker another shot: the
                 // second attempt usually slots in cleanly. Outside the window,
                 // surface the EOF as a real failure.
-                if started.elapsed() < attach_retry_window {
-                    thread::sleep(Duration::from_millis(100));
+                if !deadline.remaining().is_zero() {
+                    thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
                     continue;
                 }
                 eprintln!(
@@ -335,10 +396,8 @@ pub(super) fn attach_to_session(
             // unread (a short-lived session, or the accept racing its own
             // shutdown), so the kernel answers with RST. Retry within the
             // window instead of failing the whole session.
-            Err(err)
-                if is_transient_attach_error(&err) && started.elapsed() < attach_retry_window =>
-            {
-                thread::sleep(Duration::from_millis(100));
+            Err(err) if is_transient_attach_error(&err) && !deadline.remaining().is_zero() => {
+                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
                 continue;
             }
             Err(err) => {
@@ -361,9 +420,9 @@ pub(super) fn attach_to_session(
             WorkerServerMessage::Attached { .. } => break (writer, reader),
             WorkerServerMessage::Error { message }
                 if message == "session already has an attached client"
-                    && started.elapsed() < attach_retry_window =>
+                    && !deadline.remaining().is_zero() =>
             {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
                 continue;
             }
             WorkerServerMessage::Error { message } => {
@@ -403,44 +462,48 @@ pub(super) fn attach_to_session(
     // #1372: one stripper for the whole attach, so a title split across
     // two `Output` messages is still dropped.
     let mut osc_strip = OscTitleStripper::new();
-    let exit_code = Arc::new(Mutex::new(None));
+    let exit_code = Arc::new(RemoteExit::new());
     let reader_exit = Arc::clone(&exit_code);
-    let reader = thread::spawn(move || loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let Ok(message) = decode_worker_server_line(&line) else {
-                    continue;
-                };
-                match message {
-                    WorkerServerMessage::Attached { .. } => {}
-                    WorkerServerMessage::Output { data_b64 } => {
-                        if let Ok(bytes) =
-                            base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())
-                        {
-                            let mut stdout = io::stdout().lock();
-                            relay_worker_output(
-                                &mut stdout,
-                                &bytes,
-                                child_keyboard.as_deref(),
-                                &mut osc_strip,
-                            );
-                        }
-                    }
-                    WorkerServerMessage::Exited { exit_code } => {
-                        *reader_exit.lock().expect("exit code mutex poisoned") = Some(exit_code);
-                        break;
-                    }
-                    WorkerServerMessage::Error { message } => {
-                        let _ = writeln!(io::stderr(), "[clud] {}", message);
-                        *reader_exit.lock().expect("exit code mutex poisoned") = Some(1);
-                        break;
+    let reader = thread::spawn(move || {
+        let code = loop {
+            let mut line = Vec::new();
+            match read_attached_line(&mut reader, &mut line, || Ok(true)) {
+                Ok(0) => break 1,
+                Err(error) => {
+                    eprintln!("[clud] worker output: {error}");
+                    break 1;
+                }
+                Ok(_) => {}
+            }
+            let Ok(line) = std::str::from_utf8(&line) else {
+                break 1;
+            };
+            let Ok(message) = decode_worker_server_line(line) else {
+                continue;
+            };
+            match message {
+                WorkerServerMessage::Attached { .. } => {}
+                WorkerServerMessage::Output { data_b64 } => {
+                    if let Ok(bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())
+                    {
+                        let mut stdout = io::stdout().lock();
+                        relay_worker_output(
+                            &mut stdout,
+                            &bytes,
+                            child_keyboard.as_deref(),
+                            &mut osc_strip,
+                        );
                     }
                 }
+                WorkerServerMessage::Exited { exit_code } => break exit_code,
+                WorkerServerMessage::Error { message } => {
+                    let _ = writeln!(io::stderr(), "[clud] {message}");
+                    break 1;
+                }
             }
-            Err(_) => break,
-        }
+        };
+        reader_exit.finish(code);
     });
 
     let local_result = if interactive {
@@ -473,7 +536,6 @@ pub(super) fn attach_to_session(
                 };
                 match decision {
                     BackgroundPromptDecision::ContinueInBackground => {
-                        let _ = shutdown_worker_connection(&writer);
                         eprintln!("[clud] session {} continues in the background", session.id);
                         (0, true)
                     }
@@ -496,21 +558,16 @@ pub(super) fn attach_to_session(
         }
     };
 
-    if backgrounded {
-        let _ = shutdown_worker_connection(&writer);
+    writer.shutdown();
+    if sync::join(reader, Deadline::after(WORKER_RELAY_JOIN_BUDGET)).is_err() {
+        eprintln!("[clud] warning: worker output relay did not finish cleanly");
     }
-    let _ = reader.join();
-    // The relay has stopped, so every child frame is counted: unwind them,
-    // then the attach's own frame, before the shell gets the terminal back.
+    // Unwind the child's terminal state after the output relay exits.
     drop(keyboard);
-    if local_result == 130 {
-        return 130;
+    if local_result == 130 || backgrounded {
+        return local_result;
     }
-    let final_exit_code = exit_code
-        .lock()
-        .expect("exit code mutex poisoned")
-        .unwrap_or(local_result);
-    final_exit_code
+    exit_code.code().unwrap_or(local_result)
 }
 
 /// Write one chunk of the session's output to the local terminal, as the
@@ -534,7 +591,7 @@ fn relay_worker_output(
 fn send_interrupt_fast_path(
     state_dir: &Path,
     session_id: &str,
-    writer: &Arc<Mutex<TcpStream>>,
+    writer: &Arc<WorkerWriter>,
     format: DaemonWireFormat,
     interrupt: LocalInterruptProfile,
 ) {
@@ -550,8 +607,7 @@ fn send_interrupt_fast_path(
     };
     if let Err(err) = request_session_interrupt(state_dir, session_id, profile.clone()) {
         eprintln!("[clud] warning: failed to hand Ctrl+C to daemon: {err}");
-        if let Err(err) = send_worker_message(
-            writer,
+        if let Err(err) = writer.send(
             &WorkerClientMessage::Interrupt {
                 profile: Some(profile),
             },
@@ -560,7 +616,6 @@ fn send_interrupt_fast_path(
             eprintln!("[clud] warning: failed to hand Ctrl+C to daemon worker: {err}");
         }
     }
-    let _ = shutdown_worker_connection(writer);
 }
 
 /// How long the attach loop waits for input before it ticks the voice hook,
@@ -568,10 +623,10 @@ fn send_interrupt_fast_path(
 const ATTACH_INPUT_TICK: Duration = Duration::from_millis(25);
 
 fn run_remote_interactive(
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<WorkerWriter>,
     format: DaemonWireFormat,
     interrupted: &AtomicBool,
-    remote_exit: &Mutex<Option<i32>>,
+    remote_exit: &RemoteExit,
 ) -> LocalAttachResult {
     // #1355: raw bytes, not `crossterm::event`, so terminal replies such as
     // the answer to ConPTY's startup `ESC[6n` reach the worker. Same setup
@@ -638,7 +693,7 @@ trait RemoteAttachIo {
 /// The real terminal and worker socket behind [`RemoteAttachIo`].
 struct TerminalAttachIo<'a> {
     input: &'a mut RawInput,
-    writer: &'a Arc<Mutex<TcpStream>>,
+    writer: &'a Arc<WorkerWriter>,
     format: DaemonWireFormat,
     voice: VoiceMode,
     sink: WorkerInputSink,
@@ -652,8 +707,7 @@ impl RemoteAttachIo for TerminalAttachIo<'_> {
     }
 
     fn send_input(&mut self, bytes: &[u8], submit: bool) {
-        let _ = send_worker_message(
-            self.writer,
+        let _ = self.writer.send(
             &WorkerClientMessage::Input {
                 data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 submit,
@@ -683,11 +737,9 @@ impl RemoteAttachIo for TerminalAttachIo<'_> {
         if size != self.last_size {
             self.last_size = size;
             if let Some((cols, rows)) = size {
-                let _ = send_worker_message(
-                    self.writer,
-                    &WorkerClientMessage::Resize { rows, cols },
-                    self.format,
-                );
+                let _ = self
+                    .writer
+                    .send(&WorkerClientMessage::Resize { rows, cols }, self.format);
             }
         }
         // Tick the voice hook even when no keyboard event arrived: this
@@ -721,7 +773,7 @@ fn pump_remote_input(
     io: &mut impl RemoteAttachIo,
     filter: &mut RemoteInputFilter,
     interrupted: &AtomicBool,
-    remote_exit: &Mutex<Option<i32>>,
+    remote_exit: &RemoteExit,
 ) -> LocalAttachResult {
     loop {
         // Issue #517: this loop polls every 25ms, so the reason is
@@ -736,7 +788,7 @@ fn pump_remote_input(
         // session's last output, so the session is over. Release a held Esc
         // (the same send the idle tick would make), then end the attach
         // with the session's code instead of reading keys until Ctrl+C.
-        let exited = *remote_exit.lock().expect("exit code mutex poisoned");
+        let exited = remote_exit.code();
         if let Some(code) = exited {
             let pending = filter.flush_pending();
             if !pending.is_empty() {
@@ -773,27 +825,16 @@ fn pump_remote_input(
 }
 
 fn wait_for_remote_or_interrupt(
-    exit_code: &Arc<Mutex<Option<i32>>>,
+    exit_code: &RemoteExit,
     interrupted: &AtomicBool,
 ) -> LocalAttachResult {
-    while !interrupted.load(Ordering::SeqCst)
-        && exit_code
-            .lock()
-            .expect("exit code mutex poisoned")
-            .is_none()
-    {
+    while !interrupted.load(Ordering::SeqCst) && exit_code.code().is_none() {
         thread::sleep(Duration::from_millis(25));
     }
     if interrupted.load(Ordering::SeqCst) {
         LocalAttachResult::InterruptRequested(LocalInterruptProfile::now())
-    } else if exit_code
-        .lock()
-        .expect("exit code mutex poisoned")
-        .is_some()
-    {
-        wait_for_late_interrupt(interrupted)
     } else {
-        LocalAttachResult::Completed(0)
+        wait_for_late_interrupt(interrupted)
     }
 }
 
@@ -910,6 +951,46 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn worker_disconnect_without_exit_message_ends_the_attach() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let snapshot: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "disconnected-worker",
+            "kind": "subprocess",
+            "daemon_pid": std::process::id(),
+            "worker_pid": std::process::id(),
+            "worker_port": listener.local_addr().unwrap().port()
+        }))
+        .unwrap();
+        let worker_snapshot = snapshot.clone();
+        let worker = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(WORKER_HANDSHAKE_BUDGET))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert!(!request.is_empty());
+            let response = super::super::wire_prost::encode_worker_server_line(
+                &WorkerServerMessage::Attached {
+                    session: Box::new(worker_snapshot),
+                },
+                DaemonWireFormat::Json,
+            )
+            .unwrap();
+            reader.get_mut().write_all(&response).unwrap();
+        });
+        let attach = thread::spawn(move || {
+            let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            attach_to_session(dir.path(), &snapshot, &AtomicBool::new(false))
+        });
+
+        let budget = Deadline::after(Duration::from_secs(10));
+        sync::join(worker, budget).unwrap();
+        assert_eq!(sync::join(attach, budget).unwrap(), 1);
+    }
+
     /// #1448 test double: plays a script of input polls, and can record the
     /// session's exit the way the reader thread does, mid-script.
     enum Step {
@@ -920,7 +1001,7 @@ mod tests {
 
     struct ScriptedIo<'a> {
         steps: std::collections::VecDeque<Step>,
-        remote_exit: &'a Mutex<Option<i32>>,
+        remote_exit: &'a RemoteExit,
         sent: Vec<(Vec<u8>, bool)>,
     }
 
@@ -929,7 +1010,7 @@ mod tests {
             match self.steps.pop_front() {
                 Some(Step::Poll(poll)) => poll,
                 Some(Step::ExitThen(code, poll)) => {
-                    *self.remote_exit.lock().unwrap() = Some(code);
+                    self.remote_exit.finish(code);
                     poll
                 }
                 // An exhausted script is stdin reaching EOF: the only way
@@ -948,7 +1029,7 @@ mod tests {
     }
 
     fn pump_script(steps: Vec<Step>) -> (LocalAttachResult, Vec<(Vec<u8>, bool)>, usize) {
-        let remote_exit = Mutex::new(None);
+        let remote_exit = RemoteExit::new();
         let mut io = ScriptedIo {
             steps: steps.into(),
             remote_exit: &remote_exit,

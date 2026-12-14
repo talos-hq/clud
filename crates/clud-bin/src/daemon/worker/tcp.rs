@@ -19,11 +19,11 @@ use super::super::wire_prost::{
     decode_worker_client_line, encode_worker_server_line, DaemonWireFormat, WireError,
 };
 use super::super::worker_shared::{report_worker_state, WorkerShared};
+use super::super::worker_wire_io::read_attached_line;
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(5);
 const ATTACH_WRITE_BUDGET: Duration = Duration::from_secs(5);
 const ATTACH_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const INPUT_LINE_BUDGET: Duration = Duration::from_secs(5);
 const OUTPUT_WRITE_BUDGET: Duration = Duration::from_secs(5);
 
 #[expect(
@@ -197,7 +197,7 @@ pub(super) fn handle_worker_client(
 
     let read_result = loop {
         let mut line = Vec::new();
-        match read_attached_line(&mut reader, &mut line, shared, client_id) {
+        match read_attached_line(&mut reader, &mut line, || shared.owns_client(client_id)) {
             Ok(0) => break Ok(()),
             Err(error) => break Err(error),
             Ok(_) => {
@@ -333,39 +333,4 @@ fn start_interrupt_fast_path(
         }
         report_worker_state(shared.broadcast_exit(130));
     });
-}
-
-// A quiet attach can stay open for the life of the session. Once a line has
-// started, preserve its bytes across polls and enforce a completion deadline.
-fn read_attached_line(
-    reader: &mut BufReader<DeadlineTcpStream>,
-    line: &mut Vec<u8>,
-    shared: &WorkerShared,
-    client_id: u64,
-) -> io::Result<usize> {
-    let mut completion: Option<Deadline> = None;
-    while shared.owns_client(client_id)? {
-        let budget = completion.map_or(ATTACH_POLL_INTERVAL, |deadline| {
-            deadline.remaining().min(ATTACH_POLL_INTERVAL)
-        });
-        reader.get_mut().set_read_deadline(Deadline::after(budget));
-        match reader.read_until(b'\n', line) {
-            Ok(_) => {
-                return shared
-                    .owns_client(client_id)
-                    .map(|owns| if owns { line.len() } else { 0 })
-            }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                if !line.is_empty() {
-                    let deadline =
-                        completion.get_or_insert_with(|| Deadline::after(INPUT_LINE_BUDGET));
-                    if deadline.remaining().is_zero() {
-                        return Err(error);
-                    }
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(0)
 }
