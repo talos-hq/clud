@@ -870,9 +870,7 @@ impl DashboardCtx {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
                 spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Watch);
             }
-            (Method::Get, crate::gh_broker::PING_PATH) => {
-                respond_json(request, 200, br#"{"ok":true}"#);
-            }
+            (Method::Get, crate::gh_broker::PING_PATH) => respond_json(request, 200, PING_BODY),
             (Method::Get, crate::gh_broker::LEDGER_PATH) => {
                 let (status, bytes) = gh_broker.handle_ledger();
                 respond_json(request, status, &bytes);
@@ -1136,6 +1134,8 @@ const MAX_GH_READS: usize = 64;
 const GH_READ_DEADLINE: Duration = Duration::from_secs(50);
 /// A watch blocks up to 55 s by design.
 const GH_WATCH_DEADLINE: Duration = Duration::from_secs(70);
+/// The `/gh/ping` answer.
+const PING_BODY: &[u8] = br#"{"ok":true}"#;
 static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GH_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
