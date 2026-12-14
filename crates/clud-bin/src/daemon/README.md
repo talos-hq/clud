@@ -211,8 +211,10 @@ Dead rows are omitted by default. Passing `--since <duration>` sets `include_dea
 - `fn run_worker(&Path, &str, u32, &Path) -> i32` — `worker.rs:32`
 - `fn ensure_daemon(&Path) -> io::Result<()>` — `client.rs:43`
 - `fn send_daemon_request(&Path, &DaemonRequest)` — `client.rs:168`. Tries the
-  `rp_broker` frame lane (named pipe / Unix socket) **first**, falling back to
-  loopback TCP on any miss.
+  `rp_broker` frame lane (named pipe / Unix socket) before falling back to
+  loopback TCP when the frame endpoint cannot be reached. Both transports share
+  a request deadline. An I/O error after a frame write starts is returned to
+  the caller, since the daemon may already have processed the request.
 - `fn run_attach(&str, &Path, &AtomicBool) -> i32` — `attach.rs:172`
 - `fn run_kill / run_list / run_logs` — `commands.rs:15`, `commands.rs:90`, `commands.rs:167`
 - `fn resolve_session_id(&Path, &str)` — `sessions.rs:20`
