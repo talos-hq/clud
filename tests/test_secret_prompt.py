@@ -320,7 +320,17 @@ def test_secret_fixture_authenticates_real_glab(tmp_path: Path) -> None:
             "https",
             "--insecure-storage",
         ]
-        result = process.run(argv, capture_output=True, text=True, timeout=40, env=env)
+        # The command sink has its own 120 s budget. The outer watchdog also
+        # covers clud startup and teardown. Keep glab out of the checkout so
+        # Git discovery cannot pick up a repository remote.
+        result = process.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=150,
+            env=env,
+            cwd=str(tmp_path),
+        )
         assert TOKEN not in result.stdout + result.stderr
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "stored"
