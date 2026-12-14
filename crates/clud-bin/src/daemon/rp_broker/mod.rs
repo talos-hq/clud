@@ -22,16 +22,12 @@
 //! failure logs one note and leaves the TCP wire authoritative.
 
 use std::io;
-use std::path::Path;
-
-use running_process::broker::adopt::BrokerSession;
-use running_process::broker::backend_sdk::read_daemon_identity_file;
-use running_process::broker::client::ConnectBackendRequest;
-use running_process::broker::doctor::default_broker_endpoint;
 
 use super::types::{DaemonRequest, DaemonResponse};
 use super::wire_prost::{WireFrame, CLUD_PROST_PAYLOAD_PROTOCOL};
 
+mod client;
+pub(super) use client::try_send_via_frame_lane;
 mod endpoint;
 #[cfg(test)]
 pub(in crate::daemon) use endpoint::endpoint_for_state_dir;
@@ -43,7 +39,6 @@ mod tests;
 mod wire_mode;
 
 pub(in crate::daemon) use endpoint::daemon_identity_path;
-use errors::log_adopt_miss;
 pub(super) use frame_lane::spawn_frame_lane;
 #[cfg(test)]
 pub(super) use frame_lane::{
@@ -96,59 +91,4 @@ pub(super) fn decode_frame_lane_response(payload: &[u8]) -> io::Result<DaemonRes
         payload: payload.to_vec(),
     })
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
-/// One request/response round trip over the running-process frame lane
-/// (`WireMode::ProstV1`).
-///
-/// Client-side fast path for `send_daemon_request`: selects the wire mode
-/// ([`WireMode::select`]), reads the daemon identity sidecar, and adopts
-/// the broker session through [`BrokerSession::adopt`] (#436 /
-/// consumer-adoption-clud.md step 6). Adoption performs the Hello
-/// handshake (`service_name = "clud"`, protocol min/max = 1,
-/// `client_lib_name = "running-process"`, `wanted_version` = clud daemon
-/// version) when a real broker is reached, and Hello-skips straight to
-/// the sidecar's backend endpoint otherwise (`cached_backend_endpoint`
-/// is set and `wanted_version == self_version` by construction). It then
-/// exchanges one [`CLUD_PAYLOAD_PROTOCOL`] frame.
-///
-/// Returns `None` on ANY miss — `WireMode::JsonLegacy` (disable hatch),
-/// missing sidecar, broker refusal, connect/encode/decode failure — so
-/// the caller falls back to the legacy TCP wire, which stays the
-/// authoritative path. Broker refusals are classified through
-/// [`RefusalKind`] before degrading so the cause is logged, not
-/// swallowed silently.
-pub(super) fn try_send_via_frame_lane(
-    state_dir: &Path,
-    request: &DaemonRequest,
-) -> Option<DaemonResponse> {
-    if WireMode::select() == WireMode::JsonLegacy {
-        return None;
-    }
-    let identity = read_daemon_identity_file(&daemon_identity_path(state_dir))?;
-    let version = env!("CARGO_PKG_VERSION");
-    // A broker endpoint is required by the request shape but only ever
-    // dialed when the Hello-skip connect misses; an underivable default
-    // is fine to substitute with a never-listening name.
-    let broker_endpoint =
-        default_broker_endpoint().unwrap_or_else(|_| String::from("clud-rp-no-broker"));
-    let mut connect = ConnectBackendRequest::new(
-        &broker_endpoint,
-        RUNNING_PROCESS_SERVICE_NAME,
-        version,
-        version,
-    );
-    connect.client_lib_name = "running-process";
-    connect.cached_backend_endpoint = Some(&identity.ipc_endpoint.path);
-
-    let mut session = match BrokerSession::adopt(connect) {
-        Ok(session) => session,
-        Err(err) => {
-            log_adopt_miss(&err);
-            return None;
-        }
-    };
-    let payload = encode_frame_lane_request(request, format!("cli-{}", std::process::id())).ok()?;
-    let reply = session.request(CLUD_PAYLOAD_PROTOCOL, payload).ok()?;
-    decode_frame_lane_response(&reply.payload).ok()
 }

@@ -54,6 +54,7 @@ sha2 = "0.10"
 kernal-api = { workspace = true, features = [
     "hash-sha256",
     "fs-watch",
+    "ipc-async",
     "fs",
     "secure-random",
     "command-arguments",

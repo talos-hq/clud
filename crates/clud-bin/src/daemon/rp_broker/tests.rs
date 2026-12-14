@@ -10,6 +10,7 @@ use running_process::broker::backend_sdk::{
 };
 use running_process::broker::protocol::{encode_framed, Frame};
 use std::net::TcpStream;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -306,7 +307,7 @@ fn tier1_client_round_trips_via_frame_lane_and_falls_back_to_tcp() {
         wait_for_identity_sidecar(&state_dir);
 
         // Direct frame-lane round trip.
-        let response = try_send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds)
+        let response = send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds)
             .expect("frame lane must answer while the sidecar is live");
         assert!(matches!(response, DaemonResponse::LiveCwds { .. }));
 
@@ -321,7 +322,7 @@ fn tier1_client_round_trips_via_frame_lane_and_falls_back_to_tcp() {
         // Disable hatch bypasses the lane entirely...
         let _env = EnvGuard::set(RUNNING_PROCESS_DISABLE_ENV, "1");
         assert!(
-            try_send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds).is_none(),
+            send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds).is_none(),
             "disable hatch must bypass the frame lane"
         );
         // ...while the legacy TCP wire keeps working underneath.
@@ -335,7 +336,7 @@ fn tier1_client_round_trips_via_frame_lane_and_falls_back_to_tcp() {
     // A missing sidecar degrades to None (caller falls back to TCP).
     std::fs::remove_file(daemon_identity_path(&state_dir)).unwrap();
     assert!(
-        try_send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds).is_none(),
+        send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds).is_none(),
         "missing sidecar must miss the frame lane"
     );
     let response = super::super::client::send_daemon_request(
@@ -381,10 +382,10 @@ fn tier1_fake_backend_seam_overrides_cached_endpoint() {
             (RUNNING_PROCESS_DISABLE_ENV, None),
             ("RUNNING_PROCESS_FAKE_BACKEND", Some(real_endpoint_path)),
         ]);
-        let response = try_send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds)
+        let response = send_via_frame_lane(&state_dir, &DaemonRequest::ListLiveCwds)
             .expect("seam must route around the poisoned cached endpoint");
         assert!(matches!(response, DaemonResponse::LiveCwds { .. }));
-        let response = try_send_via_frame_lane(
+        let response = send_via_frame_lane(
             &state_dir,
             &DaemonRequest::Shutdown {
                 client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -715,4 +716,13 @@ fn two_builds_register_separate_v2_definitions_on_their_images() {
     assert!(!paths[0].0.exists());
     assert!(paths[1].0.exists());
     assert!(stranger.exists());
+}
+
+fn send_via_frame_lane(state_dir: &Path, request: &DaemonRequest) -> Option<DaemonResponse> {
+    try_send_via_frame_lane(
+        state_dir,
+        request,
+        crate::sync::Deadline::after(Duration::from_secs(5)),
+    )
+    .expect("frame transport")
 }

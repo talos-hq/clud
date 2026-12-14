@@ -474,24 +474,18 @@ pub(super) fn send_daemon_request(
     state_dir: &Path,
     request: &DaemonRequest,
 ) -> io::Result<DaemonResponse> {
-    // #2000: `Create` is not idempotent and its admission can take tens of
-    // seconds, so it never takes the frame lane. That lane has no deadline,
-    // and a miss after the frame was sent would re-send `Create` over TCP and
-    // could spawn a second worker. Over TCP it is bounded by the daemon's own
-    // admission budget, so a stall surfaces as an error the launcher reports.
+    // Keep non-idempotent Create on TCP with the daemon's admission budget.
     if matches!(request, DaemonRequest::Create { .. }) {
         return send_admission_over_tcp(state_dir, request, super::server::create_session_budget());
     }
-    // Fast path: running-process broker v1 frame lane (Hello-skip via
-    // the daemon identity sidecar). Any miss — `RUNNING_PROCESS_DISABLE=1`,
-    // no sidecar, connect/wire failure — falls through to the legacy TCP
-    // wire below, which remains the authoritative path.
-    if let Some(response) = super::rp_broker::try_send_via_frame_lane(state_dir, request) {
+    // Allow the GC worker its reply window plus time for the local exchange.
+    let deadline =
+        Deadline::after(super::gc_service::WORKER_REPLY_TIMEOUT + Duration::from_secs(5));
+    if let Some(response) = super::rp_broker::try_send_via_frame_lane(state_dir, request, deadline)?
+    {
         return Ok(response);
     }
-    // Allow the GC worker its reply window plus time for the local exchange.
-    let budget = super::gc_service::WORKER_REPLY_TIMEOUT + Duration::from_secs(5);
-    send_daemon_request_over_tcp(state_dir, request, budget, None)
+    send_daemon_request_over_tcp(state_dir, request, deadline.remaining(), None)
 }
 
 /// One TCP round trip bounded by `budget`, with a timeout reported as the
