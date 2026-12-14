@@ -122,6 +122,10 @@ impl<T> Mutex<T> {
         Self(parking_lot::Mutex::new(value))
     }
 
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+
     #[track_caller]
     pub fn lock_for(
         &self,
