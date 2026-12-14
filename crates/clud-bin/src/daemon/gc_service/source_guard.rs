@@ -59,6 +59,10 @@ fn source_use_reason(
 }
 
 fn container_sources(cwd: &Path) -> Option<Vec<PathBuf>> {
+    #[cfg(test)]
+    if test_has_no_container_mounts(cwd) {
+        return Some(Vec::new());
+    }
     let path = std::env::var_os("PATH")?;
     let executable = std::env::current_exe().ok()?;
     let Some(docker) = crate::shim_registry::first_on_path("docker", &path, &executable, &[])
@@ -109,6 +113,46 @@ fn parse_mount_sources(output: &str) -> Option<Vec<PathBuf>> {
         }
     }
     Some(sources)
+}
+
+// Reclaim tests run on worker threads and use unique temporary source trees.
+// A path-scoped fixture supplies the Docker result across those threads
+// without changing PATH or hiding unavailable references for other tests.
+#[cfg(test)]
+static TEST_TREES_WITHOUT_MOUNTS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) struct NoContainerMounts(PathBuf);
+
+#[cfg(test)]
+impl NoContainerMounts {
+    pub(super) fn under(root: &Path) -> Self {
+        let root = root.canonicalize().expect("temporary source tree");
+        TEST_TREES_WITHOUT_MOUNTS.lock().unwrap().push(root.clone());
+        Self(root)
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoContainerMounts {
+    fn drop(&mut self) {
+        TEST_TREES_WITHOUT_MOUNTS
+            .lock()
+            .unwrap()
+            .retain(|root| root != &self.0);
+    }
+}
+
+#[cfg(test)]
+fn test_has_no_container_mounts(path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|path| {
+        TEST_TREES_WITHOUT_MOUNTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|root| path.starts_with(root))
+    })
 }
 
 #[cfg(test)]

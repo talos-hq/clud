@@ -1,4 +1,5 @@
 use super::extern_repo::PurgeClass;
+use super::source_guard::NoContainerMounts;
 use super::*;
 use std::ffi::OsString;
 use std::fs;
@@ -911,6 +912,7 @@ fn trash_reaper_keeps_row_when_delete_fails() {
 fn periodic_tick_removes_stale_extern_repo_entry() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(dir.path());
     let db_path = dir.path().join("extern-purge.redb");
     let repo = dir.path().join("extern");
     fs::create_dir_all(&repo).unwrap();
