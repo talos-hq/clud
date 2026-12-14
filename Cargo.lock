@@ -850,6 +850,7 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "similar",
+ "socket2",
  "strum",
  "sysinfo 0.37.2",
  "tar",

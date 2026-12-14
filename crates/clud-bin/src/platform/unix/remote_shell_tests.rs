@@ -160,8 +160,8 @@ impl Session {
             Arc::new(NativePtyProcess::new(argv, None, Some(env), 24, 120, None).unwrap());
         process.start_impl().unwrap();
         let pid = || process.pid().ok().flatten();
-        let leader = listener.accept(&pid, WAIT).expect("leader connects");
-        leader.set_read_timeout(Some(WAIT)).unwrap();
+        let mut leader = listener.accept(&pid, WAIT).expect("leader connects");
+        leader.set_read_timeout(WAIT);
         Self {
             process,
             leader,
