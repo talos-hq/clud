@@ -22,6 +22,7 @@ from ._daemon_helpers import (
     process_identity_is_alive,
     session_metadata,
     wait_for_exit,
+    wait_for_file,
 )
 
 pytestmark = pytest.mark.integration
@@ -495,6 +496,8 @@ def test_foreground_client_lease_blocks_configured_production_idle_timeout(
 ) -> None:
     state_dir = tmp_path / "daemon-state"
     env = _production_idle_env(mock_env, state_dir, tmp_path / "home", 2)
+    started = tmp_path / "foreground-started"
+    release = tmp_path / "release-foreground"
     client = process.Popen(
         [
             str(clud_binary),
@@ -505,30 +508,37 @@ def test_foreground_client_lease_blocks_configured_production_idle_timeout(
             "-p",
             "foreground-lease-keeps-daemon-alive",
             "--",
-            "--mock-sleep-ms",
-            "10000",
+            "--mock-started-file",
+            str(started),
+            "--mock-wait-for-file",
+            str(release),
         ],
         stdout=process.PIPE,
         stderr=process.PIPE,
         text=True,
         env=env,
     )
-    # #1637: wait for the lease itself, not merely for daemon.json. The client
-    # used to skip the lease on this (centralized) path, so the daemon it
-    # started retired during slow Windows startup and `Create` spawned a
-    # second one; the test then watched the first, dead, PID.
-    _wait_for_events(state_dir, {"client_lease_acquired"}, timeout=8)
-    info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
+    try:
+        # #1637: wait for the lease itself, not merely for daemon.json. The client
+        # used to skip the lease on this (centralized) path, so the daemon it
+        # started retired during slow Windows startup and `Create` spawned a
+        # second one; the test then watched the first, dead, PID.
+        _wait_for_events(state_dir, {"client_lease_acquired"}, timeout=8)
+        wait_for_file(started, timeout=30)
+        info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
 
-    # No repeated daemon RPC is sent here. The client lease alone must outlive
-    # the two-second idle setting while the foreground process is active.
-    time.sleep(3)
-    assert process_identity_is_alive(int(info["pid"]), int(info["pid_start"])), (
-        _daemon_diagnostics(state_dir)
-        + f"\nforeground client exit: {client.poll()}"
-        + f"\nforeground stdout: {client.stdout.read() if client.stdout else '<not captured>'}"
-        + f"\nforeground stderr: {client.stderr.read() if client.stderr else '<not captured>'}"
-    )
+        # The backend stays active until the test releases it. Observe more than
+        # one idle interval with no daemon RPC during that interval.
+        time.sleep(3)
+        assert client.poll() is None, "foreground client exited before release"
+        assert process_identity_is_alive(int(info["pid"]), int(info["pid_start"])), (
+            _daemon_diagnostics(state_dir)
+            + f"\nforeground client exit: {client.poll()}"
+            + f"\nforeground stdout: {client.stdout.read() if client.stdout else '<not captured>'}"
+            + f"\nforeground stderr: {client.stderr.read() if client.stderr else '<not captured>'}"
+        )
+    finally:
+        release.write_text("release", encoding="utf-8")
     assert wait_for_exit(client, timeout=15) == 0, (
         f"foreground stdout: {client.stdout.read() if client.stdout else '<not captured>'}\n"
         f"foreground stderr: {client.stderr.read() if client.stderr else '<not captured>'}"
