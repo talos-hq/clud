@@ -709,7 +709,11 @@ fn cpu_hud_is_keyed_timed_and_independent_of_other_toasts() {
     assert!(has(&combined, "p=2"));
 
     hub.dismiss_visible_except(now + Duration::from_secs(4), CPU_TOAST_KEY);
-    assert!(hub.snapshot(now + Duration::from_secs(4)).visible.is_some());
+    assert!(hub
+        .snapshot(now + Duration::from_secs(4))
+        .unwrap()
+        .visible
+        .is_some());
     hub.publish(ToastEvent::Close {
         key: CPU_TOAST_KEY.into(),
     });
