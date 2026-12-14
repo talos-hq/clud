@@ -877,9 +877,8 @@ impl<C: CredentialSource> UpstreamClient<C> {
         let Some(session) = &self.redaction else {
             return Ok(std::borrow::Cow::Borrowed(body));
         };
-        let mut session = session
-            .lock()
-            .map_err(|_| UpstreamError::Transport("secret redaction unavailable"))?;
+        let mut session = crate::secret_redaction::stream::lock_session(session)
+            .map_err(|_| UpstreamError::Timeout)?;
         session.add_known(
             target
                 .authorization
@@ -1918,7 +1917,7 @@ mod tests {
     #[test]
     fn redaction_at_the_send_boundary_covers_credentials_and_retries() {
         let server = FakeUpstream::start(vec![status_response(503), sse_response("data: ok\n\n")]);
-        let shared = Arc::new(Mutex::new(
+        let shared = Arc::new(crate::sync::Mutex::new(
             crate::secret_redaction::reversible::Session::new(Vec::new()).unwrap(),
         ));
         let client =
@@ -1930,8 +1929,7 @@ mod tests {
                 &mut |_| Ok(()),
             )
             .unwrap();
-        let token = shared
-            .lock()
+        let token = crate::secret_redaction::stream::lock_session(&shared)
             .unwrap()
             .redact_text("sk-test-key")
             .into_owned();
@@ -1949,7 +1947,7 @@ mod tests {
     fn compaction_redacts_the_final_translated_history_body() {
         let reply = r#"{"output":[{"type":"compaction","encrypted_content":"summary"}]}"#;
         let server = FakeUpstream::start(vec![body_response(200, reply, &[])]);
-        let shared = Arc::new(Mutex::new(
+        let shared = Arc::new(crate::sync::Mutex::new(
             crate::secret_redaction::reversible::Session::new(Vec::new()).unwrap(),
         ));
         let client = client(&server.base_url, fast_config()).with_redaction(Some(shared));

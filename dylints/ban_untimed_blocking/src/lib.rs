@@ -391,6 +391,10 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
     };
     source.starts_with("gh_broker/")
         || source == "serve_transport.rs"
+        || source == "codex_bridge.rs"
+        || source == "codex_history.rs"
+        || source == "secret_redaction/status.rs"
+        || source == "secret_redaction/stream.rs"
         || source == "codex_bridge/socket.rs"
         || source == "codex_bridge/codex_chat.rs"
         || source == "gh_broker.rs"
