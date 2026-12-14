@@ -1,6 +1,9 @@
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use crate::sync::{self, Deadline, Mutex, MutexGuard, WaitError};
 
 use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use crossterm::execute;
@@ -311,7 +314,6 @@ pub struct KeyboardEnhancementGuard {
 #[derive(Debug, Default)]
 pub struct KeyboardEnhancementTracker {
     state: Mutex<KeyboardEnhancementTrackerState>,
-    modes: Mutex<child_modes::ChildModes>,
 }
 
 #[derive(Debug, Default)]
@@ -319,6 +321,7 @@ struct KeyboardEnhancementTrackerState {
     /// Incomplete CSI sequence retained across PTY read boundaries.
     pending: Vec<u8>,
     unbalanced_pushes: usize,
+    modes: child_modes::ChildModes,
 }
 
 impl KeyboardEnhancementTracker {
@@ -326,32 +329,40 @@ impl KeyboardEnhancementTracker {
     /// operations (`CSI > ... u` and `CSI < ... u`) count; ordinary CSI-u key
     /// events such as Ctrl+C are deliberately ignored.
     pub fn observe(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().expect("keyboard tracker lock");
+        let Ok(mut state) = self.lock_state(Duration::from_millis(20)) else {
+            return;
+        };
         for &byte in bytes {
             observe_keyboard_enhancement_byte(&mut state, byte);
         }
-        drop(state);
-        self.modes.lock().expect("child modes lock").observe(bytes);
+        state.modes.observe(bytes);
     }
 
+    #[track_caller]
+    fn lock_state(
+        &self,
+        budget: Duration,
+    ) -> Result<MutexGuard<'_, KeyboardEnhancementTrackerState>, WaitError> {
+        self.state
+            .lock_for(Deadline::after(budget), Duration::from_millis(100))
+    }
+
+    #[cfg(test)]
     fn take_unbalanced_pushes(&self) -> usize {
-        let mut state = self.state.lock().expect("keyboard tracker lock");
+        let mut state = self.lock_state(Duration::from_millis(250)).unwrap();
         std::mem::take(&mut state.unbalanced_pushes)
-    }
-
-    /// The bytes that turn off the modes the child left on; see
-    /// [`child_modes`].
-    fn take_mode_reset(&self) -> Vec<u8> {
-        self.modes.lock().expect("child modes lock").take_reset()
     }
 
     /// Everything needed to undo what the observed output left on the terminal,
     /// for a mirror that has no [`RawTerminalGuard`] of its own.
     pub(crate) fn take_child_reset(&self) -> Vec<u8> {
-        let mut reset = self.take_mode_reset();
-        reset.extend(keyboard_enhancement_pop_bytes(
-            self.take_unbalanced_pushes(),
-        ));
+        let Ok(mut state) = self.lock_state(Duration::from_millis(250)) else {
+            return Vec::new();
+        };
+        let mut reset = state.modes.take_reset();
+        let pushes = std::mem::take(&mut state.unbalanced_pushes);
+        drop(state);
+        reset.extend(keyboard_enhancement_pop_bytes(pushes));
         reset
     }
 }
@@ -520,11 +531,7 @@ impl KeyboardEnhancementGuard {
     }
 
     fn restore_child_state_to(&self, out: &mut dyn Write) {
-        let _ = out.write_all(&self.child.take_mode_reset());
-        let count = self.child.take_unbalanced_pushes();
-        if count != 0 {
-            let _ = out.write_all(&keyboard_enhancement_pop_bytes(count));
-        }
+        let _ = out.write_all(&self.child.take_child_reset());
     }
 
     /// Undo the child's state, then pop clud's own frame, in LIFO order.
@@ -1086,12 +1093,13 @@ enum PumpEvent {
 }
 
 /// Forward every message from `rx` into the pump's event channel, wrapped by
-/// `wrap`. The thread blocks in `recv` — it costs no idle wakeups — and exits
-/// once either side disconnects.
+/// `wrap`. Idle receives periodically check that the pump still owns its
+/// input sources, even when the original producer remains connected.
 fn spawn_pump_forwarder<T, F>(
     name: &str,
     rx: std::sync::mpsc::Receiver<T>,
     tx: std::sync::mpsc::Sender<PumpEvent>,
+    input_lifetime: Weak<()>,
     wrap: F,
 ) where
     T: Send + 'static,
@@ -1100,9 +1108,15 @@ fn spawn_pump_forwarder<T, F>(
     let spawned = std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            while let Ok(message) = rx.recv() {
-                if tx.send(wrap(message)).is_err() {
-                    break;
+            while input_lifetime.strong_count() != 0 {
+                match sync::recv(&rx, Deadline::after(Duration::from_millis(250))) {
+                    Ok(message) => {
+                        if tx.send(wrap(message)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
@@ -1402,7 +1416,7 @@ where
     let interactive_real_stdin = stdin_source_is_real_stdin::<R>() && terminals_are_interactive();
     let normalize_console_stdin =
         should_normalize_interactive_console_stdin(interactive_real_stdin);
-    start_pump_input_sources(
+    let _input_lifetime = start_pump_input_sources(
         stdin_source,
         resize_rx,
         extra_rx,
@@ -1518,7 +1532,8 @@ fn start_pump_input_sources<R>(
     interactive_real_stdin: bool,
     normalize_console_stdin: bool,
     verbose: bool,
-) where
+) -> Arc<()>
+where
     R: std::io::Read + Send + 'static,
 {
     // Issue #188: when an `extra_rx` is wired and we're on Windows with
@@ -1550,12 +1565,14 @@ fn start_pump_input_sources<R>(
         // reads the byte-stream source.
         drop(stdin_source);
     }
+    let input_lifetime = Arc::new(());
     // #691: resize and `extra_rx` join the same event channel, so the main
     // loop wakes on whichever arrives first instead of polling each.
     spawn_pump_forwarder(
         "clud-pty-resize",
         resize_rx,
         event_tx.clone(),
+        Arc::downgrade(&input_lifetime),
         |(rows, cols)| PumpEvent::Resize(rows, cols),
     );
     if let Some(extra_rx) = extra_rx {
@@ -1563,9 +1580,11 @@ fn start_pump_input_sources<R>(
             "clud-pty-extra-input",
             extra_rx,
             event_tx.clone(),
+            Arc::downgrade(&input_lifetime),
             PumpEvent::Extra,
         );
     }
+    input_lifetime
 }
 
 /// Detached reader: pumps `stdin_source` → channel until EOF or error.

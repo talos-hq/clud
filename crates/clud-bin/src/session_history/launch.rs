@@ -10,7 +10,9 @@
 //! through Codex.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 
 use super::hook::RecoveryFile;
 use super::import;
@@ -29,10 +31,21 @@ static PENDING_RECOVERY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Take the pending recovery file, if this launch prepared one.
 pub fn take_pending_recovery() -> Option<PathBuf> {
-    PENDING_RECOVERY
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
+    match lock_pending_recovery() {
+        Ok(mut slot) => slot.take(),
+        Err(error) => {
+            eprintln!("[clud] note: cannot obtain the pending session recovery: {error}");
+            None
+        }
+    }
+}
+
+#[track_caller]
+fn lock_pending_recovery() -> Result<MutexGuard<'static, Option<PathBuf>>, WaitError> {
+    PENDING_RECOVERY.lock_for(
+        Deadline::after(Duration::from_millis(250)),
+        Duration::from_millis(100),
+    )
 }
 
 pub struct Environment {
@@ -288,9 +301,8 @@ pub fn prepare(
             let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
             crate::fs_private::write_private_atomic(&path, &bytes)
                 .map_err(|e| format!("could not write the recovery file: {e}"))?;
-            if let Ok(mut slot) = PENDING_RECOVERY.lock() {
-                *slot = Some(path);
-            }
+            *lock_pending_recovery()
+                .map_err(|error| format!("could not publish recovery file: {error}"))? = Some(path);
             args.passthrough.push("--session-id".to_string());
             args.passthrough.push(new_id);
             format!(
