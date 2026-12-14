@@ -1,16 +1,16 @@
 //! Live checkout presence and exclusive mutation claims (#1342).
 //!
-//! A presence belongs to a daemon connection. Removing that connection drops
-//! its claim in the same mutex operation, including after an abrupt exit.
+//! A presence belongs to a daemon connection. Dropping the connection
+//! invalidates its claim without waiting for the registry lock.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,9 +19,13 @@ use serde::{Deserialize, Serialize};
 use super::io_helpers::read_json_file;
 use super::paths::daemon_info_path;
 use super::types::DaemonInfo;
+use crate::sync::{self, Deadline, DeadlineTcpStream, Mutex, MutexGuard, WaitError};
 
 const CHECKOUT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const PRESENCE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const PRESENCE_SHUTDOWN_BUDGET: Duration = Duration::from_millis(750);
+const CLAIM_LOCK_BUDGET: Duration = Duration::from_millis(250);
+pub(super) const CLAIM_REGISTRY_BUSY: &str = "checkout registry timed out";
 
 fn claim_intent_path(state_dir: &Path, session_id: &str) -> PathBuf {
     let encoded = session_id
@@ -64,6 +68,7 @@ pub(super) enum ClaimRefusal {
     UnknownSession,
     StartupGrace,
     HeldBy(CheckoutOccupant),
+    Wait(WaitError),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +131,7 @@ struct ClaimState {
 struct Presence {
     checkout: CheckoutKey,
     occupant: CheckoutOccupant,
+    connection: Weak<()>,
 }
 
 impl CheckoutClaimRegistry {
@@ -136,13 +142,25 @@ impl CheckoutClaimRegistry {
         }
     }
 
-    pub(super) fn register(
+    // Connection handlers drop their token on every exit path. Prune expired
+    // entries before inspecting or modifying ownership.
+    fn lock_live(&self) -> Result<MutexGuard<'_, ClaimState>, WaitError> {
+        let mut state = self
+            .inner
+            .lock_for(Deadline::after(CLAIM_LOCK_BUDGET), CLAIM_LOCK_BUDGET)?;
+        state
+            .connections
+            .retain(|_, presence| presence.connection.strong_count() != 0);
+        Ok(state)
+    }
+
+    fn register(
         &self,
         connection_id: u64,
         checkout: CheckoutKey,
         mut occupant: CheckoutOccupant,
-    ) -> Vec<CheckoutOccupant> {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+    ) -> Result<(Vec<CheckoutOccupant>, Arc<()>), WaitError> {
+        let mut state = self.lock_live()?;
         occupant.claimed = state.connections.values().any(|presence| {
             presence.occupant.session_id == occupant.session_id
                 && presence.checkout == checkout
@@ -152,25 +170,36 @@ impl CheckoutClaimRegistry {
         state
             .connections
             .retain(|_, presence| presence.occupant.session_id != occupant.session_id);
-        state
-            .connections
-            .insert(connection_id, Presence { checkout, occupant });
-        others
+        let connection = Arc::new(());
+        state.connections.insert(
+            connection_id,
+            Presence {
+                checkout,
+                occupant,
+                connection: Arc::downgrade(&connection),
+            },
+        );
+        Ok((others, connection))
     }
 
-    pub(super) fn respond(&self, connection_id: u64, request: CheckoutRequest) -> CheckoutReply {
-        match request {
-            CheckoutRequest::Present { checkout, occupant } => CheckoutReply::Present {
-                others: self.register(connection_id, checkout, occupant),
-            },
+    pub(super) fn respond(
+        &self,
+        connection_id: u64,
+        request: CheckoutRequest,
+    ) -> Result<(CheckoutReply, Option<Arc<()>>), WaitError> {
+        let reply = match request {
+            CheckoutRequest::Present { checkout, occupant } => {
+                let (others, connection) = self.register(connection_id, checkout, occupant)?;
+                return Ok((CheckoutReply::Present { others }, Some(connection)));
+            }
             CheckoutRequest::Who {
                 checkout,
                 exclude_session,
             } => CheckoutReply::Who {
-                occupants: self.who(&checkout, exclude_session.as_deref()),
+                occupants: self.who(&checkout, exclude_session.as_deref())?,
             },
             CheckoutRequest::WhoAll => CheckoutReply::WhoAll {
-                occupants: self.all(),
+                occupants: self.all()?,
             },
             CheckoutRequest::Claim {
                 checkout,
@@ -190,28 +219,26 @@ impl CheckoutClaimRegistry {
                     reason: "checkout is already claimed".to_string(),
                     holder: Some(holder),
                 },
+                Err(ClaimRefusal::Wait(error)) => return Err(error),
             },
             CheckoutRequest::Release {
                 checkout,
                 session_id,
                 force,
             } => CheckoutReply::Released {
-                released: if force {
-                    self.force_release(&session_id, &checkout)
-                } else {
-                    self.release(&session_id, &checkout)
-                },
+                released: self.release(&session_id, &checkout, force)?,
             },
-        }
+        };
+        Ok((reply, None))
     }
 
-    pub(super) fn claim(
+    fn claim(
         &self,
         session_id: &str,
         checkout: &CheckoutKey,
         restoring: bool,
     ) -> Result<(), ClaimRefusal> {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+        let mut state = self.lock_live().map_err(ClaimRefusal::Wait)?;
         let owner_id = state
             .connections
             .iter()
@@ -236,59 +263,47 @@ impl CheckoutClaimRegistry {
         Ok(())
     }
 
-    pub(super) fn release(&self, session_id: &str, checkout: &CheckoutKey) -> bool {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
-        let Some(owner) = state.connections.values_mut().find(|presence| {
-            presence.occupant.session_id == session_id && presence.checkout == *checkout
-        }) else {
-            return false;
-        };
-        owner.occupant.claimed = false;
-        true
-    }
-
-    pub(super) fn disconnect(&self, connection_id: u64) {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
-        state.connections.remove(&connection_id);
-    }
-
-    fn force_release(&self, session_id: &str, checkout: &CheckoutKey) -> bool {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+    fn release(
+        &self,
+        session_id: &str,
+        checkout: &CheckoutKey,
+        force: bool,
+    ) -> Result<bool, WaitError> {
+        let mut state = self.lock_live()?;
         let mut released = false;
         for presence in state.connections.values_mut() {
             if presence.checkout == *checkout
-                && presence.occupant.session_id == session_id
-                && presence.occupant.claimed
+                && (force || presence.occupant.session_id == session_id)
             {
+                released |= !force || presence.occupant.claimed;
                 presence.occupant.claimed = false;
-                released = true;
             }
         }
-        released
+        Ok(released)
     }
 
     pub(super) fn who(
         &self,
         checkout: &CheckoutKey,
         exclude_session: Option<&str>,
-    ) -> Vec<CheckoutOccupant> {
-        let state = self.inner.lock().expect("checkout claims poisoned");
-        occupants_in(&state, checkout, exclude_session)
+    ) -> Result<Vec<CheckoutOccupant>, WaitError> {
+        let state = self.lock_live()?;
+        Ok(occupants_in(&state, checkout, exclude_session))
     }
 
-    fn all(&self) -> Vec<(CheckoutKey, CheckoutOccupant)> {
-        let state = self.inner.lock().expect("checkout claims poisoned");
-        let mut occupants = state
+    fn all(&self) -> Result<Vec<(CheckoutKey, CheckoutOccupant)>, WaitError> {
+        let state = self.lock_live()?;
+        let mut occupants: Vec<_> = state
             .connections
             .values()
             .map(|presence| (presence.checkout.clone(), presence.occupant.clone()))
-            .collect::<Vec<_>>();
+            .collect();
         occupants.sort_by(|a, b| {
             a.0.worktree
                 .cmp(&b.0.worktree)
-                .then(a.1.session_id.cmp(&b.1.session_id))
+                .then_with(|| a.1.session_id.cmp(&b.1.session_id))
         });
-        occupants
+        Ok(occupants)
     }
 }
 
@@ -316,8 +331,12 @@ impl Drop for ForegroundCheckoutPresence {
         // The session has exited and restored the terminal by now, so the
         // presence thread's notice is printed here rather than over the
         // harness's live screen (#2163).
-        if let Some(Ok(Some(notice))) = self.thread.take().map(JoinHandle::join) {
-            eprintln!("{notice}");
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            if let Ok(Some(notice)) = sync::join(thread, Deadline::after(PRESENCE_SHUTDOWN_BUDGET))
+            {
+                eprintln!("{notice}");
+            }
         }
         let _ = fs::remove_file(&self.claim_intent_path);
     }
@@ -403,8 +422,20 @@ pub fn start_foreground_presence(
         .name("clud-checkout-presence".to_string())
         .spawn(move || {
             let end = maintain_presence(stream, &state_dir, &checkout, &occupant, &thread_stop);
+            if thread_stop.load(Ordering::SeqCst) {
+                return None;
+            }
             presence_end_notice(end, &interrupted)
-        })?;
+        });
+    let thread = match thread {
+        Ok(thread) => thread,
+        Err(error) => {
+            if claim {
+                let _ = fs::remove_file(&claim_intent_path);
+            }
+            return Err(error);
+        }
+    };
     Ok(Some(ForegroundCheckoutPresence {
         stop,
         thread: Some(thread),
@@ -618,14 +649,14 @@ fn presence_end_notice(end: PresenceEnd, interrupted: &AtomicBool) -> Option<Str
 }
 
 fn maintain_presence(
-    mut stream: TcpStream,
+    mut stream: DeadlineTcpStream,
     state_dir: &Path,
     checkout: &CheckoutKey,
     occupant: &CheckoutOccupant,
     stop: &AtomicBool,
 ) -> PresenceEnd {
     while !stop.load(Ordering::SeqCst) {
-        let _ = stream.set_read_timeout(Some(PRESENCE_POLL_INTERVAL));
+        stream.set_read_deadline(Deadline::after(PRESENCE_POLL_INTERVAL));
         let mut byte = [0u8; 1];
         match stream.read(&mut byte) {
             Err(error)
@@ -640,8 +671,13 @@ fn maintain_presence(
         }
         let reconnected = reconnect_with_backoff(
             stop,
-            || reconnect_presence(state_dir, checkout, occupant),
-            thread::sleep,
+            || reconnect_presence(state_dir, checkout, occupant, stop),
+            |delay| {
+                let deadline = Deadline::after(delay);
+                while !stop.load(Ordering::SeqCst) && !deadline.remaining().is_zero() {
+                    thread::park_timeout(deadline.remaining());
+                }
+            },
             presence_jitter,
         );
         match reconnected {
@@ -658,7 +694,7 @@ fn maintain_presence(
 const PRESENCE_RECONNECT_CAP: Duration = Duration::from_secs(30);
 
 enum PresenceReconnect {
-    Connected(TcpStream),
+    Connected(DeadlineTcpStream),
     ClaimLost(io::Error),
 }
 
@@ -676,9 +712,16 @@ fn reconnect_presence(
     state_dir: &Path,
     checkout: &CheckoutKey,
     occupant: &CheckoutOccupant,
+    stop: &AtomicBool,
 ) -> io::Result<PresenceReconnect> {
     super::client::ensure_daemon(state_dir)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let (next, _) = connect_presence(state_dir, checkout, occupant)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if claim_intent_path(state_dir, &occupant.session_id).exists() {
         match claim_until_ready(state_dir, checkout, &occupant.session_id, true) {
             Ok(()) => {}
@@ -736,7 +779,7 @@ fn connect_presence(
     state_dir: &Path,
     checkout: &CheckoutKey,
     occupant: &CheckoutOccupant,
-) -> io::Result<(TcpStream, Vec<CheckoutOccupant>)> {
+) -> io::Result<(DeadlineTcpStream, Vec<CheckoutOccupant>)> {
     let (stream, reply) = checkout_rpc(
         state_dir,
         &CheckoutRequest::Present {
@@ -759,23 +802,28 @@ fn claim_until_ready(
     session_id: &str,
     restoring: bool,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Deadline::after(Duration::from_secs(5));
     loop {
-        let (_, reply) = checkout_rpc(
+        let (_, reply) = checkout_rpc_with_deadline(
             state_dir,
             &CheckoutRequest::Claim {
                 checkout: checkout.clone(),
                 session_id: session_id.to_string(),
                 restoring,
             },
+            Deadline::after(deadline.remaining().min(CHECKOUT_RPC_TIMEOUT)),
         )?;
         match reply {
             CheckoutReply::Claimed => return Ok(()),
             CheckoutReply::Refused {
                 reason,
                 holder: None,
-            } if reason.contains("grace period") && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(100));
+            } if reason.contains("grace period") => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+                }
+                thread::sleep(Duration::from_millis(100).min(remaining));
             }
             CheckoutReply::Refused { reason, holder } => {
                 let kind = if holder.is_some() {
@@ -810,18 +858,27 @@ fn claim_until_ready(
 fn checkout_rpc(
     state_dir: &Path,
     request: &CheckoutRequest,
-) -> io::Result<(TcpStream, CheckoutReply)> {
+) -> io::Result<(DeadlineTcpStream, CheckoutReply)> {
+    checkout_rpc_with_deadline(state_dir, request, Deadline::after(CHECKOUT_RPC_TIMEOUT))
+}
+
+fn checkout_rpc_with_deadline(
+    state_dir: &Path,
+    request: &CheckoutRequest,
+    deadline: Deadline,
+) -> io::Result<(DeadlineTcpStream, CheckoutReply)> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir))?;
     let address = SocketAddr::from(([127, 0, 0, 1], info.port));
-    let mut stream = TcpStream::connect_timeout(&address, CHECKOUT_RPC_TIMEOUT)?;
-    stream.set_read_timeout(Some(CHECKOUT_RPC_TIMEOUT))?;
-    stream.set_write_timeout(Some(CHECKOUT_RPC_TIMEOUT))?;
-    serde_json::to_writer(&mut stream, request).map_err(io::Error::other)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-    let mut line = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut line)?;
-    let reply = serde_json::from_str(&line).map_err(io::Error::other)?;
+    let (stream, reply) = super::client::tcp_rpc::json_line_exchange(&address, request, deadline)?;
+    if let CheckoutReply::Refused {
+        reason,
+        holder: None,
+    } = &reply
+    {
+        if reason == CLAIM_REGISTRY_BUSY {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, CLAIM_REGISTRY_BUSY));
+        }
+    }
     Ok((stream, reply))
 }
 
@@ -846,6 +903,7 @@ fn occupants_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
 
     fn checkout(path: &str) -> CheckoutKey {
         CheckoutKey {
@@ -869,8 +927,12 @@ mod tests {
     fn claim_is_exclusive_and_disconnect_releases_it() {
         let registry = CheckoutClaimRegistry::new(Duration::ZERO);
         let key = checkout("/repo");
-        registry.register(1, key.clone(), occupant("first"));
-        registry.register(2, key.clone(), occupant("second"));
+        let (_, _connection_1) = registry
+            .register(1, key.clone(), occupant("first"))
+            .unwrap();
+        let (_, _connection_2) = registry
+            .register(2, key.clone(), occupant("second"))
+            .unwrap();
         assert_eq!(registry.claim("first", &key, false), Ok(()));
         assert_eq!(
             registry.claim("second", &key, false),
@@ -879,7 +941,28 @@ mod tests {
                 ..occupant("first")
             }))
         );
-        registry.disconnect(1);
+        drop(_connection_1);
+        assert_eq!(registry.claim("second", &key, false), Ok(()));
+    }
+
+    #[test]
+    fn dropping_presence_during_contention_releases_its_claim() {
+        let registry = CheckoutClaimRegistry::new(Duration::ZERO);
+        let key = checkout("/repo");
+        let (_, first) = registry
+            .register(1, key.clone(), occupant("first"))
+            .unwrap();
+        let (_, _second) = registry
+            .register(2, key.clone(), occupant("second"))
+            .unwrap();
+        registry.claim("first", &key, false).unwrap();
+        let lock = registry.lock_live().unwrap();
+        drop(first);
+        assert_eq!(
+            registry.claim("second", &key, false),
+            Err(ClaimRefusal::Wait(WaitError::TimedOut))
+        );
+        drop(lock);
         assert_eq!(registry.claim("second", &key, false), Ok(()));
     }
 
@@ -888,8 +971,12 @@ mod tests {
         let registry = CheckoutClaimRegistry::new(Duration::ZERO);
         let left = checkout("/repo");
         let right = checkout("/repo-worktree");
-        registry.register(1, left.clone(), occupant("first"));
-        registry.register(2, right.clone(), occupant("second"));
+        let (_, _connection_1) = registry
+            .register(1, left.clone(), occupant("first"))
+            .unwrap();
+        let (_, _connection_2) = registry
+            .register(2, right.clone(), occupant("second"))
+            .unwrap();
         assert_eq!(registry.claim("first", &left, false), Ok(()));
         assert_eq!(registry.claim("second", &right, false), Ok(()));
     }
@@ -898,7 +985,9 @@ mod tests {
     fn restart_grace_delays_new_claims_but_allows_restoration() {
         let registry = CheckoutClaimRegistry::new(Duration::from_secs(30));
         let key = checkout("/repo");
-        registry.register(1, key.clone(), occupant("first"));
+        let (_, _connection_1) = registry
+            .register(1, key.clone(), occupant("first"))
+            .unwrap();
         assert_eq!(
             registry.claim("first", &key, false),
             Err(ClaimRefusal::StartupGrace)
@@ -910,18 +999,23 @@ mod tests {
     fn listing_contains_only_live_connections_and_release_clears_claim() {
         let registry = CheckoutClaimRegistry::new(Duration::ZERO);
         let key = checkout("/repo");
-        registry.register(1, key.clone(), occupant("first"));
-        registry.register(2, key.clone(), occupant("second"));
+        let (_, _connection_1) = registry
+            .register(1, key.clone(), occupant("first"))
+            .unwrap();
+        let (_, _connection_2) = registry
+            .register(2, key.clone(), occupant("second"))
+            .unwrap();
         registry.claim("first", &key, false).unwrap();
-        assert_eq!(registry.all().len(), 2);
-        assert!(registry.force_release("first", &key));
+        assert_eq!(registry.all().unwrap().len(), 2);
+        assert!(registry.release("first", &key, true).unwrap());
         assert!(registry
             .who(&key, None)
+            .unwrap()
             .iter()
             .all(|person| !person.claimed));
-        registry.disconnect(1);
-        assert_eq!(registry.all().len(), 1);
-        assert_eq!(registry.all()[0].1.session_id, "second");
+        drop(_connection_1);
+        assert_eq!(registry.all().unwrap().len(), 1);
+        assert_eq!(registry.all().unwrap()[0].1.session_id, "second");
     }
 
     fn newer_daemon_info(port: u16) -> DaemonInfo {
@@ -1060,7 +1154,12 @@ mod tests {
             &stop,
             || {
                 attempts += 1;
-                reconnect_presence(tmp.path(), &checkout("/repo"), &occupant("old"))
+                reconnect_presence(
+                    tmp.path(),
+                    &checkout("/repo"),
+                    &occupant("old"),
+                    &AtomicBool::new(false),
+                )
             },
             |_| panic!("a permanent refusal must not sleep and retry"),
             |delay| delay,
@@ -1078,6 +1177,8 @@ mod tests {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let old_daemon = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let client = TcpStream::connect(old_daemon.local_addr().unwrap()).unwrap();
+        let deadline = Deadline::after(CHECKOUT_RPC_TIMEOUT);
+        let client = DeadlineTcpStream::from_stream(client, deadline, deadline);
         let (old_connection, _) = old_daemon.accept().unwrap();
 
         let (ended_tx, ended_rx) = std::sync::mpsc::channel();

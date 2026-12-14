@@ -34,3 +34,24 @@ pub(super) fn exchange(
     }
     Ok(line)
 }
+
+pub(in crate::daemon) fn json_line_exchange<Request, Response>(
+    address: &SocketAddr,
+    request: &Request,
+    deadline: Deadline,
+) -> io::Result<(DeadlineTcpStream, Response)>
+where
+    Request: serde::Serialize,
+    Response: serde::de::DeserializeOwned,
+{
+    let mut stream = DeadlineTcpStream::connect(address, deadline)?;
+    serde_json::to_writer(&mut stream, request)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut line = String::new();
+    if BufReader::new(&mut stream).read_line(&mut line)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let reply = serde_json::from_str(&line)?;
+    Ok((stream, reply))
+}
