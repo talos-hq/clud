@@ -397,6 +397,9 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
         || source == "remote_connect/bridge.rs"
         || source == "codex_upstream.rs"
         || source == "backend_bootstrap.rs"
+        || source == "crash_report.rs"
+        || source == "launch_log.rs"
+        || source == "verbose_log.rs"
         || source == "ctrl_c_track.rs"
         || source == "computer_use/serve.rs"
         || source == "computer_use/lazy_mcp.rs"
@@ -413,6 +416,7 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
             source,
             "daemon/board.rs"
                 | "daemon/board_client.rs"
+                | "daemon/gc_service.rs"
                 | "daemon/client_leases.rs"
                 | "daemon/client.rs"
                 | "daemon/checkout_claims.rs"
