@@ -250,6 +250,14 @@ impl DeadlineTcpStream {
         }
     }
 
+    pub fn set_read_deadline(&mut self, deadline: Deadline) {
+        self.read = deadline;
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.stream.shutdown(how)
+    }
+
     pub fn set_write_deadline(&mut self, deadline: Deadline) {
         self.write = deadline;
     }
@@ -266,7 +274,7 @@ fn io_budget(deadline: Deadline) -> io::Result<Duration> {
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.set_read_timeout(Some(io_budget(self.read)?))?;
-        self.stream.read(buf)
+        self.stream.read(buf).map_err(normalize_socket_timeout)
     }
 }
 
@@ -274,12 +282,20 @@ impl Write for DeadlineTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.stream
             .set_write_timeout(Some(io_budget(self.write)?))?;
-        self.stream.write(buf)
+        self.stream.write(buf).map_err(normalize_socket_timeout)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
+}
+
+fn normalize_socket_timeout(error: io::Error) -> io::Error {
+    // Unix reports expiration of a blocking socket timeout as WouldBlock.
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return io::Error::new(io::ErrorKind::TimedOut, error);
+    }
+    error
 }
 
 #[cfg(test)]

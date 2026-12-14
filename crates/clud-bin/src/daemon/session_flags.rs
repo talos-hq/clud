@@ -88,12 +88,12 @@ impl SessionFlagRegistry {
 
 /// Answer one session-flag line on `stream`.
 pub(super) fn handle_session_flag_connection(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     flags: &SessionFlagRegistry,
     request: SessionFlagRequest,
 ) -> io::Result<()> {
     let reply = flags.respond(request);
-    serde_json::to_writer(&mut *stream, &reply).map_err(io::Error::other)?;
+    serde_json::to_writer(&mut *stream, &reply)?;
     stream.write_all(b"\n")?;
     stream.flush()
 }
