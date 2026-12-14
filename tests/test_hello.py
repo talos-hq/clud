@@ -239,11 +239,13 @@ def _run(
             env.update(env_overrides)
         # Existing launch tests opt into metered routes explicitly (#2529).
         env = consent_for(env, args)
+        # The assertions exercise CLI behavior. Leave room for copied-binary
+        # startup on a loaded runner while still bounding a hung launch.
         return process.run(
             [str(launch), *args],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
             input=input_data,
             env=env,
         )
