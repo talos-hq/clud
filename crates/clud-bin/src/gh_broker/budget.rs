@@ -10,13 +10,18 @@
 //! it is never answered with anything GitHub did not send.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex, WaitError};
 
 use super::upstream::Response;
 
 /// Percent of the limit kept for interactive reads when no setting names
 /// one (`git.gh_read_broker_reserve_pct`, `CLUD_GH_BROKER_RESERVE_PCT`).
 pub const DEFAULT_RESERVE_PCT: u64 = 10;
+
+// Window observation or lookup only touches the in-memory identity map.
+const WINDOW_BUDGET: Duration = Duration::from_secs(1);
 
 /// One identity's newest rate-limit headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,26 +69,36 @@ impl Budget {
     /// Record the window `response` reports for `identity`. A response from
     /// an older window never replaces a newer one, and within one window
     /// the lower `remaining` wins: concurrent responses arrive out of order.
-    pub fn observe(&self, identity: &str, response: &Response) {
+    pub fn observe(&self, identity: &str, response: &Response) -> Result<(), WaitError> {
         let Some(window) = Window::of(response) else {
-            return;
+            return Ok(());
         };
-        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
+        let mut windows = self
+            .windows
+            .lock_for(Deadline::after(WINDOW_BUDGET), WINDOW_BUDGET)?;
         let entry = windows.entry(identity.to_string()).or_insert(window);
         if window.reset_s > entry.reset_s
             || (window.reset_s == entry.reset_s && window.remaining < entry.remaining)
         {
             *entry = window;
         }
+        Ok(())
     }
 
     /// The window `identity` is deferred in, if it is below the floor.
-    pub fn deferred(&self, identity: &str, reserve_pct: u64, now_ms: u64) -> Option<Window> {
-        let windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
-        windows
+    pub fn deferred(
+        &self,
+        identity: &str,
+        reserve_pct: u64,
+        now_ms: u64,
+    ) -> Result<Option<Window>, WaitError> {
+        let windows = self
+            .windows
+            .lock_for(Deadline::after(WINDOW_BUDGET), WINDOW_BUDGET)?;
+        Ok(windows
             .get(identity)
             .copied()
-            .filter(|window| window.below_floor(reserve_pct, now_ms))
+            .filter(|window| window.below_floor(reserve_pct, now_ms)))
     }
 }
 
@@ -121,14 +136,25 @@ mod tests {
     #[test]
     fn the_floor_applies_below_the_reserve_until_the_window_resets() {
         let budget = Budget::default();
-        budget.observe("me", &response(499, 2_000, Some("core")));
-        assert!(budget.deferred("me", 10, 1_999_000).is_some());
-        assert!(budget.deferred("me", 10, 2_000_000).is_none(), "reset");
-        assert!(budget.deferred("me", 0, 1_000_000).is_none(), "floor off");
-        assert!(budget.deferred("someone-else", 10, 1_000_000).is_none());
-        budget.observe("you", &response(500, 2_000, None));
+        budget
+            .observe("me", &response(499, 2_000, Some("core")))
+            .unwrap();
+        assert!(budget.deferred("me", 10, 1_999_000).unwrap().is_some());
         assert!(
-            budget.deferred("you", 10, 1_000_000).is_none(),
+            budget.deferred("me", 10, 2_000_000).unwrap().is_none(),
+            "reset"
+        );
+        assert!(
+            budget.deferred("me", 0, 1_000_000).unwrap().is_none(),
+            "floor off"
+        );
+        assert!(budget
+            .deferred("someone-else", 10, 1_000_000)
+            .unwrap()
+            .is_none());
+        budget.observe("you", &response(500, 2_000, None)).unwrap();
+        assert!(
+            budget.deferred("you", 10, 1_000_000).unwrap().is_none(),
             "at the floor"
         );
     }
@@ -136,13 +162,24 @@ mod tests {
     #[test]
     fn out_of_order_and_other_resources_never_raise_the_count() {
         let budget = Budget::default();
-        budget.observe("me", &response(400, 2_000, Some("core")));
-        budget.observe("me", &response(4_000, 2_000, Some("core")));
-        budget.observe("me", &response(4_900, 2_000, Some("graphql")));
-        assert_eq!(budget.deferred("me", 10, 0).map(|w| w.remaining), Some(400));
+        budget
+            .observe("me", &response(400, 2_000, Some("core")))
+            .unwrap();
+        budget
+            .observe("me", &response(4_000, 2_000, Some("core")))
+            .unwrap();
+        budget
+            .observe("me", &response(4_900, 2_000, Some("graphql")))
+            .unwrap();
+        assert_eq!(
+            budget.deferred("me", 10, 0).unwrap().map(|w| w.remaining),
+            Some(400)
+        );
         // A new window replaces the old one.
-        budget.observe("me", &response(4_999, 5_600, Some("core")));
-        assert!(budget.deferred("me", 10, 0).is_none());
+        budget
+            .observe("me", &response(4_999, 5_600, Some("core")))
+            .unwrap();
+        assert!(budget.deferred("me", 10, 0).unwrap().is_none());
     }
 
     #[test]

@@ -1,0 +1,122 @@
+error: raw `std::..::Condvar::wait` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:12:5
+   |
+LL |     signal.wait(guard);
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+note: the lint level is defined here
+  --> $DIR/disallowed.rs:1:24
+   |
+LL | #![deny(unknown_lints, ban_untimed_blocking)]
+   |                        ^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::Condvar::wait_while` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:16:5
+   |
+LL |     Signal::wait_while(signal, guard, |_| true);
+   |     ^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::Condvar::wait` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:20:17
+   |
+LL |     let _wait = Signal::wait::<()>;
+   |                 ^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::JoinHandle::join` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:21:17
+   |
+LL |     let _join = JoinHandle::<()>::join;
+   |                 ^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::Receiver::recv` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:22:17
+   |
+LL |     let _recv = Receiver::<u8>::recv;
+   |                 ^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::Child::wait_with_output` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:23:18
+   |
+LL |     let _child = std::process::Child::wait_with_output;
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw socket I/O requires a deadline through clud::sync
+  --> $DIR/disallowed.rs:24:17
+   |
+LL |     let _read = <TcpStream as Read>::read;
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::Receiver::recv` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:28:5
+   |
+LL |     receiver.recv();
+   |     ^^^^^^^^^^^^^^^
+
+error: raw `std::..::JoinHandle::join` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:29:5
+   |
+LL |     handle.join();
+   |     ^^^^^^^^^^^^^
+
+error: raw `std::..::Barrier::wait` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:30:5
+   |
+LL |     barrier.wait();
+   |     ^^^^^^^^^^^^^^
+
+error: raw `std::..::Child::wait` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:31:5
+   |
+LL |     child.wait();
+   |     ^^^^^^^^^^^^
+
+error: raw `std::..::TcpStream::connect` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:32:5
+   |
+LL |     TcpStream::connect("127.0.0.1:1");
+   |     ^^^^^^^^^^^^^^^^^^
+
+error: raw `std::..::Mutex::new` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:33:5
+   |
+LL |     Mutex::new(());
+   |     ^^^^^^^^^^
+
+error: raw `std::..::RwLock::new` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:34:5
+   |
+LL |     RwLock::new(());
+   |     ^^^^^^^^^^^
+
+error: raw `std::..::Mutex::lock` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:38:10
+   |
+LL |     drop(Mutex::lock(mutex));
+   |          ^^^^^^^^^^^
+
+error: raw `std::..::RwLock::read` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:39:10
+   |
+LL |     drop(rw.read());
+   |          ^^^^^^^^^
+
+error: raw `std::..::RwLock::write` requires a bounded clud::sync operation
+  --> $DIR/disallowed.rs:40:10
+   |
+LL |     drop(rw.write());
+   |          ^^^^^^^^^^
+
+error: raw socket I/O requires a deadline through clud::sync
+  --> $DIR/disallowed.rs:44:5
+   |
+LL |     stream.read(buf);
+   |     ^^^^^^^^^^^^^^^^
+
+error: raw socket I/O requires a deadline through clud::sync
+  --> $DIR/disallowed.rs:45:5
+   |
+LL |     Write::write_all(stream, buf);
+   |     ^^^^^^^^^^^^^^^^
+
+error: aborting due to 19 previous errors
+

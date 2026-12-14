@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -277,4 +278,15 @@ fn http_handler_refuses_a_gh_target_that_is_not_a_real_executable() {
         assert_eq!(w.broker.handle_http(&sh, &exe, None).0, 400);
     }
     assert_eq!(w.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn flight_wait_returns_a_typed_timeout_before_publication() {
+    let flight = Flight::default();
+    let result = flight.wait_until(Deadline::after(Duration::ZERO));
+    assert!(matches!(result, Err(ReadError::FlightTimedOut)));
+
+    flight.finish(Err(ReadError::Deferred)).unwrap();
+    let result = flight.wait_until(Deadline::after(Duration::from_secs(1)));
+    assert!(matches!(result, Err(ReadError::Deferred)));
 }

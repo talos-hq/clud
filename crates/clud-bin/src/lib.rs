@@ -213,6 +213,7 @@ pub mod video;
 pub mod kimi_auth;
 pub mod kitty_term;
 pub mod symbols;
+pub mod sync;
 pub(crate) mod terminal_queries;
 pub mod test_runtime;
 pub mod toast;

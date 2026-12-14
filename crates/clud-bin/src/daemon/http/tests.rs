@@ -4,6 +4,7 @@ use crate::daemon::types::{CtrlCProfile, SessionKind, SessionSnapshot};
 use crate::gc::Registry;
 use crate::launch_log::LaunchRecord;
 use std::io::Write;
+use std::net::TcpStream;
 
 /// Assert an HTTP status line carries `expected`, showing what it actually
 /// carried when it does not (#1160).
@@ -1108,35 +1109,41 @@ fn dashboard_state_does_not_wait_for_a_trickling_daemon_snapshot_peer() {
 fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
     let store = ToolTelemetryStore::new();
     let now = 1_700_000_000_000;
-    store.push_event(ToolEventIngest {
-        event: "start".to_string(),
-        id: "call-1".to_string(),
-        name: "hooks/check.py".to_string(),
-        start_time_ms: now - 5_000,
-        end_time_ms: None,
-        exit_code: None,
-        stderr_tail: None,
-    });
-    store.push_event(ToolEventIngest {
-        event: "finish".to_string(),
-        id: "call-1".to_string(),
-        name: "hooks/check.py".to_string(),
-        start_time_ms: now - 5_000,
-        end_time_ms: Some(now - 4_000),
-        exit_code: Some(2),
-        stderr_tail: Some("bad command".to_string()),
-    });
-    store.push_event(ToolEventIngest {
-        event: "finish".to_string(),
-        id: "call-2".to_string(),
-        name: "tools/ok.py".to_string(),
-        start_time_ms: now - 65_000,
-        end_time_ms: Some(now - 64_000),
-        exit_code: Some(0),
-        stderr_tail: None,
-    });
+    store
+        .push_event(ToolEventIngest {
+            event: "start".to_string(),
+            id: "call-1".to_string(),
+            name: "hooks/check.py".to_string(),
+            start_time_ms: now - 5_000,
+            end_time_ms: None,
+            exit_code: None,
+            stderr_tail: None,
+        })
+        .unwrap();
+    store
+        .push_event(ToolEventIngest {
+            event: "finish".to_string(),
+            id: "call-1".to_string(),
+            name: "hooks/check.py".to_string(),
+            start_time_ms: now - 5_000,
+            end_time_ms: Some(now - 4_000),
+            exit_code: Some(2),
+            stderr_tail: Some("bad command".to_string()),
+        })
+        .unwrap();
+    store
+        .push_event(ToolEventIngest {
+            event: "finish".to_string(),
+            id: "call-2".to_string(),
+            name: "tools/ok.py".to_string(),
+            start_time_ms: now - 65_000,
+            end_time_ms: Some(now - 64_000),
+            exit_code: Some(0),
+            stderr_tail: None,
+        })
+        .unwrap();
 
-    let view = store.view_at(now);
+    let view = store.view_at(now).unwrap();
     assert_eq!(view.entries.len(), 2);
     assert_eq!(view.entries[0].id, "call-1");
     assert_eq!(view.entries[0].exit_code, Some(2));
