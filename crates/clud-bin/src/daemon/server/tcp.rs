@@ -1,14 +1,12 @@
 //! TCP request framing and peer I/O deadlines for the daemon.
 
-use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use running_process::NativeProcess;
 use serde_json::json;
 
 use crate::sync::{Deadline, DeadlineTcpStream};
@@ -29,6 +27,7 @@ use super::super::types::{DaemonRequest, DaemonResponse};
 use super::super::wire_prost::{
     decode_daemon_request_line, encode_daemon_response_line, DaemonWireFormat, WireError,
 };
+use super::super::worker_registry::WorkerRegistry;
 use super::{dispatch_daemon_request_with_id, request_op, response_op};
 
 const REQUEST_READ_BUDGET: Duration = Duration::from_secs(5);
@@ -37,7 +36,7 @@ const PRESENCE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) struct TcpConnectionServices<'a> {
     pub(super) state_dir: &'a Path,
-    pub(super) workers: &'a Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    pub(super) workers: &'a Arc<WorkerRegistry>,
     pub(super) gc_tx: Option<&'a mpsc::Sender<RegistryMsg>>,
     pub(super) shutdown_requested: &'a Arc<AtomicBool>,
     pub(super) proc_sampler: &'a ProcSamplerHandle,
