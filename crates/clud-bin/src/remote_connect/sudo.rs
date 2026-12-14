@@ -111,7 +111,12 @@ impl Link {
         let (tx, replies) = mpsc::channel();
         std::thread::spawn(move || {
             let mut line = Zeroizing::new(Vec::new());
-            while let Ok(true) = leader::read_line(&mut reader, &mut line) {
+            loop {
+                match reader.read_reply(&mut line) {
+                    Ok(true) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Ok(false) | Err(_) => break,
+                }
                 let parsed = std::str::from_utf8(&line).ok().and_then(Reply::parse);
                 if parsed.is_some_and(|reply| tx.send(reply).is_err()) {
                     break;

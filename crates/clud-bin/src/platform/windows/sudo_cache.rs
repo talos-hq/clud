@@ -9,9 +9,34 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::sync::Deadline;
+
 pub const SUPPORTED: bool = false;
 
-pub type Stream = std::fs::File;
+pub struct Stream(std::fs::File);
+
+impl Stream {
+    pub(crate) fn set_read_deadline(&mut self, _deadline: Deadline) {}
+
+    pub(crate) fn set_write_deadline(&mut self, _deadline: Deadline) {}
+}
+
+impl io::Read for Stream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes)
+    }
+}
+
+impl io::Write for Stream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub type Listener = ();
 pub type StdioFds = ();
 
@@ -41,7 +66,7 @@ pub fn bind(_path: &Path) -> io::Result<Listener> {
     unsupported()
 }
 
-pub fn connect(_path: &Path) -> io::Result<Stream> {
+pub fn connect(_path: &Path, _deadline: Deadline) -> io::Result<Stream> {
     unsupported()
 }
 

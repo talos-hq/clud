@@ -14,7 +14,9 @@
 //! `Command` (the `command-builder` exception in `ci/banned_imports.py`), and
 //! reaped with `waitpid`. sudo itself runs through `NativeProcess` with pipes.
 
+use super::local_socket::LocalSocket;
 use crate::remote_connect::leader::{self, Leader, Reply, Request, Sudo};
+use crate::sync::Deadline;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -36,6 +38,7 @@ const SUDO_CANDIDATES: &[&str] = &["/usr/bin/sudo", "/bin/sudo", "/run/wrappers/
 const POLL: Duration = Duration::from_millis(200);
 const HANGUP_GRACE: Duration = Duration::from_secs(2);
 const HANDSHAKE: Duration = Duration::from_secs(10);
+const FRAME_BUDGET: Duration = Duration::from_secs(2);
 
 /// What the leader runs: the user's shell and the sudo it trusts.
 pub struct Config {
@@ -102,19 +105,18 @@ fn deny_inspection() {
     }
 }
 
-fn connect_client() -> io::Result<UnixStream> {
+fn connect_client() -> io::Result<LocalSocket> {
     let path = std::env::var_os(leader::SOCKET_ENV)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no client socket"))?;
     let nonce = std::env::var(leader::NONCE_ENV)
         .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "no client nonce"))?;
-    // std opens sockets close-on-exec, so the shell never inherits this one.
-    let mut stream = UnixStream::connect(path)?;
+    // The endpoint is close-on-exec, so the shell never inherits it.
+    let mut stream = LocalSocket::connect(Path::new(&path), Deadline::after(HANDSHAKE))?;
     stream.write_all(format!("{nonce}\n").as_bytes())?;
     std::env::remove_var(leader::SOCKET_ENV);
     std::env::remove_var(leader::NONCE_ENV);
     // No shell exists until the client has verified this process: no
     // operator-controlled process can race the handshake.
-    stream.set_read_timeout(Some(HANDSHAKE))?;
     let mut ack = zeroize::Zeroizing::new(Vec::new());
     if !leader::read_line(&mut stream, &mut ack)? || ack.as_slice() != leader::ACK {
         return Err(io::Error::new(
@@ -122,7 +124,6 @@ fn connect_client() -> io::Result<UnixStream> {
             "not accepted",
         ));
     }
-    stream.set_read_timeout(None)?;
     Ok(stream)
 }
 
@@ -163,14 +164,25 @@ fn spawn_shell(shell: &[OsString]) -> io::Result<libc::pid_t> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pid out of range"))
 }
 
-fn serve(client: UnixStream, shell: libc::pid_t, mut leader: Leader, stop: &AtomicBool) -> i32 {
+fn serve(mut client: LocalSocket, shell: libc::pid_t, leader: Leader, stop: &AtomicBool) -> i32 {
     let requests = read_requests(&client);
-    let mut client = client;
+    let code = serve_requests(&mut client, requests, shell, leader, stop);
+    let _ = client.shutdown();
+    code
+}
+
+fn serve_requests(
+    client: &mut LocalSocket,
+    requests: mpsc::Receiver<Request>,
+    shell: libc::pid_t,
+    mut leader: Leader,
+    stop: &AtomicBool,
+) -> i32 {
     loop {
         match requests.recv_timeout(POLL) {
             Ok(request) => {
                 let answer = with_tty_signals_ignored(|| leader.handle(request, Instant::now()));
-                reply(&mut client, &answer);
+                reply(client, &answer);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             // The client is gone (Ctrl+C, crash, kill): end sudo and the shell.
@@ -184,7 +196,7 @@ fn serve(client: UnixStream, shell: libc::pid_t, mut leader: Leader, stop: &Atom
             return code;
         }
         if let Some(ended) = with_tty_signals_ignored(|| leader.tick(Instant::now())) {
-            reply(&mut client, &ended);
+            reply(client, &ended);
         }
     }
 }
@@ -217,19 +229,27 @@ fn with_tty_signals_ignored<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-fn reply(client: &mut UnixStream, reply: &Reply) {
+fn reply(client: &mut LocalSocket, reply: &Reply) {
     // A lost client shows up as end of stream on the reader side.
+    client.set_write_deadline(Deadline::after(FRAME_BUDGET));
     let _ = client.write_all(reply.line().as_bytes());
 }
 
-fn read_requests(client: &UnixStream) -> mpsc::Receiver<Request> {
+fn read_requests(client: &LocalSocket) -> mpsc::Receiver<Request> {
     let (tx, rx) = mpsc::channel();
     let reader = client.try_clone();
     std::thread::spawn(move || {
         let Ok(mut reader) = reader else {
             return;
         };
-        while let Ok(Some(request)) = leader::read_request(&mut reader) {
+        while let Ok(ready) = reader.poll_readable(POLL) {
+            if !ready {
+                continue;
+            }
+            reader.set_read_deadline(Deadline::after(FRAME_BUDGET));
+            let Ok(Some(request)) = leader::read_request(&mut reader) else {
+                break;
+            };
             if tx.send(request).is_err() {
                 break;
             }
@@ -350,19 +370,27 @@ impl LeaderListener {
         within: Duration,
     ) -> io::Result<LeaderStream> {
         self.listener.set_nonblocking(true)?;
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
+        let deadline = Deadline::after(within);
+        while !deadline.remaining().is_zero() {
             match self.listener.accept() {
-                Ok((mut stream, _)) => {
-                    if let Some(peer) = self.authentic(&stream, pid) {
-                        stream.write_all(leader::ACK)?;
-                        stream.write_all(b"\n")?;
-                        stream.set_read_timeout(None)?;
-                        return Ok(LeaderStream { stream, pid: peer });
-                    }
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    let Some(peer) = self.authentic(&stream, pid, deadline) else {
+                        continue;
+                    };
+                    let frame = Deadline::after(FRAME_BUDGET.min(deadline.remaining()));
+                    let mut stream = LocalSocket::new(stream, frame);
+                    let mut line = leader::ACK.to_vec();
+                    line.push(b'\n');
+                    stream.write_all(&line)?;
+                    return Ok(LeaderStream {
+                        stream,
+                        pid: peer,
+                        read_budget: FRAME_BUDGET,
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(10).min(deadline.remaining()));
                 }
                 Err(error) => return Err(error),
             }
@@ -374,9 +402,12 @@ impl LeaderListener {
     }
 
     /// The peer's pid when it is the PTY's session leader and knows the nonce.
-    fn authentic(&self, stream: &UnixStream, pid: &dyn Fn() -> Option<u32>) -> Option<u32> {
-        stream.set_nonblocking(false).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    fn authentic(
+        &self,
+        stream: &UnixStream,
+        pid: &dyn Fn() -> Option<u32>,
+        deadline: Deadline,
+    ) -> Option<u32> {
         let peer = peer_pid(stream).ok()?;
         let expected = pid().and_then(|pid| libc::pid_t::try_from(pid).ok());
         // SAFETY: getsid only reads the session ID of `peer`.
@@ -384,7 +415,8 @@ impl LeaderListener {
             return None;
         }
         let mut line = zeroize::Zeroizing::new(Vec::new());
-        let mut reader = stream;
+        let frame = Deadline::after(FRAME_BUDGET.min(deadline.remaining()));
+        let mut reader = LocalSocket::new(stream.try_clone().ok()?, frame);
         let known = leader::read_line(&mut reader, &mut line).unwrap_or(false)
             && line.as_slice() == self.nonce.as_bytes();
         known.then(|| u32::try_from(peer).ok()).flatten()
@@ -439,8 +471,9 @@ fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
 
 /// The client's authenticated connection to the leader.
 pub struct LeaderStream {
-    stream: UnixStream,
+    stream: LocalSocket,
     pid: u32,
+    read_budget: Duration,
 }
 
 impl LeaderStream {
@@ -448,6 +481,7 @@ impl LeaderStream {
         Ok(Self {
             stream: self.stream.try_clone()?,
             pid: self.pid,
+            read_budget: self.read_budget,
         })
     }
 
@@ -456,21 +490,40 @@ impl LeaderStream {
         self.pid
     }
 
-    /// Bound how long a read may block, so shutdown never hangs.
-    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_read_timeout(timeout)
+    #[cfg(test)]
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_budget = timeout;
+    }
+
+    pub fn read_reply(&mut self, line: &mut zeroize::Zeroizing<Vec<u8>>) -> io::Result<bool> {
+        if !self.stream.poll_readable(POLL)? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.stream
+            .set_read_deadline(Deadline::after(self.read_budget));
+        leader::read_line(&mut self.stream, line)
     }
 }
 
 impl Read for LeaderStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_deadline(Deadline::after(self.read_budget));
         self.stream.read(buf)
     }
 }
 
 impl Write for LeaderStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_deadline(Deadline::after(FRAME_BUDGET));
         self.stream.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.stream
+            .set_write_deadline(Deadline::after(FRAME_BUDGET));
+        self.stream.write_all(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {

@@ -78,3 +78,5 @@ pub mod wedge_watchdog;
 #[cfg(test)]
 mod win_creation_flags_tests;
 pub mod worker_shared;
+
+mod local_socket;
