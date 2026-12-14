@@ -22,7 +22,9 @@ def test_mock_codex_app_server_answers_model_list(tmp_path: Path) -> None:
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=5,
+        # The mock exits as soon as stdin closes, so this is only a hang ceiling. A
+        # loaded CI runner can take several seconds to start the debug binary.
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr
     frames = [json.loads(line) for line in result.stdout.splitlines()]
