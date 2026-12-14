@@ -97,26 +97,53 @@ def test_once_in_a_session_asks_again_next_time(tmp_path: Path) -> None:
 
 def test_an_hour_grant_runs_later_commands_without_asking_until_forgotten(tmp_path: Path) -> None:
     env = _session(tmp_path, CLUD_TEST_SUDO_DURATION="1h")
-    try:
-        first = _sudo(env)
-        assert first.returncode == 7, first.stderr
-        assert "RAN-ELEVATED" in first.stdout
-        # The consent fixture would cancel now; the live broker means it is
-        # never consulted.
-        second = _sudo({**env, "CLUD_TEST_SECRET_PROMPT_CANCEL": "1"})
-        assert second.returncode == 7, second.stderr
-        assert "RAN-ELEVATED" in second.stdout
-        status = _sudo(env, "--status")
-        assert status.returncode == 0, status.stderr
-        assert "administrator access is active for this clud session (1 hour)" in status.stdout
-        records = list((Path(env["LOCALAPPDATA"]) / "clud" / "sudo").glob("*.json"))
-        assert len(records) == 1
-    finally:
-        forgot = _sudo(env, "--forget")
-    assert forgot.returncode == 0, forgot.stderr
-    assert "forgot this session's administrator access" in forgot.stdout
-    third = _sudo({**env, "CLUD_TEST_SECRET_PROMPT_CANCEL": "1"})
-    assert third.returncode == 3, third.stderr
+    env["CLUD_SUDO_TEST_EXE"] = str(_clud())
+    script = tmp_path / "sudo-session.cmd"
+    sudo = '"%CLUD_SUDO_TEST_EXE%" sudo'
+    run_command = f'{sudo} -- cmd /d /c "{ECHO[-1]}"'
+    # Each process.run owns a kill-on-close Windows Job Object. The test-only
+    # broker starts without UAC and inherits that job. Run the separate clud
+    # callers inside one job so the broker can live for the whole session.
+    script.write_text(
+        "\n".join(
+            [
+                "@echo off",
+                run_command,
+                "echo FIRST:%errorlevel%",
+                # Reuse must succeed even though a new consent would cancel.
+                'set "CLUD_TEST_SECRET_PROMPT_CANCEL=1"',
+                run_command,
+                "echo SECOND:%errorlevel%",
+                f"{sudo} --status",
+                "echo STATUS:%errorlevel%",
+                r'dir /b "%LOCALAPPDATA%\clud\sudo\*.json" > grant-records.txt',
+                f"{sudo} --forget",
+                "echo FORGOT:%errorlevel%",
+                run_command,
+                "echo THIRD:%errorlevel%",
+                "exit /b 0",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    result = process.run(
+        ["cmd", "/d", "/c", script.name],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    expected_codes = {"FIRST:7", "SECOND:7", "STATUS:0", "FORGOT:0", "THIRD:3"}
+    assert expected_codes.issubset(lines), (result.stdout, result.stderr)
+    assert lines.count("RAN-ELEVATED") == 2, result.stdout
+    assert "administrator access is active for this clud session (1 hour)" in result.stdout
+    assert "forgot this session's administrator access" in result.stdout
+    records = (tmp_path / "grant-records.txt").read_text(encoding="utf-8").splitlines()
+    assert len(records) == 1
 
 
 def test_forget_all_and_status_without_a_session(tmp_path: Path) -> None:
