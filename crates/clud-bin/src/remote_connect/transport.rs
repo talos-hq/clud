@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+
+use crate::sync::{Deadline, DeadlineTcpStream, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tungstenite::{Message, WebSocket};
@@ -628,11 +630,15 @@ fn dial_addresses(
     Ok(addresses)
 }
 
+const PEER_LOCK_BUDGET: Duration = Duration::from_millis(25);
+const PEER_HOLD_BUDGET: Duration = Duration::from_millis(100);
+
 fn last_peer(session: &Session) -> Option<SocketAddr> {
-    *session
+    session
         .last_peer
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_for(Deadline::after(PEER_LOCK_BUDGET), PEER_HOLD_BUDGET)
+        .ok()
+        .and_then(|peer| *peer)
 }
 
 fn dns_wait(peer: Option<SocketAddr>) -> Duration {
@@ -744,10 +750,12 @@ pub(super) fn connect_socket_with(
             Ok(socket) => {
                 check_running()?;
                 if url.scheme() == "wss" {
-                    *session
+                    if let Ok(mut peer) = session
                         .last_peer
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = Some(address);
+                        .lock_for(Deadline::after(PEER_LOCK_BUDGET), PEER_HOLD_BUDGET)
+                    {
+                        *peer = Some(address);
+                    }
                     if let Some(cache) = PeerCache::for_url(&url) {
                         cache.remember(address);
                     }
@@ -814,7 +822,12 @@ fn preconnect(
     if timeout.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let tcp = tls::HandshakeTcp::new(TcpStream::connect_timeout(&address, timeout)?, deadline);
+    let budget = Deadline::at(deadline);
+    let tcp = DeadlineTcpStream::from_stream(
+        TcpStream::connect_timeout(&address, timeout)?,
+        budget,
+        budget,
+    );
     if let Some(config) = config {
         let mut stream = tls::TlsStream::new(config, host, tcp)?;
         stream.flush()?;
