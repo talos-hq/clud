@@ -38,6 +38,8 @@ use crate::session_index::{
     allocate_next_id, append_event, unix_millis_now, IndexEvent, SessionContext,
 };
 use crate::shim_uv;
+use crate::subprocess;
+use crate::sync::Deadline;
 use crate::tool_install::{ensure_installed as ensure_tools_installed, tools_root};
 use crate::tool_tee::TeeWriter;
 use crate::tool_termination::{emit_termination, format_elapsed, ExitKind};
@@ -989,7 +991,7 @@ fn ensure_cpp_executable(source: &Path, env: &[(String, String)]) -> io::Result<
         .write(true)
         .truncate(false)
         .open(&lock_path)?;
-    FileExt::lock_exclusive(&lock_file)?;
+    FileExt::lock_exclusive_until(&lock_file, Deadline::after(Duration::from_secs(20 * 60)))?;
     let _guard = CppBuildLock(lock_file);
 
     if exe.exists() {
@@ -999,21 +1001,28 @@ fn ensure_cpp_executable(source: &Path, env: &[(String, String)]) -> io::Result<
     let clang = resolve_clangxx(env)?;
     let parent = exe.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    let staging =
+        kernal_api::platform::fs::TemporaryDirectory::in_directory(parent, "clud-build-")?;
+    let output = staging.path().join(
+        exe.file_name()
+            .ok_or_else(|| io::Error::other("missing C++ tool output name"))?,
+    );
     let argv = vec![
         clang.to_string_lossy().into_owned(),
         source.to_string_lossy().into_owned(),
         "-std=c++20".to_string(),
         "-O2".to_string(),
         "-o".to_string(),
-        exe.to_string_lossy().into_owned(),
+        output.to_string_lossy().into_owned(),
     ];
-    let code = run_argv_passthrough(argv, env.to_vec())?;
+    let code = run_argv_passthrough(argv, env.to_vec(), Duration::from_secs(5 * 60))?;
     if code != 0 {
         return Err(io::Error::other(format!(
             "C++ tool compile failed with exit code {code}: {}",
             source.display()
         )));
     }
+    fs::rename(output, &exe)?;
     Ok(exe)
 }
 
@@ -1070,6 +1079,7 @@ fn clang_tool_chain_install_path(env: &[(String, String)]) -> io::Result<PathBuf
                 "clang".to_string(),
             ],
             env.to_vec(),
+            Duration::from_secs(15 * 60),
         )?;
         if installed != 0 {
             return Err(io::Error::other(format!(
@@ -1110,7 +1120,11 @@ fn clangxx_names() -> &'static [&'static str] {
     }
 }
 
-fn run_argv_passthrough(argv: Vec<String>, env: Vec<(String, String)>) -> io::Result<i32> {
+fn run_argv_passthrough(
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    budget: Duration,
+) -> io::Result<i32> {
     let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(argv),
         cwd: None,
@@ -1124,7 +1138,7 @@ fn run_argv_passthrough(argv: Vec<String>, env: Vec<(String, String)>) -> io::Re
         address_space_limit_bytes: None,
     });
     process.start().map_err(io::Error::other)?;
-    process.wait(None).map_err(io::Error::other)
+    subprocess::wait_or_terminate(&process, budget).map_err(preflight_wait_error)
 }
 
 fn run_argv_capture(
@@ -1144,12 +1158,21 @@ fn run_argv_capture(
         address_space_limit_bytes: None,
     });
     process.start().map_err(io::Error::other)?;
-    let exit_code = process.wait(None).map_err(io::Error::other)?;
+    let exit_code = subprocess::wait_or_terminate(&process, Duration::from_secs(30))
+        .map_err(preflight_wait_error)?;
     Ok(running_process::RunOutput {
         stdout: process.captured_stdout().concat(),
         stderr: process.captured_stderr().concat(),
         exit_code,
     })
+}
+
+fn preflight_wait_error(error: running_process::ProcessError) -> io::Error {
+    if matches!(error, running_process::ProcessError::Timeout) {
+        io::Error::new(io::ErrorKind::TimedOut, error)
+    } else {
+        io::Error::other(error)
+    }
 }
 
 fn managed_python_install_dir(tools_root: &Path) -> PathBuf {
@@ -1189,7 +1212,8 @@ fn ensure_managed_python(tools_root: &Path, env: &[(String, String)]) -> io::Res
         address_space_limit_bytes: None,
     });
     process.start().map_err(io::Error::other)?;
-    let code = process.wait(None).map_err(io::Error::other)?;
+    let code = subprocess::wait_or_terminate(&process, Duration::from_secs(15 * 60))
+        .map_err(preflight_wait_error)?;
     if code != 0 {
         return Err(io::Error::other(format!(
             "`uv python install {MANAGED_PYTHON_VERSION}` failed with exit code {code}"

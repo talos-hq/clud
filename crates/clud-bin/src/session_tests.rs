@@ -1195,3 +1195,30 @@ fn extra_rx_expands_kitty_ctrl_v_without_reexpanding_legacy_0x16() {
     assert_eq!(kitty_out, replacement);
     assert_eq!(reads, 1);
 }
+
+#[test]
+fn idle_input_forwarder_exits_when_the_pump_ends() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (source, input) = channel();
+    let (events, received) = channel();
+    let input_lifetime = std::sync::Arc::new(());
+    spawn_pump_forwarder(
+        "clud-test-input",
+        input,
+        events,
+        std::sync::Arc::downgrade(&input_lifetime),
+        PumpEvent::Extra,
+    );
+    source.send(vec![1]).unwrap();
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)).unwrap(),
+        PumpEvent::Extra(bytes) if bytes == [1]
+    ));
+    drop(input_lifetime);
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+}
