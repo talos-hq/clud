@@ -285,3 +285,65 @@ fn restore(saved: &[OwnedFd; 3]) {
         unsafe { libc::dup2(fd.as_raw_fd(), target) };
     }
 }
+
+/// Now on a clock that keeps counting through suspend (`CLOCK_BOOTTIME` on
+/// Linux; on macOS `CLOCK_MONOTONIC` already includes sleep), so a laptop
+/// that sleeps through a grant's deadline wakes with the grant gone.
+pub fn suspend_aware_now() -> Duration {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid out-pointer for the call.
+    if unsafe { libc::clock_gettime(CLOCK, &mut now) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Whether `path` is owned by root and writable by root only, so the
+/// agent's own user cannot have written it.
+pub fn root_owned(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
+}
+
+/// The local calendar day number, hour and minute of `time`.
+pub fn local_clock(time: std::time::SystemTime) -> Option<(i64, u8, u8)> {
+    let secs = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let stamp = libc::time_t::try_from(secs).ok()?;
+    // SAFETY: an all-zero tm is a valid out-value for localtime_r.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the duration of the call.
+    if unsafe { libc::localtime_r(&stamp, &mut local) }.is_null() {
+        return None;
+    }
+    // A day count that only needs to be comparable: days before the local
+    // year (proleptic Gregorian) plus the day of the year.
+    let year = i64::from(local.tm_year) + 1899;
+    let day = 365 * year + year / 4 - year / 100 + year / 400 + i64::from(local.tm_yday);
+    Some((
+        day,
+        u8::try_from(local.tm_hour).ok()?,
+        u8::try_from(local.tm_min).ok()?,
+    ))
+}
+
+/// Write `bytes` to a new owner-only (`0600`) file, replacing any old one.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    io::Write::write_all(&mut file, bytes)
+}

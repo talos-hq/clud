@@ -6,6 +6,8 @@
     ./push --local          skip remote offload / paired Forge CI delegation and run locally
     ./push --prove-only     attest without pushing or opening a PR
     ./push --no-pr          attest and push only
+    ./push --draft          open a new PR as draft (for PR stacking)
+    ./push --replace-remote-head SHA  force-push with exact lease on rewritten history
     ./push --dry-run        print the steps and run nothing
 
 The single entrypoint /grind workers and humans use to publish a change
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -143,6 +146,8 @@ def plan(
     base: str = "main",
     push: bool = True,
     remote_soldr: bool = False,
+    draft: bool = False,
+    replace_remote_head: str | None = None,
 ) -> list[Step]:
     """The steps `./push` runs, in order. Pure, so tests pin it."""
     # Run the lint lanes before any explicitly requested tests.
@@ -152,15 +157,21 @@ def plan(
     if test:
         steps.append(Step("test", ("bash", "test", "--host")))
     if push:
+        lease = (
+            f"--force-with-lease=refs/heads/{branch}:{replace_remote_head}"
+            if replace_remote_head
+            else "--force-with-lease"
+        )
         steps.append(
-            Step(
-                "push",
-                ("git", "push", "--force-with-lease", "-u", "origin", f"HEAD:refs/heads/{branch}"),
-            )
+            Step("push", ("git", "push", lease, "-u", "origin", f"HEAD:refs/heads/{branch}"))
         )
         if pr:
+            draft_flag = ("--draft",) if draft else ()
             steps.append(
-                Step("pr", ("gh", "pr", "create", "--fill", "--base", base, "--head", branch))
+                Step(
+                    "pr",
+                    ("gh", "pr", "create", *draft_flag, "--fill", "--base", base, "--head", branch),
+                )
             )
     return steps
 
@@ -209,6 +220,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     ap.add_argument("--local", action="store_true", help="skip remote offload and run locally")
     ap.add_argument("--prove-only", action="store_true", help="attest without pushing")
     ap.add_argument("--no-pr", action="store_true", help="push without opening a PR")
+    ap.add_argument("--draft", action="store_true", help="open a new PR as draft")
+    ap.add_argument(
+        "--replace-remote-head",
+        metavar="SHA",
+        default=None,
+        help="exact 40-hex remote head SHA for --force-with-lease on rewritten history",
+    )
     ap.add_argument("--base", default="main")
     ap.add_argument("--dry-run", action="store_true")
     return ap.parse_args(argv)
@@ -222,6 +240,15 @@ def main(
     repo_root: Path | None = None,
 ) -> int:
     ns = _parse_args(argv)
+    if ns.replace_remote_head is not None and not re.fullmatch(
+        r"[0-9a-fA-F]{40}", ns.replace_remote_head
+    ):
+        msg = (
+            "./push: --replace-remote-head expects a 40-char hex SHA, "
+            f"got {ns.replace_remote_head!r}"
+        )
+        print(msg, file=sys.stderr)
+        return 2
     environ = os.environ if env is None else env
     root = ROOT if repo_root is None else repo_root
     _, branch = _out(["git", "rev-parse", "--abbrev-ref", "HEAD"])
@@ -251,6 +278,8 @@ def main(
         base=ns.base,
         push=not ns.prove_only,
         remote_soldr=use_remote_soldr,
+        draft=ns.draft,
+        replace_remote_head=ns.replace_remote_head,
     )
     return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=runner)
 

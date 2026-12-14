@@ -47,7 +47,8 @@ from typing import Any
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
 ALLOWED_AGENT_TYPES = {"grind-orchestrator", "grind-worker", "grind-chaperone", "grind-reviewer"}
-CENTRAL_PREFIXES = ("work:", "fixup:", "cleanup:", "feature-pr")
+CENTRAL_PREFIXES = ("work:", "draft:", "assemble:", "fixup:", "eject:", "cleanup:", "feature-pr")
+CHAPERONE_PREFIXES = ("chaperone:", "promote:", "close-drafts:")
 TERMINAL = {"merged", "stuck", "base_red"}
 SIM_TIMEOUT_S = 60
 MAX_AGENTS = 600
@@ -95,11 +96,58 @@ function reply(label, prompt) {
     return { status: 'pushed', pr_url: `https://github.com/o/r/pull/${task}`, branch: `grind/${task}`, head_sha: heads[task],
       local_gate: 'ok', summary: 'pushed', checkout_clean: clean };
   }
+  if (kind === 'draft') {
+    const w = (S.worker || {})[task] || 'pushed';
+    heads[task] = `hd-${task}-0`;
+    const clean = !((S.dirty || []).includes(task));
+    if (w === 'failed') return { status: 'failed', summary: 'red local gate', failure_log: 'x', checkout_clean: clean };
+    if (w === 'covered') return { status: 'covered', covered_by: '#1', covered_state: 'open', summary: 'covered', checkout_clean: clean };
+    if (w === 'covered_merged') return { status: 'covered', covered_by: '#1', covered_state: 'merged', summary: 'covered', checkout_clean: clean };
+    const lines = Number(((S.diff_lines || {})[task]) ?? 100);
+    const prNum = 1000 + Number(task.replace(/\D/g, '') || 1);
+    return { status: 'pushed', branch: `grind/run/${task}`, head_sha: heads[task],
+      draft_pr_url: `https://github.com/o/r/pull/${prNum}`, draft_pr_number: prNum, diff_lines: lines,
+      local_gate: 'ok', summary: 'drafted', checkout_clean: clean };
+  }
+  if (kind === 'assemble') {
+    const mode = (S.assemble || {})[task] || 'ok';
+    heads[task] = `hs-${task}-0`;
+    const clean = !((S.dirty || []).includes(task));
+    if (mode === 'failed') return { status: 'failed', summary: 'assemble failed', checkout_clean: clean };
+    const gateOk = mode !== 'unverified';
+    const attOk = mode !== 'unattested';
+    return { status: 'pushed', pr_url: `https://github.com/o/r/pull/9${task.replace(/\D/g, '') || '1'}`,
+      branch: `grind/stack-run-${task}`, head_sha: heads[task],
+      verified_head_sha: gateOk ? heads[task] : 'wrong-sha', gate_passed: gateOk,
+      gate_commands_run: gateOk ? ['./push', './test'] : [],
+      attested: attOk, attested_head_sha: attOk ? heads[task] : '',
+      summary: 'assembled', checkout_clean: clean };
+  }
+  if (kind === 'eject') {
+    const k = rest.split('#')[1];
+    heads[task] = `he-${task}-${k}`;
+    const m = prompt.match(/Suspected culprit:\s*([^\s.]+)/);
+    return { status: 'pushed', head_sha: heads[task], ejected_task: m ? m[1] : '',
+      verified_head_sha: heads[task], gate_passed: true, gate_commands_run: ['./push', './test'],
+      attested: true, attested_head_sha: heads[task], summary: 'ejected', checkout_clean: true };
+  }
+  if (kind === 'promote') {
+    const head = heads[task] || `hp-${task}-0`;
+    return { status: 'promoted', pr_url: `https://github.com/o/r/pull/${task}`, head_sha: head, summary: 'promoted', checkout_clean: true };
+  }
+  if (kind === 'close-drafts') {
+    return { status: 'closed', summary: 'closed drafts' };
+  }
   if (kind === 'fixup') {
     const k = rest.split('#')[1];
     if ((S.fixup || {})[task] === 'no_change') return { status: 'no_change', summary: 'nothing to change', checkout_clean: true };
     heads[task] = `h-${task}-${k}`;
-    return { status: 'pushed', pr_url: `https://github.com/o/r/pull/${task}`, branch: `grind/${task}`, head_sha: heads[task], summary: 'fixed', checkout_clean: true };
+    const mode = (S.fixup || {})[task] || 'ok';
+    const gateOk = mode !== 'unverified';
+    const attOk = mode !== 'unattested';
+    return { status: 'pushed', pr_url: `https://github.com/o/r/pull/${task}`, branch: `grind/${task}`, head_sha: heads[task],
+      verified_head_sha: gateOk ? heads[task] : 'wrong', gate_passed: gateOk, gate_commands_run: gateOk ? ['./push'] : [],
+      attested: attOk, attested_head_sha: attOk ? heads[task] : '', summary: 'fixed', checkout_clean: true };
   }
   if (kind === 'cleanup') return { checkout_clean: !S.stuck_dirty, summary: S.stuck_dirty ? 'still dirty' : 'clean' };
   if (kind === 'chaperone') {
@@ -109,7 +157,9 @@ function reply(label, prompt) {
     if (t === 'stale') return { verdict: 'needs_fix', problem: 'red_check', head_sha: `h-${task}-old`, evidence_id: 'run-stale', summary: 'stale' };
     if (['red_check', 'review', 'conflict', 'ejected', 'parent_merged'].includes(t))
       return { verdict: 'needs_fix', problem: t, head_sha: head, evidence_id: `${t}-${i}`, failure_log: 'log', summary: t };
-    return { verdict: t, head_sha: head, summary: t, enqueued: t === 'queued' };
+    if (t === 'eject_candidate')
+      return { verdict: 'eject_candidate', problem: 'red_check', head_sha: head, evidence_id: `ej-${i}`, failure_log: 'log', summary: 'eject' };
+    return { verdict: t, head_sha: head, summary: t, enqueued: t === 'queued', merge_sha: t === 'merged' ? `m-${task}` : '' };
   }
   return { summary: 'ok', status: 'no_change', checkout_clean: true };
 }
@@ -175,20 +225,37 @@ class Policy:
     max_fixups: int = 3
     max_watches: int = 12
     max_cleanups: int = 2
+    stack_size: int = 1
+    max_stack_lines: int = 2000
+    max_pending_drafts: int = 1
+    eject_after_fixups: int = 2
+    max_ejections: int = 3
+    attestation_mode: str = "none"
 
     @staticmethod
     def of(args: dict[str, Any]) -> Policy:
         p = args.get("policy") or {}
+        gate = args.get("gate") or {}
 
         def clamp(key: str, default: int, lo: int, hi: int) -> int:
             value = p.get(key)
             return max(lo, min(hi, int(default if value is None else value)))
 
+        stack_size = clamp("stackSize", 1, 1, 20)
+        att_mode = gate.get("attestation_mode")
+        if att_mode not in ("enforcing", "shadow", "none"):
+            att_mode = "none"
         return Policy(
             clamp("maxInFlight", 6, 1, 32),
             clamp("maxFixups", 3, 0, 8),
             clamp("maxWatches", 12, 1, 40),
             clamp("maxCleanups", 2, 0, 5),
+            stack_size,
+            clamp("maxStackLines", 2000, 100, 20000),
+            clamp("maxPendingDrafts", max(1, stack_size), 1, 40),
+            clamp("ejectAfterFixups", 2, 1, 8),
+            clamp("maxEjections", 3, 0, 10),
+            att_mode,
         )
 
 
@@ -200,6 +267,8 @@ class Scenario:
     worker: dict[str, str] = field(default_factory=dict)
     dirty: list[str] = field(default_factory=list)
     fixup: dict[str, str] = field(default_factory=dict)
+    assemble: dict[str, str] = field(default_factory=dict)
+    diff_lines: dict[str, int] = field(default_factory=dict)
 
 
 # ---- static rules ------------------------------------------------------------
@@ -278,6 +347,34 @@ def scenarios(args: dict[str, Any], pol: Policy) -> list[Scenario]:
     )
     slow = {i: ["waiting", "queued", "queued", "merged"] for i in ids}
     red_each = {i: ["red_check", "merged"] for i in ids}
+    if pol.stack_size > 1:
+        return [
+            Scenario(
+                "stack_happy",
+                "all compatible tasks batch into stacks and merge",
+                chaperone={"stack-1": ["waiting", "merged"]},
+            ),
+            Scenario(
+                "stack_red_and_eject",
+                "first stack goes red then ejects culprit",
+                chaperone={"stack-1": ["red_check", "red_check", "merged"]},
+            ),
+            Scenario(
+                "stack_unverified",
+                "an unverified rollup head must never be chaperoned",
+                assemble={"stack-1": "unverified"},
+            ),
+            Scenario(
+                "stack_unattested",
+                "an unattested rollup head must never be chaperoned when enforcing",
+                assemble={"stack-1": "unattested"},
+            ),
+            Scenario(
+                "stack_dirty_checkout",
+                "a dirty checkout forces cleanup before next central step",
+                dirty=[first],
+            ),
+        ]
     return [
         Scenario(
             "happy", "every PR waits once, then merges", {i: ["waiting", "merged"] for i in ids}
@@ -346,7 +443,9 @@ def watched_head(prompt: str) -> str:
     return m.group(1) if m else ""
 
 
-def is_central(label: str) -> bool:
+def is_central(label: str, agent_type: str | None = None) -> bool:
+    if label.startswith("promote:") and agent_type == "grind-worker":
+        return True
     return label.startswith(CENTRAL_PREFIXES)
 
 
@@ -375,8 +474,86 @@ class TraceCheck:
         self.walk()
         self.bounds()
         self.heads_watched()
+        if self.pol.stack_size > 1:
+            self.check_stack_invariants()
         self.reported()
         return self.findings
+
+    # SS103/SS104/SS107/SS108/SS110: stacked-PR coordinator invariants (#3163).
+    def check_stack_invariants(self) -> None:
+        self._check_stack_membership_and_tail()
+        self._check_stack_receipts()
+        self._check_stack_close_order()
+        self._check_no_admin_merge()
+
+    def _check_no_admin_merge(self) -> None:
+        for s in self.starts:
+            p = s["prompt"].lower()
+            if re.search(r"gh\s+pr\s+merge\b[^\n]*--admin", p):
+                self.add("SS110", f"{s['label']} instructs gh pr merge --admin")
+
+    def _check_stack_membership_and_tail(self) -> None:
+        standalone = {t for t, obj in self.tasks.items() if obj.get("standalone")}
+        for s in self.starts:
+            lab, prompt = s["label"], s["prompt"]
+            if lab.startswith("draft:") and task_of(lab) in standalone:
+                self.add("SS103", f"{lab} drafted a standalone task; must use work:")
+            if lab.startswith("assemble:"):
+                m = re.search(r"\((\d+)\s+items:\s*([^)]+)\)", prompt)
+                if not m:
+                    m = re.search(r",\s*(\d+)\s+items:\s*([^)]+)\)", prompt)
+                if m:
+                    count = int(m.group(1))
+                    members = [x.strip() for x in m.group(2).split(",") if x.strip()]
+                    if count > self.pol.stack_size or count > 20:
+                        self.add(
+                            "SS103", f"{lab} batched {count} > stackSize {self.pol.stack_size}"
+                        )
+                    if count == 1:
+                        self.add("SS108", f"{lab} assembled a 1-item tail instead of promote:")
+                    if standalone & set(members):
+                        bad = sorted(standalone & set(members))
+                        self.add("SS103", f"{lab} batched standalone task(s) {bad}")
+
+    def _check_stack_receipts(self) -> None:
+        bad_heads: set[str] = set()
+        for e in self.trace:
+            if e["ev"] != "end" or not e["label"].startswith(("assemble:", "fixup:", "eject:")):
+                continue
+            r = e.get("reply") or {}
+            head = r.get("head_sha") or ""
+            if not head or r.get("status") != "pushed":
+                continue
+            gate_ok = (
+                r.get("gate_passed") is True
+                and r.get("verified_head_sha") == head
+                and bool(r.get("gate_commands_run"))
+            )
+            att_ok = (
+                self.pol.attestation_mode != "enforcing"
+                or (r.get("attested") is True and r.get("attested_head_sha") == head)
+            )
+            if not (gate_ok and att_ok):
+                bad_heads.add(head)
+        for s in self.starts:
+            head = watched_head(s["prompt"])
+            if s["label"].startswith("chaperone:") and head in bad_heads:
+                self.add("SS104", f"{s['label']} watched unverified/unattested rollup head {head}")
+
+    def _check_stack_close_order(self) -> None:
+        merged_stacks: set[str] = set()
+        for e in self.trace:
+            lab = e["label"]
+            if (
+                e["ev"] == "end"
+                and lab.startswith("chaperone:")
+                and (e.get("reply") or {}).get("verdict") == "merged"
+            ):
+                merged_stacks.add(task_of(lab))
+            if e["ev"] == "start" and lab.startswith("close-drafts:"):
+                sid = task_of(lab)
+                if sid not in merged_stacks:
+                    self.add("SS107", f"{lab} ran before chaperone:{sid} reported merged")
 
     # GS101/GS107: roles, models, worktrees and the chaperone's wait rules.
     def roles(self, s: dict[str, Any]) -> None:
@@ -386,10 +563,13 @@ class TraceCheck:
                 "GS101",
                 f"{lab} runs with isolation={s['isolation']}; the central checkout is the only workspace",
             )
-        if not lab.startswith((*CENTRAL_PREFIXES, "chaperone:", "triage", "review")):
+        if not lab.startswith((*CENTRAL_PREFIXES, *CHAPERONE_PREFIXES, "triage", "review")):
             self.add("GS107", f"agent label `{lab}` is outside the coordinator label contract")
         if lab.startswith("chaperone:"):
             self.chaperone_role(lab, at, model, s["prompt"].lower())
+        elif lab.startswith(("promote:", "close-drafts:")):
+            if lab.startswith("close-drafts:") and at != "grind-chaperone":
+                self.add("GS107", f"{lab} must run as grind-chaperone, not {at}")
         elif is_central(lab):
             if at != "grind-worker":
                 self.add("GS107", f"{lab} must run as grind-worker, not {at}")
@@ -421,8 +601,11 @@ class TraceCheck:
     # GS102: one central agent at a time.
     def exclusive(self) -> None:
         open_ids: set[int] = set()
+        central_ids: set[int] = set()
         for e in self.trace:
-            if not is_central(e["label"]):
+            if e["ev"] == "start" and is_central(e["label"], e.get("agentType")):
+                central_ids.add(e["id"])
+            if e["id"] not in central_ids:
                 continue
             if e["ev"] == "end":
                 open_ids.discard(e["id"])
@@ -458,14 +641,14 @@ class TraceCheck:
                 )
         n_tasks = max(1, len(self.tasks))
         bound = (
-            n_tasks * (2 + self.pol.max_watches + self.pol.max_fixups) + self.pol.max_cleanups + 4
+            n_tasks * (4 + self.pol.max_watches + self.pol.max_fixups) + self.pol.max_cleanups + 8
         )
         if len(self.starts) > bound:
             self.add(
                 "GS106", f"{len(self.starts)} agents for {n_tasks} tasks exceeds the bound {bound}"
             )
 
-    # GS109: every pushed head is watched.
+    # GS109: every pushed head is watched (unless refused by combined-tip receipt).
     def heads_watched(self) -> None:
         watched: dict[str, set[str]] = {}
         for s in self.starts:
@@ -475,10 +658,21 @@ class TraceCheck:
             r = e.get("reply") or {}
             if (
                 e["ev"] == "end"
-                and e["label"].startswith(("work:", "fixup:"))
+                and e["label"].startswith(("work:", "fixup:", "assemble:", "eject:"))
                 and r.get("status") == "pushed"
             ):
                 t, head = task_of(e["label"]), r.get("head_sha", "")
+                if e["label"].startswith(("assemble:", "eject:")) or t.startswith("stack-"):
+                    gate_ok = (
+                        r.get("gate_passed") is True
+                        and r.get("verified_head_sha") == head
+                        and bool(r.get("gate_commands_run"))
+                    )
+                    att_ok = self.pol.attestation_mode != "enforcing" or (
+                        r.get("attested") is True and r.get("attested_head_sha") == head
+                    )
+                    if not (gate_ok and att_ok):
+                        continue
                 if head not in watched.get(t, set()):
                     self.add("GS109", f"pushed head {head} of {t} never got a chaperone")
 
@@ -515,7 +709,7 @@ class Walk:
 
     def on_start(self, e: dict[str, Any]) -> None:
         lab = e["label"]
-        if is_central(lab):
+        if is_central(lab, e.get("agentType")):
             if self.need_cleanup and not lab.startswith("cleanup:"):
                 self.tc.add(
                     "GS105", f"{lab} started on a dirty central checkout; a cleanup must run first"
@@ -524,8 +718,41 @@ class Walk:
                 self.need_cleanup = False
         if lab.startswith("work:"):
             self.start_work(lab, task_of(lab))
-        elif lab.startswith("fixup:"):
+        elif lab.startswith("draft:"):
+            self.start_draft(lab, task_of(lab))
+        elif lab.startswith("assemble:"):
+            self.start_assemble(lab)
+        elif lab.startswith(("fixup:", "eject:")):
             self.start_fixup(lab, task_of(lab))
+
+    def start_draft(self, lab: str, t: str) -> None:
+        if t in self.worked:
+            self.tc.add("GS112", f"{lab} started again: a task is worked once")
+        self.worked.add(t)
+        self._check_fixups_first(lab)
+        task = self.tc.tasks.get(t, {})
+        if task.get("gate") == "human":
+            self.tc.add("GS108", f"{lab} started a task that waits on a person")
+
+    def start_assemble(self, lab: str) -> None:
+        self._check_fixups_first(lab)
+        live = self.pushed - self.settled
+        if len(live) >= self.tc.pol.max_in_flight:
+            self.tc.add(
+                "GS103",
+                f"{lab} started with {len(live)} PRs in flight (cap {self.tc.pol.max_in_flight})",
+            )
+
+    def _check_fixups_first(self, lab: str) -> None:
+        pol = self.tc.pol
+        owing = sorted(
+            k for k, v in self.owed.items() if v and self.fixups.get(k, 0) < pol.max_fixups
+        )
+        if owing:
+            self.tc.add(
+                "GS104",
+                f"{lab} started while fixups were owed for {', '.join(owing)}; fixups go first",
+            )
 
     def start_work(self, lab: str, t: str) -> None:
         pol = self.tc.pol
@@ -553,9 +780,10 @@ class Walk:
                 self.tc.add("GS108", f"{lab} started before its dependency {d} merged")
 
     def start_fixup(self, lab: str, t: str) -> None:
-        self.fixups[t] = self.fixups.get(t, 0) + 1
-        if self.fixups[t] > self.tc.pol.max_fixups:
-            self.tc.add("GS106", f"{lab} exceeds maxFixups {self.tc.pol.max_fixups}")
+        if lab.startswith("fixup:"):
+            self.fixups[t] = self.fixups.get(t, 0) + 1
+            if self.fixups[t] > self.tc.pol.max_fixups:
+                self.tc.add("GS106", f"{lab} exceeds maxFixups {self.tc.pol.max_fixups}")
         pending = self.owed.get(t) or []
         if not pending:
             repeats = self.repeats.get(t) or []
@@ -574,9 +802,12 @@ class Walk:
         t = task_of(lab)
         if is_central(lab) and r.get("checkout_clean") is False:
             self.need_cleanup = True
-        if lab.startswith("work:"):
+        if lab.startswith(("work:", "assemble:")):
             if r.get("status") == "pushed":
-                self.pushed.add(t)
+                if lab.startswith("work:") or (
+                    r.get("gate_passed") is True and r.get("verified_head_sha") == r.get("head_sha")
+                ):
+                    self.pushed.add(t)
             elif r.get("status") == "no_change" or (
                 r.get("status") == "covered" and r.get("covered_state") == "merged"
             ):
@@ -592,9 +823,9 @@ class Walk:
             self.settled.add(t)
         if v == "merged":
             self.merged.add(t)
-        if v != "needs_fix" or r.get("evidence_id") == "run-stale":
+        if v not in ("needs_fix", "eject_candidate") or r.get("evidence_id") == "run-stale":
             return
-        key = f"{r.get('problem')}@{r.get('head_sha')}"
+        key = f"{r.get('problem') or v}@{r.get('head_sha')}"
         if key in self.fixed.get(t, set()):
             # Already fixed on this head: watching again is correct, fixing is not.
             self.repeats.setdefault(t, []).append(key)

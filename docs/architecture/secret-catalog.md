@@ -92,16 +92,33 @@ So `clud sudo` is the parent of every sudo it runs.
    `sudo -n <command>` and never prompts. If sudo refuses the account
    ("may not run sudo", "not in the sudoers"), clud reports that and does not
    prompt.
-2. clud starts one `sudo -S -p clud-sudo-password-request -v` and discards
-   its output. sudo prints that marker each time it reads a password, on
-   every flavour.
-3. Each marker opens lokr's masked prompt, through the same path as askpass.
-   lokr uses the desktop dialog, or its masked TTY prompt where a controlling
-   terminal exists. clud writes the answer as one line to sudo's stdin pipe
-   and keeps the pipe open, so sudo runs its own retry loop. clud opens at
-   most three prompts. Closing stdin after one line would make sudo also try
-   an empty password, and `pam_faillock` counts that try. On Arch, which
-   ships `deny=3`, two typos then locked the account.
+2. clud starts one `sudo -S -p 'clud-sudo-password-request:%p' -v` and
+   discards its output. sudo prints that marker each time it reads a
+   password, on every flavour, with `%p` expanded to the account it asks for
+   (the root account under `targetpw`/`rootpw`). A flavour that leaves `%p`
+   unexpanded gets the login user's name instead.
+3. The first marker starts one `lokr request --session` (#3121 section 5.3,
+   `secret_prompt/session.rs`). lokr inherits one end of a private
+   `socketpair` as fd 3; clud sends `open` (command, host, account, reason,
+   requester, attempts, a deadline below sudo's `passwd_timeout`) and lokr
+   answers `submit` followed by the password as raw bytes in its own frame.
+   Nothing is written to a file, argv or the environment, and both sides
+   zeroize the buffer. clud writes the password as one line to sudo's stdin
+   pipe and keeps the pipe open, so sudo runs its own retry loop. A later
+   marker is a wrong password: clud sends `rejected` and the same window
+   clears its field and asks again, at most three times in all. sudo's
+   verdict ends the session with `accepted`, or with `rejected` and no
+   attempts left, which the window shows until the user closes it. Closing
+   stdin after one line would make sudo also try an empty password, and
+   `pam_faillock` counts that try. On Arch, which ships `deny=3`, two typos
+   then locked the account. When lokr reports that the window is not focused
+   (`focused:false` or the inactive banner), clud posts a desktop
+   notification (`notify-send` on Linux, `osascript` on macOS) and rings the
+   terminal bell, once per prompt.
+   Fallback order (section 5.4): when lokr reports no window and no terminal
+   is possible, or cannot be started, Linux uses the executable named by
+   `SUDO_ASKPASS`, reading one line from its stdout into memory (`Just this
+   once` only); otherwise clud exits 5 naming what is missing.
 4. clud runs `sudo -n <command>`, inheriting stdin and relaying output line
    by line. If sudo keeps no ticket (`timestamp_timeout=0`), clud runs
    `sudo -S -p '' <command>` with the password as the only stdin line instead,
@@ -110,14 +127,54 @@ So `clud sudo` is the parent of every sudo it runs.
    `-T`/`--command-timeout` passes through to bound the command.
 5. clud runs `sudo -k` to drop the ticket.
 
-**Session cache** (#3108, [DD-244](../DESIGN_DECISIONS.md#dd-244-clud-sudo-remembers-authorization-per-session-through-a-leader-process-never-the-password)).
-Inside a clud session the steps above run in a per-session leader process
-(`secret_prompt/sudo_cache.rs`, `platform/<os>/sudo_cache.rs`) that receives
-the caller's stdio by descriptor passing and stays the parent of every `sudo`,
-so one prompt covers follow-up commands for 5 idle minutes
-(`CLUD_SUDO_REMEMBER_SECS`; `0` turns it off; 4-hour cap). `clud sudo --forget`
-drops it at once. The password is never stored. A command the leader runs keeps
-going if its `clud sudo` caller is killed.
+**Durations** (#3121 section 6, [DD-244](../DESIGN_DECISIONS.md#dd-244-clud-sudo-remembers-authorization-per-session-through-a-leader-process-never-the-password)).
+The window offers **Just this once | 1 hour | 8 hours | 24 hours**, default
+once; the last choice is never remembered. Inside a clud session the steps
+above run in a per-session leader process (`secret_prompt/sudo_cache.rs`,
+`platform/<os>/sudo_cache.rs`) that receives the caller's stdio by
+descriptor passing and stays the parent of every `sudo`.
+
+- *Just this once*: the command runs, then `sudo -k`, and the leader exits.
+  No ticket outlives the call.
+- *1, 8 or 24 hours*: after sudo accepts the password, `sudo -n -v` checks
+  that sudo keeps a ticket at all. If it does not (`timestamp_timeout=0`) the
+  window shows Downgraded and the command still runs once. Otherwise the
+  leader keeps the ticket alive (`sudo -n -v` every 60 s) until an absolute
+  deadline counted from approval on `CLOCK_BOOTTIME` (Linux; macOS
+  `CLOCK_MONOTONIC` also counts sleep), then runs `sudo -k` and exits. A
+  follow-up `clud sudo` in the session runs without a prompt.
+- What clud learns (ticket kept or not; `timestamp_type=global`, found by
+  running `sudo -n true` under an intermediate shell, which only a
+  user-wide ticket satisfies) is cached per host and sudo binary in
+  `~/.clud/state/sudo-capabilities.json`. From the next prompt on, options
+  that cannot work are disabled with the reason, and with a global ticket the
+  helper line says `all of your processes on this computer` instead of `this
+  clud session`.
+- Caps: 24 hours for local requests, 4 hours through `clud remote` (8 and
+  24 hours disabled). The root-owned policy file
+  (`/etc/clud/policy.toml`, macOS `/Library/Application Support/clud/policy.toml`)
+  may set `[sudo] max_remember = "once" | "1h" | "8h" | "24h"` (longer options
+  show `Limited by this computer's policy.`) and `remember = "sudo-policy"`
+  (never refresh: sudo's own `timestamp_timeout` ends the grant). A file not
+  owned by root, or writable by group or others, is ignored with a warning;
+  one that does not parse limits everything to once.
+  `CLUD_SUDO_REMEMBER_SECS=0` hides the picker; a positive value caps every
+  grant at that many seconds. Outside a clud session only once is offered.
+- A grant ends at its deadline, on `clud sudo --forget` (this session) or
+  `--forget --all` (every session of this user), when the clud session
+  process that asked exits (the leader watches the `CLUD:<pid>` originator
+  of the first request), or when sudo refuses a refresh. Every end runs
+  `sudo -k`. `clud sudo --status` prints whether a grant is active, its
+  scope and time left. The leader also writes a `0600` metadata file beside
+  its socket (grant id, choice, scope, start, deadline) for `--status` and
+  crash cleanup; it grants nothing.
+- Notifications: one when a grant starts and one when it ends, and during
+  a grant one per privileged command, at most one a minute
+  (`CLUD_SUDO_NOTIFY_COMMANDS=0` turns those off). sudo's own log records
+  each command.
+
+The password is never stored. A command the leader runs keeps going if its
+`clud sudo` caller is killed.
 
 The password never appears in argv, the environment, the relayed output or
 sudo's log. `-A`/`SUDO_ASKPASS` is not used because sudo-rs rejects `-A`; `-S`
@@ -137,8 +194,40 @@ lokr). A sudo or PAM stall past 120 seconds is reported as a stall, not as a
 password problem.
 `clud sudo` refuses `-A`, `-S`, `-p`, `-k`, `-K`, `-v`, `-l`, `-e` and an
 interactive root shell with no command, because it owns those options. Other
-sudo options, such as `-u postgres`, pass through before the command. Windows
-is not supported.
+sudo options, such as `-u postgres`, pass through before the command.
+
+**Windows** ([#3121](https://github.com/talos-hq/clud/issues/3121) section 6.2)
+has no ticket and no password clud could usefully collect, so `clud sudo`
+asks for consent, not a password, and elevates through UAC:
+
+- An already elevated clud (or UAC off) runs the command directly and shows
+  nothing.
+- Otherwise lokr (0.1.4 or newer) opens a **consent** window: the command,
+  the agent's reason and the duration picker, with no password field;
+  Enter continues and Escape cancels (exit 3). An older lokr cannot draw it
+  and the call exits 5 naming lokr.
+- On Continue, clud starts itself elevated with `ShellExecuteExW("runas")` as
+  a broker (`clud sudo --internal-broker <spec>`); Windows shows UAC. No at
+  UAC exits 3, a policy refusal exits 1, and nothing runs in either case.
+- The broker listens on `\\.\pipe\clud-sudo-<user>-<session>`. Its DACL
+  gives the calling user's SID read and write only (no
+  `FILE_CREATE_PIPE_INSTANCE`, so a same-user process cannot add a rogue
+  instance) and Administrators full control; remote clients are rejected.
+  It serves only clients that are the same clud image and descendants of the
+  requesting clud session, and the client checks the server's image too. Each
+  command runs in the caller's directory and environment with the elevated
+  token; stdout, stderr and the exit code are relayed back. stdin is not
+  forwarded. Each command goes to the Application event log (source `clud`).
+- `Just this once` serves one command and exits. `1 hour | 8 hours | 24
+  hours` keep the broker until an absolute deadline (wall clock, so sleep
+  counts), `clud sudo --forget [--all]`, or the clud session's exit. The
+  record `%LOCALAPPDATA%\clud\sudo\<session>.json` is for `--status` and
+  `--forget --all`; it grants nothing.
+- The policy cap is `%ProgramData%\clud\policy.toml`, trusted only when owned
+  by Administrators, SYSTEM or TrustedInstaller with no write ACE for anyone
+  else. A standard user is asked by UAC for an administrator's credentials,
+  and the window says the command runs as that account.
+- sudo options (`-u ...`) are refused: there is no sudo.
 
 **Hook table.** The rule refuses plain `sudo cmd`, `sudo -v`, `sudo -l`,
 `sudo -k cmd`, `sudo -S ...` and `sudo -A ...`, including inside `bash -c`,

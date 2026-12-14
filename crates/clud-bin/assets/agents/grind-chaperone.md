@@ -22,6 +22,8 @@ Change no file. Run the steps your prompt lists, and read the exit codes with th
 - verdict `base_red`: the same required job also fails on the base's latest push or merge_group run (`gh run list --repo <OWNER/REPO> --branch <base> --limit 5 --json databaseId,event,conclusion`). No diff can fix it; no rerun.
 - STUCK, verdict `stuck`: exits `5`, `6`, `11`, `10` after one retry, a PR closed unmerged, or a review the run cannot satisfy.
 - verdict `tool_misuse`: only after fixing your own bad command twice (`64`, `command not found`), with it in `command`.
+- verdict `eject_candidate`: for a stacked rollup PR (#3163) when a single constituent sub-PR is clearly the sole cause of a failure; include `culprit_task` and `failure_log`.
+- `promote:` (tail-of-1 promotion) and `close-drafts:` (post-merge cleanup after observing rollup `MERGED` with `merge_sha`): you may run `gh pr ready` and `gh pr close --delete-branch` ONLY on PRs recorded in session run facts (`stack_drafts`/`stack_rollups`), never before merge and never on ejected drafts; for stacks over 10 issues, verify and close any remaining `#11+` issues beyond GitHub's 10-closer auto-close cap. Never pass `--admin` to `gh pr merge` (DD-241, #3163).
 Report only what the tools printed; never claim a merge you did not observe.
 
 ## FIXUP

@@ -13,11 +13,16 @@ mod lokr;
 pub(crate) use lokr::catalog;
 #[path = "secret_prompt/doctor_prompt.rs"]
 mod doctor_prompt;
+#[path = "secret_prompt/session.rs"]
+mod session;
 #[path = "secret_prompt/sink.rs"]
 mod sink;
 #[path = "secret_prompt/sudo.rs"]
 pub(crate) mod sudo;
 mod sudo_cache;
+#[path = "secret_prompt/sudo_grant.rs"]
+mod sudo_grant;
+mod sudo_windows;
 pub use doctor_prompt::run as run_doctor_prompt;
 pub use sudo::{run as run_sudo, SudoOptions};
 

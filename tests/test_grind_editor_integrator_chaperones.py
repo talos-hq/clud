@@ -420,7 +420,8 @@ def test_a_feature_stage_goal_has_a_chaperone_merge_into_the_feature_branch_with
         },
     )
     prompt = _prompts(out, "chaperone:g1")[0]
-    assert "gh pr merge <n> --admin --merge --repo o/r" in prompt
+    assert "gh pr merge <n> --merge --match-head-commit <sha> --repo o/r" in prompt
+    assert "--admin --merge" not in prompt
     assert "github/pr_merge.py" not in prompt
     assert "Closes #g1" in prompt
 

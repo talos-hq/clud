@@ -759,7 +759,10 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
     assert ".github/scripts/forge_artifact_transfer.py fetch" in fetch_section
     assert "--oidc" in fetch_section
     assert "--cache-url https://artifacts.forge-ci.com" in fetch_section
-    assert 'key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${BUNDLE_NAME}.tar"' in fetch_section
+    # A rerun attempt must also find the bundle a previous attempt's build
+    # uploaded, so the fetch walks the attempts back from the current one.
+    assert 'key="clud/${GITHUB_RUN_ID}/${attempt}/${BUNDLE_NAME}.tar"' in fetch_section
+    assert "for ((attempt = GITHUB_RUN_ATTEMPT; attempt >= 1; attempt--))" in fetch_section
     assert "--out bundle-archive" in fetch_section
     assert "--extract" in fetch_section
     assert "steps.forge-bundle-fetch.outputs.fetched != 'true'" in fetch_section
