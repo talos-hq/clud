@@ -26,6 +26,7 @@ workspace build because they use rustc internals and pin their own nightly.
   The daemon activity, event writer, handover, login environment, and process sampler are covered.
   Remote relay DNS, TLS, and verified-peer state also use bounded operations.
   The runner, PTY output, CLI parser, watchdogs, and installer child waits are covered.
+  Voice capture, transcription, Unix terminal resize, and dashboard diagnostics use bounded waits.
   As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_lokr_boundary` denies direct `sudo`/`gsudo`/`doas`/`pkexec`
   spawning or lookups, OS keyring / ad-hoc secret-prompt crate usage

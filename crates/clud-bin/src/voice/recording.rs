@@ -1,10 +1,12 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::audio::{
     downmix_and_resample, has_speech_peak, is_effectively_silent, MAX_CAPTURE_MS, MAX_SILENCE_PEAK,
     MIN_CAPTURE_MS, MIN_VAD_AFTER_SPEECH_MS, VAD_SILENCE_TAIL_MS,
 };
 use crate::platform::voice::MicCapture;
+use crate::sync::{Deadline, Mutex};
 
 pub(super) struct ActiveRecording {
     started_at: std::time::Instant,
@@ -100,7 +102,10 @@ impl ActiveRecording {
         // looking for a peak above the silence threshold. Holding the
         // lock for the full scan is fine — the audio thread only
         // appends, and the bounded slice keeps the hold short.
-        let new_offset = match self.samples.lock() {
+        let new_offset = match self.samples.lock_for(
+            Deadline::after(Duration::from_millis(2)),
+            Duration::from_millis(20),
+        ) {
             Ok(buffer) => {
                 let new_offset = buffer.len();
                 if new_offset > self.last_vad_offset {
@@ -137,12 +142,13 @@ impl ActiveRecording {
         self.stop_capture_backend()?;
 
         let samples = match Arc::try_unwrap(self.samples) {
-            Ok(samples) => samples
-                .into_inner()
-                .map_err(|_| "microphone sample buffer lock poisoned".to_string())?,
+            Ok(samples) => samples.into_inner(),
             Err(shared) => shared
-                .lock()
-                .map_err(|_| "microphone sample buffer lock poisoned".to_string())?
+                .lock_for(
+                    Deadline::after(Duration::from_millis(100)),
+                    Duration::from_millis(100),
+                )
+                .map_err(|error| format!("failed to drain microphone samples: {error}"))?
                 .clone(),
         };
 
