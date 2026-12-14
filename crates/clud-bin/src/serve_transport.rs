@@ -1,82 +1,77 @@
 //! Socket cancellation and bounded request draining for standalone gateways.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
+use crate::sync::{Deadline, DeadlineTcpStream, Mutex, MutexGuard};
+
+const SOCKET_REGISTRY_BUDGET: Duration = Duration::from_millis(100);
+const UNCONFIGURED_IO_BUDGET: Duration = Duration::from_secs(60);
+
+/// Holds cancellation handles only while an active connection owns its lease.
 #[derive(Default)]
-struct SocketState {
-    closed: bool,
-    next_id: usize,
-    sockets: HashMap<usize, TcpStream>,
+pub(crate) struct SocketRegistry {
+    closed: AtomicBool,
+    sockets: Mutex<Vec<Weak<TcpStream>>>,
 }
 
-/// Owns duplicate handles to in-flight upstream sockets, never credentials.
-#[derive(Default)]
-pub(crate) struct UpstreamSockets(Mutex<SocketState>);
-
-impl UpstreamSockets {
-    fn register(self: &Arc<Self>, stream: &TcpStream) -> io::Result<SocketLease> {
-        let socket = stream.try_clone()?;
-        let mut state = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("socket registry unavailable"))?;
-        if state.closed {
+impl SocketRegistry {
+    pub(crate) fn register(&self, stream: &TcpStream) -> io::Result<SocketLease> {
+        let socket = Arc::new(stream.try_clone()?);
+        let mut sockets = self.lock_live()?;
+        if self.is_closed() {
             let _ = socket.shutdown(Shutdown::Both);
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "gateway shutting down",
             ));
         }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1);
-        state.sockets.insert(id, socket);
-        Ok(SocketLease {
-            registry: Arc::clone(self),
-            id,
-        })
+        sockets.push(Arc::downgrade(&socket));
+        Ok(SocketLease { _socket: socket })
+    }
+
+    fn lock_live(&self) -> io::Result<MutexGuard<'_, Vec<Weak<TcpStream>>>> {
+        let mut sockets = self
+            .sockets
+            .lock_for(
+                Deadline::after(SOCKET_REGISTRY_BUDGET),
+                SOCKET_REGISTRY_BUDGET,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        sockets.retain(|socket| socket.strong_count() != 0);
+        Ok(sockets)
     }
 
     fn is_closed(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .closed
+        self.closed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        state.closed = true;
-        for socket in state.sockets.values() {
+    pub(crate) fn cancel(&self) -> io::Result<()> {
+        // Publish cancellation even when the registry is contended. A
+        // concurrent registration either appears in this snapshot or sees
+        // the closed flag while holding the same lock.
+        self.closed.store(true, Ordering::Release);
+        let sockets = std::mem::take(&mut *self.lock_live()?);
+        for socket in sockets.into_iter().filter_map(|socket| socket.upgrade()) {
             let _ = socket.shutdown(Shutdown::Both);
         }
+        Ok(())
     }
 }
 
-struct SocketLease {
-    registry: Arc<UpstreamSockets>,
-    id: usize,
-}
-
-impl Drop for SocketLease {
-    fn drop(&mut self) {
-        let mut state = self
-            .registry
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        state.sockets.remove(&self.id);
-    }
+pub(crate) struct SocketLease {
+    _socket: Arc<TcpStream>,
 }
 
 struct TrackedTlsConnector {
     tls: Arc<dyn ureq::TlsConnector>,
-    sockets: Arc<UpstreamSockets>,
+    sockets: Arc<SocketRegistry>,
 }
 
 impl ureq::TlsConnector for TrackedTlsConnector {
@@ -106,7 +101,7 @@ impl ureq::TlsConnector for TrackedTlsConnector {
 /// mode; WouldBlock means no bytes moved and can safely be retried on Windows.
 struct CancellableIo {
     inner: Box<dyn ureq::ReadWrite>,
-    sockets: Arc<UpstreamSockets>,
+    sockets: Arc<SocketRegistry>,
 }
 
 impl fmt::Debug for CancellableIo {
@@ -156,7 +151,7 @@ impl CancellableIo {
         } else {
             socket.read_timeout()?
         };
-        let deadline = original.map(|timeout| Instant::now() + timeout);
+        let deadline = Deadline::after(original.unwrap_or(UNCONFIGURED_IO_BUDGET));
         socket.set_nonblocking(true)?;
         let mut restore = BlockingRestore {
             inner: self.inner.as_mut(),
@@ -169,13 +164,13 @@ impl CancellableIo {
                     "gateway shutting down",
                 ));
             }
-            let remaining = deadline.map(|value| value.saturating_duration_since(Instant::now()));
-            if remaining.is_some_and(|value| value.is_zero()) {
+            let remaining = deadline.remaining();
+            if remaining.is_zero() {
                 break Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout"));
             }
             match operation(&mut *restore.inner) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::park_timeout(remaining.unwrap_or(POLL).min(POLL));
+                    std::thread::park_timeout(remaining.min(POLL));
                 }
                 result => break result,
             }
@@ -245,32 +240,22 @@ impl ureq::ReadWrite for TrackedStream {
 /// a reset that can discard the 401 response on Windows. Untrusted callers get
 /// at most 250ms and 64KiB of draining; no provider request or parsing occurs.
 pub(crate) fn drain_rejected_body(
-    stream: &mut TcpStream,
+    stream: &mut DeadlineTcpStream,
     mut remaining: usize,
     shutdown: &AtomicBool,
-) -> io::Result<()> {
+) {
     if remaining == 0 || remaining > 64 * 1024 {
-        return Ok(());
+        return;
     }
-    stream.set_nonblocking(true)?;
-    let mut restore = BlockingRestore {
-        inner: stream,
-        active: true,
-    };
-    let deadline = Instant::now() + Duration::from_millis(250);
+    stream.set_read_deadline(Deadline::after(Duration::from_millis(250)));
     let mut buffer = [0; 4096];
-    while remaining > 0 && Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
+    while remaining > 0 && !shutdown.load(Ordering::Acquire) {
         let count = remaining.min(buffer.len());
-        match restore.inner.read(&mut buffer[..count]) {
-            Ok(0) => break,
+        match stream.read(&mut buffer[..count]) {
+            Ok(0) | Err(_) => break,
             Ok(count) => remaining -= count,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::park_timeout(Duration::from_millis(1));
-            }
-            Err(_) => break,
         }
     }
-    restore.restore()
 }
 
 fn tls_config() -> Arc<ureq::rustls::ClientConfig> {
@@ -327,7 +312,7 @@ fn connector() -> Arc<dyn ureq::TlsConnector> {
 /// Use the same root set as ureq while retaining a cancellation handle.
 pub(crate) fn tracked_agent(
     builder: ureq::AgentBuilder,
-    sockets: &Arc<UpstreamSockets>,
+    sockets: &Arc<SocketRegistry>,
 ) -> ureq::Agent {
     builder
         // Provider credentials must never follow a redirect to another origin.
@@ -376,6 +361,29 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn cancel_publishes_shutdown_even_when_registry_is_contended() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let registry = SocketRegistry::default();
+        let _lease = registry.register(&socket).unwrap();
+        let state = registry.lock_live().unwrap();
+
+        assert_eq!(
+            registry.cancel().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(registry.is_closed());
+        drop(state);
+        assert!(
+            matches!(registry.register(&socket), Err(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        registry.cancel().unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
     fn plaintext_fixture_rejects_an_unverifiable_peer() {
         let result = ureq::TlsConnector::connect(
             &LoopbackFixtureConnector,
@@ -417,7 +425,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_server, _) = listener.accept().unwrap();
-        let sockets = Arc::new(UpstreamSockets::default());
+        let sockets = Arc::new(SocketRegistry::default());
         let (started_tx, started_rx) = mpsc::channel();
         let connector = TrackedTlsConnector {
             tls: Arc::new(BlockingConnector(started_tx)),
@@ -429,19 +437,21 @@ mod tests {
             done_tx.send(result.is_err()).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        sockets.cancel();
+        sockets.cancel().unwrap();
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets.lock_live().unwrap().is_empty());
     }
 
     #[test]
     fn rejected_request_drain_is_bounded_when_the_body_never_arrives() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_server, _) = listener.accept().unwrap();
         let started = Instant::now();
-        drain_rejected_body(&mut client, 100, &AtomicBool::new(false)).unwrap();
+        let deadline = Deadline::after(Duration::from_secs(2));
+        let mut client = DeadlineTcpStream::from_stream(client, deadline, deadline);
+        drain_rejected_body(&mut client, 100, &AtomicBool::new(false));
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
@@ -454,7 +464,7 @@ mod tests {
         client.set_read_timeout(Some(timeout)).unwrap();
         let mut stream = CancellableIo {
             inner: Box::new(client),
-            sockets: Arc::new(UpstreamSockets::default()),
+            sockets: Arc::new(SocketRegistry::default()),
         };
         let started = Instant::now();
         let error = stream.read(&mut [0_u8; 1]).unwrap_err();
@@ -482,7 +492,7 @@ mod tests {
         });
         let mut stream = CancellableIo {
             inner: Box::new(client),
-            sockets: Arc::new(UpstreamSockets::default()),
+            sockets: Arc::new(SocketRegistry::default()),
         };
         let mut bytes = [0; 4];
         stream.read_exact(&mut bytes).unwrap();
@@ -518,7 +528,7 @@ mod tests {
         let payload = vec![0x5a; 8 * 1024 * 1024];
         let mut stream = CancellableIo {
             inner: Box::new(client),
-            sockets: Arc::new(UpstreamSockets::default()),
+            sockets: Arc::new(SocketRegistry::default()),
         };
         stream.write_all(&payload).unwrap();
         drop(stream);
@@ -540,7 +550,7 @@ mod tests {
             observed_tx.send(bytes[..count].to_vec()).unwrap();
             let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         });
-        let sockets = Arc::new(UpstreamSockets::default());
+        let sockets = Arc::new(SocketRegistry::default());
         let agent = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .timeout(Duration::from_secs(3))
@@ -560,7 +570,7 @@ mod tests {
             .windows(b"tls-secret-canary".len())
             .any(|part| part == b"tls-secret-canary"));
         server.join().unwrap();
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets.lock_live().unwrap().is_empty());
     }
 
     #[test]
@@ -568,14 +578,14 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (_server, _) = listener.accept().unwrap();
-        let sockets = Arc::new(UpstreamSockets::default());
+        let sockets = Arc::new(SocketRegistry::default());
         let connector = TrackedTlsConnector {
             tls: Arc::new(PassthroughConnector),
             sockets: Arc::clone(&sockets),
         };
         let mut stream =
             ureq::TlsConnector::connect(&connector, "localhost", Box::new(client)).unwrap();
-        assert_eq!(sockets.0.lock().unwrap().sockets.len(), 1);
+        assert_eq!(sockets.lock_live().unwrap().len(), 1);
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut byte = [0_u8; 1];
@@ -583,11 +593,11 @@ mod tests {
             drop(stream);
             done_tx.send(result).unwrap();
         });
-        sockets.cancel();
+        sockets.cancel().unwrap();
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!matches!(result, Ok(count) if count > 0));
         worker.join().unwrap();
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets.lock_live().unwrap().is_empty());
     }
 
     #[test]
@@ -595,7 +605,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
-        let sockets = Arc::new(UpstreamSockets::default());
+        let sockets = Arc::new(SocketRegistry::default());
         let lease = sockets.register(&client).unwrap();
         let mut client = CancellableIo {
             inner: Box::new(client),
@@ -610,12 +620,12 @@ mod tests {
             done_tx.send(result).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        sockets.cancel();
+        sockets.cancel().unwrap();
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!matches!(result, Ok(count) if count > 0));
         worker.join().unwrap();
         drop(lease);
         assert!(sockets.register(&server).is_err());
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets.lock_live().unwrap().is_empty());
     }
 }

@@ -390,6 +390,9 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
         return false;
     };
     source.starts_with("gh_broker/")
+        || source == "serve_transport.rs"
+        || source == "codex_bridge/socket.rs"
+        || source == "codex_bridge/codex_chat.rs"
         || source == "gh_broker.rs"
         || source.starts_with("daemon/http/")
         || matches!(
