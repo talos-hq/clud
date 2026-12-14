@@ -105,3 +105,9 @@ pub(crate) fn reclaim_for_cli(
     };
     run_reclaim_with(&job, lookup, procs)
 }
+
+#[cfg(test)]
+pub(crate) fn with_no_container_mounts<T>(root: &Path, run: impl FnOnce() -> T) -> T {
+    let _mounts = super::source_guard::NoContainerMounts::under(root);
+    run()
+}
