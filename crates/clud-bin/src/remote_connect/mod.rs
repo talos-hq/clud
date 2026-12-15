@@ -113,7 +113,7 @@ pub fn run_download_alias(argv: &[OsString]) -> i32 {
         Ok(RemoteAliasCommand::Help) => {
             println!(
                 "usage: {program} [--help | --version]\n\n\
-                 Connects to clud.bot so Zach Vorhies can help in clud.bot/admin.\n\
+                 Connects to clud.bot so an operator can help in clud.bot/admin.\n\
                  Remote control still requires your explicit 'y' approval in this terminal.\n\
                  Press Ctrl+C at any time to disconnect."
             );
@@ -474,6 +474,109 @@ fn answers_inline() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// Legacy-server fallback when neither `by` nor `operator` is supplied.
+pub(super) const DEFAULT_OPERATOR: &str = "Zach Vorhies";
+const MAX_OPERATOR_NAME_CHARS: usize = 64;
+
+fn is_invisible_or_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Consume an ANSI string sequence (OSC/DCS/SOS/PM/APC) up to BEL (`\x07`),
+/// 7-bit ST (`ESC \`), or 8-bit ST (`\u{009C}`).
+fn consume_st_terminated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(ch) = chars.next() {
+        if ch == '\x07' || ch == '\u{009C}' {
+            break;
+        }
+        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+/// Sanitize a server-supplied operator display name before rendering in the
+/// user's terminal: strip ANSI CSI/OSC/DCS/SOS/PM/APC/ESC sequences, C0/DEL/C1
+/// controls, and Unicode invisible/format/Bidi characters; collapse whitespace;
+/// and bound length.
+pub(super) fn sanitize_operator_name(raw: &str) -> Option<String> {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ <params/intermediates> <final 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                // OSC/DCS/SOS/PM/APC: ESC ] / P / X / ^ / _ ... (BEL or ST)
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    consume_st_terminated(&mut chars);
+                }
+                // Other 2-byte ESC sequence.
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        // 8-bit CSI (0x9B)
+        if c == '\u{009B}' {
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        // 8-bit DCS/SOS/OSC/PM/APC (0x90/0x98/0x9D/0x9E/0x9F) terminated by BEL or ST
+        if matches!(
+            c,
+            '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}'
+        ) {
+            consume_st_terminated(&mut chars);
+            continue;
+        }
+        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C') {
+            stripped.push(' ');
+            continue;
+        }
+        if c.is_control() || is_invisible_or_format(c) {
+            continue;
+        }
+        stripped.push(c);
+    }
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bounded: String = collapsed.chars().take(MAX_OPERATOR_NAME_CHARS).collect();
+    let trimmed = bounded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 struct State {
     console: console::Console,
     /// Declared before `terminal`: on drop (Ctrl+C, a lost server) sudo is
@@ -488,6 +591,8 @@ struct State {
     proxy: Option<proxy::SessionProxy>,
     /// Model requests on the session socket, when `hello` offers channel 2.
     bridge: Option<bridge::Bridge>,
+    /// Sanitized friendly name of the assigned/requesting operator, when sent.
+    operator_name: Option<String>,
     connected: bool,
     granted: bool,
     /// The request the user's grant answered; a resumed session keeps control
@@ -522,6 +627,7 @@ impl State {
             size: size::SessionSize::default(),
             proxy: None,
             bridge: None,
+            operator_name: None,
             connected: false,
             granted: false,
             grant_id: None,
@@ -583,13 +689,37 @@ impl State {
         }
     }
 
-    fn ask(&mut self, id: &str) {
+    fn note_operator(&mut self, raw: Option<&str>) {
+        if let Some(name) = raw.and_then(sanitize_operator_name) {
+            self.operator_name = Some(name);
+        }
+    }
+
+    fn consent_operator(&self, explicit: Option<&str>) -> String {
+        explicit
+            .and_then(sanitize_operator_name)
+            .or_else(|| self.operator_name.clone())
+            .unwrap_or_else(|| DEFAULT_OPERATOR.to_owned())
+    }
+
+    fn format_control_question(&self, explicit: Option<&str>) -> String {
+        let operator = self.consent_operator(explicit);
+        crate::yes_no::question(
+            &format!("Allow Remote Control by {operator}?"),
+            crate::yes_no::Default::No,
+        )
+    }
+
+    fn format_control_granted(&self, explicit: Option<&str>) -> String {
+        let operator = self.consent_operator(explicit);
+        format!("Remote control granted to {operator}.")
+    }
+
+    fn ask(&mut self, id: &str, by: Option<&str>) {
+        self.note_operator(by);
         self.pending = Some(id.to_owned());
         self.answer = None;
-        let question = crate::yes_no::question(
-            "Allow Remote Control by Zach Vorhies?",
-            crate::yes_no::Default::No,
-        );
+        let question = self.format_control_question(by);
         if self.inline {
             crate::platform::console_echo::flush_stdin();
             self.console.prompt(question);
@@ -707,9 +837,16 @@ impl State {
     ) -> Result<bool, String> {
         let reply = match event["type"].as_str() {
             Some("sudo_request") => {
+                let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
+                self.note_operator(explicit);
+                let operator = self.consent_operator(explicit);
                 let ready = self.granted && self.terminal.id().is_some();
-                self.sudo
-                    .on_request(event["request_id"].as_str(), ready, &self.console)
+                self.sudo.on_request(
+                    event["request_id"].as_str(),
+                    ready,
+                    Some(&operator),
+                    &self.console,
+                )
             }
             Some("sudo_drop") => self.sudo.on_drop(&self.console),
             _ => return Ok(false),
@@ -938,7 +1075,7 @@ impl State {
             self.answer = None;
             self.granted = true;
             self.grant_id = grant.map(str::to_owned);
-            self.console.line("Remote control granted to Zach Vorhies.");
+            self.console.line(self.format_control_granted(None));
         }
     }
 
@@ -963,7 +1100,7 @@ impl State {
             // Still on screen and unanswered: never ask twice.
             _ if self.pending.as_deref() == Some(id) => Ok(()),
             _ => {
-                self.ask(id);
+                self.ask(id, None);
                 Ok(())
             }
         }
@@ -981,46 +1118,67 @@ impl State {
         }
     }
 
+    fn handle_hello(
+        &mut self,
+        event: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<bool, String> {
+        self.size.hello(event);
+        self.note_operator(
+            event["operator"]
+                .as_str()
+                .or_else(|| event["resume"]["operator"].as_str()),
+        );
+        self.connected = matches!(event["state"].as_str(), Some("accepted" | "connected"));
+        self.resumes = event["resume"].is_object();
+        send(socket, caps(self.inline))?;
+        if let Some(mut proxy) = self.proxy.take() {
+            self.bridge = bridge::offer(event, &mut proxy)?;
+            self.terminal.configure_proxy(proxy)?;
+        }
+        if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
+            self.revoke();
+            self.console.line(message);
+            return Ok(true);
+        }
+        if std::mem::take(&mut self.resuming) {
+            self.resume(event, socket)?;
+        }
+        Ok(false)
+    }
+
     fn event(&mut self, event: &Value, socket: &mut transport::Socket) -> Result<bool, String> {
         if self.sudo_event(event, socket)? || self.pty_event(event, socket)? {
             return Ok(false);
         }
         match event["type"].as_str().unwrap_or("") {
-            "hello" => {
-                self.size.hello(event);
-                self.connected = matches!(event["state"].as_str(), Some("accepted" | "connected"));
-                self.resumes = event["resume"].is_object();
-                send(socket, caps(self.inline))?;
-                if let Some(mut proxy) = self.proxy.take() {
-                    self.bridge = bridge::offer(event, &mut proxy)?;
-                    self.terminal.configure_proxy(proxy)?;
-                }
-                if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
-                    self.revoke();
-                    self.console.line(message);
-                    return Ok(true);
-                }
-                if std::mem::take(&mut self.resuming) {
-                    self.resume(event, socket)?;
-                }
-            }
+            "hello" => return self.handle_hello(event, socket),
             "state" if event["state"] == "accepted" => {
                 self.connected = true;
-                self.console.line("Operator accepted the connection.");
+                self.note_operator(event["operator"].as_str());
+                match &self.operator_name {
+                    Some(name) => self
+                        .console
+                        .line(format!("{name} accepted the connection.")),
+                    None => self.console.line("Operator accepted the connection."),
+                }
             }
             "control_request" if self.connected && self.pending.is_none() => {
                 if let Some(id) = event["request_id"].as_str() {
-                    self.ask(id);
+                    let by = event["by"].as_str().or_else(|| event["operator"].as_str());
+                    self.ask(id, by);
                 }
             }
             "control_granted"
                 if self.approved.is_some()
                     && event["request_id"].as_str() == self.approved.as_deref() =>
             {
+                let by = event["by"].as_str().or_else(|| event["operator"].as_str());
+                self.note_operator(by);
                 self.grant_id = self.approved.take();
                 self.answer = None;
                 self.granted = true;
-                self.console.line("Remote control granted to Zach Vorhies.");
+                self.console.line(self.format_control_granted(by));
             }
             "control_revoked" => {
                 self.sudo.shutdown(&self.console);
@@ -1031,7 +1189,12 @@ impl State {
             }
             "message" => {
                 if let Some(body) = event["body"].as_str() {
-                    self.console.line(format!("Operator: {body}"));
+                    let sender = event["from_name"]
+                        .as_str()
+                        .and_then(sanitize_operator_name)
+                        .or_else(|| self.operator_name.clone());
+                    let label = sender.as_deref().unwrap_or("Operator");
+                    self.console.line(format!("{label}: {body}"));
                 }
             }
             "open_url" => open_url::handle(

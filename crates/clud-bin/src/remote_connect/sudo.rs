@@ -17,7 +17,6 @@ use std::sync::mpsc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-const OPERATOR: &str = "Zach Vorhies";
 /// How long revoke, disconnect and Ctrl+C wait for the leader's `sudo -k`.
 const DROP_WAIT: Duration = Duration::from_secs(1);
 
@@ -66,12 +65,15 @@ pub(super) fn advertised(inline: bool) -> bool {
 }
 
 /// The question, exactly as the user sees it.
-pub(super) fn consent_lines() -> [String; 3] {
+pub(super) fn consent_lines(operator: Option<&str>) -> [String; 3] {
+    let operator = operator
+        .and_then(super::sanitize_operator_name)
+        .unwrap_or_else(|| super::DEFAULT_OPERATOR.to_owned());
     [
-        format!("{OPERATOR} is asking for administrator (sudo) access for up to 4 hours."),
+        format!("{operator} is asking for administrator (sudo) access for up to 4 hours."),
         "Changes made as root stay after sudo ends.".to_owned(),
         crate::yes_no::question(
-            &format!("Allow sudo for {OPERATOR}?"),
+            &format!("Allow sudo for {operator}?"),
             crate::yes_no::Default::No,
         ),
     ]
@@ -142,6 +144,8 @@ pub(super) struct Sudo {
     /// Held only while the password is being typed.
     echo: Option<EchoGuard>,
     user: String,
+    /// Sanitized friendly name of the operator requesting/holding sudo.
+    operator: String,
 }
 
 impl Sudo {
@@ -155,6 +159,7 @@ impl Sudo {
             request: None,
             echo: None,
             user,
+            operator: super::DEFAULT_OPERATOR.to_owned(),
         }
     }
 
@@ -189,6 +194,7 @@ impl Sudo {
         &mut self,
         request_id: Option<&str>,
         ready: bool,
+        operator: Option<&str>,
         console: &Console,
     ) -> Option<Value> {
         match self.phase {
@@ -203,6 +209,9 @@ impl Sudo {
         if link.send(b"probe\n").is_err() {
             return Some(state_event(request_id, Wire::Unavailable));
         }
+        self.operator = operator
+            .and_then(super::sanitize_operator_name)
+            .unwrap_or_else(|| super::DEFAULT_OPERATOR.to_owned());
         self.request = request_id.map(str::to_owned);
         self.phase = Phase::Probing;
         console.hold(true);
@@ -223,11 +232,8 @@ impl Sudo {
             self.phase = Phase::Dropping;
             return None;
         }
-        Some(self.finish(
-            Wire::Dropped,
-            &format!("Sudo for {OPERATOR} is off."),
-            console,
-        ))
+        let message = format!("Sudo for {} is off.", self.operator);
+        Some(self.finish(Wire::Dropped, &message, console))
     }
 
     /// A line the user typed while this flow wanted one.
@@ -300,11 +306,8 @@ impl Sudo {
                 // The shell (and with it the leader and its ticket) ended.
                 self.link = None;
                 (self.phase != Phase::Idle).then(|| {
-                    self.finish(
-                        Wire::Dropped,
-                        &format!("Sudo for {OPERATOR} is off."),
-                        console,
-                    )
+                    let message = format!("Sudo for {} is off.", self.operator);
+                    self.finish(Wire::Dropped, &message, console)
                 })
             }
         }
@@ -313,17 +316,16 @@ impl Sudo {
     fn on_reply(&mut self, reply: Reply, console: &Console) -> Option<Value> {
         let phase = self.phase;
         match (reply, phase) {
-            (Reply::Dropped, _) => Some(self.finish(
-                Wire::Dropped,
-                &format!("Sudo for {OPERATOR} is off."),
-                console,
-            )),
+            (Reply::Dropped, _) => {
+                let message = format!("Sudo for {} is off.", self.operator);
+                Some(self.finish(Wire::Dropped, &message, console))
+            }
             (_, Phase::Dropping) => None,
             (Reply::NeedsPassword, Phase::Probing) => {
                 // Discard uncommitted local typing (e.g. `sudo` typed into a
                 // watch-only terminal) before asking `[y/N]` (#3039).
                 console_echo::flush_stdin();
-                let [first, second, question] = consent_lines();
+                let [first, second, question] = consent_lines(Some(&self.operator));
                 console.line(first);
                 console.line(second);
                 console.prompt(question);
@@ -333,7 +335,8 @@ impl Sudo {
             (Reply::NoPassword, Phase::Probing) => {
                 console.hold(false);
                 console.line(format!(
-                    "[clud] {OPERATOR} can already use sudo on this computer without a password."
+                    "[clud] {} can already use sudo on this computer without a password.",
+                    self.operator
                 ));
                 self.phase = Phase::Active(None);
                 Some(self.event(Wire::Active(None)))
@@ -354,8 +357,9 @@ impl Sudo {
             (Reply::Active { until }, Phase::Validating(_)) => {
                 console.hold(false);
                 console.line(format!(
-                    "Sudo is on for {OPERATOR} for up to 4 hours. \
-                     Press Ctrl+C to end the session and sudo."
+                    "Sudo is on for {} for up to 4 hours. \
+                     Press Ctrl+C to end the session and sudo.",
+                    self.operator
                 ));
                 self.phase = Phase::Active(Some(until));
                 Some(self.event(Wire::Active(Some(until))))
@@ -366,11 +370,13 @@ impl Sudo {
                  there is no setuid sudo, or its sudo policy cannot be shared.",
                 console,
             )),
-            (Reply::Expired, _) => Some(self.finish(
-                Wire::Expired,
-                &format!("Sudo for {OPERATOR} ended after 4 hours; it must be approved again."),
-                console,
-            )),
+            (Reply::Expired, _) => {
+                let message = format!(
+                    "Sudo for {} ended after 4 hours; it must be approved again.",
+                    self.operator
+                );
+                Some(self.finish(Wire::Expired, &message, console))
+            }
             _ => None,
         }
     }
