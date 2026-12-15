@@ -153,7 +153,7 @@ runs:
     # cache-key-suffix is the target triple: the cache is now fragmented only
     # by what actually changes the artifacts, not by job type.
     - name: Setup soldr
-      uses: forge-ci/setup-soldr@77d2e8cf4712f3191eec44130e6d1e484980ea07 # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
+      uses: forge-ci/setup-soldr@8c656d965ab303ec48d99d1c57bc00c9e7ad453a # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
       env:
         # Must be exported for THIS step, not just declared as an input:
         # setup-soldr's managed-tool lookups read it from the environment. A
