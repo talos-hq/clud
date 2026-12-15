@@ -52,6 +52,11 @@ def _run(
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
         launch = Path(temp_dir) / clud.name
         copy_launcher(clud, launch)
+        if cwd is None:
+            effective_cwd = Path(temp_dir) / "cwd"
+            effective_cwd.mkdir()
+        else:
+            effective_cwd = cwd
         return process.run(
             [str(launch), *args],
             capture_output=True,
@@ -59,7 +64,7 @@ def _run(
             timeout=_TIMEOUT,
             env=env,
             input=input_data,
-            cwd=cwd,
+            cwd=effective_cwd,
         )
 
 
