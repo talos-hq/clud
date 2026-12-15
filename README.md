@@ -5,8 +5,8 @@
 **Claude &amp; Codex CLI with safety 3rd and God Mode always: Claude, Codex and DeepSeek on the Claude Code harness.**
 
 <a href="https://talosbot.ai"><img src="https://img.shields.io/badge/talosbot.ai-C89B63?style=for-the-badge&labelColor=0B0D10" alt="talosbot.ai"></a>
-[![CI](https://github.com/zackees/clud/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/zackees/clud/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
-[![Auto Release](https://github.com/zackees/clud/actions/workflows/auto-release.yml/badge.svg?event=push)](https://github.com/zackees/clud/actions/workflows/auto-release.yml?query=event%3Apush)
+[![CI](https://github.com/talos-hq/clud/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/talos-hq/clud/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![Auto Release](https://github.com/talos-hq/clud/actions/workflows/auto-release.yml/badge.svg?event=push)](https://github.com/talos-hq/clud/actions/workflows/auto-release.yml?query=event%3Apush)
 
 </div>
 
@@ -63,13 +63,13 @@ on native Linux/Windows/macOS runners — see
 **macOS / Linux**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zackees/clud/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/talos-hq/clud/main/install.sh | sh
 ```
 
 **Windows (PowerShell — 64-bit Windows 10 or newer)**
 
 ```powershell
-irm https://raw.githubusercontent.com/zackees/clud/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/talos-hq/clud/main/install.ps1 | iex
 ```
 
 Windows requires **64-bit Windows 10 or newer** (Windows 10/11); Windows 7, 8, and 8.1 are not supported because the native binary imports Windows 8+/10+ APIs from Rust's standard library (including `GetSystemTimePreciseAsFileTime`) and relies on ConPTY.

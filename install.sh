@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # One-line installer for clud — the fast Rust CLI for Claude Code and Codex.
 #
-#   curl -fsSL https://raw.githubusercontent.com/zackees/clud/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/talos-hq/clud/main/install.sh | sh
 #
 # What this does:
 #   1. Ensures `uv` (https://docs.astral.sh/uv) is installed (idempotent;

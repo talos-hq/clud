@@ -43,9 +43,9 @@ dependencies = [
 mcp = []
 
 [project.urls]
-Homepage = "https://github.com/zackees/clud"
-Repository = "https://github.com/zackees/clud"
-Issues = "https://github.com/zackees/clud/issues"
+Homepage = "https://github.com/talos-hq/clud"
+Repository = "https://github.com/talos-hq/clud"
+Issues = "https://github.com/talos-hq/clud/issues"
 
 [dependency-groups]
 # Everything needed to RUN the test suites and nothing needed to BUILD.
