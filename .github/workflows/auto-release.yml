@@ -1134,6 +1134,36 @@ jobs:
           RESULT: ${{ needs.verify-published-installer.result }}
         run: test "$RESULT" = success
 
+  # Channel-agnostic post-acceptance signal (DD-223): downstream consumers
+  # subscribe to `stable-release-accepted` in their own workflows so Auto
+  # Release never references or depends on any external package channel.
+  notify-stable-release:
+    name: Emit stable-release-accepted repository dispatch
+    needs: [preflight, released-acceptance-gate]
+    if: ${{ !inputs.notarize_only }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Mint repository-dispatch App token
+        id: dispatch-app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
+        with:
+          app-id: ${{ vars.CLUD_REFRESH_APP_ID }}
+          private-key: ${{ secrets.CLUD_REFRESH_APP_PRIVATE_KEY }}
+          owner: talos-hq
+          repositories: clud
+      - name: Dispatch stable-release-accepted event
+        env:
+          GH_TOKEN: ${{ steps.dispatch-app.outputs.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: |
+          jq -n --arg tag "$RELEASE_TAG" \
+            '{event_type: "stable-release-accepted", client_payload: {tag: $tag}}' \
+            | gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input -
+
   rollback-public:
     name: Restore previous public stable after post-promotion failure
     if: always() && !inputs.notarize_only && needs.publish-pypi.result == 'success' && needs.released-acceptance-gate.result != 'success'

@@ -179,15 +179,39 @@ def test_auto_release_has_no_homebrew_job():
 def test_homebrew_tap_triggers_only_after_a_stable_release_or_by_dispatch():
     tap = load(WORKFLOWS / "homebrew-tap.yml")
     triggers = tap[True]  # PyYAML reads the bare `on` key as boolean true.
-    assert set(triggers) == {"workflow_run", "release", "workflow_dispatch"}
+    assert set(triggers) == {
+        "workflow_run",
+        "repository_dispatch",
+        "release",
+        "workflow_dispatch",
+    }
     # Auto Release promotes with GITHUB_TOKEN, which starts no `release` run,
-    # so completion of the release run is the automatic trigger.
+    # and workflow_run does not fire across all release dispatch paths (e.g.
+    # tag-ref workflow_dispatch); Auto Release emits a channel-agnostic
+    # `stable-release-accepted` repository_dispatch after acceptance passes.
     assert triggers["workflow_run"] == {"workflows": ["Auto Release"], "types": ["completed"]}
+    assert triggers["repository_dispatch"] == {"types": ["stable-release-accepted"]}
     # `released` fires only for stable releases, never a prerelease.
     assert triggers["release"] == {"types": ["released"]}
     assert triggers["workflow_dispatch"]["inputs"]["tag"]["required"] is True
     assert "workflow_call" not in triggers
     assert tap["permissions"] == {"contents": "read"}
+
+
+def test_auto_release_emits_channel_agnostic_stable_release_dispatch():
+    release = load(WORKFLOWS / "auto-release.yml")
+    job = release["jobs"]["notify-stable-release"]
+    assert job["needs"] == ["preflight", "released-acceptance-gate"]
+    assert job["continue-on-error"] is True
+    assert not channel_hits(job), "dispatch job must remain channel-agnostic (DD-223)"
+    token_step = next(s for s in job["steps"] if s.get("id") == "dispatch-app")
+    assert token_step["uses"].startswith("actions/create-github-app-token@")
+    assert token_step["with"]["app-id"] == "${{ vars.CLUD_REFRESH_APP_ID }}"
+    assert token_step["with"]["private-key"] == "${{ secrets.CLUD_REFRESH_APP_PRIVATE_KEY }}"
+    assert token_step["with"]["repositories"] == "clud"
+    dispatch_step = next(s for s in job["steps"] if "dispatches" in s.get("run", ""))
+    assert dispatch_step["env"]["RELEASE_TAG"] == "${{ needs.preflight.outputs.release_tag }}"
+    assert "stable-release-accepted" in dispatch_step["run"]
 
 
 def tap_step(step_id):
@@ -208,8 +232,10 @@ def test_homebrew_tap_workflow_run_publishes_the_runs_own_tag():
     step = tap_step("tag")
     assert step["env"]["RUN_TAG"] == "${{ github.event.workflow_run.head_branch }}"
     assert step["env"]["RUN_CONCLUSION"] == "${{ github.event.workflow_run.conclusion }}"
+    assert step["env"]["REPO_DISPATCH_TAG"] == "${{ github.event.client_payload.tag }}"
     assert "releases/latest" not in step["run"]
     assert 'tag="$RUN_TAG"' in step["run"]
+    assert 'tag="$REPO_DISPATCH_TAG"' in step["run"]
     assert '[ "$RUN_CONCLUSION" = success ] || skip' in step["run"], (
         "a failed or rolled-back release run must leave the tap alone"
     )
@@ -241,6 +267,7 @@ def run_compare(tmp_path, monkeypatch, tag, published, event="workflow_run"):
     return out.read_text()
 
 
+@pytest.mark.parametrize("event", ["workflow_run", "repository_dispatch"])
 @pytest.mark.parametrize(
     ("tag", "published", "changed"),
     [
@@ -252,8 +279,10 @@ def run_compare(tmp_path, monkeypatch, tag, published, event="workflow_run"):
         ("2.9.9", formula("2.10.0"), "false"),
     ],
 )
-def test_homebrew_tap_never_downgrades_the_formula(tmp_path, monkeypatch, tag, published, changed):
-    assert run_compare(tmp_path, monkeypatch, tag, published) == f"changed={changed}\n"
+def test_homebrew_tap_never_downgrades_the_formula(
+    tmp_path, monkeypatch, event, tag, published, changed
+):
+    assert run_compare(tmp_path, monkeypatch, tag, published, event=event) == f"changed={changed}\n"
 
 
 def test_homebrew_tap_dispatched_downgrade_fails(tmp_path, monkeypatch):

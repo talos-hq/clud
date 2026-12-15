@@ -13,6 +13,11 @@ on:
   workflow_run:
     workflows: [Auto Release]
     types: [completed]
+  # Channel-agnostic signal emitted by Auto Release after released acceptance
+  # passes using the clud-refresh App token. Covers tag-ref workflow_dispatch
+  # runs where GitHub does not reliably fire workflow_run on the default branch.
+  repository_dispatch:
+    types: [stable-release-accepted]
   # A promotion to stable made by a person or a non-GITHUB_TOKEN credential.
   # `released` never fires for a prerelease, and the job re-checks the state.
   release:
@@ -44,6 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
+          REPO_DISPATCH_TAG: ${{ github.event.client_payload.tag }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
           # Auto Release is dispatched on (or pushed as) the tag, so the run's
           # head_branch is the tag it released, e.g. 2.8.69.
@@ -56,6 +62,7 @@ jobs:
           # names its tag, and that one release is checked directly.
           case "$EVENT" in
             workflow_dispatch) tag="$DISPATCH_TAG" ;;
+            repository_dispatch) tag="$REPO_DISPATCH_TAG" ;;
             release) tag="$EVENT_TAG" ;;
             workflow_run)
               # A failed run, including one whose rollback-public demoted the
