@@ -9,8 +9,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::sync::{wait_until, Condvar, Deadline, Mutex, WaitError};
 
 use base64::Engine as _;
 use kernal_api::hash::Sha256Hasher as Sha256;
@@ -72,6 +74,8 @@ pub enum ReadError {
     /// Below the rate-limit floor with nothing stored to serve: the shim
     /// runs the real `gh`.
     Deferred,
+    FlightTimedOut,
+    Synchronization(WaitError),
     Failed(String),
 }
 
@@ -80,7 +84,9 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::Failed(_) => Outcome::Error,
+            ReadError::Failed(_) | ReadError::FlightTimedOut | ReadError::Synchronization(_) => {
+                Outcome::Error
+            }
         }
     }
 }
@@ -232,29 +238,29 @@ struct Flight {
 }
 
 impl Flight {
-    /// The leader's result, or `None` once `limit` passes without one.
-    fn wait(&self, limit: Duration) -> Option<Result<Response, ReadError>> {
-        let deadline = Instant::now() + limit;
-        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
+    fn wait_until(&self, deadline: Deadline) -> Result<Response, ReadError> {
+        let mut slot = self
+            .result
+            .lock_for(deadline, FLIGHT_STATE_BUDGET)
+            .map_err(|_| ReadError::FlightTimedOut)?;
         loop {
             if let Some(result) = slot.as_ref() {
-                return Some(result.clone());
+                return result.clone();
             }
-            let left = deadline.checked_duration_since(Instant::now())?;
-            slot = self
-                .ready
-                .wait_timeout(slot, left)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+            slot =
+                wait_until(&self.ready, slot, deadline).map_err(|_| ReadError::FlightTimedOut)?;
         }
     }
 
-    fn finish(&self, result: Result<Response, ReadError>) {
-        let mut slot = self.result.lock().unwrap_or_else(|p| p.into_inner());
+    fn finish(&self, result: Result<Response, ReadError>) -> Result<(), WaitError> {
+        let mut slot = self
+            .result
+            .lock_for(Deadline::after(FLIGHT_STATE_BUDGET), FLIGHT_STATE_BUDGET)?;
         if slot.is_none() {
             *slot = Some(result);
         }
         self.ready.notify_all();
+        Ok(())
     }
 }
 
@@ -265,9 +271,9 @@ pub struct GhBroker {
     store: Mutex<Option<Arc<Store>>>,
     upstream: Box<dyn Upstream>,
     clock: Clock,
-    flights: Mutex<HashMap<String, Arc<Flight>>>,
+    flights: Mutex<HashMap<String, Weak<Flight>>>,
     budget: Budget,
-    reserve_pct: ReservePct,
+    reserve_pct: SettingsReserve,
     /// How a blocked subscription waits (ms); tests advance a fake clock.
     sleep: Sleep,
     /// How long a read joining another read's fetch waits for it (#3206).
@@ -282,18 +288,27 @@ pub type Sleep = Box<dyn Fn(u64) + Send + Sync>;
 
 /// The rate-limit reserve in percent, read when a refresh is due.
 pub type ReservePct = Box<dyn Fn() -> u64 + Send + Sync>;
+type SettingsReserve = Box<dyn Fn() -> Result<u64, WaitError> + Send + Sync>;
+
+// Flight state only publishes an Arc-backed response or updates the key map.
+const FLIGHT_STATE_BUDGET: Duration = Duration::from_secs(1);
+// Lazy redb opening can run filesystem recovery before publishing the store.
+const STORE_OPEN_BUDGET: Duration = Duration::from_secs(5);
+// The reserve cache only copies a timestamp and percentage under its lock.
+const RESERVE_CACHE_BUDGET: Duration = Duration::from_secs(1);
 
 /// The daemon's reserve: `CLUD_GH_BROKER_RESERVE_PCT`, else the setting
 /// `git.gh_read_broker_reserve_pct`, else 10%. The setting is re-read at
 /// most once a minute.
-fn reserve_from_settings() -> ReservePct {
+fn reserve_from_settings() -> SettingsReserve {
     let cache: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     Box::new(move || {
         let now = unix_ms();
-        let mut slot = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, pct)) = *slot {
+        let cached =
+            *cache.lock_for(Deadline::after(RESERVE_CACHE_BUDGET), RESERVE_CACHE_BUDGET)?;
+        if let Some((at, pct)) = cached {
             if now.saturating_sub(at) < 60_000 {
-                return pct;
+                return Ok(pct);
             }
         }
         let env = std::env::var("CLUD_GH_BROKER_RESERVE_PCT").ok();
@@ -301,8 +316,9 @@ fn reserve_from_settings() -> ReservePct {
             .ok()
             .flatten();
         let pct = super::budget::reserve_pct_from(env.as_deref(), setting);
-        *slot = Some((now, pct));
-        pct
+        *cache.lock_for(Deadline::after(RESERVE_CACHE_BUDGET), RESERVE_CACHE_BUDGET)? =
+            Some((now, pct));
+        Ok(pct)
     })
 }
 
@@ -317,12 +333,13 @@ impl GhBroker {
     /// The daemon's broker: store opened lazily on the first read, real
     /// `gh` upstream, wall clock.
     pub fn for_state_dir(state_dir: &Path) -> Self {
-        Self::new(
+        let mut broker = Self::new(
             state_dir.join(super::STORE_FILE),
             Box::new(super::upstream::GhCli),
             Box::new(unix_ms),
-        )
-        .with_reserve(reserve_from_settings())
+        );
+        broker.reserve_pct = reserve_from_settings();
+        broker
     }
 
     pub fn new(store_path: PathBuf, upstream: Box<dyn Upstream>, clock: Clock) -> Self {
@@ -333,7 +350,7 @@ impl GhBroker {
             clock,
             flights: Mutex::new(HashMap::new()),
             budget: Budget::default(),
-            reserve_pct: Box::new(|| super::budget::DEFAULT_RESERVE_PCT),
+            reserve_pct: Box::new(|| Ok(super::budget::DEFAULT_RESERVE_PCT)),
             sleep: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
             flight_wait: FLIGHT_WAIT,
         }
@@ -350,19 +367,25 @@ impl GhBroker {
     /// drop the dead flight so the next read leads a fresh one instead of
     /// joining it forever (#3206).
     fn await_flight(&self, key: &str, flight: &Arc<Flight>) -> Result<Response, ReadError> {
-        if let Some(result) = flight.wait(self.flight_wait) {
-            return result;
+        let result = flight.wait_until(Deadline::after(self.flight_wait));
+        if matches!(result, Err(ReadError::FlightTimedOut)) {
+            self.remove_flight(key, flight)
+                .map_err(ReadError::Synchronization)?;
         }
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        result
+    }
+
+    fn remove_flight(&self, key: &str, flight: &Arc<Flight>) -> Result<(), WaitError> {
+        let mut flights = self
+            .flights
+            .lock_for(Deadline::after(FLIGHT_STATE_BUDGET), FLIGHT_STATE_BUDGET)?;
         if flights
             .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, flight))
+            .is_some_and(|current| current.as_ptr() == Arc::as_ptr(flight))
         {
             flights.remove(key);
         }
-        Err(ReadError::Failed(
-            "timed out waiting for the in-flight fetch".into(),
-        ))
+        Ok(())
     }
 
     /// Replace how a blocked subscription waits.
@@ -373,7 +396,7 @@ impl GhBroker {
 
     /// Replace how the rate-limit reserve is read.
     pub fn with_reserve(mut self, reserve_pct: ReservePct) -> Self {
-        self.reserve_pct = reserve_pct;
+        self.reserve_pct = Box::new(move || Ok(reserve_pct()));
         self
     }
 
@@ -383,24 +406,31 @@ impl GhBroker {
         &self,
         read: &BrokerRead<'_>,
         request: &UpstreamRequest<'_>,
-    ) -> Result<Response, String> {
-        let response = self.upstream.fetch(request)?;
-        self.budget.observe(&read.identity(), &response);
+    ) -> Result<Response, ReadError> {
+        let response = self.upstream.fetch(request).map_err(ReadError::Failed)?;
+        self.budget
+            .observe(&read.identity(), &response)
+            .map_err(ReadError::Synchronization)?;
         Ok(response)
     }
 
     /// The window that defers `read`'s refresh, if it is below the floor
     /// and nobody is waiting at a terminal.
-    fn deferral(&self, read: &BrokerRead<'_>) -> Option<Window> {
+    fn deferral(&self, read: &BrokerRead<'_>) -> Result<Option<Window>, ReadError> {
         if read.interactive {
-            return None;
+            return Ok(None);
         }
+        let reserve = (self.reserve_pct)().map_err(ReadError::Synchronization)?;
         self.budget
-            .deferred(&read.identity(), (self.reserve_pct)(), (self.clock)())
+            .deferred(&read.identity(), reserve, (self.clock)())
+            .map_err(ReadError::Synchronization)
     }
 
     fn store(&self) -> Result<Arc<Store>, ReadError> {
-        let mut slot = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = self
+            .store
+            .lock_for(Deadline::after(STORE_OPEN_BUDGET), STORE_OPEN_BUDGET)
+            .map_err(ReadError::Synchronization)?;
         if let Some(store) = slot.as_ref() {
             return Ok(Arc::clone(store));
         }
@@ -421,8 +451,7 @@ impl GhBroker {
     pub fn invalidate(&self) -> Result<(), String> {
         let store = self.store().map_err(|e| format!("{e:?}"))?;
         store.invalidate((self.clock)())?;
-        self.detach_flights();
-        Ok(())
+        self.detach_flights().map_err(|error| error.to_string())
     }
 
     /// Mark stale only the reads that carry one of `tags`
@@ -430,15 +459,14 @@ impl GhBroker {
     pub fn invalidate_tags(&self, tags: &[String]) -> Result<(), String> {
         let store = self.store().map_err(|e| format!("{e:?}"))?;
         store.invalidate_tags(tags, (self.clock)())?;
-        self.detach_flights();
-        Ok(())
+        self.detach_flights().map_err(|error| error.to_string())
     }
 
-    fn detach_flights(&self) {
+    fn detach_flights(&self) -> Result<(), WaitError> {
         self.flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .lock_for(Deadline::after(FLIGHT_STATE_BUDGET), FLIGHT_STATE_BUDGET)?
             .clear();
+        Ok(())
     }
 
     /// The cached body for `key` if no write since its fetch could have
@@ -505,16 +533,17 @@ impl GhBroker {
     }
 
     /// Join the in-flight fetch of `key`, or become its leader (`true`).
-    fn join_flight(&self, key: &str) -> (Arc<Flight>, bool) {
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        match flights.get(key) {
-            Some(flight) => (Arc::clone(flight), false),
-            None => {
-                let flight = Arc::new(Flight::default());
-                flights.insert(key.to_string(), Arc::clone(&flight));
-                (flight, true)
-            }
+    fn join_flight(&self, key: &str) -> Result<(Arc<Flight>, bool), ReadError> {
+        let mut flights = self
+            .flights
+            .lock_for(Deadline::after(FLIGHT_STATE_BUDGET), FLIGHT_STATE_BUDGET)
+            .map_err(ReadError::Synchronization)?;
+        if let Some(flight) = flights.get(key).and_then(Weak::upgrade) {
+            return Ok((flight, false));
         }
+        let flight = Arc::new(Flight::default());
+        flights.insert(key.to_string(), Arc::downgrade(&flight));
+        Ok((flight, true))
     }
 
     /// The phase-1 path: one object keyed by its exact URL.
@@ -523,7 +552,11 @@ impl GhBroker {
         if let Some(hit) = self.fresh_hit(store, &key, read.endpoint, read.fresh) {
             return Served::cache(hit);
         }
-        if let Some(window) = self.deferral(read) {
+        let deferral = match self.deferral(read) {
+            Ok(deferral) => deferral,
+            Err(error) => return Served::failed(error, 0, None),
+        };
+        if let Some(window) = deferral {
             // Below the floor: the stored copy, marked stale, or the real
             // `gh`. Never a fetch, never an invented body.
             return match store.get(&key).ok().flatten() {
@@ -539,7 +572,10 @@ impl GhBroker {
                 None => Served::failed(ReadError::Deferred, 0, None),
             };
         }
-        let (flight, leader) = self.join_flight(&key);
+        let (flight, leader) = match self.join_flight(&key) {
+            Ok(flight) => flight,
+            Err(error) => return Served::failed(error, 0, None),
+        };
         if !leader {
             return match self.await_flight(&key, &flight) {
                 Ok(response) => Served::cache(response),
@@ -577,7 +613,7 @@ impl GhBroker {
         };
         let response = match self.fetch_upstream(read, &request) {
             Ok(response) => response,
-            Err(error) => return Served::failed(ReadError::Failed(error), 1, None),
+            Err(error) => return Served::failed(error, 1, None),
         };
         let rate = response
             .header("x-ratelimit-remaining")
@@ -669,6 +705,10 @@ impl GhBroker {
                 409,
                 error_json("deferred below the rate-limit floor; nothing stored"),
             ),
+            (Err(ReadError::FlightTimedOut), _) => {
+                (504, error_json("broker flight deadline expired"))
+            }
+            (Err(ReadError::Synchronization(error)), _) => (503, error_json(&error.to_string())),
             (Err(ReadError::Failed(error)), _) => (502, error_json(&error)),
         }
     }
@@ -776,30 +816,22 @@ struct Landing<'a> {
 
 impl Landing<'_> {
     fn finish(self, result: Result<Response, ReadError>) {
-        self.flight.finish(result);
+        if let Err(error) = self.flight.finish(result) {
+            eprintln!("[clud] publishing gh broker flight: {error}");
+        }
     }
 }
 
 impl Drop for Landing<'_> {
     fn drop(&mut self) {
-        self.flight
-            .finish(Err(ReadError::Failed("broker fetch aborted".into())));
-        let mut flights = self
-            .broker
-            .flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if flights
-            .get(self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, self.flight))
+        if let Err(error) = self
+            .flight
+            .finish(Err(ReadError::Failed("broker fetch aborted".into())))
         {
-            flights.remove(self.key);
+            eprintln!("[clud] releasing gh broker flight: {error}");
+        }
+        if let Err(error) = self.broker.remove_flight(self.key, self.flight) {
+            eprintln!("[clud] removing gh broker flight: {error}");
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod phase2_tests;

@@ -7,97 +7,94 @@
 //! `~/.clud/souls.json` (plus opt-in GitHub `<org>/.github` when
 //! `auto_discover_github_org == true`) — never arbitrary caller-supplied URLs.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tiny_http::{Header, Method, Request, Response};
 
 use crate::soul::{cache, config, remote_org, SoulBinding, SoulKind};
 
+use crate::sync::{wait_until, Condvar, Deadline, Mutex, WaitError};
+
 use super::http::http_response::{read_body, respond_json};
+use super::http::HandlerSlot;
 
 const MAX_CONCURRENT_WAITERS: usize = 4;
 const SINGLE_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn in_flight() -> &'static (Mutex<HashSet<String>>, Condvar) {
-    static STATE: OnceLock<(Mutex<HashSet<String>>, Condvar)> = OnceLock::new();
-    STATE.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+// Slot bookkeeping touches only the refresh keys; the refresh runs outside it.
+const REFRESH_STATE_BUDGET: Duration = Duration::from_secs(1);
+static REFRESH_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+type ActiveRefreshes = Mutex<HashMap<String, Weak<()>>>;
+
+fn in_flight() -> &'static (ActiveRefreshes, Condvar) {
+    static STATE: OnceLock<(ActiveRefreshes, Condvar)> = OnceLock::new();
+    STATE.get_or_init(|| (Mutex::default(), Condvar::new()))
 }
 
 struct InFlightGuard {
     key: String,
+    lease: Option<Arc<()>>,
 }
 
 impl InFlightGuard {
-    fn try_acquire(key: String) -> Option<Self> {
+    fn try_acquire(key: String) -> Result<Option<Self>, WaitError> {
         let (lock, _) = in_flight();
-        let mut active = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.insert(key.clone()).then_some(Self { key })
+        let mut active =
+            lock.lock_for(Deadline::after(REFRESH_STATE_BUDGET), REFRESH_STATE_BUDGET)?;
+        if active
+            .get(&key)
+            .is_some_and(|lease| lease.strong_count() != 0)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self::register(&mut active, key)))
     }
 
-    fn acquire_blocking(key: String, timeout: Duration) -> Option<Self> {
+    fn acquire_blocking(key: String, timeout: Duration) -> Result<Self, WaitError> {
         let (lock, cv) = in_flight();
-        let deadline = Instant::now() + timeout;
-        let mut active = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while active.contains(&key) {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            let (guard, result) = cv
-                .wait_timeout(active, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active = guard;
-            if result.timed_out() && active.contains(&key) {
-                return None;
-            }
+        let deadline = Deadline::after(timeout);
+        let mut active = lock.lock_for(deadline, REFRESH_STATE_BUDGET)?;
+        while active
+            .get(&key)
+            .is_some_and(|lease| lease.strong_count() != 0)
+        {
+            active = wait_until(cv, active, deadline)?;
         }
-        active.insert(key.clone());
-        Some(Self { key })
+        Ok(Self::register(&mut active, key))
+    }
+
+    fn register(active: &mut HashMap<String, Weak<()>>, key: String) -> Self {
+        let lease = Arc::new(());
+        active.insert(key.clone(), Arc::downgrade(&lease));
+        Self {
+            key,
+            lease: Some(lease),
+        }
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let (lock, cv) = in_flight();
-        let mut active = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.remove(&self.key);
-        cv.notify_all();
-    }
-}
-
-fn waiter_count() -> &'static Mutex<usize> {
-    static COUNT: OnceLock<Mutex<usize>> = OnceLock::new();
-    COUNT.get_or_init(|| Mutex::new(0))
-}
-
-struct WaiterSlot;
-
-impl WaiterSlot {
-    fn try_acquire() -> Option<Self> {
-        let mut count = waiter_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *count >= MAX_CONCURRENT_WAITERS {
-            return None;
+        drop(self.lease.take());
+        match lock.lock_for(Deadline::after(REFRESH_STATE_BUDGET), REFRESH_STATE_BUDGET) {
+            Ok(mut active) => {
+                if active
+                    .get(&self.key)
+                    .is_some_and(|lease| lease.strong_count() == 0)
+                {
+                    active.remove(&self.key);
+                }
+            }
+            Err(error) => eprintln!("[clud] removing soul refresh slot: {error}"),
         }
-        *count += 1;
-        Some(Self)
-    }
-}
-
-impl Drop for WaiterSlot {
-    fn drop(&mut self) {
-        let mut count = waiter_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count = count.saturating_sub(1);
+        cv.notify_all();
     }
 }
 
@@ -336,7 +333,8 @@ fn handle_refresh(mut request: Request, method: &Method, url: &str) {
     }
 
     // Move blocking `?wait=true` work off `run_dashboard_loop`'s single thread.
-    let Some(waiter_slot) = WaiterSlot::try_acquire() else {
+    let Some(waiter_slot) = HandlerSlot::try_acquire(&REFRESH_WAITERS, MAX_CONCURRENT_WAITERS)
+    else {
         error(
             request,
             429,
@@ -373,8 +371,7 @@ fn run_refresh_wait_batch(
     let mut results = Vec::new();
     for (binding, auto_org) in targets {
         let key = config::source_key(&binding.source);
-        let Some(_flight) =
-            InFlightGuard::acquire_blocking(key.clone(), SINGLE_FLIGHT_WAIT_TIMEOUT)
+        let Ok(_flight) = InFlightGuard::acquire_blocking(key.clone(), SINGLE_FLIGHT_WAIT_TIMEOUT)
         else {
             results.push(serde_json::json!({
                 "key": key,
@@ -490,8 +487,13 @@ fn spawn_single_flight_refresh(
     auto_org: bool,
 ) -> bool {
     let key = config::source_key(&binding.source);
-    let Some(flight_guard) = InFlightGuard::try_acquire(key) else {
-        return false;
+    let flight_guard = match InFlightGuard::try_acquire(key) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return false,
+        Err(error) => {
+            eprintln!("[clud] taking soul refresh slot: {error}");
+            return false;
+        }
     };
     std::thread::Builder::new()
         .name("clud-soul-bg-refresh".to_string())

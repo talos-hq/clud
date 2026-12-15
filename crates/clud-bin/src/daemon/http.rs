@@ -17,9 +17,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,7 @@ use super::types::{
 use crate::ctrl_c_track::{self, CtrlCEvent};
 use crate::launch_log::{self, LaunchRecord};
 use crate::session_registry::LiveSession;
+use crate::sync::{Deadline, DeadlineTcpStream, Mutex, WaitError};
 
 #[path = "http_response.rs"]
 pub(crate) mod http_response;
@@ -149,6 +150,9 @@ pub struct TelemetryPidDetail {
     pub entries: Vec<TelemetryEntry>,
 }
 
+// The dashboard only snapshots or updates bounded in-memory telemetry buffers.
+const TELEMETRY_BUDGET: Duration = Duration::from_secs(2);
+
 /// In-memory telemetry sink shared between the HTTP listener and any
 /// other daemon component that wants to read it. Lifetime = daemon
 /// lifetime; restart wipes it (persistence is a follow-up).
@@ -169,18 +173,23 @@ impl TelemetryStore {
 
     /// Append one entry. Trims the per-PID ring buffer to `TELEMETRY_PER_PID_CAP`
     /// (drop-oldest).
-    pub fn push(&self, entry: TelemetryEntry) {
-        let mut guard = self.inner.lock().expect("telemetry store poisoned");
+    pub fn push(&self, entry: TelemetryEntry) -> Result<(), WaitError> {
+        let mut guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         let dq = guard.by_pid.entry(entry.parent_pid).or_default();
         dq.push_back(entry);
         while dq.len() > TELEMETRY_PER_PID_CAP {
             dq.pop_front();
         }
+        Ok(())
     }
 
     /// Per-PID summary keyed by parent_pid, sorted by last activity desc.
-    pub fn summary(&self) -> Vec<TelemetryPidSummary> {
-        let guard = self.inner.lock().expect("telemetry store poisoned");
+    pub fn summary(&self) -> Result<Vec<TelemetryPidSummary>, WaitError> {
+        let guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         let mut rows: Vec<_> = guard
             .by_pid
             .iter()
@@ -193,17 +202,20 @@ impl TelemetryStore {
                 }
             })
             .collect();
+        drop(guard);
         rows.sort_by_key(|row| std::cmp::Reverse(row.last_at_ms));
-        rows
+        Ok(rows)
     }
 
     /// Full per-PID detail or `None` if the PID has no entries.
-    pub fn detail(&self, pid: u32) -> Option<TelemetryPidDetail> {
-        let guard = self.inner.lock().expect("telemetry store poisoned");
-        guard.by_pid.get(&pid).map(|dq| TelemetryPidDetail {
+    pub fn detail(&self, pid: u32) -> Result<Option<TelemetryPidDetail>, WaitError> {
+        let guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
+        Ok(guard.by_pid.get(&pid).map(|dq| TelemetryPidDetail {
             parent_pid: pid,
             entries: dq.iter().cloned().collect(),
-        })
+        }))
     }
 }
 
@@ -273,15 +285,17 @@ impl ToolTelemetryStore {
         Self::default()
     }
 
-    pub fn push_event(&self, event: ToolEventIngest) {
-        let mut guard = self.inner.lock().expect("tool telemetry store poisoned");
+    pub fn push_event(&self, event: ToolEventIngest) -> Result<(), WaitError> {
+        let mut guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         match event.event.as_str() {
             "start" => {
                 if let Some(existing) = guard.entries.iter_mut().find(|entry| entry.id == event.id)
                 {
                     existing.name = event.name;
                     existing.start_time_ms = event.start_time_ms;
-                    return;
+                    return Ok(());
                 }
                 guard.entries.push_back(ToolCallEntry {
                     id: event.id,
@@ -319,20 +333,24 @@ impl ToolTelemetryStore {
             }
             _ => {}
         }
+        Ok(())
     }
 
-    pub fn view(&self) -> ToolTelemetryView {
+    pub fn view(&self) -> Result<ToolTelemetryView, WaitError> {
         self.view_at(current_unix_millis())
     }
 
-    fn view_at(&self, now_ms: u64) -> ToolTelemetryView {
-        let guard = self.inner.lock().expect("tool telemetry store poisoned");
+    fn view_at(&self, now_ms: u64) -> Result<ToolTelemetryView, WaitError> {
+        let guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         let mut entries: Vec<_> = guard.entries.iter().cloned().collect();
+        drop(guard);
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.start_time_ms));
-        ToolTelemetryView {
+        Ok(ToolTelemetryView {
             aggregate: tool_aggregate_at(&entries, now_ms),
             entries,
-        }
+        })
     }
 }
 
@@ -704,7 +722,7 @@ fn run_dashboard_loop(
             ctx.serve(request);
             continue;
         }
-        let Some(slot) = HandlerSlot::try_acquire() else {
+        let Some(slot) = HandlerSlot::try_acquire(&ACTIVE_HANDLERS, MAX_IN_FLIGHT_HANDLERS) else {
             respond_json(
                 request,
                 503,
@@ -738,32 +756,24 @@ fn run_dashboard_loop(
 /// loop answers 503 at once instead of queueing.
 const MAX_IN_FLIGHT_HANDLERS: usize = 64;
 
-fn handler_count() -> &'static Mutex<usize> {
-    static COUNT: std::sync::OnceLock<Mutex<usize>> = std::sync::OnceLock::new();
-    COUNT.get_or_init(|| Mutex::new(0))
-}
+static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
 
-struct HandlerSlot;
+pub(super) struct HandlerSlot(&'static AtomicUsize);
 
 impl HandlerSlot {
-    fn try_acquire() -> Option<Self> {
-        let mut count = handler_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *count >= MAX_IN_FLIGHT_HANDLERS {
-            return None;
-        }
-        *count += 1;
-        Some(Self)
+    pub(super) fn try_acquire(count: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
     }
 }
 
 impl Drop for HandlerSlot {
     fn drop(&mut self) {
-        let mut count = handler_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count = count.saturating_sub(1);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1126,29 +1136,8 @@ const MAX_GH_READS: usize = 64;
 const GH_READ_DEADLINE: Duration = Duration::from_secs(50);
 /// A watch blocks up to 55 s by design.
 const GH_WATCH_DEADLINE: Duration = Duration::from_secs(70);
-static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static GH_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Holds one slot of a counted pool until dropped.
-struct CountedSlot(&'static std::sync::atomic::AtomicUsize);
-
-impl CountedSlot {
-    fn take(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> Option<Self> {
-        use std::sync::atomic::Ordering;
-        counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(counter))
-    }
-}
-
-impl Drop for CountedSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
+static GH_WATCHES: AtomicUsize = AtomicUsize::new(0);
+static GH_READS: AtomicUsize = AtomicUsize::new(0);
 
 /// Run `work` on its own thread and wait at most `deadline` for its result.
 /// `None` means it is still running: the caller answers 504 and drops the
@@ -1182,7 +1171,7 @@ fn spawn_gh_route(
         GhRoute::Read => (&GH_READS, MAX_GH_READS, GH_READ_DEADLINE),
         GhRoute::Watch => (&GH_WATCHES, MAX_GH_WATCHES, GH_WATCH_DEADLINE),
     };
-    let Some(slot) = CountedSlot::take(counter, max) else {
+    let Some(slot) = HandlerSlot::try_acquire(counter, max) else {
         respond_json(request, 503, &json_error_bytes("too many gh requests"));
         return;
     };
@@ -1227,13 +1216,23 @@ fn spawn_gh_route(
 /// `/state.json#telemetry` field used to carry — no behavior change
 /// for the SPA's existing render code beyond the fetch destination.
 fn handle_telemetry_summary(request: Request, telemetry: &TelemetryStore) {
-    let summary = telemetry.summary();
-    match serde_json::to_vec(&summary) {
+    respond_telemetry(request, telemetry.summary());
+}
+
+fn respond_telemetry(request: Request, result: Result<impl Serialize, WaitError>) {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            respond_json(request, 503, &json_error_bytes(&error.to_string()));
+            return;
+        }
+    };
+    match serde_json::to_vec(&value) {
         Ok(bytes) => respond_json(request, 200, &bytes),
         Err(err) => respond_json(
             request,
             500,
-            json_error_bytes(&format!("serialize failed: {err}")).as_slice(),
+            &json_error_bytes(&format!("serialize failed: {err}")),
         ),
     }
 }
@@ -1265,7 +1264,7 @@ fn handle_telemetry_log(mut request: Request, telemetry: &TelemetryStore) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    telemetry.push(TelemetryEntry {
+    let result = telemetry.push(TelemetryEntry {
         parent_pid: payload.parent_pid,
         time_ms: payload.time_ms,
         received_at_ms,
@@ -1273,19 +1272,11 @@ fn handle_telemetry_log(mut request: Request, telemetry: &TelemetryStore) {
         cwd: payload.cwd,
         env: payload.env,
     });
-    respond_json(request, 200, b"{}");
+    respond_telemetry(request, result.map(|()| serde_json::json!({})));
 }
 
 fn handle_tools_summary(request: Request, tool_telemetry: &ToolTelemetryStore) {
-    let view = tool_telemetry.view();
-    match serde_json::to_vec(&view) {
-        Ok(bytes) => respond_json(request, 200, &bytes),
-        Err(err) => respond_json(
-            request,
-            500,
-            json_error_bytes(&format!("serialize failed: {err}")).as_slice(),
-        ),
-    }
+    respond_telemetry(request, tool_telemetry.view());
 }
 
 fn handle_tool_event(mut request: Request, tool_telemetry: &ToolTelemetryStore) {
@@ -1311,8 +1302,12 @@ fn handle_tool_event(mut request: Request, tool_telemetry: &ToolTelemetryStore) 
             return;
         }
     };
-    tool_telemetry.push_event(payload);
-    respond_json(request, 200, b"{}");
+    respond_telemetry(
+        request,
+        tool_telemetry
+            .push_event(payload)
+            .map(|()| serde_json::json!({})),
+    );
 }
 
 fn handle_telemetry_detail(request: Request, pid_str: &str, telemetry: &TelemetryStore) {
@@ -1327,18 +1322,13 @@ fn handle_telemetry_detail(request: Request, pid_str: &str, telemetry: &Telemetr
             return;
         }
     };
-    let detail = telemetry.detail(pid).unwrap_or(TelemetryPidDetail {
-        parent_pid: pid,
-        entries: Vec::new(),
+    let detail = telemetry.detail(pid).map(|detail| {
+        detail.unwrap_or(TelemetryPidDetail {
+            parent_pid: pid,
+            entries: Vec::new(),
+        })
     });
-    match serde_json::to_vec(&detail) {
-        Ok(bytes) => respond_json(request, 200, &bytes),
-        Err(err) => respond_json(
-            request,
-            500,
-            json_error_bytes(&format!("serialize failed: {err}")).as_slice(),
-        ),
-    }
+    respond_telemetry(request, detail);
 }
 
 fn respond_purge_reply(request: Request, reply: GcReply) {
@@ -1422,9 +1412,11 @@ fn query_parameter(url: &str, name: &str) -> Option<String> {
 /// Fetch `/state.json` from the running dashboard. Used by `clud ui --json`.
 pub fn fetch_state_json(port: u16, token: &str) -> io::Result<String> {
     use std::io::Write;
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // A local dashboard should answer the entire request within five seconds.
+    let mut stream = DeadlineTcpStream::connect(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Deadline::after(Duration::from_secs(5)),
+    )?;
     let req = format!(
         "GET /state.json HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: {COOKIE_NAME}={token}\r\nConnection: close\r\n\r\n"
     );

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -279,43 +280,42 @@ fn http_handler_refuses_a_gh_target_that_is_not_a_real_executable() {
     assert_eq!(w.calls.load(Ordering::SeqCst), 0);
 }
 
-/// #3206: a leader whose fetch never returns must not hold joiners forever.
-/// The joiner gives up (the shim then runs the real `gh`), and the dead
-/// flight is dropped so the key can be led again.
+#[test]
+fn flight_wait_returns_a_typed_timeout_before_publication() {
+    let flight = Flight::default();
+    let result = flight.wait_until(Deadline::after(Duration::ZERO));
+    assert!(matches!(result, Err(ReadError::FlightTimedOut)));
+
+    flight.finish(Err(ReadError::Deferred)).unwrap();
+    let result = flight.wait_until(Deadline::after(Duration::from_secs(1)));
+    assert!(matches!(result, Err(ReadError::Deferred)));
+}
+
+
 #[test]
 fn a_joiner_gives_up_on_a_hung_leader_and_frees_the_key() {
-    let (release, gate) = mpsc::channel();
-    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let broker = Arc::new(
-        GhBroker::new(
-            dir.path().join(crate::gh_broker::STORE_FILE),
-            Box::new(FakeUpstream {
-                calls: Arc::new(AtomicUsize::new(0)),
-                conditional: Arc::new(Mutex::new(Vec::new())),
-                status: 200,
-                gate: Some(Mutex::new(gate)),
-            }),
-            Box::new(|| 1_000_000),
-        )
-        .with_flight_wait(Duration::from_millis(300)),
-    );
-    let leader = {
-        let broker = Arc::clone(&broker);
-        std::thread::spawn(move || broker.read(&read("repos/o/r/pulls/9", &[])))
-    };
-    std::thread::sleep(Duration::from_millis(200));
-    let started = std::time::Instant::now();
-    let joined = broker.read(&read("repos/o/r/pulls/9", &[]));
-    assert!(joined.is_err(), "joiner should time out");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
-    );
-    assert!(
-        broker.flights.lock().unwrap().is_empty(),
-        "the dead flight must be dropped"
-    );
-    release.send(()).unwrap();
-    let _ = leader.join();
+    let mut w = world();
+    Arc::get_mut(&mut w.broker).unwrap().flight_wait = Duration::ZERO;
+    let key = "repos/o/r/pulls/9";
+    let (stalled, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(is_leader);
+    let (joining, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(!is_leader);
+    assert!(Arc::ptr_eq(&stalled, &joining));
+    assert!(matches!(
+        w.broker.await_flight(key, &joining),
+        Err(ReadError::FlightTimedOut)
+    ));
+
+    let (replacement, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(is_leader);
+    assert!(!Arc::ptr_eq(&stalled, &replacement));
+    // A late waiter for the old flight must leave its replacement registered.
+    assert!(matches!(
+        w.broker.await_flight(key, &stalled),
+        Err(ReadError::FlightTimedOut)
+    ));
+    let (joining, is_leader) = w.broker.join_flight(key).unwrap();
+    assert!(!is_leader);
+    assert!(Arc::ptr_eq(&replacement, &joining));
 }

@@ -138,7 +138,12 @@ impl GhBroker {
                         retry_at[index] = backoff;
                         Some(format!("status:{status}"))
                     }
-                    Err(ReadError::Deferred | ReadError::Failed(_)) => {
+                    Err(
+                        ReadError::Deferred
+                        | ReadError::Failed(_)
+                        | ReadError::FlightTimedOut
+                        | ReadError::Synchronization(_),
+                    ) => {
                         retry_at[index] = backoff;
                         None
                     }
