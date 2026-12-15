@@ -19,8 +19,8 @@ The link-producing `build` verb goes through `soldr build`; clippy, `cargo test
 --no-run` and doc tests go through `soldr cargo <verb> --target <triple>`, the
 target hooks setup-soldr advertises for every canonical triple (setup-soldr#443,
 #648). Neither path reconstructs compiler, SDK or linker state: `soldr prepare`
-exported it, and the only clud-specific addition is MSVC's `advapi32.lib` link
-argument (see `target_env`). Wheels still run maturin from the dev venv
+exported it, and `crates/clud-bin/build.rs` links `advapi32` on Windows without
+mutating global RUSTFLAGS. Wheels still run maturin from the dev venv
 (`ci.env.maturin_argv`); moving them onto the PEP 517 hook is #2139.
 
 Design: docs/architecture/ci.md
@@ -107,20 +107,21 @@ def _run_argv(argv: list[str]) -> list[str]:
 
 
 def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
-    """The prepared env plus clud's one addition: MSVC links `advapi32.lib`.
+    """Preserve `soldr prepare`'s target-scoped MSVC link config cleanly.
 
     Setting generic RUSTFLAGS would override the target-scoped /LIBPATH
     arguments `soldr prepare` exports, leaving lld-link unable to find even
-    kernel32.lib. Append to the existing target-specific value instead, and
-    migrate any pre-existing generic flags: leaving RUSTFLAGS set would make
-    Cargo ignore the target-specific value.
+    kernel32.lib. Migrate any pre-existing generic RUSTFLAGS into the active
+    target/encoded variable without mutating `soldr prepare`'s value when no
+    extra generic flags are present (so Cargo reuses 100% of `soldr cook`'s
+    dependency fingerprints, #3175; `advapi32` is linked in `clud-bin/build.rs`).
     """
     env = env.copy()
     if not _is_windows(target):
         return env
     rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
-    generic_rustflags = env.pop("RUSTFLAGS", "")
-    target_rustflags = env.get(rustflags_key, "")
+    generic_rustflags = env.pop("RUSTFLAGS", "").strip()
+    target_rustflags = env.get(rustflags_key, "").strip()
     if "CARGO_ENCODED_RUSTFLAGS" in env:
         # soldr >= 0.8.30 exports the prepared MSVC link configuration --
         # `-Clinker-flavor=lld-link` plus the SDK /LIBPATH arguments -- through
@@ -131,15 +132,35 @@ def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
         encoded = [part for part in env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if part]
         encoded += shlex.split(target_rustflags)
         encoded += shlex.split(generic_rustflags)
-        encoded.append("-Clink-arg=advapi32.lib")
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)
         # Drop the now-shadowed variable so nothing reads a stale value.
         env.pop(rustflags_key, None)
-    else:
-        env[rustflags_key] = " ".join(
-            filter(None, (target_rustflags, generic_rustflags, "-C link-arg=advapi32.lib"))
-        )
+    elif generic_rustflags:
+        env[rustflags_key] = " ".join(filter(None, (target_rustflags, generic_rustflags)))
     return env
+
+
+def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> dict[str, str]:
+    """Avoid doubling `soldr prepare`'s MSVC RUSTFLAGS under `soldr build`.
+
+    `setup-build` runs `soldr prepare --github-env` so plain `cargo` verbs
+    (`soldr cargo test --no-run`, `maturin`) inherit the xwin linker flags.
+    `soldr build --target <msvc>` injects that exact same xwin flag block
+    itself; leaving the prepared copy in env causes `soldr build` to emit two
+    copies of every flag, invalidating all cooked dependency fingerprints and
+    doubling `target/` on the shared 48 GiB Dell tmpfs (#3175).
+    """
+    if strategy != "soldr" or not _is_windows(target):
+        return env
+    cleaned = env.copy()
+    rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
+    prepared = cleaned.get(rustflags_key, "")
+    if "linker-flavor=lld-link" in prepared and "/LIBPATH:" in prepared:
+        cleaned.pop(rustflags_key, None)
+    encoded = cleaned.get("CARGO_ENCODED_RUSTFLAGS", "")
+    if "linker-flavor=lld-link" in encoded and "/LIBPATH:" in encoded:
+        cleaned.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    return cleaned
 
 
 def build_env(target: str, strategy: str) -> dict[str, str]:
@@ -247,7 +268,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
     build = cargo_argv(
         ["build", "--workspace", "--bins", *profile_args], args.target, args.strategy
     )
-    if run(build, env) != 0:
+    if run(build, _dedupe_soldr_build_env(args.target, args.strategy, env)) != 0:
         return 1
 
     if not args.with_tests:
@@ -343,7 +364,7 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         args.target,
         args.strategy,
     )
-    if run(command, env) != 0:
+    if run(command, _dedupe_soldr_build_env(args.target, args.strategy, env)) != 0:
         return 1
     os_name, arch, kind, suffix = TARGETS[args.target]
     source = cargo_target_dir(env, ROOT / "target") / args.target / "debug" / f"clud{suffix}"
@@ -486,9 +507,9 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
             ]
             if args.profile == "release":
                 command.append("--release")
-            webterm_env = env
+            webterm_env = _dedupe_soldr_build_env(args.target, "soldr", env)
             if not env.get("CARGO_TARGET_DIR") and env.get("CLUD_WEBTERM_TARGET_DIR"):
-                webterm_env = env | {"CARGO_TARGET_DIR": str(webterm_target_dir)}
+                webterm_env = webterm_env | {"CARGO_TARGET_DIR": str(webterm_target_dir)}
             if run(command, webterm_env) != 0:
                 return 1
             if webterm_cache_dir is not None and webterm_digest is not None:

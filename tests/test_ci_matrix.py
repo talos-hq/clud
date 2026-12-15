@@ -908,8 +908,13 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
         < lint_job.index("uses: forge-ci/setup-soldr@")
         < lint_job.index("-m ci.forge_env select")
         < lint_job.index("soldr lint --check")
+        < lint_job.index("Reclaim check target trees before dylint crate tests")
+        < lint_job.index("Test dylint crates")
         < lint_job.index("-m ci.forge_env release")
     )
+    assert 'CARGO_INCREMENTAL: "0"' in lint_job
+    assert "CARGO_PROFILE_DEV_DEBUG: line-tables-only" in lint_job
+    assert "CARGO_PROFILE_TEST_DEBUG: line-tables-only" in lint_job
 
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"

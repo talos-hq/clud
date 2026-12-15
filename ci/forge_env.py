@@ -252,6 +252,7 @@ def _relocate_full_tool_homes(env: Mapping[str, str]) -> tuple[EnvEntry, ...]:
     relocations: list[EnvEntry] = []
     for key, subdir in (
         ("RUSTUP_HOME", "clud-rustup"),
+        ("FORGE_PERSISTENT_RUSTUP_HOME", "clud-rustup"),
         ("CARGO_HOME", "clud-cargo"),
         ("SOLDR_CACHE_DIR", "clud-soldr"),
         ("ZCCACHE_CACHE_DIR", "clud-soldr/cache/zccache"),
@@ -491,6 +492,35 @@ def _reuse_dylint(
     return False
 
 
+def _has_runner_cache_dirs(env: Mapping[str, str]) -> bool:
+    rustup_set = bool(env.get("RUSTUP_HOME") or env.get("FORGE_PERSISTENT_RUSTUP_HOME"))
+    return rustup_set and all(
+        env.get(name) for name in ("SOLDR_CACHE_DIR", "ZCCACHE_CACHE_DIR", "CARGO_HOME")
+    )
+
+
+def _log_mount_headroom(workspace: Path, env: Mapping[str, str]) -> None:
+    parts: list[str] = []
+    candidates = (
+        ("workspace", workspace),
+        ("zccache", _writable_dir(env.get("ZCCACHE_CACHE_DIR"))),
+        ("soldr", _writable_dir(env.get("SOLDR_CACHE_DIR"))),
+        ("toolcache", _writable_dir(env.get("RUNNER_TOOL_CACHE"))),
+    )
+    for label, path in candidates:
+        if path is None:
+            continue
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError:
+            continue
+        free_gib = usage.free / (1024**3)
+        total_gib = usage.total / (1024**3)
+        parts.append(f"{label}={free_gib:.1f}/{total_gib:.1f}GiB")
+    if parts:
+        print(f"forge_env: disk free: {' '.join(parts)}")
+
+
 def _acquire_node_slot(
     env: Mapping[str, str],
     scope: str,
@@ -500,7 +530,7 @@ def _acquire_node_slot(
     trust: Trust,
 ) -> SlotAcquisition:
     cache_enabled = env.get("FORGE_NODE_CACHE") == "1" and bool(env.get("SOLDR_CACHE_DIR"))
-    full_runner_slot = cache_enabled and all(env.get(name) for name in RUNNER_CACHE_DIRS)
+    full_runner_slot = cache_enabled and _has_runner_cache_dirs(env)
     pr_clone_slot = (not full_runner_slot) and _zccache_mount_only(env, trust)
     runner_slot = full_runner_slot or pr_clone_slot
     if not (cache_enabled or runner_slot):
@@ -616,6 +646,7 @@ def _probe_impl(
     slot_acq = SlotAcquisition(None, "disabled")
     relocations: tuple[EnvEntry, ...] = ()
     if not cache_disabled and forge_ci and trust != "fork":
+        _log_mount_headroom(workspace, env)
         slot_acq = _acquire_node_slot(env, scope, runner_temp, workspace, trust=trust)
         relocations = _relocate_full_tool_homes(env)
 
@@ -683,11 +714,27 @@ def probe(
     return contract
 
 
+def _shared_host_cache_active(env: Mapping[str, str], domain: Path) -> bool:
+    """Return True when setup-soldr already preserved the host's shared /opt/forge-cache."""
+    if env.get("FORGE_NODE_CACHE", "").strip() != "1":
+        return False
+    soldr_dir = _writable_dir(env.get("SOLDR_CACHE_DIR"))
+    zccache_dir = _writable_dir(env.get("ZCCACHE_CACHE_DIR"))
+    if soldr_dir is None or zccache_dir is None:
+        return False
+    if not (_has_disk_headroom(soldr_dir) and _has_disk_headroom(zccache_dir)):
+        return False
+    return domain.resolve().is_relative_to(zccache_dir)
+
+
 def select(env: Mapping[str, str]) -> Path | None:
     """Switch ``SOLDR_CACHE_DIR`` and ``ZCCACHE_CACHE_DIR`` onto the node domain.
 
     No-op unless ``FORGE_CACHE_MODE == "node"`` and ``FORGE_CACHE_ROOT`` is set,
     so GitHub-hosted and fork runs keep ``setup-soldr``'s Actions-cached dirs.
+    When ``setup-soldr`` already kept the host's shared ``/opt/forge-cache``
+    directories active (e.g., ``setup-soldr >= #774`` on Dell runners), keep
+    them intact instead of re-extracting SDKs into a nested subdirectory.
     """
     if env.get("FORGE_CACHE_MODE", "").strip() != "node":
         print(f"forge_env: select skipped (mode={env.get('FORGE_CACHE_MODE', 'unset')})")
@@ -697,8 +744,21 @@ def select(env: Mapping[str, str]) -> Path | None:
         print("forge_env: select skipped (FORGE_CACHE_ROOT unset)")
         return None
     domain = Path(raw_root)
-    _prepare_domain_dir(domain)
     github_env = env.get("GITHUB_ENV", "").strip()
+    if _shared_host_cache_active(env, domain):
+        if github_env:
+            _write_kv_file(
+                Path(github_env),
+                (EnvEntry("ZCCACHE_CACHE_SIZE_BYTES", str(FORGE_ZCCACHE_MAX_BYTES)),),
+            )
+        soldr_dir = Path(env["SOLDR_CACHE_DIR"]).resolve()
+        zccache_dir = Path(env["ZCCACHE_CACHE_DIR"]).resolve()
+        print(
+            f"forge_env: preserving shared host cache "
+            f"(SOLDR_CACHE_DIR={soldr_dir}, ZCCACHE_CACHE_DIR={zccache_dir}, zccache_cap=50GiB)"
+        )
+        return soldr_dir
+    _prepare_domain_dir(domain)
     if github_env:
         _write_kv_file(
             Path(github_env),

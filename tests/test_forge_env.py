@@ -334,3 +334,46 @@ def test_attach_dylint_respects_cargo_target_dir(tmp_path: Path) -> None:
     assert (custom_target / "dylint" / "libraries").is_symlink()
     assert (custom_target / "dylint" / "target").is_symlink()
     assert not (workspace / "target" / "dylint").exists()
+
+
+def test_select_preserves_shared_host_forge_cache_when_already_active(tmp_path: Path) -> None:
+    """When setup-soldr >= #774 already kept /opt/forge-cache/{soldr,zccache}, do not split it."""
+    soldr_mount = tmp_path / "forge-cache" / "soldr"
+    zccache_mount = tmp_path / "forge-cache" / "zccache"
+    soldr_mount.mkdir(parents=True)
+    zccache_mount.mkdir(parents=True)
+    runner_temp = tmp_path / "temp"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    probe_env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-3-jit-abc",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "SOLDR_CACHE_DIR": str(soldr_mount),
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_HOME": str(tmp_path / "forge-cache" / "cargo"),
+        "FORGE_PERSISTENT_RUSTUP_HOME": str(tmp_path / "forge-cache" / "rustup"),
+        "GITHUB_EVENT_NAME": "push",
+    }
+    contract = forge_env.probe(probe_env, "lint", runner_temp, workspace)
+    assert contract.cache_mode == "node"
+    assert "node-runner-slot" in contract.reason
+
+    select_env_file = tmp_path / "select.env"
+    selected = forge_env.select(
+        {
+            "FORGE_NODE_CACHE": "1",
+            "FORGE_CACHE_MODE": "node",
+            "FORGE_CACHE_ROOT": contract.cache_root,
+            "SOLDR_CACHE_DIR": str(soldr_mount),
+            "ZCCACHE_CACHE_DIR": str(zccache_mount),
+            "GITHUB_ENV": str(select_env_file),
+        }
+    )
+    assert selected == soldr_mount.resolve()
+    sel_kv = _parse_kv(select_env_file)
+    assert "SOLDR_CACHE_DIR" not in sel_kv
+    assert "ZCCACHE_CACHE_DIR" not in sel_kv
+    assert sel_kv["ZCCACHE_CACHE_SIZE_BYTES"] == str(forge_env.FORGE_ZCCACHE_MAX_BYTES)

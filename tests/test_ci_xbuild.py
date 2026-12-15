@@ -430,13 +430,17 @@ def test_non_windows_targets_get_the_prepared_env_unchanged() -> None:
         assert xbuild.target_env(target, prepared) == prepared
 
 
-def test_windows_env_keeps_the_advapi_contract() -> None:
+def test_windows_env_preserves_prepared_rustflags_without_invalidating_cook() -> None:
     rustflags_key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+    prepared = "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64 -C opt-level=1"
+    unchanged = xbuild.target_env("x86_64-pc-windows-msvc", {rustflags_key: prepared})
+    assert unchanged[rustflags_key] == prepared
+
     env = xbuild.target_env(
         "x86_64-pc-windows-msvc",
         {
             "RUSTFLAGS": "-C debuginfo=0 -C opt-level=3",
-            rustflags_key: ("-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64 -C opt-level=1"),
+            rustflags_key: prepared,
         },
     )
     # No compiler or CMake state is reconstructed: soldr prepare owns it.
@@ -447,19 +451,35 @@ def test_windows_env_keeps_the_advapi_contract() -> None:
         "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64 "
         "-C opt-level=1 "
         "-C debuginfo=0 "
-        "-C opt-level=3 "
-        "-C link-arg=advapi32.lib"
+        "-C opt-level=3"
     )
 
 
-def test_windows_soldr_env_preserves_encoded_sdk_paths_from_soldr_0_8_30() -> None:
-    """soldr >= 0.8.30 exports the MSVC link config in the encoded variable.
+def test_soldr_build_env_dedupes_prepared_windows_xwin_rustflags() -> None:
+    rustflags_key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+    prepared = (
+        "-C linker-flavor=lld-link "
+        "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64"
+    )
+    cleaned = xbuild._dedupe_soldr_build_env(
+        "x86_64-pc-windows-msvc",
+        "soldr",
+        {rustflags_key: prepared, "KEEP": "1"},
+    )
+    assert rustflags_key not in cleaned
+    assert cleaned["KEEP"] == "1"
 
-    This previously raised, which was correct while the SDK paths lived only
-    in the target-scoped variable that CARGO_ENCODED_RUSTFLAGS shadows. Once
-    soldr moved them into the winning variable, refusing to proceed rejected
-    the correct configuration and reddened every Windows lane.
-    """
+    # Non-soldr builds keep the prepared variable untouched.
+    native = xbuild._dedupe_soldr_build_env(
+        "x86_64-pc-windows-msvc",
+        "native",
+        {rustflags_key: prepared},
+    )
+    assert native[rustflags_key] == prepared
+
+
+def test_windows_soldr_env_preserves_encoded_sdk_paths_from_soldr_0_8_30() -> None:
+    """soldr >= 0.8.30 exports the MSVC link config in the encoded variable."""
     encoded = "\x1f".join(
         [
             "-Clinker-flavor=lld-link",
@@ -472,10 +492,9 @@ def test_windows_soldr_env_preserves_encoded_sdk_paths_from_soldr_0_8_30() -> No
         {"CARGO_ENCODED_RUSTFLAGS": encoded},
     )
     parts = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-    # The prepared link configuration survives, in order...
-    assert parts[:3] == encoded.split("\x1f")
-    # ...and our own library is appended rather than replacing it.
-    assert parts[-1] == "-Clink-arg=advapi32.lib"
+    # The prepared link configuration survives verbatim in order (no advapi32
+    # mutation that would invalidate cooked crates).
+    assert parts == encoded.split("\x1f")
 
 
 def test_windows_soldr_env_folds_shadowed_rustflags_into_encoded() -> None:
@@ -497,7 +516,6 @@ def test_windows_soldr_env_folds_shadowed_rustflags_into_encoded() -> None:
     parts = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
     assert "/LIBPATH:/opt/xwin/sdk/lib/um/x86_64" in " ".join(parts)
     assert "debuginfo=0" in " ".join(parts)
-    assert parts[-1] == "-Clink-arg=advapi32.lib"
     # Both shadowed sources are removed so nothing reads a stale value.
     assert "RUSTFLAGS" not in env
     assert rustflags_key not in env

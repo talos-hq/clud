@@ -86,7 +86,7 @@ jobs:
     name: Cancel superseded queue runs
     if: ${{ !cancelled() && github.event_name == 'merge_group' }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 5
+    timeout-minutes: 2
     permissions:
       contents: read
       actions: write
@@ -515,6 +515,12 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: always
+      # Lean cargo output on shared 48 GiB Dell tmpfs workspaces (#3175,
+      # forge-ci/gh-runner#1459): excluded `dylints/*` crates do not inherit
+      # root Cargo.toml's `[profile.dev] debug = "line-tables-only"`.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
     steps:
@@ -610,6 +616,14 @@ jobs:
             soldr daemon stop || true
             soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
           fi
+      # Free multi-target check trees (~10-20 GiB on the shared 48 GiB Dell
+      # tmpfs) before compiling the 4 nightly dylint test crates, while keeping
+      # `target/dylint` intact for persistent node-cache sealing.
+      - name: Reclaim check target trees before dylint crate tests
+        run: |
+          for entry in target/debug target/x86_64-pc-windows-msvc target/aarch64-apple-darwin target/x86_64-apple-darwin target/aarch64-unknown-linux-gnu target/aarch64-pc-windows-msvc; do
+            [ -e "$entry" ] && rm -rf "$entry"
+          done
       - name: Check dylint formatting
         run: |
           soldr rustup component add --toolchain nightly-2026-08-15 rustfmt
@@ -632,6 +646,11 @@ jobs:
           for manifest in dylints/*/Cargo.toml; do
             (cd "$(dirname "$manifest")" && soldr cargo test)
           done
+      - name: Diagnose Linux lint failure
+        if: ${{ failure() && runner.os == 'Linux' }}
+        run: |
+          echo "::group::Disk snapshot"; df -h || true; echo "::endgroup::"
+          echo "::group::Memory snapshot"; free -h || true; echo "::endgroup::"
       - name: Release Forge node cache
         if: always()
         continue-on-error: true
@@ -662,7 +681,7 @@ jobs:
           && needs.static.result == 'success'
           && needs.static.outputs.mode != '' }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && needs.static.outputs.linux_x64_runner_labels != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 3
+    timeout-minutes: 2
     continue-on-error: true
     permissions:
       id-token: write

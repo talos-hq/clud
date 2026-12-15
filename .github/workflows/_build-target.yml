@@ -115,6 +115,10 @@ jobs:
       # incremental state to reuse -- while costing compile time and inflating
       # target/ by gigabytes, which directly worsens cache eviction pressure.
       CARGO_INCREMENTAL: "0"
+      # Lean cargo output for excluded crates (`clud-webterm`) and test harnesses
+      # on shared 48 GiB Dell tmpfs workspaces (#3175, forge-ci/gh-runner#1459).
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       # See zackees/soldr#1879. Set at job level so every step, including the
       # composite's setup-soldr and the maturin-spawned cargo, sees it.
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
