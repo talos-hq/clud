@@ -8277,6 +8277,20 @@ be `success` and checks that tag's release directly; no path reads
 automatic run skips with a warning and a dispatch fails, so a stale or late run
 cannot roll the tap back.
 
+**Addendum (2.8.78 tap miss / channel-agnostic `repository_dispatch`):** when
+Auto Release runs via `workflow_dispatch` on a tag ref (or completes under a
+`GITHUB_TOKEN`-initiated trigger), GitHub does not reliably fire `workflow_run`
+for `homebrew-tap.yml` on `main` (2.8.78 completed `released-acceptance-gate`
+cleanly yet `homebrew-tap.yml` never triggered). After
+`released-acceptance-gate` succeeds, Auto Release now runs a
+`continue-on-error: true` job (`notify-stable-release`) that mints a
+`talos-hq/clud` token from the `clud-refresh` GitHub App and emits a
+channel-agnostic `repository_dispatch` (`stable-release-accepted`) carrying
+`client_payload.tag`. `homebrew-tap.yml` subscribes to
+`stable-release-accepted`, still checks `releases/tags/$tag` for `"false false"`
+(published stable release), and preserves the no-downgrade guard. Auto Release
+remains 100% free of any package-channel reference or dependency.
+
 ## DD-224: a path-sensitive PR gets the Windows lanes without a label
 
 **Status:** Accepted (#2844).
