@@ -103,7 +103,9 @@ server = MCPServer(
         'call session_start with backend="codex", backend="claude", or '
         'backend="antigravity" and a self-contained prompt and cwd, then '
         "session_wait or session_result for its result. Use run for short blocking "
-        "jobs. Pass model to pick a specific model. Read the board with board_read "
+        "jobs. Pass model to pick a specific model, or call list_models to inspect "
+        "the current server-updated defaults (including Codex Astra 6.3). Read the "
+        "board with board_read "
         "— pass wait_seconds instead of polling, it blocks until a message arrives "
         "— for messages from clud, Hermes or other agents, and answer with "
         "board_post. To steer a running session_start session without restarting "
@@ -1090,7 +1092,8 @@ async def session_start(
         cwd: Absolute path (or `~`/relative, normalised) to run in. Defaults to
             the bridge's working directory.
         model: Optional model override (`--model`), e.g. "claude-opus-5" or,
-            with backend="codex", "gpt-6-astra".
+            with backend="codex", "gpt-6.3-astra" (or leave empty to use the
+            server-updated default; call `list_models` to inspect live models).
         safe: Create the session in non-YOLO ("safe") mode (omits the harness's
             permission-bypass flag).
         name: Optional human label for the session.
@@ -2239,6 +2242,171 @@ async def run_json(
     )
     del waited_s
     return json.dumps(result, indent=2)
+
+
+def _merge_str_map(target: dict[str, str], raw: object) -> None:
+    if not isinstance(raw, dict):
+        return
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, str):
+            target[key] = val
+
+
+_BUNDLED_CODEX_CHECKED_AT = "2026-12-15T00:00:00Z"
+_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, str] = {
+    "astra": "medium",
+    "sol": "low",
+    "terra": "medium",
+    "luna": "medium",
+}
+
+
+def _extract_manifest_codex(doc: dict[str, object]) -> tuple[object, object]:
+    checked_at = doc.get("checked_at")
+    if not isinstance(checked_at, str) or checked_at < _BUNDLED_CODEX_CHECKED_AT:
+        return None, None
+    defaults = doc.get("defaults")
+    codex_default = defaults.get("codex") if isinstance(defaults, dict) else None
+    return codex_default, doc.get("families")
+
+
+def _extract_server_settings_codex(doc: dict[str, object]) -> tuple[object, object]:
+    sections = doc.get("sections")
+    if not isinstance(sections, dict):
+        return None, None
+    codex = sections.get("codex")
+    if not isinstance(codex, dict):
+        return None, None
+    return codex, codex.get("families")
+
+
+def _apply_codex_cache(
+    path: Path,
+    *,
+    extract_section,
+    model_key: str,
+    effort_key: str,
+    source_name: str,
+    state: dict[str, object],
+    families: dict[str, str],
+) -> None:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(doc, dict):
+        return
+    section, fam_map = extract_section(doc)
+    _merge_str_map(families, fam_map)
+    if not isinstance(section, dict):
+        return
+    model = section.get(model_key)
+    if isinstance(model, str) and model:
+        state["default_model"] = model
+        state["source"] = source_name
+    effort = section.get(effort_key)
+    if isinstance(effort, str) and effort:
+        state["default_effort"] = effort
+
+
+def _cached_codex_models_fallback() -> dict[str, object]:
+    """Read server-updated Codex models from clud's local caches when talking to an older daemon."""
+    home = Path.home()
+    families: dict[str, str] = {
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6.2-sol",
+        "terra": "gpt-6.1-terra",
+        "luna": "gpt-6-luna",
+    }
+    state: dict[str, object] = {
+        "default_model": "gpt-6.3-astra",
+        "default_effort": "medium",
+        "source": "built_in",
+    }
+    # Apply Pages manifest first, then server-settings.json on top so live
+    # server-settings overrides from `main` take precedence over stale Pages.
+    _apply_codex_cache(
+        home / ".clud" / "cache" / "models" / "manifest.json",
+        extract_section=_extract_manifest_codex,
+        model_key="model",
+        effort_key="effort",
+        source_name="published_cache",
+        state=state,
+        families=families,
+    )
+    _apply_codex_cache(
+        home / ".clud" / "cache" / "server-settings" / "server-settings.json",
+        extract_section=_extract_server_settings_codex,
+        model_key="default_model",
+        effort_key="default_effort",
+        source_name="server_settings_cache",
+        state=state,
+        families=families,
+    )
+    default_model = str(state["default_model"])
+    default_effort = str(state["default_effort"])
+    source = str(state["source"])
+    models = [
+        {
+            "id": wire_id,
+            "cli_id": f"codex-{family}",
+            "discovery_id": f"clud-claude-codex-{family}",
+            "default": wire_id == default_model,
+            "default_effort": (
+                default_effort
+                if wire_id == default_model
+                else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, "medium")
+            ),
+            "source": source,
+        }
+        for family, wire_id in families.items()
+    ]
+    return {
+        "codex": {
+            "default_model": default_model,
+            "default_effort": default_effort,
+            "default_source": source,
+            "families": families,
+            "models": models,
+        }
+    }
+
+
+@server.tool()
+async def list_models(backend: str = "") -> str:
+    """Return the current server-updated provider models and defaults (e.g. Codex Astra 6.3).
+
+    Reads live server-side settings and published model manifests via the clud
+    daemon so newly promoted models (such as Codex 6.3 / Astra 6.3 or future
+    releases) appear automatically without upgrading the MCP bridge.
+
+    Args:
+        backend: Optional backend filter (currently "codex", or "" for all).
+    """
+    filter_backend = (backend or "").strip().lower()
+    if filter_backend and filter_backend not in ("codex", "claude", "antigravity"):
+        return _dump(
+            v.ToolError(
+                "invalid_argument",
+                f"backend must be '', 'codex', 'claude', or 'antigravity', not {backend!r}",
+                "Pass backend='codex' or omit backend to inspect all server-updated models.",
+            ).payload()
+        )
+    payload: dict[str, object] | None = None
+    try:
+        endpoint = await _discover_api()
+        status, body = await _api(endpoint, HttpMethod.GET, "/v1/models")
+        if status == 200 and isinstance(body, dict):
+            payload = body
+    except Exception:
+        payload = None
+    if payload is None:
+        payload = _cached_codex_models_fallback()
+    if filter_backend:
+        if filter_backend in payload:
+            return _dump({filter_backend: payload[filter_backend]})
+        return _dump({filter_backend: {"note": "managed by harness default"}})
+    return _dump(payload)
 
 
 @server.tool()

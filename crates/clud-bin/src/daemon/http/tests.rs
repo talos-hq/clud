@@ -123,6 +123,35 @@ fn api_discovery_routes_require_bearer_and_return_json() {
     .expect("OpenAPI JSON");
     assert_eq!(schema["openapi"], "3.1.0");
     assert!(schema["paths"].get("/v1/health").is_some());
+    assert!(schema["paths"].get("/v1/models").is_some());
+
+    let unauthorized_models: serde_json::Value =
+        serde_json::from_str(&fetch_api_path(port, "/v1/models", None).expect("fetch"))
+            .expect("unauthorized models JSON");
+    assert_eq!(unauthorized_models["code"], "unauthorized");
+
+    let models: serde_json::Value = serde_json::from_str(
+        &fetch_api_path(port, "/v1/models", Some("Bearer test-api-token")).expect("fetch"),
+    )
+    .expect("models JSON");
+    let built_in_codex =
+        crate::server_settings::built_in::<crate::server_settings::CodexSettings>();
+    let active = crate::codex_runtime::active_choice();
+    assert_eq!(models["codex"]["default_model"], active.default_model);
+    assert_eq!(
+        models["codex"]["default_effort"],
+        active.default_effort.as_str()
+    );
+    assert_eq!(
+        models["codex"]["server_default_model"],
+        built_in_codex.default_model
+    );
+    assert_eq!(models["codex"]["families"]["astra"], active.astra);
+    assert!(models["codex"]["models"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .any(|row| row["id"] == active.default_model && row["default"] == true));
 }
 
 #[test]

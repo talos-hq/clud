@@ -24,10 +24,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 pub use sections::{
-    built_in_effective_context_window, built_in_effective_context_window_with_source, deepseek,
-    effective_context_window, effective_context_window_with_source, model_contexts,
-    per_turn_effort, per_turn_effort_enabled, provider_default_model, provider_subagent_model,
-    ContextWindowSource, DeepSeekSettings, ModelContexts, PerTurnEffort,
+    built_in_effective_context_window, built_in_effective_context_window_with_source, codex,
+    deepseek, effective_context_window, effective_context_window_with_source, model_contexts,
+    per_turn_effort, per_turn_effort_enabled, provider_default_effort, provider_default_model,
+    provider_subagent_model, CodexSettings, ContextWindowSource, DeepSeekSettings, ModelContexts,
+    PerTurnEffort,
 };
 
 /// The built-in copy, and the single source of the file served from `main`.
@@ -223,16 +224,17 @@ impl Snapshot {
         self.origin
     }
 
-    /// The section's cached or served value when it validates, otherwise the
-    /// built-in value.
-    pub fn section<T: Section>(&self) -> T {
+    /// The section's cached or served value together with its true per-section
+    /// origin. Returns `Origin::BuiltIn` when the section is absent or fails
+    /// validation, even when the surrounding document was cached or served.
+    pub fn section_with_origin<T: Section>(&self) -> (T, Origin) {
         if let Some(value) = self
             .document
             .as_ref()
             .and_then(|document| document.sections.get(T::KEY))
         {
             match decode_section::<T>(value) {
-                Ok(section) => return section,
+                Ok(section) => return (section, self.origin),
                 Err(reason) => trace(format_args!(
                     "{:?} section `{}` is invalid ({reason}); using the built-in copy",
                     self.origin,
@@ -240,7 +242,13 @@ impl Snapshot {
                 )),
             }
         }
-        built_in()
+        (built_in(), Origin::BuiltIn)
+    }
+
+    /// The section's cached or served value when it validates, otherwise the
+    /// built-in value.
+    pub fn section<T: Section>(&self) -> T {
+        self.section_with_origin().0
     }
 }
 
@@ -262,6 +270,32 @@ pub fn built_in<T: Section>() -> T {
 pub fn snapshot() -> &'static Snapshot {
     static SNAPSHOT: OnceLock<Snapshot> = OnceLock::new();
     SNAPSHOT.get_or_init(load_for_process)
+}
+
+/// Read the latest on-disk cached settings for long-lived processes (such as
+/// `clud daemon`) without blocking on the network. If the cache is stale past
+/// the refresh interval, a single detached background refresh updates it for
+/// subsequent requests.
+pub fn live_snapshot() -> Snapshot {
+    if cfg!(test) || is_disabled(std::env::var(DISABLE_ENV).ok().as_deref()) {
+        return snapshot().clone();
+    }
+    let has_url_override = std::env::var(URL_ENV)
+        .ok()
+        .is_some_and(|url| !url.trim().is_empty());
+    if has_url_override {
+        return snapshot().clone();
+    }
+    let cache_path = crate::home::user_home().map(|home| home.join(CACHE_RELATIVE_PATH));
+    let url = SERVER_URL.to_string();
+    let loaded = store::load(store::Sources {
+        cache_path,
+        now: SystemTime::now(),
+        fetch: Arc::new(move || store::fetch_url(&url)),
+        wait: std::time::Duration::ZERO,
+    });
+    drop(loaded.refresh);
+    loaded.snapshot
 }
 
 pub(crate) const REFRESH_SECTION_TIMEOUT: std::time::Duration = store::FETCH_TIMEOUT;
@@ -537,5 +571,37 @@ mod tests {
             assert!(!is_disabled(Some(value)), "{value}");
         }
         assert!(!is_disabled(None));
+    }
+
+    #[test]
+    fn section_with_origin_reports_built_in_when_section_is_absent_or_invalid() {
+        let missing = Snapshot::from_document(
+            document(
+                json!({ "deepseek": { "default_model": "deepseek-v4", "subagent_model": "deepseek-flash" } }),
+            ),
+            Origin::Cached,
+        );
+        let (_, origin) = missing.section_with_origin::<CodexSettings>();
+        assert_eq!(origin, Origin::BuiltIn);
+
+        let invalid = Snapshot::from_document(
+            document(
+                json!({ "codex": { "default_model": "not-a-gpt-model", "default_effort": "medium", "families": {} } }),
+            ),
+            Origin::Served,
+        );
+        let (_, origin) = invalid.section_with_origin::<CodexSettings>();
+        assert_eq!(origin, Origin::BuiltIn);
+
+        let valid = Snapshot::from_document(
+            document(
+                json!({ "codex": { "default_model": "gpt-6.4-astra", "default_effort": "low", "families": { "astra": "gpt-6.4-astra" } } }),
+            ),
+            Origin::Cached,
+        );
+        let (codex, origin) = valid.section_with_origin::<CodexSettings>();
+        assert_eq!(origin, Origin::Cached);
+        assert_eq!(codex.default_model, "gpt-6.4-astra");
+        assert_eq!(codex.default_effort, "low");
     }
 }

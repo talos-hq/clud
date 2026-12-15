@@ -1,8 +1,9 @@
 {
   "source": "https://openrouter.ai/api/v1/models",
-  "checked_at": "2026-10-27T02:35:59Z",
+  "checked_at": "2026-12-15T00:00:00Z",
   "families": {
-    "sol": "gpt-6.1-sol",
+    "astra": "gpt-6.3-astra",
+    "sol": "gpt-6.2-sol",
     "terra": "gpt-6.1-terra",
     "luna": "gpt-6-luna"
   }

@@ -627,7 +627,18 @@ def test_cliproxyapi_paren_thinking_suffix_is_accepted_on_the_model_id() -> None
     assert 'model_reasoning_effort="high"' in data["command"]
 
 
+def _built_in_codex_default() -> tuple[str, str]:
+    settings = json.loads(
+        (Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/server-settings.json")
+        .read_text(encoding="utf-8")
+    )
+    codex = settings["sections"]["codex"]
+    return codex["default_model"], codex["default_effort"]
+
+
 def test_dry_run_codex() -> None:
+    expected_wire, expected_effort = _built_in_codex_default()
+    expected_family = expected_wire.rsplit("-", 1)[-1]
     result = _run("--dry-run", "--codex", "-p", "hello")
     assert result.returncode == 0
     data = json.loads(result.stdout)
@@ -638,15 +649,15 @@ def test_dry_run_codex() -> None:
     assert data["effective_harness"] == "codex"
     assert data["provider_source"] == "cli"
     assert data["harness_source"] == "built_in_default"
-    assert data["model_selection"]["model"] == "codex-sol"
-    assert data["model_selection"]["wire_model"] == "gpt-6-sol"
+    assert data["model_selection"]["model"] == f"codex-{expected_family}"
+    assert data["model_selection"]["wire_model"] == expected_wire
     assert data["codex_model_source"] in {"published", "last_good", "built_in"}
-    assert data["model_selection"]["effort"] == "low"
-    assert data["model_selection"]["model_source"] == "catalog_default"
-    assert data["model_selection"]["effort_source"] == "catalog_default"
-    assert data["command"].count("gpt-6-sol") == 1
-    assert 'model_reasoning_effort="low"' in data["command"]
-    assert not any("terra" in arg or arg == "medium" for arg in data["command"])
+    assert data["model_selection"]["effort"] == expected_effort
+    assert data["model_selection"]["model_source"] in {"server_default", "catalog_default"}
+    assert data["model_selection"]["effort_source"] in {"server_default", "catalog_default"}
+    assert data["command"].count(expected_wire) == 1
+    assert f'model_reasoning_effort="{expected_effort}"' in data["command"]
+    assert not any("terra" in arg for arg in data["command"])
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1300,18 +1311,20 @@ def test_dry_run_reports_independent_provider_and_harness() -> None:
     assert data["harness_source"] == "cli"
     assert data["backend"] == "claude"
     assert "--harness" not in data["command"]
+    expected_wire, expected_effort = _built_in_codex_default()
+    expected_family = expected_wire.rsplit("-", 1)[-1]
     model_index = data["command"].index("--model")
-    assert data["model_selection"]["model"] == "codex-sol"
-    assert data["model_selection"]["wire_model"] == "gpt-6-sol"
+    assert data["model_selection"]["model"] == f"codex-{expected_family}"
+    assert data["model_selection"]["wire_model"] == expected_wire
     assert data["codex_model_source"] in {"published", "last_good", "built_in"}
-    assert data["model_selection"]["effort"] == "low"
-    assert data["model_selection"]["model_source"] == "catalog_default"
-    assert data["model_selection"]["effort_source"] == "catalog_default"
-    assert data["command"][model_index + 1] == "clud-claude-codex-sol"
+    assert data["model_selection"]["effort"] == expected_effort
+    assert data["model_selection"]["model_source"] in {"server_default", "catalog_default"}
+    assert data["model_selection"]["effort_source"] in {"server_default", "catalog_default"}
+    assert data["command"][model_index + 1] == f"clud-claude-codex-{expected_family}"
     settings = json.loads(data["command"][data["command"].index("--settings") + 1])
-    assert settings["effortLevel"] == "low"
+    assert settings["effortLevel"] == expected_effort
     assert "--effort" not in data["command"]
-    assert not any("terra" in arg or arg == "medium" for arg in data["command"])
+    assert not any("terra" in arg for arg in data["command"])
 
 
 @pytest.mark.parametrize("harness", ["codex", "claude"])
@@ -1345,12 +1358,13 @@ def test_saved_codex_profile_overrides_sol_low_default(tmp_path: Path, harness: 
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["model_selection"]["model"] == "codex-terra"
-    assert data["model_selection"]["wire_model"] == "gpt-5.6-terra"
+    wire_terra = data["model_selection"]["wire_model"]
+    assert wire_terra.endswith("-terra"), wire_terra
     assert data["model_selection"]["effort"] == "high"
     assert data["model_selection"]["model_source"] == "provider_setting"
     assert data["model_selection"]["effort_source"] == "provider_setting"
     if harness == "codex":
-        assert "gpt-5.6-terra" in data["command"]
+        assert wire_terra in data["command"]
         assert 'model_reasoning_effort="high"' in data["command"]
     else:
         assert "clud-claude-codex-terra" in data["command"]

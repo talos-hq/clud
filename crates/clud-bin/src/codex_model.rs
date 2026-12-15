@@ -28,9 +28,17 @@ pub fn model_by_id(id: &str) -> Option<CatalogModel> {
         .find(|model| model.wire_id == id)
         .or_else(|| {
             codex_models().find(|model| {
-                matches!(model.cli_id, "codex-sol" | "codex-luna" | "codex-terra")
-                    && crate::codex_runtime::wire_id(model.cli_id, model.wire_id) == id
+                matches!(
+                    model.cli_id,
+                    "codex-astra" | "codex-sol" | "codex-luna" | "codex-terra"
+                ) && crate::codex_runtime::wire_id(model.cli_id, model.wire_id) == id
             })
+        })
+        .or_else(|| {
+            id.starts_with("gpt-")
+                .then(|| crate::provider_catalog::non_claude_model_by_any_id(id))
+                .flatten()
+                .filter(|model| model.provider == crate::backend::ModelProvider::Codex)
         })
 }
 
@@ -112,10 +120,21 @@ impl ModelSpec {
     }
 
     /// The effort to send when no higher-precedence channel supplied one:
-    /// this spec's explicit `@effort`, else the model's catalog default, else
-    /// `medium` for an id we do not know.
+    /// this spec's explicit `@effort`, else the active server-side default
+    /// effort when this spec names the active default model, else the model's
+    /// catalog default, else `medium` for an id we do not know.
     pub fn effective_effort(&self) -> Effort {
+        self.effective_effort_with_choice(crate::codex_runtime::active_choice())
+    }
+
+    pub(crate) fn effective_effort_with_choice(
+        &self,
+        choice: &crate::codex_runtime::Choice,
+    ) -> Effort {
         self.effort.unwrap_or_else(|| {
+            if self.model.eq_ignore_ascii_case(&choice.default_model) {
+                return choice.default_effort;
+            }
             model_by_id(&self.model)
                 .and_then(|model| model.default_effort)
                 .unwrap_or(Effort::Medium)
@@ -212,6 +231,28 @@ mod tests {
             ModelSpec::parse("luna").unwrap().effective_effort(),
             Effort::Medium
         );
+    }
+
+    #[test]
+    fn server_side_default_effort_flip_applies_when_no_explicit_effort_was_given() {
+        let choice = crate::codex_runtime::Choice {
+            astra: "gpt-6.3-astra".to_string(),
+            sol: "gpt-6.2-sol".to_string(),
+            luna: "gpt-6-luna".to_string(),
+            terra: "gpt-6.1-terra".to_string(),
+            astra_source: crate::codex_runtime::Source::Published,
+            sol_source: crate::codex_runtime::Source::Published,
+            luna_source: crate::codex_runtime::Source::Published,
+            terra_source: crate::codex_runtime::Source::Published,
+            default_model: "gpt-6.3-astra".to_string(),
+            default_effort: Effort::Low,
+            default_source: crate::codex_runtime::Source::Published,
+        };
+        let implicit = ModelSpec::parse("gpt-6.3-astra").unwrap();
+        assert_eq!(implicit.effective_effort_with_choice(&choice), Effort::Low);
+
+        let explicit = ModelSpec::parse("gpt-6.3-astra@high").unwrap();
+        assert_eq!(explicit.effective_effort_with_choice(&choice), Effort::High);
     }
 
     #[test]

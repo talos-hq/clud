@@ -3613,7 +3613,8 @@ impl UnifiedAttempt {
         };
         let requested_base = provider_catalog::split_effort_suffix(model).0;
         let target = if entry.provider == ModelProvider::Codex
-            && requested_base.eq_ignore_ascii_case(entry.wire_id)
+            && (requested_base.eq_ignore_ascii_case(entry.wire_id)
+                || requested_base.starts_with("gpt-"))
         {
             requested_base.to_string()
         } else {
@@ -5231,12 +5232,7 @@ fn serve_codex_discovery_messages(
     // harness's own side-model calls, which share the prefix.
     if is_anthropic_main_model_pick(base) {
         let served = config.default_model.as_ref().map_or_else(
-            || {
-                provider_catalog::reviewed_default_model(ModelProvider::Codex).map_or_else(
-                    || "the Codex default".to_string(),
-                    |entry| crate::codex_runtime::wire_id(entry.cli_id, entry.wire_id),
-                )
-            },
+            || crate::codex_translate::default_model_spec().model,
             ModelSpec::display,
         );
         warn_once_on_anthropic_pick(base, &served);
@@ -5274,7 +5270,7 @@ fn codex_discovery_wire_model(
             return model.model.clone();
         }
     }
-    if requested.eq_ignore_ascii_case(entry.wire_id) {
+    if requested.eq_ignore_ascii_case(entry.wire_id) || requested.starts_with("gpt-") {
         return requested.to_string();
     }
     crate::codex_runtime::wire_id(entry.cli_id, entry.wire_id)
@@ -8214,7 +8210,7 @@ Connection: close
         assert_eq!(status(&response), 200, "{response}");
         let usage = wait_for_status_usage(&writer, 1);
         assert_eq!(usage.provider, "codex");
-        assert_eq!(usage.model, "gpt-6-sol");
+        assert_eq!(usage.model, "gpt-6.3-astra");
         assert_eq!(usage.generation, 1);
         assert_eq!(usage.request_count, 1);
         assert_eq!(usage.cached_input_tokens, 0);
@@ -10167,6 +10163,7 @@ Connection: close
         assert_eq!(
             ids,
             vec![
+                "clud-claude-codex-astra",
                 "clud-claude-codex-sol",
                 "clud-claude-codex-terra",
                 "clud-claude-codex-luna",
@@ -10182,6 +10179,7 @@ Connection: close
                 .map(|row| row["display_name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             vec![
+                "Codex Astra (OpenAI)",
                 "Codex Sol (OpenAI)",
                 "Codex Terra (OpenAI)",
                 "Codex Luna (OpenAI)",
@@ -13634,13 +13632,43 @@ Connection: close
         // Translated shape, not a passed-through Anthropic body.
         let body = sent.split("\r\n\r\n").nth(1).expect("upstream body");
         let json: serde_json::Value = serde_json::from_str(body).expect("JSON body");
-        assert_eq!(json["model"], "gpt-6-sol");
+        assert_eq!(json["model"], "gpt-6.3-astra");
         assert_eq!(json["stream"], true, "upstream is always streamed");
         assert_eq!(json["input"][0]["content"][0]["type"], "input_text");
         assert!(json.get("messages").is_none(), "Anthropic shape leaked");
 
         // The harness's own downstream bearer must never travel upstream.
         assert!(!sent.contains(bridge.bearer_token()));
+    }
+
+    #[test]
+    fn codex_bridge_advertises_astra_and_accepts_served_codex_wire_ids() {
+        let upstream = FakeResponses::start();
+        let bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        let catalog = request(
+            bridge.socket_addr(),
+            &authorized("GET", "/v1/models", bridge.bearer_token(), ""),
+        );
+        assert_eq!(status(&catalog), 200, "{catalog}");
+        assert!(catalog.contains("clud-claude-codex-astra"), "{catalog}");
+
+        for (selector, expected_wire) in [
+            ("clud-claude-codex-astra", "gpt-6.3-astra"),
+            ("codex-astra", "gpt-6.3-astra"),
+            ("gpt-6.3-astra", "gpt-6.3-astra"),
+            ("gpt-6.2-sol", "gpt-6.2-sol"),
+        ] {
+            let body = PROBE_BODY.replace("claude-x", selector);
+            let response = request(
+                bridge.socket_addr(),
+                &authorized("POST", "/v1/messages", bridge.bearer_token(), &body),
+            );
+            assert_eq!(status(&response), 200, "{selector}: {response}");
+            let sent = upstream.requests().pop().expect("upstream request");
+            let json: serde_json::Value =
+                serde_json::from_str(sent.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(json["model"], expected_wire, "{selector}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-"""Model publication checks for the Pages site."""
+"""Model publication and server-settings refresh checks."""
 
 import json
 from datetime import datetime, timezone
@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from models import preserve as installer_preserve
-from models import publish, refresh_openrouter
+from models import publish, refresh_openrouter, refresh_server_settings
 from models.manifest import build_manifest, merge_manifest, should_publish, validate_manifest
 
 
@@ -15,6 +15,69 @@ def test_latest_stable_sol_and_luna_are_selected() -> None:
     document = build_manifest(ids, checked_at="2026-09-26T21:00:00Z")
     assert document["defaults"]["codex"] == {"model": "gpt-6-sol", "effort": "low"}
     assert document["families"] == {"sol": "gpt-6-sol", "luna": "gpt-6-luna"}
+
+
+def test_astra_6_3_is_selected_as_default_when_present() -> None:
+    ids = [
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "gpt-6.3-astra-preview",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    ]
+    document = build_manifest(ids, checked_at="2026-12-15T00:00:00Z")
+    assert document["families"] == {
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6.2-sol",
+        "luna": "gpt-6-luna",
+        "terra": "gpt-6.1-terra",
+    }
+    assert document["defaults"]["codex"] == {"model": "gpt-6.3-astra", "effort": "medium"}
+    validate_manifest(document)
+
+
+def test_developer_can_override_default_family_model_and_effort() -> None:
+    ids = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
+    low_astra = build_manifest(
+        ids,
+        checked_at="2026-12-15T00:00:00Z",
+        default_family="astra",
+        default_effort="low",
+    )
+    assert low_astra["defaults"]["codex"] == {"model": "gpt-6.3-astra", "effort": "low"}
+    validate_manifest(low_astra)
+
+    pinned_sol = build_manifest(
+        ids,
+        checked_at="2026-12-15T00:00:00Z",
+        default_model="gpt-6.2-sol",
+        default_effort="high",
+    )
+    assert pinned_sol["defaults"]["codex"] == {"model": "gpt-6.2-sol", "effort": "high"}
+    validate_manifest(pinned_sol)
+
+    # Empty effort with explicit default_family="astra" keeps Astra's medium default,
+    # and pinning an older stable checkpoint (gpt-6.2-astra) validates cleanly.
+    astra_default_effort = build_manifest(
+        ids,
+        checked_at="2026-12-15T00:00:00Z",
+        default_family="astra",
+        default_effort="",
+    )
+    assert astra_default_effort["defaults"]["codex"] == {
+        "model": "gpt-6.3-astra",
+        "effort": "medium",
+    }
+    older_pin = build_manifest(
+        ids,
+        checked_at="2026-12-15T00:00:00Z",
+        default_model="gpt-6.2-astra",
+        default_effort="low",
+    )
+    assert older_pin["defaults"]["codex"] == {"model": "gpt-6.2-astra", "effort": "low"}
+    validate_manifest(older_pin)
 
 
 def test_missing_family_fails_without_replacing_publication() -> None:
@@ -51,11 +114,24 @@ def test_recent_manual_publication_skips_nightly_only() -> None:
 def test_public_sources_merge_new_models_and_retain_missing_family(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from models import manifest as manifest_mod
+
+    monkeypatch.setattr(
+        manifest_mod,
+        "snapshot_families",
+        lambda: {
+            "astra": "gpt-6.3-astra",
+            "sol": "gpt-6.2-sol",
+            "terra": "gpt-6.1-terra",
+            "luna": "gpt-6-luna",
+        },
+    )
+
     def catalog(url: str) -> dict:
         if url == publish.OPENROUTER_MODELS:
-            return {"data": [{"id": "openai/gpt-7-sol"}]}
+            return {"data": [{"id": "openai/gpt-7-sol"}, {"id": "openai/gpt-6.4-astra"}]}
         assert url == publish.MODELS_DEV
-        return {"openai": {"models": {"gpt-7-sol": {}}}}
+        return {"openai": {"models": {"gpt-7-sol": {}, "gpt-6.4-astra": {}}}}
 
     monkeypatch.setattr(publish, "fetch_json", catalog)
     previous = build_manifest(["gpt-6-sol", "gpt-6-luna"], checked_at="2026-09-25T21:00:00Z")
@@ -63,14 +139,32 @@ def test_public_sources_merge_new_models_and_retain_missing_family(
         previous, publish.observed_model_ids(), checked_at="2026-09-26T21:00:00Z", trigger="manual"
     )
     assert document["families"] == {
-        "sol": "gpt-7-sol", "luna": "gpt-6-luna", "terra": "gpt-6.1-terra"
+        "astra": "gpt-6.4-astra",
+        "sol": "gpt-7-sol",
+        "luna": "gpt-6-luna",
+        "terra": "gpt-6.1-terra",
     }
+    assert document["defaults"]["codex"] == {"model": "gpt-6.4-astra", "effort": "medium"}
 
 
 def test_source_outages_never_remove_published_families(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    previous = build_manifest(["gpt-7-sol", "gpt-7-luna"], checked_at="2026-09-25T21:00:00Z")
+    from models import manifest as manifest_mod
+
+    monkeypatch.setattr(
+        manifest_mod,
+        "snapshot_families",
+        lambda: {
+            "astra": "gpt-6.3-astra",
+            "sol": "gpt-6.2-sol",
+            "terra": "gpt-6.1-terra",
+            "luna": "gpt-6-luna",
+        },
+    )
+    previous = build_manifest(
+        ["gpt-6.4-astra", "gpt-7-sol", "gpt-7-luna"], checked_at="2026-09-25T21:00:00Z"
+    )
 
     def one_source(url: str) -> dict:
         if url == publish.OPENROUTER_MODELS:
@@ -92,44 +186,102 @@ def test_source_outages_never_remove_published_families(
     assert retained["families"] == {**previous["families"], "terra": "gpt-6.1-terra"}
 
 
-def test_blocked_chatgpt_model_rolls_back_even_when_catalogs_and_previous_list_it() -> None:
-    previous = build_manifest(["gpt-6.1-sol", "gpt-6-luna"], checked_at="2026-09-30T11:13:37Z")
+def test_blocked_chatgpt_model_rolls_back_even_when_catalogs_and_previous_list_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from models import manifest as manifest_mod
+
+    monkeypatch.setattr(
+        manifest_mod,
+        "snapshot_families",
+        lambda: {
+            "astra": "gpt-6.3-astra",
+            "sol": "gpt-6.2-sol",
+            "terra": "gpt-6.1-terra",
+            "luna": "gpt-6-luna",
+        },
+    )
+    previous = build_manifest(
+        ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"], checked_at="2026-09-30T11:13:37Z"
+    )
     document = merge_manifest(
         previous,
-        ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"],
+        ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"],
         checked_at="2026-10-03T21:00:00Z",
         trigger="manual",
-        blocked_ids=["gpt-6.1-sol"],
+        blocked_ids=["gpt-6.2-sol", "gpt-6.1-sol"],
+        default_family="sol",
+        default_effort="low",
     )
     assert document["families"] == {
-        "sol": "gpt-6-sol", "luna": "gpt-6-luna", "terra": "gpt-6.1-terra"
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6-sol",
+        "luna": "gpt-6-luna",
+        "terra": "gpt-6.1-terra",
     }
-    assert document["defaults"]["codex"]["model"] == "gpt-6-sol"
+    assert document["defaults"]["codex"] == {"model": "gpt-6-sol", "effort": "low"}
 
 
-def test_model_stage_applies_server_policy_to_existing_publication(
+def test_model_stage_applies_server_policy_and_publishes_default_only_changes(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    previous = build_manifest(["gpt-6.1-sol", "gpt-6-luna"], checked_at="2026-09-30T11:13:37Z")
+    previous = build_manifest(
+        ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+        checked_at="2026-09-30T11:13:37Z",
+        default_family="astra",
+        default_effort="medium",
+    )
     policy = tmp_path / "policy.json"
-    policy.write_text(json.dumps({"blocked_chatgpt_backend_models": ["gpt-6.1-sol"]}))
+    policy.write_text(
+        json.dumps(
+            {
+                "blocked_chatgpt_backend_models": ["gpt-6.2-sol"],
+                "default_codex_family": "astra",
+                "default_codex_effort": "low",
+            }
+        )
+    )
     monkeypatch.setattr(publish, "POLICY_PATH", policy)
     monkeypatch.setattr(publish, "_previous_document", lambda: previous)
-    monkeypatch.setattr(publish, "observed_model_ids", lambda: {"gpt-6.1-sol", "gpt-6-luna"})
+    monkeypatch.setattr(
+        publish, "observed_model_ids", lambda: {"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"}
+    )
     monkeypatch.setattr(publish, "fetch", lambda _: b"preserved installer")
-    assert publish.stage_site(
-        tmp_path, trigger="manual", now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc)
-    ) == "publish"
+    assert (
+        publish.stage_site(
+            tmp_path, trigger="manual", now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc)
+        )
+        == "publish"
+    )
     staged = json.loads((tmp_path / "models" / "manifest.json").read_text())
     assert staged["families"]["sol"] == "gpt-6-sol"
+    assert staged["defaults"]["codex"] == {"model": "gpt-6.3-astra", "effort": "low"}
 
 
-def test_reviewed_baseline_upgrades_legacy_family_during_outage() -> None:
+def test_reviewed_baseline_upgrades_legacy_family_during_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from models import manifest as manifest_mod
+
+    monkeypatch.setattr(
+        manifest_mod,
+        "snapshot_families",
+        lambda: {
+            "astra": "gpt-6.3-astra",
+            "sol": "gpt-6.2-sol",
+            "terra": "gpt-6.1-terra",
+            "luna": "gpt-6-luna",
+        },
+    )
     previous = build_manifest(["gpt-5.6-sol", "gpt-5.6-luna"], checked_at="2026-09-25T21:00:00Z")
     merged = merge_manifest(previous, [], checked_at="2026-09-26T21:00:00Z", trigger="manual")
     assert merged["families"] == {
-        "sol": "gpt-6.1-sol", "luna": "gpt-6-luna", "terra": "gpt-6.1-terra"
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6.2-sol",
+        "luna": "gpt-6-luna",
+        "terra": "gpt-6.1-terra",
     }
+    assert merged["defaults"]["codex"] == {"model": "gpt-6.3-astra", "effort": "medium"}
 
 
 def test_model_only_stage_preserves_installer_bytes(
@@ -183,34 +335,176 @@ def test_issue_1480_installer_stage_preserves_published_model_document(
 def test_recent_manual_and_unchanged_do_not_stage(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    from models import manifest as manifest_mod
+
     now = datetime(2026, 9, 26, 21, tzinfo=timezone.utc)
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "blocked_chatgpt_backend_models": [],
+                "default_codex_family": "astra",
+                "default_codex_effort": "medium",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(publish, "POLICY_PATH", policy)
+    monkeypatch.setattr(
+        manifest_mod,
+        "snapshot_families",
+        lambda: {
+            "astra": "gpt-6.3-astra",
+            "sol": "gpt-6.2-sol",
+            "terra": "gpt-6.1-terra",
+            "luna": "gpt-6-luna",
+        },
+    )
     previous = build_manifest(
-        ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-terra"],
+        ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra"],
         checked_at="2026-09-26T20:00:00Z",
+        default_family="astra",
+        default_effort="medium",
     )
     monkeypatch.setattr(publish, "_previous_document", lambda: previous)
     monkeypatch.setattr(publish, "observed_model_ids", lambda: set())
-    assert publish.stage_site(tmp_path, trigger="nightly", now=now) == "recent-manual"
-    assert publish.stage_site(tmp_path, trigger="manual", now=now) == "unchanged"
-    assert not list(tmp_path.iterdir())
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
+    assert publish.stage_site(site_dir, trigger="nightly", now=now) == "recent-manual"
+    assert publish.stage_site(site_dir, trigger="manual", now=now) == "unchanged"
+    assert not list(site_dir.iterdir())
 
 
-def test_openrouter_refresh_selects_latest_stable_sol_terra_luna() -> None:
+def test_openrouter_refresh_selects_latest_stable_astra_sol_terra_luna() -> None:
     ids = {
-        "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-sol-pro",
-        "gpt-5.6-terra", "gpt-6.1-terra", "gpt-6-luna",
+        "gpt-6-astra",
+        "gpt-6.3-astra",
+        "gpt-6.3-astra-preview",
+        "gpt-6-sol",
+        "gpt-6.2-sol",
+        "gpt-6.2-sol-pro",
+        "gpt-5.6-terra",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
     }
     assert refresh_openrouter.latest_models(ids) == {
-        "sol": "gpt-6.1-sol", "terra": "gpt-6.1-terra", "luna": "gpt-6-luna",
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6.2-sol",
+        "terra": "gpt-6.1-terra",
+        "luna": "gpt-6-luna",
     }
 
 
 def test_bundled_openrouter_models_are_valid() -> None:
-    from models.manifest import snapshot_families
+    from models.manifest import is_valid_codex_model_id, snapshot_families
 
-    assert snapshot_families() == {
-        "sol": "gpt-6.1-sol", "terra": "gpt-6.1-terra", "luna": "gpt-6-luna",
+    # Invariants rather than pinned versions: automated daily refreshes advance
+    # codex-models.json when OpenAI ships newer checkpoints.
+    families = snapshot_families()
+    for required in ("astra", "sol", "terra", "luna"):
+        assert required in families, f"missing {required} in bundled snapshot"
+        assert is_valid_codex_model_id(families[required])
+        assert families[required].endswith(f"-{required}")
+
+
+def test_refresh_server_settings_scrapes_newer_astra_and_persists_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    settings_path = tmp_path / "server-settings.json"
+    codex_models_path = tmp_path / "codex-models.json"
+    policy_path = tmp_path / "selection-policy.json"
+
+    settings_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sections": {
+                    "codex": {
+                        "default_model": "gpt-6.3-astra",
+                        "default_effort": "medium",
+                        "families": {
+                            "astra": "gpt-6.3-astra",
+                            "sol": "gpt-6.2-sol",
+                            "terra": "gpt-6.1-terra",
+                            "luna": "gpt-6-luna",
+                        },
+                    },
+                    "deepseek": {
+                        "default_model": "deepseek-flash",
+                        "subagent_model": "deepseek-flash[1m]",
+                    },
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    codex_models_path.write_text(
+        json.dumps(
+            {
+                "source": "https://openrouter.ai/api/v1/models",
+                "checked_at": "2026-12-15T00:00:00Z",
+                "families": {
+                    "astra": "gpt-6.3-astra",
+                    "sol": "gpt-6.2-sol",
+                    "terra": "gpt-6.1-terra",
+                    "luna": "gpt-6-luna",
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    policy_path.write_text(
+        json.dumps(
+            {
+                "blocked_chatgpt_backend_models": [],
+                "default_codex_family": "astra",
+                "default_codex_effort": "medium",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(refresh_server_settings, "SERVER_SETTINGS_PATH", settings_path)
+    monkeypatch.setattr(refresh_server_settings, "CODEX_MODELS_PATH", codex_models_path)
+    monkeypatch.setattr(refresh_server_settings, "POLICY_PATH", policy_path)
+    monkeypatch.setattr(
+        refresh_server_settings,
+        "observed_model_ids",
+        lambda: {"gpt-6.4-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"},
+    )
+
+    assert refresh_server_settings.main(["--default-effort", "low", "--update-policy"]) == 0
+
+    updated_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated_settings["sections"]["codex"] == {
+        "default_model": "gpt-6.4-astra",
+        "default_effort": "low",
+        "families": {
+            "astra": "gpt-6.4-astra",
+            "sol": "gpt-6.2-sol",
+            "terra": "gpt-6.1-terra",
+            "luna": "gpt-6-luna",
+        },
     }
+    assert updated_settings["sections"]["deepseek"]["default_model"] == "deepseek-flash"
+
+    updated_snapshot = json.loads(codex_models_path.read_text(encoding="utf-8"))
+    assert updated_snapshot["families"]["astra"] == "gpt-6.4-astra"
+
+    updated_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    assert updated_policy["default_codex_effort"] == "low"
+
+    # An invalid developer override must fail cleanly without mutating selection-policy.json.
+    before_bad = policy_path.read_text(encoding="utf-8")
+    rc = refresh_server_settings.main(["--default-model", "not-a-codex-id", "--update-policy"])
+    assert rc != 0
+    assert policy_path.read_text(encoding="utf-8") == before_bad
 
 
 def test_model_stage_preserves_same_origin_downloads(monkeypatch, tmp_path) -> None:
@@ -225,9 +519,12 @@ def test_model_stage_preserves_same_origin_downloads(monkeypatch, tmp_path) -> N
     original[f"{publish.PAGES}/index.html"] = page
     original[f"{publish.PAGES}/{relative}"] = b"verified executable"
     monkeypatch.setattr(publish, "fetch", lambda url, **_kwargs: original[url])
-    assert publish.stage_site(
-        tmp_path, trigger="manual", now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc)
-    ) == "publish"
+    assert (
+        publish.stage_site(
+            tmp_path, trigger="manual", now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc)
+        )
+        == "publish"
+    )
     assert (tmp_path / relative).read_bytes() == b"verified executable"
 
 
@@ -239,3 +536,109 @@ def test_binary_fetch_can_exceed_document_limit(monkeypatch) -> None:
     with pytest.raises(ValueError, match="response too large"):
         publish.fetch("https://example.com/document")
     assert publish.fetch("https://example.com/binary", max_response=128_000_000) == body
+
+
+def test_explicit_default_family_clears_pinned_policy_model_in_refresh_and_publish(
+    tmp_path, monkeypatch
+) -> None:
+    from models import refresh_server_settings
+
+    settings_path = tmp_path / "server-settings.json"
+    codex_models_path = tmp_path / "codex-models.json"
+    policy_path = tmp_path / "selection-policy.json"
+
+    settings_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sections": {
+                    "codex": {
+                        "default_model": "gpt-6.3-astra",
+                        "default_effort": "medium",
+                        "families": {
+                            "astra": "gpt-6.3-astra",
+                            "sol": "gpt-6.2-sol",
+                            "terra": "gpt-6.1-terra",
+                            "luna": "gpt-6-luna",
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    policy_path.write_text(
+        json.dumps(
+            {
+                "default_codex_family": "astra",
+                "default_codex_model": "gpt-6.3-astra",
+                "default_codex_effort": "medium",
+                "blocked_chatgpt_backend_models": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    codex_models_path.write_text(
+        json.dumps(
+            {
+                "source": "test",
+                "checked_at": "2026-12-15T00:00:00Z",
+                "families": {
+                    "astra": "gpt-6.3-astra",
+                    "sol": "gpt-6.2-sol",
+                    "terra": "gpt-6.1-terra",
+                    "luna": "gpt-6-luna",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    observed = {"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}
+    monkeypatch.setattr(refresh_server_settings, "SERVER_SETTINGS_PATH", settings_path)
+    monkeypatch.setattr(refresh_server_settings, "CODEX_MODELS_PATH", codex_models_path)
+    monkeypatch.setattr(refresh_server_settings, "POLICY_PATH", policy_path)
+    monkeypatch.setattr(refresh_server_settings, "observed_model_ids", lambda: observed)
+
+    rc = refresh_server_settings.main(
+        [
+            "--default-family",
+            "sol",
+            "--default-effort",
+            "low",
+            "--update-policy",
+        ]
+    )
+    assert rc == 0
+    saved_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    saved_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    assert saved_settings["sections"]["codex"]["default_model"] == "gpt-6.2-sol"
+    assert saved_settings["sections"]["codex"]["default_effort"] == "low"
+    assert saved_policy["default_codex_family"] == "sol"
+    assert "default_codex_model" not in saved_policy
+
+    # Also verify publish.stage_site honors explicit default_family over a pinned policy model.
+    monkeypatch.setattr(publish, "_previous_document", lambda: None)
+    monkeypatch.setattr(publish, "observed_model_ids", lambda: observed)
+    monkeypatch.setattr(
+        publish,
+        "load_policy",
+        lambda: {
+            "blocked_chatgpt_backend_models": (),
+            "default_codex_family": "astra",
+            "default_codex_model": "gpt-6.3-astra",
+            "default_codex_effort": "medium",
+        },
+    )
+    original = {f"{publish.PAGES}/{name}": b"existing" for name in publish.published_paths()}
+    monkeypatch.setattr(publish, "fetch", lambda url, **_kwargs: original[url])
+    site_dir = tmp_path / "site"
+    status = publish.stage_site(
+        site_dir,
+        trigger="manual",
+        now=datetime(2026, 12, 20, 12, tzinfo=timezone.utc),
+        default_family="sol",
+        default_effort="low",
+    )
+    assert status == "publish"
+    staged = json.loads((site_dir / "models" / "manifest.json").read_text(encoding="utf-8"))
+    assert staged["defaults"]["codex"] == {"model": "gpt-6.2-sol", "effort": "low"}

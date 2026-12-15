@@ -116,6 +116,33 @@ def _make_handler(state: _DaemonState):  # noqa: C901
             route, _, query = path.partition("?")
             if route == "/v1/health":
                 return self._send(200, {"status": "ok", "api_version": "v1"})
+            if route == "/v1/models":
+                return self._send(
+                    200,
+                    {
+                        "codex": {
+                            "default_model": "gpt-6.3-astra",
+                            "default_effort": "medium",
+                            "default_source": "published",
+                            "families": {
+                                "astra": "gpt-6.3-astra",
+                                "sol": "gpt-6.2-sol",
+                                "terra": "gpt-6.1-terra",
+                                "luna": "gpt-6-luna",
+                            },
+                            "models": [
+                                {
+                                    "id": "gpt-6.3-astra",
+                                    "cli_id": "codex-astra",
+                                    "discovery_id": "clud-claude-codex-astra",
+                                    "default": True,
+                                    "default_effort": "medium",
+                                    "source": "published",
+                                }
+                            ],
+                        }
+                    },
+                )
             if route.startswith("/v1/sessions/") and route.endswith("/events"):
                 after = 0
                 limit = 128
@@ -771,3 +798,106 @@ def test_older_bridge_drives_newer_daemon_sessions_across_version_skew(
     health_reqs = [req for req in daemon.requests if req[1] == "/v1/health"]
     assert health_reqs, "bridge must verify /v1/health before trusting daemon.json"
     assert health_reqs[0][2]["authorization"] == "Bearer newer-daemon-tok"
+
+
+def test_list_models_returns_server_updated_codex_6_3_from_daemon(bridge, wired):
+    payload = _result(_run(bridge.list_models(backend="codex")))
+    assert payload["ok"] is True
+    assert payload["codex"]["default_model"] == "gpt-6.3-astra"
+    assert payload["codex"]["default_effort"] == "medium"
+    assert payload["codex"]["families"]["astra"] == "gpt-6.3-astra"
+    assert any(m["id"] == "gpt-6.3-astra" and m["default"] for m in payload["codex"]["models"])
+
+    bad = _result(_run(bridge.list_models(backend="bogus")))
+    assert bad["ok"] is False
+    assert bad["code"] == "invalid_argument"
+
+
+def test_list_models_falls_back_to_server_settings_and_manifest_caches(
+    bridge, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(
+        bridge, "_discover_api", lambda: (_ for _ in ()).throw(RuntimeError("offline"))
+    )
+    manifest_dir = tmp_path / ".clud" / "cache" / "models"
+    manifest_dir.mkdir(parents=True)
+    settings_dir = tmp_path / ".clud" / "cache" / "server-settings"
+    settings_dir.mkdir(parents=True)
+
+    # 1. Stale pre-release manifest does not downgrade built-in Astra 6.3, and
+    # non-default Sol keeps its catalog default effort ("low").
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "checked_at": "2026-10-27T02:35:59Z",
+                "families": {"sol": "gpt-6.1-sol", "luna": "gpt-6-luna"},
+                "defaults": {"codex": {"model": "gpt-6.1-sol", "effort": "low"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_payload = _result(_run(bridge.list_models(backend="codex")))
+    assert stale_payload["ok"] is True
+    assert stale_payload["codex"]["default_model"] == "gpt-6.3-astra"
+    assert stale_payload["codex"]["default_effort"] == "medium"
+    assert stale_payload["codex"]["default_source"] == "built_in"
+    sol_row = next(m for m in stale_payload["codex"]["models"] if m["cli_id"] == "codex-sol")
+    assert sol_row["default_effort"] == "low"
+
+    # 2. Fresh manifest applies when no server-settings cache overrides it.
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "checked_at": "2026-12-16T00:00:00Z",
+                "families": {
+                    "astra": "gpt-6.4-astra",
+                    "sol": "gpt-6.2-sol",
+                    "terra": "gpt-6.1-terra",
+                    "luna": "gpt-6-luna",
+                },
+                "defaults": {"codex": {"model": "gpt-6.4-astra", "effort": "low"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = _result(_run(bridge.list_models(backend="codex")))
+    assert payload["ok"] is True
+    assert payload["codex"]["default_model"] == "gpt-6.4-astra"
+    assert payload["codex"]["default_effort"] == "low"
+    assert payload["codex"]["default_source"] == "published_cache"
+
+    # 3. Cached server-settings.json takes precedence over manifest.json.
+    (settings_dir / "server-settings.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sections": {
+                    "codex": {
+                        "default_model": "gpt-6.5-astra",
+                        "default_effort": "high",
+                        "families": {"astra": "gpt-6.5-astra"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    served_payload = _result(_run(bridge.list_models(backend="codex")))
+    assert served_payload["ok"] is True
+    assert served_payload["codex"]["default_model"] == "gpt-6.5-astra"
+    assert served_payload["codex"]["default_effort"] == "high"
+    assert served_payload["codex"]["default_source"] == "server_settings_cache"
+
+    # 4. Corrupt / non-object JSON in either cache falls back cleanly without crashing.
+    (manifest_dir / "manifest.json").write_text("[]", encoding="utf-8")
+    (settings_dir / "server-settings.json").write_text(
+        json.dumps({"sections": None}), encoding="utf-8"
+    )
+    corrupt_payload = _result(_run(bridge.list_models(backend="codex")))
+    assert corrupt_payload["ok"] is True
+    assert corrupt_payload["codex"]["default_model"] == "gpt-6.3-astra"
+    assert corrupt_payload["codex"]["default_effort"] == "medium"
+    assert corrupt_payload["codex"]["default_source"] == "built_in"
+

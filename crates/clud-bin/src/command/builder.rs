@@ -1875,11 +1875,9 @@ fn codex_model_selection(
     }
     if let Some(selection) = selection {
         let mut value = selection.wire_model.clone().or_else(|| {
-            selection.effort.map(|_| {
-                let row = provider_catalog::reviewed_default_model(ModelProvider::Codex)
-                    .expect("Codex must have a reviewed catalog default");
-                crate::codex_runtime::wire_id(row.cli_id, row.wire_id)
-            })
+            selection
+                .effort
+                .map(|_| crate::codex_runtime::active_choice().default_model.clone())
         })?;
         if let Some(effort) = selection.effort {
             value.push('@');
@@ -1903,7 +1901,15 @@ fn gateway_model_selection(
         return selection.wire_model.clone();
     }
     let model = match selection.model.as_deref() {
-        Some(model) => provider_catalog::model_by_cli_id(model),
+        Some(model) => provider_catalog::model_by_cli_id(model)
+            .or_else(|| provider_catalog::non_claude_model_by_any_id(model)),
+        None if selection.provider == ModelProvider::Codex => {
+            let choice = crate::codex_runtime::active_choice();
+            choice
+                .cli_id_for_wire_id(&choice.default_model)
+                .and_then(provider_catalog::model_by_cli_id)
+                .or_else(|| provider_catalog::reviewed_default_model(selection.provider))
+        }
         None => provider_catalog::reviewed_default_model(selection.provider),
     }?;
     model.discovery_id.map(str::to_string)
