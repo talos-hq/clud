@@ -622,7 +622,9 @@ jobs:
       - name: Reclaim check target trees before dylint crate tests
         run: |
           for entry in target/debug target/x86_64-pc-windows-msvc target/aarch64-apple-darwin target/x86_64-apple-darwin target/aarch64-unknown-linux-gnu target/aarch64-pc-windows-msvc; do
-            [ -e "$entry" ] && rm -rf "$entry"
+            if [ -e "$entry" ]; then
+              rm -rf "$entry"
+            fi
           done
       - name: Check dylint formatting
         run: |
