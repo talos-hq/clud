@@ -116,7 +116,7 @@ def test_probe_and_select_trusted_dell_runner_exports_shared_50gb_node_domain(
     assert contract.trust == "trusted"
     assert contract.cache_mode == "node"
     expected_root = (
-        zccache_mount.resolve() / "clud-host-ci" / "x86_64-unknown-linux-gnu" / "host-ci"
+        zccache_mount.resolve() / "clud-host-ci" / "x86_64-unknown-linux-gnu" / "slot-0" / "host-ci"
     )
     assert Path(contract.cache_root) == expected_root
     assert (expected_root / "cache" / "zccache").is_dir()
@@ -245,7 +245,7 @@ def test_shared_soldr_only_mount_leases_and_reaps_stale_slots(tmp_path: Path) ->
 def test_probe_recovers_safely_on_symlink_cache_root(tmp_path: Path) -> None:
     zccache_mount = tmp_path / "forge-zccache"
     zccache_mount.mkdir()
-    bad_domain = zccache_mount / "clud-host-ci" / "lint" / "host-ci"
+    bad_domain = zccache_mount / "clud-host-ci" / "lint" / "slot-0" / "host-ci"
     bad_domain.parent.mkdir(parents=True)
     target = tmp_path / "outside"
     target.mkdir()
@@ -377,3 +377,156 @@ def test_select_preserves_shared_host_forge_cache_when_already_active(tmp_path: 
     assert "SOLDR_CACHE_DIR" not in sel_kv
     assert "ZCCACHE_CACHE_DIR" not in sel_kv
     assert sel_kv["ZCCACHE_CACHE_SIZE_BYTES"] == str(forge_env.FORGE_ZCCACHE_MAX_BYTES)
+
+
+def test_concurrent_jobs_on_shared_zccache_mount_get_distinct_slots_and_preserve_dylint(
+    tmp_path: Path,
+) -> None:
+    """CL-02: two concurrent Lint jobs sharing /opt/forge-cache/zccache never clobber each other."""
+    zccache_mount = tmp_path / "opt-forge-cache" / "zccache"
+    soldr_mount = tmp_path / "opt-forge-cache" / "soldr"
+    zccache_mount.mkdir(parents=True)
+    soldr_mount.mkdir(parents=True)
+
+    common = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-jit",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "SOLDR_CACHE_DIR": str(soldr_mount),
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_HOME": str(tmp_path / "cargo"),
+        "RUSTUP_HOME": str(tmp_path / "rustup"),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_JOB": "lint",
+    }
+    env_a = {**common, "GITHUB_RUN_ID": "1001"}
+    env_b = {**common, "GITHUB_RUN_ID": "1002"}
+
+    temp_a, ws_a = tmp_path / "temp-a", tmp_path / "ws-a"
+    temp_b, ws_b = tmp_path / "temp-b", tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    c_a = forge_env.probe(env_a, "lint", temp_a, ws_a)
+    assert c_a.cache_mode == "node"
+    assert forge_env.attach_dylint(temp_a, ws_a, env=env_a) is True
+    live_lib = ws_a / "target" / "dylint" / "libraries" / "libjob_a.so"
+    live_lib.write_bytes(b"live-job-a")
+
+    c_b = forge_env.probe(env_b, "lint", temp_b, ws_b)
+    assert c_b.cache_mode == "node"
+    assert c_b.cache_root != c_a.cache_root, "concurrent jobs must lease distinct slots"
+    assert forge_env.attach_dylint(temp_b, ws_b, env=env_b) is True
+
+    # Job B attaching its Dylint trees must NOT delete Job A's live libraries.
+    assert live_lib.is_file()
+    assert live_lib.read_bytes() == b"live-job-a"
+
+    forge_env.release(temp_a, success=True)
+    forge_env.release(temp_b, success=True)
+
+
+def test_release_refuses_to_remove_lease_owned_by_another_job(tmp_path: Path) -> None:
+    """CL-02: release() must not delete a .lease taken over by another owner."""
+    soldr_mount = tmp_path / "forge-soldr"
+    soldr_mount.mkdir()
+    runner_temp = tmp_path / "temp-a"
+    ws = tmp_path / "ws-a"
+    ws.mkdir()
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-jw22zc3-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "SOLDR_CACHE_DIR": str(soldr_mount),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_ID": "2001",
+        "GITHUB_JOB": "lint",
+    }
+    contract = forge_env.probe(env, "lint", runner_temp, ws)
+    assert contract.cache_mode == "node"
+    slot = Path((runner_temp / forge_env.STATE_FILE).read_text(encoding="utf-8").strip())
+    lease_owner = slot / forge_env.LEASE / "owner"
+    assert lease_owner.is_file()
+
+    # Simulate stale-lease takeover by a newer job.
+    lease_owner.write_text("9999/lint/takeover\n", encoding="utf-8")
+
+    forge_env.release(runner_temp, success=True)
+    assert (slot / forge_env.LEASE).is_dir(), "must not remove another owner's active lease"
+    assert lease_owner.read_text(encoding="utf-8").strip() == "9999/lint/takeover"
+
+
+def test_probe_heals_stale_half_extracted_cargo_crates_only(tmp_path: Path) -> None:
+    """CL-05: purge stale crate dirs missing .cargo-ok (>120s), keep fresh and valid dirs."""
+    zccache_mount = tmp_path / "forge-zccache"
+    zccache_mount.mkdir()
+    cargo_home = tmp_path / "cargo"
+    index_dir = cargo_home / "registry" / "src" / "index.crates.io-abc123"
+    corrupt_old = index_dir / "corrupt-old-1.0.0"
+    fresh_inflight = index_dir / "inflight-fresh-1.0.0"
+    valid_old = index_dir / "valid-old-1.0.0"
+    for d in (corrupt_old, fresh_inflight, valid_old):
+        d.mkdir(parents=True)
+        (d / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    (valid_old / ".cargo-ok").write_text('{"v":1}', encoding="utf-8")
+
+    old_ts = os.path.getmtime(corrupt_old) - 300
+    os.utime(corrupt_old, (old_ts, old_ts))
+    os.utime(valid_old, (old_ts, old_ts))
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_HOME": str(cargo_home),
+        "GITHUB_EVENT_NAME": "push",
+    }
+    forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
+
+    assert not corrupt_old.exists(), "stale half-extracted crate dir must be purged"
+    assert fresh_inflight.is_dir(), "fresh (<120s) crate dir may still be extracting"
+    assert valid_old.is_dir(), "valid crate dir with .cargo-ok must be kept"
+
+
+def test_probe_relocates_cargo_home_when_registry_src_is_unwritable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CL-05: relocate CARGO_HOME to RUNNER_TOOL_CACHE if registry/src is unwritable."""
+    zccache_mount = tmp_path / "forge-zccache"
+    zccache_mount.mkdir()
+    cargo_home = tmp_path / "cargo"
+    registry_src = cargo_home / "registry" / "src"
+    registry_src.mkdir(parents=True)
+    tool_cache = tmp_path / "toolcache"
+    tool_cache.mkdir()
+    github_env = tmp_path / "github.env"
+
+    real_access = os.access
+
+    def fake_access(path: os.PathLike[str] | str, mode: int, **kwargs) -> bool:
+        if Path(path).resolve() == registry_src.resolve() and (mode & os.W_OK):
+            return False
+        return real_access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", fake_access)
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_HOME": str(cargo_home),
+        "RUNNER_TOOL_CACHE": str(tool_cache),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_ENV": str(github_env),
+    }
+    forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
+
+    exported = _parse_kv(github_env)
+    assert Path(exported["CARGO_HOME"]).resolve() == (tool_cache / "clud-cargo").resolve()

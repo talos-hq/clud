@@ -42,8 +42,11 @@ STALE_SECS = 6 * 3600
 LEASE = ".lease"
 WARM = ".warm"
 STATE_FILE = "forge-node-cache-slot"
+LEASE_OWNER_FILE = "forge-node-cache-owner"
 DYLINT_ATTACHED = "forge-node-cache-dylint-attached"
 DYLINT_TREES = ("libraries", "target")
+CARGO_OK = ".cargo-ok"
+CORRUPT_CRATE_AGE_SECS = 120
 
 RUNNER_CACHE_DIRS = (
     "SOLDR_CACHE_DIR",
@@ -270,6 +273,92 @@ def _relocate_full_tool_homes(env: Mapping[str, str]) -> tuple[EnvEntry, ...]:
         )
         relocations.append(EnvEntry(key, str(dest)))
     return tuple(relocations)
+
+
+def _relocate_cargo_home_fallback(
+    env: Mapping[str, str],
+    reason: str,
+) -> EnvEntry | None:
+    tool_cache = _writable_dir(env.get("RUNNER_TOOL_CACHE"))
+    if tool_cache is None or not _has_disk_headroom(tool_cache):
+        return None
+    dest = tool_cache / "clud-cargo"
+    dest.mkdir(parents=True, exist_ok=True)
+    print(f"::warning::forge_env: {reason}; relocating CARGO_HOME to {dest}")
+    return EnvEntry("CARGO_HOME", str(dest))
+
+
+def _heal_cargo_index_dir(index_dir: Path, now: float) -> bool:
+    """Purge stale half-extracted crate dirs missing .cargo-ok; return False if unwritable."""
+    if index_dir.is_symlink() or not index_dir.is_dir():
+        return True
+    if not os.access(index_dir, os.W_OK | os.X_OK):
+        return False
+    try:
+        entries = list(index_dir.iterdir())
+    except OSError:
+        return False
+    for crate_dir in entries:
+        if crate_dir.is_symlink() or not crate_dir.is_dir():
+            continue
+        if (crate_dir / CARGO_OK).exists():
+            continue
+        try:
+            age = now - crate_dir.stat().st_mtime
+        except OSError:
+            continue
+        if age <= CORRUPT_CRATE_AGE_SECS:
+            continue
+        try:
+            shutil.rmtree(crate_dir)
+        except OSError as exc:
+            print(
+                f"::warning::forge_env: could not remove corrupt crate dir {crate_dir}: {exc}"
+            )
+            return False
+        print(
+            f"::warning::forge_env: removed stale half-extracted crate dir "
+            f"{crate_dir} (missing {CARGO_OK}, age {age:.0f}s)"
+        )
+    return True
+
+
+def _heal_cargo_registry(
+    env: Mapping[str, str],
+    relocations: tuple[EnvEntry, ...],
+) -> tuple[EnvEntry, ...]:
+    """Scan $CARGO_HOME/registry/src/*/* for corrupt half-extracted crates (CL-05)."""
+    relocated_cargo = next(
+        (entry.value for entry in relocations if entry.key == "CARGO_HOME"),
+        None,
+    )
+    raw_cargo = relocated_cargo or env.get("CARGO_HOME", "").strip()
+    if not raw_cargo:
+        return relocations
+    registry_src = Path(raw_cargo) / "registry" / "src"
+    if not registry_src.is_dir():
+        return relocations
+    unwritable = not os.access(registry_src, os.W_OK | os.X_OK)
+    if not unwritable:
+        now = time.time()
+        try:
+            index_dirs = list(registry_src.iterdir())
+        except OSError:
+            unwritable = True
+        else:
+            for index_dir in index_dirs:
+                if not _heal_cargo_index_dir(index_dir, now):
+                    unwritable = True
+                    break
+    if not unwritable or relocated_cargo is not None:
+        return relocations
+    fallback = _relocate_cargo_home_fallback(
+        env,
+        f"CARGO_HOME registry at {registry_src} is unwritable",
+    )
+    if fallback is None:
+        return relocations
+    return (*relocations, fallback)
 
 
 def _zccache_mount_only(env: Mapping[str, str], trust: Trust) -> bool:
@@ -521,6 +610,29 @@ def _log_mount_headroom(workspace: Path, env: Mapping[str, str]) -> None:
         print(f"forge_env: disk free: {' '.join(parts)}")
 
 
+def _sanitize_slot_name(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip()).strip("-")
+
+
+def _lease_slot(
+    root: Path,
+    env: Mapping[str, str],
+    owner: str,
+    now: float,
+) -> Path | None:
+    """Acquire an exclusive leased slot under ``root`` (never share unleased)."""
+    raw_identity = env.get("FORGE_SLOT_NAME", "").strip() or env.get("OBS_RUNNER_NAME", "").strip()
+    if raw_identity:
+        named = _sanitize_slot_name(raw_identity)
+        if named and _try_lease(root / named, owner, now):
+            return root / named
+    for i in range(SLOTS):
+        candidate = root / f"slot-{i}"
+        if _try_lease(candidate, owner, now):
+            return candidate
+    return None
+
+
 def _acquire_node_slot(
     env: Mapping[str, str],
     scope: str,
@@ -561,33 +673,22 @@ def _acquire_node_slot(
     if root.is_relative_to(runner_temp.resolve()):
         print(f"forge_env: ignoring temporary cache root {root}")
         return SlotAcquisition(None, "temp-cache-root")
-    slot: Path | None
-    if runner_slot:
-        slot = root
-        if used_toolcache_fallback:
-            reason = "node-toolcache-enospc-fallback"
-        else:
-            reason = "node-zccache-slot" if pr_clone_slot else "node-runner-slot"
-        print(f"forge_env: using runner slot {slot}")
-    else:
-        owner = f"{env.get('GITHUB_RUN_ID', '?')}/{env.get('GITHUB_JOB', '?')}"
-        now = time.time()
-        slot = next(
-            (
-                root / f"slot-{i}"
-                for i in range(SLOTS)
-                if _try_lease(root / f"slot-{i}", owner, now)
-            ),
-            None,
-        )
-        if slot is None:
-            print(f"forge_env: all {SLOTS} slots under {root} busy -- falling back")
-            return SlotAcquisition(None, "slots-busy")
+    owner = f"{env.get('GITHUB_RUN_ID', '?')}/{env.get('GITHUB_JOB', '?')}/{uuid4().hex[:12]}"
+    slot = _lease_slot(root, env, owner, time.time())
+    if slot is None:
+        print(f"forge_env: all {SLOTS} slots under {root} busy -- falling back")
+        return SlotAcquisition(None, "slots-busy")
+    if not runner_slot:
         reason = "node-leased-slot"
-        print(f"forge_env: leased {slot}")
+    elif used_toolcache_fallback:
+        reason = "node-toolcache-enospc-fallback"
+    else:
+        reason = "node-zccache-slot" if pr_clone_slot else "node-runner-slot"
+    print(f"forge_env: leased {slot} (owner={owner})")
     runner_temp.mkdir(parents=True, exist_ok=True)
     (runner_temp / DYLINT_ATTACHED).unlink(missing_ok=True)
     (runner_temp / STATE_FILE).write_text(str(slot), encoding="utf-8")
+    (runner_temp / LEASE_OWNER_FILE).write_text(owner + "\n", encoding="utf-8")
     warm = _reuse_dylint(slot, runner_temp, workspace, env)
     return SlotAcquisition(slot=slot, reason=reason, warm=warm)
 
@@ -649,6 +750,7 @@ def _probe_impl(
         _log_mount_headroom(workspace, env)
         slot_acq = _acquire_node_slot(env, scope, runner_temp, workspace, trust=trust)
         relocations = _relocate_full_tool_homes(env)
+        relocations = _heal_cargo_registry(env, relocations)
 
     if cache_disabled:
         return ForgeContract(
@@ -772,6 +874,44 @@ def select(env: Mapping[str, str]) -> Path | None:
     return domain
 
 
+def _lease_still_owned_by(slot: Path, expected_owner: str | None) -> bool:
+    if expected_owner is None:
+        return True
+    owner_path = slot / LEASE / "owner"
+    try:
+        current = owner_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return current == expected_owner
+
+
+def _seal_dylint_warm(slot: Path) -> None:
+    if not _dylint_pair_populated(slot / "dylint-trees"):
+        soldr_dir = _writable_dir(os.environ.get("SOLDR_CACHE_DIR"))
+        if soldr_dir is not None and _dir_is_populated(soldr_dir / "dylint" / "libraries"):
+            print(
+                "forge_env: Dylint libraries managed natively in "
+                f"{soldr_dir / 'dylint' / 'libraries'}; no workspace .warm seal needed"
+            )
+        else:
+            print(
+                "::warning::forge_env: skipping .warm seal because Dylint "
+                "libraries/target pair is incomplete"
+            )
+        return
+    try:
+        inventory = _dylint_inventory(slot)
+    except OSError as exc:
+        print(f"::warning::forge_env: could not seal Dylint trees: {exc}")
+        return
+    pending = slot / f".warm-{uuid4().hex}.incoming"
+    try:
+        pending.write_text(inventory, encoding="utf-8")
+        pending.replace(slot / WARM)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def release(runner_temp: Path, *, success: bool = False) -> None:
     """Seal Dylint trees on success and release any acquired node slot lease."""
     state = runner_temp / STATE_FILE
@@ -779,35 +919,24 @@ def release(runner_temp: Path, *, success: bool = False) -> None:
         return
     slot = Path(state.read_text(encoding="utf-8").strip())
     attached = runner_temp / DYLINT_ATTACHED
+    owner_file = runner_temp / LEASE_OWNER_FILE
+    expected_owner = (
+        owner_file.read_text(encoding="utf-8").strip() if owner_file.is_file() else None
+    )
+    still_owned = _lease_still_owned_by(slot, expected_owner)
     try:
-        if success and attached.is_file():
-            if not _dylint_pair_populated(slot / "dylint-trees"):
-                soldr_dir = _writable_dir(os.environ.get("SOLDR_CACHE_DIR"))
-                if soldr_dir is not None and _dir_is_populated(soldr_dir / "dylint" / "libraries"):
-                    print(
-                        "forge_env: Dylint libraries managed natively in "
-                        f"{soldr_dir / 'dylint' / 'libraries'}; no workspace .warm seal needed"
-                    )
-                else:
-                    print(
-                        "::warning::forge_env: skipping .warm seal because Dylint "
-                        "libraries/target pair is incomplete"
-                    )
-            else:
-                try:
-                    inventory = _dylint_inventory(slot)
-                except OSError as exc:
-                    print(f"::warning::forge_env: could not seal Dylint trees: {exc}")
-                else:
-                    pending = slot / f".warm-{uuid4().hex}.incoming"
-                    try:
-                        pending.write_text(inventory, encoding="utf-8")
-                        pending.replace(slot / WARM)
-                    finally:
-                        pending.unlink(missing_ok=True)
+        if success and attached.is_file() and still_owned:
+            _seal_dylint_warm(slot)
     finally:
-        shutil.rmtree(slot / LEASE, ignore_errors=True)
+        if still_owned:
+            shutil.rmtree(slot / LEASE, ignore_errors=True)
+        else:
+            print(
+                f"::warning::forge_env: refusing to remove lease for {slot}; "
+                f"owner no longer matches {expected_owner!r}"
+            )
         attached.unlink(missing_ok=True)
+        owner_file.unlink(missing_ok=True)
         state.unlink(missing_ok=True)
     print(f"forge_env: released {slot}")
 
