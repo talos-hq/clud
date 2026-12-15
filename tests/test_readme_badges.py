@@ -9,11 +9,11 @@ def test_readme_badges_select_canonical_push_runs() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
 
     expected_badges = (
-        "[![CI](https://github.com/zackees/clud/actions/workflows/ci.yml/"
-        "badge.svg?branch=main&event=push)](https://github.com/zackees/clud/"
+        "[![CI](https://github.com/talos-hq/clud/actions/workflows/ci.yml/"
+        "badge.svg?branch=main&event=push)](https://github.com/talos-hq/clud/"
         "actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)",
-        "[![Auto Release](https://github.com/zackees/clud/actions/workflows/"
-        "auto-release.yml/badge.svg?event=push)](https://github.com/zackees/"
+        "[![Auto Release](https://github.com/talos-hq/clud/actions/workflows/"
+        "auto-release.yml/badge.svg?event=push)](https://github.com/talos-hq/"
         "clud/actions/workflows/auto-release.yml?query=event%3Apush)",
     )
 

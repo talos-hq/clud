@@ -1,6 +1,6 @@
 # One-line installer for clud — the fast Rust CLI for Claude Code and Codex.
 #
-#   irm https://raw.githubusercontent.com/zackees/clud/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/talos-hq/clud/main/install.ps1 | iex
 #
 # What this does:
 #   1. Ensures `uv` (https://docs.astral.sh/uv) is installed (idempotent;

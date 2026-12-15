@@ -155,6 +155,6 @@ def test_script_references_only_official_uv_origin(script: str, label: str) -> N
         if u.startswith(("http://", "https://"))
         and "astral.sh/uv/install" not in u
         and "docs.astral.sh" not in u
-        and "raw.githubusercontent.com/zackees/clud" not in u
+        and "raw.githubusercontent.com/talos-hq/clud" not in u
     ]
     assert not third_party, f"{label} references unexpected URLs: {third_party}"

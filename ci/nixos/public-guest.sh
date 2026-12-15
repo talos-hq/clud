@@ -20,7 +20,7 @@ case "$nix_ld" in
 esac
 
 if [ "$mode" = candidate ]; then
-  catalog_url="https://github.com/zackees/clud/releases/download/$tag/installer-candidate-manifest.json"
+  catalog_url="https://github.com/talos-hq/clud/releases/download/$tag/installer-candidate-manifest.json"
   channel=candidate
 elif [ "$mode" = released ]; then
   catalog_url=https://talos-hq.github.io/clud/install/manifest.json
@@ -28,7 +28,7 @@ elif [ "$mode" = released ]; then
 else
   exit 2
 fi
-asset_url="https://github.com/zackees/clud/releases/download/$tag/clud-$version-$expected_arch-unknown-linux-musl"
+asset_url="https://github.com/talos-hq/clud/releases/download/$tag/clud-$version-$expected_arch-unknown-linux-musl"
 curl -fLsS --retry 5 --retry-all-errors "$catalog_url" -o /tmp/catalog.json
 curl -fLsS --retry 5 --retry-all-errors "$asset_url" -o /tmp/clud-public
 test "$(jq -r --arg channel "$channel" '.channels[$channel]' /tmp/catalog.json)" = "$version"
