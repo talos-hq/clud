@@ -87,6 +87,18 @@ def _run(
         )
 
 
+def _tiny_git_repo(base: Path) -> Path:
+    """Create a minimal empty Git worktree for commands that claim a checkout.
+
+    Keeps the test 100% isolated from the clud monorepo (zero startup
+    large-file scan) while satisfying `checkout claim requires a Git worktree`.
+    """
+    repo = base / "tiny-repo"
+    repo.mkdir()
+    process.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+    return repo
+
+
 def _parse_agent_report(result: process.CompletedProcess[str]) -> dict:
     """Parse the JSON report from the mock agent.
 
@@ -1230,8 +1242,10 @@ class TestCommandPrompts:
         assert "git fetch" in prompt
         assert "rebase" in prompt.lower()
 
-    def test_fix_command(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
-        result = _run(clud_binary, "fix", env=mock_env)
+    def test_fix_command(
+        self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+    ) -> None:
+        result = _run(clud_binary, "fix", env=mock_env, cwd=_tiny_git_repo(tmp_path))
         assert result.returncode == 0
         report = _parse_agent_report(result)
         idx = report["args"].index("-p")
@@ -1239,9 +1253,11 @@ class TestCommandPrompts:
         assert "linting" in prompt.lower()
         assert "unit tests" in prompt.lower()
 
-    def test_fix_with_github_url(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
+    def test_fix_with_github_url(
+        self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+    ) -> None:
         url = "https://github.com/user/repo/actions/runs/123"
-        result = _run(clud_binary, "fix", url, env=mock_env)
+        result = _run(clud_binary, "fix", url, env=mock_env, cwd=_tiny_git_repo(tmp_path))
         assert result.returncode == 0
         report = _parse_agent_report(result)
         idx = report["args"].index("-p")
