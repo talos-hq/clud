@@ -237,9 +237,13 @@ fn record(
         compact_checkpoints: transcript.as_ref().map_or(0, |t| t.checkpoints().len()),
         lineage,
     };
-    index::update(state_dir, &canonical_cwd(Path::new(cwd)), |index| {
+    let title = entry.title.clone();
+    let sid = entry.session_id.clone();
+    let result = index::update(state_dir, &canonical_cwd(Path::new(cwd)), |index| {
         index.upsert(entry)
-    })
+    });
+    crate::resurrect::observe_session_hook(state_dir, cwd, &sid, title.as_deref());
+    result
 }
 
 fn now_rfc3339() -> String {

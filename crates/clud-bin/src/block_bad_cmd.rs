@@ -558,6 +558,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         let _ = crate::worktree_consent::handle_prompt(&stdin.text);
         crate::loop_plan_mode::observe(event, &stdin.text);
         crate::board_hooks::observe(event, &stdin.text);
+        crate::resurrect::observe_hook(event, &stdin.text);
         if serves_declared_hooks(invocation) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Some(payload) = parse_payload(&stdin.text, &cwd) {
@@ -595,6 +596,8 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     crate::stop_repeat::observe(event, &stdin.text);
     // #3054: keep interactive PTY board leases aligned with turn lifecycle.
     crate::board_hooks::observe(event, &stdin.text);
+    // #3286: keep per-terminal resurrect token bindings aligned with live conversation IDs.
+    crate::resurrect::observe_hook(event, &stdin.text);
     for message in &stdin.log_messages {
         append_log(message);
     }
