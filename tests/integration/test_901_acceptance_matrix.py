@@ -115,8 +115,12 @@ def _launch_unified(
         str(probe),
         *probe_args,
         env=env,
+        cwd=probe.parent,
     )
     assert result.returncode == 0, result.stderr
+    assert "large source files" not in result.stderr, (
+        "901 acceptance launches must run in an isolated cwd, not scan the clud repo"
+    )
     return result, json.loads(probe.read_text(encoding="utf-8"))
 
 
@@ -174,11 +178,11 @@ def test_dry_run_makes_zero_vault_calls(
         (vault / record).mkdir()
     env = _env(mock_env, vault)
 
-    live = _run(clud_binary, flag, "-p", "hello", env=env)
+    live = _run(clud_binary, flag, "-p", "hello", env=env, cwd=tmp_path)
     assert live.returncode == 2, live.stderr
     assert "the native credential vault is unavailable" in live.stderr
 
-    dry = _run(clud_binary, "--dry-run", flag, "-p", "hello", env=env)
+    dry = _run(clud_binary, "--dry-run", flag, "-p", "hello", env=env, cwd=tmp_path)
     assert dry.returncode == 0, dry.stderr
     assert json.loads(dry.stdout)["model_provider"] == flag.removeprefix("--")
     assert "vault" not in dry.stderr
