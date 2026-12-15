@@ -730,7 +730,7 @@ def test_openrouter_grind_dry_run_is_one_credential_free_claude_session() -> Non
     assert data["provider_source"] == "cli"
     selection = data["model_selection"]
     assert selection["provider"] == "openrouter"
-    assert selection["wire_model"] == "~anthropic/claude-sonnet-latest"
+    assert selection["wire_model"] == "deepseek/deepseek-v4.1-flash-1017"
     assert selection["model_source"]
     assert selection["wire_model"] in data["allowed_models"]
     assert data["command"][-1] == f"/grind {url}"
@@ -770,8 +770,8 @@ def test_a_fresh_openrouter_grind_launch_is_pinned_to_its_resolved_model() -> No
     fresh = _run("--dry-run", "--openrouter", "grind", url)
     assert fresh.returncode == 0, fresh.stderr
     data = json.loads(fresh.stdout)
-    assert data["model_selection"]["model_source"] == "catalog_default"
-    assert data["allowed_models"] == ["~anthropic/claude-sonnet-latest"]
+    assert data["model_selection"]["model_source"] == "server_default"
+    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1017"]
     assert data["pinned_from_previous_selection"] is True
     pinned = _run(
         "--dry-run", "--openrouter", "--model", "~anthropic/claude-haiku-latest", "grind", url
@@ -889,9 +889,9 @@ def test_dry_run_exposes_the_resolved_route() -> None:
     route = _dry_run_route("--openrouter")["route"]
     assert route["backend"] == "direct"
     assert route["provider"] == "openrouter"
-    assert route["slots"]["main"]["wire_id"] == "~anthropic/claude-sonnet-latest"
-    # The catalog's reviewed window for the reviewed Sonnet row.
-    assert route["context"]["max_tokens"] == 1000000
+    assert route["slots"]["main"]["wire_id"] == "deepseek/deepseek-v4.1-flash-1017"
+    # The served datasheet window for the default DeepSeek OpenRouter model (#3252).
+    assert route["context"]["max_tokens"] == 1048576
     assert "per_turn_capability" in route["effort"]
     assert route["upstream_routing"] is None
     assert route["timeout_ms"] == 600000
@@ -923,11 +923,11 @@ def test_dry_run_route_reflects_a_pin_and_provider_only() -> None:
     pinned = _dry_run_route(
         "--openrouter",
         "--allow-model",
-        "openrouter-claude-sonnet",
+        "openrouter-deepseek-flash",
         "--provider-only",
         "parasail/fp8",
     )["route"]
-    assert pinned["allowlist"] == ["openrouter-claude-sonnet"]
+    assert pinned["allowlist"] == ["openrouter-deepseek-flash"]
     # A pin turns discovery off: clud does not advertise rows the boundary
     # would then have to be enforced against (DD-054).
     assert pinned["discovery"]["policy"] == "off"
@@ -1182,8 +1182,8 @@ def test_dry_run_openrouter_is_keyless_and_uses_stable_provider_identity() -> No
     assert data["model_provider"] == "openrouter"
     assert data["effective_harness"] == "claude"
     assert data["model_selection"]["provider"] == "openrouter"
-    assert data["model_selection"]["model"] == "openrouter-claude-sonnet"
-    assert data["model_selection"]["wire_model"] == "~anthropic/claude-sonnet-latest"
+    assert data["model_selection"]["model"] == "openrouter-deepseek-flash"
+    assert data["model_selection"]["wire_model"] == "deepseek/deepseek-v4.1-flash-1017"
     assert "sk-or-" not in result.stdout
     assert "sk-or-" not in result.stderr
 
@@ -1878,7 +1878,7 @@ def test_dry_run_openrouter_default_is_pinned_and_inherited() -> None:
     result = _run("--dry-run", "--openrouter", "-p", "hello")
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
-    assert data["allowed_models"] == ["~anthropic/claude-sonnet-latest"]
+    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1017"]
     assert data["pinned_from_previous_selection"] is True
 
 

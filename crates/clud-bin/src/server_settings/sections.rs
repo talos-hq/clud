@@ -18,6 +18,7 @@ use crate::provider_catalog;
 pub(crate) const SECTIONS: &[SectionSpec] = &[
     SectionSpec::of::<CodexCompatibility>(),
     SectionSpec::of::<DeepSeekSettings>(),
+    SectionSpec::of::<OpenRouterSettings>(),
     SectionSpec::of::<ModelContexts>(),
     SectionSpec::of::<PerTurnEffort>(),
 ];
@@ -113,14 +114,73 @@ pub fn deepseek() -> &'static DeepSeekSettings {
     SETTINGS.get_or_init(|| super::snapshot().section())
 }
 
+/// OpenRouter default model names (#3252). OpenRouter routes DeepSeek and
+/// other models by `<org>/<model>` slug; serving them from `server-settings.json`
+/// lets default slug rotations ship without a clud release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenRouterSettings {
+    /// Direct-launch default when neither `--model` nor a saved profile names one.
+    pub default_model: String,
+    /// Wire ID for Claude Code's haiku and subagent slots when unconstrained.
+    pub subagent_model: String,
+}
+
+impl Section for OpenRouterSettings {
+    const KEY: &'static str = "openrouter";
+
+    fn validate(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("default_model", &self.default_model),
+            ("subagent_model", &self.subagent_model),
+        ] {
+            if !is_openrouter_model_id(value) {
+                return Err(format!("{field} is not a valid OpenRouter model ID"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_openrouter_model_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_CONTEXT_MODEL_ID_LEN || value.contains("://") {
+        return false;
+    }
+    let Some((org, model)) = value.split_once('/') else {
+        return false;
+    };
+    if org.is_empty() || model.is_empty() || model.contains('/') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        part.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'~')
+        })
+    };
+    valid_part(org) && valid_part(model)
+}
+
+/// OpenRouter's settings for this process.
+pub fn openrouter() -> &'static OpenRouterSettings {
+    static SETTINGS: OnceLock<OpenRouterSettings> = OnceLock::new();
+    SETTINGS.get_or_init(|| super::snapshot().section())
+}
+
 /// Served default model for `provider`, if its model names are served.
 pub fn provider_default_model(provider: ModelProvider) -> Option<&'static str> {
-    (provider == ModelProvider::DeepSeek).then(|| deepseek().default_model.as_str())
+    match provider {
+        ModelProvider::DeepSeek => Some(deepseek().default_model.as_str()),
+        ModelProvider::OpenRouter => Some(openrouter().default_model.as_str()),
+        _ => None,
+    }
 }
 
 /// Served haiku/subagent wire ID for `provider`, if its model names are served.
 pub fn provider_subagent_model(provider: ModelProvider) -> Option<&'static str> {
-    (provider == ModelProvider::DeepSeek).then(|| deepseek().subagent_model.as_str())
+    match provider {
+        ModelProvider::DeepSeek => Some(deepseek().subagent_model.as_str()),
+        ModelProvider::OpenRouter => Some(openrouter().subagent_model.as_str()),
+        _ => None,
+    }
 }
 
 /// Exact context windows by wire ID, served from OpenRouter's public model
@@ -374,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn served_model_names_are_deepseek_flash_and_apply_only_to_deepseek() {
+    fn served_model_names_cover_deepseek_and_openrouter_only() {
         assert_eq!(
             provider_default_model(ModelProvider::DeepSeek),
             Some("deepseek-flash")
@@ -383,13 +443,64 @@ mod tests {
             provider_subagent_model(ModelProvider::DeepSeek),
             Some("deepseek-flash[1m]")
         );
-        for provider in ModelProvider::ALL
-            .iter()
-            .copied()
-            .filter(|provider| *provider != ModelProvider::DeepSeek)
-        {
+        assert_eq!(
+            provider_default_model(ModelProvider::OpenRouter),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        assert_eq!(
+            provider_subagent_model(ModelProvider::OpenRouter),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        for provider in ModelProvider::ALL.iter().copied().filter(|provider| {
+            !matches!(
+                provider,
+                ModelProvider::DeepSeek | ModelProvider::OpenRouter
+            )
+        }) {
             assert_eq!(provider_default_model(provider), None, "{provider}");
             assert_eq!(provider_subagent_model(provider), None, "{provider}");
+        }
+    }
+
+    fn openrouter_section(default_model: &str, subagent_model: &str) -> Result<(), String> {
+        OpenRouterSettings {
+            default_model: default_model.to_string(),
+            subagent_model: subagent_model.to_string(),
+        }
+        .validate()
+    }
+
+    #[test]
+    fn openrouter_section_validates_slugs_and_rejects_urls_or_control_chars() {
+        for valid in [
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v5-flash:nitro",
+            "~anthropic/claude-sonnet-latest",
+            "openrouter/auto",
+        ] {
+            assert_eq!(openrouter_section(valid, valid), Ok(()), "{valid:?}");
+        }
+        let too_long = format!("deepseek/{}", "a".repeat(MAX_CONTEXT_MODEL_ID_LEN));
+        for invalid in [
+            "",
+            "deepseek-flash",
+            "https://openrouter.ai/api/v1",
+            "deepseek/",
+            "/deepseek-v4",
+            "a/b/c",
+            "deepseek/model with space",
+            "deepseek/model\n",
+            "deepseek/model@high",
+            too_long.as_str(),
+        ] {
+            assert!(
+                openrouter_section(invalid, "deepseek/deepseek-v4.1-flash-1017").is_err(),
+                "default {invalid:?}"
+            );
+            assert!(
+                openrouter_section("deepseek/deepseek-v4.1-flash-1017", invalid).is_err(),
+                "subagent {invalid:?}"
+            );
         }
     }
 

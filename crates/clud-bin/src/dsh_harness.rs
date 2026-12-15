@@ -330,7 +330,7 @@ pub fn write_openrouter_patch(path: &Path, wire_model: &str, base_url: &str) -> 
 }
 
 /// The OpenRouter wire model a dsh launch selects: the resolved selection,
-/// else OpenRouter's reviewed Sonnet role model.
+/// else OpenRouter's served/reviewed default model (#3252).
 pub fn openrouter_model(
     selection: Option<&crate::provider_catalog::ResolvedModelSelection>,
 ) -> Option<&str> {
@@ -342,9 +342,12 @@ pub fn openrouter_model(
                 .or(selection.model.as_deref())
         })
         .or_else(|| {
-            crate::provider_registry::descriptor_for(ModelProvider::OpenRouter)
-                .and_then(|descriptor| descriptor.role_models)
-                .map(|roles| roles.sonnet)
+            crate::server_settings::provider_default_model(ModelProvider::OpenRouter).or_else(
+                || {
+                    crate::provider_catalog::reviewed_default_model(ModelProvider::OpenRouter)
+                        .map(|row| row.wire_id)
+                },
+            )
         })
 }
 

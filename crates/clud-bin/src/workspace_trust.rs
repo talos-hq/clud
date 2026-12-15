@@ -50,6 +50,8 @@ use crate::backend::Backend;
 const CLAUDE_JSON: &str = ".claude.json";
 /// The per-project key that records an accepted trust dialog.
 const TRUST_KEY: &str = "hasTrustDialogAccepted";
+/// The top-level key that suppresses Claude Code's first-run Anthropic login wizard.
+const ONBOARDING_KEY: &str = "hasCompletedOnboarding";
 /// Project settings files whose contents the trust decision gates.
 const PROJECT_SETTINGS: [&str; 2] = ["settings.local.json", "settings.json"];
 
@@ -182,6 +184,84 @@ pub fn warn_if_workspace_untrusted(backend: Backend, cwd: Option<&str>, iteratio
         return;
     }
     eprintln!("{}", untrusted_workspace_notice(&settings, iterations));
+}
+
+/// True when a launch uses Claude Code as the frontend for a non-Claude
+/// provider (OpenRouter, DeepSeek, Kimi, Codex), so Claude Code's first-run
+/// Anthropic login wizard must not block the session (#3252).
+pub fn should_skip_anthropic_onboarding(plan: &crate::command::LaunchPlan) -> bool {
+    plan.effective_harness() == Backend::Claude
+        && plan.model_provider() != crate::backend::ModelProvider::Claude
+}
+
+/// Ensure `claude_json` records `"hasCompletedOnboarding": true` without
+/// disturbing existing keys or overwriting malformed JSON (#3252).
+///
+/// Returns `Ok(true)` when the file was created or updated, `Ok(false)` when
+/// already set, and `Err(_)` if the file is unreadable or not a JSON object
+/// (leaving the file untouched).
+pub fn ensure_onboarding_complete_at(claude_json: &Path) -> Result<bool, String> {
+    let mut root = match std::fs::read_to_string(claude_json) {
+        Ok(body) => {
+            let value: serde_json::Value = serde_json::from_str(&body).map_err(|err| {
+                format!(
+                    "cannot parse {} as JSON (left untouched): {err}",
+                    claude_json.display()
+                )
+            })?;
+            if !value.is_object() {
+                return Err(format!(
+                    "{} is not a JSON object (left untouched)",
+                    claude_json.display()
+                ));
+            }
+            value
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => {
+            return Err(format!("cannot read {}: {err}", claude_json.display()));
+        }
+    };
+    let object = root.as_object_mut().expect("verified JSON object");
+    if object.get(ONBOARDING_KEY) == Some(&serde_json::Value::Bool(true)) {
+        return Ok(false);
+    }
+    object.insert(ONBOARDING_KEY.to_string(), serde_json::Value::Bool(true));
+    if let Some(parent) = claude_json.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    let rendered = serde_json::to_string_pretty(&root)
+        .map_err(|err| format!("cannot serialize {}: {err}", claude_json.display()))?;
+    std::fs::write(claude_json, format!("{rendered}\n"))
+        .map_err(|err| format!("cannot write {}: {err}", claude_json.display()))?;
+    Ok(true)
+}
+
+/// Ensure Claude Code onboarding is marked complete at `claude_json` when
+/// `plan` routes a non-Claude provider through Claude Code (#3252).
+pub fn ensure_onboarding_complete_for_launch_at(
+    plan: &crate::command::LaunchPlan,
+    claude_json: &Path,
+) -> Result<bool, String> {
+    if !should_skip_anthropic_onboarding(plan) {
+        return Ok(false);
+    }
+    ensure_onboarding_complete_at(claude_json)
+}
+
+/// Ensure Claude Code onboarding is marked complete in the active user/config
+/// `.claude.json` before a non-Claude launch (#3252).
+pub fn ensure_onboarding_complete_for_launch(
+    plan: &crate::command::LaunchPlan,
+) -> Result<bool, String> {
+    if !should_skip_anthropic_onboarding(plan) {
+        return Ok(false);
+    }
+    let Some(path) = claude_json_path() else {
+        return Ok(false);
+    };
+    ensure_onboarding_complete_at(&path)
 }
 
 #[cfg(test)]

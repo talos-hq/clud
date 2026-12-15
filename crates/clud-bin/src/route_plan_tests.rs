@@ -941,7 +941,7 @@ fn the_overlay_applies_the_scrub_and_never_mutates_its_parent() {
             .iter()
             .find(|(key, _)| key == "CLAUDE_CODE_SUBAGENT_MODEL")
             .map(|(_, value)| value.as_str()),
-        Some("~anthropic/claude-opus-latest")
+        Some("deepseek/deepseek-v4.1-flash-1017")
     );
 }
 
@@ -1131,7 +1131,7 @@ fn the_deepseek_native_route_names_its_environment_credential() {
     );
     assert_eq!(
         render.wire_model.as_deref(),
-        Some("~anthropic/claude-sonnet-latest")
+        Some("deepseek/deepseek-v4.1-flash-1017")
     );
     assert!(render
         .key_env
@@ -1141,6 +1141,72 @@ fn the_deepseek_native_route_names_its_environment_credential() {
         openrouter.upstreams[0].credential.vault_identifiers(),
         None,
         "dsh's credential is the environment, not clud's vault"
+    );
+}
+
+/// #3252: bare `clud --openrouter` defaults every Claude Code slot (main,
+/// opus, sonnet, haiku, subagent, fable) to DeepSeek (`deepseek/deepseek-v4.1-flash-1017`)
+/// with a 1M context window rather than Anthropic Opus/Sonnet aliases, while
+/// explicit `--model anthropic/claude-opus-5.5` still pins Opus 5.5.
+#[test]
+fn openrouter_bare_launch_defaults_every_slot_to_deepseek_and_preserves_explicit_override() {
+    let bare = resolve(
+        &plan(ModelProvider::OpenRouter, Backend::Claude),
+        &Ambient::default(),
+    );
+    let expected = "deepseek/deepseek-v4.1-flash-1017";
+    assert_eq!(
+        bare.slots.main.as_ref().map(|s| s.wire_id.as_str()),
+        Some(expected)
+    );
+    assert_eq!(
+        bare.slots.opus.as_ref().map(|s| s.wire_id.as_str()),
+        Some(expected)
+    );
+    assert_eq!(
+        bare.slots.sonnet.as_ref().map(|s| s.wire_id.as_str()),
+        Some(expected)
+    );
+    assert_eq!(
+        bare.slots.haiku.as_ref().map(|s| s.wire_id.as_str()),
+        Some(expected)
+    );
+    assert_eq!(
+        bare.slots.subagent.as_ref().map(|s| s.wire_id.as_str()),
+        Some(expected)
+    );
+    assert_eq!(
+        bare.slots.fable.as_ref().map(|s| s.wire_id.as_str()),
+        Some(expected)
+    );
+    assert_eq!(bare.context.max_tokens, Some(1_048_576));
+
+    let mut child = Vec::new();
+    render_direct_env(&bare, "fixture-secret").apply(&mut child);
+    for (_, value) in &child {
+        assert!(
+            !value.contains("claude-opus-latest") && !value.contains("claude-sonnet-latest"),
+            "bare --openrouter must not emit Anthropic Opus/Sonnet defaults: {value:?}"
+        );
+    }
+
+    let mut explicit = plan(ModelProvider::OpenRouter, Backend::Claude);
+    explicit.model_selection = crate::provider_catalog::resolve(
+        Some(ModelProvider::OpenRouter),
+        Some("anthropic/claude-opus-5.5"),
+        None,
+        None,
+    )
+    .unwrap();
+    explicit.allowed_models = vec!["anthropic/claude-opus-5.5".to_string()];
+    let pinned = resolve(&explicit, &Ambient::default());
+    assert_eq!(
+        pinned.slots.main.as_ref().map(|s| s.wire_id.as_str()),
+        Some("anthropic/claude-opus-5.5")
+    );
+    assert_eq!(
+        pinned.slots.subagent.as_ref().map(|s| s.wire_id.as_str()),
+        Some("anthropic/claude-opus-5.5")
     );
 }
 

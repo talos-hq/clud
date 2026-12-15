@@ -22,8 +22,9 @@ and the reasoning in
   caller waits on for a bounded time, the backoff after a failure, and the
   `ureq` fetch.
 - `sections.rs` - the `SECTIONS` registry and the section types:
-  `DeepSeekSettings`, with `deepseek()`, `provider_default_model()`, and
-  `provider_subagent_model()`; `ModelContexts` (#1258), with
+  `DeepSeekSettings` (`deepseek()`) and `OpenRouterSettings` (`openrouter()`, #3252),
+  both wired into `provider_default_model()` and `provider_subagent_model()`;
+  `ModelContexts` (#1258), with
   `model_contexts()` and `effective_context_window()`, the exact context
   window for a wire ID (catalog `claude_max_context_tokens` wins, then the
   served OpenRouter datasheet row); and `PerTurnEffort` (#1528), with
