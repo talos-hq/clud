@@ -14,6 +14,7 @@ import psutil
 import pytest
 
 from tests import process
+from tests._timeouts import scaled
 from tests.shim_env import session_env
 
 
@@ -317,7 +318,7 @@ def _assert_no_daemon_left(home: Path) -> None:
     if not info.is_file():
         return
     pid = json.loads(info.read_text(encoding="utf-8"))["pid"]
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + scaled(10)
     while psutil.pid_exists(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not psutil.pid_exists(pid), f"daemon {pid} outlived the test"

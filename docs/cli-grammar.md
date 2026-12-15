@@ -54,7 +54,7 @@ positionals; an upper-case name is one argv token. Hidden internal
 commands are included because they parse.
 
 ```ebnf
-clud = "clud" , { OPTION } , [ clud-remote | clud-clud-bot | clud-connect | clud-gate | clud-serve | clud-secret | clud-sudo | clud-secrets-mcp | clud-secrets-daemon | clud-computer-use | clud-run | clud-models | clud-codex-update | clud-dsh-update | clud-setup | clud-install | clud-pr-check | clud-doctor | clud-inject | clud-ci | clud-auth | clud-codex-auth | clud-deepseek-auth | clud-loop | clud-up | clud-rebase | clud-fix | clud-do | clud-grind | clud-video | clud-set-soul | clud-do-prompt | clud-grind-scripts | clud-safe-rm | clud-grind-facts | clud-install-assets | clud-workflow | clud-wasm | clud-attach | clud-kill | clud-slay | clud-list | clud-claim | clud-board | clud-top | clud-logs | clud-gc | clud-config | clud-extern | clud-ui | clud-trash | clud-tool | clud-log | clud-optimize | clud-daemon | clud-symbols | clud-test | clud-settings | clud-statusline | clud-session | clud-session-hook | clud-__start-cmd | clud-__openai-chat-translate | clud-__gemini-client-translate | clud-__claude-gemini-translate | clud-__apply-payload-rules | clud-__openai-completions-translate | clud-__openai-responses-translate | clud-__xai-device-login | clud-__kimi-device-login | clud-__meta-device-login | clud-__daemon | clud-__worker ] , [ "--" , { BACKEND-ARGS } ] ;
+clud = "clud" , { OPTION } , [ clud-remote | clud-clud-bot | clud-connect | clud-gate | clud-serve | clud-secret | clud-sudo | clud-secrets-mcp | clud-secrets-daemon | clud-computer-use | clud-run | clud-models | clud-codex-update | clud-dsh-update | clud-setup | clud-install | clud-pr-check | clud-doctor | clud-inject | clud-ci | clud-auth | clud-codex-auth | clud-deepseek-auth | clud-loop | clud-up | clud-rebase | clud-fix | clud-do | clud-grind | clud-video | clud-set-soul | clud-do-prompt | clud-grind-scripts | clud-safe-rm | clud-grind-facts | clud-install-assets | clud-workflow | clud-wasm | clud-attach | clud-kill | clud-slay | clud-list | clud-claim | clud-board | clud-top | clud-logs | clud-gc | clud-config | clud-extern | clud-ui | clud-trash | clud-tool | clud-log | clud-optimize | clud-daemon | clud-symbols | clud-resurrect | clud-test | clud-settings | clud-statusline | clud-session | clud-session-hook | clud-__start-cmd | clud-__openai-chat-translate | clud-__gemini-client-translate | clud-__claude-gemini-translate | clud-__apply-payload-rules | clud-__openai-completions-translate | clud-__openai-responses-translate | clud-__xai-device-login | clud-__kimi-device-login | clud-__meta-device-login | clud-__daemon | clud-__worker ] , [ "--" , { BACKEND-ARGS } ] ;
 clud-remote = "remote" , { OPTION } , ( clud-remote-connect ) ;
 clud-remote-connect = "connect" , { OPTION } , [ HOST ] ;
 clud-clud-bot = "clud.bot" , { OPTION } ;
@@ -158,6 +158,11 @@ clud-daemon-orphan-status = "orphan-status" , { OPTION } ;
 clud-symbols = "symbols" , { OPTION } , [ clud-symbols-install | clud-symbols-verify ] ;
 clud-symbols-install = "install" , { OPTION } ;
 clud-symbols-verify = "verify" , { OPTION } ;
+clud-resurrect = "resurrect" , { OPTION } , [ clud-resurrect-list | clud-resurrect-show | clud-resurrect-restore | clud-resurrect-gc ] ;
+clud-resurrect-list = "list" , { OPTION } ;
+clud-resurrect-show = "show" , { OPTION } , TOKEN ;
+clud-resurrect-restore = "restore" , { OPTION } , TOKEN ;
+clud-resurrect-gc = "gc" , { OPTION } ;
 clud-test = "test" , { OPTION } , ( clud-test-run | clud-test-capture | clud-test-stats ) ;
 clud-test-run = "run" , { OPTION } , { COMMAND } ;
 clud-test-capture = "capture" , { OPTION } , { COMMAND } ;
@@ -202,9 +207,9 @@ on every token belongs to the command's own parser.
 4. Any other token is forwarded. A flag-shaped token that misspells a
 clud option, or names an option the splitter forgot, is an error.
 
-- **Top-level command words:** `remote`, `clud.bot`, `connect`, `gate`, `serve`, `do-prompt`, `grind-scripts`, `grind-facts`, `safe-rm`, `install-assets`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `wasm`, `workflow`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `log`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `optimize`, `daemon`, `inject`, `symbols`, `settings`, `test`, `auth`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `computer-use`, `models`, `codex-update`, `dsh-update`, `doctor`, `pr-check`, `setup`, `install`, `ci`, `codex-auth`, `deepseek-auth`, `run`, `statusline`, `session`, `session-hook`, `__daemon`, `__worker`, `__start-cmd`, `__openai-chat-translate`, `__openai-completions-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-responses-translate`, `__kimi-device-login`, `__xai-device-login`, `__meta-device-login`
+- **Top-level command words:** `remote`, `clud.bot`, `connect`, `gate`, `serve`, `do-prompt`, `grind-scripts`, `grind-facts`, `safe-rm`, `install-assets`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `wasm`, `workflow`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `log`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `optimize`, `daemon`, `inject`, `symbols`, `resurrect`, `settings`, `test`, `auth`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `computer-use`, `models`, `codex-update`, `dsh-update`, `doctor`, `pr-check`, `setup`, `install`, `ci`, `codex-auth`, `deepseek-auth`, `run`, `statusline`, `session`, `session-hook`, `__daemon`, `__worker`, `__start-cmd`, `__openai-chat-translate`, `__openai-completions-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-responses-translate`, `__kimi-device-login`, `__xai-device-login`, `__meta-device-login`
 - **Commands that own `--` (their raw argv follows it):** `tool`, `test`, `safe-rm`, `secret`, `sudo`, `grind-facts`
-- **Value flags (consume the next token):** `--shell`, `--repo`, `--install-version`, `--prompt`, `--message`, `--resume`, `--resume-mode`, `--model`, `--allow-model`, `--provider-only`, `--provider`, `--mode`, `--failover`, `--effort`, `--context-window`, `--harness`, `--name`, `--transcript`, `--backlog-size`, `--graphics`, `--graphics-image`, `--loop-count`, `--min-iterations`, `--done`, `--repeat`, `--args`, `--config`, `--daemon-state-dir`, `--stale-after`, `--older-than`, `--daemon`, `--state-dir`, `--cmd`, `--set-web-term`, `--set-openrouter-zdr`, `--reason`, `--internal-leader`, `--internal-window`, `--session-pid`, `--chain-b64`
+- **Value flags (consume the next token):** `--shell`, `--repo`, `--install-version`, `--prompt`, `--message`, `--resume`, `--resume-mode`, `--resurrect-token`, `--max-age-days`, `--model`, `--allow-model`, `--provider-only`, `--provider`, `--mode`, `--failover`, `--effort`, `--context-window`, `--harness`, `--name`, `--transcript`, `--backlog-size`, `--graphics`, `--graphics-image`, `--loop-count`, `--min-iterations`, `--done`, `--repeat`, `--args`, `--config`, `--daemon-state-dir`, `--stale-after`, `--older-than`, `--daemon`, `--state-dir`, `--cmd`, `--set-web-term`, `--set-openrouter-zdr`, `--reason`, `--internal-leader`, `--internal-window`, `--session-pid`, `--chain-b64`
 - **Short value flags:** `-p`, `-m`, `-r`
 - **Switches:** `--no-fast-fail`, `--reuse`, `--zdr`, `--no-data-collection`, `--redact-secrets`, `--no-redact-secrets`, `--installer`, `--installer-json`, `--installer-plan-json`, `--installer-app`, `--install-current`, `--no-modify-path`, `--continue`, `--claude`, `--codex`, `--antigravity`, `--agy`, `--deepseek`, `--kimi`, `--openrouter`, `--unified`, `--failover-allow-metered`, `--subprocess`, `--pty`, `--safe`, `--no-land`, `--unsafe`, `--unattended`, `--allow-plan-mode`, `--artifact-tool`, `--product-tools`, `--builtin-subagents`, `--allow-secrets`, `--computer-use`, `--no-computer-use`, `--no-soul`, `--coauthor`, `--dry-run`, `--forget`, `--status`, `--detach`, `--detachable`, `--verbose`, `--no-cpu-banner`, `--experimental-daemon-centralized`, `--all`, `--last`, `--refresh`, `--no-done`, `--no-done-marker`, `--no-dnd`, `--no-drag-drop`, `--clean-worktrees`, `--fix-hooks`, `--no-fix-hooks`, `--yes`, `--force`, `--no-daemon`, `--keep-orphans`, `--quiet-orphans`, `--explain-orphans`, `--json`, `--fix`, `--no-open`, `--demo-gfx-sixel`, `--help`, `--version`, `--web-term`, `--kitty-term`, `--fail-on-no-server`, `--list`, `--revoke`
 - **Short switches:** `-c`, `-v`, `-h`, `-V`, `-y`
@@ -311,6 +316,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `-r`, `--resume` | `[=<RESUME>]` |  | Resume a session, or open the picker when no value is supplied. Use `--resume=<session>` when the session name matches a built-in verb. |
 | `--last` | switch |  | Continue the newest Claude-harness session in this directory without opening the `-c` picker (#922) |
 | `--resume-mode` | `auto|native|portable` | `auto` | How `-c`/`--last` resumes the selected session: `auto` (native when safe, portable recovery otherwise), `native` (Claude's own resume), or `portable` (a new session rebuilt from the transcript) |
+| `--resurrect-token` | `<TOKEN>` |  | Bind or restore this terminal via a stable resurrect token stored in `~/.clud/data.redb` (`terminal_sessions`), guaranteeing 1:1 session restore across crashes and reboots (#3286) |
 | `--claude` | switch |  | Use Claude as the backend (the default) Conflicts with `--codex`, `--deepseek`, `--kimi`, `--openrouter`. |
 | `--codex` | switch |  | Use Codex as the backend. Conflicts with `--claude`, `--deepseek`, `--kimi`, `--openrouter`. |
 | `--antigravity`, `--agy` | switch |  | Use Google's Antigravity CLI with native sign-in and direct agy options. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--unified`, `--mode`. |
@@ -381,7 +387,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `--explain-orphans` | switch |  | Issue #340: dump the relevant env vars for each detected orphan alongside the report, to help author allowlist rules. |
 | `--no-cpu-banner` | switch |  | Issue #466: suppress the foreground CPU-burn banner for this invocation. Banner is otherwise on by default; it polls the subtree CPU every 2 s and emits `[clud] cpu N % …` to stderr when subtree CPU crosses `max(50 %, 0.20 × num_cpus × 100 %)` for 3 sustained ticks. Permanent opt-out via `[foreground.cpu_banner] enabled = false` in `~/.clud/settings.json` |
 
-Subcommands (optional): `remote`, `clud.bot`, `connect`, `gate`, `serve`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `computer-use`, `run`, `models`, `codex-update`, `dsh-update`, `setup`, `install`, `pr-check`, `doctor`, `inject`, `ci`, `auth`, `codex-auth`, `deepseek-auth`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `do-prompt`, `grind-scripts`, `safe-rm`, `grind-facts`, `install-assets`, `workflow`, `wasm`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `log`, `optimize`, `daemon`, `symbols`, `test`, `settings`, `statusline`, `session`, `session-hook`, `__start-cmd`, `__openai-chat-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-completions-translate`, `__openai-responses-translate`, `__xai-device-login`, `__kimi-device-login`, `__meta-device-login`, `__daemon`, `__worker`.
+Subcommands (optional): `remote`, `clud.bot`, `connect`, `gate`, `serve`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `computer-use`, `run`, `models`, `codex-update`, `dsh-update`, `setup`, `install`, `pr-check`, `doctor`, `inject`, `ci`, `auth`, `codex-auth`, `deepseek-auth`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `do-prompt`, `grind-scripts`, `safe-rm`, `grind-facts`, `install-assets`, `workflow`, `wasm`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `log`, `optimize`, `daemon`, `symbols`, `resurrect`, `test`, `settings`, `statusline`, `session`, `session-hook`, `__start-cmd`, `__openai-chat-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-completions-translate`, `__openai-responses-translate`, `__xai-device-login`, `__kimi-device-login`, `__meta-device-login`, `__daemon`, `__worker`.
 
 ### `clud remote`
 
@@ -1965,6 +1971,80 @@ clud symbols verify [OPTIONS]
 | Flag | Value | Default | Description |
 |---|---|---|---|
 | `--all` | switch |  | Verify every report under `~/.clud/state/crashes/` rather than just the most-recent one. |
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud resurrect`
+
+Inspect, restore, or prune token-addressed terminal session bindings in `~/.clud/data.redb` (#3286)
+
+```text
+clud resurrect [OPTIONS] [COMMAND]
+```
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+Subcommands (optional): `list`, `show`, `restore`, `gc`.
+
+### `clud resurrect list`
+
+List stored terminal resurrect token bindings, newest first
+
+```text
+clud resurrect list [OPTIONS]
+```
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--json` | switch |  | Emit machine-readable JSON. |
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud resurrect show`
+
+Show the stored resurrect binding for `<TOKEN>`
+
+```text
+clud resurrect show [OPTIONS] <TOKEN>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `TOKEN` | `<TOKEN>` |  | Opaque resurrect token to inspect. Required. |
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--json` | switch |  | Emit machine-readable JSON. |
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud resurrect restore`
+
+Restore the terminal session bound to `<TOKEN>`
+
+```text
+clud resurrect restore [OPTIONS] <TOKEN>
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `TOKEN` | `<TOKEN>` |  | Opaque resurrect token to restore. Required. |
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud resurrect gc`
+
+Prune stale terminal resurrect bindings older than `--max-age-days`
+
+```text
+clud resurrect gc [OPTIONS]
+```
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--max-age-days` | `<DAYS>` |  | Maximum age in days before a binding is pruned (default 30) |
+| `--json` | switch |  | Emit machine-readable JSON. |
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
 
 ### `clud test`

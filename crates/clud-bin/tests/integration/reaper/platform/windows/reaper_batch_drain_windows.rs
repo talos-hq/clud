@@ -85,7 +85,7 @@ fn a_process_burst_shares_one_host_scan_per_batch() {
     // a slow runner (windows-arm) the backlog may not have been touched by the
     // first poll. That is "not settled yet", not a missing measurement, so keep
     // waiting; the strict parse below still requires the fields to appear.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(10));
     let mut last_tracked = None;
     loop {
         std::thread::sleep(Duration::from_millis(300));

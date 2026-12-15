@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._timeouts import scaled
 from tests.process import run as run_process
 from tests.test_installer_native_entry import (
     clud_binary,
@@ -51,13 +52,13 @@ class InstallerTerminal:
                 self.status = status
 
     def expect(self, marker: bytes) -> None:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + scaled(30)
         while marker not in self.output and self.status is None and time.monotonic() < deadline:
             self.read()
         assert marker in self.output, self.output.decode(errors="replace")
 
     def finish(self) -> int:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + scaled(30)
         while self.status is None and time.monotonic() < deadline:
             self.read()
         assert self.status is not None, self.output.decode(errors="replace")

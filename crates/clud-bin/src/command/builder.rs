@@ -1637,6 +1637,7 @@ fn build_launch_plan_for_target_at(
         | Some(Command::Tool { .. })
         | Some(Command::Optimize { .. })
         | Some(Command::Symbols { .. })
+        | Some(Command::Resurrect { .. })
         | Some(Command::Test { .. })
         | Some(Command::Settings { .. })
         | Some(Command::Extern { .. })

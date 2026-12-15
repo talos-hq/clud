@@ -317,7 +317,7 @@ fn extra_input_f3_is_observed() {
 
 /// Well past every release delay: held bytes are due.
 fn later() -> std::time::Instant {
-    std::time::Instant::now() + std::time::Duration::from_secs(5)
+    std::time::Instant::now() + crate::test_env::scaled(std::time::Duration::from_secs(5))
 }
 
 #[test]

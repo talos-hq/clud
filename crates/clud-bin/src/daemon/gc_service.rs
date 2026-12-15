@@ -414,6 +414,25 @@ fn spawn_registry_worker_with_config(
     Ok(tx)
 }
 
+fn expire_ledger_and_resurrect_rows(registry: &Registry) {
+    // #1666: creation-ledger rows expire with the session's other GC state
+    // (its temp dir and trash keep the same 72h window).
+    let ledger_keep = crate::gc::session_tmp::STALE_THRESHOLD.as_secs() as i64;
+    match registry.expire_created(now_unix().saturating_sub(ledger_keep)) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("[clud] gc tick: expired {n} creation-ledger row(s)"),
+        Err(err) => eprintln!("[clud] gc tick: creation-ledger expiry failed: {err}"),
+    }
+
+    // #3286: prune stale terminal resurrect bindings past the default 30-day TTL.
+    let resurrect_keep = (crate::resurrect::DEFAULT_GC_MAX_AGE_DAYS as i64).saturating_mul(86_400);
+    match registry.gc_terminal_sessions(now_unix().saturating_sub(resurrect_keep)) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("[clud] gc tick: expired {n} stale terminal resurrect binding(s)"),
+        Err(err) => eprintln!("[clud] gc tick: terminal resurrect expiry failed: {err}"),
+    }
+}
+
 fn gc_tick_cadence_from_env() -> Option<Duration> {
     let raw = std::env::var(ENV_GC_TICK_SECS).ok();
     gc_tick_cadence_from_raw(raw.as_deref())
@@ -882,14 +901,7 @@ where
     );
     dispatched += log_periodic_purge_reply(EXTERN_REPO_KIND, extern_reply);
 
-    // #1666: creation-ledger rows expire with the session's other GC state
-    // (its temp dir and trash keep the same 72h window).
-    let ledger_keep = crate::gc::session_tmp::STALE_THRESHOLD.as_secs() as i64;
-    match registry.expire_created(now_unix().saturating_sub(ledger_keep)) {
-        Ok(0) => {}
-        Ok(n) => eprintln!("[clud] gc tick: expired {n} creation-ledger row(s)"),
-        Err(err) => eprintln!("[clud] gc tick: creation-ledger expiry failed: {err}"),
-    }
+    expire_ledger_and_resurrect_rows(registry);
 
     // Issue #946: refresh the verdicts the pass above consumed, off-worker.
     // Listing is the one part only this thread can do (it owns redb); the
@@ -1903,6 +1915,63 @@ fn process_op(
         GcOp::QueryCreated { session_id, path } => {
             match registry.query_created(&session_id, &path) {
                 Ok(rows) => GcReply::CreatedRowsOk { rows },
+                Err(e) => GcReply::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+
+        GcOp::UpsertTerminalSession { binding } => match registry.upsert_terminal_session(&binding)
+        {
+            Ok(inserted) => GcReply::TerminalSessionUpsertOk { inserted },
+            Err(e) => GcReply::Error {
+                message: e.to_string(),
+            },
+        },
+
+        GcOp::UpdateTerminalConversation {
+            token,
+            conversation_id,
+            cwd,
+            harness,
+            title,
+            now_unix: provided,
+        } => {
+            let stamp = provided.unwrap_or_else(now_unix);
+            match registry.update_terminal_session_conversation(
+                &token,
+                &conversation_id,
+                cwd.as_deref(),
+                harness.as_deref(),
+                title.as_deref(),
+                stamp,
+            ) {
+                Ok(inserted) => GcReply::TerminalSessionUpsertOk { inserted },
+                Err(e) => GcReply::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+
+        GcOp::GetTerminalSession { token } => match registry.get_terminal_session(&token) {
+            Ok(binding) => GcReply::TerminalSessionOk {
+                binding: binding.map(Box::new),
+            },
+            Err(e) => GcReply::Error {
+                message: e.to_string(),
+            },
+        },
+
+        GcOp::ListTerminalSessions => match registry.list_terminal_sessions() {
+            Ok(rows) => GcReply::TerminalSessionsOk { rows },
+            Err(e) => GcReply::Error {
+                message: e.to_string(),
+            },
+        },
+
+        GcOp::GcTerminalSessions { cutoff_unix } => {
+            match registry.gc_terminal_sessions(cutoff_unix) {
+                Ok(removed) => GcReply::TerminalSessionsGcOk { removed },
                 Err(e) => GcReply::Error {
                     message: e.to_string(),
                 },

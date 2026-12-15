@@ -48,7 +48,7 @@ fn daemon_stub() -> PathBuf {
 }
 
 fn wait_for_pid_file(path: &Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(15));
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(pid) = text.trim().parse::<u32>() {
@@ -215,7 +215,7 @@ fn a_genuinely_leaked_client_is_still_reaped() {
     assert!(agent.wait().expect("wait fake agent").success());
 
     let leaked_pid = wait_for_pid_file(&pid_path);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(10));
     while pid_is_alive(leaked_pid) {
         assert!(
             Instant::now() < deadline,

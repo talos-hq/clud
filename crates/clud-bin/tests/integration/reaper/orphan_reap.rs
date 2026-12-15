@@ -67,7 +67,7 @@ fn reap_orphans_kills_a_dead_originator_child() {
     });
     if !observed {
         let _ = process.kill();
-        let _ = process.wait(Some(Duration::from_secs(2)));
+        let _ = process.wait(Some(crate::common::scaled(Duration::from_secs(2))));
         panic!("spawned mock-agent (pid={target_pid}) was never observed as CLUD-tagged");
     }
 
@@ -93,7 +93,7 @@ fn reap_orphans_kills_a_dead_originator_child() {
     let died = wait_until(Duration::from_secs(15), || process.returncode().is_some());
     if !died {
         let _ = process.kill();
-        let _ = process.wait(Some(Duration::from_secs(2)));
+        let _ = process.wait(Some(crate::common::scaled(Duration::from_secs(2))));
         panic!("mock-agent (pid={target_pid}) survived reap_orphans");
     }
 }

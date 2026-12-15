@@ -551,6 +551,33 @@ pub(crate) enum GcOp {
         session_id: String,
         path: String,
     },
+    /// #3286: upsert one per-terminal resurrect session binding in `data.redb`.
+    UpsertTerminalSession {
+        binding: Box<crate::gc::TerminalSessionBinding>,
+    },
+    /// #3286: hook-time live update of the backend `conversation_id` for `token`.
+    UpdateTerminalConversation {
+        token: String,
+        conversation_id: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        now_unix: Option<i64>,
+    },
+    /// #3286: fetch a single resurrect binding by `token`.
+    GetTerminalSession {
+        token: String,
+    },
+    /// #3286: list all stored resurrect bindings, newest first.
+    ListTerminalSessions,
+    /// #3286: prune resurrect bindings with `updated_unix < cutoff_unix`.
+    GcTerminalSessions {
+        cutoff_unix: i64,
+    },
 }
 
 /// Issue #135: payload carried by `DaemonResponse::Gc`. Mirrors what the
@@ -610,6 +637,23 @@ pub(crate) enum GcReply {
     /// #1666: payload for `GcOp::QueryCreated`.
     CreatedRowsOk {
         rows: Vec<crate::gc::CreatedEntry>,
+    },
+    /// #3286: ack for `UpsertTerminalSession` / `UpdateTerminalConversation`.
+    TerminalSessionUpsertOk {
+        #[serde(default)]
+        inserted: bool,
+    },
+    /// #3286: payload for `GcOp::GetTerminalSession`.
+    TerminalSessionOk {
+        binding: Option<Box<crate::gc::TerminalSessionBinding>>,
+    },
+    /// #3286: payload for `GcOp::ListTerminalSessions`.
+    TerminalSessionsOk {
+        rows: Vec<crate::gc::TerminalSessionBinding>,
+    },
+    /// #3286: payload for `GcOp::GcTerminalSessions`.
+    TerminalSessionsGcOk {
+        removed: usize,
     },
     Error {
         message: String,

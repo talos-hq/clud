@@ -33,7 +33,7 @@ pub(super) fn git_bash() -> PathBuf {
 }
 
 fn wait_for_terminal(process: &NativePtyProcess) -> ProcessIdentity {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     let mut output = Vec::new();
     loop {
         if let Some(bytes) = process.read_chunk_impl(Some(0.1)).unwrap() {
@@ -273,7 +273,7 @@ start notepad.exe
         address_space_limit_bytes: None,
     });
     child.start().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     let mut output = Vec::new();
     loop {
         assert!(Instant::now() < deadline, "Bash dispatch fixture timed out");
@@ -286,7 +286,12 @@ start notepad.exe
             ReadStatus::Eof => break,
         }
     }
-    assert_eq!(child.wait(Some(Duration::from_secs(5))).unwrap(), 0);
+    assert_eq!(
+        child
+            .wait(Some(crate::common::scaled(Duration::from_secs(5))))
+            .unwrap(),
+        0
+    );
     let output = String::from_utf8(output).unwrap().replace('\r', "");
     assert_eq!(output, "__start-cmd\n__start-cmd\nFALLBACK[start][cmd.exe][/c][exit]\nFALLBACK[start][/b][cmd.exe]\nFALLBACK[start][][cmd.exe]\nFALLBACK[start][notepad.exe]\n");
 }

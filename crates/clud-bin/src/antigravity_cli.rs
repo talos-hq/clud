@@ -105,6 +105,7 @@ fn clud_value_flag(flag: &str) -> bool {
         "--harness"
             | "--model"
             | "--effort"
+            | "--resurrect-token"
             | "-p"
             | "--prompt"
             | "--daemon-state-dir"
@@ -573,15 +574,42 @@ pub fn record_foreground_session(
         .and_then(|item| item.title.clone())
         .or_else(|| args.prompt.as_deref().and_then(truncate_session_title))
         .or_else(|| args.session_name.clone());
+    let real_conversation_id = selected_conversation
+        .map(str::to_string)
+        .or_else(|| latest.as_ref().map(|item| item.session_id.clone()));
     let last_activity = latest.and_then(|item| item.updated_at);
     let _ = crate::session_history::record_antigravity_session(
         &state_dir,
         &cwd,
         session_id,
-        title,
+        title.clone(),
         args.model.clone(),
         last_activity,
     );
+    // Only backfill a real conversation ID if hooks have not already bound one
+    // for this token; never write CLUD_SESSION_ID or a fabricated UUID, and
+    // never clobber a hook-observed ID with a sibling's `latest_for_cwd` (#3286).
+    if let (Some(token), Some(conv_id)) = (
+        crate::resurrect::active_token(args),
+        real_conversation_id.as_deref(),
+    ) {
+        let already_bound = crate::resurrect::get_binding(Some(&state_dir), args.no_daemon, &token)
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.conversation_id.is_some());
+        if !already_bound {
+            let canonical = crate::session_history::index::canonical_cwd(&cwd);
+            let _ = crate::resurrect::update_conversation(
+                Some(&state_dir),
+                args.no_daemon,
+                &token,
+                conv_id,
+                Some(&canonical),
+                Some("antigravity"),
+                title.as_deref(),
+            );
+        }
+    }
 }
 
 fn truncate_session_title(prompt: &str) -> Option<String> {
@@ -1083,11 +1111,25 @@ fn select_conversation(executable: &str, index: Option<usize>) -> Result<Option<
         );
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let rows = history::list(executable, &cwd).or_else(|acp_error| {
-        legacy_history(executable).map_err(|legacy_error| format!("{acp_error}; {legacy_error}"))
-    })?;
+    let rows = match history::list(executable, &cwd) {
+        Ok(rows) => rows,
+        Err(acp_error) if index.is_some() => {
+            // Non-interactive `-c N` must never silently fall back to `legacy_history()`,
+            // which is global across every workspace and would hijack another directory's
+            // conversation (#3286).
+            return Err(format!(
+                "could not list Antigravity conversations for {}: {acp_error}",
+                cwd.display()
+            ));
+        }
+        Err(acp_error) => legacy_history(executable)
+            .map_err(|legacy_error| format!("{acp_error}; {legacy_error}"))?,
+    };
     if rows.is_empty() {
-        return Err("no saved conversations found".into());
+        return Err(format!(
+            "no saved Antigravity conversations found for {}",
+            cwd.display()
+        ));
     }
     let index = match index {
         Some(index) => index,

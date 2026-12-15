@@ -59,7 +59,7 @@ fn daemon_stub() -> PathBuf {
 }
 
 fn wait_for_pid_file(path: &Path) -> u32 {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(pid) = text.trim().parse::<u32>() {
@@ -137,7 +137,7 @@ pub(super) fn sweep_until_selected(
     pid: u32,
     mut sweep: impl FnMut() -> orphan_reaper::ReapOutcome,
 ) -> orphan_reaper::ReapOutcome {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(20));
     let mut outcome = sweep();
     while !outcome.candidate_pids.contains(&pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
@@ -283,7 +283,7 @@ fn a_leaked_orphan_with_no_daemon_signal_is_still_reaped() {
     // here until the deadline and report a reaper failure that did not happen.
     // The two survival tests above look up the PID instead because their stub
     // is a *grand*child whose launcher has exited, so init reaps it for us.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(20));
     loop {
         match leaked.try_wait() {
             Ok(Some(_)) => break,

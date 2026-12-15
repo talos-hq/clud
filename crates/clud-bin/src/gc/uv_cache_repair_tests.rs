@@ -178,7 +178,8 @@ mod unix {
         // forking a child at this instant holds a duplicate of our fd until
         // that child execs. The lock is then still held for a moment after
         // the drop, so poll briefly instead of asserting on one pass.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline =
+            std::time::Instant::now() + crate::test_env::scaled(std::time::Duration::from_secs(5));
         while repair_corrupt_wheels_at(&root, false).repaired == 0 {
             assert!(
                 std::time::Instant::now() < deadline,

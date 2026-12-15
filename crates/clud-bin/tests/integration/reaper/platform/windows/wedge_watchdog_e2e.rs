@@ -134,7 +134,7 @@ mod win {
         let (tx, rx) = mpsc::channel();
         let _watchdog = WedgeWatchdog::spawn(fast_cfg(tx));
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(5));
         let mut reached_wedged = false;
         while Instant::now() < deadline {
             if let Ok(state) = rx.recv_timeout(Duration::from_millis(250)) {

@@ -184,7 +184,9 @@ fn a_recorded_directory_is_removable_from_a_process_sharing_the_session_env() {
         let child = crate::subprocess::ManagedSubprocess::start(argv, None, env, false, None)
             .expect("spawn the child test");
         let code = child
-            .wait(Some(std::time::Duration::from_secs(120)))
+            .wait(Some(crate::test_env::scaled(
+                std::time::Duration::from_secs(120),
+            )))
             .unwrap();
         assert_eq!(code, 0, "child as {session} expected {expect}");
         assert_eq!(created.exists(), expect == "refused", "{session}");

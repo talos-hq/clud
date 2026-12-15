@@ -212,6 +212,7 @@ pub mod video;
 
 pub mod kimi_auth;
 pub mod kitty_term;
+pub mod resurrect;
 pub mod symbols;
 pub mod sync;
 pub(crate) mod terminal_queries;

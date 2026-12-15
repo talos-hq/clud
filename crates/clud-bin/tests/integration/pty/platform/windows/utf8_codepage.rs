@@ -88,7 +88,7 @@ fn cmd_wrapper_round_trips_utf8_bytes() {
         }
     }
     let exit = process
-        .wait(Some(Duration::from_secs(10)))
+        .wait(Some(crate::common::scaled(Duration::from_secs(10))))
         .expect("wait cmd shim");
     // `wait` ran the bounded capture drain; keep lines that trailed the exit (#2159).
     for event in process.drain_combined() {

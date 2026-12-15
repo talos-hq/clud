@@ -99,7 +99,7 @@ fn telemetry_round_trip_via_clud_log_subprocess() {
     process.start().expect("spawn clud log");
 
     let mut stdout = String::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::common::scaled(Duration::from_secs(10));
     let exit_code = loop {
         match process.read_combined(Some(Duration::from_millis(50))) {
             ReadStatus::Line(event) => {
@@ -201,7 +201,7 @@ fn clud_log_no_env_with_fail_flag_exits_nonzero() {
     let process = NativeProcess::new(config);
     process.start().expect("spawn clud log");
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::common::scaled(Duration::from_secs(5));
     let exit_code = loop {
         match process.read_combined(Some(Duration::from_millis(50))) {
             ReadStatus::Line(_) | ReadStatus::Timeout | ReadStatus::Eof => {}
@@ -253,7 +253,7 @@ fn clud_log_unreachable_server_with_fail_flag_exits_nonzero() {
     let process = NativeProcess::new(config);
     process.start().expect("spawn clud log");
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let deadline = std::time::Instant::now() + crate::common::scaled(Duration::from_secs(6));
     let exit_code = loop {
         match process.read_combined(Some(Duration::from_millis(50))) {
             ReadStatus::Line(_) | ReadStatus::Timeout | ReadStatus::Eof => {}
@@ -326,7 +326,7 @@ fn telemetry_summary_endpoint_returns_independent_list() {
 /// `daemon::http::tests` so we don't need a real HTTP client dep.
 fn fetch_path(port: u16, method: &str, path: &str, body: Option<String>) -> io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(crate::common::scaled(Duration::from_secs(5))))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut req = format!(
         "{method} {path} HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: clud_dashboard_token=test-capability\r\nConnection: close\r\n",

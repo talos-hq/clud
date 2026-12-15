@@ -28,6 +28,12 @@ const REPO_VISITS: TableDefinition<&str, &[u8]> = TableDefinition::new("repo_vis
 /// row kind. Written only through the daemon's registry worker.
 const CREATED: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("created_entries");
 
+/// redb table (#3286): `resurrect_token -> serde_json::to_vec(&TerminalSessionBinding)`.
+/// Maps an opaque per-terminal restore token to the exact harness, provider,
+/// model, cwd, and backend conversation ID so terminal resurrectors restore
+/// 1:1 across crashes and reboots without `-c 0` ambiguity.
+const TERMINAL_SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("terminal_sessions");
+
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_NEXT_ID: &str = "next_id";
 
@@ -161,6 +167,45 @@ pub struct CreatedEntry {
     pub uid: Option<u32>,
 }
 
+/// Optional terminal coordinates captured alongside a resurrect binding (#3286).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitty_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_tag: Option<String>,
+}
+
+/// One row from the `terminal_sessions` table (#3286): binds a stable terminal
+/// resurrect token to the exact harness, provider, model, cwd, and backend
+/// conversation/session ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalSessionBinding {
+    pub token: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub safe: bool,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_hint: Option<TerminalHint>,
+    pub created_unix: i64,
+    pub updated_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pid: Option<u32>,
+}
+
 /// `redb`-backed registry of tracked entries.
 ///
 /// `redb::Database` serializes writers at the file level, so we hold a
@@ -213,6 +258,8 @@ impl Registry {
             let _ = txn.open_table(REPO_VISITS)?;
             // #1666: the creation ledger; create-if-missing like above.
             let _ = txn.open_table(CREATED)?;
+            // #3286: per-terminal resurrect token bindings; create-if-missing.
+            let _ = txn.open_table(TERMINAL_SESSIONS)?;
             let mut meta = txn.open_table(META)?;
             if meta.get(META_SCHEMA_VERSION)?.is_none() {
                 meta.insert(META_SCHEMA_VERSION, 1u64)?;
@@ -371,6 +418,190 @@ impl Registry {
             let mut table = wtxn.open_table(CREATED)?;
             for (session, path) in &stale {
                 table.remove((session.as_str(), path.as_str()))?;
+            }
+        }
+        wtxn.commit()?;
+        Ok(stale.len())
+    }
+
+    /// #3286: upsert one `terminal_sessions` binding keyed by `binding.token`.
+    /// Preserves the original `created_unix` and merges optional metadata
+    /// (`conversation_id`, `title`, `terminal_hint`, `provider`, `model`,
+    /// `effort`) when an existing row is updated. Returns `true` on fresh insert.
+    pub fn upsert_terminal_session(
+        &self,
+        binding: &TerminalSessionBinding,
+    ) -> Result<bool, GcError> {
+        let wtxn = self.db.begin_write()?;
+        let inserted = {
+            let mut table = wtxn.open_table(TERMINAL_SESSIONS)?;
+            let existing = table
+                .get(binding.token.as_str())?
+                .and_then(|g| serde_json::from_slice::<TerminalSessionBinding>(g.value()).ok());
+            let mut merged = binding.clone();
+            let fresh = existing.is_none();
+            if let Some(prev) = existing {
+                merged.created_unix = prev.created_unix.min(merged.created_unix);
+                if merged.conversation_id.is_none()
+                    && prev.harness == merged.harness
+                    && prev.cwd == merged.cwd
+                {
+                    merged.conversation_id = prev.conversation_id;
+                }
+                if merged.title.is_none() {
+                    merged.title = prev.title;
+                }
+                if merged.terminal_hint.is_none() {
+                    merged.terminal_hint = prev.terminal_hint;
+                }
+                if merged.provider.is_none() && prev.harness == merged.harness {
+                    merged.provider = prev.provider;
+                }
+                if merged.model.is_none() && prev.harness == merged.harness {
+                    merged.model = prev.model;
+                }
+                if merged.effort.is_none() && prev.harness == merged.harness {
+                    merged.effort = prev.effort;
+                }
+            }
+            let bytes = serde_json::to_vec(&merged)?;
+            table.insert(binding.token.as_str(), bytes.as_slice())?;
+            fresh
+        };
+        wtxn.commit()?;
+        Ok(inserted)
+    }
+
+    /// #3286: hook-time live update of the backend `conversation_id` for
+    /// `token`. Never clobbers an existing row's `harness`, `provider`,
+    /// `model`, `effort`, `safe`, or `terminal_hint`. If no row exists yet,
+    /// creates a minimal binding so crash recovery still has the exact ID.
+    pub fn update_terminal_session_conversation(
+        &self,
+        token: &str,
+        conversation_id: &str,
+        cwd: Option<&str>,
+        harness: Option<&str>,
+        title: Option<&str>,
+        now_unix: i64,
+    ) -> Result<bool, GcError> {
+        let wtxn = self.db.begin_write()?;
+        let inserted = {
+            let mut table = wtxn.open_table(TERMINAL_SESSIONS)?;
+            let existing = table
+                .get(token)?
+                .and_then(|g| serde_json::from_slice::<TerminalSessionBinding>(g.value()).ok());
+            let (fresh, row) = match existing {
+                Some(mut prev) => {
+                    prev.conversation_id = Some(conversation_id.to_string());
+                    if let Some(new_cwd) = cwd.filter(|c| !c.trim().is_empty()) {
+                        if prev.cwd.is_empty() {
+                            prev.cwd = new_cwd.to_string();
+                        }
+                    }
+                    if let Some(new_title) = title.filter(|t| !t.trim().is_empty()) {
+                        prev.title = Some(new_title.to_string());
+                    }
+                    if prev.harness.is_empty() {
+                        if let Some(h) = harness.filter(|h| !h.trim().is_empty()) {
+                            prev.harness = h.to_string();
+                        }
+                    }
+                    prev.updated_unix = prev.updated_unix.max(now_unix);
+                    (false, prev)
+                }
+                None => (
+                    true,
+                    TerminalSessionBinding {
+                        token: token.to_string(),
+                        harness: harness.unwrap_or("antigravity").to_string(),
+                        provider: None,
+                        model: None,
+                        effort: None,
+                        safe: false,
+                        cwd: cwd.unwrap_or_default().to_string(),
+                        conversation_id: Some(conversation_id.to_string()),
+                        title: title.map(str::to_string),
+                        terminal_hint: None,
+                        created_unix: now_unix,
+                        updated_unix: now_unix,
+                        last_pid: None,
+                    },
+                ),
+            };
+            let bytes = serde_json::to_vec(&row)?;
+            table.insert(token, bytes.as_slice())?;
+            fresh
+        };
+        wtxn.commit()?;
+        Ok(inserted)
+    }
+
+    /// #3286: look up one `terminal_sessions` binding by `token`.
+    pub fn get_terminal_session(
+        &self,
+        token: &str,
+    ) -> Result<Option<TerminalSessionBinding>, GcError> {
+        let rtxn = self.db.begin_read()?;
+        let table = rtxn.open_table(TERMINAL_SESSIONS)?;
+        let Some(guard) = table.get(token)? else {
+            return Ok(None);
+        };
+        let row: TerminalSessionBinding = serde_json::from_slice(guard.value())?;
+        Ok(Some(row))
+    }
+
+    /// #3286: list every `terminal_sessions` binding, newest activity first.
+    /// Tolerates corrupt rows by skipping them so a single bad entry cannot
+    /// wedge `clud resurrect list`.
+    pub fn list_terminal_sessions(&self) -> Result<Vec<TerminalSessionBinding>, GcError> {
+        let rtxn = self.db.begin_read()?;
+        let table = rtxn.open_table(TERMINAL_SESSIONS)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (_k, v) = entry?;
+            let Ok(row) = serde_json::from_slice::<TerminalSessionBinding>(v.value()) else {
+                continue;
+            };
+            out.push(row);
+        }
+        out.sort_by(|a, b| {
+            b.updated_unix
+                .cmp(&a.updated_unix)
+                .then_with(|| a.token.cmp(&b.token))
+        });
+        Ok(out)
+    }
+
+    /// #3286: prune `terminal_sessions` bindings whose `updated_unix < cutoff`
+    /// (plus any corrupt unparseable rows so `clud resurrect gc` self-heals).
+    /// Returns the number of rows removed.
+    pub fn gc_terminal_sessions(&self, cutoff: i64) -> Result<usize, GcError> {
+        let stale: Vec<String> = {
+            let rtxn = self.db.begin_read()?;
+            let table = rtxn.open_table(TERMINAL_SESSIONS)?;
+            let mut stale = Vec::new();
+            for entry in table.iter()? {
+                let (k, v) = entry?;
+                let should_prune = match serde_json::from_slice::<TerminalSessionBinding>(v.value())
+                {
+                    Ok(row) => row.updated_unix < cutoff,
+                    Err(_) => true,
+                };
+                if should_prune {
+                    stale.push(k.value().to_string());
+                }
+            }
+            stale
+        };
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let wtxn = self.db.begin_write()?;
+        {
+            let mut table = wtxn.open_table(TERMINAL_SESSIONS)?;
+            for token in &stale {
+                table.remove(token.as_str())?;
             }
         }
         wtxn.commit()?;

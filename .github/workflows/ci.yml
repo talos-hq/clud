@@ -548,7 +548,7 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
       - name: Set up soldr
-        uses: forge-ci/setup-soldr@77d2e8cf4712f3191eec44130e6d1e484980ea07 # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
+        uses: forge-ci/setup-soldr@8c656d965ab303ec48d99d1c57bc00c9e7ad453a # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
         env:
           SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
