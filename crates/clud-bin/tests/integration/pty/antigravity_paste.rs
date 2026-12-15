@@ -29,8 +29,12 @@ fn antigravity_pty_quotes_dropped_spaced_image_paths_in_bracketed_paste() {
 
     let argv = vec![
         agent.to_string_lossy().to_string(),
+        // A ceiling only: the read ends at the closing paste marker plus newline, so a
+        // loaded runner cannot outlast a fixed window before the pump delivers input.
         "--mock-read-stdin-ms".to_string(),
-        "800".to_string(),
+        "45000".to_string(),
+        "--mock-read-stdin-until".to_string(),
+        "\x1b[201~\n".to_string(),
         "--mock-stdin-raw-to".to_string(),
         raw_stdin.to_string_lossy().to_string(),
         "--mock-ready-file".to_string(),
@@ -81,8 +85,12 @@ fn antigravity_extra_rx_bracketed_drops_preserve_multiple_quoted_paths() {
 
     let argv = vec![
         agent.to_string_lossy().to_string(),
+        // A ceiling only: the read ends at the closing paste marker plus newline, so a
+        // loaded runner cannot outlast a fixed window before the pump delivers input.
         "--mock-read-stdin-ms".to_string(),
-        "900".to_string(),
+        "45000".to_string(),
+        "--mock-read-stdin-until".to_string(),
+        "\x1b[201~\n".to_string(),
         "--mock-stdin-raw-to".to_string(),
         raw_stdin.to_string_lossy().to_string(),
         "--mock-ready-file".to_string(),
