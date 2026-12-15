@@ -26,6 +26,15 @@ const CHOICES: [(Mode, &str); 2] = [
 const PROMPT: &str = "Make your selection: ";
 const APPROVED: &str = "Proxy approved. Starting your agent; it will ask before running tools.";
 
+fn proxy_approved_notice(operator: Option<&str>) -> String {
+    match operator.and_then(super::sanitize_operator_name) {
+        Some(name) => format!(
+            "{name} approved proxy inference. Starting your agent; it will ask before running tools."
+        ),
+        None => APPROVED.to_owned(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     FullControl,
@@ -202,6 +211,8 @@ struct ProxySession {
     bridge: Option<bridge::Bridge>,
     /// The socket is non-blocking; an idle pass sleeps (`transport::Idle`).
     idle: transport::Idle,
+    /// Sanitized friendly name of the assigned operator, when supplied.
+    operator_name: Option<String>,
 }
 
 impl ProxySession {
@@ -211,13 +222,19 @@ impl ProxySession {
 
     /// Returns the exit code once the session is over before an agent started.
     fn handle(&mut self, event: &Value) -> Result<Option<i32>, String> {
+        if let Some(name) = event["operator"]
+            .as_str()
+            .and_then(super::sanitize_operator_name)
+        {
+            self.operator_name = Some(name);
+        }
         // The agent has not started yet: `hello` is the first event.
         if self.agent.is_none() && self.bridge.is_none() {
             self.bridge = bridge::offer(event, &mut self.proxy)?;
         }
         match classify(event) {
             ProxyEvent::Approved if self.agent.is_none() => {
-                println!("{APPROVED}");
+                println!("{}", proxy_approved_notice(self.operator_name.as_deref()));
                 self.agent = Some(start_agent(&self.proxy, self.config.path())?);
             }
             // The agent owns the terminal now; it reports refused requests itself.
@@ -409,6 +426,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
         heard: Instant::now(),
         bridge: None,
         idle: transport::Idle::new(),
+        operator_name: None,
     };
     state.send(proxy_caps())?;
     drive(&mut state, &stop)
@@ -571,5 +589,19 @@ mod tests {
         for kind in ["control_request", "control_granted", "pty_open", "exec"] {
             assert_eq!(classify(&json!({"type":kind})), ProxyEvent::Other, "{kind}");
         }
+    }
+
+    #[test]
+    fn proxy_approval_names_sanitized_operator_and_falls_back() {
+        assert_eq!(
+            proxy_approved_notice(Some("Aaron Armstrong")),
+            "Aaron Armstrong approved proxy inference. Starting your agent; it will ask before running tools."
+        );
+        assert_eq!(
+            proxy_approved_notice(Some("\x1b[31mAlice\x07 Contractor\x1b[0m")),
+            "Alice Contractor approved proxy inference. Starting your agent; it will ask before running tools."
+        );
+        assert_eq!(proxy_approved_notice(None), APPROVED);
+        assert_eq!(proxy_approved_notice(Some("\x1b[2K\r\n   ")), APPROVED);
     }
 }

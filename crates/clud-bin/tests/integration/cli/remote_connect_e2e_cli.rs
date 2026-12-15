@@ -1704,3 +1704,65 @@ fn clud_remote_materializes_startup_alias_and_strips_mouse_hover_spam() {
     client.wait_for("clud.bot has ended a connection");
     assert_eq!(client.wait_exit(), 0);
 }
+
+/// #3253: multi-operator sessions name the assigned/requesting operator across
+/// acceptance, chat, and remote-control consent while stripping ANSI/control
+/// spoofing sequences.
+#[test]
+fn multi_operator_session_names_assigned_operator_across_notices_and_consent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let client = Client::start_with(&origin, None);
+    let _ = serve_session_creation(&listener);
+    let (mut operator, _) = Operator::accept_path(&listener);
+    client.wait_for(KEYWORD);
+
+    operator.send(json!({
+        "type": "hello",
+        "state": "pending",
+        "operator": "\x1b[31mAaron Armstrong\x1b[0m",
+        "resume": {"control": "none", "sudo": {"state": "idle"}}
+    }));
+    operator.wait_event("caps");
+
+    operator.send(json!({
+        "type": "state",
+        "state": "accepted",
+        "operator": "Aaron Armstrong"
+    }));
+    client.wait_for("Aaron Armstrong accepted the connection.");
+
+    operator.send(json!({
+        "type": "message",
+        "from_name": "Aaron Armstrong",
+        "body": "checking your config"
+    }));
+    client.wait_for("Aaron Armstrong: checking your config");
+
+    operator.send(json!({
+        "type": "control_request",
+        "request_id": "req-op-1",
+        "by": "\x1b[2KAaron\u{202E} Armstrong\r\n"
+    }));
+    client.wait_for("Allow Remote Control by Aaron Armstrong? [y/N]:");
+    client.answer("y");
+    let response = operator.wait_event("control_response");
+    assert_eq!(response["allow"], true);
+
+    operator.send(json!({
+        "type": "control_granted",
+        "request_id": "req-op-1",
+        "by": "Aaron Armstrong"
+    }));
+    client.wait_for("Remote control granted to Aaron Armstrong.");
+
+    let shown = client.text();
+    assert!(
+        !shown.contains("Zach Vorhies"),
+        "hardcoded operator leaked into multi-operator session: {shown}"
+    );
+
+    operator.send(json!({"type":"disconnect"}));
+    client.wait_for("clud.bot has ended a connection");
+    assert_eq!(client.wait_exit(), 0);
+}

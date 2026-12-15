@@ -65,7 +65,13 @@ impl Harness {
     }
 
     fn request(&mut self, id: &str) -> Option<Value> {
-        let event = self.sudo.on_request(Some(id), true, &self.console);
+        self.request_as(id, None)
+    }
+
+    fn request_as(&mut self, id: &str, operator: Option<&str>) -> Option<Value> {
+        let event = self
+            .sudo
+            .on_request(Some(id), true, operator, &self.console);
         self.record(event)
     }
 
@@ -142,13 +148,36 @@ fn the_wire_carries_only_the_closed_fields() {
 
 #[test]
 fn the_question_names_the_operator_the_cap_and_lasting_changes() {
-    let [first, second, question] = consent_lines();
+    let [first, second, question] = consent_lines(None);
     assert_eq!(
         first,
         "Zach Vorhies is asking for administrator (sudo) access for up to 4 hours."
     );
     assert_eq!(second, "Changes made as root stay after sudo ends.");
     assert_eq!(question, "Allow sudo for Zach Vorhies? [y/N]: ");
+
+    let [first, _, question] = consent_lines(Some("Alice Contractor"));
+    assert_eq!(
+        first,
+        "Alice Contractor is asking for administrator (sudo) access for up to 4 hours."
+    );
+    assert_eq!(question, "Allow sudo for Alice Contractor? [y/N]: ");
+
+    let [first, _, question] =
+        consent_lines(Some("\x1b[31mAaron\x1b]0;evil\x07\u{202E}  Armstrong\r\n"));
+    assert_eq!(
+        first,
+        "Aaron Armstrong is asking for administrator (sudo) access for up to 4 hours."
+    );
+    assert_eq!(question, "Allow sudo for Aaron Armstrong? [y/N]: ");
+
+    let [first, _, question] = consent_lines(Some("\x1b[2K   "));
+    assert_eq!(
+        first,
+        "Zach Vorhies is asking for administrator (sudo) access for up to 4 hours."
+    );
+    assert_eq!(question, "Allow sudo for Zach Vorhies? [y/N]: ");
+
     let prompt = password_prompt("alice");
     assert!(
         prompt.starts_with("Administrator (sudo) password for alice on "),
@@ -158,6 +187,40 @@ fn the_question_names_the_operator_the_cap_and_lasting_changes() {
         prompt.ends_with(" (typing is hidden; it is never sent to clud.bot): "),
         "{prompt}"
     );
+}
+
+#[test]
+fn sudo_flow_uses_sanitized_dynamic_operator_name() {
+    let mut h = Harness::new();
+    assert_eq!(
+        state(h.request_as("r1", Some("\x1b[31mAlice Contractor\x1b[0m"))),
+        "prompting"
+    );
+    assert_eq!(h.reply(Reply::NeedsPassword), None);
+    assert_eq!(state(h.type_line("n")), "denied");
+    let shown = h.shown();
+    assert!(
+        shown.contains(
+            "Alice Contractor is asking for administrator (sudo) access for up to 4 hours."
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Allow sudo for Alice Contractor? [y/N]: "),
+        "{shown}"
+    );
+    assert!(!shown.contains("Zach Vorhies"), "{shown}");
+    assert!(!shown.contains('\x1b'), "{shown:?}");
+
+    let mut h = Harness::new();
+    h.request_as("r2", Some("Aaron Armstrong"));
+    assert_eq!(state(h.reply(Reply::NoPassword)), "active");
+    let shown = h.shown();
+    assert!(
+        shown.contains("Aaron Armstrong can already use sudo"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Zach Vorhies"), "{shown}");
 }
 
 #[test]
@@ -264,7 +327,7 @@ fn a_duplicate_request_while_asking_is_ignored() {
 #[test]
 fn a_request_without_control_or_a_shell_is_unavailable() {
     let mut h = Harness::new();
-    let event = h.sudo.on_request(Some("r1"), false, &h.console);
+    let event = h.sudo.on_request(Some("r1"), false, None, &h.console);
     assert_eq!(
         event,
         Some(json!({"type":"sudo_state", "request_id":"r1", "state":"unavailable"}))
@@ -272,7 +335,7 @@ fn a_request_without_control_or_a_shell_is_unavailable() {
     assert!(h.leader_in.text().is_empty());
     let mut lone = Sudo::new();
     assert_eq!(
-        state(lone.on_request(Some("r1"), true, &h.console)),
+        state(lone.on_request(Some("r1"), true, None, &h.console)),
         "unavailable"
     );
 }
@@ -344,7 +407,7 @@ fn shutdown_tells_the_leader_to_drop_and_forgets_the_link() {
     assert_eq!(h.leader_in.text(), "drop\n");
     assert!(h.sudo.link.is_none());
     assert_eq!(
-        state(h.sudo.on_request(Some("r2"), true, &h.console)),
+        state(h.sudo.on_request(Some("r2"), true, None, &h.console)),
         "unavailable"
     );
 }
