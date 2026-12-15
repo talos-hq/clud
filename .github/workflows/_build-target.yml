@@ -386,15 +386,20 @@ jobs:
           if [ "${RUNNER_OS:-}" = "Linux" ]; then
             printf 'CLUD_WEBTERM_TARGET_DIR=/tmp/clud-webterm-target\n' >> "$GITHUB_ENV"
           fi
-          if [ "${FORGE_CACHE_MODE:-}" = "node" ] && [ -n "${FORGE_CACHE_ROOT:-}" ]; then
-            cache_dir="$(dirname "$FORGE_CACHE_ROOT")/webterm-cache"
-            if mkdir -p "$cache_dir" && [ -w "$cache_dir" ]; then
-              printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
-              printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
-              printf 'persistent=true\n' >> "$GITHUB_OUTPUT"
-              echo "Using persistent Forge-CI clud-webterm cache: $cache_dir"
-              exit 0
-            fi
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            # Prefer SOLDR_CACHE_DIR (persistent NVMe /opt/forge-cache/soldr) over
+            # FORGE_CACHE_ROOT, which can sit on a per-job ephemeral zccache overlay.
+            for base in "${SOLDR_CACHE_DIR:-}" "${FORGE_CACHE_ROOT:+$(dirname "$FORGE_CACHE_ROOT")}"; do
+              [ -n "$base" ] || continue
+              cache_dir="$base/clud-webterm-cache"
+              if mkdir -p "$cache_dir" && [ -w "$cache_dir" ]; then
+                printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+                printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
+                printf 'persistent=true\n' >> "$GITHUB_OUTPUT"
+                echo "Using persistent Forge-CI clud-webterm cache: $cache_dir"
+                exit 0
+              fi
+            done
           fi
           cache_dir="$RUNNER_TEMP/clud-webterm-cache"
           mkdir -p "$cache_dir"

@@ -782,10 +782,17 @@ def release(runner_temp: Path, *, success: bool = False) -> None:
     try:
         if success and attached.is_file():
             if not _dylint_pair_populated(slot / "dylint-trees"):
-                print(
-                    "::warning::forge_env: skipping .warm seal because Dylint "
-                    "libraries/target pair is incomplete"
-                )
+                soldr_dir = _writable_dir(os.environ.get("SOLDR_CACHE_DIR"))
+                if soldr_dir is not None and _dir_is_populated(soldr_dir / "dylint" / "libraries"):
+                    print(
+                        "forge_env: Dylint libraries managed natively in "
+                        f"{soldr_dir / 'dylint' / 'libraries'}; no workspace .warm seal needed"
+                    )
+                else:
+                    print(
+                        "::warning::forge_env: skipping .warm seal because Dylint "
+                        "libraries/target pair is incomplete"
+                    )
             else:
                 try:
                     inventory = _dylint_inventory(slot)

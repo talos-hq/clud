@@ -54,17 +54,17 @@ jobs:
     # costs in scarce macOS/Windows runner time. When it does fire, the
     # per-line tee in ci/run_bundle.py plus the always()-uploaded artifact
     # below are what name the wedged test (#1168).
-    # Windows ARM64 executes both the native Rust harnesses and the unsharded
-    # Python unit suite. The suite is still running at the 20-minute ceiling.
-    # Intel macOS runs the same unsharded unit suite about 1.7x slower than
-    # Windows x64: nightly run 46037807327 was cancelled at 91% of pytest
-    # after 15 minutes of steady progress (no test over 36s), not a hang.
+    # Windows x64/ARM64 and Intel macOS execute both all native Rust harnesses
+    # (6,500+ tests) and the unsharded Python unit suite; Windows x64 reached
+    # 96% of pytest with zero failures at the 20-minute ceiling (run 49517116722),
+    # matching the steady-progress pattern already seen on Windows ARM64 and
+    # Intel macOS (nightly run 46037807327 at 91%).
     # Self-hosted Dell slots run the unsharded Linux integration and harness
     # suites with 4 shared Xeon vCPUs; under concurrent pool load, integration
     # reached 51% and harness reached 72% at the 20-minute ceiling with zero
     # test failures (PR #3037 run 46709672322). Give Dell integration/harness
     # jobs 45 minutes while keeping hosted scarce runners at 20/35.
-    timeout-minutes: ${{ (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || ((inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'x86_64-apple-darwin') && inputs.suite == 'unit') && 35 || 20 }}
+    timeout-minutes: ${{ (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || ((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'x86_64-apple-darwin') && inputs.suite == 'unit') && 35 || 20 }}
     env:
       RUST_BACKTRACE: "1"
       PYTHONUTF8: "1"
