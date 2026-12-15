@@ -11,6 +11,7 @@ members = [
 exclude = [
     "dylints/ban_dirs_home_dir",
     "dylints/ban_manual_slash_normalize",
+    "dylints/ban_untimed_blocking",
     "dylints/enforce_platform_boundary",
     # Phase-1 web-terminal fidelity spike (zackees/clud#929). Kept out of the
     # workspace so its Tauri/wry tree + portable-pty spawning don't perturb the
@@ -44,7 +45,8 @@ targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwi
 # Lint never runs under Bosn: `soldr lint` on the host is the aggregate local
 # linter (local-gate.toml's `dylint` and `clippy` lanes). Its Dylint step builds every
 # `[workspace.metadata.dylint]` library with the nightly each one pins in
-# dylints/*/rust-toolchain.toml; `--cross-dylint` repeats it per cross target.
+# dylints/*/rust-toolchain.toml, including ban_untimed_blocking.
+# `--cross-dylint` repeats it per cross target.
 steps = ["fmt", "clippy", "dylint"]
 # The Static checks job's ruff, repo guards and fmt (`ci/lint.py
 # --static-only`), so a host `soldr lint` lane also covers it. A full `bash

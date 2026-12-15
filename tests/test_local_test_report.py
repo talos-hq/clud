@@ -534,12 +534,25 @@ def test_invalid_explicit_deadline_never_starts_command(report, monkeypatch, val
 def test_default_tool_runner_reports_validation(monkeypatch, tmp_path, exit_code):
     import json
     import os
+    import shlex
     import sys
 
     from running_process import RunningProcess
 
     binary = os.environ.get("CLUD_TEST_BINARY") or str(TOOL.parents[5] / "target/debug/clud")
     monkeypatch.setenv("CLUD_TOOL_OUTPUT_DIR", str(tmp_path))
+    # Exercise tool dispatch and native capture using the test environment's
+    # installed dependencies. A cold uv cache must not require the network.
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'test "$1 $2 $3" = "run --no-project --script" || exit 97\n'
+        "shift 3\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+        encoding="utf-8",
+    )
+    uv.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     result = RunningProcess.run(
         [
             binary,

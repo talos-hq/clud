@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+
+use crate::sync::{Deadline, DeadlineTcpStream};
 use serde::Deserialize;
 
 use super::classify::ApiRead;
@@ -42,8 +44,11 @@ pub fn stale_marker(note: &StaleNote) -> String {
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-/// Covers the daemon's own 30 s upstream timeout plus a queue of readers.
-const READ_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a read waits on a daemon that answered its ping. Brokered reads
+/// normally finish in seconds; a daemon that holds one longer is wedged (#3248),
+/// and the real `gh` is faster than waiting. A timeout also marks the broker
+/// down for [`DOWN_TTL`], so a burst of calls pays it once.
+const READ_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long the liveness probe may take before the broker counts as down.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// After a failed probe the shim skips the broker for this long, so a burst
@@ -160,7 +165,10 @@ impl BrokerClient {
             interactive: std::io::stdin().is_terminal(),
         };
         let body = serde_json::to_vec(&request).ok()?;
-        let response = self.post(READ_PATH, &body, READ_TIMEOUT)?;
+        let Some(response) = self.post(READ_PATH, &body, READ_TIMEOUT) else {
+            let _ = std::fs::write(self.state_dir.join(DOWN_MARKER), b"");
+            return None;
+        };
         if response.status() != 200 {
             return None;
         }
@@ -262,8 +270,11 @@ pub fn serve_replay(response: Replayable) -> std::io::Result<String> {
     Ok(url)
 }
 
-fn serve_one(mut stream: TcpStream, path: &str, rendered: &[u8]) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+fn serve_one(stream: TcpStream, path: &str, rendered: &[u8]) {
+    // Give the loopback gh client time to send its headers and drain its reply.
+    let budget = Duration::from_secs(10);
+    let deadline = Deadline::after(budget);
+    let mut stream = DeadlineTcpStream::from_stream(stream, deadline, deadline);
     let mut head = Vec::new();
     let mut buf = [0u8; 4096];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
@@ -281,6 +292,7 @@ fn serve_one(mut stream: TcpStream, path: &str, rendered: &[u8]) {
     } else {
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     };
+    stream.set_write_deadline(Deadline::after(budget));
     let _ = stream.write_all(reply);
     let _ = stream.flush();
 }

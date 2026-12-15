@@ -1,0 +1,20 @@
+[package]
+name = "ban_untimed_blocking"
+version = "0.1.0"
+description = "Require deadlines for blocking operations"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "=6.2.0"
+
+[dev-dependencies]
+dylint_testing = "=6.2.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

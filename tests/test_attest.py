@@ -175,7 +175,14 @@ HOLLOW_DYLINT = [
     "Warning: failed to interpret `cargo metadata`'s json: missing field `packages`",
     "Warning: No libraries were found.",
 ]
-LIBS = frozenset({"ban_dirs_home_dir", "ban_manual_slash_normalize", "enforce_platform_boundary"})
+LIBS = frozenset(
+    {
+        "ban_dirs_home_dir",
+        "ban_manual_slash_normalize",
+        "ban_untimed_blocking",
+        "enforce_platform_boundary",
+    }
+)
 REAL_DYLINT = [
     *(f"    0.20 Building workspace metadata entry `{lib}`" for lib in sorted(LIBS)),
     "   10.63 Checking with toolchain `nightly-2026-08-15-x86_64-unknown-linux-gnu`",
