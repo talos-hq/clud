@@ -248,6 +248,9 @@ def test_missing_installer_prompt_reports_terminal_tail_and_exit_code(exits: boo
     script += "; sys.exit(7)" if exits else "; input()"
     process = PseudoTerminalProcess([sys.executable, "-c", script], capture=True)
     try:
+        # Wait for the child's output first (a loaded runner can take seconds to
+        # start Python); only then is a short wait for the absent prompt enough.
+        process.expect("catalog unavailable: HTTP 503", timeout=60)
         with pytest.raises(AssertionError) as error:
             expect_installer_prompt(process, "Choose a clud release", timeout=5)
         message = str(error.value)
