@@ -70,6 +70,9 @@ fn run(mut args: args::Args) {
             std::env::set_var(clud::worktree_consent::ALLOW_ENV, "1");
         }
     }
+    // #3286: export CLUD_RESURRECT_TOKEN while single-threaded, before
+    // `init_foreground_process` spawns background threads.
+    clud::resurrect::export_early_token_env(&mut args);
     if let Err(error) = clud::remote_connect::proxy::configure_launch(&mut args) {
         eprintln!("remote: {error}");
         std::process::exit(2);
@@ -97,6 +100,7 @@ fn run(mut args: args::Args) {
     let piped_prompt = read_piped_prompt(&args);
     resolve_do_target(&mut args);
     enter_video_command(&args);
+    clud::resurrect::prepare_launch_args(&mut args);
 
     let launch = resolve_launch(&mut args);
     if piped_prompt.is_some() {
@@ -129,6 +133,13 @@ fn run(mut args: args::Args) {
     if args.dry_run {
         print_dry_run_and_exit(&args, &plan, launch.target);
     }
+    let binding_cwd = plan
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    clud::resurrect::record_launch_binding(&args, launch.target, &binding_cwd, None, None);
     prepare_video_launch(&args);
     emit_launch_notices(&args, launch.target);
     let exit_code = launch_and_clean_up(&args, &plan, interrupted.as_ref(), job_orphan_reaper);
@@ -897,6 +908,13 @@ fn dispatch_maintenance_command(args: &args::Args) -> Option<i32> {
         // symbolication against the running binary. Self-contained; never
         // launches a backend.
         args::Command::Symbols { subcommand } => symbols::run(args, subcommand.clone()),
+        // #3286: `clud resurrect list|show|gc` inspects or prunes tokened
+        // terminal session bindings. `restore` flows into the launch path.
+        args::Command::Resurrect { subcommand }
+            if !matches!(subcommand, Some(args::ResurrectSubcommand::Restore { .. })) =>
+        {
+            clud::resurrect::run(args, subcommand.clone())
+        }
         _ => return None,
     };
     Some(code)
@@ -2912,6 +2930,27 @@ fn run_antigravity_direct(
             return 1;
         }
     };
+    if let Some(conv_id) = prepared.selected_conversation.as_deref() {
+        let cwd = prepared
+            .plan
+            .cwd
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        if let Some(token) = clud::resurrect::active_token(args) {
+            let canonical = clud::session_history::index::canonical_cwd(&cwd);
+            let _ = clud::resurrect::update_conversation(
+                args.daemon_state_dir.as_deref(),
+                args.no_daemon,
+                &token,
+                conv_id,
+                Some(&canonical),
+                Some("antigravity"),
+                None,
+            );
+        }
+    }
     let _board_presence = (!args.no_daemon && !args.dry_run).then(|| {
         daemon::start_foreground_board_presence(args.daemon_state_dir.as_deref(), &prepared.plan)
     });

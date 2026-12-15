@@ -73,6 +73,12 @@ pub struct Args {
     #[arg(long = "resume-mode", value_enum, default_value_t)]
     pub resume_mode: crate::session_history::recover::ResumeMode,
 
+    /// Bind or restore this terminal via a stable resurrect token stored in
+    /// `~/.clud/data.redb` (`terminal_sessions`), guaranteeing 1:1 session
+    /// restore across crashes and reboots (#3286).
+    #[arg(long = "resurrect-token", value_name = "TOKEN")]
+    pub resurrect_token: Option<String>,
+
     /// Use Claude as the backend (the default).
     #[arg(long = "claude", conflicts_with_all = ["codex", "deepseek", "kimi", "openrouter"])]
     pub claude: bool,
@@ -1879,6 +1885,12 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: Option<SymbolsSubcommand>,
     },
+    /// Inspect, restore, or prune token-addressed terminal session bindings in
+    /// `~/.clud/data.redb` (#3286).
+    Resurrect {
+        #[command(subcommand)]
+        subcommand: Option<ResurrectSubcommand>,
+    },
     /// Record and report per-bucket test runtimes for this checkout (#407).
     ///
     /// `clud test run --bucket unit -- <cmd>` wraps a test command, records
@@ -2259,6 +2271,41 @@ pub enum SymbolsSubcommand {
     },
 }
 
+/// Subcommands under `clud resurrect`. See `crates/clud-bin/src/resurrect.rs` (#3286).
+#[derive(Subcommand, Debug, Clone)]
+pub enum ResurrectSubcommand {
+    /// List stored terminal resurrect token bindings, newest first.
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Show the stored resurrect binding for `<TOKEN>`.
+    Show {
+        /// Opaque resurrect token to inspect.
+        #[arg(value_name = "TOKEN")]
+        token: String,
+        /// Emit machine-readable JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Restore the terminal session bound to `<TOKEN>`.
+    Restore {
+        /// Opaque resurrect token to restore.
+        #[arg(value_name = "TOKEN")]
+        token: String,
+    },
+    /// Prune stale terminal resurrect bindings older than `--max-age-days`.
+    Gc {
+        /// Maximum age in days before a binding is pruned (default 30).
+        #[arg(long = "max-age-days", value_name = "DAYS")]
+        max_age_days: Option<u64>,
+        /// Emit machine-readable JSON.
+        #[arg(long = "json")]
+        json: bool,
+    },
+}
+
 /// Subcommands under `clud daemon`. See `crates/clud-bin/src/daemon/`.
 #[derive(Subcommand, Debug, Clone)]
 pub enum DaemonSubcommand {
@@ -2425,6 +2472,7 @@ pub(crate) const TOP_LEVEL_SUBCOMMANDS: &[&str] = &[
     "daemon",
     "inject",
     "symbols",
+    "resurrect",
     "settings",
     "test",
     "auth",
@@ -2872,6 +2920,8 @@ pub(crate) const SPLITTER_VALUE_FLAGS: &[&str] = &[
     "--message",
     "--resume",
     "--resume-mode",
+    "--resurrect-token",
+    "--max-age-days",
     "--model",
     "--allow-model",
     "--provider-only",

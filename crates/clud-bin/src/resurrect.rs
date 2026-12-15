@@ -1,0 +1,940 @@
+//! Token-addressed terminal session persistence for guaranteed restore (#3286).
+//!
+//! Binds an opaque per-terminal token (`--resurrect-token <TOKEN>` /
+//! `CLUD_RESURRECT_TOKEN`) to the exact harness, provider, model, effort, safe
+//! mode, working directory, and backend conversation/session ID in
+//! `~/.clud/data.redb` (`terminal_sessions` table).
+//!
+//! Writes and reads route through the always-on daemon's single-writer registry
+//! worker (`daemon/gc_service.rs`) when available, falling back to an
+//! advisory-locked direct `redb` open (`data.redb.lock`) when `--no-daemon`,
+//! the daemon is unavailable, or `CLUD_DATA_DB` overrides the DB path.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::args::{Args, Command, ResurrectSubcommand};
+use crate::backend::{Backend, HarnessSelection, ModelProvider, ResolvedLaunchTarget};
+use crate::file_lock::FileExt;
+use crate::gc::{
+    default_data_db_path, GcError, Registry, TerminalHint, TerminalSessionBinding, ENV_DATA_DB,
+};
+use crate::session_history::index::canonical_cwd;
+
+/// Environment variable carrying the active terminal's resurrect token into
+/// child agent processes and lifecycle hooks.
+pub const ENV_RESURRECT_TOKEN: &str = "CLUD_RESURRECT_TOKEN";
+
+/// Default retention window for `clud resurrect gc` and periodic daemon expiry.
+pub const DEFAULT_GC_MAX_AGE_DAYS: u64 = 30;
+
+/// Maximum time the direct advisory-locked `redb` fallback waits for either the
+/// sibling lock file or a transient `DatabaseAlreadyOpen` error during a
+/// multi-terminal restore storm (20+ panes serializing redb fsync commits).
+const DIRECT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Tight timeout for direct `redb` fallback during hook observers so a hook
+/// never stalls a running agent turn.
+const HOOK_DIRECT_LOCK_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Result of applying a `--resurrect-token` to launch [`Args`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedResurrect {
+    pub token: String,
+    pub restored_cwd: Option<PathBuf>,
+    pub diagnostic: Option<String>,
+    pub restored_conversation_id: Option<String>,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_data_db_path(override_path: Option<&Path>) -> Result<PathBuf, GcError> {
+    if let Some(path) = override_path {
+        return Ok(path.to_path_buf());
+    }
+    match std::env::var_os(ENV_DATA_DB) {
+        Some(v) => Ok(PathBuf::from(v)),
+        None => default_data_db_path(),
+    }
+}
+
+fn lock_path_for_db(db_path: &Path) -> PathBuf {
+    let name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.redb");
+    db_path.with_file_name(format!("{name}.lock"))
+}
+
+fn acquire_exclusive_bounded(file: &std::fs::File, deadline: Instant) -> io::Result<()> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        if file.try_lock_exclusive()? {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for data.redb advisory lock",
+            ));
+        }
+        std::thread::sleep(pause.min(remaining));
+        pause = (pause * 2).min(Duration::from_millis(10));
+    }
+}
+
+/// Run `op` against `data.redb` under a bounded cross-process advisory file
+/// lock (`data.redb.lock`), retrying transient `DatabaseAlreadyOpen` errors
+/// until [`DIRECT_LOCK_TIMEOUT`] expires.
+pub fn with_locked_registry<T>(
+    db_path_override: Option<&Path>,
+    op: impl FnOnce(&Registry) -> Result<T, GcError>,
+) -> Result<T, GcError> {
+    with_locked_registry_timeout(db_path_override, DIRECT_LOCK_TIMEOUT, op)
+}
+
+fn with_locked_registry_timeout<T>(
+    db_path_override: Option<&Path>,
+    timeout: Duration,
+    op: impl FnOnce(&Registry) -> Result<T, GcError>,
+) -> Result<T, GcError> {
+    let db_path = resolve_data_db_path(db_path_override)?;
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| GcError::Io(format!("create_dir_all({parent:?}): {e}")))?;
+        }
+    }
+    let lock_path = lock_path_for_db(&db_path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| GcError::Io(format!("open lock {lock_path:?}: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    acquire_exclusive_bounded(&lock_file, deadline)
+        .map_err(|e| GcError::Io(format!("lock {lock_path:?}: {e}")))?;
+
+    let mut pause = Duration::from_millis(2);
+    let registry = loop {
+        match Registry::open_at(&db_path) {
+            Ok(reg) => break reg,
+            Err(err) => {
+                let text = err.to_string();
+                let busy = text.contains("already open") || text.contains("DatabaseAlreadyOpen");
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !busy || remaining.is_zero() {
+                    let _ = FileExt::unlock(&lock_file);
+                    return Err(err);
+                }
+                std::thread::sleep(pause.min(remaining));
+                pause = (pause * 2).min(Duration::from_millis(30));
+            }
+        }
+    };
+    let result = op(&registry);
+    drop(registry);
+    let _ = FileExt::unlock(&lock_file);
+    result
+}
+
+fn should_use_daemon(no_daemon: bool) -> bool {
+    !no_daemon && std::env::var_os(ENV_DATA_DB).is_none()
+}
+
+/// True only when a daemon IPC failure means no daemon is listening (so a
+/// direct `redb` open can succeed without spinning against a live daemon that
+/// already holds `data.redb` exclusively).
+fn is_daemon_unreachable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::AddrNotAvailable
+    )
+}
+
+fn state_dir_for(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| crate::daemon::default_state_dir().ok())
+}
+
+/// Upsert one terminal session binding (daemon first, advisory-locked direct
+/// `redb` fallback only when the daemon is unreachable).
+pub fn upsert_binding(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    binding: &TerminalSessionBinding,
+) -> Result<bool, GcError> {
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_upsert_terminal_session(&dir, binding) {
+                Ok(inserted) => return Ok(inserted),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry(None, |reg| reg.upsert_terminal_session(binding))
+}
+
+/// Live hook-time update of `token -> conversation_id`.
+pub fn update_conversation(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    token: &str,
+    conversation_id: &str,
+    cwd: Option<&str>,
+    harness: Option<&str>,
+    title: Option<&str>,
+) -> Result<bool, GcError> {
+    update_conversation_with_timeouts(
+        state_dir,
+        no_daemon,
+        token,
+        conversation_id,
+        cwd,
+        harness,
+        title,
+        crate::daemon::RESURRECT_IPC_TIMEOUT,
+        DIRECT_LOCK_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_conversation_with_timeouts(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    token: &str,
+    conversation_id: &str,
+    cwd: Option<&str>,
+    harness: Option<&str>,
+    title: Option<&str>,
+    ipc_timeout: Duration,
+    lock_timeout: Duration,
+) -> Result<bool, GcError> {
+    let stamp = now_unix();
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_update_terminal_conversation(
+                &dir,
+                token,
+                conversation_id,
+                cwd,
+                harness,
+                title,
+                Some(stamp),
+                ipc_timeout,
+            ) {
+                Ok(inserted) => return Ok(inserted),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry_timeout(None, lock_timeout, |reg| {
+        reg.update_terminal_session_conversation(token, conversation_id, cwd, harness, title, stamp)
+    })
+}
+
+/// Fetch one terminal session binding by `token`.
+pub fn get_binding(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    token: &str,
+) -> Result<Option<TerminalSessionBinding>, GcError> {
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_get_terminal_session(&dir, token) {
+                Ok(binding) => return Ok(binding),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry(None, |reg| reg.get_terminal_session(token))
+}
+
+/// List all stored terminal session bindings, newest first.
+pub fn list_bindings(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+) -> Result<Vec<TerminalSessionBinding>, GcError> {
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_list_terminal_sessions(&dir) {
+                Ok(rows) => return Ok(rows),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry(None, Registry::list_terminal_sessions)
+}
+
+/// Prune stored bindings older than `cutoff_unix`.
+pub fn gc_bindings(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    cutoff_unix: i64,
+) -> Result<usize, GcError> {
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_gc_terminal_sessions(&dir, cutoff_unix) {
+                Ok(removed) => return Ok(removed),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry(None, |reg| reg.gc_terminal_sessions(cutoff_unix))
+}
+
+/// Read terminal metadata hints from the current environment (e.g., Kitty).
+#[must_use]
+pub fn current_terminal_hint() -> Option<TerminalHint> {
+    let kitty_window_id = non_empty_env("KITTY_WINDOW_ID");
+    let kitty_pid = non_empty_env("KITTY_PID").and_then(|v| v.parse::<u32>().ok());
+    let pane_tag = non_empty_env("KITTY_RESURRECT_TAG");
+    if kitty_window_id.is_none() && kitty_pid.is_none() && pane_tag.is_none() {
+        None
+    } else {
+        Some(TerminalHint {
+            kitty_window_id,
+            kitty_pid,
+            pane_tag,
+        })
+    }
+}
+
+/// True when `args` represents an interactive foreground agent launch that
+/// should mint/export a resurrect token when none was passed explicitly.
+fn should_auto_mint_token(args: &Args) -> bool {
+    if args.dry_run || args.prompt.is_some() || args.message.is_some() {
+        return false;
+    }
+    if !matches!(args.command, None | Some(Command::Run)) {
+        return false;
+    }
+    // Avoid clobbering a parent clud session's token from a nested sub-launch
+    // unless the caller explicitly passed `--resurrect-token`.
+    if non_empty_env("IN_CLUD").is_some() {
+        return false;
+    }
+    true
+}
+
+fn harness_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Antigravity => "antigravity",
+        Backend::Claude => "claude",
+        Backend::Codex => "codex",
+        Backend::DeepSeek => "deepseek",
+        Backend::OpenCode => "opencode",
+    }
+}
+
+fn parse_harness(name: &str) -> Option<HarnessSelection> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => Some(HarnessSelection::Antigravity),
+        "claude" => Some(HarnessSelection::Claude),
+        "codex" => Some(HarnessSelection::Codex),
+        "deepseek" | "dsh" => Some(HarnessSelection::DeepSeek),
+        "opencode" => Some(HarnessSelection::OpenCode),
+        _ => None,
+    }
+}
+
+fn parse_provider(name: &str) -> Option<ModelProvider> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some(ModelProvider::Claude),
+        "codex" => Some(ModelProvider::Codex),
+        "deepseek" => Some(ModelProvider::DeepSeek),
+        "kimi" => Some(ModelProvider::Kimi),
+        "openrouter" => Some(ModelProvider::OpenRouter),
+        _ => None,
+    }
+}
+
+fn args_has_explicit_harness_or_provider(args: &Args) -> bool {
+    args.antigravity
+        || args.claude
+        || args.codex
+        || args.deepseek
+        || args.kimi
+        || args.openrouter
+        || args.unified
+        || args.provider.is_some()
+        || args.harness.is_some()
+        || args.mode.is_some()
+}
+
+/// Conservative check for whether a recorded backend conversation still exists
+/// on disk. Returns `true` when the store directory cannot be inspected (so an
+/// unrecognized install layout never drops a valid resume), and `false` only
+/// when the harness's known store root exists and does not contain `conv_id`.
+#[must_use]
+pub fn default_conversation_exists(harness: &str, conv_id: &str, cwd: &Path) -> bool {
+    let Some(home) = crate::home::user_home() else {
+        return true;
+    };
+    conversation_exists_under(&home, harness, conv_id, cwd)
+}
+
+fn explicit_harness_from_args(args: &Args) -> Option<HarnessSelection> {
+    if args.antigravity {
+        return Some(HarnessSelection::Antigravity);
+    }
+    if let Some(h) = args.harness {
+        return Some(h);
+    }
+    if args.claude
+        || args.deepseek
+        || args.kimi
+        || args.openrouter
+        || args.unified
+        || args.mode.is_some()
+    {
+        return Some(HarnessSelection::Claude);
+    }
+    if args.codex {
+        return Some(HarnessSelection::Codex);
+    }
+    None
+}
+
+fn is_safe_conversation_id(conv_id: &str) -> bool {
+    !conv_id.is_empty()
+        && conv_id != "."
+        && conv_id != ".."
+        && !conv_id.contains('/')
+        && !conv_id.contains('\\')
+}
+
+pub(crate) fn conversation_exists_under(
+    home: &Path,
+    harness: &str,
+    conv_id: &str,
+    cwd: &Path,
+) -> bool {
+    if !is_safe_conversation_id(conv_id) {
+        return false;
+    }
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => {
+            let brain = home.join(".gemini").join("antigravity-cli").join("brain");
+            if !brain.is_dir() {
+                return true;
+            }
+            brain.join(conv_id).is_dir()
+        }
+        "claude" => {
+            // Check session-history index first if present, then Claude's project dirs.
+            let claude_dir = crate::session_history::import::claude_config_dir(home);
+            let projects = claude_dir.join("projects");
+            if !projects.is_dir() {
+                return true;
+            }
+            let target_file = format!("{conv_id}.jsonl");
+            let Ok(entries) = std::fs::read_dir(&projects) else {
+                return true;
+            };
+            let _ = cwd;
+            for entry in entries.flatten() {
+                if entry.path().join(&target_file).is_file() {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Apply an existing [`TerminalSessionBinding`] onto `args` for a restore.
+/// Pure and testable via `conversation_exists` injection.
+pub fn apply_binding_to_args(
+    args: &mut Args,
+    binding: &TerminalSessionBinding,
+    conversation_exists: impl Fn(&str, &str, &Path) -> bool,
+) -> AppliedResurrect {
+    let parsed_harness = parse_harness(&binding.harness);
+    let caller_harness = explicit_harness_from_args(args);
+    let harness_matches = caller_harness.is_none() || caller_harness == parsed_harness;
+
+    if !args_has_explicit_harness_or_provider(args) {
+        if let Some(harness) = parsed_harness {
+            args.harness = Some(harness);
+            if harness == HarnessSelection::Antigravity {
+                args.antigravity = true;
+            }
+        }
+        if parsed_harness != Some(HarnessSelection::Antigravity) {
+            if let Some(provider_name) = binding.provider.as_deref() {
+                if let Some(provider) = parse_provider(provider_name) {
+                    args.provider = Some(provider);
+                }
+            }
+        }
+    }
+    if harness_matches {
+        if args.model.is_none() {
+            args.model.clone_from(&binding.model);
+        }
+        if args.effort.is_none() {
+            args.effort.clone_from(&binding.effort);
+        }
+    }
+    if !args.safe && !args.unsafe_mode && binding.safe {
+        args.safe = true;
+    }
+
+    // Restoring via token always supersedes ambiguous `-c` / `--last` flags.
+    args.continue_session = false;
+    args.last = false;
+    args.continue_index = None;
+
+    let cwd_path = Path::new(&binding.cwd);
+    let restored_cwd =
+        (!binding.cwd.is_empty() && cwd_path.is_dir()).then(|| PathBuf::from(&binding.cwd));
+
+    let mut diagnostic = None;
+    let mut restored_conversation_id = None;
+    if harness_matches && args.resume.is_none() {
+        if let Some(cid) = binding
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if conversation_exists(&binding.harness, cid, cwd_path) {
+                args.resume = Some(Some(cid.to_string()));
+                restored_conversation_id = Some(cid.to_string());
+            } else {
+                args.resume = None;
+                diagnostic = Some(format!(
+                    "[clud] warning: saved conversation {cid} for resurrect token {} is no longer available; starting a fresh session under the same token",
+                    binding.token
+                ));
+            }
+        }
+    }
+
+    AppliedResurrect {
+        token: binding.token.clone(),
+        restored_cwd,
+        diagnostic,
+        restored_conversation_id,
+    }
+}
+
+/// Export `CLUD_RESURRECT_TOKEN` into the process environment while `main` is
+/// still single-threaded (before `init_foreground_process` spawns background
+/// threads). Called once at startup so child processes and hooks inherit the
+/// active token without post-thread env mutation.
+pub fn export_early_token_env(args: &mut Args) {
+    let explicit = match &args.command {
+        Some(Command::Resurrect {
+            subcommand: Some(ResurrectSubcommand::Restore { token }),
+        }) => Some(token.as_str()),
+        _ => args.resurrect_token.as_deref(),
+    }
+    .map(str::trim)
+    .filter(|t| !t.is_empty())
+    .map(str::to_string);
+
+    let chosen = explicit.or_else(|| {
+        should_auto_mint_token(args)
+            .then(|| {
+                non_empty_env(ENV_RESURRECT_TOKEN)
+                    .or_else(|| crate::session_history::new_session_uuid().ok())
+            })
+            .flatten()
+    });
+
+    if let Some(token) = chosen {
+        args.resurrect_token = Some(token.clone());
+        // SAFETY: Called from `main::run` before `init_foreground_process`
+        // spawns any background threads (alongside `UNSAFE_MODE_ENV` and
+        // `worktree_consent::ALLOW_ENV`), so mutating process env is sound.
+        unsafe {
+            std::env::set_var(ENV_RESURRECT_TOKEN, &token);
+        }
+    }
+}
+
+/// Prepare `args` for tokened resurrect before `resolve_launch`.
+///
+/// - `clud resurrect restore <TOKEN>` is normalized into a foreground restore
+///   launch (entering the stored `cwd` when it exists).
+/// - `clud --resurrect-token <TOKEN>` looks up `<TOKEN>` in `data.redb` and
+///   applies its stored harness, provider, model, effort, safe mode, and exact
+///   conversation ID.
+pub fn prepare_launch_args(args: &mut Args) {
+    let from_restore_subcommand = if let Some(Command::Resurrect {
+        subcommand: Some(ResurrectSubcommand::Restore { token }),
+    }) = &args.command
+    {
+        let token = token.clone();
+        args.command = None;
+        args.resurrect_token = Some(token);
+        true
+    } else {
+        false
+    };
+
+    let Some(token) = args
+        .resurrect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+
+    match get_binding(args.daemon_state_dir.as_deref(), args.no_daemon, &token) {
+        Ok(Some(binding)) => {
+            let applied = apply_binding_to_args(args, &binding, default_conversation_exists);
+            if let Some(msg) = applied.diagnostic {
+                eprintln!("{msg}");
+            }
+            if from_restore_subcommand {
+                if let Some(dir) = applied.restored_cwd {
+                    if let Err(error) = std::env::set_current_dir(&dir) {
+                        eprintln!(
+                            "[clud] warning: could not enter stored cwd {}: {error}",
+                            dir.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(None) => {
+            if from_restore_subcommand {
+                eprintln!(
+                    "[clud] note: no saved binding found for resurrect token {token}; starting a fresh session bound to it"
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!("[clud] warning: could not read resurrect binding {token}: {error}");
+        }
+    }
+}
+
+/// Active resurrect token for the current launch (`args.resurrect_token` or
+/// `CLUD_RESURRECT_TOKEN` env var).
+#[must_use]
+pub fn active_token(args: &Args) -> Option<String> {
+    args.resurrect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| non_empty_env(ENV_RESURRECT_TOKEN))
+}
+
+/// Record the launch binding in `data.redb` right before spawning the backend
+/// process so a crash or reboot immediately afterwards still knows the exact
+/// harness, provider, model, cwd, and any already-selected conversation ID.
+pub fn record_launch_binding(
+    args: &Args,
+    target: ResolvedLaunchTarget,
+    cwd: &Path,
+    conversation_id: Option<&str>,
+    title: Option<&str>,
+) {
+    if args.dry_run {
+        return;
+    }
+    let Some(token) = active_token(args) else {
+        return;
+    };
+    let stamp = now_unix();
+    let provider = (target.effective_harness != Backend::Antigravity)
+        .then(|| target.model_provider.as_str().to_string());
+    let binding = TerminalSessionBinding {
+        token,
+        harness: harness_name(target.effective_harness).to_string(),
+        provider,
+        model: args.model.clone(),
+        effort: args.effort.clone(),
+        safe: args.safe,
+        cwd: canonical_cwd(cwd),
+        conversation_id: conversation_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                args.resume
+                    .as_ref()
+                    .and_then(|opt| opt.as_deref())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            }),
+        title: title.map(str::to_string),
+        terminal_hint: current_terminal_hint(),
+        created_unix: stamp,
+        updated_unix: stamp,
+        last_pid: Some(std::process::id()),
+    };
+    let _ = upsert_binding(args.daemon_state_dir.as_deref(), args.no_daemon, &binding);
+}
+
+/// Extract `(conversation_id, cwd, harness)` from a raw JSON hook payload
+/// emitted by Antigravity, Claude, or Codex.
+#[must_use]
+pub fn extract_hook_binding(raw_json: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let value: Value = serde_json::from_str(raw_json).ok()?;
+    let object = value.as_object()?;
+    let conversation_id = object
+        .get("conversationId")
+        .or_else(|| object.get("session_id"))
+        .or_else(|| object.get("sessionId"))
+        .or_else(|| object.get("thread_id"))
+        .or_else(|| object.get("threadId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+
+    let cwd = object
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| canonical_cwd(Path::new(c)))
+        .or_else(|| {
+            object
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| canonical_cwd(Path::new(c)))
+        });
+
+    let harness = if crate::antigravity_cli::hooks::is_antigravity_payload(&value)
+        || object.contains_key("conversationId")
+    {
+        Some("antigravity".to_string())
+    } else if object.contains_key("thread_id") || object.contains_key("threadId") {
+        Some("codex".to_string())
+    } else {
+        None
+    };
+
+    Some((conversation_id, cwd, harness))
+}
+
+/// Best-effort hook observer called by `clud-cmd-scan` (`PreInvocation`,
+/// `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`). Never blocks or
+/// fails the hook.
+pub fn observe_hook(_event: &str, raw_json: &str) {
+    let Some(token) = non_empty_env(ENV_RESURRECT_TOKEN) else {
+        return;
+    };
+    let Some((conversation_id, cwd, harness)) = extract_hook_binding(raw_json) else {
+        return;
+    };
+    let state_dir = non_empty_env(crate::daemon::ENV_STATE_DIR).map(PathBuf::from);
+    let _ = update_conversation_with_timeouts(
+        state_dir.as_deref(),
+        false,
+        &token,
+        &conversation_id,
+        cwd.as_deref(),
+        harness.as_deref(),
+        None,
+        crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
+        HOOK_DIRECT_LOCK_TIMEOUT,
+    );
+}
+
+/// Best-effort hook observer called by `clud session-hook` (`SessionStart`,
+/// `PostCompact`, `SessionEnd`) for Claude-harness sessions.
+pub fn observe_session_hook(state_dir: &Path, cwd: &str, session_id: &str, title: Option<&str>) {
+    let Some(token) = non_empty_env(ENV_RESURRECT_TOKEN) else {
+        return;
+    };
+    if session_id.trim().is_empty() {
+        return;
+    }
+    let canonical = canonical_cwd(Path::new(cwd));
+    let _ = update_conversation_with_timeouts(
+        Some(state_dir),
+        false,
+        &token,
+        session_id,
+        Some(&canonical),
+        Some("claude"),
+        title,
+        crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
+        HOOK_DIRECT_LOCK_TIMEOUT,
+    );
+}
+
+fn run_list(state_dir: Option<&Path>, no_daemon: bool, json: bool) -> i32 {
+    let rows = match list_bindings(state_dir, no_daemon) {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!("[clud] resurrect list failed: {error}");
+            return 1;
+        }
+    };
+    if json {
+        match serde_json::to_string_pretty(&rows) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("[clud] json error: {error}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if rows.is_empty() {
+        println!("No terminal resurrect bindings recorded.");
+        return 0;
+    }
+    for row in rows {
+        let conv = row.conversation_id.as_deref().unwrap_or("-");
+        println!("{}\t{}\t{}\t{}", row.token, row.harness, conv, row.cwd);
+    }
+    0
+}
+
+fn run_show(state_dir: Option<&Path>, no_daemon: bool, token: &str, json: bool) -> i32 {
+    let binding = match get_binding(state_dir, no_daemon, token) {
+        Ok(Some(binding)) => binding,
+        Ok(None) => {
+            eprintln!("[clud] resurrect token not found: {token}");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("[clud] resurrect show failed: {error}");
+            return 1;
+        }
+    };
+    if json {
+        match serde_json::to_string_pretty(&binding) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("[clud] json error: {error}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    println!("token:           {}", binding.token);
+    println!("harness:         {}", binding.harness);
+    println!(
+        "provider:        {}",
+        binding.provider.as_deref().unwrap_or("-")
+    );
+    println!(
+        "model:           {}",
+        binding.model.as_deref().unwrap_or("-")
+    );
+    println!(
+        "effort:          {}",
+        binding.effort.as_deref().unwrap_or("-")
+    );
+    println!("safe:            {}", binding.safe);
+    println!("cwd:             {}", binding.cwd);
+    println!(
+        "conversation_id: {}",
+        binding.conversation_id.as_deref().unwrap_or("-")
+    );
+    println!(
+        "title:           {}",
+        binding.title.as_deref().unwrap_or("-")
+    );
+    println!("updated_unix:    {}", binding.updated_unix);
+    0
+}
+
+fn run_gc(state_dir: Option<&Path>, no_daemon: bool, max_age_days: Option<u64>, json: bool) -> i32 {
+    let days = max_age_days.unwrap_or(DEFAULT_GC_MAX_AGE_DAYS);
+    let max_age_secs = i64::try_from(days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(86_400);
+    let cutoff = now_unix().saturating_sub(max_age_secs);
+    let removed = match gc_bindings(state_dir, no_daemon, cutoff) {
+        Ok(n) => n,
+        Err(error) => {
+            eprintln!("[clud] resurrect gc failed: {error}");
+            return 1;
+        }
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "removed": removed,
+                "max_age_days": days,
+                "cutoff_unix": cutoff,
+            })
+        );
+    } else {
+        println!("Pruned {removed} terminal resurrect binding(s) older than {days} day(s).");
+    }
+    0
+}
+
+/// Entry point for self-contained `clud resurrect` subcommands (`list`, `show`,
+/// `gc`, and bare help). `clud resurrect restore <TOKEN>` is handled in
+/// [`prepare_launch_args`] before backend launch resolution.
+pub fn run(args: &Args, subcommand: Option<ResurrectSubcommand>) -> i32 {
+    let state_dir = args.daemon_state_dir.as_deref();
+    let no_daemon = args.no_daemon;
+    match subcommand {
+        None => {
+            println!("Usage: clud resurrect <list|show|restore|gc>");
+            println!();
+            println!("Subcommands:");
+            println!("  list [--json]                   List stored terminal resurrect bindings");
+            println!("  show <TOKEN> [--json]           Inspect one resurrect binding");
+            println!("  restore <TOKEN>                 Restore the session bound to <TOKEN>");
+            println!(
+                "  gc [--max-age-days <N>] [--json] Prune bindings older than N days (default {DEFAULT_GC_MAX_AGE_DAYS})"
+            );
+            0
+        }
+        Some(ResurrectSubcommand::List { json }) => run_list(state_dir, no_daemon, json),
+        Some(ResurrectSubcommand::Show { token, json }) => {
+            run_show(state_dir, no_daemon, &token, json)
+        }
+        Some(ResurrectSubcommand::Gc { max_age_days, json }) => {
+            run_gc(state_dir, no_daemon, max_age_days, json)
+        }
+        Some(ResurrectSubcommand::Restore { .. }) => 0,
+    }
+}
+
+#[cfg(test)]
+#[path = "resurrect_tests.rs"]
+mod tests;

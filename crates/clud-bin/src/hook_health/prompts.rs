@@ -248,6 +248,7 @@ fn backend_prompt_launch_plan(
         computer_use: false,
         last: args.last,
         resume_mode: args.resume_mode,
+        resurrect_token: args.resurrect_token.clone(),
         coauthor: args.coauthor.clone(),
         dry_run: false,
         do_meta: false,

@@ -267,6 +267,7 @@ fn transcript_forces_centralized_daemon() {
         computer_use: false,
         last: false,
         resume_mode: Default::default(),
+        resurrect_token: None,
         coauthor: None,
         dry_run: false,
         do_meta: false,
