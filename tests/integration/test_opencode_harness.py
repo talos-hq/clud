@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -82,14 +83,21 @@ def opencode_env(tmp_path: Path):
     return env
 
 
-def _run(clud: Path, env: dict[str, str], *args: str):
-    return process.run(
-        [str(clud), "--harness", "opencode", *args],
-        env=consent_for(env, args),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+def _run(clud: Path, env: dict[str, str], *args: str, cwd: Path | None = None):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+        if cwd is None:
+            effective_cwd = Path(temp_dir) / "cwd"
+            effective_cwd.mkdir()
+        else:
+            effective_cwd = cwd
+        return process.run(
+            [str(clud), "--harness", "opencode", *args],
+            env=consent_for(env, args),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=effective_cwd,
+        )
 
 
 def test_safe_resume_launch_preserves_user_permissions(clud_binary: Path, opencode_env) -> None:

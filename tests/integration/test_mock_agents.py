@@ -66,6 +66,14 @@ def _run(
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
         launch = Path(temp_dir) / clud.name
         copy_launcher(clud, launch)
+        # Default to an isolated empty subdir so mock-agent launches never walk
+        # the full clud repository on startup (large-file scan / git probes).
+        # Callers that genuinely assert repo-root behavior pass `cwd` explicitly.
+        if cwd is None:
+            effective_cwd = Path(temp_dir) / "cwd"
+            effective_cwd.mkdir()
+        else:
+            effective_cwd = cwd
         # Issue #594: `run_clud` re-raises a timeout with the partial output,
         # so a stalled launch on the Windows lane says how far it got.
         return run_clud(
@@ -75,7 +83,7 @@ def _run(
             # explicitly (subscription-first policy, #2529).
             env=consent_for(env, args),
             input=input_data,
-            cwd=cwd,
+            cwd=effective_cwd,
         )
 
 
@@ -192,7 +200,7 @@ class TestBackendSelection:
         assert report["tool_shell_probe"]["reaped"] is True
 
     def test_codex_preserves_cwd(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
-        result = _run(clud_binary, "--codex", "-p", "hello", env=mock_env)
+        result = _run(clud_binary, "--codex", "-p", "hello", env=mock_env, cwd=Path.cwd())
         assert result.returncode == 0
         report = _parse_agent_report(result)
         assert report["cwd"] == str(Path.cwd())
@@ -216,7 +224,7 @@ class TestBackendSelection:
         assert "hello from codex.cmd" in report["args"]
 
     def test_claude_preserves_cwd(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
-        result = _run(clud_binary, "--claude", "-p", "hello", env=mock_env)
+        result = _run(clud_binary, "--claude", "-p", "hello", env=mock_env, cwd=Path.cwd())
         assert result.returncode == 0
         report = _parse_agent_report(result)
         assert report["cwd"] == str(Path.cwd())
@@ -228,6 +236,15 @@ class TestBackendSelection:
         assert result.returncode == 0
         report = _parse_agent_report(result)
         assert report["cwd"] == str(tmp_path)
+
+    def test_run_defaults_to_isolated_cwd_without_large_file_scan(
+        self, clud_binary: Path, mock_env: dict[str, str]
+    ) -> None:
+        result = _run(clud_binary, "--claude", "-p", "hello", env=mock_env)
+        assert result.returncode == 0, result.stderr
+        report = _parse_agent_report(result)
+        assert report["cwd"] != str(Path.cwd())
+        assert "large source files" not in result.stderr
 
 
 def _responses_sse(reply_index: int, input_tokens: int, cached_tokens: int) -> bytes:
