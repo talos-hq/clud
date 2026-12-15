@@ -932,9 +932,48 @@ mod tests {
         assert!(!extern_repo_purge_decision(true, false, false, GitWorkState::Merged).purge);
     }
 
+    const TEST_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn scaled_test_git_timeout(raw_scale: Option<&str>) -> Duration {
+        let scale = raw_scale
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(1.0);
+        Duration::from_secs_f64((TEST_GIT_TIMEOUT.as_secs_f64() * scale).max(1.0))
+    }
+
     fn git(cwd: &Path, args: &[&str]) -> String {
-        probe_git(cwd, args)
-            .unwrap_or_else(|| panic!("git {} failed in {}", args.join(" "), cwd.display()))
+        let timeout =
+            scaled_test_git_timeout(std::env::var("CLUD_TEST_TIMEOUT_SCALE").ok().as_deref());
+        match probe_cmd_streams("git", cwd, args, timeout) {
+            Some((0, stdout, _)) => stdout,
+            Some((code, stdout, stderr)) => panic!(
+                "git {} exited with status {code} in {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                args.join(" "),
+                cwd.display()
+            ),
+            None => panic!(
+                "git {} failed or timed out after {:.1}s in {}",
+                args.join(" "),
+                timeout.as_secs_f64(),
+                cwd.display()
+            ),
+        }
+    }
+
+    #[test]
+    fn test_git_helper_timeout_exceeds_prod_probe_and_honors_scale() {
+        assert_eq!(scaled_test_git_timeout(None), Duration::from_secs(30));
+        assert!(scaled_test_git_timeout(None) > GIT_PROBE_TIMEOUT);
+        assert_eq!(
+            scaled_test_git_timeout(Some("2.5")),
+            Duration::from_secs(75)
+        );
+        assert_eq!(
+            scaled_test_git_timeout(Some("invalid")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(scaled_test_git_timeout(Some("-1")), Duration::from_secs(30));
     }
 
     fn init_repo(root: &Path) {
