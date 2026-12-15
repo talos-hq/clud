@@ -161,7 +161,7 @@ fn spawn_worker_handler(
     });
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(2))))
         .unwrap();
     (stream, handle)
 }
@@ -231,7 +231,7 @@ fn worker_attach_live_path_accepts_prost_messages() {
         DaemonWireFormat::Prost,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(2));
     loop {
         let snapshot = shared.snapshot();
         if snapshot

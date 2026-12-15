@@ -35,7 +35,9 @@ fn sweep_reaps_group_peers_after_launcher_exits() {
     });
     launcher.start().unwrap();
     let launcher_pid = launcher.pid().unwrap();
-    launcher.wait(Some(Duration::from_secs(10))).unwrap();
+    launcher
+        .wait(Some(crate::test_env::scaled(Duration::from_secs(10))))
+        .unwrap();
 
     let children: Vec<u32> = std::fs::read_to_string(pids_path)
         .unwrap()
@@ -68,7 +70,7 @@ fn sweep_reaps_group_peers_after_launcher_exits() {
         &mut |pid| children.contains(&pid),
     );
     assert_eq!(outcome.reaped_pids.len(), 2, "{:?}", outcome.spared);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(3));
     while identities.iter().any(ProcessIdentity::is_live) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }

@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled
 from tests.metered_consent import consent_for
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -274,12 +275,12 @@ def _shutdown_daemon(state_dir: Path) -> None:
     info = json.loads(info_path.read_text(encoding="utf-8"))
     pid = int(info.get("pid") or 0)
     try:
-        with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=2) as sock:
+        with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=scaled(2)) as sock:
             sock.sendall(b'{"op":"shutdown"}\n')
             sock.recv(4096)
     except OSError:
         return
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + scaled(10)
     while (info_path.exists() or _pid_is_alive(pid)) and time.monotonic() < deadline:
         time.sleep(0.05)
 
@@ -441,7 +442,7 @@ def test_gc_all_prunes_uv_cache_and_registered_trash() -> None:
             )
 
             assert result.returncode == 0, result.stderr
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + scaled(10)
             while time.monotonic() < deadline:
                 trash_empty = not trash_root.exists() or not any(trash_root.iterdir())
                 if not uv_env.exists() and trash_empty:
@@ -1523,7 +1524,7 @@ def test_saved_harness_override_is_announced_once_in_green_on_tty(
             os.close(slave)
 
         output = bytearray()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + scaled(15)
         try:
             while time.monotonic() < deadline:
                 readable, _, _ = select.select([master], [], [], 0.1)
@@ -1573,7 +1574,7 @@ def _run_on_tty(launch: Path, env: dict[str, str], cwd: Path, args: list[str]) -
         os.close(slave)
 
     output = bytearray()
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + scaled(15)
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([master], [], [], 0.1)

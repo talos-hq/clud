@@ -96,7 +96,7 @@ fn run(fx: &Fixture, argv: Vec<String>, stdin: &str) -> (i32, String) {
         }
     }
     let exit = process
-        .wait(Some(Duration::from_secs(60)))
+        .wait(Some(crate::common::scaled(Duration::from_secs(60))))
         .expect("wait for clud");
     for event in process.drain_combined() {
         output.push_str(&String::from_utf8_lossy(&event.line));

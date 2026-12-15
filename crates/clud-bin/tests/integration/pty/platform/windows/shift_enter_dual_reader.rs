@@ -140,7 +140,7 @@ fn native_reader_translates_navigation_and_preserves_shift_enter() {
         for &(virtual_key, expected) in NAVIGATION_CASES {
             inject_key(virtual_key, 0, 0);
             let got = rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(crate::common::scaled(Duration::from_secs(2)))
                 .expect("translated navigation event");
             assert_eq!(got, expected, "virtual-key code {virtual_key:#x}");
         }
@@ -149,14 +149,14 @@ fn native_reader_translates_navigation_and_preserves_shift_enter() {
         // the adapter boundary because ConPTY rewrites a bare LF into CR (#1369).
         inject_key(VK_RETURN, b'\r' as u16, SHIFT_PRESSED);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2))
+            rx.recv_timeout(crate::common::scaled(Duration::from_secs(2)))
                 .expect("Shift+Enter event"),
             b"\x1b\r"
         );
 
         inject_key(VK_RETURN, b'\r' as u16, 0);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2))
+            rx.recv_timeout(crate::common::scaled(Duration::from_secs(2)))
                 .expect("plain Enter event"),
             b"\r"
         );
@@ -174,7 +174,7 @@ fn native_reader_translates_navigation_and_preserves_shift_enter() {
             .collect();
         inject_records(&emoji);
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2))
+            rx.recv_timeout(crate::common::scaled(Duration::from_secs(2)))
                 .expect("emoji event"),
             "\u{1F600}".as_bytes()
         );

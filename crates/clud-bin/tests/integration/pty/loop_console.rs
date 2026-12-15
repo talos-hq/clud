@@ -57,7 +57,7 @@ fn launch(shell: &str, binary: &Path, root: &Path) -> Vec<String> {
 }
 
 fn wait_text(process: &NativePtyProcess, screen: &mut vt100::Parser, text: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(45));
     let mut bytes = Vec::new();
     let mut answered = 0;
     while Instant::now() < deadline {

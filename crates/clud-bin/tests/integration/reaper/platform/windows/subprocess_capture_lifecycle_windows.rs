@@ -57,7 +57,7 @@ fn production_adapter_contains_an_immediate_descendant() {
     // 30s: the fixture's Job-scoped descendant needs to spawn and write its
     // pid file, and a loaded shared runner (#994) routinely pushes that
     // past the old 5s deadline.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     while !pid_file.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -76,7 +76,7 @@ fn production_adapter_contains_an_immediate_descendant() {
     // descendant holds inherited writers, then poll notices that the direct
     // root exited. That terminal observation must close the Job so the next
     // read reaches EOF rather than hanging until ManagedSubprocess is dropped.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(5));
     loop {
         match process.read_stdout(Some(Duration::from_millis(100))) {
             running_process::ReadStatus::Line(_) => {}
@@ -89,9 +89,12 @@ fn production_adapter_contains_an_immediate_descendant() {
             }
         }
     }
-    assert_eq!(process.wait(Some(Duration::from_secs(5))), Ok(0));
+    assert_eq!(
+        process.wait(Some(crate::common::scaled(Duration::from_secs(5)))),
+        Ok(0)
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(5));
     while clud::process_identity::start_time_of(pid) != clud::process_identity::UNKNOWN_START_TIME
         && Instant::now() < deadline
     {

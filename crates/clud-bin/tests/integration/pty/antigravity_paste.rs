@@ -168,7 +168,7 @@ fn antigravity_ctrl_c_restores_kitty_keyboard_and_modify_other_keys_modes() {
         // Wait for mock-agent to emit and flush its ANSI script (written
         // before `--mock-started-file`), then let the pump reader drain those
         // bytes into the tracker before signalling Ctrl+C.
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + crate::common::scaled(Duration::from_secs(15));
         while !started_for_thread.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }

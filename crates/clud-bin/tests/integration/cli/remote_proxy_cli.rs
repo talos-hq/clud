@@ -203,7 +203,7 @@ fn run_stdout(env: &[(String, String)], root: &std::path::Path, args: &[&str]) -
         address_space_limit_bytes: None,
     });
     process.start().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     let mut stdout = String::new();
     let mut stderr = String::new();
     loop {
@@ -226,7 +226,9 @@ fn run_stdout(env: &[(String, String)], root: &std::path::Path, args: &[&str]) -
             ReadStatus::Timeout => {}
         }
     }
-    let exit_code = process.wait(Some(Duration::from_secs(5))).unwrap();
+    let exit_code = process
+        .wait(Some(crate::common::scaled(Duration::from_secs(5))))
+        .unwrap();
     assert_eq!(
         exit_code, 0,
         "clud exited {exit_code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -295,7 +297,7 @@ fn session_server(listener: TcpListener) -> std::thread::JoinHandle<()> {
         for (index, response) in responses.iter().enumerate() {
             let (mut socket, _) = listener.accept().unwrap();
             socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(crate::common::scaled(Duration::from_secs(5))))
                 .unwrap();
             let mut reader = BufReader::new(socket.try_clone().unwrap());
             let mut length = 0;
@@ -349,7 +351,7 @@ fn connect_output(env: &[(String, String)], root: &std::path::Path, origin: &str
         address_space_limit_bytes: None,
     });
     process.start().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     let mut output = String::new();
     loop {
         match process.read_combined(Some(Duration::from_millis(100))) {
@@ -373,7 +375,7 @@ fn proxy_server(listener: TcpListener) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::common::scaled(Duration::from_secs(5))))
             .unwrap();
         let mut reader = BufReader::new(&mut socket);
         let mut headers = String::new();
@@ -432,7 +434,7 @@ fn run(env: &[(String, String)], root: &std::path::Path, report: &std::path::Pat
         address_space_limit_bytes: None,
     });
     process.start().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(60));
     let mut output = String::new();
     loop {
         match process.read_combined(Some(Duration::from_millis(100))) {
@@ -447,7 +449,9 @@ fn run(env: &[(String, String)], root: &std::path::Path, report: &std::path::Pat
         }
     }
     assert_eq!(
-        process.wait(Some(Duration::from_secs(5))).unwrap(),
+        process
+            .wait(Some(crate::common::scaled(Duration::from_secs(5))))
+            .unwrap(),
         0,
         "{output}"
     );
