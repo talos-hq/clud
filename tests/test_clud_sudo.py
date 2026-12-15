@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._timeouts import scaled
 from tests.test_hello import _run
 
 PASSWORD = "pw-SENTINEL-4711"
@@ -556,7 +557,7 @@ def test_a_grant_ends_when_its_clud_session_exits(tmp_path: Path) -> None:
         assert first.returncode == 0, first.stderr
         session.kill()
         session.wait()
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + scaled(15)
         while time.monotonic() < deadline:
             status, _calls, _prompts = _sudo(
                 tmp_path, "password", [], "--status", extra_env=cache_env

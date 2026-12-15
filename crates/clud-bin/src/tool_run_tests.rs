@@ -244,7 +244,7 @@ fn buffered_progress_after_delayed_observation_is_uncertain_in_both_runners() {
 fn buffered_progress_fixture_child() {
     let release = std::env::var_os("CLUD_TEST_PROGRESS_RELEASE").expect("release path");
     println!("buffered progress fixture");
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(60));
     while !std::path::Path::new(&release).exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -291,7 +291,7 @@ fn captured_subprocess_output_is_forwardable_before_exit() {
     });
     process.start().unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(3));
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut emitted = 0;

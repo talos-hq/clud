@@ -126,7 +126,7 @@ fn running_submit_is_busy_while_duplicate_replays_after_controller_restart() {
                 ));
             });
             received
-                .recv_timeout(std::time::Duration::from_secs(1))
+                .recv_timeout(crate::common::scaled(std::time::Duration::from_secs(1)))
                 .expect("known active handle must return busy without a process probe")
                 .unwrap()
         },

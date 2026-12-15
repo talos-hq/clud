@@ -460,7 +460,7 @@ fn acquire_lock_serializes_callers() {
     // Wait until the holder confirms it owns the lock before we try
     // to acquire from this thread. Otherwise we might *win* the race
     // and the test asserts nothing.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(5));
     while holder_started.load(Ordering::SeqCst) == 0 {
         if std::time::Instant::now() > deadline {
             panic!("holder never acquired the lock");

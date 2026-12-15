@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._timeouts import scaled
+
 TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/notify/bus.py"
 
 
@@ -98,7 +100,7 @@ def test_refuses_missing_or_wrong_token(broker, capsys):
     assert info["host"] == "127.0.0.1"
     assert len(info["token"]) == 64
     for extra, why in (({}, "missing token"), ({"token": "nope"}, "wrong token")):
-        with socket.create_connection((info["host"], info["port"]), timeout=2) as sock:
+        with socket.create_connection((info["host"], info["port"]), timeout=scaled(2)) as sock:
             bus._send(sock, {"op": "sub", "after": 0, **extra})
             reply = sock.makefile("rb").readline()
         assert why in reply.decode()

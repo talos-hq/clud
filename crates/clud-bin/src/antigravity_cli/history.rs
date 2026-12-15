@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 #[serde(rename_all = "camelCase")]
 struct Session {
     session_id: String,
+    cwd: Option<String>,
     title: Option<String>,
     updated_at: Option<String>,
 }
@@ -34,7 +35,7 @@ pub(super) struct LatestSession {
 
 pub(super) fn list(executable: &str, cwd: &Path) -> Result<Vec<(String, String)>, String> {
     let sessions = fetch_sessions(executable, cwd, Duration::from_secs(15))?;
-    Ok(format_sessions(sessions))
+    Ok(format_sessions_for_cwd(sessions, cwd))
 }
 
 pub(super) fn latest_for_cwd(
@@ -42,14 +43,50 @@ pub(super) fn latest_for_cwd(
     cwd: &Path,
 ) -> Result<Option<LatestSession>, String> {
     let sessions = fetch_sessions(executable, cwd, Duration::from_secs(3))?;
-    Ok(newest_unique_sessions(sessions)
+    Ok(latest_session_for_cwd(sessions, cwd))
+}
+
+fn latest_session_for_cwd(sessions: Vec<Session>, cwd: &Path) -> Option<LatestSession> {
+    newest_unique_sessions(filter_sessions_for_cwd(sessions, cwd))
         .into_iter()
         .next()
         .map(|session| LatestSession {
             session_id: session.session_id,
             title: session.title,
             updated_at: session.updated_at,
-        }))
+        })
+}
+
+/// Filter ACP `session/list` rows to the requested canonical working directory (#3286).
+///
+/// Antigravity's ACP `session/list` returns sessions across all workspaces (with
+/// matching-cwd entries first, followed by other workspaces). Sorting globally
+/// without filtering collapses `clud -c 0` in every directory onto whichever
+/// conversation on the machine was updated most recently.
+fn filter_sessions_for_cwd(sessions: Vec<Session>, cwd: &Path) -> Vec<Session> {
+    let target = crate::session_history::index::canonical_cwd(cwd);
+    let any_has_cwd = sessions
+        .iter()
+        .any(|session| session.cwd.as_deref().is_some_and(|c| !c.trim().is_empty()));
+    if !any_has_cwd {
+        return sessions;
+    }
+    sessions
+        .into_iter()
+        .filter(|session| {
+            session
+                .cwd
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .is_some_and(|session_cwd| {
+                    crate::session_history::index::canonical_cwd(Path::new(session_cwd)) == target
+                })
+        })
+        .collect()
+}
+
+fn format_sessions_for_cwd(sessions: Vec<Session>, cwd: &Path) -> Vec<(String, String)> {
+    format_sessions(filter_sessions_for_cwd(sessions, cwd))
 }
 
 fn fetch_sessions(executable: &str, cwd: &Path, timeout: Duration) -> Result<Vec<Session>, String> {
@@ -211,5 +248,68 @@ mod tests {
         );
         assert!(rows[0].1.ends_with("Later"));
         assert_eq!(rows[2].1, "Untitled conversation");
+    }
+
+    #[test]
+    fn issue_3286_filters_sessions_to_requested_cwd_before_recency_sort() {
+        let dir_a = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dir_b = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let other_newer = "83682f9a-bdf1-4ca6-9543-67a56b4aaf02";
+        let target_older = "a5735e73-a71d-484d-8c40-b47aa33af62d";
+        let page: Page = serde_json::from_value(json!({
+            "sessions": [
+                {
+                    "sessionId": target_older,
+                    "cwd": dir_a.path().to_string_lossy(),
+                    "updatedAt": "2026-12-15T08:09:05Z",
+                    "title": "Target repo session"
+                },
+                {
+                    "sessionId": other_newer,
+                    "cwd": dir_b.path().to_string_lossy(),
+                    "updatedAt": "2026-12-15T09:09:37Z",
+                    "title": "Newer unrelated repo session"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let rows = format_sessions_for_cwd(page.sessions, dir_a.path());
+        assert_eq!(
+            rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            [target_older],
+            "newer session from another cwd must never win for target cwd"
+        );
+    }
+
+    #[test]
+    fn issue_3286_returns_empty_when_no_session_matches_cwd() {
+        let dir_a = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dir_b = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let page: Page = serde_json::from_value(json!({
+            "sessions": [
+                {
+                    "sessionId": "83682f9a-bdf1-4ca6-9543-67a56b4aaf02",
+                    "cwd": dir_b.path().to_string_lossy(),
+                    "updatedAt": "2026-12-15T09:09:37Z",
+                    "title": "Other workspace"
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert!(format_sessions_for_cwd(page.sessions, dir_a.path()).is_empty());
+        let page_again: Page = serde_json::from_value(json!({
+            "sessions": [
+                {
+                    "sessionId": "83682f9a-bdf1-4ca6-9543-67a56b4aaf02",
+                    "cwd": dir_b.path().to_string_lossy(),
+                    "updatedAt": "2026-12-15T09:09:37Z",
+                    "title": "Other workspace"
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(latest_session_for_cwd(page_again.sessions, dir_a.path()).is_none());
     }
 }

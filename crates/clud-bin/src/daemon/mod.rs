@@ -74,11 +74,15 @@ pub use checkout_claims::{
 pub(crate) use client::live_daemon_version;
 pub use client::try_register_gc_watch;
 pub use client::{
-    acquire_foreground_client_lease, daemon_client_metrics, ensure_daemon, gc_client_insert,
-    gc_client_insert_created, gc_client_list, gc_client_list_repo_visits, gc_client_purge,
-    gc_client_query_created, gc_client_reconcile, gc_client_record_repo_visit,
-    is_incompatible_daemon_error, print_incompatible_daemon_error, try_handoff_kill_to_daemon,
-    try_request_orphan_reap, ForegroundClientLease, GcPurgeOutcome, LEDGER_QUERY_TIMEOUT,
+    acquire_foreground_client_lease, daemon_client_metrics, ensure_daemon,
+    gc_client_gc_terminal_sessions, gc_client_get_terminal_session, gc_client_insert,
+    gc_client_insert_created, gc_client_list, gc_client_list_repo_visits,
+    gc_client_list_terminal_sessions, gc_client_purge, gc_client_query_created,
+    gc_client_reconcile, gc_client_record_repo_visit, gc_client_update_terminal_conversation,
+    gc_client_upsert_terminal_session, is_incompatible_daemon_error,
+    print_incompatible_daemon_error, try_handoff_kill_to_daemon, try_request_orphan_reap,
+    ForegroundClientLease, GcPurgeOutcome, LEDGER_QUERY_TIMEOUT, RESURRECT_HOOK_IPC_TIMEOUT,
+    RESURRECT_IPC_TIMEOUT,
 };
 pub(crate) use client_compat::compare_versions as compare_daemon_versions;
 pub use entry::{

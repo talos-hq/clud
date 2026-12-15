@@ -75,7 +75,8 @@ fn serve(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
     let config = server_config();
     std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        tcp.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(30))))
+            .unwrap();
         let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
         tls.write_all(&[b'S'; FROM_SERVER]).unwrap();
         tls.flush().unwrap();
@@ -87,7 +88,7 @@ fn serve(listener: TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
 
 /// Retry `step` while it would block, for at most a few seconds.
 fn until_ready<T>(mut step: impl FnMut() -> io::Result<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     loop {
         match step() {
             Ok(value) => return value,
@@ -106,7 +107,8 @@ fn a_full_uplink_queues_large_writes_and_still_delivers_what_arrived() {
     let address = listener.local_addr().unwrap();
     let server = serve(listener);
     let tcp = TcpStream::connect(address).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    tcp.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(30))))
+        .unwrap();
     let full = Arc::new(AtomicBool::new(false));
     let gate = Gate {
         tcp: tcp.try_clone().unwrap(),
@@ -157,7 +159,8 @@ fn a_tls_session_reconnects_using_its_previous_peer_after_dns_fails() {
         let config = server_config();
         for _ in 0..2 {
             let (tcp, _) = listener.accept().unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+                .unwrap();
             let tls = StreamOwned::new(ServerConnection::new(Arc::clone(&config)).unwrap(), tcp);
             let mut socket = tungstenite::accept(tls).unwrap();
             socket
@@ -225,11 +228,12 @@ fn assert_stalled_candidate_falls_back(stalled: TcpListener, healthy: TcpListene
     let (release, wait) = std::sync::mpsc::channel();
     let blackhole = std::thread::spawn(move || {
         let (_tcp, _) = stalled.accept().unwrap();
-        let _ = wait.recv_timeout(Duration::from_secs(20));
+        let _ = wait.recv_timeout(crate::test_env::scaled(Duration::from_secs(20)));
     });
     let server = std::thread::spawn(move || {
         let (tcp, _) = healthy.accept().unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+            .unwrap();
         let tls = StreamOwned::new(ServerConnection::new(server_config()).unwrap(), tcp);
         let mut socket = tungstenite::accept(tls).unwrap();
         socket
@@ -264,7 +268,8 @@ fn http_can_dial_a_remembered_address_without_changing_the_tls_hostname() {
     let origin = url::Url::parse(&format!("https://localhost:{}/", address.port())).unwrap();
     let server = std::thread::spawn(move || {
         let (tcp, _) = listener.accept().unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+            .unwrap();
         let mut tls = StreamOwned::new(ServerConnection::new(server_config()).unwrap(), tcp);
         let mut request = BufReader::new(&mut tls);
         let mut line = String::new();

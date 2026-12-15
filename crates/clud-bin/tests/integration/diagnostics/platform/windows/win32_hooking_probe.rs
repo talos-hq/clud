@@ -364,7 +364,7 @@ mod win32 {
         let mut exit_codes = HashMap::<u32, u32>::new();
         let mut process_handles = HashMap::<u32, OwnedHandle>::new();
         let mut active_zero = false;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(10));
 
         while Instant::now() < deadline {
             if let Some(event) = job.next_event(Duration::from_millis(250)) {

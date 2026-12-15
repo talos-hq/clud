@@ -198,13 +198,15 @@ fn a_fullscreen_repaint_across_a_resize_reaches_the_terminal_cell_exact() {
         let capture = capture.clone();
         let interrupted = Arc::clone(&interrupted);
         std::thread::spawn(move || {
-            let painted = capture.wait_for(FRAME1_END, Duration::from_secs(20));
+            let painted =
+                capture.wait_for(FRAME1_END, crate::common::scaled(Duration::from_secs(20)));
             // Bytes before this point were laid out at the old size.
             let split = capture.snapshot().len();
             resize_tx.send((RESIZED_ROWS, RESIZED_COLS)).unwrap();
             std::thread::sleep(Duration::from_millis(500));
             std::fs::write(&release, b"go").unwrap();
-            let repainted = capture.wait_for(FRAME2_END, Duration::from_secs(20));
+            let repainted =
+                capture.wait_for(FRAME2_END, crate::common::scaled(Duration::from_secs(20)));
             std::thread::sleep(Duration::from_millis(500));
             let bytes = capture.snapshot();
             interrupted.store(true, Ordering::SeqCst);

@@ -22,6 +22,7 @@ from installer.catalog import (
     verify_direct_executable,
     version_key,
 )
+from tests._timeouts import scaled
 from tests.installer_windows_shells import assert_windows_shell_activation
 from tests.process import run as run_process
 from tests.test_installer_native_entry import installer_target  # noqa: F401
@@ -209,7 +210,7 @@ def expect_installer_prompt(
     process: PseudoTerminalProcess, pattern: str | re.Pattern[str], timeout: float = 30,
 ) -> None:
     try:
-        process.expect(pattern, timeout=timeout)
+        process.expect(pattern, timeout=scaled(timeout))
     except (EOFError, TimeoutError) as error:
         raise installer_prompt_failure(process, f"Missing installer prompt {pattern!r}") from error
 
@@ -298,7 +299,7 @@ def assert_public_latest_install(
         expect_install_confirmation(process, version, timeout=30)
         process.write("\x1b[A\r")
         try:
-            process.expect("Setup for:", timeout=120)
+            process.expect("Setup for:", timeout=scaled(120))
         except EOFError:
             # Releases before #2219's installer chaining exit after activation.
             pass

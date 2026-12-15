@@ -64,7 +64,7 @@ pub(crate) fn assert_success(output: &Output, what: &str) {
 
 pub(crate) fn read_daemon_pid(state_dir: &Path) -> u32 {
     let path = state_dir.join("daemon.json");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     loop {
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {

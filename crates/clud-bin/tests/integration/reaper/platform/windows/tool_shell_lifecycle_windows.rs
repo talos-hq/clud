@@ -32,7 +32,7 @@ fn quote_powershell(path: &Path) -> String {
 fn wait_for_pid_file(path: &Path) -> u32 {
     // 30s: spawning a cmd.exe chain is slow at the best of times, and a
     // loaded shared runner (#994) routinely pushes it past the old 10s.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(30));
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(pid) = text.trim().parse() {
@@ -71,7 +71,7 @@ fn pid_is_alive(pid: u32) -> bool {
 }
 
 fn wait_for_exit(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(10));
     while pid_is_alive(pid) {
         assert!(
             Instant::now() < deadline,

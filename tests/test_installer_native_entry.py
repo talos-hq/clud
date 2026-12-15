@@ -17,6 +17,7 @@ import pytest
 from running_process import PseudoTerminalProcess
 from running_process.compat import TimeoutExpired
 
+from tests._timeouts import scaled
 from tests.process import run as run_process
 
 if sys.platform != "win32":
@@ -660,7 +661,7 @@ def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
     output = bytearray()
     sent = False
     status = None
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + scaled(15)
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([master], [], [], 0.05)
@@ -702,7 +703,7 @@ def test_explicit_menu_escape_through_conpty(tmp_path: Path) -> None:
     )
     output = ""
     sent = False
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + scaled(15)
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([process.fileobj], [], [], 0.05)
@@ -735,12 +736,12 @@ def test_first_run_offer_defaults_to_not_now_and_cancels_without_writes(
     process = PseudoTerminalProcess([str(clud_binary())], env=env, capture=True)
     try:
         # The pointer is ">" or "\u276f" depending on the console's glyphs.
-        process.expect(re.compile("[>\u276f] Not now"), timeout=30)
+        process.expect(re.compile("[>\u276f] Not now"), timeout=scaled(30))
         assert "Choose another version" in process.output_text
         process.write(cancel)
         # running-process reports a child's interrupt exit as an exception.
         with pytest.raises(KeyboardInterrupt):
-            process.wait(timeout=30)
+            process.wait(timeout=scaled(30))
         assert process.poll() == 130, process.output_text
         assert not home.exists(), process.output_text
         assert browser_user_path_snapshot() == before
@@ -768,9 +769,9 @@ def test_browser_menu_uses_canonical_url_without_installing(
     )
     page = "https://talos-hq.github.io/clud/install/index.html"
     try:
-        process.expect("Install clud", timeout=30)
+        process.expect("Install clud", timeout=scaled(30))
         process.write("\x1b[B\x1b[B\r")
-        assert process.wait(timeout=30) == int(opener_fails), process.output_text
+        assert process.wait(timeout=scaled(30)) == int(opener_fails), process.output_text
         assert page in process.output_text
         if opener_fails:
             assert "could not open browser" in process.output_text

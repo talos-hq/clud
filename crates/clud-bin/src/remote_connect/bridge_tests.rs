@@ -22,7 +22,7 @@ fn call(bridge: &Bridge, path: &str, bearer: &str, body: &str) -> std::thread::J
 
 /// Collect the frames of one request until its end frame.
 fn upload(bridge: &Bridge) -> (u32, Value, Vec<u8>) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     let (mut id, mut head, mut body) = (0, Value::Null, Vec::new());
     while Instant::now() < deadline {
         let Some(frame) = bridge.next_frame() else {
@@ -179,7 +179,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
         .collect();
     // Wait until every worker is registered in epoch 0 and frames are queued,
     // so reset() deterministically hits all 5 in-flight uploads without flaking.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(5));
     let mut saw_frame = false;
     while Instant::now() < deadline {
         if !saw_frame && bridge.next_frame().is_some() {
@@ -223,7 +223,7 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
     let client = std::thread::spawn(move || {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
             .unwrap();
         let headers = format!(
             "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
@@ -258,7 +258,7 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
     // Unauthorized Expect: 100-continue must get 401 immediately, never 100 Continue.
     let mut unauth = TcpStream::connect(addr).unwrap();
     unauth
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
         .unwrap();
     unauth
         .write_all(
@@ -271,7 +271,8 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
 
     // Malformed chunked framing must return 400.
     let mut bad = TcpStream::connect(addr).unwrap();
-    bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    bad.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+        .unwrap();
     bad.write_all(
         format!(
             "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n"
@@ -285,7 +286,8 @@ fn chunked_request_body_and_expect_100_continue_round_trip_through_bridge() {
 
     // Oversized chunked body (> MAX_BODY) must return 413 without queueing frames.
     let mut huge = TcpStream::connect(addr).unwrap();
-    huge.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    huge.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+        .unwrap();
     let too_big = format!(
         "POST /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
         MAX_BODY + 1
@@ -303,7 +305,8 @@ fn chunked_edge_cases_reject_unsupported_duplicate_and_malformed_requests() {
     let addr = bridge.addr;
     let send_raw = |raw: &str| -> String {
         let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+            .unwrap();
         s.write_all(raw.as_bytes()).unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp);

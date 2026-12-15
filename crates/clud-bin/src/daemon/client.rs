@@ -1232,6 +1232,116 @@ pub fn gc_client_query_created(
     }
 }
 
+/// Bounded timeout for daemon-routed terminal resurrect DB ops (#3286).
+pub const RESURRECT_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Tight timeout for hook-path terminal conversation upserts (#3286).
+pub const RESURRECT_HOOK_IPC_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn send_resurrect_gc_with_timeout(
+    state_dir: &Path,
+    payload: GcOp,
+    timeout: Duration,
+) -> io::Result<GcReply> {
+    let request = DaemonRequest::Gc { payload };
+    match send_daemon_request_over_tcp(state_dir, &request, Some(timeout))? {
+        DaemonResponse::Gc { reply } => Ok(reply),
+        DaemonResponse::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!(
+            "unexpected daemon response: {other:?}"
+        ))),
+    }
+}
+
+fn send_resurrect_gc(state_dir: &Path, payload: GcOp) -> io::Result<GcReply> {
+    send_resurrect_gc_with_timeout(state_dir, payload, RESURRECT_IPC_TIMEOUT)
+}
+
+/// #3286: upsert one terminal resurrect binding via the running daemon.
+pub fn gc_client_upsert_terminal_session(
+    state_dir: &Path,
+    binding: &crate::gc::TerminalSessionBinding,
+) -> io::Result<bool> {
+    match send_resurrect_gc(
+        state_dir,
+        GcOp::UpsertTerminalSession {
+            binding: Box::new(binding.clone()),
+        },
+    )? {
+        GcReply::TerminalSessionUpsertOk { inserted } => Ok(inserted),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
+/// #3286: update the backend conversation ID for a terminal resurrect token via
+/// the running daemon (never spawns a daemon; intended for hook fast paths).
+#[allow(clippy::too_many_arguments)]
+pub fn gc_client_update_terminal_conversation(
+    state_dir: &Path,
+    token: &str,
+    conversation_id: &str,
+    cwd: Option<&str>,
+    harness: Option<&str>,
+    title: Option<&str>,
+    now_unix: Option<i64>,
+    timeout: Duration,
+) -> io::Result<bool> {
+    match send_resurrect_gc_with_timeout(
+        state_dir,
+        GcOp::UpdateTerminalConversation {
+            token: token.to_string(),
+            conversation_id: conversation_id.to_string(),
+            cwd: cwd.map(str::to_string),
+            harness: harness.map(str::to_string),
+            title: title.map(str::to_string),
+            now_unix,
+        },
+        timeout,
+    )? {
+        GcReply::TerminalSessionUpsertOk { inserted } => Ok(inserted),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
+/// #3286: fetch a single terminal resurrect binding by token via the daemon.
+pub fn gc_client_get_terminal_session(
+    state_dir: &Path,
+    token: &str,
+) -> io::Result<Option<crate::gc::TerminalSessionBinding>> {
+    match send_resurrect_gc(
+        state_dir,
+        GcOp::GetTerminalSession {
+            token: token.to_string(),
+        },
+    )? {
+        GcReply::TerminalSessionOk { binding } => Ok(binding.map(|b| *b)),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
+/// #3286: list all terminal resurrect bindings via the daemon.
+pub fn gc_client_list_terminal_sessions(
+    state_dir: &Path,
+) -> io::Result<Vec<crate::gc::TerminalSessionBinding>> {
+    match send_resurrect_gc(state_dir, GcOp::ListTerminalSessions)? {
+        GcReply::TerminalSessionsOk { rows } => Ok(rows),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
+/// #3286: prune terminal resurrect bindings older than `cutoff_unix` via the daemon.
+pub fn gc_client_gc_terminal_sessions(state_dir: &Path, cutoff_unix: i64) -> io::Result<usize> {
+    match send_resurrect_gc(state_dir, GcOp::GcTerminalSessions { cutoff_unix })? {
+        GcReply::TerminalSessionsGcOk { removed } => Ok(removed),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
 #[cfg(test)]
 #[cfg(test)]
 #[path = "client_tests.rs"]

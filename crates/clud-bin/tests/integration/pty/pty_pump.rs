@@ -820,7 +820,7 @@ impl Write for StalledSink {
         if let Some((entered, release)) = self.stall.take() {
             let _ = entered.send(());
             release
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(crate::common::scaled(Duration::from_secs(60)))
                 .map_err(std::io::Error::other)?;
         }
         Ok(())
@@ -852,7 +852,7 @@ impl clud::session::InteractiveHooks for ObserveForwardedInput<'_> {
 #[test]
 fn stdin_forwarding_stays_fast_while_output_sink_stalls() {
     require_pty_or_skip!("stdin_forwarding_stays_fast_while_output_sink_stalls");
-    const WAIT: Duration = Duration::from_secs(20);
+    let wait = crate::common::scaled(Duration::from_secs(20));
 
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
     let ansi_path = tmp.path().join("burst.txt");
@@ -903,10 +903,10 @@ fn stdin_forwarding_stays_fast_while_output_sink_stalls() {
             )
         });
 
-        let stalled = entered_rx.recv_timeout(WAIT).is_ok();
+        let stalled = entered_rx.recv_timeout(wait).is_ok();
         let forwarded = if stalled {
             before.store(process.pty_input_bytes_total(), Ordering::Release);
-            stdin_tx.send(b"x".to_vec()).is_ok() && forwarded_rx.recv_timeout(WAIT).is_ok()
+            stdin_tx.send(b"x".to_vec()).is_ok() && forwarded_rx.recv_timeout(wait).is_ok()
         } else {
             false
         };

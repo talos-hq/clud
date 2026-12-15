@@ -516,7 +516,7 @@ fn wait_for_api_state(
     id: &str,
     state: super::super::api_sessions::ApiSessionState,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     while std::time::Instant::now() < deadline {
         if store
             .get(id)
@@ -535,7 +535,7 @@ fn wait_for_api_generation_to_finish(
     id: &str,
     generation: u64,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     while std::time::Instant::now() < deadline {
         if let Ok(record) = store.get(id) {
             if record.generation >= generation
@@ -554,7 +554,7 @@ fn wait_for_idempotency_key(
     id: &str,
     key: &str,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     while std::time::Instant::now() < deadline {
         if store
             .get(id)
@@ -569,7 +569,7 @@ fn wait_for_idempotency_key(
 }
 
 fn wait_for_provider_session_id(store: &super::super::api_sessions::ApiSessionStore, id: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     while std::time::Instant::now() < deadline {
         if store
             .get(id)
@@ -585,7 +585,7 @@ fn wait_for_provider_session_id(store: &super::super::api_sessions::ApiSessionSt
 }
 
 fn wait_for_no_activity(activity: &super::super::activity::DaemonActivity) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     while std::time::Instant::now() < deadline {
         if activity.snapshot(std::time::Instant::now()).active_jobs == 0 {
             return;
@@ -1035,7 +1035,7 @@ fn dashboard_state_does_not_wait_for_a_silent_daemon_snapshot_peer() {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _stream = stream;
-                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                let _ = release_rx.recv_timeout(crate::test_env::scaled(Duration::from_secs(3)));
                 break;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1389,7 +1389,9 @@ fn end_to_end_state_endpoint_returns_all_three_kinds() {
             reply_tx: rx_t,
         }))
         .unwrap();
-    let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = rx
+        .recv_timeout(crate::test_env::scaled(Duration::from_secs(2)))
+        .unwrap();
 
     let (rx_t, rx) = mpsc::sync_channel::<GcReply>(1);
     gc_tx
@@ -1402,7 +1404,9 @@ fn end_to_end_state_endpoint_returns_all_three_kinds() {
             reply_tx: rx_t,
         }))
         .unwrap();
-    let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _ = rx
+        .recv_timeout(crate::test_env::scaled(Duration::from_secs(2)))
+        .unwrap();
 
     // Spawn the actual HTTP server.
     let port = spawn_dashboard(
@@ -1485,7 +1489,9 @@ fn end_to_end_purge_kind_round_trip_mutates_registry() {
                 reply_tx: rx_t,
             }))
             .unwrap();
-        let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = rx
+            .recv_timeout(crate::test_env::scaled(Duration::from_secs(2)))
+            .unwrap();
     }
 
     let port = spawn_dashboard(
@@ -1519,7 +1525,7 @@ fn end_to_end_purge_kind_round_trip_mutates_registry() {
 
     // Async deletes land slightly after the HTTP response — poll
     // until the registry shrinks rather than racing against it.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(5));
     loop {
         let state_body = fetch_state_json(port, "test-capability").expect("re-fetch state");
         let state: DashboardState = serde_json::from_str(&state_body).expect("parse state");
@@ -1572,7 +1578,9 @@ fn end_to_end_per_row_delete_only_targets_requested_id() {
                 reply_tx: rx_t,
             }))
             .unwrap();
-        let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = rx
+            .recv_timeout(crate::test_env::scaled(Duration::from_secs(2)))
+            .unwrap();
     }
 
     let port = spawn_dashboard(
@@ -1630,7 +1638,7 @@ fn end_to_end_per_row_delete_only_targets_requested_id() {
 /// body. Avoids pulling in a real HTTP client dep just for tests.
 fn fetch_path(port: u16, method: &str, path: &str, body: Option<String>) -> io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut req = format!(
         "{method} {path} HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: clud_dashboard_token=test-capability\r\nConnection: close\r\n",
@@ -1656,7 +1664,7 @@ fn fetch_path(port: u16, method: &str, path: &str, body: Option<String>) -> io::
 
 fn fetch_api_path(port: u16, path: &str, authorization: Option<&str>) -> io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut request =
         format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
@@ -1706,7 +1714,7 @@ fn fetch_api_request_with_headers(
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     // Replacement and interruption may intentionally wait through the
     // lifecycle's five-second graceful-stop window before forcing the tree.
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(10))))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut request =
         format!("{method} {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n");
@@ -2037,7 +2045,7 @@ fn run_bounded_abandons_work_past_its_deadline() {
     let pending = run_bounded(Duration::ZERO, move || {
         // The caller holds the sender until the already-expired wait returns.
         // A finite receive bounds this test even if that wait regresses.
-        let _ = gate.recv_timeout(Duration::from_secs(30));
+        let _ = gate.recv_timeout(crate::test_env::scaled(Duration::from_secs(30)));
         1
     });
     drop(release);

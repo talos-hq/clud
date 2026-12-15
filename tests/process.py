@@ -24,6 +24,8 @@ from running_process import (
     TimeoutExpired,
 )
 
+from tests._timeouts import scaled
+
 # Win32 constants accepted by running-process's ``creationflags`` argument.
 CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NO_WINDOW = 0x08000000
@@ -160,7 +162,7 @@ class RunningChild:
     def wait(self, timeout: float | None = None) -> int:
         try:
             try:
-                result = self._process.wait(timeout=timeout)
+                result = self._process.wait(timeout=scaled(timeout))
             except KeyboardInterrupt:
                 # running-process treats child Ctrl+C exit statuses as a
                 # KeyboardInterrupt. Popen.wait() returns the status instead;
@@ -356,12 +358,16 @@ def run(*args: Any, **kwargs: Any) -> CompletedProcess[Any]:
         if check:
             completed.check_returncode()
         return completed
+    if kwargs.get("timeout") is not None:
+        kwargs["timeout"] = scaled(kwargs["timeout"])
     return RunningProcess.run(*args, **kwargs)
 
 
 def check_output(
     args: str | list[str], *, cwd: Path | str | None = None, text: bool = True, **kwargs: Any
 ) -> str | bytes:
+    if kwargs.get("timeout") is not None:
+        kwargs["timeout"] = scaled(kwargs["timeout"])
     result = RunningProcess.run(
         args,
         cwd=cwd,

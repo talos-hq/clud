@@ -104,11 +104,14 @@ impl Fixture {
     }
 
     fn timing(&self) -> &'static str {
-        // keepalive,cap in milliseconds. Real sudo refreshes are slower.
+        // keepalive,cap in milliseconds. Real sudo refreshes are slower. The cap
+        // is the time the test has between a validation and the next request, so
+        // it must outlast a loaded runner (load 72 on 4 CPUs lost a 4 s cap to
+        // the drop request); only the final expiry wait pays for it in full.
         if self.stub {
-            "300,4000"
+            "300,15000"
         } else {
-            "1000,6000"
+            "1000,20000"
         }
     }
 }
@@ -235,8 +238,8 @@ fn request_drop_keepalive_and_expiry_in_a_real_pty_session() {
     let Reply::Active { until } = session.validate(&fixture.password) else {
         panic!("validation failed");
     };
-    let cap_secs = if fixture.stub { 4 } else { 6 };
-    assert!(until.abs_diff(now_secs() + cap_secs) <= 2, "until={until}");
+    let cap_secs = if fixture.stub { 15 } else { 20 };
+    assert!(until.abs_diff(now_secs() + cap_secs) <= 5, "until={until}");
     assert_eq!(
         session.sudo_rc(),
         "RC=0",

@@ -971,6 +971,10 @@ fn gc_reply_op(reply: &GcReply) -> &'static str {
         GcReply::RepoVisitsOk { .. } => "repo_visits_ok",
         GcReply::CreatedInsertOk { .. } => "created_insert_ok",
         GcReply::CreatedRowsOk { .. } => "created_rows_ok",
+        GcReply::TerminalSessionUpsertOk { .. } => "terminal_session_upsert_ok",
+        GcReply::TerminalSessionOk { .. } => "terminal_session_ok",
+        GcReply::TerminalSessionsOk { .. } => "terminal_sessions_ok",
+        GcReply::TerminalSessionsGcOk { .. } => "terminal_sessions_gc_ok",
         GcReply::Error { .. } => "error",
     }
 }
@@ -982,7 +986,11 @@ fn should_journal_reply(reply: &GcReply) -> bool {
         GcReply::ReconcileOk { inserted } => *inserted > 0,
         GcReply::InsertOk { inserted } => *inserted,
         GcReply::CreatedInsertOk { .. } => true,
-        GcReply::CreatedRowsOk { .. } => false,
+        GcReply::CreatedRowsOk { .. }
+        | GcReply::TerminalSessionUpsertOk { .. }
+        | GcReply::TerminalSessionOk { .. }
+        | GcReply::TerminalSessionsOk { .. } => false,
+        GcReply::TerminalSessionsGcOk { removed } => *removed > 0,
         GcReply::ListOk { .. } | GcReply::RepoVisitOk | GcReply::RepoVisitsOk { .. } => false,
     }
 }
@@ -2300,6 +2308,75 @@ mod tests {
         assert_eq!(query("session-1", "/ledger/out"), vec![entry]);
         assert!(query("session-1", "/ledger/outside").is_empty());
         assert!(query("session-2", "/ledger/out/a").is_empty());
+    }
+
+    #[test]
+    fn issue_3286_terminal_sessions_round_trip_through_the_daemon() {
+        use super::super::types::GcOp;
+        let _guard = gc_event_test_lock();
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let tx = test_gc_worker(tmp.path());
+        let call = |op: GcOp| -> GcReply {
+            let json = serde_json::to_string(&op).unwrap();
+            let req = DaemonRequest::Gc {
+                payload: serde_json::from_str(&json).unwrap(),
+            };
+            match dispatch_daemon_request(tmp.path(), &workers, Some(&tx), req) {
+                DaemonResponse::Gc { reply } => reply,
+                other => panic!("unexpected response: {other:?}"),
+            }
+        };
+        let binding = crate::gc::TerminalSessionBinding {
+            token: "tok-daemon-1".into(),
+            harness: "antigravity".into(),
+            provider: None,
+            model: Some("gemini-4".into()),
+            effort: None,
+            safe: false,
+            cwd: "/tmp/proj".into(),
+            conversation_id: None,
+            title: None,
+            terminal_hint: None,
+            created_unix: 1_000,
+            updated_unix: 1_000,
+            last_pid: Some(42),
+        };
+        assert!(matches!(
+            call(GcOp::UpsertTerminalSession {
+                binding: Box::new(binding),
+            }),
+            GcReply::TerminalSessionUpsertOk { inserted: true }
+        ));
+        assert!(matches!(
+            call(GcOp::UpdateTerminalConversation {
+                token: "tok-daemon-1".into(),
+                conversation_id: "conv-live-99".into(),
+                cwd: Some("/tmp/proj".into()),
+                harness: Some("antigravity".into()),
+                title: Some("Daemon round-trip".into()),
+                now_unix: Some(1_050),
+            }),
+            GcReply::TerminalSessionUpsertOk { inserted: false }
+        ));
+        match call(GcOp::GetTerminalSession {
+            token: "tok-daemon-1".into(),
+        }) {
+            GcReply::TerminalSessionOk { binding: Some(row) } => {
+                assert_eq!(row.conversation_id.as_deref(), Some("conv-live-99"));
+                assert_eq!(row.model.as_deref(), Some("gemini-4"));
+                assert_eq!(row.title.as_deref(), Some("Daemon round-trip"));
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert!(matches!(
+            call(GcOp::ListTerminalSessions),
+            GcReply::TerminalSessionsOk { rows } if rows.len() == 1
+        ));
+        assert!(matches!(
+            call(GcOp::GcTerminalSessions { cutoff_unix: 2_000 }),
+            GcReply::TerminalSessionsGcOk { removed: 1 }
+        ));
     }
 
     #[test]

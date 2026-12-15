@@ -75,7 +75,7 @@ impl Drop for EnvGuard {
 // hook install, redb GC registry open, dashboard + frame-lane bind). The
 // daemon itself is normally ready in <500ms; the bound only matters under load.
 fn wait_for_daemon_ready(state_dir: &Path) -> DaemonInfo {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(30));
     loop {
         if let Ok(info) = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)) {
             if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
@@ -102,7 +102,7 @@ fn wait_for_daemon_ready(state_dir: &Path) -> DaemonInfo {
 /// failure names the path and what the state dir holds.
 fn wait_for_identity_sidecar(state_dir: &Path) -> DaemonProcess {
     let path = daemon_identity_path(state_dir);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(30));
     loop {
         if let Some(identity) = read_daemon_identity_file(&path) {
             return identity;
