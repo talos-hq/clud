@@ -142,6 +142,11 @@ fn run_fake(body: &str, deadline: Duration) -> Result<String, String> {
 
 const LONG: Duration = Duration::from_secs(30);
 
+/// Fixture prologue for intentionally aborting fakes: a SIGABRT here is a
+/// test fixture, not a bug, so it must not leave a host coredump (#3245).
+/// The exit signal is unchanged; only the core file is suppressed.
+const NO_CORE: &str = "ulimit -c 0";
+
 #[test]
 fn a_fake_transcriber_succeeds_and_receives_a_wav_that_is_then_removed() {
     if crate::platform::host::WINDOWS {
@@ -177,9 +182,23 @@ fn a_fake_abort_is_reported_as_a_crash_and_its_transcript_dropped() {
     if crate::platform::host::WINDOWS {
         return;
     }
-    let err = run_fake("echo\necho 'hello there'\nkill -ABRT $$", LONG).unwrap_err();
+    let err = run_fake(
+        &format!("{NO_CORE}\necho\necho 'hello there'\nkill -ABRT $$"),
+        LONG,
+    )
+    .unwrap_err();
     assert!(err.contains("crashed (signal 6"), "{err}");
     assert!(err.contains("discarded"), "{err}");
+}
+
+#[test]
+fn the_abort_fixture_runs_with_a_zero_core_limit() {
+    if crate::platform::host::WINDOWS {
+        return;
+    }
+    let err = run_fake(&format!("{NO_CORE}\nulimit -c >&2\nexit 3"), LONG).unwrap_err();
+    assert!(err.contains("exit code 3"), "{err}");
+    assert!(err.contains("[stderr: 0]"), "core limit not 0: {err}");
 }
 
 #[test]
