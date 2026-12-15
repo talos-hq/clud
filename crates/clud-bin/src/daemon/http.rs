@@ -1149,27 +1149,6 @@ const PING_BODY: &[u8] = br#"{"ok":true}"#;
 static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GH_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Holds one slot of a counted pool until dropped.
-struct CountedSlot(&'static std::sync::atomic::AtomicUsize);
-
-impl CountedSlot {
-    fn take(counter: &'static std::sync::atomic::AtomicUsize, max: usize) -> Option<Self> {
-        use std::sync::atomic::Ordering;
-        counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(counter))
-    }
-}
-
-impl Drop for CountedSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 /// Run `work` on its own thread and wait at most `deadline` for its result.
 /// `None` means it is still running: the caller answers 504 and drops the
 /// connection, while the thread keeps its pool slot until it really ends.

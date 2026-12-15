@@ -5,9 +5,8 @@
 //! the JSON record landed with the expected role and a non-empty backtrace.
 //!
 //! `std::panic::set_hook` is process-global, so we serialize across in-file
-//! tests with a Mutex. Other integration test files get their own test
-//! binary (separate process), so their hook installs don't collide with
-//! this file's.
+//! tests with a Mutex. Integration tests share one binary (#1726), so
+//! other tests' panics can land too; assertions filter by panic message.
 
 use std::fs;
 use std::sync::Mutex;
@@ -15,6 +14,30 @@ use std::sync::Mutex;
 use kernal_api::platform::fs::TemporaryDirectory;
 
 static SERIALIZE: Mutex<()> = Mutex::new(());
+
+/// The crash reports under `crashes_dir` whose panic message contains `marker`.
+///
+/// All integration tests share one process (#1726) and the panic hook is
+/// global, so another test's expected panic can write into this directory
+/// while it is redirected. Count only the report this test caused.
+fn reports_with(crashes_dir: &std::path::Path, marker: &str) -> Vec<std::path::PathBuf> {
+    fs::read_dir(crashes_dir)
+        .expect("read crashes_dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("json"))
+        .filter(|path| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .is_some_and(|json| {
+                    json["panic_message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(marker))
+                })
+        })
+        .collect()
+}
 
 #[test]
 fn panic_writes_a_crash_report_with_role_and_backtrace() {
@@ -47,18 +70,14 @@ fn panic_writes_a_crash_report_with_role_and_backtrace() {
         crashes_dir.display()
     );
 
-    let entries: Vec<_> = fs::read_dir(&crashes_dir)
-        .expect("read crashes_dir")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
+    let entries = reports_with(&crashes_dir, "intentional test panic");
     assert_eq!(
         entries.len(),
         1,
         "exactly one report should have been written"
     );
 
-    let raw = fs::read_to_string(entries[0].path()).expect("read report");
+    let raw = fs::read_to_string(&entries[0]).expect("read report");
     let json: serde_json::Value = serde_json::from_str(&raw).expect("report is valid JSON");
 
     assert_eq!(json["role"], "test");
@@ -109,18 +128,14 @@ fn install_is_idempotent_and_retag_updates_role() {
     assert!(panic_outcome.is_err());
 
     let crashes_dir = state_dir.join("crashes");
-    let entries: Vec<_> = fs::read_dir(&crashes_dir)
-        .expect("read crashes_dir")
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
-        .collect();
+    let entries = reports_with(&crashes_dir, "retag-check panic");
     assert_eq!(
         entries.len(),
         1,
         "double install should still write exactly one report per panic"
     );
 
-    let raw = fs::read_to_string(entries[0].path()).expect("read report");
+    let raw = fs::read_to_string(&entries[0]).expect("read report");
     let json: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
     assert_eq!(
         json["role"], "daemon",

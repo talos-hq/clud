@@ -1,7 +1,7 @@
 use super::*;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Records every upstream request; answers 304 to a matching

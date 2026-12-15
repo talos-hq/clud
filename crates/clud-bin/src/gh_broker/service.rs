@@ -86,7 +86,9 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::TimedOut | ReadError::Synchronization(_) | ReadError::Failed(_) => Outcome::Error,
+            ReadError::TimedOut | ReadError::Synchronization(_) | ReadError::Failed(_) => {
+                Outcome::Error
+            }
         }
     }
 }
@@ -299,7 +301,6 @@ pub type ReservePct = Box<dyn Fn() -> u64 + Send + Sync>;
 type SettingsReserve = Box<dyn Fn() -> Result<u64, WaitError> + Send + Sync>;
 
 // Flight state only publishes an Arc-backed response or updates the key map.
-const FLIGHT_STATE_BUDGET: Duration = Duration::from_secs(1);
 // Lazy redb opening can run filesystem recovery before publishing the store.
 const STORE_OPEN_BUDGET: Duration = Duration::from_secs(5);
 // The reserve cache only copies a timestamp and percentage under its lock.
@@ -410,7 +411,9 @@ impl GhBroker {
         });
         flight.stage(Stage::Budget)?;
         let response = response.map_err(ReadError::Failed)?;
-        self.budget.observe(&read.identity(), &response);
+        self.budget
+            .observe(&read.identity(), &response)
+            .map_err(ReadError::Synchronization)?;
         Ok(response)
     }
 
@@ -846,3 +849,9 @@ impl Drop for Landing<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod phase2_tests;

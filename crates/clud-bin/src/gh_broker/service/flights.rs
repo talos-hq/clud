@@ -2,13 +2,22 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::{ReadError, Served};
 use crate::gh_broker::upstream::ProcessStage;
+use crate::sync::{wait_until, Condvar, Deadline, Mutex, MutexGuard, WaitError};
+
+// Flight state only copies a stage, a timestamp or an Arc under its lock.
+const STATE_BUDGET: Duration = Duration::from_secs(1);
+const IDLE_TICK: Duration = Duration::from_secs(60);
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WaitError> {
+    mutex.lock_for(Deadline::after(STATE_BUDGET), STATE_BUDGET)
+}
 
 pub(crate) const DEFAULT_FLIGHT_LIMIT: Duration = Duration::from_secs(60);
 
@@ -90,7 +99,7 @@ impl Flight {
     }
 
     pub(super) fn stage(&self, stage: Stage) -> Result<(), ReadError> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = lock(&self.state).map_err(ReadError::Synchronization)?;
         if state.result.is_some() {
             return Err(ReadError::TimedOut);
         }
@@ -108,13 +117,13 @@ impl Flight {
         }
     }
 
-    fn snapshot(&self) -> FlightInfo {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        self.info(state.stage)
+    fn snapshot(&self) -> Option<FlightInfo> {
+        let state = lock(&self.state).ok()?;
+        Some(self.info(state.stage))
     }
 
     fn expire(&self) -> Option<FlightInfo> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = lock(&self.state).ok()?;
         if state.result.is_some() {
             return None;
         }
@@ -124,7 +133,10 @@ impl Flight {
     }
 
     pub(super) fn finish(&self, served: Served) -> Served {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut state) = lock(&self.state) else {
+            // Joiners still end on the watchdog's deadline.
+            return served;
+        };
         let served = state.result.get_or_insert(served).clone();
         self.ready.notify_all();
         served
@@ -137,15 +149,20 @@ pub(super) struct Joiner(Arc<Flight>);
 impl Joiner {
     pub(super) fn wait(&self, limit: Duration) -> Served {
         let flight = &self.0;
-        let state = flight.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (state, _) = flight
-            .ready
-            .wait_timeout_while(state, limit, |state| state.result.is_none())
-            .unwrap_or_else(|p| p.into_inner());
-        state
-            .result
-            .clone()
-            .unwrap_or_else(|| Served::failed(ReadError::TimedOut, 0, None))
+        let deadline = Deadline::after(limit);
+        let timed_out = || Served::failed(ReadError::TimedOut, 0, None);
+        let Ok(mut state) = flight.state.lock_for(deadline, STATE_BUDGET) else {
+            return timed_out();
+        };
+        loop {
+            if let Some(result) = &state.result {
+                return result.clone();
+            }
+            state = match wait_until(&flight.ready, state, deadline) {
+                Ok(state) => state,
+                Err(_) => return timed_out(),
+            };
+        }
     }
 }
 
@@ -190,7 +207,10 @@ impl Flights {
         key: &str,
         endpoint: impl FnOnce() -> String,
     ) -> Result<Arc<Flight>, Joiner> {
-        let mut registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut registry) = lock(&self.registry) else {
+            // Untracked: this read leads alone rather than waiting on the registry.
+            return Ok(Arc::new(Flight::new(key, endpoint())));
+        };
         if let Some(flight) = registry.active.get(key) {
             flight.joiners.fetch_add(1, Ordering::Relaxed);
             return Err(Joiner(Arc::clone(flight)));
@@ -202,7 +222,9 @@ impl Flights {
     }
 
     pub(super) fn complete(&self, flight: &Arc<Flight>, served: Served) -> Served {
-        let mut registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut registry) = lock(&self.registry) else {
+            return flight.finish(served);
+        };
         if registry
             .active
             .get(&flight.key)
@@ -218,18 +240,23 @@ impl Flights {
     }
 
     pub(super) fn detach(&self) {
-        let mut registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut registry) = lock(&self.registry) else {
+            eprintln!("[clud] WARNING: gh broker flight registry busy; flights stay joinable");
+            return;
+        };
         let active = std::mem::take(&mut registry.active);
         registry.detached.extend(active.into_values());
     }
 
     pub(super) fn snapshot(&self) -> Vec<FlightInfo> {
-        let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(registry) = lock(&self.registry) else {
+            return Vec::new();
+        };
         let mut flights: Vec<_> = registry
             .active
             .values()
             .chain(&registry.detached)
-            .map(|flight| flight.snapshot())
+            .filter_map(|flight| flight.snapshot())
             .collect();
         flights.sort_by_key(|flight| std::cmp::Reverse(flight.age_ms));
         flights
@@ -249,9 +276,8 @@ fn watchdog(registry: &Mutex<Registry>, limit: Duration, events: &mpsc::Receiver
             Some(deadline) => {
                 events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             }
-            None => events
-                .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            // No flight to watch: an idle tick keeps the wait bounded.
+            None => events.recv_timeout(IDLE_TICK),
         };
         if event == Err(mpsc::RecvTimeoutError::Disconnected) {
             return;
@@ -260,7 +286,9 @@ fn watchdog(registry: &Mutex<Registry>, limit: Duration, events: &mpsc::Receiver
 }
 
 fn sweep(registry: &Mutex<Registry>, limit: Duration) -> (Vec<FlightInfo>, Option<Instant>) {
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(mut registry) = lock(registry) else {
+        return (Vec::new(), Some(Instant::now() + STATE_BUDGET));
+    };
     let mut expired = Vec::new();
     let now = Instant::now();
     let mut next = None;
@@ -286,13 +314,11 @@ mod tests {
     fn watchdog_evicts_an_unjoined_flight_and_a_late_leader_cannot_remove_its_replacement() {
         let flights = Flights::new(Duration::from_millis(200));
         let old = flights.join("key", || "endpoint".into()).ok().unwrap();
-        let state = old.state.lock().unwrap();
-        let (state, _) = old
-            .ready
-            .wait_timeout_while(state, Duration::from_secs(3), |state| {
-                state.result.is_none()
-            })
-            .unwrap();
+        let deadline = Deadline::after(Duration::from_secs(3));
+        let mut state = old.state.lock_for(deadline, STATE_BUDGET).unwrap();
+        while state.result.is_none() {
+            state = wait_until(&old.ready, state, deadline).unwrap();
+        }
         assert!(matches!(
             state.result.as_ref().map(|served| &served.result),
             Some(Err(ReadError::TimedOut))
