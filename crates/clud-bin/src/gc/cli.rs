@@ -708,7 +708,7 @@ fn cmd_prune_tmp(dry_run: bool) -> i32 {
     if let Some(line) = report.undeletable.summary_line() {
         eprintln!("tmp: {line}");
     }
-    i32::from(report.failed > 0 || report.liveness_unavailable.is_some())
+    report.exit_code()
 }
 
 /// Repo roots clud has run in (the registry's `repo_visits`).

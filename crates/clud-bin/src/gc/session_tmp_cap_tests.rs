@@ -338,3 +338,28 @@ fn unconsultable_signals_fail_safe() {
         .summary_line()
         .contains("Eviction blocked: process cwd/environment references unavailable"));
 }
+
+#[test]
+fn foreign_uid_only_skips_report_warning_and_exit_zero() {
+    let mut report = CapReport {
+        cap: KIB,
+        total_bytes: 10 * KIB,
+        evicted: 3,
+        reclaimed_bytes: 8 * KIB,
+        unremovable_foreign: 2,
+        ..Default::default()
+    };
+    assert_eq!(report.exit_code(), 0);
+    let summary = report.summary_line();
+    assert!(
+        summary.contains("0 failed, 2 foreign-uid skipped."),
+        "{summary}"
+    );
+
+    report.failed = 1;
+    assert_eq!(report.exit_code(), 1);
+
+    report.failed = 0;
+    report.liveness_unavailable = Some("signals unavailable");
+    assert_eq!(report.exit_code(), 1);
+}

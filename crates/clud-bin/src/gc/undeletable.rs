@@ -14,10 +14,22 @@ use std::path::{Path, PathBuf};
 pub struct Undeletable {
     count: usize,
     denied: usize,
+    /// Permission-denied paths owned by a non-root uid other than the caller
+    /// (e.g. uid 101000 userns container debris) that the invoking user can
+    /// never remove (#3246).
+    foreign_denied: usize,
     first: Option<PathBuf>,
     /// Owner uid of the first denied path, where the host reports one.
     first_owner: Option<u32>,
     first_other_error: Option<String>,
+}
+
+/// True when `owner` is a non-root uid different from the invoking user's uid.
+fn is_foreign_non_root(owner: Option<u32>, caller_uid: Option<u32>) -> bool {
+    match (owner, caller_uid) {
+        (Some(uid), Some(me)) => uid != 0 && uid != me,
+        _ => false,
+    }
 }
 
 impl Undeletable {
@@ -29,15 +41,58 @@ impl Undeletable {
         self.count
     }
 
+    /// Count of permission-denied paths owned by a foreign non-root uid (#3246).
+    pub fn foreign_denied(&self) -> usize {
+        self.foreign_denied
+    }
+
+    /// Count of failures the invoking user (or root remediation) can act on.
+    pub fn actionable_count(&self) -> usize {
+        self.count.saturating_sub(self.foreign_denied)
+    }
+
     /// Record one failed removal.
     pub fn record(&mut self, path: &Path, error: &io::Error) {
+        let caller_uid = crate::platform::rm_tool::effective_uid();
+        let owner = if error.kind() == io::ErrorKind::PermissionDenied {
+            let direct = std::fs::symlink_metadata(path)
+                .ok()
+                .and_then(|meta| crate::platform::rm_tool::file_owner(&meta));
+            if direct.is_some() && direct == caller_uid {
+                let parent_owner = path
+                    .parent()
+                    .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+                    .and_then(|meta| crate::platform::rm_tool::file_owner(&meta));
+                if is_foreign_non_root(parent_owner, caller_uid) {
+                    parent_owner
+                } else {
+                    direct
+                }
+            } else {
+                direct
+            }
+        } else {
+            None
+        };
+        self.record_with_owner(path, error, owner, caller_uid);
+    }
+
+    /// Record one failed removal with explicit owner/caller uids (deterministic in tests).
+    pub fn record_with_owner(
+        &mut self,
+        path: &Path,
+        error: &io::Error,
+        owner: Option<u32>,
+        caller_uid: Option<u32>,
+    ) {
         self.count += 1;
         if error.kind() == io::ErrorKind::PermissionDenied {
             self.denied += 1;
+            if is_foreign_non_root(owner, caller_uid) {
+                self.foreign_denied += 1;
+            }
             if self.first_owner.is_none() {
-                self.first_owner = std::fs::symlink_metadata(path)
-                    .ok()
-                    .and_then(|meta| crate::platform::rm_tool::file_owner(&meta));
+                self.first_owner = owner;
             }
         } else if self.first_other_error.is_none() {
             self.first_other_error = Some(format!("{}: {error}", path.display()));
@@ -58,6 +113,7 @@ impl Undeletable {
         }
         self.count += other.count;
         self.denied += other.denied;
+        self.foreign_denied += other.foreign_denied;
     }
 
     /// `N paths could not be removed (permission denied), e.g. <path>; owned by
