@@ -1118,34 +1118,41 @@ impl State {
         }
     }
 
+    fn handle_hello(
+        &mut self,
+        event: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<bool, String> {
+        self.size.hello(event);
+        self.note_operator(
+            event["operator"]
+                .as_str()
+                .or_else(|| event["resume"]["operator"].as_str()),
+        );
+        self.connected = matches!(event["state"].as_str(), Some("accepted" | "connected"));
+        self.resumes = event["resume"].is_object();
+        send(socket, caps(self.inline))?;
+        if let Some(mut proxy) = self.proxy.take() {
+            self.bridge = bridge::offer(event, &mut proxy)?;
+            self.terminal.configure_proxy(proxy)?;
+        }
+        if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
+            self.revoke();
+            self.console.line(message);
+            return Ok(true);
+        }
+        if std::mem::take(&mut self.resuming) {
+            self.resume(event, socket)?;
+        }
+        Ok(false)
+    }
+
     fn event(&mut self, event: &Value, socket: &mut transport::Socket) -> Result<bool, String> {
         if self.sudo_event(event, socket)? || self.pty_event(event, socket)? {
             return Ok(false);
         }
         match event["type"].as_str().unwrap_or("") {
-            "hello" => {
-                self.size.hello(event);
-                self.note_operator(
-                    event["operator"]
-                        .as_str()
-                        .or_else(|| event["resume"]["operator"].as_str()),
-                );
-                self.connected = matches!(event["state"].as_str(), Some("accepted" | "connected"));
-                self.resumes = event["resume"].is_object();
-                send(socket, caps(self.inline))?;
-                if let Some(mut proxy) = self.proxy.take() {
-                    self.bridge = bridge::offer(event, &mut proxy)?;
-                    self.terminal.configure_proxy(proxy)?;
-                }
-                if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
-                    self.revoke();
-                    self.console.line(message);
-                    return Ok(true);
-                }
-                if std::mem::take(&mut self.resuming) {
-                    self.resume(event, socket)?;
-                }
-            }
+            "hello" => return self.handle_hello(event, socket),
             "state" if event["state"] == "accepted" => {
                 self.connected = true;
                 self.note_operator(event["operator"].as_str());
