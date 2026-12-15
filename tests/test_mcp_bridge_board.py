@@ -550,3 +550,21 @@ def test_peek_unread_board_hint_ignores_broadcasts_from_older_daemon(
         bridge._peek_unread_board_hint(bridge.DaemonEndpoint("http://127.0.0.1:1", "tok"))
     )
     assert hint is None
+
+
+@pytest.mark.parametrize("tool", ["board_read", "board_repos"])
+def test_board_tools_surface_a_hung_daemon_as_text(bridge, monkeypatch, tool):
+    """#3191: a timed-out daemon API used to escape as an empty tool error."""
+
+    async def discover():
+        return bridge.DaemonEndpoint("http://127.0.0.1:1", "tok")
+
+    async def api(endpoint, method, path, body=None, headers=None):
+        del endpoint, method, path, body, headers
+        raise TimeoutError()
+
+    monkeypatch.setattr(bridge, "_discover_api", discover)
+    monkeypatch.setattr(bridge, "_api", api)
+    out = json.loads(asyncio.run(getattr(bridge, tool)()))
+    assert "daemon API unreachable" in out["error"]
+    assert "TimeoutError" in out["error"]

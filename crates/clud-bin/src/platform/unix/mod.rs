@@ -31,6 +31,7 @@ pub mod job_orphan_reaper;
 pub mod large_file_guard;
 pub mod log_event;
 pub mod login_env;
+pub mod lokr_session;
 #[cfg(test)]
 mod nounset;
 pub mod optimize;
@@ -66,6 +67,7 @@ pub mod start_terminal;
 pub mod startup;
 pub mod stdio;
 pub mod subprocess;
+pub mod sudo_broker;
 pub mod sudo_cache;
 pub mod test_capture;
 pub mod trampoline;

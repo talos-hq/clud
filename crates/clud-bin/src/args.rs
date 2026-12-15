@@ -2955,8 +2955,9 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--no-soul",
     "--coauthor",
     "--dry-run",
-    // #3108: `clud sudo --forget`.
+    // #3108: `clud sudo --forget`; #3121: `clud sudo --status`.
     "--forget",
+    "--status",
     "--detach",
     "--detachable",
     "--verbose",

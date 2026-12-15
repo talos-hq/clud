@@ -428,8 +428,8 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
 
 
 def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> None:
-    """#3176: setup-soldr >= #765 (shared cook-store + Dylint nightly) and 50 GiB Forge-CI caps."""
-    expected_sha = "6cc3d7195db208bd8705d3c38f167f1c2f7401a5"
+    """#3176/#3208: setup-soldr >= #765/#774 (shared cook-store + Dell override) and 50 GiB caps."""
+    expected_sha = "77d2e8cf4712f3191eec44130e6d1e484980ea07"
     for path in _setup_soldr_sources():
         text = path.read_text(encoding="utf-8")
         pins = re.findall(r"forge-ci/setup-soldr@([0-9a-f]{40})", text)

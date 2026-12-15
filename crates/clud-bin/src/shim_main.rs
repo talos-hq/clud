@@ -1,5 +1,5 @@
 //! The `clud-shim` personality of the one `clud` binary: every clud PATH alias
-//! (`python`, `python3`, `gh`, `git`, `rm`, `safe-rm`, `safe-mktemp`) is a hardlink, symlink or copy
+//! (`python`, `python3`, `gh`, `git`, `info`, `rm`, `safe-rm`, `safe-mktemp`) is a hardlink, symlink or copy
 //! of `clud` that [`crate::multicall`] routes here by argv[0] before any other
 //! startup work (#406, #1461, #1518, #1546, #1551).
 //!
@@ -16,6 +16,7 @@
 
 pub(crate) mod admin_merge;
 mod dispatch;
+mod info;
 
 use std::ffi::OsString;
 use std::path::Path;

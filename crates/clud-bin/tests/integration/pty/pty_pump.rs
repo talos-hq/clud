@@ -806,73 +806,57 @@ impl Read for ChannelReader {
     }
 }
 
-/// A `Write` sink whose `flush()` blocks for a fixed duration — standing in
-/// for a terminal that's slow to accept output (the issue #538 repro case:
-/// high CPU load). Counters are `Arc`-backed so a clone kept by the test
-/// can observe writer-thread activity after the sink itself has been moved
-/// into the pump.
-#[derive(Clone)]
-struct SlowSink {
-    sleep: Duration,
-    flush_calls: std::sync::Arc<AtomicUsize>,
+/// Stalls the first flush until the test releases the writer.
+struct StalledSink {
+    stall: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
-impl SlowSink {
-    fn new(sleep: Duration) -> Self {
-        Self {
-            sleep,
-            flush_calls: std::sync::Arc::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl Write for SlowSink {
+impl Write for StalledSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.flush_calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(self.sleep);
+        if let Some((entered, release)) = self.stall.take() {
+            let _ = entered.send(());
+            release
+                .recv_timeout(Duration::from_secs(60))
+                .map_err(std::io::Error::other)?;
+        }
         Ok(())
     }
 }
 
-/// Acceptance criterion (issue #538): "Keystroke-to-PTY forwarding no
-/// longer waits on terminal `flush()` (verified by a test with an
-/// artificially slow stdout sink: input forwarding latency stays low while
-/// output stalls)."
-///
-/// Drives the real pump (`run_raw_pty_pump_full_with_writer_for_test`)
-/// against a live PTY child that flushes one sizeable output burst at
-/// startup, with a `SlowSink` standing in for the terminal. Once the
-/// dedicated writer thread has actually entered its slow `flush()` (polled
-/// via `flush_calls`, not a fixed sleep guess — this is what proves the
-/// premise instead of assuming it), a stdin byte is pushed and timed via
-/// `NativePtyProcess::pty_input_bytes_total()`, a counter `write_impl`
-/// bumps synchronously and independently of whether the child ever reads
-/// it. Pre-#538, output read → filter → write → flush ran inline ahead of
-/// stdin draining in the same loop turn, so a slow `flush()` would have
-/// delayed this measurement by roughly `SINK_SLEEP`; the dedicated writer
-/// thread (fed over an unbounded channel that never blocks `send`)
-/// decouples them.
+struct ObserveForwardedInput<'a> {
+    process: &'a NativePtyProcess,
+    before: &'a AtomicUsize,
+    forwarded: Option<mpsc::Sender<()>>,
+}
+
+impl clud::session::InteractiveHooks for ObserveForwardedInput<'_> {
+    fn on_tick(&mut self, _sink: &mut dyn clud::session::PtyInputSink) -> std::io::Result<()> {
+        if self.process.pty_input_bytes_total() <= self.before.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(forwarded) = self.forwarded.take() {
+            let _ = forwarded.send(());
+        }
+        Ok(())
+    }
+}
+
+/// Issue #538: the pump must forward a keystroke before the output writer
+/// is allowed to finish flushing. The test holds the child alive and the
+/// output sink stalled until it observes a PTY write, with timeouts only
+/// to bound failures.
 #[test]
 fn stdin_forwarding_stays_fast_while_output_sink_stalls() {
     require_pty_or_skip!("stdin_forwarding_stays_fast_while_output_sink_stalls");
-
-    // The gap between these two is the test's discriminating power:
-    // pre-#538 the inline `flush()` put a full SINK_SLEEP (or more) in
-    // front of stdin forwarding, so even a heavily loaded CI runner only
-    // clears MAX_FORWARD_LATENCY when the decoupling actually works.
-    const SINK_SLEEP: Duration = Duration::from_millis(500);
-    const MAX_FORWARD_LATENCY: Duration = Duration::from_millis(200);
+    const WAIT: Duration = Duration::from_secs(20);
 
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
     let ansi_path = tmp.path().join("burst.txt");
-    // One sizeable, plain-ASCII burst the child flushes immediately at
-    // startup (before it ever touches stdin) — enough to occupy the slow
-    // sink's flush() for the full SINK_SLEEP once the pump's reader/writer
-    // threads pick it up. Plain ASCII so the OSC title stripper is a no-op.
+    let release_child = tmp.path().join("release-child");
     std::fs::write(&ansi_path, "x".repeat(8000)).expect("write ansi burst");
 
     let agent = mock_agent_path();
@@ -880,28 +864,33 @@ fn stdin_forwarding_stays_fast_while_output_sink_stalls() {
         agent.to_string_lossy().to_string(),
         "--mock-ansi-script".to_string(),
         ansi_path.to_string_lossy().to_string(),
-        // Keeps the child alive well past our measurement window without
-        // touching stdin at all, so it can never race the test's own
-        // stdin push.
-        "--mock-sleep-ms".to_string(),
-        "3000".to_string(),
+        "--mock-wait-for-file".to_string(),
+        release_child.to_string_lossy().to_string(),
     ];
 
     let process = NativePtyProcess::new(argv, None, None, 24, 80, None).expect("new pty");
     process.set_echo(false);
     process.start_impl().expect("start");
-    // Let the child start and flush its burst into the PTY's read queue.
-    std::thread::sleep(Duration::from_millis(150));
 
     let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
     let stdin_source = ChannelReader::new(stdin_rx);
     let (_resize_tx, resize_rx) = mpsc::channel::<(u16, u16)>();
     let interrupted = AtomicBool::new(false);
-    let mut hooks = CountingHooks::new(false);
-    let sink = SlowSink::new(SINK_SLEEP);
-    let sink_stats = sink.clone();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let sink = StalledSink {
+        stall: Some((entered_tx, release_rx)),
+    };
+    let (forwarded_tx, forwarded_rx) = mpsc::channel();
+    // Arm the observation only after the sink enters its stalled flush.
+    let before = AtomicUsize::new(usize::MAX);
+    let mut hooks = ObserveForwardedInput {
+        process: &process,
+        before: &before,
+        forwarded: Some(forwarded_tx),
+    };
 
-    std::thread::scope(|scope| {
+    let (stalled, forwarded, child_release) = std::thread::scope(|scope| {
         let pump = scope.spawn(|| {
             clud::session::run_raw_pty_pump_full_with_writer_for_test(
                 &process,
@@ -914,58 +903,29 @@ fn stdin_forwarding_stays_fast_while_output_sink_stalls() {
             )
         });
 
-        // Don't guess when the writer thread is mid-flush — poll for it.
-        // This is the test's proof that the premise ("output is genuinely
-        // stalled right now") actually holds at measurement time.
-        let stall_deadline = Instant::now() + Duration::from_secs(5);
-        while sink_stats.flush_calls.load(Ordering::SeqCst) == 0 && Instant::now() < stall_deadline
-        {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            sink_stats.flush_calls.load(Ordering::SeqCst) >= 1,
-            "test premise unmet: writer thread never entered flush() on the slow sink \
-             within 5s, so it never actually stalled"
-        );
+        let stalled = entered_rx.recv_timeout(WAIT).is_ok();
+        let forwarded = if stalled {
+            before.store(process.pty_input_bytes_total(), Ordering::Release);
+            stdin_tx.send(b"x".to_vec()).is_ok() && forwarded_rx.recv_timeout(WAIT).is_ok()
+        } else {
+            false
+        };
 
-        let before = process.pty_input_bytes_total();
-        let start = Instant::now();
-        stdin_tx.send(b"x".to_vec()).expect("send stdin byte");
-
-        let forward_deadline = Instant::now() + Duration::from_secs(1);
-        let mut after = before;
-        while Instant::now() < forward_deadline {
-            after = process.pty_input_bytes_total();
-            if after > before {
-                break;
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        let elapsed = start.elapsed();
-
-        // Tear down: flip the interrupt flag so the pump (and its reader
-        // + writer threads) unwind, then join before asserting so a
-        // failure doesn't leak the scoped thread.
         interrupted.store(true, Ordering::SeqCst);
         drop(stdin_tx);
+        let _ = release_tx.send(());
+        let child_release = std::fs::write(&release_child, b"release");
         let _ = pump.join().expect("pump thread panicked");
-
-        assert!(
-            after > before,
-            "stdin byte never reached pty_input_bytes_total within 1s while the output \
-             sink was stalled (before={before}, after={after}); forwarding may be blocked \
-             behind the writer thread"
-        );
-        assert!(
-            elapsed < MAX_FORWARD_LATENCY,
-            "stdin forwarding took {:?} while the output sink was stalled in a {:?} \
-             flush() — expected forwarding to be decoupled from the writer thread \
-             (issue #538), i.e. well under the sink's stall duration",
-            elapsed,
-            SINK_SLEEP
-        );
+        (stalled, forwarded, child_release)
     });
 
+    child_release.expect("release mock agent");
     let _ = process.wait_impl(Some(2.0));
     let _ = process.close_impl();
+
+    assert!(stalled, "writer never entered the blocked flush");
+    assert!(
+        forwarded,
+        "stdin never reached the PTY with the writer blocked"
+    );
 }

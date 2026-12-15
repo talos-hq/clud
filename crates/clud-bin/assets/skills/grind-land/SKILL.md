@@ -140,7 +140,7 @@ fix what fails ([DD-205](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_
      ignored, so concurrency cancellations are not failures.
 3. **Feature stage.** A goal PR in the feature stage has the feature branch
    as its base and merges into it only, never into `<main>`: on exit `0`
-   use `gh pr merge --repo <github-repo> <n> --admin --merge` instead of step 2's command. No
+   use `gh pr merge --repo <github-repo> <n> --merge --match-head-commit <sha>` (never `--admin`, #3163, DD-241) instead of step 2's command. No
    `--delete-branch` on any merge while the feature PR is open. Right after a
    goal PR merges into the feature branch, record it so the issue is never
    lost:

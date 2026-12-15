@@ -245,20 +245,32 @@ runs:
         BUNDLE_NAME: ${{ inputs.bundle-name }}
       run: |
         set -euo pipefail
-        key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/${BUNDLE_NAME}.tar"
-        if "$VENV_PY" .github/scripts/forge_artifact_transfer.py fetch \
-          --oidc \
-          --cache-url https://artifacts.forge-ci.com \
-          --key "$key" \
-          --out bundle-archive \
-          --wait-secs 30 \
-          --extract; then
-          echo "fetched=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "::warning::Forge artifact cache fetch failed for $key; falling back to actions/download-artifact"
+        # A "re-run failed jobs" attempt reuses the build job from the attempt
+        # that produced the bundle, whose forge key names THAT attempt; the
+        # GitHub-artifact fallback never exists when the forge upload worked.
+        # So walk back from this attempt to 1 (run 48537657291: built in
+        # attempt 4, unit job rerun in attempt 5 found nothing).
+        fetched=false
+        for ((attempt = GITHUB_RUN_ATTEMPT; attempt >= 1; attempt--)); do
+          key="clud/${GITHUB_RUN_ID}/${attempt}/${BUNDLE_NAME}.tar"
+          wait=30
+          [ "$attempt" = "$GITHUB_RUN_ATTEMPT" ] || wait=0
+          if "$VENV_PY" .github/scripts/forge_artifact_transfer.py fetch \
+            --oidc \
+            --cache-url https://artifacts.forge-ci.com \
+            --key "$key" \
+            --out bundle-archive \
+            --wait-secs "$wait" \
+            --extract; then
+            fetched=true
+            break
+          fi
           rm -rf bundle-archive
-          echo "fetched=false" >> "$GITHUB_OUTPUT"
+        done
+        if [ "$fetched" != true ]; then
+          echo "::warning::Forge artifact cache fetch failed for ${BUNDLE_NAME} in attempts ${GITHUB_RUN_ATTEMPT}..1; falling back to actions/download-artifact"
         fi
+        echo "fetched=$fetched" >> "$GITHUB_OUTPUT"
 
     - name: Download bundle
       if: inputs.bundle-name != '' && steps.forge-bundle-fetch.outputs.fetched != 'true'

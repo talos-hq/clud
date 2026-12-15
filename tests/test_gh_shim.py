@@ -415,3 +415,163 @@ def test_run_watch_without_clud_exe_is_refused_not_relayed(tmp_path: Path) -> No
     assert result.returncode == 2, result
     assert "github/run_watch.py" in result.stderr
     assert not real_gh_log.exists()
+
+
+class _FakeBroker:
+    """A daemon listener that answers `/gh/ping` and serves one canned read."""
+
+    def __init__(self) -> None:
+        import base64
+        import http.server
+        import threading
+
+        reply = json.dumps(
+            {
+                "status": 200,
+                "headers": [["Content-Type", "application/json"]],
+                "body_b64": base64.b64encode(b'{"login":"fake"}').decode(),
+                "outcome": "hit",
+            }
+        ).encode()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *_args: object) -> None:
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stdin semantics")
+@pytest.mark.parametrize("backend", ["gh", "ghd"])
+@pytest.mark.parametrize("broker", ["up", "down"])
+@pytest.mark.parametrize("stdin", ["dev-null", "closed"])
+def test_gh_api_finishes_fast_with_stdin_closed(
+    tmp_path: Path, backend: str, broker: str, stdin: str
+) -> None:
+    """#3248: the shim never blocks on a stdin it does not need."""
+    import time
+
+    alias = _alias(tmp_path)
+    real_gh = tmp_path / "real-gh"
+    real_gh.write_text('#!/bin/sh\necho "real-gh $*"\n', encoding="utf-8")
+    real_gh.chmod(0o755)
+    # `ghd gh ARGS` relays to the real gh named by CLUD_GHD_REAL_GH.
+    ghd = tmp_path / "bin" / "ghd"
+    ghd.parent.mkdir()
+    ghd.write_text('#!/bin/sh\nshift\nexec "$CLUD_GHD_REAL_GH" "$@"\n', encoding="utf-8")
+    ghd.chmod(0o755)
+    home = tmp_path / "home"
+    state = home / ".clud" / "state"
+    state.mkdir(parents=True)
+    fake = _FakeBroker() if broker == "up" else None
+    if fake is not None:
+        (state / "daemon.json").write_text(
+            json.dumps({"dashboard_port": fake.port, "dashboard_token": "t"}), encoding="utf-8"
+        )
+    env = os.environ.copy()
+    env.update(_session(alias))
+    env.update(
+        HOME=str(home),
+        CLUD_GH_READ_BROKER="1",
+        CLUD_GH_BACKEND=backend,
+        CLUD_GH_SHIM_TARGET=str(real_gh),
+        CLUD_GHD_REAL_GH=str(real_gh),
+        PATH=os.pathsep.join([str(alias.parent), str(ghd.parent), env["PATH"]]),
+    )
+    argv = [str(alias), "api", "user"]
+    kwargs: dict[str, object] = {}
+    if stdin == "dev-null":
+        kwargs["stdin"] = process.DEVNULL
+    else:
+        # fd 0 itself is closed, not merely empty.
+        argv = ["/bin/sh", "-c", 'exec "$@" <&-', "sh", *argv]
+    started = time.monotonic()
+    try:
+        result = process.run(
+            argv, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20, **kwargs
+        )
+    finally:
+        if fake is not None:
+            fake.close()
+    assert result.returncode == 0, result
+    assert time.monotonic() - started < 2.0, result
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stdin semantics")
+def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Path) -> None:
+    """#3248: a daemon that answers its ping but never a read must not stall
+    every `gh api` for the full read timeout; the first call falls back and
+    the broker is skipped afterwards."""
+    import http.server
+    import threading
+    import time
+
+    release = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_POST(self) -> None:
+            release.wait(60)
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    alias = _alias(tmp_path)
+    real_gh = tmp_path / "real-gh"
+    real_gh.write_text('#!/bin/sh\necho "real-gh $*"\n', encoding="utf-8")
+    real_gh.chmod(0o755)
+    home = tmp_path / "home"
+    state = home / ".clud" / "state"
+    state.mkdir(parents=True)
+    (state / "daemon.json").write_text(
+        json.dumps({"dashboard_port": server.server_address[1], "dashboard_token": "t"}),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.update(_session(alias))
+    env.update(HOME=str(home), CLUD_GH_READ_BROKER="1", CLUD_GH_SHIM_TARGET=str(real_gh))
+    env["PATH"] = f"{alias.parent}{os.pathsep}{env['PATH']}"
+    try:
+        timings = []
+        for _ in range(2):
+            started = time.monotonic()
+            result = process.run(
+                [str(alias), "api", "user"],
+                env=env, cwd=tmp_path, stdin=process.DEVNULL,
+                capture_output=True, text=True, timeout=40,
+            )
+            timings.append(time.monotonic() - started)
+            assert result.returncode == 0, result
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+    assert timings[0] < 20, timings
+    assert timings[1] < 2, timings

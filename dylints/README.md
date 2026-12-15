@@ -9,6 +9,12 @@ workspace build because they use rustc internals and pin their own nightly.
   kin outside `crates/clud-bin/src/home.rs`, directing callers to
   `clud::home::user_home` (#1836). `ci/banned_home_dir.py` enforces the same
   rule in `bash lint` on every PR, because this lane runs off the PR path.
+- `ban_untimed_blocking` requires deadlines for raw synchronization,
+  child waits, socket I/O and directly awaited network/IPC/child operations.
+  The initial rollout (#3212) covers the GH broker and daemon HTTP modules
+  in `clud-bin`. Use `clud::sync` for blocking waits and `tokio::time::timeout`
+  for async I/O. The lint resolves method calls, UFCS and function items.
+  As in Soldr, production targets are linted and test harnesses are exempt.
 - `enforce_platform_boundary` denies naming a host outside a platform
   boundary, the same rule soldr, zccache and fbuild enforce (#1946, #1953).
   It covers host keys (`windows`, `unix`, `target_os`, ...) in
@@ -70,6 +76,22 @@ crate was not created from Dylint's template. The linker config is required for 
 If the missing-alias failure ever recurs, check `.cargo/config.toml` before
 suspecting Dylint.
 
+
+## Untimed blocking negative proof
+
+Append the function below to `crates/clud-bin/src/gh_broker/service.rs`
+in a disposable checkout.
+
+```rust
+#[expect(dead_code)]
+fn prove_untimed_blocking(cv: &std::sync::Condvar, guard: std::sync::MutexGuard<'_, ()>) {
+    drop(std::sync::Condvar::wait(cv, guard));
+}
+```
+
+Run `soldr lint rust --host-only -p clud`. The Dylint step must exit
+nonzero with `ban_untimed_blocking` on the call. Remove the probe and
+rerun the gate for the clean build.
 
 ## Local attestation cost
 

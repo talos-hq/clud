@@ -725,7 +725,16 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "!github.event.repository.fork" in static
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
-    assert '["self-hosted","clud-linux-x64"]' in static
+    routing = " ".join(
+        static.split("linux_x64_runner_labels: >-", 1)[1].split("reuse:", 1)[0].split()
+    )
+    assert (
+        "&& ((github.event_name == 'merge_group' "
+        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main') "
+        "|| (github.event_name == 'pull_request' && github.event.pull_request.auto_merge != null)) "
+        """&& '["self-hosted","clud-linux-x64-mq"]' """
+        """|| '["self-hosted","clud-linux-x64"]') || '' }}"""
+    ) in routing
 
     # Forge-ci first: `lint-pool` reserves a Signal lease and falls back to the
     # Dell pool (`clud-linux-x64`), while forks and hosted mode stay hosted.
@@ -765,7 +774,6 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
             "|| needs.static.outputs.linux_x64_runner_labels }}"
         )
         assert expected in block, job
-
     selection = "needs.static.outputs.linux_x64_runner_labels"
     for job in ("static-checks", "test-linux-x64-integration", "test-linux-x64-harness"):
         block = _job_block(text, job)

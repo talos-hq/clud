@@ -52,20 +52,22 @@ def test_question_round_fits_two_ask_user_question_calls() -> None:
     assert call2, round_
     items = [i.strip() for i in call1.group(1).split(",")]
     items += [" ".join(i.split()) for i in call2.group(1).split(",")]
-    # U12: every item, at most 4 per call.
+    # U12: every item, at most 4 per call (#3163: PR stacking + unified Local gate).
     assert items == [
         "Dirty repo",
         "Regroup or Blocking feature PR",
         "Mode",
+        "PR stacking",
         "Models",
-        "Local CI",
-        "Scripts",
+        "Local gate",
         "Feature merge policy",
         "Problem reporting",
     ], items
     for item in items:
         for alternative in item.split(" or "):
             assert f"- **{alternative}" in round_, alternative
+    for opt in ("Up to 5 at a time", "Up to 10 at a time", "Just 1 at a time"):
+        assert opt in round_, opt
 
 
 def test_carry_is_offered_only_with_a_feature_stage() -> None:
@@ -99,7 +101,16 @@ def test_run_json_records_every_up_front_answer() -> None:
     assert block, record
     example = json.loads(block.group(1))
     # U14.
-    for key in ("mode", "preflight", "feature_merge", "problem_reporting", "tracks", "meta"):
+    for key in (
+        "mode",
+        "stack_size",
+        "holding_mode",
+        "preflight",
+        "feature_merge",
+        "problem_reporting",
+        "tracks",
+        "meta",
+    ):
         assert key in example, key
     assert set(example["preflight"]) >= {"action", "branch"}
     for action in ("`stash`", "`wip`", "`carry`", "`none`"):

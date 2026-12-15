@@ -4,6 +4,7 @@ use crate::daemon::types::{CtrlCProfile, SessionKind, SessionSnapshot};
 use crate::gc::Registry;
 use crate::launch_log::LaunchRecord;
 use std::io::Write;
+use std::net::TcpStream;
 
 /// Assert an HTTP status line carries `expected`, showing what it actually
 /// carried when it does not (#1160).
@@ -1108,35 +1109,41 @@ fn dashboard_state_does_not_wait_for_a_trickling_daemon_snapshot_peer() {
 fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
     let store = ToolTelemetryStore::new();
     let now = 1_700_000_000_000;
-    store.push_event(ToolEventIngest {
-        event: "start".to_string(),
-        id: "call-1".to_string(),
-        name: "hooks/check.py".to_string(),
-        start_time_ms: now - 5_000,
-        end_time_ms: None,
-        exit_code: None,
-        stderr_tail: None,
-    });
-    store.push_event(ToolEventIngest {
-        event: "finish".to_string(),
-        id: "call-1".to_string(),
-        name: "hooks/check.py".to_string(),
-        start_time_ms: now - 5_000,
-        end_time_ms: Some(now - 4_000),
-        exit_code: Some(2),
-        stderr_tail: Some("bad command".to_string()),
-    });
-    store.push_event(ToolEventIngest {
-        event: "finish".to_string(),
-        id: "call-2".to_string(),
-        name: "tools/ok.py".to_string(),
-        start_time_ms: now - 65_000,
-        end_time_ms: Some(now - 64_000),
-        exit_code: Some(0),
-        stderr_tail: None,
-    });
+    store
+        .push_event(ToolEventIngest {
+            event: "start".to_string(),
+            id: "call-1".to_string(),
+            name: "hooks/check.py".to_string(),
+            start_time_ms: now - 5_000,
+            end_time_ms: None,
+            exit_code: None,
+            stderr_tail: None,
+        })
+        .unwrap();
+    store
+        .push_event(ToolEventIngest {
+            event: "finish".to_string(),
+            id: "call-1".to_string(),
+            name: "hooks/check.py".to_string(),
+            start_time_ms: now - 5_000,
+            end_time_ms: Some(now - 4_000),
+            exit_code: Some(2),
+            stderr_tail: Some("bad command".to_string()),
+        })
+        .unwrap();
+    store
+        .push_event(ToolEventIngest {
+            event: "finish".to_string(),
+            id: "call-2".to_string(),
+            name: "tools/ok.py".to_string(),
+            start_time_ms: now - 65_000,
+            end_time_ms: Some(now - 64_000),
+            exit_code: Some(0),
+            stderr_tail: None,
+        })
+        .unwrap();
 
-    let view = store.view_at(now);
+    let view = store.view_at(now).unwrap();
     assert_eq!(view.entries.len(), 2);
     assert_eq!(view.entries[0].id, "call-1");
     assert_eq!(view.entries[0].exit_code, Some(2));
@@ -1958,4 +1965,152 @@ fn dashboard_state_serializes_board_repos_and_deserializes_legacy_json() {
     assert!(!idle_row.occupied);
     assert_eq!(idle_row.active_count, 0);
     assert_eq!(idle_row.idle_count, 1);
+}
+
+/// #3191: one client that sent headers and then stalled its body (and one
+/// that disconnected mid-request) used to wedge the single-threaded
+/// dispatcher forever, so every later request queued in CLOSE-WAIT. Both
+/// health and a board read must still answer.
+#[test]
+fn a_stalled_client_does_not_block_a_later_health_request() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let port = spawn_dashboard_with_activity(
+        dir.path().to_path_buf(),
+        None,
+        9999,
+        100,
+        empty_live_provider(),
+        TelemetryStore::new(),
+        ToolTelemetryStore::new(),
+        "stall-capability".to_string(),
+        "stall-token".to_string(),
+        None,
+        None,
+    )
+    .expect("dashboard spawned");
+    // Headers promise a body that never arrives; the socket stays open.
+    // Over 1 KiB so tiny_http hands it to the dispatcher unbuffered.
+    let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stalled
+        .write_all(
+            format!(
+                "POST /v1/board/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer stall-token\r\nContent-Length: 8192\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    // Wait until the dispatcher is reading the stalled body.
+    thread::sleep(Duration::from_millis(300));
+    // A second client hangs up halfway through its headers.
+    {
+        let mut gone = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        gone.write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127")
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let mut health = None;
+    while started.elapsed() < Duration::from_secs(15) {
+        if let Ok(body) = fetch_api_path(port, "/v1/health", Some("Bearer stall-token")) {
+            health = Some(body);
+            break;
+        }
+    }
+    let body = health.expect("/v1/health never answered behind a stalled client");
+    let health: serde_json::Value = serde_json::from_str(&body).expect("health JSON");
+    assert_eq!(health["status"], "ok");
+    let repos: serde_json::Value = serde_json::from_str(
+        &fetch_api_path(port, "/v1/board/repos", Some("Bearer stall-token"))
+            .expect("/v1/board/repos never answered behind a stalled client"),
+    )
+    .expect("repos JSON");
+    assert!(repos["repos"].is_array(), "{repos}");
+    drop(stalled);
+}
+
+/// #3206: a worker that outlives its deadline is abandoned (the caller
+/// answers 504 and closes the socket); one that finishes returns its value.
+#[test]
+fn run_bounded_abandons_work_past_its_deadline() {
+    assert_eq!(run_bounded(Duration::from_secs(30), || 7), Some(7));
+    let (release, gate) = mpsc::channel::<()>();
+    let pending = run_bounded(Duration::ZERO, move || {
+        // The caller holds the sender until the already-expired wait returns.
+        // A finite receive bounds this test even if that wait regresses.
+        let _ = gate.recv_timeout(Duration::from_secs(30));
+        1
+    });
+    drop(release);
+    assert_eq!(pending, None);
+}
+
+/// #3206: counted pools refuse past their cap and free on drop.
+#[test]
+fn counted_slots_refuse_past_the_cap_and_free_on_drop() {
+    static POOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let a = HandlerSlot::try_acquire(&POOL, 2).unwrap();
+    let _b = HandlerSlot::try_acquire(&POOL, 2).unwrap();
+    assert!(HandlerSlot::try_acquire(&POOL, 2).is_none());
+    drop(a);
+    assert!(HandlerSlot::try_acquire(&POOL, 2).is_some());
+}
+
+/// #3206 soak: hundreds of clients that connect and vanish (before any bytes,
+/// mid-headers, mid-body) must not leave the daemon holding their sockets.
+#[test]
+fn many_dropped_clients_leave_the_fd_count_bounded() {
+    if !crate::platform::host::LINUX {
+        return;
+    }
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let port = spawn_dashboard_with_activity(
+        dir.path().to_path_buf(),
+        None,
+        9999,
+        100,
+        empty_live_provider(),
+        TelemetryStore::new(),
+        ToolTelemetryStore::new(),
+        "soak-capability".to_string(),
+        "soak-token".to_string(),
+        None,
+        None,
+    )
+    .expect("dashboard spawned");
+    let fds = || crate::platform::host::open_fd_count().unwrap();
+    // Warm up so lazily opened handles are in the baseline.
+    let _ = fetch_api_path(port, "/v1/health", Some("Bearer soak-token"));
+    let before = fds();
+    for round in 0..400 {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        match round % 3 {
+            0 => {}
+            1 => {
+                let _ = client.write_all(b"GET /v1/board/repos HTTP/1.1\r\nHost: 127");
+            }
+            _ => {
+                let _ = client.write_all(
+                    format!(
+                        "POST /v1/board/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                         Authorization: Bearer soak-token\r\nContent-Length: 8192\r\n\r\n{{"
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        drop(client);
+    }
+    // The server must still answer, and the sockets must drain.
+    let answered = fetch_api_path(port, "/v1/health", Some("Bearer soak-token"));
+    assert!(answered.is_ok(), "health stopped answering after the soak");
+    let started = std::time::Instant::now();
+    let mut after = fds();
+    while after > before + 40 && started.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(250));
+        after = fds();
+    }
+    assert!(
+        after <= before + 40,
+        "fd count grew from {before} to {after} after 400 dropped clients"
+    );
 }

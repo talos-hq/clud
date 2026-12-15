@@ -295,3 +295,66 @@ fn summary_counts_unique_originators() {
     assert_eq!(snapshot.summary.originator_count, 2);
     assert_eq!(snapshot.summary.total_rss_bytes, 30);
 }
+
+/// Count the procfs stat files cached by a process-table walk. None off Linux.
+fn open_procfs_stat_fds() -> Option<usize> {
+    let fds = std::fs::read_dir("/proc/self/fd").ok()?;
+    Some(
+        fds.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| {
+                target.starts_with("/proc")
+                    && target
+                        .file_name()
+                        .is_some_and(|name| name == "stat" || name == "stat (deleted)")
+            })
+            .count(),
+    )
+}
+
+#[test]
+fn repeated_samples_keep_procfs_handles_bounded() {
+    if open_procfs_stat_fds().is_none() {
+        return;
+    }
+    // The sysinfo cache and fd table belong to the process. Other libtest
+    // threads can cache procfs handles while the sampler runs.
+    let output = crate::subprocess::capture_separate(
+        vec![
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            "--ignored".into(),
+            "--exact".into(),
+            "daemon::proc_sampler::tests::procfs_sampler_child".into(),
+        ],
+        Duration::from_secs(90),
+    )
+    .expect("run isolated process sampler test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.exit, 0, "{stdout}\n{stderr}\n{:?}", output.error);
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// #3191: repeated walks must keep the daemon sampler's stat cache within
+/// the configured cap even as the host process table changes.
+#[test]
+#[ignore = "run in a fresh test process by repeated_samples_keep_procfs_handles_bounded"]
+fn procfs_sampler_child() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let mut sampler = ProcSampler::new(
+        tmp.path().to_path_buf(),
+        DEFAULT_SAMPLE_INTERVAL_MS,
+        Arc::new(crate::process_scan::EnvScanCache::new()),
+    );
+    let ceiling = crate::cpu_banner::SYSINFO_OPEN_FILES_LIMIT;
+    for walk in 1..=21 {
+        let _ = sampler.sample(SampleCadence::Parked);
+        let open = open_procfs_stat_fds().expect("count sampler stat files");
+        assert!(
+            open <= ceiling,
+            "{open} stat handles open after walk {walk} (ceiling {ceiling})"
+        );
+    }
+}

@@ -50,20 +50,17 @@ impl Fetcher<'_, '_> {
     /// the caller's error, which the shim answers with the real `gh`.
     fn get(&mut self, endpoint: &str, etag: Option<&str>) -> Result<Response, ReadError> {
         self.requests += 1;
-        let response = self
-            .broker
-            .fetch_upstream(
-                self.read,
-                &UpstreamRequest {
-                    gh: self.read.gh,
-                    endpoint,
-                    hostname: self.read.hostname,
-                    env: self.read.env,
-                    if_none_match: etag,
-                    if_modified_since: None,
-                },
-            )
-            .map_err(ReadError::Failed)?;
+        let response = self.broker.fetch_upstream(
+            self.read,
+            &UpstreamRequest {
+                gh: self.read.gh,
+                endpoint,
+                hostname: self.read.hostname,
+                env: self.read.env,
+                if_none_match: etag,
+                if_modified_since: None,
+            },
+        )?;
         if let Some(rate) = response
             .header("x-ratelimit-remaining")
             .and_then(|v| v.parse().ok())
@@ -142,7 +139,11 @@ impl GhBroker {
                 return Merged::Served(Served::cache(render(plan, &state)));
             }
         }
-        if let Some(window) = self.deferral(read) {
+        let deferral = match self.deferral(read) {
+            Ok(deferral) => deferral,
+            Err(error) => return Merged::Served(Served::failed(error, 0, None)),
+        };
+        if let Some(window) = deferral {
             // Below the rate-limit floor: the stored pages, marked stale.
             // Without them the exact-URL path defers (or runs the real
             // `gh`) in turn.
@@ -157,11 +158,14 @@ impl GhBroker {
                 _ => Merged::Fallback(0),
             };
         }
-        let (flight, leader) = self.join_flight(&key);
+        let (flight, leader) = match self.join_flight(&key) {
+            Ok(flight) => flight,
+            Err(error) => return Merged::Served(Served::failed(error, 0, None)),
+        };
         if !leader {
             // The leader may have answered another page size: render ours
             // from the state it stored, if that state is wide enough.
-            return match flight.wait() {
+            return match self.await_flight(&key, &flight) {
                 Ok(_) => match store.collection(&key).ok().flatten() {
                     Some(state) if !self.unmergeable(&state) && state.width >= plan.width() => {
                         Merged::Served(Served::cache(render(plan, &state)))

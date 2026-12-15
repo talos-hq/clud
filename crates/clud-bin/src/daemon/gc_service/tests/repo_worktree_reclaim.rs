@@ -84,6 +84,7 @@ fn age_checkout(root: &Path, path: &Path) {
 #[test]
 fn published_idle_worktree_is_removed_and_recent_edit_is_spared() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(tmp.path());
     let origin = tmp.path().join("origin");
     fs::create_dir(&origin).unwrap();
     run_git(&origin, &["init", "--initial-branch=main"]);
@@ -184,6 +185,7 @@ fn same_path(a: &str, b: &Path) -> bool {
 #[test]
 fn janitor_quarantines_verified_partial_removal_and_keeps_unknown_files() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(tmp.path());
     let repo = tmp.path().join("repo");
     fs::create_dir(&repo).unwrap();
     run_git(&repo, &["init", "--initial-branch=main"]);
@@ -346,6 +348,7 @@ fn state_for(spare_reasons: &SpareReasons, path: &Path) -> (RepoWorktreeState, S
 )]
 fn a_real_tick_reclaims_only_the_squash_merged_clean_worktree() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(tmp.path());
     let root = tmp.path();
     let origin = root.join("origin");
     fs::create_dir_all(&origin).unwrap();
@@ -555,6 +558,7 @@ fn observe_mode_never_dispatches() {
 #[test]
 fn a_real_tick_reclaims_tmp_wt_landed_and_abandoned_empty_worktrees() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(tmp.path());
     let root = tmp.path();
     let origin = root.join("origin");
     fs::create_dir_all(&origin).unwrap();
@@ -669,6 +673,7 @@ fn a_real_tick_reclaims_tmp_wt_landed_and_abandoned_empty_worktrees() {
 #[test]
 fn a_real_tick_reclaims_only_old_empty_reservations() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(tmp.path());
     let wt_root =
         crate::gc::worktree_root::ensure_worktree_root_at(&tmp.path().join("home")).unwrap();
     let alloc = |suffix: &str| {
@@ -859,6 +864,7 @@ fn setup_submodule_repo(root: &Path) -> (PathBuf, PathBuf) {
 #[test]
 fn clean_merged_worktree_with_submodule_is_reclaimed() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let _mounts = NoContainerMounts::under(tmp.path());
     let (origin, repo) = setup_submodule_repo(tmp.path());
 
     let merged = tmp.path().join("wt-merged");

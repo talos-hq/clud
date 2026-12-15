@@ -17,9 +17,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,7 @@ use super::types::{
 use crate::ctrl_c_track::{self, CtrlCEvent};
 use crate::launch_log::{self, LaunchRecord};
 use crate::session_registry::LiveSession;
+use crate::sync::{Deadline, DeadlineTcpStream, Mutex, WaitError};
 
 #[path = "http_response.rs"]
 pub(crate) mod http_response;
@@ -149,6 +150,9 @@ pub struct TelemetryPidDetail {
     pub entries: Vec<TelemetryEntry>,
 }
 
+// The dashboard only snapshots or updates bounded in-memory telemetry buffers.
+const TELEMETRY_BUDGET: Duration = Duration::from_secs(2);
+
 /// In-memory telemetry sink shared between the HTTP listener and any
 /// other daemon component that wants to read it. Lifetime = daemon
 /// lifetime; restart wipes it (persistence is a follow-up).
@@ -169,18 +173,23 @@ impl TelemetryStore {
 
     /// Append one entry. Trims the per-PID ring buffer to `TELEMETRY_PER_PID_CAP`
     /// (drop-oldest).
-    pub fn push(&self, entry: TelemetryEntry) {
-        let mut guard = self.inner.lock().expect("telemetry store poisoned");
+    pub fn push(&self, entry: TelemetryEntry) -> Result<(), WaitError> {
+        let mut guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         let dq = guard.by_pid.entry(entry.parent_pid).or_default();
         dq.push_back(entry);
         while dq.len() > TELEMETRY_PER_PID_CAP {
             dq.pop_front();
         }
+        Ok(())
     }
 
     /// Per-PID summary keyed by parent_pid, sorted by last activity desc.
-    pub fn summary(&self) -> Vec<TelemetryPidSummary> {
-        let guard = self.inner.lock().expect("telemetry store poisoned");
+    pub fn summary(&self) -> Result<Vec<TelemetryPidSummary>, WaitError> {
+        let guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         let mut rows: Vec<_> = guard
             .by_pid
             .iter()
@@ -193,17 +202,20 @@ impl TelemetryStore {
                 }
             })
             .collect();
+        drop(guard);
         rows.sort_by_key(|row| std::cmp::Reverse(row.last_at_ms));
-        rows
+        Ok(rows)
     }
 
     /// Full per-PID detail or `None` if the PID has no entries.
-    pub fn detail(&self, pid: u32) -> Option<TelemetryPidDetail> {
-        let guard = self.inner.lock().expect("telemetry store poisoned");
-        guard.by_pid.get(&pid).map(|dq| TelemetryPidDetail {
+    pub fn detail(&self, pid: u32) -> Result<Option<TelemetryPidDetail>, WaitError> {
+        let guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
+        Ok(guard.by_pid.get(&pid).map(|dq| TelemetryPidDetail {
             parent_pid: pid,
             entries: dq.iter().cloned().collect(),
-        })
+        }))
     }
 }
 
@@ -273,15 +285,17 @@ impl ToolTelemetryStore {
         Self::default()
     }
 
-    pub fn push_event(&self, event: ToolEventIngest) {
-        let mut guard = self.inner.lock().expect("tool telemetry store poisoned");
+    pub fn push_event(&self, event: ToolEventIngest) -> Result<(), WaitError> {
+        let mut guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         match event.event.as_str() {
             "start" => {
                 if let Some(existing) = guard.entries.iter_mut().find(|entry| entry.id == event.id)
                 {
                     existing.name = event.name;
                     existing.start_time_ms = event.start_time_ms;
-                    return;
+                    return Ok(());
                 }
                 guard.entries.push_back(ToolCallEntry {
                     id: event.id,
@@ -319,20 +333,24 @@ impl ToolTelemetryStore {
             }
             _ => {}
         }
+        Ok(())
     }
 
-    pub fn view(&self) -> ToolTelemetryView {
+    pub fn view(&self) -> Result<ToolTelemetryView, WaitError> {
         self.view_at(current_unix_millis())
     }
 
-    fn view_at(&self, now_ms: u64) -> ToolTelemetryView {
-        let guard = self.inner.lock().expect("tool telemetry store poisoned");
+    fn view_at(&self, now_ms: u64) -> Result<ToolTelemetryView, WaitError> {
+        let guard = self
+            .inner
+            .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
         let mut entries: Vec<_> = guard.entries.iter().cloned().collect();
+        drop(guard);
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.start_time_ms));
-        ToolTelemetryView {
+        Ok(ToolTelemetryView {
             aggregate: tool_aggregate_at(&entries, now_ms),
             entries,
-        }
+        })
     }
 }
 
@@ -659,10 +677,6 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-)]
 fn run_dashboard_loop(
     server: Server,
     port: u16,
@@ -682,11 +696,124 @@ fn run_dashboard_loop(
     let gh_broker = Arc::new(crate::gh_broker::service::GhBroker::for_state_dir(
         &state_dir,
     ));
+    let ctx = Arc::new(DashboardCtx {
+        port,
+        access,
+        api_token,
+        state_dir,
+        gc_tx,
+        ipc_port,
+        started_at_unix,
+        live_sessions_provider,
+        stores,
+        activity: activity.clone(),
+        api_lifecycle,
+        gh_broker,
+    });
     for request in server.incoming_requests() {
-        let _connection_guard = activity.as_ref().map(DaemonActivity::start_connection);
-        let _activity_guard = test_activity
+        let connection_guard = activity.as_ref().map(DaemonActivity::start_connection);
+        let activity_guard = test_activity
             .as_ref()
             .map(TestRuntimeActivity::start_request);
+        // #3191: health is answered on the accept thread, so no handler,
+        // however stuck, can make the daemon look dead.
+        if request.method() == &Method::Get && request.url().split('?').next() == Some("/v1/health")
+        {
+            ctx.serve(request);
+            continue;
+        }
+        let Some(slot) = HandlerSlot::try_acquire(&ACTIVE_HANDLERS, MAX_IN_FLIGHT_HANDLERS) else {
+            respond_json(
+                request,
+                503,
+                br#"{"code":"busy","message":"too many requests in flight"}"#,
+            );
+            continue;
+        };
+        let worker_ctx = Arc::clone(&ctx);
+        let spawned = thread::Builder::new()
+            .name("clud-http-handler".to_string())
+            .stack_size(DASHBOARD_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let _slot = slot;
+                let _connection_guard = connection_guard;
+                let _activity_guard = activity_guard;
+                worker_ctx.serve(request);
+            });
+        if let Err(err) = spawned {
+            // The request moved into the failed closure and is dropped,
+            // which closes its socket instead of leaving it in CLOSE-WAIT.
+            eprintln!("[clud] note: dashboard handler thread spawn failed: {err}");
+        }
+    }
+}
+
+/// Most dashboard/API requests handled at once (#3191). The loop used to
+/// serve every request on one thread, so one handler blocked on a client that
+/// sent headers and then stalled its body wedged the whole API; every later
+/// connection was accepted and then sat in CLOSE-WAIT. Each request now runs
+/// on its own thread and a stuck one holds only its slot. Past the cap the
+/// loop answers 503 at once instead of queueing.
+const MAX_IN_FLIGHT_HANDLERS: usize = 64;
+
+static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) struct HandlerSlot(&'static AtomicUsize);
+
+impl HandlerSlot {
+    pub(super) fn try_acquire(count: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(count))
+    }
+}
+
+impl Drop for HandlerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Everything one dashboard/API request needs, shared by handler threads.
+struct DashboardCtx {
+    port: u16,
+    access: DashboardAccess,
+    api_token: String,
+    state_dir: PathBuf,
+    gc_tx: Option<mpsc::Sender<RegistryMsg>>,
+    ipc_port: u16,
+    started_at_unix: i64,
+    live_sessions_provider: LiveSessionsProvider,
+    stores: DashboardTelemetryStores,
+    activity: Option<DaemonActivity>,
+    api_lifecycle: Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
+    gh_broker: Arc<crate::gh_broker::service::GhBroker>,
+}
+
+impl DashboardCtx {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
+    )]
+    fn serve(&self, request: Request) {
+        let Self {
+            port,
+            access,
+            api_token,
+            state_dir,
+            gc_tx,
+            ipc_port,
+            started_at_unix,
+            live_sessions_provider,
+            stores,
+            activity,
+            api_lifecycle,
+            gh_broker,
+        } = self;
+        let (port, ipc_port, started_at_unix) = (*port, *ipc_port, *started_at_unix);
         let method = request.method().clone();
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
@@ -694,7 +821,7 @@ fn run_dashboard_loop(
         if path.starts_with("/v1/") {
             let authorized = access.allows_host(host.as_deref(), port)
                 && crate::dashboard_auth::allows_bearer(
-                    &api_token,
+                    api_token,
                     request_header(&request, "Authorization").as_deref(),
                 );
             if !authorized {
@@ -703,7 +830,7 @@ fn run_dashboard_loop(
                     401,
                     br#"{"code":"unauthorized","message":"bearer authentication required"}"#,
                 );
-                continue;
+                return;
             }
             match (method.clone(), path.as_str()) {
                 (Method::Get, "/v1/health") => {
@@ -716,30 +843,30 @@ fn run_dashboard_loop(
                 ),
                 _ => {
                     let Some(request) = super::board::handle(request, &method, &path, &url) else {
-                        continue;
+                        return;
                     };
                     let Some(request) = super::souls_http::handle(request, &method, &path, &url)
                     else {
-                        continue;
+                        return;
                     };
                     let Some(request) = super::api_session_inject::handle_http(
                         request,
                         &method,
                         &path,
-                        &api_lifecycle,
+                        api_lifecycle,
                     ) else {
-                        continue;
+                        return;
                     };
                     super::api_session_http::handle(
                         request,
                         method,
                         &path,
                         state_dir.clone(),
-                        &api_lifecycle,
+                        api_lifecycle,
                     )
                 }
             }
-            continue;
+            return;
         }
         let cookie = request_header(&request, "Cookie");
         let query_token = query_parameter(&url, "token");
@@ -751,25 +878,25 @@ fn run_dashboard_loop(
                 403,
                 json_error_bytes("dashboard capability required").as_slice(),
             );
-            continue;
+            return;
         }
         if query_token.as_deref() == Some(access.token()) {
-            respond_capability_bootstrap(request, &access, &path);
-            continue;
+            respond_capability_bootstrap(request, access, &path);
+            return;
         }
         // Telemetry detail route — `/telemetry/by-pid/<u32>`. Matched
         // first so the catch-all SPA fallback below never claims it.
         if method == Method::Get {
             if let Some(rest) = path.strip_prefix("/telemetry/by-pid/") {
                 handle_telemetry_detail(request, rest, &stores.telemetry);
-                continue;
+                return;
             }
         }
         match (method, path.as_str()) {
             (Method::Get, "/state.json") => {
                 handle_state(
                     request,
-                    &state_dir,
+                    state_dir,
                     gc_tx.as_ref(),
                     ipc_port,
                     started_at_unix,
@@ -788,7 +915,7 @@ fn run_dashboard_loop(
                 handle_purge(request, gc_tx.as_ref());
             }
             (Method::Post, "/proc/reap") => {
-                http_proc_reap::handle_reap(request, &state_dir);
+                http_proc_reap::handle_reap(request, state_dir);
             }
             (Method::Post, "/telemetry/log") => {
                 handle_telemetry_log(request, &stores.telemetry);
@@ -798,11 +925,14 @@ fn run_dashboard_loop(
             }
             (Method::Post, crate::gh_broker::READ_PATH) => {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
-                spawn_gh_route(request, Arc::clone(&gh_broker), guard, GhRoute::Read);
+                spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Read);
             }
             (Method::Post, crate::gh_broker::WATCH_PATH) => {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
-                spawn_gh_route(request, Arc::clone(&gh_broker), guard, GhRoute::Watch);
+                spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Watch);
+            }
+            (Method::Get, crate::gh_broker::PING_PATH) => {
+                respond_json(request, 200, br#"{"ok":true}"#);
             }
             (Method::Get, crate::gh_broker::LEDGER_PATH) => {
                 let (status, bytes) = gh_broker.handle_ledger();
@@ -997,54 +1127,58 @@ enum GhRoute {
 /// call over the limit is refused (503) and the waiter falls back to its
 /// own interval polling.
 const MAX_GH_WATCHES: usize = 32;
-static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `/gh/read` calls in flight at once (#3206). Each holds a thread while it
+/// reads its body and waits on GitHub; past the cap the shim gets a 503 and
+/// runs the real `gh`, so stuck reads cannot pile up without bound.
+const MAX_GH_READS: usize = 64;
+/// A read that has not answered by now gets a 504 and its socket closed. The
+/// shim's own read timeout is 45 s.
+const GH_READ_DEADLINE: Duration = Duration::from_secs(50);
+/// A watch blocks up to 55 s by design.
+const GH_WATCH_DEADLINE: Duration = Duration::from_secs(70);
+static GH_WATCHES: AtomicUsize = AtomicUsize::new(0);
+static GH_READS: AtomicUsize = AtomicUsize::new(0);
 
-/// Holds one of the [`MAX_GH_WATCHES`] slots until dropped.
-struct WatchSlot;
-
-impl WatchSlot {
-    fn take() -> Option<Self> {
-        use std::sync::atomic::Ordering;
-        GH_WATCHES
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < MAX_GH_WATCHES).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for WatchSlot {
-    fn drop(&mut self) {
-        GH_WATCHES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
+/// Run `work` on its own thread and wait at most `deadline` for its result.
+/// `None` means it is still running: the caller answers 504 and drops the
+/// connection, while the thread keeps its pool slot until it really ends.
+fn run_bounded<T: Send + 'static>(
+    deadline: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("clud-gh-work".to_string())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    rx.recv_timeout(deadline).ok()
 }
 
 /// #1743: answer one `/gh/read` or `/gh/watch` request on its own thread.
 /// An upstream fetch takes seconds, a watch up to a minute, and concurrent
 /// readers of one key must be able to join one fetch, so the dashboard loop
-/// never waits on the broker.
+/// never waits on the broker. #3206: both routes are counted, and a request
+/// that outlives its deadline is answered 504 so its socket closes.
 fn spawn_gh_route(
     mut request: Request,
     broker: Arc<crate::gh_broker::service::GhBroker>,
     guard: Option<super::activity::ActiveWorkGuard>,
     route: GhRoute,
 ) {
-    let slot = match route {
-        GhRoute::Read => None,
-        GhRoute::Watch => match WatchSlot::take() {
-            Some(slot) => Some(slot),
-            None => {
-                respond_json(request, 503, &json_error_bytes("too many gh watches"));
-                return;
-            }
-        },
+    let (counter, max, deadline) = match route {
+        GhRoute::Read => (&GH_READS, MAX_GH_READS, GH_READ_DEADLINE),
+        GhRoute::Watch => (&GH_WATCHES, MAX_GH_WATCHES, GH_WATCH_DEADLINE),
+    };
+    let Some(slot) = HandlerSlot::try_acquire(counter, max) else {
+        respond_json(request, 503, &json_error_bytes("too many gh requests"));
+        return;
     };
     let spawned = thread::Builder::new()
         .name("clud-gh-read".to_string())
         .spawn(move || {
             let _guard = guard;
-            let _slot = slot;
             let (status, bytes) = match read_body(&mut request) {
                 Ok(body) => {
                     let self_exe = std::env::current_exe().unwrap_or_default();
@@ -1054,10 +1188,19 @@ fn spawn_gh_route(
                         "HOME"
                     };
                     let home = std::env::var_os(home_key).map(PathBuf::from);
-                    match route {
-                        GhRoute::Read => broker.handle_http(&body, &self_exe, home.as_deref()),
-                        GhRoute::Watch => broker.handle_watch(&body, &self_exe, home.as_deref()),
-                    }
+                    // The slot moves with the work: a hung fetch keeps its
+                    // slot, so the cap bounds hung threads too.
+                    let outcome = run_bounded(deadline, move || {
+                        let _slot = slot;
+                        match route {
+                            GhRoute::Read => broker.handle_http(&body, &self_exe, home.as_deref()),
+                            GhRoute::Watch => {
+                                broker.handle_watch(&body, &self_exe, home.as_deref())
+                            }
+                        }
+                    });
+                    outcome
+                        .unwrap_or_else(|| (504, json_error_bytes("gh broker request timed out")))
                 }
                 Err(err) => (400, json_error_bytes(&format!("read body failed: {err}"))),
             };
@@ -1073,13 +1216,23 @@ fn spawn_gh_route(
 /// `/state.json#telemetry` field used to carry — no behavior change
 /// for the SPA's existing render code beyond the fetch destination.
 fn handle_telemetry_summary(request: Request, telemetry: &TelemetryStore) {
-    let summary = telemetry.summary();
-    match serde_json::to_vec(&summary) {
+    respond_telemetry(request, telemetry.summary());
+}
+
+fn respond_telemetry(request: Request, result: Result<impl Serialize, WaitError>) {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            respond_json(request, 503, &json_error_bytes(&error.to_string()));
+            return;
+        }
+    };
+    match serde_json::to_vec(&value) {
         Ok(bytes) => respond_json(request, 200, &bytes),
         Err(err) => respond_json(
             request,
             500,
-            json_error_bytes(&format!("serialize failed: {err}")).as_slice(),
+            &json_error_bytes(&format!("serialize failed: {err}")),
         ),
     }
 }
@@ -1111,7 +1264,7 @@ fn handle_telemetry_log(mut request: Request, telemetry: &TelemetryStore) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    telemetry.push(TelemetryEntry {
+    let result = telemetry.push(TelemetryEntry {
         parent_pid: payload.parent_pid,
         time_ms: payload.time_ms,
         received_at_ms,
@@ -1119,19 +1272,11 @@ fn handle_telemetry_log(mut request: Request, telemetry: &TelemetryStore) {
         cwd: payload.cwd,
         env: payload.env,
     });
-    respond_json(request, 200, b"{}");
+    respond_telemetry(request, result.map(|()| serde_json::json!({})));
 }
 
 fn handle_tools_summary(request: Request, tool_telemetry: &ToolTelemetryStore) {
-    let view = tool_telemetry.view();
-    match serde_json::to_vec(&view) {
-        Ok(bytes) => respond_json(request, 200, &bytes),
-        Err(err) => respond_json(
-            request,
-            500,
-            json_error_bytes(&format!("serialize failed: {err}")).as_slice(),
-        ),
-    }
+    respond_telemetry(request, tool_telemetry.view());
 }
 
 fn handle_tool_event(mut request: Request, tool_telemetry: &ToolTelemetryStore) {
@@ -1157,8 +1302,12 @@ fn handle_tool_event(mut request: Request, tool_telemetry: &ToolTelemetryStore) 
             return;
         }
     };
-    tool_telemetry.push_event(payload);
-    respond_json(request, 200, b"{}");
+    respond_telemetry(
+        request,
+        tool_telemetry
+            .push_event(payload)
+            .map(|()| serde_json::json!({})),
+    );
 }
 
 fn handle_telemetry_detail(request: Request, pid_str: &str, telemetry: &TelemetryStore) {
@@ -1173,18 +1322,13 @@ fn handle_telemetry_detail(request: Request, pid_str: &str, telemetry: &Telemetr
             return;
         }
     };
-    let detail = telemetry.detail(pid).unwrap_or(TelemetryPidDetail {
-        parent_pid: pid,
-        entries: Vec::new(),
+    let detail = telemetry.detail(pid).map(|detail| {
+        detail.unwrap_or(TelemetryPidDetail {
+            parent_pid: pid,
+            entries: Vec::new(),
+        })
     });
-    match serde_json::to_vec(&detail) {
-        Ok(bytes) => respond_json(request, 200, &bytes),
-        Err(err) => respond_json(
-            request,
-            500,
-            json_error_bytes(&format!("serialize failed: {err}")).as_slice(),
-        ),
-    }
+    respond_telemetry(request, detail);
 }
 
 fn respond_purge_reply(request: Request, reply: GcReply) {
@@ -1268,9 +1412,11 @@ fn query_parameter(url: &str, name: &str) -> Option<String> {
 /// Fetch `/state.json` from the running dashboard. Used by `clud ui --json`.
 pub fn fetch_state_json(port: u16, token: &str) -> io::Result<String> {
     use std::io::Write;
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // A local dashboard should answer the entire request within five seconds.
+    let mut stream = DeadlineTcpStream::connect(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Deadline::after(Duration::from_secs(5)),
+    )?;
     let req = format!(
         "GET /state.json HTTP/1.0\r\nHost: localhost:{port}\r\nCookie: {COOKIE_NAME}={token}\r\nConnection: close\r\n\r\n"
     );

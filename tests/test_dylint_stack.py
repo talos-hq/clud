@@ -34,6 +34,7 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert [p.name for p in LINT_DIRS] == [
         "ban_dirs_home_dir",
         "ban_manual_slash_normalize",
+        "ban_untimed_blocking",
         "enforce_platform_boundary",
     ]
     for lint_dir in LINT_DIRS:

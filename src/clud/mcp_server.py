@@ -559,6 +559,29 @@ async def _api(
     return await asyncio.to_thread(_http_json, endpoint, method, path, body, headers)
 
 
+async def _board_api(
+    endpoint: DaemonEndpoint, method: HttpMethod, path: str, body=None, headers=None
+) -> tuple[int, object]:
+    """:func:`_api` for board tools: a transport failure becomes a payload.
+
+    An uncaught timeout or connection error surfaced to the MCP client as a
+    bare "Error executing tool" with no text (#3191). Status ``0`` marks a
+    request that never got an HTTP response.
+    """
+    try:
+        return await _api(endpoint, method, path, body, headers)
+    except Exception as exc:  # any transport failure must reach the caller as text
+        detail = _describe_exc(exc)
+        return 0, {"error": f"daemon API unreachable: {endpoint.base_url}{path}: {detail}"}
+
+
+def _describe_exc(exc: BaseException) -> str:
+    """``TypeName: message``; never empty even when ``str(exc)`` is."""
+    reason = getattr(exc, "reason", None)
+    text = str(reason if reason is not None else exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def _append_fragment(deduped: list[str], part: str) -> None:
     if part and (not deduped or deduped[-1].strip() != part.strip()):
         deduped.append(part)
@@ -1636,7 +1659,7 @@ async def _agent_card(endpoint: DaemonEndpoint, identity: str) -> AgentCard:
     if not identity:
         return AgentCard()
     path = "/v1/board/agents/" + urllib.parse.quote(identity, safe="")
-    status, payload = await _api(endpoint, HttpMethod.GET, path)
+    status, payload = await _board_api(endpoint, HttpMethod.GET, path)
     if status != 200:
         return AgentCard()
     try:
@@ -1782,7 +1805,9 @@ async def board_status(
         facts.branch,
         lease_ttl_ms,
     )
-    status, payload = await _api(endpoint, HttpMethod.POST, "/v1/board/agents", update.to_wire())
+    status, payload = await _board_api(
+        endpoint, HttpMethod.POST, "/v1/board/agents", update.to_wire()
+    )
     if status != 200:
         return _dump({"error": f"status update failed ({status}): {payload}"})
     global _fallback_lease_claimed, _fallback_lease_endpoint
@@ -1816,7 +1841,7 @@ async def board_agents(
     path = "/v1/board/agents" + _board_query(
         parent=parent, repo=repo, cwd=cwd, active_only=active_only
     )
-    status, payload = await _api(endpoint, HttpMethod.GET, path)
+    status, payload = await _board_api(endpoint, HttpMethod.GET, path)
     if status != 200 or not isinstance(payload, dict):
         return _dump({"error": f"list failed ({status}): {payload}"})
     return _dump_page(payload)
@@ -1843,7 +1868,7 @@ async def board_repos(
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
     path = "/v1/board/repos" + _board_query(repo=repo, cwd=cwd, active_only=active_only)
-    status, payload = await _api(endpoint, HttpMethod.GET, path)
+    status, payload = await _board_api(endpoint, HttpMethod.GET, path)
     if status != 200 or not isinstance(payload, dict):
         return _dump({"error": f"repos list failed ({status}): {payload}"})
     return _dump_page(payload)
@@ -1865,7 +1890,9 @@ async def board_post(to: str, body: str, agent_id: str = "") -> str:
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
     message = BoardPost(to, _caller_identity(agent_id), body)
-    status, payload = await _api(endpoint, HttpMethod.POST, "/v1/board/messages", message.to_wire())
+    status, payload = await _board_api(
+        endpoint, HttpMethod.POST, "/v1/board/messages", message.to_wire()
+    )
     if status != 201:
         return _dump({"error": f"post failed ({status}): {payload}"})
     return _dump(payload)
@@ -1937,7 +1964,7 @@ async def _peek_unread_board_hint(endpoint: DaemonEndpoint) -> dict[str, object]
         }
     )
     try:
-        status, payload = await _api(endpoint, HttpMethod.GET, f"/v1/board/messages?{query}")
+        status, payload = await _board_api(endpoint, HttpMethod.GET, f"/v1/board/messages?{query}")
     except Exception:
         return None
     if status != 200 or not isinstance(payload, dict):
@@ -1998,7 +2025,7 @@ async def _board_read_poll(
             params["wait_ms"] = wait_ms
         params["after"] = cursor
         req_started = time.monotonic()
-        status, payload = await _api(
+        status, payload = await _board_api(
             endpoint, HttpMethod.GET, f"/v1/board/messages?{urllib.parse.urlencode(params)}"
         )
         if status != 200:

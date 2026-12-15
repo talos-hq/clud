@@ -125,7 +125,8 @@ jobs:
       source_ref: ${{ steps.source.outputs.ref }}
       # Queue on the Dell label even when every runner is busy. Trusted release
       # calls (`candidate_sha`) also use Forge-CI Dell runners (#3178); forks
-      # and `pull_request_target` stay hosted.
+      # and `pull_request_target` stay hosted. Auto-merge PRs, merge groups,
+      # and main pushes route to the priority lane (#1411, #3242).
       linux_x64_runner_labels: >-
         ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
             && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
@@ -133,7 +134,11 @@ jobs:
             && github.event_name != 'pull_request_target'
             && (github.event_name != 'pull_request'
                 || github.event.pull_request.head.repo.full_name == github.repository)
-            && '["self-hosted","clud-linux-x64"]' || '' }}
+            && ((github.event_name == 'merge_group'
+                 || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+                 || (github.event_name == 'pull_request' && github.event.pull_request.auto_merge != null))
+                && '["self-hosted","clud-linux-x64-mq"]'
+                || '["self-hosted","clud-linux-x64"]') || '' }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
@@ -537,7 +542,7 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
       - name: Set up soldr
-        uses: forge-ci/setup-soldr@6cc3d7195db208bd8705d3c38f167f1c2f7401a5 # #765 shared cook-store + Dylint nightly + #761 snapshot
+        uses: forge-ci/setup-soldr@77d2e8cf4712f3191eec44130e6d1e484980ea07 # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
         env:
           SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}

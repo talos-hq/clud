@@ -9179,6 +9179,49 @@ session leader so an operator's *shell* shares its ticket; the agent path has
 no PTY and needs requests, not a shell. Both share the 60-second keepalive and
 4-hour cap constants.
 
+**Amendment (#3121 stage 3, durations).** The idle window is gone. The
+person typing the password now chooses how long access lasts in the lokr
+window: Just this once (default), 1 hour, 8 hours or 24 hours. "Once" is
+truly one-shot: the command runs, `sudo -k`, and the leader exits; the old
+implicit five-minute cache contradicted what the dialog says. A longer
+choice is an absolute deadline counted from approval on a clock that counts
+suspend, not a window that each request extends, and the leader ends it at
+the deadline, on `--forget [--all]`, when the clud session process that
+asked exits, or when sudo refuses a refresh, always with `sudo -k`. The cap
+rises from 4 to 24 hours for local requests; `clud remote` keeps 4 hours
+(DD-216). Because 24 hours overrides the re-authentication interval an
+administrator set in sudoers (MITRE ATT&CK T1548.003), a root-owned
+`policy.toml` can cap it (`sudo.max_remember`) or forbid refreshing
+(`sudo.remember = "sudo-policy"`). clud learns whether sudo keeps a ticket
+at all and whether it is user-wide (`timestamp_type=global`), disables
+options that cannot be honoured with the reason, and says so in the helper
+line. `CLUD_SUDO_REMEMBER_SECS` now means: `0` hides the picker, a positive
+value caps grants. Grant start, end and (rate-limited) each privileged
+command during a grant raise a desktop notification. The threat model above
+is unchanged in kind and longer in time: for a grant's length, any process
+of this user that can reach the leader runs commands as root.
+
+**Amendment (#3121 stage 4, Windows).** Windows has no ticket to keep and no
+password clud could use: UAC elevates one process at a time on the secure
+desktop, and `CreateProcessWithLogonW` with an administrator's password still
+yields a filtered token. So the window clud shows first is lokr's `consent`
+kind (no field; command, reason, picker, Continue) and the "leader" is an
+elevated clud started through `ShellExecuteExW("runas")`: the broker. It is
+gsudo's credentials-cache model without gsudo (not bundled, not called;
+Sudo for Windows is off by default and has no cache). The pipe DACL admits
+the caller's SID for read/write only, deliberately without
+`FILE_CREATE_PIPE_INSTANCE`, so a same-user process cannot plant its own
+instance; Administrators own it, which also covers over-the-shoulder
+elevation where the broker runs as another account. Both ends check the
+peer is the same clud image, and the broker also checks the client descends
+from the session that asked. Output is relayed over the pipe rather than
+handing over console handles, which works the same across accounts and for
+piped agent stdio; the cost is that stdin is not forwarded. The threat model
+is the Unix one restated: for a grant's length, a medium-integrity process of
+this user that reaches the broker runs elevated, which removes the
+separation UAC gives for that time. The same picker text, cap and policy file
+(`%ProgramData%\clud\policy.toml`, Administrators/SYSTEM-owned) apply.
+
 ## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
 
 **Superseded in part by [DD-247](#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front):** no launch downloads the driver any more; only the rule that a server that can never start is not registered remains.
@@ -9286,4 +9329,18 @@ with the hidden `clud computer-use mcp-snapshot`.
 **Why not a background download at server start?** It would still fetch
 16-26 MB for sessions that never use the desktop, which is the cost this
 removes.
+
+## DD-248: `/grind` batches compatible work into configurable PR stacks with a universal combined-tip receipt and zero `--admin` merges
+
+**Status:** Accepted (#3163). Extends [DD-237](#dd-237-sequential-grind-is-a-coordinator-over-one-central-checkout-and-its-tailored-workflow-is-linted-by-simulation), [DD-096](#dd-096-the-feature-pr-is-the-single-closer-of-grind-issues-and-clud-grind-reconcile-reopens-early-closes), and [DD-241](#dd-241-the-gh-shim-applies-prooft-verification-to-admin-merges).
+
+**Context:** Landing one ready PR per goal saturates 25-90 minute merge queues (`N` queue cycles and `N-1` sibling hotspot conflicts). Production consolidation on `obs-rust/obs-studio` (`#6314`, `#6324`) proved that holding attested drafts and landing 5 compatible changes as one re-attested rollup PR cuts queue and CI load ~5x, while `forge-ci/soldr`'s 2026-12-09 post-stack breakage (`#4720`-`#4727`, repaired in `#4734`/`#4735`) proved that un-re-attested rollups or `--admin` queue bypasses break `main`. Furthermore, a fleet census across 8 repos showed zero CI workflows currently guard `pull_request` with `!github.event.pull_request.draft` (making draft PRs amplify CI to 6x on non-attested/shadow/lint-only repos), and DD-241's `gh` shim already fails closed on legacy feature-stage `--admin` merges.
+
+**Decision:**
+- **Single `/grind`, zero sprawl:** evolve `workflows/grind-coord.js` via `policy.stackSize` (`1` = existing 1-PR-per-goal path; `> 1` = holding bay + rollup assembly) and reuse `grind-worker` (central checkout) and `grind-chaperone` (watch/enqueue/tail-of-1 promotion/post-merge cleanup). Add no new grind skill variant, agent type, or duplicate workflow.
+- **Unified 2x4 question round:** run `grind/detect_gate.py` during preflight (before questions) and collapse `Local CI` + `Scripts` into **Local gate**, giving **PR stacking** (`Up to 5 at a time`, `Up to 10 at a time`, `Just 1 at a time`, or custom clamped at `20`) a first-class slot inside the 2-call x 4-question cap (DD-097).
+- **Capability-aware holding & recommendation:** recommend `Up to 5 at a time` on any repo with hosted CI/merge queue + a local repo gate (attested or non-attested), and `Just 1 at a time` when either is absent. Default `holding_mode` to `branch_only` whenever draft PRs would fire un-skipped full CI (`draft_pr` when fast-path attestation + `./push --draft` or draft-guarded workflows apply; `local_branch` if unfiltered `on: push:` triggers exist).
+- **Universal combined-tip receipt & stack hygiene:** every `assemble:`/`fixup:`/`eject:` must return a passing SHA-bound gate receipt (`gate_passed && verified_head_sha === head_sha && gate_commands_run.length > 0`), plus `prooft` attestation when `attestation.mode === "enforcing"`. Isolate trust-surface / `size:L+` / P0 / non-routine CI-tier goals (`standalone: true`), enforce soft diff-size early-flush (~2,000 LOC) and single-PR ejection, never burn GitHub's 10-closer auto-close slots on `Closes #<draft-pr>`, and close `#11+` issues post-merge.
+- **Orthogonal feature-branch mode & universal `--admin` ban:** ban `gh pr merge --admin` across every grind role in `block_bad_cmd_grind_caps.rs`, keep `grind/meta-*` orthogonal to `grind/stack-*`, and unify `clud grind reconcile` across both prefixes with a zero-spam marker-less happy path for `grind/stack-*` while keeping `no_overlap` scoped strictly to `grind/meta-*`.
+
 
