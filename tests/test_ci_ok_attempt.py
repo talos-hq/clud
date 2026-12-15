@@ -60,6 +60,6 @@ process.env.GITHUB_RUN_ATTEMPT = '2';
     harness = harness.replace("JOBS", json.dumps(jobs))
     result = process.run(
         ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, text=True, timeout=120,  # a hang ceiling; node startup takes seconds on a loaded runner
     )
     assert result.returncode == 0, result.stderr
