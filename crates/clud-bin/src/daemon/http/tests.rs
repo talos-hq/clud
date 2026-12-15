@@ -4,6 +4,7 @@ use crate::daemon::types::{CtrlCProfile, SessionKind, SessionSnapshot};
 use crate::gc::Registry;
 use crate::launch_log::LaunchRecord;
 use std::io::Write;
+use std::net::TcpStream;
 
 /// Assert an HTTP status line carries `expected`, showing what it actually
 /// carried when it does not (#1160).
@@ -1118,35 +1119,41 @@ fn dashboard_state_does_not_wait_for_a_trickling_daemon_snapshot_peer() {
 fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
     let store = ToolTelemetryStore::new();
     let now = 1_700_000_000_000;
-    store.push_event(ToolEventIngest {
-        event: "start".to_string(),
-        id: "call-1".to_string(),
-        name: "hooks/check.py".to_string(),
-        start_time_ms: now - 5_000,
-        end_time_ms: None,
-        exit_code: None,
-        stderr_tail: None,
-    });
-    store.push_event(ToolEventIngest {
-        event: "finish".to_string(),
-        id: "call-1".to_string(),
-        name: "hooks/check.py".to_string(),
-        start_time_ms: now - 5_000,
-        end_time_ms: Some(now - 4_000),
-        exit_code: Some(2),
-        stderr_tail: Some("bad command".to_string()),
-    });
-    store.push_event(ToolEventIngest {
-        event: "finish".to_string(),
-        id: "call-2".to_string(),
-        name: "tools/ok.py".to_string(),
-        start_time_ms: now - 65_000,
-        end_time_ms: Some(now - 64_000),
-        exit_code: Some(0),
-        stderr_tail: None,
-    });
+    store
+        .push_event(ToolEventIngest {
+            event: "start".to_string(),
+            id: "call-1".to_string(),
+            name: "hooks/check.py".to_string(),
+            start_time_ms: now - 5_000,
+            end_time_ms: None,
+            exit_code: None,
+            stderr_tail: None,
+        })
+        .unwrap();
+    store
+        .push_event(ToolEventIngest {
+            event: "finish".to_string(),
+            id: "call-1".to_string(),
+            name: "hooks/check.py".to_string(),
+            start_time_ms: now - 5_000,
+            end_time_ms: Some(now - 4_000),
+            exit_code: Some(2),
+            stderr_tail: Some("bad command".to_string()),
+        })
+        .unwrap();
+    store
+        .push_event(ToolEventIngest {
+            event: "finish".to_string(),
+            id: "call-2".to_string(),
+            name: "tools/ok.py".to_string(),
+            start_time_ms: now - 65_000,
+            end_time_ms: Some(now - 64_000),
+            exit_code: Some(0),
+            stderr_tail: None,
+        })
+        .unwrap();
 
-    let view = store.view_at(now);
+    let view = store.view_at(now).unwrap();
     assert_eq!(view.entries.len(), 2);
     assert_eq!(view.entries[0].id, "call-1");
     assert_eq!(view.entries[0].exit_code, Some(2));
@@ -2035,25 +2042,27 @@ fn a_stalled_client_does_not_block_a_later_health_request() {
 /// answers 504 and closes the socket); one that finishes returns its value.
 #[test]
 fn run_bounded_abandons_work_past_its_deadline() {
-    assert_eq!(run_bounded(Duration::from_secs(5), || 7), Some(7));
-    let started = std::time::Instant::now();
-    let slow = run_bounded(Duration::from_millis(200), || {
-        thread::sleep(Duration::from_secs(2));
+    assert_eq!(run_bounded(Duration::from_secs(30), || 7), Some(7));
+    let (release, gate) = mpsc::channel::<()>();
+    let pending = run_bounded(Duration::ZERO, move || {
+        // The caller holds the sender until the already-expired wait returns.
+        // A finite receive bounds this test even if that wait regresses.
+        let _ = gate.recv_timeout(Duration::from_secs(30));
         1
     });
-    assert_eq!(slow, None);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    drop(release);
+    assert_eq!(pending, None);
 }
 
 /// #3206: counted pools refuse past their cap and free on drop.
 #[test]
 fn counted_slots_refuse_past_the_cap_and_free_on_drop() {
     static POOL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let a = CountedSlot::take(&POOL, 2).unwrap();
-    let _b = CountedSlot::take(&POOL, 2).unwrap();
-    assert!(CountedSlot::take(&POOL, 2).is_none());
+    let a = HandlerSlot::try_acquire(&POOL, 2).unwrap();
+    let _b = HandlerSlot::try_acquire(&POOL, 2).unwrap();
+    assert!(HandlerSlot::try_acquire(&POOL, 2).is_none());
     drop(a);
-    assert!(CountedSlot::take(&POOL, 2).is_some());
+    assert!(HandlerSlot::try_acquire(&POOL, 2).is_some());
 }
 
 /// #3206 soak: hundreds of clients that connect and vanish (before any bytes,

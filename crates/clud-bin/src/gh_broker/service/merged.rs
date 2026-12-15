@@ -207,7 +207,11 @@ impl GhBroker {
         if let Err(error) = flight.stage(Stage::Budget) {
             return Merged::Served(Served::failed(error, 0, None));
         }
-        if let Some(window) = self.deferral(read) {
+        let deferral = match self.deferral(read) {
+            Ok(deferral) => deferral,
+            Err(error) => return Merged::Served(Served::failed(error, 0, None)),
+        };
+        if let Some(window) = deferral {
             // Below the rate-limit floor: the stored pages, marked stale.
             // Without them the exact-URL path defers (or runs the real
             // `gh`) in turn.

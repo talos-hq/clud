@@ -1,0 +1,36 @@
+#![deny(unknown_lints, ban_untimed_blocking)]
+#![allow(dead_code, unused_must_use)]
+
+use std::io::{Cursor, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{mpsc::Receiver, Condvar, MutexGuard};
+use std::time::Duration;
+
+struct Local;
+
+impl Local {
+    fn wait(&self) {}
+    fn recv(&self) {}
+    fn lock(&self) {}
+    fn join(&self) {}
+}
+
+fn timed<'a>(cv: &Condvar, guard: MutexGuard<'a, ()>, rx: &Receiver<()>, addr: &SocketAddr) {
+    let budget = Duration::from_millis(100);
+    cv.wait_timeout_while(guard, budget, |_| false);
+    rx.recv_timeout(budget);
+    TcpStream::connect_timeout(addr, budget);
+}
+
+fn unrelated() {
+    Local.wait();
+    Local.recv();
+    Local.join();
+    Local::lock(&Local);
+    let _item = Local::wait;
+    let mut buffer = Cursor::new(vec![1]);
+    buffer.write_all(&[1]);
+    buffer.read(&mut [0; 1]);
+}
+
+fn main() {}

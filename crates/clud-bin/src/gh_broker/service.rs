@@ -8,8 +8,10 @@
 //! dashboard, and concurrent reads of one key share one upstream request.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::sync::{Deadline, Mutex, WaitError};
 
 use base64::Engine as _;
 use kernal_api::hash::Sha256Hasher as Sha256;
@@ -75,6 +77,7 @@ pub enum ReadError {
     /// runs the real `gh`.
     Deferred,
     TimedOut,
+    Synchronization(WaitError),
     Failed(String),
 }
 
@@ -83,7 +86,7 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::TimedOut | ReadError::Failed(_) => Outcome::Error,
+            ReadError::TimedOut | ReadError::Synchronization(_) | ReadError::Failed(_) => Outcome::Error,
         }
     }
 }
@@ -278,7 +281,7 @@ pub struct GhBroker {
     clock: Clock,
     flights: Flights,
     budget: Budget,
-    reserve_pct: ReservePct,
+    reserve_pct: SettingsReserve,
     /// How a blocked subscription waits (ms); tests advance a fake clock.
     sleep: Sleep,
     /// How long a read joining another read's fetch waits for it (#3206).
@@ -293,17 +296,27 @@ pub type Sleep = Box<dyn Fn(u64) + Send + Sync>;
 
 /// The rate-limit reserve in percent, read when a refresh is due.
 pub type ReservePct = Box<dyn Fn() -> u64 + Send + Sync>;
+type SettingsReserve = Box<dyn Fn() -> Result<u64, WaitError> + Send + Sync>;
+
+// Flight state only publishes an Arc-backed response or updates the key map.
+const FLIGHT_STATE_BUDGET: Duration = Duration::from_secs(1);
+// Lazy redb opening can run filesystem recovery before publishing the store.
+const STORE_OPEN_BUDGET: Duration = Duration::from_secs(5);
+// The reserve cache only copies a timestamp and percentage under its lock.
+const RESERVE_CACHE_BUDGET: Duration = Duration::from_secs(1);
 
 /// The daemon's reserve: `CLUD_GH_BROKER_RESERVE_PCT`, else the setting
 /// `git.gh_read_broker_reserve_pct`, else 10%. The setting is re-read at
 /// most once a minute.
-fn reserve_from_settings() -> ReservePct {
+fn reserve_from_settings() -> SettingsReserve {
     let cache: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     Box::new(move || {
         let now = unix_ms();
-        if let Some((at, pct)) = *cache.lock().unwrap_or_else(|p| p.into_inner()) {
+        let cached =
+            *cache.lock_for(Deadline::after(RESERVE_CACHE_BUDGET), RESERVE_CACHE_BUDGET)?;
+        if let Some((at, pct)) = cached {
             if now.saturating_sub(at) < 60_000 {
-                return pct;
+                return Ok(pct);
             }
         }
         let env = std::env::var("CLUD_GH_BROKER_RESERVE_PCT").ok();
@@ -311,8 +324,9 @@ fn reserve_from_settings() -> ReservePct {
             .ok()
             .flatten();
         let pct = super::budget::reserve_pct_from(env.as_deref(), setting);
-        *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, pct));
-        pct
+        *cache.lock_for(Deadline::after(RESERVE_CACHE_BUDGET), RESERVE_CACHE_BUDGET)? =
+            Some((now, pct));
+        Ok(pct)
     })
 }
 
@@ -327,20 +341,13 @@ impl GhBroker {
     /// The daemon's broker: store opened lazily on the first read, real
     /// `gh` upstream, wall clock.
     pub fn for_state_dir(state_dir: &Path) -> Self {
-        let limit = std::env::var("CLUD_GH_BROKER_FLIGHT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|seconds| *seconds > 0)
-            .map_or(DEFAULT_FLIGHT_LIMIT, |seconds| {
-                Duration::from_secs(seconds.into())
-            });
-        Self::with_flight_limit(
+        let mut broker = Self::new(
             state_dir.join(super::STORE_FILE),
             Box::new(super::upstream::GhCli),
             Box::new(unix_ms),
-            limit,
-        )
-        .with_reserve(reserve_from_settings())
+        );
+        broker.reserve_pct = reserve_from_settings();
+        broker
     }
 
     pub fn new(store_path: PathBuf, upstream: Box<dyn Upstream>, clock: Clock) -> Self {
@@ -360,7 +367,7 @@ impl GhBroker {
             clock,
             flights: Flights::new(limit),
             budget: Budget::default(),
-            reserve_pct: Box::new(|| super::budget::DEFAULT_RESERVE_PCT),
+            reserve_pct: Box::new(|| Ok(super::budget::DEFAULT_RESERVE_PCT)),
             sleep: Box::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms))),
             flight_wait: FLIGHT_WAIT,
         }
@@ -384,7 +391,7 @@ impl GhBroker {
 
     /// Replace how the rate-limit reserve is read.
     pub fn with_reserve(mut self, reserve_pct: ReservePct) -> Self {
-        self.reserve_pct = reserve_pct;
+        self.reserve_pct = Box::new(move || Ok(reserve_pct()));
         self
     }
 
@@ -409,16 +416,21 @@ impl GhBroker {
 
     /// The window that defers `read`'s refresh, if it is below the floor
     /// and nobody is waiting at a terminal.
-    fn deferral(&self, read: &BrokerRead<'_>) -> Option<Window> {
+    fn deferral(&self, read: &BrokerRead<'_>) -> Result<Option<Window>, ReadError> {
         if read.interactive {
-            return None;
+            return Ok(None);
         }
+        let reserve = (self.reserve_pct)().map_err(ReadError::Synchronization)?;
         self.budget
-            .deferred(&read.identity(), (self.reserve_pct)(), (self.clock)())
+            .deferred(&read.identity(), reserve, (self.clock)())
+            .map_err(ReadError::Synchronization)
     }
 
     fn store(&self) -> Result<Arc<Store>, ReadError> {
-        let mut slot = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = self
+            .store
+            .lock_for(Deadline::after(STORE_OPEN_BUDGET), STORE_OPEN_BUDGET)
+            .map_err(ReadError::Synchronization)?;
         if let Some(store) = slot.as_ref() {
             return Ok(Arc::clone(store));
         }
@@ -557,7 +569,11 @@ impl GhBroker {
         if let Err(error) = flight.stage(Stage::Budget) {
             return Served::failed(error, 0, None);
         }
-        if let Some(window) = self.deferral(read) {
+        let deferral = match self.deferral(read) {
+            Ok(deferral) => deferral,
+            Err(error) => return Served::failed(error, 0, None),
+        };
+        if let Some(window) = deferral {
             // Below the floor: the stored copy, marked stale, or the real
             // `gh`. Never a fetch, never an invented body.
             if let Err(error) = flight.stage(Stage::StoreGet) {
@@ -700,6 +716,7 @@ impl GhBroker {
                 error_json("deferred below the rate-limit floor; nothing stored"),
             ),
             (Err(ReadError::TimedOut), _) => (504, error_json("gh broker flight timed out")),
+            (Err(ReadError::Synchronization(error)), _) => (503, error_json(&error.to_string())),
             (Err(ReadError::Failed(error)), _) => (502, error_json(&error)),
         }
     }
@@ -829,9 +846,3 @@ impl Drop for Landing<'_> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod phase2_tests;
