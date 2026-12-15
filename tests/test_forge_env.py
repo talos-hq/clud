@@ -530,3 +530,142 @@ def test_probe_relocates_cargo_home_when_registry_src_is_unwritable(
 
     exported = _parse_kv(github_env)
     assert Path(exported["CARGO_HOME"]).resolve() == (tool_cache / "clud-cargo").resolve()
+
+
+@pytest.mark.parametrize("bad_slot", ["..", ".", ".lease", ".warm", "/.lease", "../escape"])
+def test_probe_rejects_traversal_and_reserved_slot_names(
+    tmp_path: Path, bad_slot: str
+) -> None:
+    """R2-CL-02a: traversal / dotfile FORGE_SLOT_NAME falls back to a safe slot under root."""
+    zccache_mount = tmp_path / "forge-zccache"
+    zccache_mount.mkdir()
+    runner_temp = tmp_path / "temp"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "FORGE_SLOT_NAME": bad_slot,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_ID": "3001",
+        "GITHUB_JOB": "lint",
+    }
+    contract = forge_env.probe(env, "lint", runner_temp, ws)
+    assert contract.cache_mode == "node"
+    root = (zccache_mount / "clud-host-ci" / "lint").resolve()
+    slot = Path((runner_temp / forge_env.STATE_FILE).read_text(encoding="utf-8").strip()).resolve()
+    assert slot.parent == root, f"slot {slot} escaped cache root {root}"
+    assert slot.name == "slot-0"
+    assert not (root.parent / forge_env.LEASE).exists()
+    assert not (root / forge_env.LEASE).exists()
+
+
+def test_probe_refuses_to_heal_symlinked_cargo_registry_src(tmp_path: Path) -> None:
+    """R2-CL-05a: symlinked $CARGO_HOME/registry/src must be skipped with victim untouched."""
+    zccache_mount = tmp_path / "forge-zccache"
+    zccache_mount.mkdir()
+    victim_index = tmp_path / "victim-root" / "index.crates.io-abc123"
+    victim_crate = victim_index / "victim-crate-1.0.0"
+    victim_crate.mkdir(parents=True)
+    victim_file = victim_crate / "important.txt"
+    victim_file.write_text("do not delete", encoding="utf-8")
+    old_ts = os.path.getmtime(victim_crate) - 600
+    os.utime(victim_crate, (old_ts, old_ts))
+
+    cargo_home = tmp_path / "cargo"
+    (cargo_home / "registry").mkdir(parents=True)
+    (cargo_home / "registry" / "src").symlink_to(tmp_path / "victim-root", target_is_directory=True)
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_HOME": str(cargo_home),
+        "GITHUB_EVENT_NAME": "push",
+    }
+    forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
+
+    assert victim_crate.is_dir(), "symlinked registry/src must not delete victim dir"
+    assert victim_file.read_text(encoding="utf-8") == "do not delete"
+
+
+def test_probe_heals_stale_crate_dir_with_read_only_files_and_subdir(tmp_path: Path) -> None:
+    """R2-CL-05b: stale half-extracted crate containing read-only files/dirs is still purged."""
+    zccache_mount = tmp_path / "forge-zccache"
+    zccache_mount.mkdir()
+    cargo_home = tmp_path / "cargo"
+    index_dir = cargo_home / "registry" / "src" / "index.crates.io-abc123"
+    corrupt_ro = index_dir / "corrupt-ro-1.0.0"
+    ro_subdir = corrupt_ro / "src"
+    ro_subdir.mkdir(parents=True)
+    ro_file = ro_subdir / "lib.rs"
+    ro_file.write_text("// partial\n", encoding="utf-8")
+
+    # Make file and parent subdir read-only (0o444 / 0o555) to defeat bare shutil.rmtree.
+    ro_file.chmod(0o444)
+    ro_subdir.chmod(0o555)
+    old_ts = os.path.getmtime(corrupt_ro) - 300
+    os.utime(corrupt_ro, (old_ts, old_ts))
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-fsx3mn2-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "ZCCACHE_CACHE_DIR": str(zccache_mount),
+        "CARGO_HOME": str(cargo_home),
+        "GITHUB_EVENT_NAME": "push",
+    }
+    try:
+        forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
+    finally:
+        if ro_subdir.exists():
+            ro_subdir.chmod(0o755)
+        if ro_file.exists():
+            ro_file.chmod(0o644)
+
+    assert not corrupt_ro.exists(), "read-only stale crate dir must be purged"
+
+
+def test_release_rechecks_lease_owner_after_sealing_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-CL-05b: takeover during _seal_dylint_warm must prevent deleting the new owner's lease."""
+    soldr_mount = tmp_path / "forge-soldr"
+    soldr_mount.mkdir()
+    runner_temp = tmp_path / "temp-a"
+    ws = tmp_path / "ws-a"
+    ws.mkdir()
+
+    env = {
+        "RUNNER_ENVIRONMENT": "self-hosted",
+        "RUNNER_NAME": "dell-jw22zc3-dyn-talos-hq-1",
+        "FORGE_NODE_CACHE": "1",
+        "FORGE_NODE_CACHE_TRUST": "trusted",
+        "SOLDR_CACHE_DIR": str(soldr_mount),
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_RUN_ID": "2002",
+        "GITHUB_JOB": "lint",
+    }
+    contract = forge_env.probe(env, "lint", runner_temp, ws)
+    assert contract.cache_mode == "node"
+    assert forge_env.attach_dylint(runner_temp, ws, env=env) is True
+    slot = Path((runner_temp / forge_env.STATE_FILE).read_text(encoding="utf-8").strip())
+    lease_owner = slot / forge_env.LEASE / "owner"
+
+    def takeover_during_seal(sealed_slot: Path) -> None:
+        (sealed_slot / forge_env.LEASE / "owner").write_text(
+            "9999/lint/mid-seal-takeover\n", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(forge_env, "_seal_dylint_warm", takeover_during_seal)
+    forge_env.release(runner_temp, success=True)
+
+    assert (slot / forge_env.LEASE).is_dir(), "must not remove lease taken over during warm seal"
+    assert lease_owner.read_text(encoding="utf-8").strip() == "9999/lint/mid-seal-takeover"

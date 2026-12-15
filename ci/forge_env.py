@@ -288,9 +288,51 @@ def _relocate_cargo_home_fallback(
     return EnvEntry("CARGO_HOME", str(dest))
 
 
-def _heal_cargo_index_dir(index_dir: Path, now: float) -> bool:
+def _is_within_root(path: Path, root_resolved: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root_resolved)
+    except OSError:
+        return False
+
+
+def _heal_cargo_crate_dir(
+    crate_dir: Path,
+    now: float,
+    registry_src_resolved: Path,
+) -> bool:
+    """Purge one stale half-extracted crate dir; return False if removal fails."""
+    try:
+        st = crate_dir.lstat()
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return True
+    if not _is_within_root(crate_dir, registry_src_resolved) or (crate_dir / CARGO_OK).exists():
+        return True
+    age = now - st.st_mtime
+    if age <= CORRUPT_CRATE_AGE_SECS:
+        return True
+    try:
+        _rmtree_read_only_tolerant(crate_dir)
+    except OSError as exc:
+        print(f"::warning::forge_env: could not remove corrupt crate dir {crate_dir}: {exc}")
+        return False
+    print(
+        f"::warning::forge_env: removed stale half-extracted crate dir "
+        f"{crate_dir} (missing {CARGO_OK}, age {age:.0f}s)"
+    )
+    return True
+
+
+def _heal_cargo_index_dir(
+    index_dir: Path,
+    now: float,
+    registry_src_resolved: Path,
+) -> bool:
     """Purge stale half-extracted crate dirs missing .cargo-ok; return False if unwritable."""
     if index_dir.is_symlink() or not index_dir.is_dir():
+        return True
+    if not _is_within_root(index_dir, registry_src_resolved):
         return True
     if not os.access(index_dir, os.W_OK | os.X_OK):
         return False
@@ -298,29 +340,20 @@ def _heal_cargo_index_dir(index_dir: Path, now: float) -> bool:
         entries = list(index_dir.iterdir())
     except OSError:
         return False
-    for crate_dir in entries:
-        if crate_dir.is_symlink() or not crate_dir.is_dir():
-            continue
-        if (crate_dir / CARGO_OK).exists():
-            continue
-        try:
-            age = now - crate_dir.stat().st_mtime
-        except OSError:
-            continue
-        if age <= CORRUPT_CRATE_AGE_SECS:
-            continue
-        try:
-            shutil.rmtree(crate_dir)
-        except OSError as exc:
-            print(
-                f"::warning::forge_env: could not remove corrupt crate dir {crate_dir}: {exc}"
-            )
-            return False
-        print(
-            f"::warning::forge_env: removed stale half-extracted crate dir "
-            f"{crate_dir} (missing {CARGO_OK}, age {age:.0f}s)"
-        )
-    return True
+    return all(_heal_cargo_crate_dir(c, now, registry_src_resolved) for c in entries)
+
+
+def _scan_cargo_registry_src(registry_src: Path) -> bool:
+    """Return True if registry_src is writable and all index dirs healed cleanly."""
+    if not os.access(registry_src, os.W_OK | os.X_OK):
+        return False
+    try:
+        index_dirs = list(registry_src.iterdir())
+    except OSError:
+        return False
+    now = time.time()
+    registry_src_resolved = registry_src.resolve()
+    return all(_heal_cargo_index_dir(d, now, registry_src_resolved) for d in index_dirs)
 
 
 def _heal_cargo_registry(
@@ -335,22 +368,14 @@ def _heal_cargo_registry(
     raw_cargo = relocated_cargo or env.get("CARGO_HOME", "").strip()
     if not raw_cargo:
         return relocations
-    registry_src = Path(raw_cargo) / "registry" / "src"
-    if not registry_src.is_dir():
+    cargo_root = Path(raw_cargo)
+    registry_dir = cargo_root / "registry"
+    registry_src = registry_dir / "src"
+    if any(p.is_symlink() for p in (cargo_root, registry_dir, registry_src)):
         return relocations
-    unwritable = not os.access(registry_src, os.W_OK | os.X_OK)
-    if not unwritable:
-        now = time.time()
-        try:
-            index_dirs = list(registry_src.iterdir())
-        except OSError:
-            unwritable = True
-        else:
-            for index_dir in index_dirs:
-                if not _heal_cargo_index_dir(index_dir, now):
-                    unwritable = True
-                    break
-    if not unwritable or relocated_cargo is not None:
+    if not registry_src.is_dir() or _scan_cargo_registry_src(registry_src):
+        return relocations
+    if relocated_cargo is not None:
         return relocations
     fallback = _relocate_cargo_home_fallback(
         env,
@@ -414,19 +439,24 @@ def _retry_read_only_cleanup(
     remove(path)
 
 
+def _rmtree_read_only_tolerant(path: Path) -> None:
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_retry_read_only_cleanup)
+    else:
+        shutil.rmtree(
+            path,
+            onerror=lambda remove, entry, exc_info: _retry_read_only_cleanup(
+                remove, entry, exc_info[1]
+            ),
+        )
+
+
 def _discard_tree(path: Path) -> None:
     try:
         if path.is_symlink():
             path.unlink()
-        elif sys.version_info >= (3, 12):
-            shutil.rmtree(path, onexc=_retry_read_only_cleanup)
         else:
-            shutil.rmtree(
-                path,
-                onerror=lambda remove, entry, exc_info: _retry_read_only_cleanup(
-                    remove, entry, exc_info[1]
-                ),
-            )
+            _rmtree_read_only_tolerant(path)
     except FileNotFoundError:
         pass
     except OSError as exc:
@@ -611,7 +641,16 @@ def _log_mount_headroom(workspace: Path, env: Mapping[str, str]) -> None:
 
 
 def _sanitize_slot_name(raw: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip()).strip("-")
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("."):
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", stripped).strip("-")
+    if not cleaned or cleaned.startswith(".") or cleaned in (".", ".."):
+        return ""
+    named = cleaned.strip(".-")
+    if not named or named in (".", "..") or named.startswith("."):
+        return ""
+    return named
 
 
 def _lease_slot(
@@ -624,8 +663,14 @@ def _lease_slot(
     raw_identity = env.get("FORGE_SLOT_NAME", "").strip() or env.get("OBS_RUNNER_NAME", "").strip()
     if raw_identity:
         named = _sanitize_slot_name(raw_identity)
-        if named and _try_lease(root / named, owner, now):
-            return root / named
+        if named:
+            candidate = root / named
+            if (
+                not candidate.is_symlink()
+                and candidate.resolve().parent == root.resolve()
+                and _try_lease(candidate, owner, now)
+            ):
+                return candidate
     for i in range(SLOTS):
         candidate = root / f"slot-{i}"
         if _try_lease(candidate, owner, now):
@@ -928,7 +973,7 @@ def release(runner_temp: Path, *, success: bool = False) -> None:
         if success and attached.is_file() and still_owned:
             _seal_dylint_warm(slot)
     finally:
-        if still_owned:
+        if still_owned and _lease_still_owned_by(slot, expected_owner):
             shutil.rmtree(slot / LEASE, ignore_errors=True)
         else:
             print(
