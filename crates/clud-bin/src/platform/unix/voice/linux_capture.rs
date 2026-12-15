@@ -1,11 +1,12 @@
 #![cfg(target_os = "linux")]
 
+use crate::sync::Mutex;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use running_process::{
@@ -88,12 +89,9 @@ impl LinuxCapture {
             .map_err(|err| format!("failed to wait for arecord process: {err}"))?;
 
         self.reader_done.store(true, Ordering::Release);
-        let reader_result = self
-            .reader
-            .take()
-            .expect("arecord reader thread exists")
-            .join()
-            .map_err(|_| "arecord reader thread panicked".to_string())?;
+        let reader = self.reader.take().expect("arecord reader thread exists");
+        let reader_result = crate::sync::join_bounded(reader)
+            .ok_or_else(|| "arecord reader thread panicked or hung".to_string())?;
 
         let stderr_text = captured_stderr_text(&self.process);
         let _ = fs::remove_dir_all(&self.capture_dir);
@@ -216,7 +214,7 @@ fn append_pcm16le_samples(
 
     if !converted.is_empty() {
         samples
-            .lock()
+            .lock_bounded()
             .map_err(|_| "microphone sample buffer lock poisoned".to_string())?
             .extend(converted);
     }

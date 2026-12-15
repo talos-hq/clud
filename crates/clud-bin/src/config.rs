@@ -253,8 +253,7 @@ fn run_editor(argv: Vec<String>) -> Result<(), String> {
     process
         .start()
         .map_err(|error| format!("failed to start editor: {error}"))?;
-    let exit_code = process
-        .wait(None)
+    let exit_code = crate::sync::wait_process_exit(&process)
         .map_err(|error| format!("failed to wait for editor: {error}"))?;
     if exit_code == 0 {
         Ok(())

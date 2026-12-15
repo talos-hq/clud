@@ -152,13 +152,19 @@ fn deliver(process: &NativePtyProcess, tx: &mpsc::SyncSender<Message>, message: 
         Err(mpsc::TrySendError::Disconnected(_)) => return false,
         Err(mpsc::TrySendError::Full(message)) => message,
     };
-    let _reader = process.reader.state.lock();
+    let Ok(_reader) = crate::sync::lock_foreign(
+        &process.reader.state,
+        crate::sync::Deadline::after(crate::sync::DEFAULT_LOCK_BUDGET),
+    ) else {
+        return false;
+    };
     loop {
-        let closing = process
-            .handles
-            .lock()
-            .ok()
-            .is_none_or(|handles| handles.is_none());
+        let closing = crate::sync::lock_foreign(
+            &process.handles,
+            crate::sync::Deadline::after(crate::sync::DEFAULT_LOCK_BUDGET),
+        )
+        .ok()
+        .is_none_or(|handles| handles.is_none());
         if closing {
             return false;
         }

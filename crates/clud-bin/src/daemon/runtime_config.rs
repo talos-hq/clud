@@ -1,5 +1,6 @@
+use crate::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -41,10 +42,7 @@ impl TestRuntimeActivity {
     }
 
     pub(super) fn note_activity(&self, now: Instant) {
-        *self
-            .last_activity
-            .lock()
-            .expect("test runtime activity mutex poisoned") = now;
+        *self.last_activity.lock_bounded().expect("lock deadline") = now;
     }
 
     pub(super) fn start_request(&self) -> TestRuntimeRequestGuard {
@@ -56,10 +54,7 @@ impl TestRuntimeActivity {
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> (Duration, usize) {
-        let last = *self
-            .last_activity
-            .lock()
-            .expect("test runtime activity mutex poisoned");
+        let last = *self.last_activity.lock_bounded().expect("lock deadline");
         (
             now.saturating_duration_since(last),
             self.active_requests.load(Ordering::Acquire),

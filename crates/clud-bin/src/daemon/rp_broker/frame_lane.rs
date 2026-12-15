@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+
+use crate::sync::Mutex;
 use std::thread;
 
 use interprocess::local_socket::traits::Listener as _;

@@ -30,7 +30,7 @@ pub fn wait_child(
     recorder: &crate::shim_telemetry::Recorder,
 ) -> i32 {
     let forwarding = unix_signals::Forwarding::install(child.id());
-    let status = child.wait();
+    let status = crate::sync::wait_child_exit(&mut child);
     drop(forwarding);
     match status {
         Ok(status) => match status.signal() {

@@ -25,7 +25,7 @@ impl VoiceWorker {
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
         std::thread::spawn(move || {
-            while let Ok(command) = command_rx.recv() {
+            while let Some(command) = crate::sync::recv_idle(&command_rx) {
                 match command {
                     WorkerCommand::Transcribe { audio } => {
                         let result = transcribe_audio(&config, &audio);

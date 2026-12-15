@@ -56,7 +56,7 @@ pub(crate) fn merge_extra_rx(
                 std::thread::Builder::new()
                     .name("clud-extra-rx-merge".into())
                     .spawn(move || {
-                        while let Ok(chunk) = input.recv() {
+                        while let Some(chunk) = crate::sync::recv_idle(&input) {
                             if tx.send(chunk).is_err() {
                                 break;
                             }
@@ -85,7 +85,7 @@ impl Drop for SharedRxLease {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = crate::sync::join_bounded(thread);
         }
     }
 }
@@ -100,7 +100,7 @@ impl Drop for SharedRxLease {
 /// under its mutex and never moves it; the returned [`SharedRxLease`]
 /// stops that forwarder when the iteration ends.
 fn lease_shared_rx(
-    shared: &std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
+    shared: &std::sync::Arc<crate::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
 ) -> (std::sync::mpsc::Receiver<Vec<u8>>, SharedRxLease) {
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -110,7 +110,7 @@ fn lease_shared_rx(
         .name("clud-dnd-lease".into())
         .spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
-                let received = match shared.lock() {
+                let received = match shared.lock_bounded() {
                     Ok(guard) => guard.recv_timeout(SHARED_RX_LEASE_POLL),
                     Err(_) => break,
                 };
@@ -554,11 +554,11 @@ mod tests {
             .map(|(_, value)| value.as_str())
     }
 
-    type SharedRx = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>;
+    type SharedRx = std::sync::Arc<crate::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>;
 
     fn shared_channel() -> (std::sync::mpsc::Sender<Vec<u8>>, SharedRx) {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        (tx, std::sync::Arc::new(std::sync::Mutex::new(rx)))
+        (tx, std::sync::Arc::new(crate::sync::Mutex::new(rx)))
     }
 
     /// #1360: a drop in iteration N > 0 must reach that iteration's child.

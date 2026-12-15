@@ -34,7 +34,9 @@
 //! in `main.rs` don't need a `cfg`. The OSC stripper is platform-agnostic because
 //! the PTY pump runs on every platform.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use crate::sync::Mutex;
+
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -163,9 +165,7 @@ pub fn title_state_cell() -> &'static Arc<Mutex<TitleState>> {
 pub fn set_for_current_cwd() {
     let basename = current_cwd_basename().unwrap_or_else(|| "?".to_string());
     let title = title_for_cwd_name(&basename);
-    let mut state = title_state_cell()
-        .lock()
-        .expect("title state mutex poisoned");
+    let mut state = title_state_cell().lock_bounded().expect("lock deadline");
     state.base_title = title.clone();
     state.cpu_alert = None;
     drop(state);
@@ -537,8 +537,8 @@ mod tests {
         // the keeper would idle forever. Verify the value is captured.
         set_for_current_cwd();
         let stored = title_state_cell()
-            .lock()
-            .expect("title state mutex")
+            .lock_bounded()
+            .expect("lock deadline")
             .base_title
             .clone();
         assert!(

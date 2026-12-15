@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+
+use crate::sync::Mutex;
 
 use running_process::broker::protocol::Frame;
 use running_process::NativeProcess;

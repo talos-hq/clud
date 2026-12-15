@@ -1,9 +1,10 @@
+use crate::sync::Mutex;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command; // running-process: command-builder
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use std::{cmp::Ordering, fmt};
@@ -912,7 +913,7 @@ pub(super) fn send_worker_message(
     message: &WorkerClientMessage,
     format: DaemonWireFormat,
 ) -> io::Result<()> {
-    let mut guard = writer.lock().expect("writer mutex poisoned");
+    let mut guard = writer.lock_bounded().expect("lock deadline");
     write_worker_message(&mut guard, message, format)
 }
 
@@ -927,7 +928,7 @@ pub(super) fn write_worker_message(
 }
 
 pub(super) fn shutdown_worker_connection(writer: &Arc<Mutex<TcpStream>>) -> io::Result<()> {
-    let guard = writer.lock().expect("writer mutex poisoned");
+    let guard = writer.lock_bounded().expect("lock deadline");
     guard.shutdown(Shutdown::Both)
 }
 

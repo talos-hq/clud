@@ -1124,7 +1124,7 @@ fn run_argv_passthrough(argv: Vec<String>, env: Vec<(String, String)>) -> io::Re
         address_space_limit_bytes: None,
     });
     process.start().map_err(io::Error::other)?;
-    process.wait(None).map_err(io::Error::other)
+    crate::sync::wait_process_exit(&process).map_err(io::Error::other)
 }
 
 fn run_argv_capture(
@@ -1144,7 +1144,7 @@ fn run_argv_capture(
         address_space_limit_bytes: None,
     });
     process.start().map_err(io::Error::other)?;
-    let exit_code = process.wait(None).map_err(io::Error::other)?;
+    let exit_code = crate::sync::wait_process_exit(&process).map_err(io::Error::other)?;
     Ok(running_process::RunOutput {
         stdout: process.captured_stdout().concat(),
         stderr: process.captured_stderr().concat(),
@@ -1189,7 +1189,7 @@ fn ensure_managed_python(tools_root: &Path, env: &[(String, String)]) -> io::Res
         address_space_limit_bytes: None,
     });
     process.start().map_err(io::Error::other)?;
-    let code = process.wait(None).map_err(io::Error::other)?;
+    let code = crate::sync::wait_process_exit(&process).map_err(io::Error::other)?;
     if code != 0 {
         return Err(io::Error::other(format!(
             "`uv python install {MANAGED_PYTHON_VERSION}` failed with exit code {code}"

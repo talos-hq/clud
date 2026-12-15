@@ -1,10 +1,11 @@
 //! Shell text budget at the Claude-to-Codex subscription bridge boundary.
 //! Complete edge lines survive; the recovery marker is additional to the budget.
+use crate::sync::Mutex;
 use kernal_api::hash::Sha256Hasher as Sha256;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 static SPILLS: OnceLock<Mutex<HashMap<[u8; 32], PathBuf>>> = OnceLock::new();
 
@@ -28,7 +29,7 @@ pub(crate) fn cap(text: &str, limit: usize) -> io::Result<String> {
     // Stable pointers keep replayed history byte-identical across turns.
     let mut spills = SPILLS
         .get_or_init(Mutex::default)
-        .lock()
+        .lock_bounded()
         .map_err(|error| io::Error::other(error.to_string()))?;
     let key: [u8; 32] = *Sha256::digest(text.as_bytes()).as_bytes();
     if let Some(path) = spills.get(&key) {

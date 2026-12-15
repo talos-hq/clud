@@ -1,6 +1,7 @@
+use crate::sync::Mutex;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use crossterm::execute;
@@ -326,23 +327,29 @@ impl KeyboardEnhancementTracker {
     /// operations (`CSI > ... u` and `CSI < ... u`) count; ordinary CSI-u key
     /// events such as Ctrl+C are deliberately ignored.
     pub fn observe(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().expect("keyboard tracker lock");
+        let mut state = self.state.lock_bounded().expect("lock deadline");
         for &byte in bytes {
             observe_keyboard_enhancement_byte(&mut state, byte);
         }
         drop(state);
-        self.modes.lock().expect("child modes lock").observe(bytes);
+        self.modes
+            .lock_bounded()
+            .expect("lock deadline")
+            .observe(bytes);
     }
 
     fn take_unbalanced_pushes(&self) -> usize {
-        let mut state = self.state.lock().expect("keyboard tracker lock");
+        let mut state = self.state.lock_bounded().expect("lock deadline");
         std::mem::take(&mut state.unbalanced_pushes)
     }
 
     /// The bytes that turn off the modes the child left on; see
     /// [`child_modes`].
     fn take_mode_reset(&self) -> Vec<u8> {
-        self.modes.lock().expect("child modes lock").take_reset()
+        self.modes
+            .lock_bounded()
+            .expect("lock deadline")
+            .take_reset()
     }
 
     /// Everything needed to undo what the observed output left on the terminal,
@@ -1100,7 +1107,7 @@ fn spawn_pump_forwarder<T, F>(
     let spawned = std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            while let Ok(message) = rx.recv() {
+            while let Some(message) = crate::sync::recv_idle(&rx) {
                 if tx.send(wrap(message)).is_err() {
                     break;
                 }

@@ -1,8 +1,8 @@
+use crate::sync::Mutex;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -48,7 +48,7 @@ fn base_event(op: &str) -> Map<String, Value> {
 
 fn append_event_line(path: &Path, event: &Value) -> io::Result<()> {
     let mut writer = WRITER
-        .lock()
+        .lock_bounded()
         .map_err(|_| io::Error::other("daemon event log writer lock poisoned"))?;
     if writer.as_ref().is_some_and(|cached| cached.path != path) {
         *writer = None;

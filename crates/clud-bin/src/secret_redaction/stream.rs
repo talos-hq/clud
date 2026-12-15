@@ -1,8 +1,9 @@
 //! Restore Anthropic SSE frames while keeping a bounded suffix per block.
 
+use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -65,7 +66,7 @@ impl Frames {
         };
         let shared = Arc::clone(&self.session);
         let mut session = shared
-            .lock()
+            .lock_bounded()
             .map_err(|_| io::Error::other("secret redaction state unavailable"))?;
         let mut before = String::new();
         let changed = match document.get("type").and_then(Value::as_str) {
@@ -188,7 +189,7 @@ impl Frames {
     pub fn finish(&mut self) -> io::Result<String> {
         let shared = Arc::clone(&self.session);
         let mut session = shared
-            .lock()
+            .lock_bounded()
             .map_err(|_| io::Error::other("secret redaction state unavailable"))?;
         Ok(self.flush(&mut session, None))
     }

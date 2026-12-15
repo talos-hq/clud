@@ -53,9 +53,10 @@
 //! forwarded as far as the good rules got it and the problem is reported to
 //! the bridge log by [`apply`]'s [`Outcome::problems`].
 
+use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -762,7 +763,7 @@ pub fn active() -> Option<Arc<PayloadRules>> {
     let source = resolve_source()?;
     let (modified, len) = fingerprint(source.path());
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().ok()?;
+    let mut guard = cache.lock_bounded().ok()?;
     if let Some(cached) = guard.as_ref() {
         if cached.source == source && cached.modified == modified && cached.len == len {
             return Some(Arc::clone(&cached.rules));

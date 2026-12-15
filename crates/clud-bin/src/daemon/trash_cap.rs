@@ -15,9 +15,9 @@
 //! in the delete audit, and leaves the registry row for the GC tick's trash
 //! reaper, which drops rows whose path is gone.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// Entries younger than this are never evicted for size.
@@ -114,9 +114,7 @@ pub fn enforce_at(trash_root: &Path, max_bytes: u64, now: SystemTime) -> CapRepo
         return report;
     };
     let mut facts = Vec::new();
-    let mut cache = SIZE_CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut cache = SIZE_CACHE.lock_bounded().expect("lock deadline");
     let cache = cache.get_or_insert_with(HashMap::new);
     let mut seen = Vec::new();
     for entry in entries.flatten() {

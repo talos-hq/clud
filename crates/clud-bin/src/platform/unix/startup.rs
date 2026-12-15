@@ -153,8 +153,8 @@ mod tests {
     fn first_press_on_non_windows_exits() {
         use std::sync::atomic::Ordering;
         let _guard = crate::ctrl_c_track::test_state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_bounded()
+            .expect("lock deadline");
         reset_handler_state();
         let interrupted = AtomicBool::new(false);
 
@@ -178,8 +178,8 @@ mod tests {
     #[test]
     fn ctrl_c_press_on_non_windows_records_ctrl_c_event_kind() {
         let _guard = crate::ctrl_c_track::test_state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_bounded()
+            .expect("lock deadline");
         reset_handler_state();
         let interrupted = AtomicBool::new(false);
 

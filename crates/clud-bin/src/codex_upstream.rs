@@ -27,10 +27,10 @@
 //! rather than carrying the library's message, because those messages embed
 //! the URL and would put the endpoint into logs.
 
+use crate::sync::Mutex;
 use std::error::Error as _;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::codex_auth::{self, SubscriptionCredentials};
@@ -835,8 +835,8 @@ impl<C: CredentialSource> UpstreamClient<C> {
     pub(crate) fn credential_target(&self) -> Result<UpstreamTarget, UpstreamError> {
         if let Some(target) = self
             .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .clone()
         {
             return Ok(target);
@@ -878,7 +878,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Ok(std::borrow::Cow::Borrowed(body));
         };
         let mut session = session
-            .lock()
+            .lock_bounded()
             .map_err(|_| UpstreamError::Transport("secret redaction unavailable"))?;
         session.add_known(
             target
@@ -986,10 +986,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             if cancel.load(Ordering::Acquire) {
                 return Err(UpstreamError::Cancelled);
             }
-            *self
-                .last_target
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+            *self.last_target.lock_bounded().expect("lock deadline") = Some(target.clone());
             match self.attempt(&target, body, cancel, deadline, sink, delivered) {
                 Ok(bytes) => {
                     return Ok(StreamOutcome {
@@ -1145,10 +1142,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.last_target.lock_bounded().expect("lock deadline") = Some(target.clone());
         let request = self
             .identity_request(&target, &target.images_url(), "application/json")
             .timeout(self.config.overall_timeout);
@@ -1215,10 +1209,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.last_target.lock_bounded().expect("lock deadline") = Some(target.clone());
         let request = self
             .identity_request(&target, &target.compact_url(), "application/json")
             .timeout(self.config.overall_timeout);
@@ -1279,10 +1270,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.last_target.lock_bounded().expect("lock deadline") = Some(target.clone());
         let request = self
             .identity_request(&target, &target.alpha_search_url(), "application/json")
             .timeout(self.config.overall_timeout);
@@ -1351,10 +1339,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.last_target.lock_bounded().expect("lock deadline") = Some(target.clone());
         let request = self
             .identity_request(&target, &target.images_url(), "text/event-stream")
             .timeout(self.config.overall_timeout);
@@ -1603,10 +1588,11 @@ fn wait_or_cancel(total: Duration, cancel: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Mutex;
     use std::io::Write;
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[test]
     fn codex_client_version_matches_verified_model_catalog_version() {
@@ -1691,8 +1677,8 @@ mod tests {
                         let _ = stream.read_exact(&mut body);
                     }
                     thread_requests
-                        .lock()
-                        .unwrap()
+                        .lock_bounded()
+                        .expect("lock deadline")
                         .push(format!("{head}{}", String::from_utf8_lossy(&body)));
 
                     let index = thread_hits.fetch_add(1, Ordering::AcqRel);
@@ -1721,7 +1707,7 @@ mod tests {
         }
 
         fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
+            self.requests.lock_bounded().expect("lock deadline").clone()
         }
     }
 
@@ -1931,8 +1917,8 @@ mod tests {
             )
             .unwrap();
         let token = shared
-            .lock()
-            .unwrap()
+            .lock_bounded()
+            .expect("lock deadline")
             .redact_text("sk-test-key")
             .into_owned();
         let requests = server.requests();

@@ -12,11 +12,11 @@
 //! so that startup is never blocked by a pathological repo: if the
 //! deadline trips, stderr reports a partial-scan note instead of stalling.
 
+use crate::sync::Mutex;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Issue #556: pass 1 — the in-process git-index reader (fast path for tracked
@@ -262,7 +262,7 @@ fn collect(root: &Path, deadline: Duration) -> Report {
                 return WalkState::Continue;
             }
             let rel = path.strip_prefix(&root).unwrap_or(path).to_path_buf();
-            hits.lock().unwrap().push(LargeFile {
+            hits.lock_bounded().expect("lock deadline").push(LargeFile {
                 rel_path: rel,
                 size: md.len(),
             });
@@ -271,7 +271,7 @@ fn collect(root: &Path, deadline: Duration) -> Report {
     });
 
     let timed_out = start.elapsed() >= deadline;
-    let mut files = hits.into_inner().unwrap();
+    let mut files = hits.into_inner();
     files.sort_by_key(|file| std::cmp::Reverse(file.size));
     let total = files.len();
     files.truncate(REPORT_LIMIT);

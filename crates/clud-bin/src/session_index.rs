@@ -15,10 +15,10 @@
 //! interaction — tools still run, just without lifecycle tracking. This
 //! keeps `clud tool run` runnable in CI / minimal containers.
 
+use crate::sync::Mutex;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
@@ -219,7 +219,7 @@ pub fn allocate_next_id(ctx: &SessionContext) -> io::Result<u32> {
 /// `read_to_string` cannot hit EOF mid-object.
 pub fn append_event(ctx: &SessionContext, event: &IndexEvent) -> io::Result<()> {
     let _guard = APPEND_LOCK
-        .lock()
+        .lock_bounded()
         .map_err(|_| io::Error::other("session index append lock poisoned"))?;
     fs::create_dir_all(ctx.tools_dir())?;
     // Buffer schema-versioned payload + trailing newline into one allocation

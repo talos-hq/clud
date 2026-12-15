@@ -229,13 +229,11 @@ fn install_rm_with(
     proceed: &dyn Fn(&Path) -> bool,
 ) -> std::io::Result<Option<PathBuf>> {
     use crate::file_lock::FileExt;
+    use crate::sync::Mutex;
     use std::fs::OpenOptions;
-    use std::sync::Mutex;
 
     static LOCAL_INSTALL_LOCK: Mutex<()> = Mutex::new(());
-    let _local_guard = LOCAL_INSTALL_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let _local_guard = LOCAL_INSTALL_LOCK.lock_bounded().expect("lock deadline");
     let state = home.join(".clud/state");
     std::fs::create_dir_all(&state)?;
     let lock = OpenOptions::new()

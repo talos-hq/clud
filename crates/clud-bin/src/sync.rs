@@ -76,6 +76,92 @@ pub fn join<T>(handle: JoinHandle<T>, deadline: Deadline) -> Result<T, JoinError
     }
 }
 
+/// Longest a single supervised wait blocks before it re-arms.
+const SUPERVISE_SLICE: Duration = Duration::from_millis(500);
+/// Default budget for joining a worker that is already shutting down.
+pub const DEFAULT_JOIN_BUDGET: Duration = Duration::from_secs(10);
+
+/// Join a worker during shutdown. A worker that panicked or misses
+/// `DEFAULT_JOIN_BUDGET` yields `None`; the unfinished thread is detached.
+pub fn join_bounded<T>(handle: JoinHandle<T>) -> Option<T> {
+    match join(handle, Deadline::after(DEFAULT_JOIN_BUDGET)) {
+        Ok(value) => Some(value),
+        Err(JoinError::TimedOut(_)) => {
+            eprintln!("[clud] worker thread missed its join deadline; detaching");
+            None
+        }
+        Err(JoinError::Panicked(_)) => None,
+    }
+}
+
+/// Receive from a long-lived worker queue. Every wait is bounded by a
+/// slice; `None` means all senders are gone.
+pub fn recv_idle<T>(receiver: &Receiver<T>) -> Option<T> {
+    loop {
+        match receiver.recv_timeout(SUPERVISE_SLICE) {
+            Ok(value) => return Some(value),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// Wait for a child within an explicit deadline.
+pub fn wait_process(
+    process: &running_process::NativeProcess,
+    deadline: Deadline,
+) -> Result<i32, running_process::ProcessError> {
+    process.wait(Some(deadline.remaining()))
+}
+
+/// Supervise a child that runs as long as the user's command does. Each
+/// wait is bounded by a slice, so the caller never parks inside one call.
+pub fn wait_process_exit(
+    process: &running_process::NativeProcess,
+) -> Result<i32, running_process::ProcessError> {
+    loop {
+        match process.wait(Some(SUPERVISE_SLICE)) {
+            Err(running_process::ProcessError::Timeout) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Acquire a standard-library mutex owned by a dependency, which cannot be
+/// swapped for [`Mutex`]. Waiting is a bounded `try_lock` backoff.
+pub fn lock_foreign<T>(
+    mutex: &std::sync::Mutex<T>,
+    deadline: Deadline,
+) -> Result<std::sync::MutexGuard<'_, T>, WaitError> {
+    let mut pause = Duration::from_micros(50);
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(WaitError::TimedOut);
+        }
+        thread::sleep(pause.min(remaining));
+        pause = (pause * 2).min(Duration::from_millis(5));
+    }
+}
+
+/// Wait for a std child that runs as long as its caller's command. Each
+/// check is a `try_wait`; the pause backs off to a few milliseconds.
+pub fn wait_child_exit(child: &mut std::process::Child) -> io::Result<std::process::ExitStatus> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
 /// A notification paired with a predicate protected by a boundary mutex.
 #[derive(Debug, Default)]
 pub struct Condvar(Event);
@@ -109,12 +195,36 @@ pub fn wait_until<'a, T>(
     mutex.lock_at(deadline, hold_for, site)
 }
 
+/// How long a short in-memory critical section may wait for its lock.
+pub const DEFAULT_LOCK_BUDGET: Duration = Duration::from_secs(30);
+/// How long such a guard may be held before the watchdog reports it.
+pub const DEFAULT_HOLD_BUDGET: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Default)]
 pub struct Mutex<T>(parking_lot::Mutex<T>);
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         Self(parking_lot::Mutex::new(value))
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    /// Lock with the process-wide default budget. A timeout is a deadlock
+    /// bug in the caller, so most sites treat it as fatal.
+    #[track_caller]
+    pub fn lock_bounded(&self) -> Result<MutexGuard<'_, T>, WaitError> {
+        self.lock_at(
+            Deadline::after(DEFAULT_LOCK_BUDGET),
+            DEFAULT_HOLD_BUDGET,
+            Location::caller(),
+        )
     }
 
     #[track_caller]
@@ -175,6 +285,16 @@ pub struct RwLock<T>(parking_lot::RwLock<T>);
 impl<T> RwLock<T> {
     pub const fn new(value: T) -> Self {
         Self(parking_lot::RwLock::new(value))
+    }
+
+    #[track_caller]
+    pub fn read_bounded(&self) -> Result<impl Deref<Target = T> + '_, WaitError> {
+        self.read_for(Deadline::after(DEFAULT_LOCK_BUDGET), DEFAULT_HOLD_BUDGET)
+    }
+
+    #[track_caller]
+    pub fn write_bounded(&self) -> Result<impl DerefMut<Target = T> + '_, WaitError> {
+        self.write_for(Deadline::after(DEFAULT_LOCK_BUDGET), DEFAULT_HOLD_BUDGET)
     }
 
     #[track_caller]

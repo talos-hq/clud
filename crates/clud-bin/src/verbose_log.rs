@@ -1,7 +1,8 @@
+use crate::sync::Mutex;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static LAUNCH_START: OnceLock<Instant> = OnceLock::new();
@@ -19,7 +20,7 @@ pub fn enable_file_logging() -> io::Result<PathBuf> {
     let (path, file) = create_launch_log_file(&dir)?;
     let file_slot = LOG_FILE.get_or_init(|| Mutex::new(None));
     *file_slot
-        .lock()
+        .lock_bounded()
         .map_err(|err| io::Error::other(err.to_string()))? = Some(file);
     Ok(path)
 }
@@ -29,7 +30,7 @@ pub fn log(message: impl std::fmt::Display) {
     let line = format!("{:.2} {}", start.elapsed().as_secs_f64(), message);
     crate::loop_console::eprint_diagnostic(&line);
     if let Some(file_slot) = LOG_FILE.get() {
-        if let Ok(mut guard) = file_slot.lock() {
+        if let Ok(mut guard) = file_slot.lock_bounded() {
             if let Some(file) = guard.as_mut() {
                 let _ = writeln!(file, "{line}");
                 let _ = file.flush();

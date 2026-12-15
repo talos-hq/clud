@@ -1,9 +1,9 @@
 //! Interactive dashboard for headless loop children. Never runs beside a child TUI.
+use crate::sync::Mutex;
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -40,7 +40,7 @@ pub(crate) fn eprint_diagnostic(line: &str) {
         eprintln!("{line}");
         return;
     }
-    match DEFERRED_DIAGNOSTICS.lock() {
+    match DEFERRED_DIAGNOSTICS.lock_bounded() {
         Ok(mut deferred) if deferred.len() < MAX_DEFERRED_DIAGNOSTICS => {
             deferred.push(line.to_owned());
         }
@@ -60,7 +60,7 @@ pub(crate) use diagnostic;
 
 fn take_deferred_diagnostics() -> Vec<String> {
     DEFERRED_DIAGNOSTICS
-        .lock()
+        .lock_bounded()
         .map(|mut deferred| std::mem::take(&mut *deferred))
         .unwrap_or_default()
 }
@@ -969,7 +969,8 @@ mod tests {
         DASHBOARD_ACTIVE.store(true, Ordering::SeqCst);
         eprint_diagnostic("later");
         DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
-        let held = std::mem::take(&mut *DEFERRED_DIAGNOSTICS.lock().unwrap());
+        let held =
+            std::mem::take(&mut *DEFERRED_DIAGNOSTICS.lock_bounded().expect("lock deadline"));
         assert!(held.contains(&"later".to_owned()));
     }
 

@@ -26,8 +26,9 @@
 //! `WriteConsoleInputW` call lives in the Windows-only thin wrapper
 //! [`write_to_console_input`].
 
+use crate::sync::Mutex;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::console_drop_target::DropInjector;
 
@@ -141,7 +142,7 @@ pub fn pty_master_injector(master: Arc<Mutex<Box<dyn Write + Send>>>) -> DropInj
             return;
         }
         let payload = join_paths_for_injection(paths);
-        if let Ok(mut guard) = master.lock() {
+        if let Ok(mut guard) = master.lock_bounded() {
             // Best-effort: a failed write here can't be surfaced to the
             // user from inside the OLE callback. Drop silently.
             let _ = guard.write_all(payload.as_bytes());
@@ -173,7 +174,7 @@ pub fn bracketed_pty_master_injector(master: Arc<Mutex<Box<dyn Write + Send>>>) 
         if payload.is_empty() {
             return;
         }
-        if let Ok(mut guard) = master.lock() {
+        if let Ok(mut guard) = master.lock_bounded() {
             let _ = guard.write_all(&payload);
             let _ = guard.flush();
         }
@@ -357,7 +358,10 @@ mod tests {
         struct VecWriter(Arc<Mutex<Vec<u8>>>);
         impl Write for VecWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                self.0
+                    .lock_bounded()
+                    .expect("lock deadline")
+                    .extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -372,7 +376,7 @@ mod tests {
         let injector = pty_master_injector(master);
         injector(&[r"C:\a.txt".to_string(), r"C:\b.txt".to_string()]);
 
-        let got = captured.lock().unwrap().clone();
+        let got = captured.lock_bounded().expect("lock deadline").clone();
         assert_eq!(got, b"C:\\a.txt\nC:\\b.txt ");
     }
 
@@ -381,7 +385,10 @@ mod tests {
         struct VecWriter(Arc<Mutex<Vec<u8>>>);
         impl Write for VecWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                self.0
+                    .lock_bounded()
+                    .expect("lock deadline")
+                    .extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -395,7 +402,7 @@ mod tests {
         let injector = pty_master_injector(master);
         injector(&[]);
 
-        assert!(captured.lock().unwrap().is_empty());
+        assert!(captured.lock_bounded().expect("lock deadline").is_empty());
     }
 
     #[test]
@@ -403,7 +410,10 @@ mod tests {
         struct VecWriter(Arc<Mutex<Vec<u8>>>);
         impl Write for VecWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                self.0
+                    .lock_bounded()
+                    .expect("lock deadline")
+                    .extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -421,7 +431,7 @@ mod tests {
             String::new(),
         ]);
 
-        let got = captured.lock().unwrap().clone();
+        let got = captured.lock_bounded().expect("lock deadline").clone();
         assert_eq!(
             got,
             b"\x1b[200~C:\\pic.png\x1b[201~\x1b[200~\"C:\\My Folder\\shot 1.png\"\x1b[201~"

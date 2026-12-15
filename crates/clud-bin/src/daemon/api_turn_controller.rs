@@ -279,9 +279,9 @@ pub(super) fn launch_claimed_turn_with_client_env(
     let wait_turn = turn.id;
     thread::spawn(move || {
         let _overlay = overlay;
-        let code = wait_process.wait(None).unwrap_or(1);
+        let code = crate::sync::wait_process_exit(&wait_process).unwrap_or(1);
         drop(admission);
-        let result = drain_handle.join().ok().flatten();
+        let result = crate::sync::join_bounded(drain_handle).flatten();
         let (state, reason) = match (code, backend, result) {
             (0, ApiSessionBackend::Antigravity, None) => {
                 (ApiTurnState::Failed, "missing_result".into())
@@ -337,7 +337,7 @@ fn drain_jsonl(
     // Exit is not end of output: the last lines can reach the capture queue
     // after the exit code on a loaded machine. `wait` runs running-process's
     // bounded capture drain, so the queue is complete once it returns (#2159).
-    let _ = process.wait(None);
+    let _ = crate::sync::wait_process_exit(&process);
     process.drain_combined().into_iter().for_each(observe);
     result
 }

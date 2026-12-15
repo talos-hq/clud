@@ -26,8 +26,9 @@
 //! Enabled by default. `NO_CACHE_HEARTBEAT` set to a truthy value disables
 //! it; `CLUD_CACHE_TTL_SECS` overrides the 300 s default TTL.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Kill switch: truthy disables the heartbeat.
@@ -119,10 +120,8 @@ pub struct Heartbeats {
 }
 
 impl Heartbeats {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
-        self.slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn lock(&self) -> crate::sync::MutexGuard<'_, HashMap<String, Slot>> {
+        self.slots.lock_bounded().expect("lock deadline")
     }
 
     /// A real request for `conversation` started.

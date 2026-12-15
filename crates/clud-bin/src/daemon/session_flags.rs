@@ -10,11 +10,12 @@
 //! is in memory only; a daemon restart forgets every flag, which leaves each
 //! control in its default (refusing) state.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,7 @@ pub(super) struct SessionFlagRegistry {
 
 impl SessionFlagRegistry {
     pub(super) fn respond(&self, request: SessionFlagRequest) -> SessionFlagReply {
-        let mut flags = self.flags.lock().expect("session flags poisoned");
+        let mut flags = self.flags.lock_bounded().expect("lock deadline");
         match request {
             SessionFlagRequest::LoopPlanMode { session_id, event } => {
                 let session = flags.entry(session_id).or_default();

@@ -1,6 +1,10 @@
 //! The verified subscription wire identity and its refresh budget.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use crate::sync::Mutex;
+
+use crate::sync::MutexGuard;
+
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::server_settings::{self, CodexCompatibility};
@@ -43,7 +47,7 @@ impl Compatibility {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+    mutex.lock_bounded().expect("lock deadline")
 }
 
 pub(super) fn subscription_client_version(lookup: Lookup) -> String {

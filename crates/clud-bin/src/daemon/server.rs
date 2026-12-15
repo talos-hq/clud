@@ -1,11 +1,12 @@
 use super::startup_phases::StartupPhases;
+use crate::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -460,7 +461,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
                     }
                     last_client_lease_prune = now;
                 }
-                let worker_count = workers.lock().expect("workers mutex poisoned").len();
+                let worker_count = workers.lock_bounded().expect("lock deadline").len();
                 let activity_snapshot = activity.snapshot(now);
                 if worker_count > 0 {
                     activity.note_activity(now);
@@ -948,8 +949,8 @@ fn sample_daemon_cpu_pct() -> f32 {
             crate::cpu_banner::bound_sysinfo_open_files();
             Mutex::new(System::new())
         })
-        .lock()
-        .expect("daemon metrics sampler poisoned");
+        .lock_bounded()
+        .expect("lock deadline");
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
@@ -1269,8 +1270,8 @@ fn daemon_create_session(
         admission_started,
     );
     workers
-        .lock()
-        .expect("workers mutex poisoned")
+        .lock_bounded()
+        .expect("lock deadline")
         .insert(session_id.clone(), Arc::clone(&worker));
     reap_worker_when_done(
         state_dir.to_path_buf(),
@@ -1306,8 +1307,8 @@ fn reap_worker_when_done(
             "worker_reap_wait_started",
             [("session_id", json!(session_id))],
         );
-        let wait_result = worker.wait(None);
-        let mut guard = workers.lock().expect("workers mutex poisoned");
+        let wait_result = crate::sync::wait_process_exit(&worker);
+        let mut guard = workers.lock_bounded().expect("lock deadline");
         let removed = if guard
             .get(&session_id)
             .is_some_and(|current| Arc::ptr_eq(current, &worker))
@@ -1682,8 +1683,8 @@ fn terminate_session_processes(
     }
 
     if let Some(worker) = workers
-        .lock()
-        .expect("workers mutex poisoned")
+        .lock_bounded()
+        .expect("lock deadline")
         .remove(session_id)
     {
         let _ = worker.kill();
@@ -2143,11 +2144,11 @@ mod tests {
     const DAEMON_WIRE_PERF_WARMUP_SAMPLES: usize = 8;
     const DAEMON_WIRE_PERF_MEASURED_SAMPLES: usize = 25;
 
-    fn gc_event_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .expect("gc event test lock poisoned")
+    fn gc_event_test_lock() -> crate::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<crate::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| crate::sync::Mutex::new(()))
+            .lock_bounded()
+            .expect("lock deadline")
     }
 
     fn test_gc_insert(path: &str) -> DaemonRequest {

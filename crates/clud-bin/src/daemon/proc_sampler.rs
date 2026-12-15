@@ -1,7 +1,8 @@
+use crate::sync::Mutex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -151,11 +152,7 @@ impl ProcSamplerHandle {
         // 30 s sleep first.
         self.last_request_ms
             .store(unix_millis_now(), Ordering::Relaxed);
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .expect("proc sampler snapshot mutex poisoned")
-            .clone();
+        let mut snapshot = self.snapshot.lock_bounded().expect("lock deadline").clone();
         snapshot.refresh_age();
         if include_dead_since_ms == 0 {
             // Unreaped zombies are still in the OS process table.
@@ -202,9 +199,7 @@ pub(super) fn spawn_proc_sampler(
                     CONSUMER_IDLE_GRACE_MS,
                 );
                 let next = sampler.sample(cadence_for_scan);
-                *snapshot
-                    .lock()
-                    .expect("proc sampler snapshot mutex poisoned") = next;
+                *snapshot.lock_bounded().expect("lock deadline") = next;
 
                 let requested_at = last_request_ms.load(Ordering::Relaxed);
                 let cadence = decide_cadence(

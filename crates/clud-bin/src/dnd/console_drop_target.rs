@@ -310,7 +310,7 @@ impl Drop for ConsoleDropTargetGuard {
             if let Some(handle) = inner.worker.take() {
                 // Best-effort join — if the thread panicked we still
                 // want to clean up.
-                let _ = handle.join();
+                let _ = crate::sync::join_bounded(handle);
             }
             // `keep_alive` is dropped here, after the worker has
             // joined, so we don't free the registrar out from under a

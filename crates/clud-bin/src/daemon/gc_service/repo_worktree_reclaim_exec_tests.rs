@@ -75,7 +75,7 @@ fn two_reclaims_of_one_repo_never_overlap() {
         "#1632: git worktree remove/branch -D/prune on one repo must not run concurrently"
     );
     assert!(
-        locks.map.lock().unwrap().is_empty(),
+        locks.map.lock_bounded().expect("lock deadline").is_empty(),
         "an idle repo keeps no lock entry"
     );
 }
@@ -121,7 +121,7 @@ fn reservation_rows_take_no_lock() {
     let mut j = job("", "reserved");
     j.row.reservation = true;
     serialize_by_repo(&locks, &j, || {
-        assert!(locks.map.lock().unwrap().is_empty());
+        assert!(locks.map.lock_bounded().expect("lock deadline").is_empty());
     });
 }
 

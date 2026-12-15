@@ -7,8 +7,11 @@
 //! `repo`/`branch`, and a time-bounded activity lease so agents can see who is
 //! actively working in which checkout and avoid stomping each other.
 
+use crate::sync::Mutex;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::OnceLock;
+
+use crate::sync::{Condvar, Deadline};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -67,17 +70,14 @@ fn agents() -> &'static Mutex<Agents> {
 /// sub-agent session or handles `POST /v1/board/agents`.
 pub(crate) fn register_agent(update: AgentUpdate) -> Result<UpsertResponse, &'static str> {
     agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .upsert(update, now_ms())
 }
 
 /// The stored card for `id`, if any.
 pub(crate) fn agent_card(id: &str) -> Option<AgentCard> {
-    agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(id)
+    agents().lock_bounded().expect("lock deadline").get(id)
 }
 
 /// Activate (or re-hydrate) a daemon API session's board lease for `turn_id`.
@@ -92,32 +92,33 @@ pub(crate) fn activate_session_turn(record: &super::api_sessions::ApiSessionReco
         ..AgentUpdate::default()
     };
     let _ = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .activate_turn(update, turn_id, now_ms());
 }
 
 /// Throttled lease renewal while `turn_id` is streaming output.
 pub(crate) fn touch_session_turn(session_id: &str, turn_id: &str) {
-    let _ = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .touch_turn(session_id, turn_id, now_ms());
+    let _ =
+        agents()
+            .lock_bounded()
+            .expect("lock deadline")
+            .touch_turn(session_id, turn_id, now_ms());
 }
 
 /// Release a daemon session's lease if `turn_id` is still its active turn.
 pub(crate) fn release_session_turn(session_id: &str, turn_id: &str) {
     let _ = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .release_turn(session_id, turn_id, now_ms());
 }
 
 /// Unconditionally release an agent's lease (e.g. on `kill` or `interrupt`).
 pub(crate) fn release_lease(id: &str) -> Option<AgentCardView> {
     agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .release(id, now_ms())
 }
 
@@ -343,9 +344,7 @@ struct BoardWaiterSlot;
 
 impl BoardWaiterSlot {
     fn try_acquire() -> Option<Self> {
-        let mut count = waiter_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = waiter_count().lock_bounded().expect("lock deadline");
         if *count >= MAX_BOARD_WAITERS {
             return None;
         }
@@ -356,9 +355,7 @@ impl BoardWaiterSlot {
 
 impl Drop for BoardWaiterSlot {
     fn drop(&mut self) {
-        let mut count = waiter_count()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = waiter_count().lock_bounded().expect("lock deadline");
         *count = count.saturating_sub(1);
     }
 }
@@ -368,8 +365,8 @@ pub(super) fn notify(to: &str, body: &str) {
     if to.trim() != "all" {
         let (lock, cv) = board_signal();
         let posted = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lock_bounded()
+            .expect("lock deadline")
             .post("clud", to, body, now_ms())
             .is_ok();
         if posted {
@@ -468,10 +465,10 @@ fn handle_post_message(mut request: Request) {
         return;
     };
     let (lock, cv) = board_signal();
-    let posted = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .post(&dto.from, &dto.to, &dto.body, now_ms());
+    let posted =
+        lock.lock_bounded()
+            .expect("lock deadline")
+            .post(&dto.from, &dto.to, &dto.body, now_ms());
     match posted {
         Ok(message) => {
             cv.notify_all();
@@ -517,8 +514,8 @@ fn handle_get_messages(request: Request, url: &str) {
     let claimed = (opts.claim && !opts.peek).then_some(true);
     let (lock, _) = board_signal();
     let (messages, next_cursor) = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .read_with_options(&to, after, limit, &opts);
     if !messages.is_empty() || wait_ms == 0 {
         respond_serialized(
@@ -568,9 +565,7 @@ fn wait_for_messages_and_respond(
     let claimed = (opts.claim && !opts.peek).then_some(true);
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let (lock, cv) = board_signal();
-    let mut guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = lock.lock_bounded().expect("lock deadline");
     loop {
         let (messages, next_cursor) = guard.read_with_options(&to, after, limit, &opts);
         if !messages.is_empty() {
@@ -599,11 +594,20 @@ fn wait_for_messages_and_respond(
             );
             return;
         };
-        let (next_guard, wait_res) = cv
-            .wait_timeout(guard, remaining)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next_guard;
-        if wait_res.timed_out() {
+        let timed_out = match crate::sync::wait_until(cv, guard, Deadline::after(remaining)) {
+            Ok(next_guard) => {
+                guard = next_guard;
+                false
+            }
+            Err(_) => {
+                let Ok(next_guard) = lock.lock_bounded() else {
+                    return;
+                };
+                guard = next_guard;
+                true
+            }
+        };
+        if timed_out {
             let (messages, next_cursor) = guard.read_with_options(&to, after, limit, &opts);
             drop(guard);
             respond_serialized(
@@ -624,8 +628,8 @@ fn wait_for_messages_and_respond(
 /// for `DashboardState` (`/state.json`) without doing any extra I/O.
 pub(super) fn snapshot_repos() -> Vec<RepoOccupancy> {
     agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .repos(&AgentFilter::default(), now_ms())
 }
 
@@ -652,8 +656,8 @@ fn handle_repos(request: Request, method: &Method, url: &str) {
         state,
     };
     let repos = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .repos(&filter, now_ms());
     let body = serde_json::json!({ "repos": repos });
     respond_json(request, 200, body.to_string().as_bytes());
@@ -681,8 +685,8 @@ fn handle_agents(mut request: Request, method: &Method, path: &str, url: &str) {
     match (method, sub) {
         (Method::Get, Some((id, false))) => {
             let view = agents()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lock_bounded()
+                .expect("lock deadline")
                 .get_view(&id, now_ms());
             match view {
                 Some(card) => respond_serialized(request, 200, &card),
@@ -741,8 +745,8 @@ fn handle_list_agents(request: Request, url: &str) {
         state,
     };
     let (cards, active_count, idle_count) = agents()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .list_views(&filter, now_ms());
     let body = serde_json::json!({
         "agents": cards,
@@ -1059,8 +1063,8 @@ mod tests {
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(40));
             let (lock, cv) = &*poster;
-            lock.lock()
-                .unwrap()
+            lock.lock_bounded()
+                .expect("lock deadline")
                 .post("clud", "waiter", "ping", 10)
                 .unwrap();
             cv.notify_all();
@@ -1068,7 +1072,7 @@ mod tests {
 
         let started = Instant::now();
         let (lock, cv) = &*pair;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock_bounded().expect("lock deadline");
         let deadline = started + Duration::from_secs(5);
         let received = loop {
             let (msgs, _) = guard.read("waiter", 0, 10);
@@ -1077,8 +1081,10 @@ mod tests {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for board wakeup");
-            let (next_guard, _) = cv.wait_timeout(guard, remaining).unwrap();
-            guard = next_guard;
+            guard = match crate::sync::wait_until(cv, guard, Deadline::after(remaining)) {
+                Ok(next_guard) => next_guard,
+                Err(_) => lock.lock_bounded().expect("lock deadline"),
+            };
         };
         drop(guard);
         handle.join().unwrap();

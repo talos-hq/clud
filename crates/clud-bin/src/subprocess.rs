@@ -144,7 +144,7 @@ impl ManagedSubprocess {
     pub fn wait(&self, timeout: Option<Duration>) -> Result<i32, String> {
         match &self.0 {
             ManagedSubprocessInner::Native(process) => {
-                process.wait(timeout).map_err(|error| error.to_string())
+                wait_native(process, timeout).map_err(|error| error.to_string())
             }
             ManagedSubprocessInner::Suspended(process) => {
                 process.wait(timeout).map_err(|error| error.to_string())
@@ -278,6 +278,17 @@ pub struct CapturedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
+}
+
+/// Wait for a native child; an absent timeout supervises until it exits.
+fn wait_native(
+    process: &running_process::NativeProcess,
+    timeout: Option<Duration>,
+) -> Result<i32, running_process::ProcessError> {
+    match timeout {
+        Some(limit) => process.wait(Some(limit)),
+        None => crate::sync::wait_process_exit(process),
+    }
 }
 
 #[cfg(test)]

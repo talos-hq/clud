@@ -424,8 +424,8 @@ mod tests {
         use std::cell::Cell;
         use std::sync::atomic::Ordering;
         let _guard = crate::ctrl_c_track::test_state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_bounded()
+            .expect("lock deadline");
         reset_handler_state();
         let interrupted = AtomicBool::new(false);
         let captured: Cell<Option<String>> = Cell::new(None);
@@ -470,8 +470,8 @@ mod tests {
         use std::cell::Cell;
         use std::sync::atomic::Ordering;
         let _guard = crate::ctrl_c_track::test_state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_bounded()
+            .expect("lock deadline");
         reset_handler_state();
         let interrupted = AtomicBool::new(false);
 
@@ -518,8 +518,8 @@ mod tests {
     fn non_interactive_keeps_single_press_exit_on_every_platform() {
         use std::sync::atomic::Ordering;
         let _guard = crate::ctrl_c_track::test_state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_bounded()
+            .expect("lock deadline");
         reset_handler_state();
         let interrupted = AtomicBool::new(false);
 

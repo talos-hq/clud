@@ -7,12 +7,13 @@
 //! /login". WebSocket frames are not inspected, so this route cannot be
 //! dropped by it. Frame layout: `0x02 | request id (u32 BE) | kind | payload`.
 use crate::codex_bridge::{self as http, ABANDON};
+use crate::sync::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -120,7 +121,7 @@ impl Shared {
     }
 
     fn forget(&self, id: u32) {
-        if let Ok(mut routes) = self.routes.lock() {
+        if let Ok(mut routes) = self.routes.lock_bounded() {
             routes.remove(&id);
         }
     }
@@ -187,7 +188,7 @@ impl Bridge {
     /// under the routes lock so no new-epoch request can be drained or emit
     /// orphaned frames onto the resumed WebSocket (#3148).
     pub(super) fn reset(&self) {
-        if let Ok(mut routes) = self.routes.lock() {
+        if let Ok(mut routes) = self.routes.lock_bounded() {
             self.epoch.fetch_add(1, Ordering::AcqRel);
             routes.clear();
             while self.frames.try_recv().is_ok() {}
@@ -225,7 +226,7 @@ impl Bridge {
         };
         let mut routes = self
             .routes
-            .lock()
+            .lock_bounded()
             .map_err(|_| "remote model bridge failed")?;
         let end = matches!(reply, Reply::End);
         // A request the agent abandoned has no route; its late frames are dropped.
@@ -243,7 +244,7 @@ impl Drop for Bridge {
         self.shutdown.store(true, Ordering::Release);
         // Dropping the routes and advancing the epoch under the lock answers
         // waiting requests and unblocks any upload waiting on a full queue.
-        if let Ok(mut routes) = self.routes.lock() {
+        if let Ok(mut routes) = self.routes.lock_bounded() {
             self.epoch.fetch_add(1, Ordering::AcqRel);
             routes.clear();
             while self.frames.try_recv().is_ok() {}
@@ -501,7 +502,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) {
         }
     };
     let (id, epoch, rx) = {
-        let Ok(mut routes) = shared.routes.lock() else {
+        let Ok(mut routes) = shared.routes.lock_bounded() else {
             return;
         };
         if shared.shutdown.load(Ordering::Acquire) {

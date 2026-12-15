@@ -1,7 +1,8 @@
 //! Limit how long a dial waits for DNS without spawning a resolver on every retry.
+use crate::sync::Mutex;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
 
 type Answer = io::Result<Vec<SocketAddr>>;
@@ -45,7 +46,7 @@ impl Resolver {
         if fresh.as_ref().is_ok_and(|addresses| !addresses.is_empty()) {
             return fresh;
         }
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.state.lock_bounded().expect("lock deadline");
         let fallback = peer
             .into_iter()
             .chain(state.previous.iter().copied())
@@ -61,7 +62,7 @@ impl Resolver {
         wait: Duration,
         lookup: impl FnOnce() -> Answer + Send + 'static,
     ) -> Answer {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock_bounded().expect("lock deadline");
         if state.pending.is_none() {
             let (send, receive) = mpsc::sync_channel(1);
             std::thread::Builder::new()

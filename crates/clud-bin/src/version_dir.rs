@@ -21,11 +21,12 @@
 //! install path would silently start running the next version after an
 //! upgrade; one into this directory cannot.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
@@ -195,8 +196,8 @@ fn hold_lease(dir: &Path) -> io::Result<()> {
     static HELD: OnceLock<Mutex<HashMap<PathBuf, File>>> = OnceLock::new();
     let mut held = HELD
         .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+        .lock_bounded()
+        .expect("lock deadline");
     if !held.contains_key(dir) {
         let file = open_lock_file(&dir.join(LEASE_FILE))?;
         FileExt::lock_shared(&file)?;

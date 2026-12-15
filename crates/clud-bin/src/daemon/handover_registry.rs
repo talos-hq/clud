@@ -22,7 +22,7 @@ const REGISTRY_FILE: &str = "handover-registry.json";
 
 /// Serializes the read-modify-write in [`register`] and [`prune`], so a
 /// concurrent prune cannot drop a PID that was just registered (#1912).
-static REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 pub(super) fn registry_path(state_dir: &Path) -> PathBuf {
     state_dir.join(REGISTRY_FILE)
@@ -66,9 +66,7 @@ pub(super) fn save(state_dir: &Path, pids: &BTreeSet<u32>) -> std::io::Result<()
 /// Record `origin_pid` as protected (idempotent). Called when a detached
 /// session is created, with the launching daemon's own PID.
 pub(super) fn register(state_dir: &Path, origin_pid: u32) {
-    let _guard = REGISTRY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = REGISTRY_LOCK.lock_bounded().expect("lock deadline");
     let mut set = load(state_dir);
     if set.insert(origin_pid) {
         let _ = save(state_dir, &set);
@@ -80,9 +78,7 @@ pub(super) fn register(state_dir: &Path, origin_pid: u32) {
 /// `live_origins` is the set of originator PIDs currently present on
 /// CLUD-tagged processes (the sweep already enumerates these).
 pub(super) fn prune(state_dir: &Path, live_origins: &BTreeSet<u32>) {
-    let _guard = REGISTRY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = REGISTRY_LOCK.lock_bounded().expect("lock deadline");
     let set = load(state_dir);
     let kept: BTreeSet<u32> = set.intersection(live_origins).copied().collect();
     if kept.len() != set.len() {

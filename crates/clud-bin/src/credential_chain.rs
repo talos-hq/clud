@@ -13,8 +13,8 @@
 //!
 //! A working vault always wins, so desktop users see no change.
 
+use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use crate::provider_auth::{CredentialBackend, SecretStore, SecretStoreError};
 
@@ -64,7 +64,7 @@ impl<V: SecretStore> FallbackSecretStore<V> {
     }
 
     fn record(&self, backend: CredentialBackend) {
-        if let Ok(mut last) = self.last.lock() {
+        if let Ok(mut last) = self.last.lock_bounded() {
             *last = backend;
         }
     }
@@ -138,7 +138,7 @@ impl<V: SecretStore> SecretStore for FallbackSecretStore<V> {
 
     fn backend(&self) -> CredentialBackend {
         self.last
-            .lock()
+            .lock_bounded()
             .map_or(CredentialBackend::NativeVault, |last| *last)
     }
 }

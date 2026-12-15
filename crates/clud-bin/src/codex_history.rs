@@ -8,8 +8,9 @@
 //! turn so another request for the same conversation cannot observe a partial
 //! compaction replacement.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use kernal_api::hash::Sha256Hasher as Sha256;
 use serde_json::Value;
@@ -514,10 +515,8 @@ fn validate_conversation_id(conversation_id: &str) -> Result<(), HistoryError> {
     .ok_or(HistoryError::InvalidConversationId)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock<T>(mutex: &Mutex<T>) -> crate::sync::MutexGuard<'_, T> {
+    mutex.lock_bounded().expect("lock deadline")
 }
 
 #[cfg(test)]

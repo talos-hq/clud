@@ -27,11 +27,14 @@
 //! before doing daemon work); the underlying hook is installed only once, so
 //! a crash inside the daemon writes one report tagged `"daemon"`, not two.
 
+use crate::sync::Mutex;
 use std::backtrace::Backtrace;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::OnceLock;
+
+use crate::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -117,7 +120,7 @@ pub fn install(role: &str) {
     crate::build_id::prime();
 
     let lock = CURRENT_ROLE.get_or_init(|| RwLock::new(role.to_string()));
-    if let Ok(mut w) = lock.write() {
+    if let Ok(mut w) = lock.write_bounded() {
         *w = role.to_string();
     }
 
@@ -159,7 +162,7 @@ pub fn install(role: &str) {
 fn current_role() -> String {
     CURRENT_ROLE
         .get()
-        .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+        .and_then(|lock| lock.read_bounded().ok().map(|g| g.clone()))
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -278,9 +281,8 @@ fn crash_metadata(role: &str) -> kernal_api::crash::CrashMetadata {
 /// JSON report on the next clud start (docs/DESIGN_DECISIONS.md, DD-240).
 pub fn install_native(role: &str) {
     install(role);
-    let mut slot = match NATIVE_GUARD.lock() {
-        Ok(slot) => slot,
-        Err(poisoned) => poisoned.into_inner(),
+    let Ok(mut slot) = NATIVE_GUARD.lock_bounded() else {
+        return;
     };
     let first = NATIVE_INSTALLED.set(()).is_ok();
     match slot.as_ref() {

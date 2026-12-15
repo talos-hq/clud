@@ -381,27 +381,10 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
     {
         return false;
     }
-    // First rollout (#3212): the broker and the daemon HTTP front end.
-    let Some(source) = filename
-        .split("crates/clud-bin/src/")
-        .last()
-        .filter(|source| *source != filename)
-    else {
+    // The bounded primitives are implemented over the raw ones.
+    if filename.contains("crates/clud-bin/src/sync/") || filename.ends_with("crates/clud-bin/src/sync.rs") {
         return false;
-    };
-    source.starts_with("gh_broker/")
-        || source == "gh_broker.rs"
-        || source.starts_with("daemon/http/")
-        || matches!(
-            source,
-            "daemon/http.rs"
-                | "daemon/http_dashboard_state.rs"
-                | "daemon/http_info.rs"
-                | "daemon/http_proc_reap.rs"
-                | "daemon/http_response.rs"
-                | "daemon/api_http_client.rs"
-                | "daemon/api_http_types.rs"
-                | "daemon/api_session_http.rs"
-                | "daemon/souls_http.rs"
-        )
+    }
+    // Every production source in clud-bin (#3213): no allowlist or baseline.
+    filename.contains("crates/clud-bin/src/")
 }

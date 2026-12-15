@@ -40,9 +40,10 @@
 //! because the daemon marker is **subtractive** — a stale entry can only spare
 //! too much, never kill something it should not have.
 
+use crate::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -209,7 +210,7 @@ impl EnvScanCache {
         // cache should produce one pass, not two. The pass is the expensive
         // thing this type exists to avoid duplicating, so a brief wait is the
         // cheaper side of the trade.
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_bounded().expect("lock deadline");
         if let Some(cached) = guard.as_ref() {
             if cached.at.elapsed() <= max_age {
                 return Arc::clone(&cached.scan);
@@ -232,7 +233,7 @@ impl EnvScanCache {
     /// Seed the cache without scanning. Test-only.
     #[cfg(test)]
     pub fn seed_for_test(&self, scan: EnvScan, at: Instant) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_bounded().expect("lock deadline");
         *guard = Some(CachedScan {
             at,
             scan: Arc::new(scan),

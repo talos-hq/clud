@@ -185,7 +185,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
         if !saw_frame && bridge.next_frame().is_some() {
             saw_frame = true;
         }
-        let registered = bridge.routes.lock().unwrap().len();
+        let registered = bridge.routes.lock_bounded().expect("lock deadline").len();
         if saw_frame && registered == clients.len() {
             break;
         }
@@ -193,7 +193,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
     }
     assert!(saw_frame, "expected uploads to reach the bridge queue");
     assert_eq!(
-        bridge.routes.lock().unwrap().len(),
+        bridge.routes.lock_bounded().expect("lock deadline").len(),
         clients.len(),
         "expected all workers registered in epoch 0 before reset"
     );

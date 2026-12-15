@@ -77,7 +77,7 @@ fn run_command(argv: &[String], secret: &str) -> Result<(), Failure> {
     let result = process.wait(Some(deadline.saturating_duration_since(Instant::now())));
     let written = received.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     if matches!(written, Ok(true)) {
-        let _ = writer.join();
+        let _ = crate::sync::join_bounded(writer);
     }
     if matches!(result, Ok(0)) && matches!(written, Ok(true)) {
         Ok(())

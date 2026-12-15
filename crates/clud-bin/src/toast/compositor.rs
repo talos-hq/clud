@@ -18,7 +18,9 @@
 //! Tier behaviour is documented in [`super::tier`]; the design and its limits
 //! are in `docs/architecture/toasts.md`.
 
-use std::sync::{Arc, Mutex};
+use crate::sync::Mutex;
+
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
@@ -104,44 +106,44 @@ struct InputState {
 
 impl ToastInput {
     pub fn gear_rect(&self) -> Option<CellRect> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).gear
+        self.state.lock_bounded().expect("lock deadline").gear
     }
 
     fn set_gear(&self, rect: Option<CellRect>) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).gear = rect;
+        self.state.lock_bounded().expect("lock deadline").gear = rect;
     }
 
     pub fn close_rect(&self) -> Option<CellRect> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).close
+        self.state.lock_bounded().expect("lock deadline").close
     }
 
     fn set(&self, rect: Option<CellRect>) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).close = rect;
+        self.state.lock_bounded().expect("lock deadline").close = rect;
     }
 
     pub fn cpu_rect(&self) -> Option<CellRect> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).cpu
+        self.state.lock_bounded().expect("lock deadline").cpu
     }
 
     pub fn cpu_hover_armed(&self) -> bool {
         self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .hover_armed
     }
 
     pub fn set_cpu_hover(&self, hovering: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_bounded().expect("lock deadline");
         state.hovering_cpu = state.cpu.is_some() && state.hover_armed && hovering;
     }
 
     fn cpu_hovered(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock_bounded().expect("lock deadline");
         state.hovering_cpu && state.hover_armed && state.cpu.is_some()
     }
 
     fn set_cpu(&self, rect: Option<CellRect>, hover_armed: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_bounded().expect("lock deadline");
         if state.cpu != rect {
             state.hovering_cpu = false;
         }

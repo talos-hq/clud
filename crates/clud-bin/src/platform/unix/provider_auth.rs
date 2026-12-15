@@ -50,5 +50,7 @@ fn with_native_vault<T: Send + 'static>(
             operation(entry)
         })
         .map_err(|_| SecretStoreError::Unavailable)?;
-    worker.join().unwrap_or(Err(SecretStoreError::Unavailable))
+    crate::sync::join_bounded(worker)
+        .ok_or(())
+        .unwrap_or(Err(SecretStoreError::Unavailable))
 }

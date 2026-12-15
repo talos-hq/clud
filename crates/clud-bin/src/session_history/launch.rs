@@ -9,8 +9,8 @@
 //! becomes the launch's provider, so a Codex-via-Claude session resumes
 //! through Codex.
 
+use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use super::hook::RecoveryFile;
 use super::import;
@@ -30,7 +30,7 @@ static PENDING_RECOVERY: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Take the pending recovery file, if this launch prepared one.
 pub fn take_pending_recovery() -> Option<PathBuf> {
     PENDING_RECOVERY
-        .lock()
+        .lock_bounded()
         .ok()
         .and_then(|mut slot| slot.take())
 }
@@ -288,7 +288,7 @@ pub fn prepare(
             let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
             crate::fs_private::write_private_atomic(&path, &bytes)
                 .map_err(|e| format!("could not write the recovery file: {e}"))?;
-            if let Ok(mut slot) = PENDING_RECOVERY.lock() {
+            if let Ok(mut slot) = PENDING_RECOVERY.lock_bounded() {
                 *slot = Some(path);
             }
             args.passthrough.push("--session-id".to_string());

@@ -18,13 +18,14 @@ use crate::provider_catalog;
 use crate::provider_registry::AnthropicCompatRoute;
 use crate::route_health::{RouteLedger, RouteState, RouteVerdict};
 use crate::secret_redaction::stream::SharedSession;
+use crate::sync::Mutex;
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -383,19 +384,19 @@ impl UnifiedGatewayConfig {
     /// turn: failover is a recovery mechanism and must not become a new way to
     /// fail.
     fn record_route(&self, route: ConversationRoute, verdict: RouteVerdict) -> Option<RouteState> {
-        let mut ledger = self.route_ledger.lock().ok()?;
+        let mut ledger = self.route_ledger.lock_bounded().ok()?;
         Some(ledger.record(route, verdict, Instant::now()))
     }
 
     fn record_route_success(&self, route: ConversationRoute) {
-        if let Ok(mut ledger) = self.route_ledger.lock() {
+        if let Ok(mut ledger) = self.route_ledger.lock_bounded() {
             ledger.record_success(route);
         }
     }
 
     /// The next rung below `after` that the ledger says can serve.
     fn next_rung(&self, after: Option<&str>, current: ConversationRoute) -> Option<FailoverRung> {
-        let ledger = self.route_ledger.lock().ok()?;
+        let ledger = self.route_ledger.lock_bounded().ok()?;
         self.failover
             .next_available_excluding(after, Some(current), &ledger, Instant::now())
             .cloned()
@@ -798,7 +799,7 @@ impl BridgeHandle {
                 )
             })
             .map_err(BridgeError::Spawn)?;
-        ready_rx.recv().map_err(|_| BridgeError::Join)?;
+        crate::sync::recv_idle(&ready_rx).ok_or(BridgeError::Join)?;
 
         Ok(Self {
             #[cfg(test)]
@@ -845,8 +846,8 @@ impl BridgeHandle {
         writer: Arc<crate::toast::statusline::StatusStateWriter>,
     ) {
         self.status_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .writer = Some(writer);
     }
 
@@ -865,7 +866,7 @@ impl BridgeHandle {
         drop(connections);
         let was_running = self.join.is_some();
         if let Some(join) = self.join.take() {
-            join.join().map_err(|_| BridgeError::Join)?;
+            crate::sync::join_bounded(join).ok_or(BridgeError::Join)?;
         }
         if was_running {
             self.conversations.clear();
@@ -1029,7 +1030,7 @@ fn serve(
     }
     drop(listener);
     for worker in workers {
-        let _ = worker.join();
+        let _ = crate::sync::join_bounded(worker);
     }
 }
 
@@ -1043,10 +1044,8 @@ fn reserve_worker(active: &AtomicUsize, limit: usize) -> bool {
 
 fn lock_connections(
     connections: &ActiveConnections,
-) -> std::sync::MutexGuard<'_, HashMap<usize, TcpStream>> {
-    connections
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+) -> crate::sync::MutexGuard<'_, HashMap<usize, TcpStream>> {
+    connections.lock_bounded().expect("lock deadline")
 }
 
 struct ActiveWorker {
@@ -2612,7 +2611,7 @@ fn serve_route_status(stream: &mut TcpStream, unified: &UnifiedGatewayConfig) {
         .map(|rung| {
             let state = unified
                 .route_ledger
-                .lock()
+                .lock_bounded()
                 .map(|ledger| ledger.state(rung.route, now))
                 .unwrap_or(RouteState::Available);
             serde_json::json!({
@@ -2627,7 +2626,7 @@ fn serve_route_status(stream: &mut TcpStream, unified: &UnifiedGatewayConfig) {
         .collect();
     let routes: Vec<serde_json::Value> = unified
         .route_ledger
-        .lock()
+        .lock_bounded()
         .map(|ledger| {
             ledger
                 .snapshot(now)
@@ -2692,7 +2691,7 @@ fn serve_route_clear(stream: &mut TcpStream, unified: &UnifiedGatewayConfig, bod
         );
         return;
     };
-    if let Ok(mut ledger) = unified.route_ledger.lock() {
+    if let Ok(mut ledger) = unified.route_ledger.lock_bounded() {
         ledger.clear(route);
     }
     let body = serde_json::json!({"cleared": route.as_str()}).to_string();
@@ -3277,16 +3276,12 @@ fn recover_marked_credentials<C: CredentialSource>(
     credentials: &C,
     marker: &Mutex<Option<UpstreamTarget>>,
 ) -> Result<bool, UpstreamError> {
-    let Some(rejected) = marker
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take()
-    else {
+    let Some(rejected) = marker.lock_bounded().expect("lock deadline").take() else {
         return Ok(false);
     };
     let result = credentials.recover_after_unauthorized(&rejected);
     if result.is_err() {
-        let mut pending = marker.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut pending = marker.lock_bounded().expect("lock deadline");
         if pending.is_none() {
             *pending = Some(rejected);
         }
@@ -3299,7 +3294,7 @@ fn mark_auth_recheck(
     pipeline: &Pipeline<ResolvedCredentials>,
 ) {
     if let Ok(target) = pipeline.credential_target() {
-        *marker.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(target);
+        *marker.lock_bounded().expect("lock deadline") = Some(target);
     }
 }
 
@@ -3471,8 +3466,8 @@ fn redaction_launch_report(
         unified.redaction.as_ref(),
         config
             .status_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .writer
             .clone(),
     )
@@ -4264,7 +4259,7 @@ fn redact_request<'a>(
         return Ok(std::borrow::Cow::Borrowed(body));
     };
     session
-        .lock()
+        .lock_bounded()
         .map_err(|_| io::Error::other("secret redaction state unavailable"))?
         .redact_body(body)
         .map_err(|_| io::Error::other("invalid request for secret redaction"))
@@ -4456,7 +4451,7 @@ fn serve_anthropic_proxy(
 
 fn restore_response(body: &[u8], session: &SharedSession) -> io::Result<Vec<u8>> {
     session
-        .lock()
+        .lock_bounded()
         .map_err(|_| io::Error::other("secret redaction state unavailable"))?
         .restore_body(body)
         .map(|body| body.into_owned())
@@ -5935,14 +5930,14 @@ fn retry_after_header(error: &PipelineError) -> Vec<(String, String)> {
     }
 }
 
-fn lock_log(log: &SharedBridgeLog) -> std::sync::MutexGuard<'_, BridgeLog> {
-    log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_log(log: &SharedBridgeLog) -> crate::sync::MutexGuard<'_, BridgeLog> {
+    log.lock_bounded().expect("lock deadline")
 }
 
-fn lock_cache_health(health: &SharedCacheHealth) -> std::sync::MutexGuard<'_, CacheHealthTracker> {
-    health
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_cache_health(
+    health: &SharedCacheHealth,
+) -> crate::sync::MutexGuard<'_, CacheHealthTracker> {
+    health.lock_bounded().expect("lock deadline")
 }
 
 /// Feed the request's `output_config.effort` to the status line (#1464).
@@ -5955,8 +5950,8 @@ fn record_request_effort(status_usage: &SharedStatusUsage, json: &serde_json::Va
         return;
     };
     let writer = status_usage
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_bounded()
+        .expect("lock deadline")
         .writer
         .clone();
     if let Some(writer) = writer {
@@ -5968,7 +5963,7 @@ fn record_request_effort(status_usage: &SharedStatusUsage, json: &serde_json::Va
 /// one's totals instead of carrying them for the rest of the launch (#2045).
 fn reset_status_usage(status_usage: &SharedStatusUsage) {
     let reset = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = status_usage.lock_bounded().expect("lock deadline");
         status.totals = UsageTotals::default();
         status.generation = status.generation.saturating_add(1);
         let generation = status.generation;
@@ -5997,7 +5992,7 @@ fn publish_status_usage(
         AnthropicUsageProvider::OpenRouter => "openrouter",
     };
     let published = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = status_usage.lock_bounded().expect("lock deadline");
         status.totals.request_count = status.totals.request_count.saturating_add(1);
         status.totals.input_tokens = status
             .totals
@@ -6052,7 +6047,7 @@ fn record_cache_usage(
     let totals = health.totals(&conversation_key.id);
     drop(health);
     let published = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = status_usage.lock_bounded().expect("lock deadline");
         status.totals.request_count = status.totals.request_count.saturating_add(1);
         status.totals.input_tokens = status
             .totals
@@ -6931,7 +6926,7 @@ mod tests {
     #[test]
     fn heartbeat_replays_the_redacted_body_the_upstream_received() {
         let secret = "FAKE_HEARTBEAT_VAULT_KEY_FIXTURE_2552";
-        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(
+        let session: SharedSession = std::sync::Arc::new(crate::sync::Mutex::new(
             crate::secret_redaction::reversible::Session::new(vec![secret.into()]).unwrap(),
         ));
         let body =
@@ -7785,13 +7780,13 @@ mod tests {
                         let _ = upstream.read_exact(&mut request_body);
                     }
                     thread_requests
-                        .lock()
-                        .unwrap()
+                        .lock_bounded()
+                        .expect("lock deadline")
                         .push(format!("{head}{}", String::from_utf8_lossy(&request_body)));
 
                     let scripted_reply = thread_scripted
-                        .lock()
-                        .unwrap()
+                        .lock_bounded()
+                        .expect("lock deadline")
                         .pop_front()
                         .flatten()
                         .or_else(|| thread_fallback_response.clone());
@@ -7846,7 +7841,7 @@ Connection: close
         }
 
         fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
+            self.requests.lock_bounded().expect("lock deadline").clone()
         }
     }
 
@@ -15001,7 +14996,7 @@ Connection: close
         assert_eq!(status(&response), 200, "{response}");
         assert!(response.contains("authentication_error"), "{response}");
         assert!(!response.contains("secret-token"), "{response}");
-        assert!(marker.lock().unwrap().is_some());
+        assert!(marker.lock_bounded().expect("lock deadline").is_some());
         assert_eq!(
             upstream.requests().len(),
             1,
@@ -15026,7 +15021,7 @@ Connection: close
 
         assert_eq!(status(&response), 502, "{response}");
         assert!(!response.contains("secret-token"), "{response}");
-        assert!(marker.lock().unwrap().is_some());
+        assert!(marker.lock_bounded().expect("lock deadline").is_some());
         assert_eq!(upstream.requests().len(), 1);
     }
 
@@ -15059,7 +15054,7 @@ Connection: close
             "Bearer rejected",
         )));
         assert!(recover_marked_credentials(&credentials, &marker).unwrap());
-        assert!(marker.lock().unwrap().is_none());
+        assert!(marker.lock_bounded().expect("lock deadline").is_none());
         assert!(!recover_marked_credentials(&credentials, &marker).unwrap());
         assert_eq!(credentials.0.load(Ordering::SeqCst), 1);
     }

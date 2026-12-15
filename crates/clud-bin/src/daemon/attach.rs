@@ -1,8 +1,9 @@
+use crate::sync::Mutex;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -429,12 +430,12 @@ pub(super) fn attach_to_session(
                         }
                     }
                     WorkerServerMessage::Exited { exit_code } => {
-                        *reader_exit.lock().expect("exit code mutex poisoned") = Some(exit_code);
+                        *reader_exit.lock_bounded().expect("lock deadline") = Some(exit_code);
                         break;
                     }
                     WorkerServerMessage::Error { message } => {
                         let _ = writeln!(io::stderr(), "[clud] {}", message);
-                        *reader_exit.lock().expect("exit code mutex poisoned") = Some(1);
+                        *reader_exit.lock_bounded().expect("lock deadline") = Some(1);
                         break;
                     }
                 }
@@ -499,7 +500,7 @@ pub(super) fn attach_to_session(
     if backgrounded {
         let _ = shutdown_worker_connection(&writer);
     }
-    let _ = reader.join();
+    let _ = crate::sync::join_bounded(reader);
     // The relay has stopped, so every child frame is counted: unwind them,
     // then the attach's own frame, before the shell gets the terminal back.
     drop(keyboard);
@@ -507,8 +508,8 @@ pub(super) fn attach_to_session(
         return 130;
     }
     let final_exit_code = exit_code
-        .lock()
-        .expect("exit code mutex poisoned")
+        .lock_bounded()
+        .expect("lock deadline")
         .unwrap_or(local_result);
     final_exit_code
 }
@@ -736,7 +737,7 @@ fn pump_remote_input(
         // session's last output, so the session is over. Release a held Esc
         // (the same send the idle tick would make), then end the attach
         // with the session's code instead of reading keys until Ctrl+C.
-        let exited = *remote_exit.lock().expect("exit code mutex poisoned");
+        let exited = *remote_exit.lock_bounded().expect("lock deadline");
         if let Some(code) = exited {
             let pending = filter.flush_pending();
             if !pending.is_empty() {
@@ -777,20 +778,13 @@ fn wait_for_remote_or_interrupt(
     interrupted: &AtomicBool,
 ) -> LocalAttachResult {
     while !interrupted.load(Ordering::SeqCst)
-        && exit_code
-            .lock()
-            .expect("exit code mutex poisoned")
-            .is_none()
+        && exit_code.lock_bounded().expect("lock deadline").is_none()
     {
         thread::sleep(Duration::from_millis(25));
     }
     if interrupted.load(Ordering::SeqCst) {
         LocalAttachResult::InterruptRequested(LocalInterruptProfile::now())
-    } else if exit_code
-        .lock()
-        .expect("exit code mutex poisoned")
-        .is_some()
-    {
+    } else if exit_code.lock_bounded().expect("lock deadline").is_some() {
         wait_for_late_interrupt(interrupted)
     } else {
         LocalAttachResult::Completed(0)
@@ -929,7 +923,7 @@ mod tests {
             match self.steps.pop_front() {
                 Some(Step::Poll(poll)) => poll,
                 Some(Step::ExitThen(code, poll)) => {
-                    *self.remote_exit.lock().unwrap() = Some(code);
+                    *self.remote_exit.lock_bounded().expect("lock deadline") = Some(code);
                     poll
                 }
                 // An exhausted script is stdin reaching EOF: the only way

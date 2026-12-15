@@ -1,5 +1,6 @@
+use crate::sync::Mutex;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -19,31 +20,28 @@ impl ClientLeaseRegistry {
         if !identity.is_live() {
             return Err("client process identity is not live");
         }
-        let mut identities = self.identities.lock().expect("client leases poisoned");
+        let mut identities = self.identities.lock_bounded().expect("lock deadline");
         identities.insert(identity);
         Ok(identities.len())
     }
 
     pub(super) fn release(&self, identity: ProcessIdentity) -> usize {
-        let mut identities = self.identities.lock().expect("client leases poisoned");
+        let mut identities = self.identities.lock_bounded().expect("lock deadline");
         identities.remove(&identity);
         identities.len()
     }
 
     pub(super) fn snapshot(&self) -> Vec<ProcessIdentity> {
         self.identities
-            .lock()
-            .expect("client leases poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
             .iter()
             .copied()
             .collect()
     }
 
     pub(super) fn len(&self) -> usize {
-        self.identities
-            .lock()
-            .expect("client leases poisoned")
-            .len()
+        self.identities.lock_bounded().expect("lock deadline").len()
     }
 
     pub(super) fn prune_dead(&self) -> Vec<ProcessIdentity> {
@@ -85,7 +83,7 @@ impl ClientLeaseRegistry {
     }
 
     fn prune_with(&self, is_live: impl Fn(&ProcessIdentity) -> bool) -> Vec<ProcessIdentity> {
-        let mut identities = self.identities.lock().expect("client leases poisoned");
+        let mut identities = self.identities.lock_bounded().expect("lock deadline");
         let mut removed = Vec::new();
         identities.retain(|identity| {
             let keep = is_live(identity);
@@ -99,7 +97,7 @@ impl ClientLeaseRegistry {
 
     #[cfg(test)]
     fn acquire_for_test(&self, identity: ProcessIdentity) -> usize {
-        let mut identities = self.identities.lock().expect("client leases poisoned");
+        let mut identities = self.identities.lock_bounded().expect("lock deadline");
         identities.insert(identity);
         identities.len()
     }

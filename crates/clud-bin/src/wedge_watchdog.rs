@@ -385,7 +385,7 @@ impl WedgeWatchdog {
             let _ = tx.send(());
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let _ = crate::sync::join_bounded(h);
         }
     }
 }

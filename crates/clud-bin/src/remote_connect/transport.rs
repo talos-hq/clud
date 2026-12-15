@@ -1,12 +1,13 @@
 //! Same-origin HTTP and WebSocket transport; bearer tokens never enter diagnostics.
 use super::tls;
 use super::{dns, e2e, peer_cache::PeerCache};
+use crate::sync::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tungstenite::{Message, WebSocket};
@@ -629,10 +630,7 @@ fn dial_addresses(
 }
 
 fn last_peer(session: &Session) -> Option<SocketAddr> {
-    *session
-        .last_peer
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    *session.last_peer.lock_bounded().expect("lock deadline")
 }
 
 fn dns_wait(peer: Option<SocketAddr>) -> Duration {
@@ -744,10 +742,7 @@ pub(super) fn connect_socket_with(
             Ok(socket) => {
                 check_running()?;
                 if url.scheme() == "wss" {
-                    *session
-                        .last_peer
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = Some(address);
+                    *session.last_peer.lock_bounded().expect("lock deadline") = Some(address);
                     if let Some(cache) = PeerCache::for_url(&url) {
                         cache.remember(address);
                     }

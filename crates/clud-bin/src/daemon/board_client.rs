@@ -4,9 +4,10 @@
 //! Always uses tight bounded timeouts so an unavailable or busy daemon never
 //! blocks agent startup, hooks, or exit.
 
+use crate::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -98,17 +99,12 @@ pub struct ForegroundBoardPresence {
 impl Drop for ForegroundBoardPresence {
     fn drop(&mut self) {
         {
-            let mut slot = foreground_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = foreground_slot().lock_bounded().expect("lock deadline");
             if slot.as_ref().is_some_and(|active| active.id == self.id) {
                 *slot = None;
             }
         }
-        let mut released = self
-            .released
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut released = self.released.lock_bounded().expect("lock deadline");
         *released = true;
         let payload = json!({
             "id": self.id,
@@ -279,9 +275,7 @@ pub fn start_foreground_board_presence_for(
 
     let released = Arc::new(Mutex::new(false));
     LAST_FOREGROUND_TOUCH_MS.store(now_ms(), Ordering::Relaxed);
-    *foreground_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveForegroundLease {
+    *foreground_slot().lock_bounded().expect("lock deadline") = Some(ActiveForegroundLease {
         state_dir: Some(resolved_dir.clone()),
         id: identity.id.clone(),
         released: Arc::clone(&released),
@@ -342,8 +336,8 @@ pub(crate) fn touch_foreground_board_lease_throttled() {
         return;
     }
     let active = foreground_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .lock_bounded()
+        .expect("lock deadline")
         .clone();
     let Some(active) = active else {
         return;
@@ -357,10 +351,7 @@ pub(crate) fn touch_foreground_board_lease_throttled() {
     let _ = std::thread::Builder::new()
         .name("clud-board-touch".to_string())
         .spawn(move || {
-            let released = active
-                .released
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let released = active.released.lock_bounded().expect("lock deadline");
             if *released {
                 return;
             }
@@ -457,10 +448,7 @@ impl WorkerBoardLeaseHandle {
         let _ = std::thread::Builder::new()
             .name("clud-worker-board-touch".to_string())
             .spawn(move || {
-                let released = handle
-                    .released
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let released = handle.released.lock_bounded().expect("lock deadline");
                 if *released {
                     return;
                 }
@@ -474,10 +462,7 @@ impl WorkerBoardLeaseHandle {
 
     /// Idempotently release the worker's board lease immediately.
     pub(crate) fn release(&self) {
-        let mut released = self
-            .released
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut released = self.released.lock_bounded().expect("lock deadline");
         if *released {
             return;
         }

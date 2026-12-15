@@ -726,7 +726,7 @@ fn run_privileged(command: &[String], secret: Option<&Secret>, context: &Context
             ReadStatus::Timeout => {}
         }
     }
-    process.wait(None).unwrap_or(1)
+    crate::sync::wait_process_exit(&process).unwrap_or(1)
 }
 
 fn write_line(writer: &mut dyn Write, line: &[u8]) -> std::io::Result<()> {

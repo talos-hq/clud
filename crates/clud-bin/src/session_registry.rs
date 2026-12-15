@@ -57,9 +57,9 @@
 //! on POSIX `kill(pid, 0)` (which returns 0 / `ESRCH` without actually
 //! sending a signal).
 
+use crate::sync::Mutex;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
@@ -261,17 +261,26 @@ impl MockLivenessProbe {
     }
 
     pub fn mark_alive(&self, pid: u32) {
-        self.alive.lock().unwrap().insert(pid);
+        self.alive
+            .lock_bounded()
+            .expect("lock deadline")
+            .insert(pid);
     }
 
     pub fn mark_dead(&self, pid: u32) {
-        self.alive.lock().unwrap().remove(&pid);
+        self.alive
+            .lock_bounded()
+            .expect("lock deadline")
+            .remove(&pid);
     }
 }
 
 impl LivenessProbe for MockLivenessProbe {
     fn is_alive(&self, pid: u32) -> bool {
-        self.alive.lock().unwrap().contains(&pid)
+        self.alive
+            .lock_bounded()
+            .expect("lock deadline")
+            .contains(&pid)
     }
 }
 

@@ -2558,13 +2558,12 @@ const ARG_PARSER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) fn on_arg_parser_stack<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> T {
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("clud-arg-parser".to_string())
         .stack_size(ARG_PARSER_STACK_BYTES)
         .spawn(work)
-        .expect("spawn clud argument parser")
-        .join()
-        .expect("clud argument parser panicked")
+        .expect("spawn clud argument parser");
+    crate::sync::join_bounded(handle).expect("clud argument parser panicked or hung")
 }
 
 /// Clap's derived `CommandFactory::command()` on [`ARG_PARSER_STACK_BYTES`].

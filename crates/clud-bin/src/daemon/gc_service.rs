@@ -7,10 +7,11 @@
 //! process that shipped in Phase 1 of #135 — there is now exactly one
 //! background daemon per user (see [docs/architecture/gc-and-registry.md]).
 
+use crate::sync::Mutex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -199,13 +200,17 @@ fn spawn_purge_pool(concurrency: usize) -> mpsc::Sender<PurgeJob> {
 fn purge_pool_worker(rx: Arc<Mutex<mpsc::Receiver<PurgeJob>>>) {
     loop {
         let job = {
-            let guard = match rx.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
+            // Idle workers queue on the receiver lock; a missed deadline
+            // just means another worker has been waiting for work longer.
+            let Ok(guard) = rx.lock_bounded() else {
+                continue;
             };
-            guard.recv()
+            match guard.recv_timeout(Duration::from_millis(500)) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         };
-        let Ok(job) = job else { return };
         let entry = match job.work {
             PurgeWork::Tracked(entry) => entry,
             PurgeWork::RepoWorktree(reclaim) => {
@@ -529,7 +534,7 @@ fn run_worker_loop(
             &mut spare_reasons,
             &config.live_cwds_provider,
         );
-        while let Ok(msg) = rx.recv() {
+        while let Some(msg) = crate::sync::recv_idle(&rx) {
             handle_registry_msg(
                 &registry,
                 &pool_tx,

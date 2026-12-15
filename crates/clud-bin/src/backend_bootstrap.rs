@@ -715,8 +715,7 @@ pub(crate) fn run_verified_codex_installer_with_parent_env(
     process
         .start()
         .map_err(|e| format!("cannot start installer: {e}"))?;
-    let code = process
-        .wait(None)
+    let code = crate::sync::wait_process_exit(&process)
         .map_err(|e| format!("cannot wait for installer: {e}"))?;
     if code == 0 {
         Ok(())
@@ -1025,8 +1024,7 @@ pub(crate) fn interactive_command_status(
     process
         .start()
         .map_err(|err| format!("failed to start command: {err}"))?;
-    process
-        .wait(None)
+    crate::sync::wait_process_exit(&process)
         .map_err(|err| format!("failed to wait for command: {err}"))
 }
 
@@ -1165,19 +1163,20 @@ pub fn probe_claude_worktree_hooks_support(claude_path: &Path) -> bool {
 /// gives up after a few seconds rather than stall a launch.
 #[must_use]
 pub fn probe_claude_code_version(claude_path: &Path) -> Option<ClaudeCodeVersion> {
+    use crate::sync::Mutex;
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<ClaudeCodeVersion>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = cache
-        .lock()
+        .lock_bounded()
         .ok()
         .and_then(|cache| cache.get(claude_path).copied())
     {
         return found;
     }
     let version = run_version_probe(claude_path);
-    if let Ok(mut cache) = cache.lock() {
+    if let Ok(mut cache) = cache.lock_bounded() {
         cache.insert(claude_path.to_path_buf(), version);
     }
     version

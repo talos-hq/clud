@@ -812,7 +812,7 @@ impl BannerWatcher {
             None => false,
         };
         if finished {
-            let _ = handle.join();
+            let _ = crate::sync::join_bounded(handle);
             StopOutcome::Joined
         } else {
             drop(handle);

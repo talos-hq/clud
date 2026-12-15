@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use std::sync::{Arc, Mutex};
+use crate::sync::Mutex;
+
+use std::sync::Arc;
 
 use running_process::{
     CommandSpec, NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode, StreamKind,
@@ -71,7 +73,7 @@ fn run_driver(driver: &Path, args: &[&str], env: Vec<(String, String)>, hidden: 
         eprintln!("[clud] computer use: cannot start cua-driver: {error}");
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    crate::sync::wait_process_exit(&process).unwrap_or(1)
 }
 
 fn mode_from_env() -> PermissionMode {
@@ -174,10 +176,12 @@ fn spawn_driver(driver: &Path, env: Vec<(String, String)>) -> Result<lazy_mcp::D
         recv: Box::new(move || next_line(&reader, StreamKind::Stdout)),
         finish: Box::new(move || {
             let _ = finisher.close_stdin();
-            finisher.wait(None).unwrap_or(1)
+            crate::sync::wait_process_exit(&finisher).unwrap_or(1)
         }),
         // The driver is the server; when it exits, so does clud's front.
-        on_exit: Box::new(move || std::process::exit(exiter.wait(None).unwrap_or(1))),
+        on_exit: Box::new(move || {
+            std::process::exit(crate::sync::wait_process_exit(&exiter).unwrap_or(1))
+        }),
     })
 }
 
@@ -318,7 +322,7 @@ fn run_grant(driver: &Path, env: Vec<(String, String)>, stdin: StdinMode) -> i32
     if process.start().is_err() {
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    crate::sync::wait_process_exit(&process).unwrap_or(1)
 }
 
 pub fn grant() -> i32 {

@@ -21,14 +21,14 @@ struct WorkingVault(Mutex<Option<String>>);
 
 impl SecretStore for WorkingVault {
     fn get(&self) -> Result<Option<String>, SecretStoreError> {
-        Ok(self.0.lock().unwrap().clone())
+        Ok(self.0.lock_bounded().expect("lock deadline").clone())
     }
     fn set(&self, secret: &str) -> Result<(), SecretStoreError> {
-        *self.0.lock().unwrap() = Some(secret.to_string());
+        *self.0.lock_bounded().expect("lock deadline") = Some(secret.to_string());
         Ok(())
     }
     fn delete(&self) -> Result<(), SecretStoreError> {
-        *self.0.lock().unwrap() = None;
+        *self.0.lock_bounded().expect("lock deadline") = None;
         Ok(())
     }
 }

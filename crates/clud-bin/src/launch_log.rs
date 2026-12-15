@@ -4,10 +4,10 @@
 //! These records are separate: one JSON file per launch under the daemon state
 //! directory, retained long enough for the dashboard to explain recent exits.
 
+use crate::sync::Mutex;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -50,21 +50,17 @@ struct PendingFailure {
     reason: Option<String>,
 }
 
-fn failure_slot() -> std::sync::MutexGuard<'static, Option<PendingFailure>> {
+fn failure_slot() -> crate::sync::MutexGuard<'static, Option<PendingFailure>> {
     // The payload is a `String` with no invariant to protect, and a poisoned
     // lock would otherwise discard the reason in exactly the case -- another
     // thread panicked -- where it is most worth having.
-    FAILURE_REASON
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    FAILURE_REASON.lock_bounded().expect("lock deadline")
 }
 
 static METERED_WARNING: Mutex<Option<String>> = Mutex::new(None);
 
-fn metered_warning_slot() -> std::sync::MutexGuard<'static, Option<String>> {
-    METERED_WARNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn metered_warning_slot() -> crate::sync::MutexGuard<'static, Option<String>> {
+    METERED_WARNING.lock_bounded().expect("lock deadline")
 }
 
 /// Remember the metered-route warning so [`start_launch`] records it.

@@ -13,8 +13,8 @@ fn gateway(explicit: Option<bool>) -> (UnifiedGatewayConfig, String) {
         .redaction
         .as_ref()
         .unwrap()
-        .lock()
-        .unwrap()
+        .lock_bounded()
+        .expect("lock deadline")
         .redact_text(SECRET)
         .into_owned();
     (config, token)
@@ -241,7 +241,12 @@ fn clean_free_model_http_body_keeps_original_spacing_and_order() {
 fn gateway_debug_and_status_never_serialize_the_secret_mapping() {
     let (gateway, token) = gateway(Some(true));
     let debug = format!("{gateway:?}");
-    let session = gateway.redaction.as_ref().unwrap().lock().unwrap();
+    let session = gateway
+        .redaction
+        .as_ref()
+        .unwrap()
+        .lock_bounded()
+        .expect("lock deadline");
     let status = serde_json::to_string(&session.counts()).unwrap();
     for visible in [debug, status] {
         assert!(!visible.contains(SECRET));

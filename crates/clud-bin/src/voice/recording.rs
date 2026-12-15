@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use crate::sync::Mutex;
+use std::sync::Arc;
 
 use super::audio::{
     downmix_and_resample, has_speech_peak, is_effectively_silent, MAX_CAPTURE_MS, MAX_SILENCE_PEAK,
@@ -100,7 +101,7 @@ impl ActiveRecording {
         // looking for a peak above the silence threshold. Holding the
         // lock for the full scan is fine — the audio thread only
         // appends, and the bounded slice keeps the hold short.
-        let new_offset = match self.samples.lock() {
+        let new_offset = match self.samples.lock_bounded() {
             Ok(buffer) => {
                 let new_offset = buffer.len();
                 if new_offset > self.last_vad_offset {
@@ -137,11 +138,9 @@ impl ActiveRecording {
         self.stop_capture_backend()?;
 
         let samples = match Arc::try_unwrap(self.samples) {
-            Ok(samples) => samples
-                .into_inner()
-                .map_err(|_| "microphone sample buffer lock poisoned".to_string())?,
+            Ok(samples) => samples.into_inner(),
             Err(shared) => shared
-                .lock()
+                .lock_bounded()
                 .map_err(|_| "microphone sample buffer lock poisoned".to_string())?
                 .clone(),
         };

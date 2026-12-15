@@ -1,5 +1,6 @@
+use crate::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A point-in-time view of daemon work that can prevent idle shutdown.
@@ -30,10 +31,7 @@ impl DaemonActivity {
     }
 
     pub(super) fn note_activity(&self, now: Instant) {
-        *self
-            .last_activity
-            .lock()
-            .expect("daemon activity mutex poisoned") = now;
+        *self.last_activity.lock_bounded().expect("lock deadline") = now;
     }
 
     pub(super) fn start_connection(&self) -> ActiveWorkGuard {
@@ -57,10 +55,7 @@ impl DaemonActivity {
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> ActivitySnapshot {
-        let last_activity = *self
-            .last_activity
-            .lock()
-            .expect("daemon activity mutex poisoned");
+        let last_activity = *self.last_activity.lock_bounded().expect("lock deadline");
         ActivitySnapshot {
             idle_for: now.saturating_duration_since(last_activity),
             active_connections: self.active_connections.load(Ordering::Acquire),

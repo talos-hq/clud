@@ -199,7 +199,7 @@ pub fn run_plan_pty(
         dnd_enabled,
         plan.backend == Backend::Antigravity,
     );
-    let dnd_shared = dnd_rx.map(|rx| std::sync::Arc::new(std::sync::Mutex::new(rx)));
+    let dnd_shared = dnd_rx.map(|rx| std::sync::Arc::new(crate::sync::Mutex::new(rx)));
 
     let statusline = toast_cfg
         .claude_statusline

@@ -49,9 +49,9 @@ pub(super) fn run_output_writer_composited<W: Write, M: Into<OutputMsg>>(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
-            match rx.recv() {
-                Ok(msg) => Some(msg.into()),
-                Err(_) => break,
+            match crate::sync::recv_idle(&rx) {
+                Some(msg) => Some(msg.into()),
+                None => break,
             }
         };
         let now = Instant::now();

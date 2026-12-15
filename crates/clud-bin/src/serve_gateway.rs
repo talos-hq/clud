@@ -44,7 +44,7 @@ pub fn run(
             }
             println!("clud serve listening at {}", bridge.base_url());
             let _ = io::stdout().flush();
-            let _ = receiver.recv();
+            let _ = crate::sync::recv_idle(&receiver);
             match bridge.shutdown() {
                 Ok(()) => 0,
                 Err(error) => {

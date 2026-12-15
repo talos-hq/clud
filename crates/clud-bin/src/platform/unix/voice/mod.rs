@@ -18,8 +18,9 @@ pub use linux::{play_cue, MicCapture};
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::sync::Mutex;
     use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::linux_capture::LinuxCapture;

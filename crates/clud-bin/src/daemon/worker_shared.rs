@@ -1,9 +1,10 @@
+use crate::sync::Mutex;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -109,7 +110,7 @@ impl WorkerShared {
         }
         match fs::OpenOptions::new().create(true).append(true).open(&path) {
             Ok(file) => {
-                *self.log_file.lock().expect("log_file mutex poisoned") = Some(file);
+                *self.log_file.lock_bounded().expect("lock deadline") = Some(file);
             }
             Err(err) => {
                 eprintln!(
@@ -123,7 +124,7 @@ impl WorkerShared {
 
     /// Append `chunk` to the session log, rotating at the soft size cap.
     fn append_log(&self, chunk: &[u8]) {
-        let mut guard = self.log_file.lock().expect("log_file mutex poisoned");
+        let mut guard = self.log_file.lock_bounded().expect("lock deadline");
         let Some(file) = guard.as_mut() else { return };
         if file.write_all(chunk).is_err() {
             return;
@@ -142,7 +143,7 @@ impl WorkerShared {
         let backup = primary.with_extension("log.1");
         // Close the current handle first so Windows lets us rename it.
         {
-            let mut guard = self.log_file.lock().expect("log_file mutex poisoned");
+            let mut guard = self.log_file.lock_bounded().expect("lock deadline");
             *guard = None;
         }
         let _ = fs::remove_file(&backup);
@@ -154,7 +155,7 @@ impl WorkerShared {
             .append(true)
             .open(&primary)
         {
-            *self.log_file.lock().expect("log_file mutex poisoned") = Some(file);
+            *self.log_file.lock_bounded().expect("lock deadline") = Some(file);
         }
     }
 
@@ -179,8 +180,8 @@ impl WorkerShared {
             .spawn(move || transcript_file_worker(&mut file, receiver))
             .map_err(io::Error::other)?;
         self.transcript_sink
-            .lock()
-            .expect("transcript_sink mutex poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
             .replace(TranscriptSink { handle, worker });
         Ok(())
     }
@@ -188,12 +189,12 @@ impl WorkerShared {
     pub(super) fn close_transcript(&self) {
         let sink = self
             .transcript_sink
-            .lock()
-            .expect("transcript_sink mutex poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
             .take();
         let Some(sink) = sink else { return };
         let _ = self.transcript_tees.remove(sink.handle);
-        if sink.worker.join().is_err() {
+        if crate::sync::join_bounded(sink.worker).is_none() {
             eprintln!("[clud] warning: transcript writer thread panicked");
         }
     }
@@ -202,26 +203,18 @@ impl WorkerShared {
     /// sessions, whose output is line-oriented and doesn't benefit from grid
     /// replay (and would pay parser cost for nothing).
     pub(super) fn init_capture(&self, rows: u16, cols: u16) {
-        *self.capture.lock().expect("capture mutex poisoned") =
+        *self.capture.lock_bounded().expect("lock deadline") =
             Some(TerminalCapture::new(rows, cols));
     }
 
     pub(super) fn resize_capture(&self, rows: u16, cols: u16) {
-        if let Some(capture) = self
-            .capture
-            .lock()
-            .expect("capture mutex poisoned")
-            .as_mut()
-        {
+        if let Some(capture) = self.capture.lock_bounded().expect("lock deadline").as_mut() {
             capture.resize(rows, cols);
         }
     }
 
     pub(super) fn snapshot(&self) -> SessionSnapshot {
-        self.snapshot
-            .lock()
-            .expect("snapshot mutex poisoned")
-            .clone()
+        self.snapshot.lock_bounded().expect("lock deadline").clone()
     }
 
     pub(super) fn set_root_pid(&self, root_pid: Option<u32>) {
@@ -233,7 +226,7 @@ impl WorkerShared {
             None => process_identity::UNKNOWN_START_TIME,
         };
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             guard.root_pid = root_pid;
             guard.root_pid_start = root_pid_start;
             guard.clone()
@@ -243,7 +236,7 @@ impl WorkerShared {
 
     pub(super) fn set_exit_code(&self, exit_code: i32) -> i32 {
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             if guard.exit_code.is_none() {
                 guard.exit_code = Some(exit_code);
                 guard.exited_at = Some(unix_millis_now());
@@ -256,7 +249,7 @@ impl WorkerShared {
 
     pub(super) fn set_background(&self, background: bool) {
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             if guard.background == background {
                 return;
             }
@@ -268,7 +261,7 @@ impl WorkerShared {
 
     pub(super) fn set_repeat_state(&self, running: bool, next_run_at: Option<u64>) {
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             guard.repeat_running = running;
             guard.repeat_next_run_at = next_run_at;
             guard.clone()
@@ -279,7 +272,7 @@ impl WorkerShared {
     pub(super) fn record_ctrl_c_handoff(&self, mut profile: CtrlCProfile) {
         profile.fast_path = true;
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             let current = guard.ctrl_c.get_or_insert_with(CtrlCProfile::default);
             merge_ctrl_c_profile(current, profile);
             if current.daemon_received_at_ms.is_none() {
@@ -294,7 +287,7 @@ impl WorkerShared {
     pub(super) fn record_ctrl_c_kill_started(&self) -> u64 {
         let now = unix_millis_now();
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             let current = guard.ctrl_c.get_or_insert_with(CtrlCProfile::default);
             if current.daemon_received_at_ms.is_none() {
                 current.daemon_received_at_ms = Some(now);
@@ -312,7 +305,7 @@ impl WorkerShared {
     pub(super) fn record_ctrl_c_kill_finished(&self, started_at_ms: u64) {
         let now = unix_millis_now();
         let snapshot = {
-            let mut guard = self.snapshot.lock().expect("snapshot mutex poisoned");
+            let mut guard = self.snapshot.lock_bounded().expect("lock deadline");
             let current = guard.ctrl_c.get_or_insert_with(CtrlCProfile::default);
             if current.daemon_kill_started_at_ms.is_none() {
                 current.daemon_kill_started_at_ms = Some(started_at_ms);
@@ -328,7 +321,7 @@ impl WorkerShared {
     pub(super) fn attach_client(&self, shutdown: TcpStream) -> Result<AttachClientResult, String> {
         // First, try to evict any dead client before checking occupancy.
         self.evict_dead_client();
-        let mut guard = self.client.lock().expect("client mutex poisoned");
+        let mut guard = self.client.lock_bounded().expect("lock deadline");
         if guard.is_some() {
             return Err("session already has an attached client".to_string());
         }
@@ -354,13 +347,13 @@ impl WorkerShared {
         // replay: each line is complete on its own and a history dump is
         // what a user attaching mid-run actually wants to see.
         let replay = {
-            let capture = self.capture.lock().expect("capture mutex poisoned");
+            let capture = self.capture.lock_bounded().expect("lock deadline");
             if let Some(capture) = capture.as_ref() {
                 vec![capture.snapshot_bytes()]
             } else {
                 self.backlog
-                    .lock()
-                    .expect("backlog mutex poisoned")
+                    .lock_bounded()
+                    .expect("lock deadline")
                     .chunks
                     .iter()
                     .cloned()
@@ -371,7 +364,7 @@ impl WorkerShared {
     }
 
     pub(super) fn detach_client(&self, client_id: u64) {
-        let mut guard = self.client.lock().expect("client mutex poisoned");
+        let mut guard = self.client.lock_bounded().expect("lock deadline");
         if guard.as_ref().is_some_and(|client| client.id == client_id) {
             *guard = None;
         }
@@ -383,20 +376,20 @@ impl WorkerShared {
 
     pub(super) fn owns_client(&self, client_id: u64) -> bool {
         self.client
-            .lock()
-            .expect("client mutex poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
             .as_ref()
             .is_some_and(|client| client.id == client_id)
     }
 
     pub(super) fn has_client(&self) -> bool {
-        self.client.lock().expect("client mutex poisoned").is_some()
+        self.client.lock_bounded().expect("lock deadline").is_some()
     }
 
     /// Check if the attached client's TCP connection is still alive.
     /// If the peer has disconnected, evict the dead client so new attaches succeed.
     pub(super) fn evict_dead_client(&self) {
-        let mut guard = self.client.lock().expect("client mutex poisoned");
+        let mut guard = self.client.lock_bounded().expect("lock deadline");
         let should_evict = if let Some(client) = guard.as_ref() {
             probe_socket_dead(&client.shutdown, client.attached_at)
         } else {
@@ -415,7 +408,7 @@ impl WorkerShared {
 
     pub(super) fn push_output(&self, chunk: Vec<u8>) {
         {
-            let mut backlog = self.backlog.lock().expect("backlog mutex poisoned");
+            let mut backlog = self.backlog.lock_bounded().expect("lock deadline");
             backlog.total_bytes += chunk.len();
             backlog.chunks.push_back(chunk.clone());
             while backlog.total_bytes > self.backlog_limit_bytes {
@@ -430,12 +423,7 @@ impl WorkerShared {
         // with what the backend is rendering. Cheap enough to do on the hot
         // path (vt100 is a streaming VTE-based parser); the expensive part,
         // snapshot synthesis, only runs on attach.
-        if let Some(capture) = self
-            .capture
-            .lock()
-            .expect("capture mutex poisoned")
-            .as_mut()
-        {
+        if let Some(capture) = self.capture.lock_bounded().expect("lock deadline").as_mut() {
             capture.feed(&chunk);
         }
         // pm2-style persistent log: every byte that the session produces gets
@@ -451,8 +439,8 @@ impl WorkerShared {
     pub(super) fn broadcast_exit(&self, exit_code: i32) {
         let exit_code = self.set_exit_code(exit_code);
         self.exit_broadcast_at
-            .lock()
-            .expect("exit_broadcast_at mutex poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
             .get_or_insert_with(Instant::now);
         self.stop_accepting.store(true, Ordering::Release);
         self.send_to_client(WorkerServerMessage::Exited { exit_code });
@@ -469,8 +457,8 @@ impl WorkerShared {
         }
         match *self
             .exit_broadcast_at
-            .lock()
-            .expect("exit_broadcast_at mutex poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
         {
             Some(at) => at.elapsed() < grace,
             None => true,
@@ -480,8 +468,8 @@ impl WorkerShared {
     pub(super) fn send_to_client(&self, message: WorkerServerMessage) {
         let sender = self
             .client
-            .lock()
-            .expect("client mutex poisoned")
+            .lock_bounded()
+            .expect("lock deadline")
             .as_ref()
             .map(|client| client.sender.clone());
         if let Some(sender) = sender {
@@ -550,7 +538,7 @@ impl Drop for WorkerShared {
 }
 
 fn transcript_file_worker(file: &mut fs::File, receiver: mpsc::Receiver<TeeEvent>) {
-    while let Ok(event) = receiver.recv() {
+    while let Some(event) = crate::sync::recv_idle(&receiver) {
         let result = match event {
             TeeEvent::Bytes(bytes) => file.write_all(&bytes),
             TeeEvent::MissedBytes(n) => file.write_all(&transcript_missed_marker(n)),
@@ -920,7 +908,7 @@ mod tests {
         shared.push_output(b"AAAAA".to_vec());
         shared.push_output(b"BBBBB".to_vec());
         shared.push_output(b"CCCCC".to_vec());
-        let backlog = shared.backlog.lock().unwrap();
+        let backlog = shared.backlog.lock_bounded().expect("lock deadline");
         assert!(
             backlog.total_bytes <= 10,
             "backlog exceeded cap: {} > 10",

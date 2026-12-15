@@ -3,6 +3,7 @@
 //! A presence belongs to a daemon connection. Removing that connection drops
 //! its claim in the same mutex operation, including after an abrupt exit.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -10,7 +11,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -142,7 +143,7 @@ impl CheckoutClaimRegistry {
         checkout: CheckoutKey,
         mut occupant: CheckoutOccupant,
     ) -> Vec<CheckoutOccupant> {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+        let mut state = self.inner.lock_bounded().expect("lock deadline");
         occupant.claimed = state.connections.values().any(|presence| {
             presence.occupant.session_id == occupant.session_id
                 && presence.checkout == checkout
@@ -211,7 +212,7 @@ impl CheckoutClaimRegistry {
         checkout: &CheckoutKey,
         restoring: bool,
     ) -> Result<(), ClaimRefusal> {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+        let mut state = self.inner.lock_bounded().expect("lock deadline");
         let owner_id = state
             .connections
             .iter()
@@ -237,7 +238,7 @@ impl CheckoutClaimRegistry {
     }
 
     pub(super) fn release(&self, session_id: &str, checkout: &CheckoutKey) -> bool {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+        let mut state = self.inner.lock_bounded().expect("lock deadline");
         let Some(owner) = state.connections.values_mut().find(|presence| {
             presence.occupant.session_id == session_id && presence.checkout == *checkout
         }) else {
@@ -248,12 +249,12 @@ impl CheckoutClaimRegistry {
     }
 
     pub(super) fn disconnect(&self, connection_id: u64) {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+        let mut state = self.inner.lock_bounded().expect("lock deadline");
         state.connections.remove(&connection_id);
     }
 
     fn force_release(&self, session_id: &str, checkout: &CheckoutKey) -> bool {
-        let mut state = self.inner.lock().expect("checkout claims poisoned");
+        let mut state = self.inner.lock_bounded().expect("lock deadline");
         let mut released = false;
         for presence in state.connections.values_mut() {
             if presence.checkout == *checkout
@@ -272,12 +273,12 @@ impl CheckoutClaimRegistry {
         checkout: &CheckoutKey,
         exclude_session: Option<&str>,
     ) -> Vec<CheckoutOccupant> {
-        let state = self.inner.lock().expect("checkout claims poisoned");
+        let state = self.inner.lock_bounded().expect("lock deadline");
         occupants_in(&state, checkout, exclude_session)
     }
 
     fn all(&self) -> Vec<(CheckoutKey, CheckoutOccupant)> {
-        let state = self.inner.lock().expect("checkout claims poisoned");
+        let state = self.inner.lock_bounded().expect("lock deadline");
         let mut occupants = state
             .connections
             .values()
@@ -316,7 +317,7 @@ impl Drop for ForegroundCheckoutPresence {
         // The session has exited and restored the terminal by now, so the
         // presence thread's notice is printed here rather than over the
         // harness's live screen (#2163).
-        if let Some(Ok(Some(notice))) = self.thread.take().map(JoinHandle::join) {
+        if let Some(Some(notice)) = self.thread.take().and_then(crate::sync::join_bounded) {
             eprintln!("{notice}");
         }
         let _ = fs::remove_file(&self.claim_intent_path);

@@ -284,7 +284,7 @@ fn run_bootstrap(
     process.start().map_err(|error| Failure {
         summary: format!("cannot start {}: {error}", script.display()),
     })?;
-    let code = process.wait(None).map_err(|error| Failure {
+    let code = crate::sync::wait_process_exit(&process).map_err(|error| Failure {
         summary: format!("cannot wait for {}: {error}", script.display()),
     })?;
     if code == 0 {

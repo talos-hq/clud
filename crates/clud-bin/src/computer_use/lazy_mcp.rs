@@ -21,9 +21,10 @@
 //! machine with the pinned driver installed; `snapshot_matches_the_pin` fails
 //! when the pin moves without it.
 
+use crate::sync::Mutex;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -121,7 +122,7 @@ pub fn emit(out: &Out, message: &Value) -> io::Result<()> {
 }
 
 fn emit_raw(out: &Out, line: &[u8]) -> io::Result<()> {
-    let mut out = out.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut out = out.lock_bounded().expect("lock deadline");
     out.write_all(line)?;
     out.flush()
 }
@@ -354,7 +355,7 @@ pub fn proxy(mut input: impl BufRead, link: DriverLink, out: Out) -> i32 {
     }
     drop(send);
     let code = finish();
-    let _ = pump.join();
+    let _ = crate::sync::join_bounded(pump);
     code
 }
 

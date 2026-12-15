@@ -1,11 +1,12 @@
 //! Socket cancellation and bounded request draining for standalone gateways.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -24,7 +25,7 @@ impl UpstreamSockets {
         let socket = stream.try_clone()?;
         let mut state = self
             .0
-            .lock()
+            .lock_bounded()
             .map_err(|_| io::Error::other("socket registry unavailable"))?;
         if state.closed {
             let _ = socket.shutdown(Shutdown::Both);
@@ -43,14 +44,11 @@ impl UpstreamSockets {
     }
 
     fn is_closed(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .closed
+        self.0.lock_bounded().expect("lock deadline").closed
     }
 
     pub(crate) fn cancel(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.0.lock_bounded().expect("lock deadline");
         state.closed = true;
         for socket in state.sockets.values() {
             let _ = socket.shutdown(Shutdown::Both);
@@ -65,11 +63,7 @@ struct SocketLease {
 
 impl Drop for SocketLease {
     fn drop(&mut self) {
-        let mut state = self
-            .registry
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self.registry.0.lock_bounded().expect("lock deadline");
         state.sockets.remove(&self.id);
     }
 }
@@ -432,7 +426,12 @@ mod tests {
         sockets.cancel();
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets
+            .0
+            .lock_bounded()
+            .expect("lock deadline")
+            .sockets
+            .is_empty());
     }
 
     #[test]
@@ -560,7 +559,12 @@ mod tests {
             .windows(b"tls-secret-canary".len())
             .any(|part| part == b"tls-secret-canary"));
         server.join().unwrap();
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets
+            .0
+            .lock_bounded()
+            .expect("lock deadline")
+            .sockets
+            .is_empty());
     }
 
     #[test]
@@ -575,7 +579,15 @@ mod tests {
         };
         let mut stream =
             ureq::TlsConnector::connect(&connector, "localhost", Box::new(client)).unwrap();
-        assert_eq!(sockets.0.lock().unwrap().sockets.len(), 1);
+        assert_eq!(
+            sockets
+                .0
+                .lock_bounded()
+                .expect("lock deadline")
+                .sockets
+                .len(),
+            1
+        );
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut byte = [0_u8; 1];
@@ -587,7 +599,12 @@ mod tests {
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!matches!(result, Ok(count) if count > 0));
         worker.join().unwrap();
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets
+            .0
+            .lock_bounded()
+            .expect("lock deadline")
+            .sockets
+            .is_empty());
     }
 
     #[test]
@@ -616,6 +633,11 @@ mod tests {
         worker.join().unwrap();
         drop(lease);
         assert!(sockets.register(&server).is_err());
-        assert!(sockets.0.lock().unwrap().sockets.is_empty());
+        assert!(sockets
+            .0
+            .lock_bounded()
+            .expect("lock deadline")
+            .sockets
+            .is_empty());
     }
 }

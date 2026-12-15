@@ -13,9 +13,9 @@
 //! Expiry is data, not a timer: the file carries `expires_ms`, and a toast
 //! whose writer died is ignored once `updated_ms` goes stale.
 
+use crate::sync::Mutex;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -189,8 +189,8 @@ impl StatusStateWriter {
     /// status-line callback needs the serialized state file.
     pub fn usage_snapshot(&self) -> Option<StatusUsage> {
         self.usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .usage
             .clone()
     }
@@ -205,7 +205,7 @@ impl StatusStateWriter {
     pub fn publish(&self, event: ToastEvent) {
         let now = Instant::now();
         let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let mut board = self.board.lock_bounded().expect("lock deadline");
             board.apply(event);
             board.expire(now);
             board.visible(now).cloned()
@@ -218,7 +218,7 @@ impl StatusStateWriter {
     /// model/provider labels, never transcript, identity, or credential data.
     pub fn publish_usage(&self, usage: StatusUsage) {
         {
-            let mut slot = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.usage.lock_bounded().expect("lock deadline");
             // Bridge completion workers can finish out of order. Within one
             // generation the ledger assigns a strictly increasing request
             // count, so never let a delayed snapshot make the visible totals
@@ -242,7 +242,7 @@ impl StatusStateWriter {
     /// afterwards.
     pub fn reset_usage(&self, generation: u64) {
         {
-            let mut slot = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.usage.lock_bounded().expect("lock deadline");
             if generation <= slot.generation {
                 return;
             }
@@ -257,7 +257,7 @@ impl StatusStateWriter {
     fn rewrite(&self) {
         let now = Instant::now();
         let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let mut board = self.board.lock_bounded().expect("lock deadline");
             board.expire(now);
             board.visible(now).cloned()
         };
@@ -267,7 +267,7 @@ impl StatusStateWriter {
     /// Publish only monotonic session counters, including unknown placeholders.
     pub fn publish_redaction(&self, counts: crate::secret_redaction::reversible::Counts) {
         {
-            let mut current = self.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            let mut current = self.redaction.lock_bounded().expect("lock deadline");
             let previous = current.get_or_insert_with(Default::default);
             for (kind, count) in counts.kinds {
                 let recorded = previous.kinds.entry(kind).or_default();
@@ -277,7 +277,7 @@ impl StatusStateWriter {
         }
         let now = Instant::now();
         let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let mut board = self.board.lock_bounded().expect("lock deadline");
             board.expire(now);
             board.visible(now).cloned()
         };
@@ -292,7 +292,7 @@ impl StatusStateWriter {
         }
         let wall = now_ms();
         {
-            let mut efforts = self.efforts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut efforts = self.efforts.lock_bounded().expect("lock deadline");
             efforts.push(EffortEvent {
                 ms: wall,
                 level,
@@ -302,7 +302,7 @@ impl StatusStateWriter {
         }
         let now = Instant::now();
         let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            let mut board = self.board.lock_bounded().expect("lock deadline");
             board.expire(now);
             board.visible(now).cloned()
         };
@@ -328,17 +328,17 @@ impl StatusStateWriter {
             }),
             usage: self
                 .usage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_bounded()
+                .expect("lock deadline")
                 .usage
                 .clone(),
             redaction: self
                 .redaction
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_bounded()
+                .expect("lock deadline")
                 .clone(),
             efforts: {
-                let mut efforts = self.efforts.lock().unwrap_or_else(|e| e.into_inner());
+                let mut efforts = self.efforts.lock_bounded().expect("lock deadline");
                 prune_efforts(&mut efforts, wall);
                 efforts.clone()
             },

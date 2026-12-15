@@ -6,7 +6,9 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+
+use crate::sync::RwLock;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -44,16 +46,16 @@ impl LoginEnvironment {
         if let Ok(fresh) = materialize() {
             *self
                 .values
-                .write()
-                .expect("login environment lock poisoned") = fresh;
+                .write_bounded()
+                .expect("login environment lock deadline") = fresh;
         }
         self.snapshot()
     }
 
     fn snapshot(&self) -> Vec<(String, String)> {
         self.values
-            .read()
-            .expect("login environment lock poisoned")
+            .read_bounded()
+            .expect("login environment lock deadline")
             .clone()
     }
 }

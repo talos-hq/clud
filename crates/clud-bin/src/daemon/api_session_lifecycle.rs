@@ -1,8 +1,9 @@
 //! Serialized lifecycle controls for durable API sessions (#1043).
 //! Legacy attach Ctrl-C and `DaemonRequest::Interrupt` do not use this module.
 
+use crate::sync::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,8 +75,8 @@ impl ApiSessionLifecycle {
     }
     fn gate_for(&self, session_id: &str) -> Arc<Mutex<()>> {
         self.gates
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .entry(session_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -107,7 +108,7 @@ impl ApiSessionLifecycle {
         replace: bool,
     ) -> Result<LifecycleReply, LifecycleError> {
         let gate = self.gate_for(session_id);
-        let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _gate = gate.lock_bounded().expect("lock deadline");
         let session = self
             .store
             .get(session_id)
@@ -131,7 +132,7 @@ impl ApiSessionLifecycle {
         // restoring the handle below would re-lock `active` on the same
         // thread before returning SessionBusy.
         let active_process = {
-            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let mut active = self.active.lock_bounded().expect("lock deadline");
             active.remove(session_id)
         };
         if let Some(process) = active_process {
@@ -148,8 +149,8 @@ impl ApiSessionLifecycle {
                 )
             {
                 self.active
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .lock_bounded()
+                    .expect("lock deadline")
                     .insert(session_id.to_string(), process);
                 return Ok(LifecycleReply::SessionBusy);
             }
@@ -205,8 +206,8 @@ impl ApiSessionLifecycle {
             }
         };
         self.active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .insert(session_id.to_string(), Arc::clone(&process));
         // The controller owns durable sealing. This observer only releases
         // transient ownership/idle state; pointer equality prevents an old
@@ -223,7 +224,7 @@ impl ApiSessionLifecycle {
                 thread::sleep(Duration::from_millis(25));
             }
             {
-                let mut active = active.lock().unwrap_or_else(|p| p.into_inner());
+                let mut active = active.lock_bounded().expect("lock deadline");
                 if active
                     .get(&observed_id)
                     .is_some_and(|current| Arc::ptr_eq(current, &observed))
@@ -246,11 +247,11 @@ impl ApiSessionLifecycle {
     }
     pub fn interrupt(&self, session_id: &str) -> Result<LifecycleReply, LifecycleError> {
         let gate = self.gate_for(session_id);
-        let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _gate = gate.lock_bounded().expect("lock deadline");
         let process = self
             .active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .lock_bounded()
+            .expect("lock deadline")
             .remove(session_id)
             .ok_or(LifecycleError::NotFound)?;
         Ok(LifecycleReply::Interrupted {
@@ -259,7 +260,7 @@ impl ApiSessionLifecycle {
     }
     pub fn kill(&self, session_id: &str) -> Result<LifecycleReply, LifecycleError> {
         let gate = self.gate_for(session_id);
-        let _gate = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _gate = gate.lock_bounded().expect("lock deadline");
         // Seal terminal intent before any OS signal. The controller waiter
         // may observe the resulting nonzero exit immediately, but its late
         // `finish_turn(exit_-9)` cannot overwrite this terminal record.
@@ -269,7 +270,7 @@ impl ApiSessionLifecycle {
             .map_err(|_| LifecycleError::NotFound)?;
         let _ = super::board::release_lease(session_id);
         let process = {
-            let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let mut active = self.active.lock_bounded().expect("lock deadline");
             active.remove(session_id)
         };
         if let Some(process) = process {

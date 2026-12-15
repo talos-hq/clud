@@ -27,11 +27,11 @@
 //! files. Existing per-session [`crate::daemon::types::CtrlCProfile`]
 //! handoff/kill telemetry is unchanged.
 
+use crate::sync::Mutex;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -537,7 +537,7 @@ fn env_var_is_truthy(raw: &str) -> bool {
 /// above. Best-effort: a poisoned mutex is silently ignored so this
 /// helper can never block exit.
 pub fn record_handoff(handed_off: bool, reason: Option<&str>) {
-    if let Ok(mut guard) = HANDOFF_OUTCOME.lock() {
+    if let Ok(mut guard) = HANDOFF_OUTCOME.lock_bounded() {
         *guard = Some(HandoffOutcome {
             handed_off,
             reason: reason.map(|s| s.to_string()),
@@ -553,7 +553,7 @@ pub fn record_forensics(child_root_pid: Option<u32>) {
     let Some(snapshot) = platform_forensics(child_root_pid) else {
         return;
     };
-    if let Ok(mut guard) = FORENSICS.lock() {
+    if let Ok(mut guard) = FORENSICS.lock_bounded() {
         *guard = Some(snapshot);
     }
 }
@@ -579,13 +579,13 @@ fn build_event(kind: InvocationKind, exit_code: i32) -> Option<CtrlCEvent> {
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
     let (handed_off, handoff_reason) = HANDOFF_OUTCOME
-        .lock()
+        .lock_bounded()
         .ok()
         .and_then(|g| g.clone())
         .map(|o| (Some(o.handed_off), o.reason))
         .unwrap_or((None, None));
     let ctrl_event_kind = observed_event_kind();
-    let forensics = FORENSICS.lock().ok().and_then(|g| g.clone());
+    let forensics = FORENSICS.lock_bounded().ok().and_then(|g| g.clone());
     let press_kind = observed_press_kind();
     let elapsed_since_prior_ms = observed_elapsed_since_prior_ms();
     Some(CtrlCEvent {
@@ -686,8 +686,8 @@ pub(crate) fn unix_millis_now() -> u64 {
 /// the guard reads). Cargo's parallel test runner would otherwise
 /// interleave writes and produce flaky assertions.
 #[cfg(test)]
-pub(crate) fn test_state_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn test_state_lock() -> &'static crate::sync::Mutex<()> {
+    static LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
     &LOCK
 }
 
@@ -701,10 +701,10 @@ pub(crate) fn reset_for_test() {
     OBSERVED_SIGNAL_ORIGIN.store(ORIGIN_UNRECORDED, Ordering::SeqCst);
     OBSERVED_PRESS_KIND.store(PRESS_KIND_UNRECORDED, Ordering::SeqCst);
     OBSERVED_ELAPSED_SINCE_PRIOR_MS.store(0, Ordering::SeqCst);
-    if let Ok(mut g) = HANDOFF_OUTCOME.lock() {
+    if let Ok(mut g) = HANDOFF_OUTCOME.lock_bounded() {
         *g = None;
     }
-    if let Ok(mut g) = FORENSICS.lock() {
+    if let Ok(mut g) = FORENSICS.lock_bounded() {
         *g = None;
     }
 }

@@ -171,7 +171,7 @@ fn ctrl_event_kind_serializes_as_snake_case() {
 
 #[test]
 fn record_event_kind_round_trips_through_observed_event_kind() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     assert_eq!(observed_event_kind(), None);
     record_event_kind(CtrlEventKind::CtrlClose);
@@ -183,7 +183,7 @@ fn record_event_kind_round_trips_through_observed_event_kind() {
 
 #[test]
 fn build_event_carries_recorded_event_kind() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     record_event_kind(CtrlEventKind::CtrlBreak);
@@ -193,7 +193,7 @@ fn build_event_carries_recorded_event_kind() {
 
 #[test]
 fn build_event_leaves_event_kind_none_when_probe_never_fired() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     // No `record_event_kind` call — emulates Unix or pre-probe Windows.
@@ -288,7 +288,7 @@ fn prune_old_events_keeps_newest() {
 
 #[test]
 fn flush_on_exit_is_noop_when_never_observed() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     // Reset so prior tests in this module can't pollute the static
     // observation point. After reset, `was_observed` must be false
     // and `flush_on_exit` must write nothing.
@@ -310,7 +310,7 @@ fn flush_on_exit_is_noop_when_never_observed() {
 /// entire intervening time attributed to the eventual shutdown.
 #[test]
 fn record_observed_updates_on_every_call() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     let first = OBSERVED_UNIX_MS.load(Ordering::SeqCst);
@@ -331,7 +331,7 @@ fn record_observed_updates_on_every_call() {
 /// distinguish "daemon adopted" from "synchronous fallback".
 #[test]
 fn record_handoff_propagates_to_event() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     record_handoff(true, Some("ctrl_c_subprocess"));
@@ -342,7 +342,7 @@ fn record_handoff_propagates_to_event() {
 
 #[test]
 fn record_handoff_failure_surfaces_reason() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     record_handoff(false, Some("daemon_unreachable"));
@@ -353,7 +353,7 @@ fn record_handoff_failure_surfaces_reason() {
 
 #[test]
 fn build_event_without_handoff_leaves_fields_none() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     // When neither teardown site fires (e.g. `clud --no-daemon` exits
     // before reaching the teardown helper), the event must still be
     // written but with the handoff fields left as None so the
@@ -404,7 +404,7 @@ fn ctrl_press_kind_serializes_as_snake_case() {
 
 #[test]
 fn record_observed_returning_prior_swaps_in_new_timestamp() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     // First call: no prior observation, must return 0.
     let prior_first = record_observed_returning_prior();
@@ -424,7 +424,7 @@ fn record_observed_returning_prior_swaps_in_new_timestamp() {
 
 #[test]
 fn record_press_kind_round_trips_through_observed_press_kind() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     assert_eq!(observed_press_kind(), None);
     record_press_kind(CtrlPressKind::FirstSoft);
@@ -436,7 +436,7 @@ fn record_press_kind_round_trips_through_observed_press_kind() {
 
 #[test]
 fn record_elapsed_since_prior_ms_round_trips() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     assert_eq!(observed_elapsed_since_prior_ms(), None);
     record_elapsed_since_prior_ms(1234);
@@ -450,7 +450,7 @@ fn record_elapsed_since_prior_ms_round_trips() {
 
 #[test]
 fn build_event_carries_press_kind_and_elapsed_since_prior() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     record_press_kind(CtrlPressKind::SecondExit);
@@ -462,7 +462,7 @@ fn build_event_carries_press_kind_and_elapsed_since_prior() {
 
 #[test]
 fn build_event_leaves_press_kind_none_when_guard_never_fired() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     record_observed();
     // No record_press_kind / record_elapsed_since_prior_ms call —
@@ -481,7 +481,7 @@ fn build_event_leaves_press_kind_none_when_guard_never_fired() {
 fn double_tap_window_ms_reads_env_var_with_bounds() {
     // Take the STATE_LOCK so the env-var mutation below doesn't
     // race tests that also touch the static observation state.
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     // Default when unset / empty.
     std::env::remove_var(ENV_DOUBLE_TAP_WINDOW_MS);
     assert_eq!(double_tap_window_ms(), DOUBLE_TAP_WINDOW_MS_DEFAULT);
@@ -509,7 +509,7 @@ fn double_tap_window_ms_reads_env_var_with_bounds() {
 /// reset leaves none.
 #[test]
 fn signal_origin_round_trips_and_clears() {
-    let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = test_state_lock().lock_bounded().expect("lock deadline");
     reset_for_test();
     assert_eq!(observed_signal_origin(), None);
     let origin = SignalOrigin {

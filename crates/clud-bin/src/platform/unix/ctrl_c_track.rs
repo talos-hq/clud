@@ -17,7 +17,7 @@ mod tests {
     /// non-Windows behavior should stay unchanged.
     #[test]
     fn double_tap_enabled_is_false_on_non_windows() {
-        let _guard = test_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_state_lock().lock_bounded().expect("lock deadline");
         assert!(
             !double_tap_enabled(),
             "non-Windows must keep single-press semantics"
