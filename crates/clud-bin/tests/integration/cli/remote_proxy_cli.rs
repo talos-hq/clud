@@ -139,6 +139,55 @@ fn remote_proxy_dry_run_reports_deepseek_context_window() {
     );
 }
 
+#[test]
+fn remote_proxy_dry_run_wires_seeded_session_plugin_and_safety_directive() {
+    let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = root.path().join("empty-home");
+    let bin = root.path().join("bin");
+    let isolated = root.path().join("isolated");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&isolated).unwrap();
+    clud::remote_connect::proxy::SessionProxy::seed_agent_config(&isolated).unwrap();
+    let name = if clud::platform::host::WINDOWS {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    std::fs::copy(common::mock_agent_path(), bin.join(name)).unwrap();
+    let env = deepseek_proxy_env(root.path(), &home, &bin);
+
+    let dry_run = run_stdout(&env, root.path(), &["--dry-run", "-p", "hello"]);
+    let value: serde_json::Value = serde_json::from_str(&dry_run).unwrap();
+    let command: Vec<&str> = value["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let plugin_idx = command
+        .iter()
+        .position(|arg| *arg == "--plugin-dir")
+        .expect("seeded remote session must pass --plugin-dir");
+    assert_eq!(
+        std::path::Path::new(command[plugin_idx + 1]),
+        isolated.join("plugin")
+    );
+    let prompt_idx = command
+        .iter()
+        .position(|arg| *arg == "--append-system-prompt")
+        .expect("remote session must append safety directive");
+    let prompt = command[prompt_idx + 1];
+    assert!(
+        prompt.contains("clud-hermes-install"),
+        "remote session prompt must reference clud-hermes-install: {prompt}"
+    );
+    assert!(
+        prompt.contains("without an explicit user request"),
+        "remote session prompt must forbid deleting user settings: {prompt}"
+    );
+}
+
 fn deepseek_proxy_env(
     root: &std::path::Path,
     home: &std::path::Path,
