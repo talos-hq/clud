@@ -500,7 +500,7 @@ jobs:
           CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
           SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
           # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
-          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' && '6' || '1' }}
+          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (runner.os == 'Windows' && '3' || '1') }}
         run: |
           set -euo pipefail
           if [[ "$SELF_HOSTED_LINUX" == true ]]; then

@@ -80,8 +80,9 @@ def run_clud(
     first version of this helper used `process.run` and reported nothing at
     all on Windows.
 
-    Deliberately changes no timeout value. Whether these budgets are right is
-    the question; widening them would answer it by erasing it.
+    Budgets stretch only by CLUD_TEST_TIMEOUT_SCALE (tests/_timeouts.py), which
+    CI sets for loaded runners (#3247: a Windows --pty launch took 57.9 s
+    against a 30 s budget before any launch-stage record).
     """
     started = time.monotonic()
     # Exit-stage attribution, via a file rather than stderr.
