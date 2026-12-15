@@ -478,16 +478,45 @@ fn answers_inline() -> bool {
 pub(super) const DEFAULT_OPERATOR: &str = "Zach Vorhies";
 const MAX_OPERATOR_NAME_CHARS: usize = 64;
 
-fn is_bidi_control(c: char) -> bool {
+fn is_invisible_or_format(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
+/// Consume an ANSI string sequence (OSC/DCS/SOS/PM/APC) up to BEL (`\x07`),
+/// 7-bit ST (`ESC \`), or 8-bit ST (`\u{009C}`).
+fn consume_st_terminated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(ch) = chars.next() {
+        if ch == '\x07' || ch == '\u{009C}' {
+            break;
+        }
+        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
 /// Sanitize a server-supplied operator display name before rendering in the
-/// user's terminal: strip ANSI CSI/OSC/ESC sequences, C0/DEL/C1 controls, and
-/// Unicode Bidi overrides; collapse whitespace; and bound length.
+/// user's terminal: strip ANSI CSI/OSC/DCS/SOS/PM/APC/ESC sequences, C0/DEL/C1
+/// controls, and Unicode invisible/format/Bidi characters; collapse whitespace;
+/// and bound length.
 pub(super) fn sanitize_operator_name(raw: &str) -> Option<String> {
     let mut stripped = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -503,18 +532,10 @@ pub(super) fn sanitize_operator_name(raw: &str) -> Option<String> {
                         }
                     }
                 }
-                // OSC: ESC ] ... (BEL or ESC \)
-                Some(']') => {
+                // OSC/DCS/SOS/PM/APC: ESC ] / P / X / ^ / _ ... (BEL or ST)
+                Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    consume_st_terminated(&mut chars);
                 }
                 // Other 2-byte ESC sequence.
                 Some(_) => {
@@ -533,20 +554,19 @@ pub(super) fn sanitize_operator_name(raw: &str) -> Option<String> {
             }
             continue;
         }
-        // 8-bit OSC (0x9D) terminated by BEL or 8-bit ST (0x9C)
-        if c == '\u{009D}' {
-            for ch in chars.by_ref() {
-                if ch == '\x07' || ch == '\u{009C}' {
-                    break;
-                }
-            }
+        // 8-bit DCS/SOS/OSC/PM/APC (0x90/0x98/0x9D/0x9E/0x9F) terminated by BEL or ST
+        if matches!(
+            c,
+            '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}'
+        ) {
+            consume_st_terminated(&mut chars);
             continue;
         }
         if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C') {
             stripped.push(' ');
             continue;
         }
-        if c.is_control() || is_bidi_control(c) {
+        if c.is_control() || is_invisible_or_format(c) {
             continue;
         }
         stripped.push(c);

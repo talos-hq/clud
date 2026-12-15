@@ -198,6 +198,50 @@ fn operator_name_sanitizer_strips_ansi_controls_bidi_and_bounds_length() {
 }
 
 #[test]
+fn operator_name_sanitizer_strips_invisibles_and_dcs_apc_string_sequences() {
+    use super::sanitize_operator_name;
+
+    // Invisible / zero-width / format / tag-only inputs return None (safe fallback).
+    assert_eq!(sanitize_operator_name("\u{200B}"), None);
+    assert_eq!(sanitize_operator_name("\u{FEFF}"), None);
+    assert_eq!(sanitize_operator_name("\u{200D}"), None);
+    assert_eq!(sanitize_operator_name("\u{E0041}\u{E0042}"), None);
+    assert_eq!(
+        sanitize_operator_name("\u{00AD}\u{034F}\u{115F}\u{180E}\u{2060}\u{3164}\u{FFA0}"),
+        None
+    );
+
+    // Embedded zero-width / invisible characters cannot spoof displayed names.
+    assert_eq!(
+        sanitize_operator_name("Zach\u{200B} Vorhies"),
+        Some("Zach Vorhies".into())
+    );
+    assert_eq!(
+        sanitize_operator_name("\u{FEFF}Ali\u{200D}ce\u{E0041}"),
+        Some("Alice".into())
+    );
+
+    // DCS / SOS / PM / APC string sequences (7-bit and 8-bit) must not leak payloads.
+    assert_eq!(
+        sanitize_operator_name("\x1bP+q544e\x1b\\Alice"),
+        Some("Alice".into())
+    );
+    assert_eq!(
+        sanitize_operator_name("\x1b_Ga=q,i=1;AAAA\x1b\\Alice"),
+        Some("Alice".into())
+    );
+    assert_eq!(
+        sanitize_operator_name("\x1bXsecret\x1b\\\x1b^private\x07Bob"),
+        Some("Bob".into())
+    );
+    assert_eq!(
+        sanitize_operator_name("\u{0090}+q544e\u{009C}\u{009F}apc-payload\x1b\\Carol"),
+        Some("Carol".into())
+    );
+    assert_eq!(sanitize_operator_name("\x1bP+q544e\x1b\\"), None);
+}
+
+#[test]
 fn control_consent_formats_dynamic_sanitized_operator_and_legacy_fallback() {
     let mut state = super::State::new(super::console::Console::with_sink(std::io::sink()));
 
