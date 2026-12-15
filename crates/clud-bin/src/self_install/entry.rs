@@ -644,7 +644,9 @@ fn candidate_catalog_url(tag: &str) -> Result<(String, &str), String> {
     }
     crate::self_install::catalog::validate_version(version)?;
     Ok((
-        format!("https://github.com/zackees/clud/releases/download/{tag}/{CANDIDATE_CATALOG_NAME}"),
+        format!(
+            "https://github.com/talos-hq/clud/releases/download/{tag}/{CANDIDATE_CATALOG_NAME}"
+        ),
         version,
     ))
 }
@@ -686,7 +688,7 @@ mod tests {
         assert_eq!(version, "2.10.0");
         assert_eq!(
             url,
-            "https://github.com/zackees/clud/releases/download/v2.10.0/installer-candidate-manifest.json"
+            "https://github.com/talos-hq/clud/releases/download/v2.10.0/installer-candidate-manifest.json"
         );
         for invalid in ["2.10.0/other", "2.10.0?x=1", "2.10.0-rc.1", "2.10", ""] {
             assert!(candidate_catalog_url(invalid).is_err());
