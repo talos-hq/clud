@@ -48,7 +48,7 @@ fn read_pid_file(path: &Path) -> Option<u32> {
 }
 
 fn wait_for_pid_file(path: &Path) -> Option<u32> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::common::scaled(Duration::from_secs(5));
     loop {
         if let Some(pid) = read_pid_file(path) {
             return Some(pid);

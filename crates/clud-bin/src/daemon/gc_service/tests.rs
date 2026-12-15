@@ -278,7 +278,7 @@ fn drain_purge_completions(
 /// its own thread, so a test that wants a verdict must wait for it rather
 /// than assume the tick computed one inline.
 fn apply_extern_verdicts(rx: &mpsc::Receiver<RegistryMsg>, spare_reasons: &mut SpareReasons) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(30));
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
@@ -1301,7 +1301,7 @@ fn the_purge_pool_refuses_a_delete_the_recheck_vetoes() {
 
     // The pool re-checks and vetoes.
     let msg = completion_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::test_env::scaled(Duration::from_secs(30)))
         .expect("pool should report a completion");
     match msg {
         RegistryMsg::PurgeCompletion(c) => {

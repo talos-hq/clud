@@ -16,6 +16,29 @@ use running_process::{
 };
 use serde_json::Value;
 
+/// Environment variable that stretches every test wait (see `tests/_timeouts.py`).
+pub const TIMEOUT_SCALE_ENV: &str = "CLUD_TEST_TIMEOUT_SCALE";
+
+/// The load scale from `CLUD_TEST_TIMEOUT_SCALE`: 1 when unset, unparsable,
+/// non-finite or not positive. Shared CI runners sit at load 60-90 on 4 cores,
+/// so one knob scales every wait instead of one fixed bump per flaky test.
+pub fn timeout_scale() -> f64 {
+    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var(TIMEOUT_SCALE_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0)
+    })
+}
+
+/// `duration` stretched by [`timeout_scale`]. Wrap every wait budget, not the
+/// sleeps that pace a poll loop.
+pub fn scaled(duration: std::time::Duration) -> std::time::Duration {
+    duration.mul_f64(timeout_scale())
+}
+
 /// Locate (and if necessary build) the workspace `mock-agent` binary.
 ///
 /// Uses `CARGO_MANIFEST_DIR` / `CARGO_TARGET_DIR` and prefers the freshest
@@ -159,7 +182,7 @@ pub fn cargo_built_executable_path(output: &str) -> Option<PathBuf> {
 
 /// Wait up to `timeout` for `f` to return `true`, sleeping 50ms between polls.
 pub fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + scaled(timeout);
     while Instant::now() < deadline {
         if f() {
             return true;
@@ -226,7 +249,7 @@ pub fn wait_answering_cursor_queries(
     mut condition: impl FnMut() -> bool,
 ) -> CursorQueryWait {
     const DSR: &[u8] = b"\x1b[6n";
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + scaled(timeout);
     let mut output = Vec::new();
     let mut answered = 0;
     loop {
@@ -249,7 +272,7 @@ pub fn wait_answering_cursor_queries(
 
 /// Drain all chunks from the PTY reader up to `overall_timeout` or child exit.
 pub fn drain_reader(process: &NativePtyProcess, overall_timeout: Duration) -> Vec<u8> {
-    let deadline = Instant::now() + overall_timeout;
+    let deadline = Instant::now() + scaled(overall_timeout);
     let mut buf = Vec::new();
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -325,7 +348,7 @@ pub fn drain_answering_cursor_queries(
     overall_timeout: Duration,
 ) -> Vec<u8> {
     const DSR: &[u8] = b"\x1b[6n";
-    let deadline = Instant::now() + overall_timeout;
+    let deadline = Instant::now() + scaled(overall_timeout);
     let mut buf = Vec::new();
     let mut answered = 0;
     while Instant::now() < deadline {

@@ -13,13 +13,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
 
-const WAIT: Duration = Duration::from_secs(60);
+fn wait() -> Duration {
+    crate::common::scaled(Duration::from_secs(60))
+}
 const TOKEN: &str = "ct_remote_connect_e2e_123456";
 const KEYWORD: &str = "ABCDE-FGH23";
 
 fn accept_before_deadline(listener: &TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + wait();
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -37,7 +39,7 @@ fn accept_before_deadline(listener: &TcpListener) -> TcpStream {
 
 fn read_session_creation(listener: &TcpListener) -> (TcpStream, Value) {
     let stream = accept_before_deadline(listener);
-    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_read_timeout(Some(wait())).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
@@ -150,7 +152,7 @@ impl Client {
     }
 
     fn wait_for(&self, needle: &str) {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + wait();
         while !self.text().contains(needle) {
             assert!(
                 Instant::now() < deadline,
@@ -168,7 +170,7 @@ impl Client {
     }
 
     fn wait_exit(&self) -> i32 {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + wait();
         loop {
             if let Some(code) = self.process.returncode() {
                 return code;
@@ -200,7 +202,7 @@ impl Operator {
     )]
     fn accept_path(listener: &TcpListener) -> (Self, String) {
         let stream = accept_before_deadline(listener);
-        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_read_timeout(Some(wait())).unwrap();
         let mut path = String::new();
         let socket = tungstenite::accept_hdr(
             stream,
@@ -235,7 +237,7 @@ impl Operator {
             Err(error) => panic!("cannot send operator frame: {error}"),
         }
         // The frame was already queued. Retry its flush without sending it twice.
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + wait();
         loop {
             match self.socket.flush() {
                 Ok(()) => return,
@@ -301,7 +303,7 @@ impl Operator {
     }
 
     fn wait_event(&mut self, kind: &str) -> Value {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + wait();
         loop {
             if let Some(index) = self.events.iter().position(|event| event["type"] == kind) {
                 return self.events.remove(index);
@@ -316,7 +318,7 @@ impl Operator {
     }
 
     fn wait_shell_output(&mut self, needle: &str) {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + wait();
         while !String::from_utf8_lossy(&self.shell_output).contains(needle) {
             assert!(
                 Instant::now() < deadline,
@@ -330,12 +332,12 @@ impl Operator {
     /// Like `wait_shell_output`, but searches only what arrived since the last
     /// look, for floods where rescanning everything would be quadratic.
     ///
-    /// The deadline is `WAIT` without progress, not `WAIT` in total: a flood
+    /// The deadline is `wait()` without progress, not `wait()` in total: a flood
     /// moves at the runner's throughput (Windows runners relay about 200 KB/s
     /// through ConPTY, #2887), and what this guards against is a link that
     /// stops delivering, not a slow one.
     fn wait_shell_bytes(&mut self, needle: &[u8], client: &Client, listener: &TcpListener) {
-        let mut deadline = Instant::now() + WAIT;
+        let mut deadline = Instant::now() + wait();
         let mut seen = self.shell_output.len();
         let mut from = 0;
         loop {
@@ -346,15 +348,16 @@ impl Operator {
             from = self.shell_output.len().saturating_sub(needle.len());
             if self.shell_output.len() > seen {
                 seen = self.shell_output.len();
-                deadline = Instant::now() + WAIT;
+                deadline = Instant::now() + wait();
             }
             if Instant::now() >= deadline {
                 let client_text = client.text();
                 let client_tail = &client_text.as_bytes()[client_text.len().saturating_sub(600)..];
                 panic!(
-                    "server never received {:?}: nothing new for {WAIT:?} ({} bytes so far), \
+                    "server never received {:?}: nothing new for {:?} ({} bytes so far), \
                      last bytes: {}; client exit: {:?}, reconnect waiting: {}, client tail: {}",
                     String::from_utf8_lossy(needle),
+                    wait(),
                     self.shell_output.len(),
                     self.shell_output[self.shell_output.len().saturating_sub(300)..].escape_ascii(),
                     client.process.returncode(),
@@ -413,7 +416,7 @@ trait ClientIo {
     fn answer(&self, line: &str);
 
     fn wait_for(&self, needle: &str) {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + wait();
         while !self.text().contains(needle) {
             assert!(
                 Instant::now() < deadline,
@@ -443,7 +446,7 @@ fn request_control(
 ) -> bool {
     let shown = client.text().matches("Allow Remote Control").count();
     operator.send(json!({"type":"control_request", "request_id":id}));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + wait();
     while client.text().matches("Allow Remote Control").count() == shown {
         assert!(Instant::now() < deadline, "no prompt: {}", client.text());
         std::thread::sleep(Duration::from_millis(10));
@@ -690,7 +693,7 @@ impl TtyClient {
     }
 
     fn wait_exit(&self) -> Option<i32> {
-        self.process.wait_impl(Some(WAIT.as_secs_f64())).ok()
+        self.process.wait_impl(Some(wait().as_secs_f64())).ok()
     }
 }
 
@@ -716,7 +719,7 @@ impl Drop for TtyClient {
 /// Run `command` in the operator's shell and return its exit status.
 fn operator_status(operator: &mut Operator, command: &str, mark: &str) -> String {
     operator.type_into_shell(&format!("{command}; echo \"{mark}=$?\""));
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + wait();
     loop {
         let shown = String::from_utf8_lossy(&operator.shell_output).into_owned();
         if let Some(at) = shown.rfind(&format!("{mark}=")) {
@@ -738,7 +741,7 @@ fn request_sudo(client: &TtyClient, operator: &mut Operator, password: Option<&s
     operator.send(json!({"type":"sudo_request", "request_id":"0123456789abcdef0123456789abcdef"}));
     let first = operator.wait_event("sudo_state");
     assert_eq!(first["state"], "prompting", "{first}");
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + wait();
     loop {
         if let Some(index) = operator
             .events
@@ -1242,7 +1245,7 @@ fn run_remote_alias_cli(
         address_space_limit_bytes: None,
     });
     process.start().unwrap();
-    let code = process.wait(Some(WAIT)).unwrap();
+    let code = process.wait(Some(wait())).unwrap();
     let mut out = String::new();
     while let ReadStatus::Line(event) = process.read_combined(Some(Duration::from_millis(50))) {
         out.push_str(&String::from_utf8_lossy(&event.line));
@@ -1500,7 +1503,7 @@ fn wait_shell_or_report(
     needles: &[&str],
     stage: &str,
 ) {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + wait();
     loop {
         let shown = String::from_utf8_lossy(&operator.shell_output).into_owned();
         if needles.iter().any(|needle| shown.contains(needle)) {

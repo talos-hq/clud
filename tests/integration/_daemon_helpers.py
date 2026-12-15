@@ -24,6 +24,7 @@ from pathlib import Path
 import psutil
 
 from tests import process
+from tests._timeouts import scaled
 
 
 def copy_launcher(src: Path, dest: Path, *, attempts: int = 12, delay: float = 0.25) -> Path:
@@ -244,7 +245,7 @@ def read_session_id(
     may hold the write ends after the launcher is gone.
     """
     assert proc.stderr is not None
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     seen: list[str] = []
     while time.time() < deadline:
         line = proc.stderr.readline()
@@ -310,7 +311,7 @@ def read_session_id_from_text(stderr: str) -> str:
 
 
 def wait_for_file(path: Path, timeout: float = 10.0) -> None:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         if path.is_file():
             return
@@ -323,7 +324,7 @@ def strip_ansi(text: str) -> str:
 
 
 def wait_for_tree_pids(path: Path, minimum: int, timeout: float = 10.0) -> list[int]:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         if path.is_file():
             pids = []
@@ -343,7 +344,7 @@ def wait_for_tree_pids(path: Path, minimum: int, timeout: float = 10.0) -> list[
 def session_metadata(state_dir: Path, session_id: str, timeout: float = 5.0) -> dict:
     path = state_dir / "sessions" / f"{session_id}.json"
     wait_for_file(path)
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while True:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
@@ -391,7 +392,7 @@ def attach_for_report(
     distinguishes "the agent is still running" from "it exited having produced
     nothing".
     """
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     last_stdout = ""
     last_stderr = ""
     attempts = 0
@@ -489,7 +490,7 @@ def _report_from_session_log(
 
 
 def wait_for_session_exit(state_dir: Path, session_id: str, timeout: float = 15.0) -> dict:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         metadata = session_metadata(state_dir, session_id)
         if metadata["exit_code"] is not None:
@@ -532,7 +533,7 @@ def run_until(
     On timeout the last observed stdout/stderr is included: a bare "timed out"
     from a flaky-test fix would be strictly worse than the sleep it replaced.
     """
-    deadline = time.time() + deadline_secs
+    deadline = time.time() + scaled(deadline_secs)
     attempts = 0
     result: process.CompletedProcess[str] | None = None
     while True:
@@ -817,8 +818,7 @@ def stop_daemon(
             for attempt in range(5):
                 time.sleep(0.1)
                 reprobes.append(
-                    f"  +{(attempt + 1) * 100}ms alive="
-                    f"{process_identity_is_alive(pid, start_time)}"
+                    f"  +{(attempt + 1) * 100}ms alive={process_identity_is_alive(pid, start_time)}"
                 )
         raise AssertionError(
             "daemon cleanup did not complete safely\n"
@@ -892,7 +892,7 @@ def tail_file(path: Path, limit: int = 2000) -> str:
 
 
 def wait_for_pids_to_exit(pids: list[int], timeout: float = 15.0) -> None:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled(timeout)
     while time.time() < deadline:
         if not any(pid_is_alive(pid) for pid in pids):
             return

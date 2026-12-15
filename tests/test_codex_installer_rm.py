@@ -15,11 +15,13 @@ import os
 import platform
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
 
 from tests import process
+from tests._timeouts import scaled
 from tests.integration._daemon_helpers import stop_daemon
 
 SCRIPT = Path(__file__).parent / "fixtures" / "codex-install-150e3cf6.b64"
@@ -155,7 +157,14 @@ def test_pinned_codex_installer_in_clud_child_environment(
         assert not list(releases.glob(".staging.*"))
         assert not list(standalone.glob(".current.*"))
         assert not list(bin_dir.glob(".codex.*"))
+        # The daemon route reports the child's exit before the installer's EXIT trap
+        # is guaranteed to have finished removing its mktemp directory on a loaded
+        # runner, so wait on that observable condition up to a generous ceiling.
+        deadline = time.monotonic() + scaled(30)
         left = list(temporary.iterdir())
+        while left and time.monotonic() < deadline:
+            time.sleep(0.1)
+            left = list(temporary.iterdir())
         assert not left, f"installer left an mktemp directory {left}; stderr:\n{result.stderr}"
     finally:
         if route == "daemon":

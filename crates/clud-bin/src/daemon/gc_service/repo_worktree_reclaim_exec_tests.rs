@@ -105,7 +105,8 @@ fn reclaims_of_different_repos_still_run_concurrently() {
         thread::spawn(move || {
             serialize_by_repo(&locks, &job, || {
                 tx.send(()).unwrap();
-                rx.recv_timeout(Duration::from_secs(10)).is_ok()
+                rx.recv_timeout(crate::test_env::scaled(Duration::from_secs(10)))
+                    .is_ok()
             })
         })
     };

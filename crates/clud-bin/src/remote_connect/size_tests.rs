@@ -73,7 +73,7 @@ fn a_local_resize_is_recorded_but_not_applied_while_the_operator_sets_the_size()
 }
 
 fn read_until(terminal: &mut Terminal, needle: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     let mut output = String::new();
     while Instant::now() < deadline && !output.contains(needle) {
         match terminal.output().unwrap() {

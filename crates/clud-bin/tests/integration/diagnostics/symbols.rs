@@ -75,7 +75,7 @@ fn run_clud(args: &[&str], state_dir: &std::path::Path) -> (i32, String) {
         }
     }
     let exit = process
-        .wait(Some(Duration::from_secs(15)))
+        .wait(Some(crate::common::scaled(Duration::from_secs(15))))
         .expect("wait clud");
     // `wait` ran the bounded capture drain; keep lines that trailed the exit (#2159).
     for event in process.drain_combined() {

@@ -121,7 +121,9 @@ fn daemon_stop_sends_shutdown_to_newer_daemon() {
     let error = request_daemon_shutdown(tmp.path())
         .expect_err("a different acknowledged pid must not count as a stopped daemon");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = line_rx
+        .recv_timeout(crate::test_env::scaled(Duration::from_secs(5)))
+        .unwrap();
     let (request, _) = super::super::wire_prost::decode_daemon_request_line(&line).unwrap();
     assert!(matches!(request, DaemonRequest::Shutdown { .. }));
     assert!(identity_is_alive(&info.identity()));
@@ -308,7 +310,9 @@ fn send_daemon_request_defaults_to_prost_wire() {
         response,
         DaemonResponse::ShutdownAck { pid: 4242 }
     ));
-    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = line_rx
+        .recv_timeout(crate::test_env::scaled(Duration::from_secs(5)))
+        .unwrap();
     assert!(line.starts_with("CLUD-FRAME/1 434c5544 "));
 }
 
@@ -331,7 +335,9 @@ fn send_daemon_request_uses_legacy_json_wire_when_requested() {
         response,
         DaemonResponse::ShutdownAck { pid: 4242 }
     ));
-    let line = line_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let line = line_rx
+        .recv_timeout(crate::test_env::scaled(Duration::from_secs(5)))
+        .unwrap();
     assert!(line.starts_with(r#"{"op":"shutdown"}"#));
 }
 

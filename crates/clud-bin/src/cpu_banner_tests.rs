@@ -587,7 +587,7 @@ fn bench_sampler_cost_50_procs() {
 
     for c in &children {
         let _ = c.kill();
-        let _ = c.wait(Some(Duration::from_secs(2)));
+        let _ = c.wait(Some(crate::test_env::scaled(Duration::from_secs(2))));
     }
 }
 

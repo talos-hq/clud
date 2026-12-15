@@ -250,7 +250,7 @@ fn registration_loop_refreshes_periodically() {
     // was flaky on slow runners (e.g. macOS ARM under load only managed
     // 2 calls in 220 ms, see run 25886391903). Polling with a generous
     // deadline keeps the test deterministic on any platform.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::test_env::scaled(Duration::from_secs(5));
     while calls.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
