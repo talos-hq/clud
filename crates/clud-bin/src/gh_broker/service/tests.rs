@@ -16,7 +16,10 @@ struct FakeUpstream {
 impl Upstream for FakeUpstream {
     fn fetch(&self, request: &UpstreamRequest<'_>) -> Result<Response, String> {
         if let Some(gate) = &self.gate {
-            let _ = gate.lock().unwrap().recv_timeout(crate::test_env::scaled(Duration::from_secs(10)));
+            let _ = gate
+                .lock()
+                .unwrap()
+                .recv_timeout(crate::test_env::scaled(Duration::from_secs(10)));
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.conditional
