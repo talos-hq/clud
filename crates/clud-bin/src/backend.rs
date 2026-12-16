@@ -487,9 +487,18 @@ pub fn resolve_routed_launch_target(
         (ModelProvider::Claude, PreferenceSource::BuiltInDefault)
     };
 
+    // Antigravity uses its own Google sign-in and cannot host another model
+    // provider, so a saved `harness.default = "antigravity"` only applies to
+    // bare launches — never to an explicit CLI provider like `clud --claude`
+    // (#3183). Explicit `--harness antigravity` / `--antigravity` combined with
+    // a CLI provider still fails loudly below.
+    let inherited_global_harness = match global_harness {
+        Some(HarnessSelection::Antigravity) if provider_source == PreferenceSource::Cli => None,
+        other => other,
+    };
     let (requested_harness, harness_source) = if let Some(harness) = cli_harness {
         (harness, PreferenceSource::Cli)
-    } else if let Some(harness) = global_harness {
+    } else if let Some(harness) = inherited_global_harness {
         (harness, PreferenceSource::GlobalSetting)
     } else {
         (HarnessSelection::Default, PreferenceSource::BuiltInDefault)
@@ -1076,12 +1085,32 @@ mod tests {
             resolve_routed_launch_target(
                 RoutingMode::Direct,
                 Some(ModelProvider::Claude),
-                None,
-                None,
                 Some(HarnessSelection::Antigravity),
+                None,
+                None,
             ),
             Err(LaunchTargetError::ProviderViaAntigravityUnsupported)
         );
+        // Saved `harness.default = antigravity` must not block explicit CLI
+        // providers like `clud --claude` / `clud --codex` (#3183).
+        for &provider in ModelProvider::ALL {
+            let resolved = resolve_routed_launch_target(
+                RoutingMode::Direct,
+                Some(provider),
+                None,
+                Some(ModelProvider::Claude),
+                Some(HarnessSelection::Antigravity),
+            )
+            .unwrap_or_else(|err| {
+                panic!("explicit CLI {provider:?} should bypass saved Antigravity: {err}")
+            });
+            assert_eq!(resolved.model_provider, provider);
+            assert_eq!(resolved.provider_source, PreferenceSource::Cli);
+            assert_eq!(resolved.requested_harness, HarnessSelection::Default);
+            assert_eq!(resolved.effective_harness, provider.native_harness());
+            assert_eq!(resolved.harness_source, PreferenceSource::BuiltInDefault);
+            assert_eq!(saved_harness_override_notice(resolved, true, false), None);
+        }
         assert_eq!(
             resolve_routed_launch_target(
                 RoutingMode::Unified,
