@@ -187,11 +187,15 @@ fn is_codex_claude_bridge(target: ResolvedLaunchTarget) -> bool {
 /// Claude launches get clud's MCP bridge so the agent can spawn Codex
 /// sub-agents. The Codex->Claude bridge is excluded: it already runs on Codex
 /// and allows exactly one Claude process.
-fn claude_mcp_bridge_arg(backend: Backend, target: ResolvedLaunchTarget) -> Option<String> {
+fn claude_mcp_bridge_arg(
+    backend: Backend,
+    target: ResolvedLaunchTarget,
+    dry_run: bool,
+) -> Option<String> {
     if backend != Backend::Claude || is_codex_claude_bridge(target) {
         return None;
     }
-    super::mcp_config::claude_mcp_config_arg(&super::mcp_config::current_exe_dir()?)
+    super::mcp_config::claude_mcp_config_arg(&super::mcp_config::current_exe_dir()?, dry_run)
 }
 
 /// The `--mcp-config` tokens of a Claude launch, each server's directive
@@ -203,7 +207,7 @@ fn claude_mcp_servers(
 ) -> Vec<String> {
     let backend = target.effective_harness;
     let mut tokens = Vec::new();
-    if let Some(bridge) = claude_mcp_bridge_arg(backend, target) {
+    if let Some(bridge) = claude_mcp_bridge_arg(backend, target, args.dry_run) {
         append_instructions(instructions, super::mcp_config::BOARD_DIRECTIVE);
         tokens.push(bridge);
     }
@@ -1280,7 +1284,7 @@ fn build_launch_plan_for_target_at(
         let board_bridge = if crate::subprocess::argv_is_batch_wrapped(&cmd[..1]) {
             Vec::new()
         } else {
-            super::mcp_config::codex_bridge_overrides()
+            super::mcp_config::codex_bridge_overrides(args.dry_run)
         };
         let board_registered = !board_bridge.is_empty();
         cmd.extend(board_bridge);
@@ -1627,6 +1631,7 @@ fn build_launch_plan_for_target_at(
         | Some(Command::Remote { .. } | Command::CludBot)
         | Some(Command::Connect { .. })
         | Some(Command::Serve(_))
+        | Some(Command::Mcp { .. })
         | Some(Command::Secret(_))
         | Some(Command::Sudo(_))
         | Some(Command::SecretsMcp)
@@ -1811,12 +1816,22 @@ fn apply_claude_soul_and_instructions(
     active_soul: Option<&crate::soul::ActiveSoulBundle>,
     soul_directive: Option<&str>,
 ) {
+    if crate::remote_connect::proxy::active() {
+        append_instructions(
+            instructions,
+            crate::remote_connect::proxy::REMOTE_SESSION_DIRECTIVE,
+        );
+    }
     if let Some(directive) = soul_directive {
         append_instructions(instructions, directive);
     }
     if !instructions.is_empty() {
         cmd.push("--append-system-prompt".into());
         cmd.push(std::mem::take(instructions));
+    }
+    if let Some(plugin_dir) = crate::remote_connect::proxy::session_plugin_dir() {
+        cmd.push("--plugin-dir".into());
+        cmd.push(plugin_dir.to_string_lossy().into_owned());
     }
     if let Some(plugin_dir) = active_soul.and_then(|s| s.claude_plugin_dir.as_deref()) {
         cmd.push("--plugin-dir".into());
@@ -1901,11 +1916,9 @@ fn codex_model_selection(
     }
     if let Some(selection) = selection {
         let mut value = selection.wire_model.clone().or_else(|| {
-            selection.effort.map(|_| {
-                let row = provider_catalog::reviewed_default_model(ModelProvider::Codex)
-                    .expect("Codex must have a reviewed catalog default");
-                crate::codex_runtime::wire_id(row.cli_id, row.wire_id)
-            })
+            selection
+                .effort
+                .map(|_| crate::codex_runtime::active_choice().default_model.clone())
         })?;
         if let Some(effort) = selection.effort {
             value.push('@');
@@ -1929,7 +1942,15 @@ fn gateway_model_selection(
         return selection.wire_model.clone();
     }
     let model = match selection.model.as_deref() {
-        Some(model) => provider_catalog::model_by_cli_id(model),
+        Some(model) => provider_catalog::model_by_cli_id(model)
+            .or_else(|| provider_catalog::non_claude_model_by_any_id(model)),
+        None if selection.provider == ModelProvider::Codex => {
+            let choice = crate::codex_runtime::active_choice();
+            choice
+                .cli_id_for_wire_id(&choice.default_model)
+                .and_then(provider_catalog::model_by_cli_id)
+                .or_else(|| provider_catalog::reviewed_default_model(selection.provider))
+        }
         None => provider_catalog::reviewed_default_model(selection.provider),
     }?;
     model.discovery_id.map(str::to_string)

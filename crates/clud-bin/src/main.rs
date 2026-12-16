@@ -291,6 +291,7 @@ fn dispatch_before_startup(args: &args::Args) -> Option<i32> {
                     no_configure: false,
                     configure_only: false,
                     migrate_credentials: false,
+                    migrate_providers: Vec::new(),
                     passthrough: Vec::new(),
                 }
                 .with_passthrough(&args.passthrough)
@@ -690,6 +691,7 @@ fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
         args::Command::Sudo(options) => clud::secret_prompt::run_sudo(options),
         args::Command::SecretsMcp => clud::secrets_catalog::serve(),
         args::Command::SecretsDaemon => clud::secrets_catalog::daemon(),
+        args::Command::Mcp { subcommand } => clud::mcp_serve::run_command(args, subcommand),
         args::Command::ComputerUse { action } => clud::computer_use::run(action),
         args::Command::PrCheck => {
             if !args.passthrough.is_empty() {
@@ -1018,8 +1020,11 @@ fn resolve_do_target(args: &mut args::Args) {
         match kind {
             Ok(kind) => {
                 args.do_meta = kind == command::do_kind::DoKind::Meta;
-                args.do_rendered_prompt =
-                    Some(command::do_prompt::render_current(target, &Ok(kind)));
+                args.do_rendered_prompt = Some(command::do_prompt::render_current(
+                    target,
+                    &Ok(kind),
+                    args.dry_run,
+                ));
             }
             Err(error) => {
                 eprintln!("[clud] error: {error}");
@@ -1380,6 +1385,7 @@ fn resolve_launch_target<'a>(
         .or_else(|| auto_selected_harness.map(backend::HarnessSelection::for_backend));
     let targets_antigravity = cli_harness == Some(backend::HarnessSelection::Antigravity)
         || (cli_harness.is_none()
+            && cli_provider.is_none()
             && global_launch_preferences.harness == Some(backend::HarnessSelection::Antigravity));
     let model_inferred_provider = if targets_antigravity {
         None
@@ -1499,13 +1505,27 @@ fn resolve_model_selection(
     // Only a launch that would otherwise fall back to the catalog default asks
     // for the served model name, so an explicit or saved model never waits on
     // the network (#1192).
-    let server_default = (direct_launch
+    let use_server_default = direct_launch
         && args.model.is_none()
-        && saved_selection.and_then(|saved| saved.model).is_none())
-    .then(|| clud::server_settings::provider_default_model(launch_target.model_provider))
-    .flatten();
+        && saved_selection.and_then(|saved| saved.model).is_none();
+    let (server_default, server_default_effort) = if use_server_default {
+        if launch_target.model_provider == backend::ModelProvider::Codex {
+            let choice = clud::codex_runtime::active_choice();
+            (
+                Some(choice.default_model.as_str()),
+                Some(choice.default_effort),
+            )
+        } else {
+            (
+                clud::server_settings::provider_default_model(launch_target.model_provider),
+                clud::server_settings::provider_default_effort(launch_target.model_provider),
+            )
+        }
+    } else {
+        (None, None)
+    };
     args.resolved_model_selection =
-        match clud::provider_catalog::resolve_for_launch_with_server_default(
+        match clud::provider_catalog::resolve_for_launch_with_server_defaults(
             launch_target.model_provider,
             args.model.as_deref(),
             args.effort.as_deref(),
@@ -1513,6 +1533,7 @@ fn resolve_model_selection(
             saved_selection,
             direct_launch,
             server_default,
+            server_default_effort,
         ) {
             Ok(selection) => selection,
             Err(error) => {
@@ -2076,21 +2097,11 @@ fn prepare_launch_host(
         clud::clud_repo_dev::apply(&loop_spec::git_root_from(&cwd));
     }
 
-    // Large-file guard runs only on actual backend launches (bare `clud`,
-    // `clud --claude`, `clud --codex`, or piped/prompted variants). Skip
-    // for every subcommand path: `clud tool run`, `clud loop`, `clud gc`,
-    // `clud attach/kill/list/logs`, etc. — those are utility invocations
-    // (including compatibility hook shims such as `clud tool run ...`)
-    // where the warning would be noise, not signal. The subcommands that
-    // already short-circuit above via `std::process::exit` never reached
-    // this code anyway; this gate also covers `clud loop` and any future
-    // subcommand that falls through.
-    if args.command.is_none() && !args.clean_worktrees && !args.fix_hooks {
+    // Source-size diagnostics are opt-in and apply only to backend launches.
+    if args.verbose && args.command.is_none() && !args.clean_worktrees && !args.fix_hooks {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let root = loop_spec::git_root_from(&cwd);
-        if args.verbose {
-            verbose_log::log("[clud] large-file guard: scanning project");
-        }
+        verbose_log::log("[clud] large-file guard: scanning project");
         large_file_guard::run(&root);
     }
 }
@@ -2395,10 +2406,8 @@ fn configure_launch_setup(args: &args::Args, launch: LaunchResolution, backend: 
         let explicit_provider = args
             .explicit_model_provider()
             .map(|_| launch_target.model_provider);
-        let explicit_harness = args.harness.or_else(|| {
-            args.antigravity
-                .then_some(backend::HarnessSelection::Antigravity)
-        });
+        let explicit_harness =
+            launch_setup::harness_to_persist_for_global_selection(args, launch.global.harness);
         if let Err(error) = clud_settings::save_global_launch_preferences(
             explicit_provider,
             explicit_harness,
@@ -2490,8 +2499,25 @@ fn print_dry_run_and_exit(
         // provider's model would spawn `codex` for nothing (#2756).
         "codex_model_source": plan.model_selection.as_ref()
             .filter(|selection| selection.provider == backend::ModelProvider::Codex)
-            .and_then(|selection| selection.model.as_deref())
-            .and_then(|model| clud::codex_runtime::active_choice().source_for(model))
+            .and_then(|selection| {
+                let choice = clud::codex_runtime::active_choice();
+                selection
+                    .model
+                    .as_deref()
+                    .and_then(|model| choice.source_for(model))
+                    .or_else(|| {
+                        selection
+                            .wire_model
+                            .as_deref()
+                            .and_then(|wire| choice.cli_id_for_wire_id(wire))
+                            .and_then(|cli_id| choice.source_for(cli_id))
+                    })
+                    .or_else(|| {
+                        (selection.model_source
+                            == Some(clud::provider_catalog::SelectionSource::ServerDefault))
+                        .then_some(choice.default_source)
+                    })
+            })
             .map(clud::codex_runtime::Source::as_str),
         // The cost boundary, auditable without a paid request: every
         // model this launch may reach, not just the one it starts on
@@ -2637,6 +2663,8 @@ fn launch_and_clean_up(
             plan.cwd.as_deref(),
             plan.iterations,
         );
+        // Announce the soul once. A launch toast would place a Kitty image
+        // before the child owns the screen and can move the parent's cursor.
         emit_plan_soul_notice(plan);
     }
 

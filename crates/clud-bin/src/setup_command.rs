@@ -192,6 +192,20 @@ fn run_at<H: crate::backend_bootstrap::BackendBootstrapHost>(
     if code != 0 {
         return code;
     }
+    if !options.dry_run
+        && matches!(
+            target,
+            SetupTarget::Provider(
+                ModelProvider::OpenRouter | ModelProvider::DeepSeek | ModelProvider::Kimi
+            )
+        )
+    {
+        if let Err(err) =
+            crate::workspace_trust::ensure_onboarding_complete_at(&home.join(".claude.json"))
+        {
+            eprintln!("[clud] warning: could not mark Claude onboarding complete: {err}");
+        }
+    }
     profile_step(options, out)
 }
 
@@ -459,7 +473,7 @@ fn default_openrouter_model(home: &Path, dry_run: bool, out: &mut dyn Write) -> 
     let saved = crate::clud_settings::load_launch_preferences_read_only_at(home)
         .ok()
         .and_then(|snapshot| snapshot.profile(ModelProvider::OpenRouter)?.model.clone());
-    let model = provider_setup::DEEPSEEK;
+    let model = crate::server_settings::openrouter().default_model.as_str();
     if let Some(saved) = saved {
         let _ = writeln!(out, "model: OpenRouter default already {saved}");
         return 0;

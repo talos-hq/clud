@@ -794,15 +794,10 @@ struct DashboardCtx {
 }
 
 impl DashboardCtx {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-    )]
     fn serve(&self, request: Request) {
         let Self {
             port,
             access,
-            api_token,
             state_dir,
             gc_tx,
             ipc_port,
@@ -810,62 +805,16 @@ impl DashboardCtx {
             live_sessions_provider,
             stores,
             activity,
-            api_lifecycle,
             gh_broker,
+            ..
         } = self;
         let (port, ipc_port, started_at_unix) = (*port, *ipc_port, *started_at_unix);
         let method = request.method().clone();
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
         let host = request_header(&request, "Host");
-        if path.starts_with("/v1/") {
-            let authorized = access.allows_host(host.as_deref(), port)
-                && crate::dashboard_auth::allows_bearer(
-                    api_token,
-                    request_header(&request, "Authorization").as_deref(),
-                );
-            if !authorized {
-                respond_json(
-                    request,
-                    401,
-                    br#"{"code":"unauthorized","message":"bearer authentication required"}"#,
-                );
-                return;
-            }
-            match (method.clone(), path.as_str()) {
-                (Method::Get, "/v1/health") => {
-                    respond_json(request, 200, br#"{"status":"ok","api_version":"v1"}"#)
-                }
-                (Method::Get, "/v1/openapi.json") => respond_json(
-                    request,
-                    200,
-                    &serde_json::to_vec(&openapi_document()).unwrap_or_else(|_| b"{}".to_vec()),
-                ),
-                _ => {
-                    let Some(request) = super::board::handle(request, &method, &path, &url) else {
-                        return;
-                    };
-                    let Some(request) = super::souls_http::handle(request, &method, &path, &url)
-                    else {
-                        return;
-                    };
-                    let Some(request) = super::api_session_inject::handle_http(
-                        request,
-                        &method,
-                        &path,
-                        api_lifecycle,
-                    ) else {
-                        return;
-                    };
-                    super::api_session_http::handle(
-                        request,
-                        method,
-                        &path,
-                        state_dir.clone(),
-                        api_lifecycle,
-                    )
-                }
-            }
+        if path.starts_with("/v1/") || path == crate::gh_broker::FLIGHTS_PATH {
+            self.serve_api(request, method, &path, &url, host.as_deref());
             return;
         }
         let cookie = request_header(&request, "Cookie");
@@ -931,9 +880,7 @@ impl DashboardCtx {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
                 spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Watch);
             }
-            (Method::Get, crate::gh_broker::PING_PATH) => {
-                respond_json(request, 200, br#"{"ok":true}"#);
-            }
+            (Method::Get, crate::gh_broker::PING_PATH) => respond_json(request, 200, PING_BODY),
             (Method::Get, crate::gh_broker::LEDGER_PATH) => {
                 let (status, bytes) = gh_broker.handle_ledger();
                 respond_json(request, status, &bytes);
@@ -955,6 +902,124 @@ impl DashboardCtx {
             }
         }
     }
+
+    fn serve_api(
+        &self,
+        request: Request,
+        method: Method,
+        path: &str,
+        url: &str,
+        host: Option<&str>,
+    ) {
+        let authorized = self.access.allows_host(host, self.port)
+            && crate::dashboard_auth::allows_bearer(
+                &self.api_token,
+                request_header(&request, "Authorization").as_deref(),
+            );
+        if !authorized {
+            respond_json(
+                request,
+                401,
+                br#"{"code":"unauthorized","message":"bearer authentication required"}"#,
+            );
+            return;
+        }
+        match (method, path) {
+            (Method::Get, "/v1/health") => {
+                respond_json(request, 200, br#"{"status":"ok","api_version":"v1"}"#)
+            }
+            (Method::Get, "/v1/models") => respond_json(
+                request,
+                200,
+                &serde_json::to_vec(&models_document()).unwrap_or_else(|_| b"{}".to_vec()),
+            ),
+            (Method::Get, crate::gh_broker::FLIGHTS_PATH) => respond_json(
+                request,
+                200,
+                &serde_json::to_vec(&self.gh_broker.flight_snapshot()).expect("serialize flights"),
+            ),
+            (Method::Get, "/v1/openapi.json") => respond_json(
+                request,
+                200,
+                &serde_json::to_vec(&openapi_document()).unwrap_or_else(|_| b"{}".to_vec()),
+            ),
+            (method, _) => {
+                let Some(request) = super::board::handle(request, &method, path, url) else {
+                    return;
+                };
+                let Some(request) = super::souls_http::handle(request, &method, path, url) else {
+                    return;
+                };
+                let Some(request) = super::api_session_inject::handle_http(
+                    request,
+                    &method,
+                    path,
+                    &self.api_lifecycle,
+                ) else {
+                    return;
+                };
+                super::api_session_http::handle(
+                    request,
+                    method,
+                    path,
+                    self.state_dir.clone(),
+                    &self.api_lifecycle,
+                );
+            }
+        }
+    }
+}
+
+fn models_document() -> serde_json::Value {
+    let (choice, codex_settings) = crate::codex_runtime::daemon_choice();
+    let codex_models: Vec<serde_json::Value> =
+        crate::provider_catalog::models_for_provider(crate::backend::ModelProvider::Codex)
+            .map(|entry| {
+                let wire_id =
+                    crate::codex_runtime::wire_id_for_choice(entry.cli_id, entry.wire_id, &choice);
+                let is_default = wire_id == choice.default_model;
+                let default_effort = if is_default {
+                    choice.default_effort.as_str()
+                } else {
+                    entry
+                        .default_effort
+                        .map_or("medium", crate::provider_catalog::EffortLevel::as_str)
+                };
+                serde_json::json!({
+                    "id": wire_id,
+                    "cli_id": entry.cli_id,
+                    "discovery_id": entry.discovery_id,
+                    "display_name": entry.display_name,
+                    "aliases": entry.legacy_aliases,
+                    "default": is_default,
+                    "default_effort": default_effort,
+                    "supported_efforts": entry
+                        .supported_efforts
+                        .iter()
+                        .map(|effort| effort.as_str())
+                        .collect::<Vec<_>>(),
+                    "source": choice
+                        .source_for(entry.cli_id)
+                        .map_or("built_in", crate::codex_runtime::Source::as_str),
+                })
+            })
+            .collect();
+    serde_json::json!({
+        "codex": {
+            "default_model": choice.default_model,
+            "default_effort": choice.default_effort.as_str(),
+            "default_source": choice.default_source.as_str(),
+            "server_default_model": codex_settings.default_model,
+            "server_default_effort": codex_settings.default_effort,
+            "families": {
+                "astra": choice.astra,
+                "sol": choice.sol,
+                "terra": choice.terra,
+                "luna": choice.luna,
+            },
+            "models": codex_models,
+        }
+    })
 }
 
 const OPENAPI_JSON: &str = r##"{"openapi":"3.1.0","info":{"title":"clud daemon API","version":"v1"},"paths":{"/v1/health":{"get":{"responses":{"200":{"description":"healthy"},"401":{"$ref":"#/components/responses/Error"}}}},"/v1/openapi.json":{"get":{"responses":{"200":{"description":"schema"},"401":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions":{"get":{"responses":{"200":{"description":"logical sessions","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Session"}}}}},"401":{"$ref":"#/components/responses/Error"}}},"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/CreateSession"}}}},"responses":{"201":{"description":"created","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Session"}}}},"400":{"$ref":"#/components/responses/Error"},"401":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"},"422":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"get":{"responses":{"200":{"description":"session","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Session"}}}},"404":{"$ref":"#/components/responses/Error"}}},"delete":{"responses":{"200":{"description":"terminated","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TerminalResponse"}}}},"404":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}/interrupt":{"post":{"responses":{"200":{"description":"interrupted","content":{"application/json":{"schema":{"$ref":"#/components/schemas/InterruptResponse"}}}},"404":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}/turns":{"post":{"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/TurnRequest"}}}},"responses":{"200":{"description":"idempotent replay","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TurnResponse"}}}},"202":{"description":"started","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TurnResponse"}}}},"400":{"$ref":"#/components/responses/Error"},"404":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"},"422":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}/events":{"get":{"parameters":[{"name":"after","in":"query","schema":{"type":"integer","minimum":0}},{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":128}}],"responses":{"200":{"description":"bounded cursor events","content":{"application/json":{"schema":{"$ref":"#/components/schemas/EventsResponse"}}}},"400":{"$ref":"#/components/responses/Error"},"404":{"$ref":"#/components/responses/Error"}}}}},"components":{"schemas":{"CreateSession":{"type":"object","required":["backend","cwd"],"properties":{"backend":{"enum":["claude","codex","antigravity"]},"cwd":{"type":"string","description":"existing directory; stored as canonical absolute path"},"name":{"type":"string"},"model":{"type":"string"},"safe":{"type":"boolean"}}},"Session":{"type":"object","required":["id","backend","cwd","state","generation"]},"TurnRequest":{"type":"object","required":["message"],"properties":{"message":{"type":"string","minLength":1,"maxLength":65536},"interrupt_running":{"type":"boolean"}}},"TurnResponse":{"type":"object","required":["session_id","turn_id","status"]},"InterruptResponse":{"type":"object","required":["status","forced"]},"TerminalResponse":{"type":"object","required":["status"]},"EventsResponse":{"type":"object","required":["events","next_cursor","retention_gap"],"properties":{"events":{"type":"array","items":{"$ref":"#/components/schemas/Event"}},"next_cursor":{"type":"integer"},"retention_gap":{"type":"boolean"}}},"Event":{"type":"object","required":["cursor","at_ms","kind","data"]},"Error":{"type":"object","required":["code","message"]}},"responses":{"Error":{"description":"stable API error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}}}}"##;
@@ -965,6 +1030,12 @@ fn openapi_document() -> serde_json::Value {
     let id_parameter =
         serde_json::json!({"name":"id","in":"path","required":true,"schema":{"type":"string"}});
     // Operator injection (docs/architecture/session-inject.md).
+    document["paths"]["/v1/models"] = serde_json::json!({"get":{
+        "responses":{
+            "200":{"description":"server-side resolved provider models and defaults"},
+            "401":{"$ref":"#/components/responses/Error"}
+        }
+    }});
     document["paths"]["/v1/sessions/{id}/inject"] = serde_json::json!({"post":{
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/InjectRequest"}}}},
         "responses":{"202":{"description":"accepted: queued, delivered or failed","content":{"application/json":{"schema":{"$ref":"#/components/schemas/InjectResponse"}}}},
@@ -1136,8 +1207,10 @@ const MAX_GH_READS: usize = 64;
 const GH_READ_DEADLINE: Duration = Duration::from_secs(50);
 /// A watch blocks up to 55 s by design.
 const GH_WATCH_DEADLINE: Duration = Duration::from_secs(70);
-static GH_WATCHES: AtomicUsize = AtomicUsize::new(0);
-static GH_READS: AtomicUsize = AtomicUsize::new(0);
+/// The `/gh/ping` answer.
+const PING_BODY: &[u8] = br#"{"ok":true}"#;
+static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GH_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Run `work` on its own thread and wait at most `deadline` for its result.
 /// `None` means it is still running: the caller answers 504 and drops the
@@ -1154,6 +1227,14 @@ fn run_bounded<T: Send + 'static>(
         })
         .ok()?;
     rx.recv_timeout(deadline).ok()
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_gh_read(
+    request: Request,
+    broker: Arc<crate::gh_broker::service::GhBroker>,
+) {
+    spawn_gh_route(request, broker, None, GhRoute::Read);
 }
 
 /// #1743: answer one `/gh/read` or `/gh/watch` request on its own thread.

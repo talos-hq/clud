@@ -31,12 +31,23 @@ pub struct GhSession {
     /// refused.
     pub watcher: Option<PathBuf>,
     pub fail_fast: bool,
+    pub github_dot_com: bool,
+    ghd_from_launch: Option<PathBuf>,
     /// #1743: the daemon read broker for `gh api` GETs, when the session
     /// enabled it (`git.gh_read_broker`). `None` runs every call on the
     /// real `gh`.
     pub read_broker: Option<crate::gh_broker::client::BrokerClient>,
     /// #2352: where calls go after the watch upgrades and a read-broker miss.
     pub route: GhRoute,
+}
+
+impl GhSession {
+    pub fn ghd_for_wait(&self) -> Option<&Path> {
+        match &self.route {
+            GhRoute::Ghd(path) => Some(path),
+            GhRoute::Gh | GhRoute::GhdMissing => self.ghd_from_launch.as_deref(),
+        }
+    }
 }
 
 /// #2352: `gh.backend` resolved for this call.
@@ -181,14 +192,23 @@ fn session(kind: ShimKind, facts: &Facts) -> Option<Session> {
             target(registry::PYTHON_TARGET_KEY).map(|target| Session::Python { target })
         }
         ShimKind::Gh => target(registry::GH_TARGET_KEY).map(|target| {
+            let route = gh_route(facts);
+            let ghd_from_launch = (route == GhRoute::Gh
+                && var(registry::GH_BACKEND_KEY).as_deref() == Some(OsStr::new("ghd")))
+            .then(|| resolve_passthrough("ghd", facts))
+            .flatten();
             Session::Gh(Box::new(GhSession {
                 read_broker: read_broker(&target, facts),
-                route: gh_route(facts),
+                route,
+                ghd_from_launch,
                 target,
                 watcher: var(registry::CLUD_EXE_KEY)
                     .map(PathBuf::from)
                     .filter(|path| path.is_absolute() && path.is_file()),
                 fail_fast: var(registry::GH_FAIL_FAST_KEY).as_deref() != Some(OsStr::new("0")),
+                github_dot_com: var("GH_HOST").is_none_or(|host| {
+                    host.is_empty() || host.eq_ignore_ascii_case(OsStr::new("github.com"))
+                }),
             }))
         }),
         ShimKind::Git => target(registry::GIT_TARGET_KEY).map(|target| Session::Git { target }),

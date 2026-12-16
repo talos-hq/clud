@@ -41,6 +41,11 @@ pub struct LiveSignals {
     /// ancestors (see [`crate::session_history::import::project_slug`]).
     project_slugs: HashSet<String>,
     session_ids: Option<HashSet<String>>,
+    /// Every absolute path named by any process environment value (split as
+    /// a path list) or command-line argument. Consulted only for cold build
+    /// state inside a live unit (#3200), so a `CARGO_TARGET_DIR` or a soldr
+    /// root a daemon was started on is spared.
+    env_refs: Vec<PathBuf>,
 }
 
 impl LiveSignals {
@@ -57,7 +62,14 @@ impl LiveSignals {
             paths,
             project_slugs,
             session_ids,
+            env_refs: Vec::new(),
         }
+    }
+
+    /// Add environment path references (see [`env_path_refs`]).
+    pub fn with_env_refs(mut self, env_refs: Vec<PathBuf>) -> Self {
+        self.env_refs = env_refs;
+        self
     }
 
     /// Both sources consulted and nothing found.
@@ -80,7 +92,24 @@ impl LiveSignals {
         let ids = crate::daemon::default_state_dir()
             .ok()
             .and_then(|state| tracked_session_ids(&state));
-        Self::new(process_paths(), ids)
+        let (paths, env_refs) = process_paths();
+        Self::new(paths, ids).with_env_refs(env_refs)
+    }
+
+    /// Does a running process's cwd, scratch-env path, or any environment
+    /// path value lie inside `dir` (#3200)? Unlike [`Self::is_live`] this
+    /// ignores ancestors and path-component matches: it asks about a
+    /// subdirectory of a unit already known to be live. An unconsulted
+    /// process census answers `true`.
+    pub fn references(&self, dir: &Path) -> bool {
+        let Some(paths) = &self.paths else {
+            return true;
+        };
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        paths
+            .iter()
+            .chain(&self.env_refs)
+            .any(|p| p.starts_with(dir) || p.starts_with(&canonical))
     }
 
     /// Is `unit` (a path under `root`) pointed at by a live process or a
@@ -164,6 +193,8 @@ pub struct ProcFacts {
     pub cwd: Option<PathBuf>,
     /// `KEY=value` environment entries, empty when unreadable.
     pub environ: Vec<std::ffi::OsString>,
+    /// Command-line arguments, empty when unreadable (#3200: path references only).
+    pub cmd: Vec<std::ffi::OsString>,
     /// Zombies have neither cwd nor environ by design; they prove nothing.
     pub zombie: bool,
     /// Owned by the user running this scan.
@@ -244,9 +275,33 @@ pub fn paths_from_facts_with_policy(
     Some(paths)
 }
 
+/// Every absolute path named by an environment value or a command-line
+/// argument of `procs` (#3200). Values are split as a platform path list; an
+/// argument is taken whole and, for `--flag=value`, after its first `=`.
+pub fn env_path_refs(procs: &[ProcFacts]) -> Vec<PathBuf> {
+    let env_values = procs
+        .iter()
+        .flat_map(|p| p.environ.iter())
+        .filter_map(|entry| entry.to_str()?.split_once('=').map(|(_, v)| v))
+        .flat_map(std::env::split_paths);
+    let args = procs
+        .iter()
+        .flat_map(|p| p.cmd.iter())
+        .filter_map(|arg| arg.to_str())
+        .flat_map(|arg| {
+            let value = arg.split_once('=').map(|(_, v)| PathBuf::from(v));
+            std::iter::once(PathBuf::from(arg)).chain(value)
+        });
+    let mut refs: Vec<PathBuf> = env_values.chain(args).filter(|p| p.is_absolute()).collect();
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
 /// Every process cwd and scratch-env path on the host (see
-/// [`paths_from_facts_with_policy`] for when this is `None`).
-fn process_paths() -> Option<Vec<PathBuf>> {
+/// [`paths_from_facts_with_policy`] for when this is `None`), plus every
+/// environment path reference ([`env_path_refs`]).
+fn process_paths() -> (Option<Vec<PathBuf>>, Vec<PathBuf>) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
     let scan_ctx = crate::platform::session_tmp_live::ScanContext::capture();
     let policy = if scan_ctx.ptrace_scope_restricted() {
@@ -261,9 +316,12 @@ fn process_paths() -> Option<Vec<PathBuf>> {
         ProcessRefreshKind::nothing()
             .with_cwd(UpdateKind::Always)
             .with_environ(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
             .with_user(UpdateKind::Always),
     );
-    let me = system.process(Pid::from_u32(std::process::id()))?;
+    let Some(me) = system.process(Pid::from_u32(std::process::id())) else {
+        return (None, Vec::new());
+    };
     let uid = me.user_id().cloned();
     let facts = |p: &sysinfo::Process| {
         let same_user = p.user_id().cloned() == uid;
@@ -285,6 +343,7 @@ fn process_paths() -> Option<Vec<PathBuf>> {
         ProcFacts {
             cwd: p.cwd().map(Path::to_path_buf),
             environ: p.environ().to_vec(),
+            cmd: p.cmd().to_vec(),
             zombie,
             same_user,
             desktop_service,
@@ -311,6 +370,7 @@ fn process_paths() -> Option<Vec<PathBuf>> {
         .collect();
     let own = facts(me);
     let paths = paths_from_facts_with_policy(&own, &procs, policy);
+    let env_refs = env_path_refs(&procs);
     if paths.is_none() {
         eprintln!(
             "tmp: liveness census unavailable: own cwd={}, own environment={}; {} unreadable process(es): {}",
@@ -326,7 +386,7 @@ fn process_paths() -> Option<Vec<PathBuf>> {
             blocked.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
         );
     }
-    paths
+    (paths, env_refs)
 }
 
 /// Ids of sessions the daemon still tracks, from its state directory.

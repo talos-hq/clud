@@ -9367,4 +9367,96 @@ removes.
 - **Universal combined-tip receipt & stack hygiene:** every `assemble:`/`fixup:`/`eject:` must return a passing SHA-bound gate receipt (`gate_passed && verified_head_sha === head_sha && gate_commands_run.length > 0`), plus `prooft` attestation when `attestation.mode === "enforcing"`. Isolate trust-surface / `size:L+` / P0 / non-routine CI-tier goals (`standalone: true`), enforce soft diff-size early-flush (~2,000 LOC) and single-PR ejection, never burn GitHub's 10-closer auto-close slots on `Closes #<draft-pr>`, and close `#11+` issues post-merge.
 - **Orthogonal feature-branch mode & universal `--admin` ban:** ban `gh pr merge --admin` across every grind role in `block_bad_cmd_grind_caps.rs`, keep `grind/meta-*` orthogonal to `grind/stack-*`, and unify `clud grind reconcile` across both prefixes with a zero-spam marker-less happy path for `grind/stack-*` while keeping `no_overlap` scoped strictly to `grind/meta-*`.
 
+## DD-249: a live session-temp unit has a ceiling, enforced by evicting cold build state beneath it
 
+**Status:** Accepted (#3200). Extends [DD-194](#dd-194-session-temp-is-capped-by-size-evicting-only-idle-units-oldest-first).
+
+**Context:** `~/.clud/tmp` reached 214 GB against the 10 GiB `tmp.max_bytes` cap. One live
+session scratchpad held 124 GB of private soldr roots and cargo target dirs, and DD-194 never
+touches a live unit. A dead 29 GB unit also stayed "not idle" because soldr hard-links
+toolchain-store objects into its roots, and an in-place rewrite of a shared inode bumped the
+newest mtime of every unit linking it.
+
+**Decision:** the idle measurement ignores regular files with more than one hard link. While the
+tree is still over the cap, a kept unit above `tmp.live_unit_max_bytes` (default 50 GiB) loses
+directories beneath it that carry a build-cache marker, are quiet for 24 h, and contain no process
+cwd or environment path, oldest first until it fits. A unit that cannot be brought under the
+ceiling is reported by name.
+
+**Why markers and not any cold subdirectory:** a live session's plain data (results, notes, a
+cloned repo) is not regenerable, and deleting it is DD-141's failure. Build caches are rebuilt on
+demand, and every tool that writes one marks it.
+
+**Why not evict whole live units past a ceiling:** that deletes the session's recently written
+content; the trim removes only state the build tool regenerates.
+
+**Consequences:** a session whose bulk is plain data can still exceed the ceiling; it is warned
+about, not forced. Contract:
+[gc-and-registry.md](architecture/gc-and-registry.md#filesystem-sweeps-non-registry).
+
+## DD-250: the native MCP bridge runs from a persistent venv, never a resident `uv run`
+
+**Status:** Accepted (#3170).
+
+**Context:** A native install (no `python` beside `clud`) registered the
+bridge as `uv run --no-project --python >=3.11 --with mcp>=2.1 python -P -m
+clud.mcp_server`. Every agent session keeps its MCP server alive for hours or
+days, and a live `uv run` holds a shared lock on the uv cache for its whole
+life, so `uv cache prune` waited forever on any busy machine while the cache
+grew past 130 GB.
+
+**Decision:** `command/mcp_config.rs` builds one persistent venv under
+`~/.clud/state/mcp-bridge/venv-<mcp requirement>/` with two short-lived calls
+(`uv venv --no-project --python >=3.11`, then `uv pip install mcp>=2.1`),
+serialized by a file lock and finished by a stamp file written last. The
+registered command is that venv's `python -P -m clud.mcp_server`, so no uv
+process outlives the build. A venv with a stale stamp or a dangling base
+interpreter (`pyvenv.cfg` `home`) is rebuilt. `uv run` stays only as the
+fallback when the build fails, so a first launch still gets the bridge.
+
+**Why not `uv run --no-cache`?** It would download `mcp` and its dependencies
+again on every session start. **Why not exec-replace `uv`?** uv offers no exec
+mode on every platform (Windows has no `exec`), and a clud launcher process
+would add a resident process per session. **Why key the venv by requirement,
+not clud version?** One venv survives upgrades instead of leaving one per
+release, and it only changes when the `mcp` pin does.
+
+## DD-251: `clud --openrouter` defaults to DeepSeek across all slots and skips Anthropic first-run onboarding
+
+**Status:** Accepted (#3252). Extends [DD-054](#dd-054-the-model-picker-belongs-to-the-harness-and-discovery-only-adds-rows) and [DD-072](#dd-072-server-side-settings-are-one-baked-in-json-document-with-per-section-last-known-good).
+
+**Context:** `clud setup` and `clud.bot` already default OpenRouter to DeepSeek (`deepseek/deepseek-v4.1-flash-1017`), but bare `clud --openrouter` fell back to `openrouter-claude-sonnet` (`~anthropic/claude-sonnet-latest`) in `provider_catalog.rs` and kept an Anthropic `role_models` table (`~anthropic/claude-opus-latest`, `~anthropic/claude-sonnet-latest`, `~anthropic/claude-haiku-latest`, `~anthropic/claude-fable-latest`) in `provider_registry.rs`. As a result, bare `--openrouter` launches and Claude Code subagent/opus slots silently routed to expensive flagship Anthropic Opus models. Separately, fresh Claude Code installs lacking `"hasCompletedOnboarding": true` in `~/.claude.json` prompted users to log into an Anthropic account even when launching through `--openrouter` or another non-Claude provider.
+
+**Decision:**
+- Serve OpenRouter's `default_model` and `subagent_model` (`deepseek/deepseek-v4.1-flash-1017`) from an additive `openrouter` section in `server-settings.json` (without bumping `schema_version`), mirroring `deepseek`, so future slug rotations ship without a binary release.
+- Make `openrouter-deepseek-flash` (`deepseek/deepseek-v4.1-flash-1017`) OpenRouter's `provider_default: true` catalog row while retaining `openrouter-claude-sonnet` as an explicit opt-in row (`provider_default: false`).
+- Set OpenRouter's `role_models: None` and `subagent_wire_id: "deepseek/deepseek-v4.1-flash-1017"` in `provider_registry.rs` (matching DeepSeek and Kimi), so every unconstrained slot uses the resolved OpenRouter model rather than escalating to Anthropic Opus. Explicit `--model` and saved `providers.openrouter.model` overrides remain unaffected.
+- Ensure `"hasCompletedOnboarding": true` in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) on non-Claude setup and before launching Claude Code on a non-Claude provider route, merging only that boolean key into valid JSON objects and refusing to touch malformed files.
+
+## DD-252: a configured Hermes Codex gateway uses a Linux user service until the daemon can start at login
+
+**Context:** Hermes stores the loopback gateway URL and a durable client token.
+A gateway launched in a terminal or a transient unit disappears after reboot.
+The existing clud daemon starts lazily through `daemon/client.rs::ensure_daemon`,
+can retire when idle, and has no registration to start at login. Changing its
+idle timeout would not provide reboot recovery.
+
+**Decision:** When credential migration selects `clud-codex`, Linux installs a
+managed systemd user unit inside `platform/` and enables it at login. It runs
+the ordinary `clud serve --codex --port 8317` entrypoint, preserving loopback
+binding, authentication and the saved client token. The unit retries failures
+every five seconds without a start limit, including a temporarily occupied port.
+Installation atomically updates managed files and only reloads and enables the
+unit; it never stops or restarts an existing transient service. Unsupported
+hosts keep the migrated provider and receive an explicit manual startup notice.
+
+**Rationale:** Reusing the daemon would be preferable once its lifecycle owns
+login startup. Adding that cross-platform lifecycle now would expand this
+installer fix substantially. A user service provides login recovery without
+root or linger, while retaining the existing gateway implementation and secret
+store. Per-provider consent avoids installing a service for unrelated providers.
+
+**Consequences:** Availability starts at user login, not before login. The
+supervisor must replace this machine's pre-existing transient unit separately.
+A future daemon login lifecycle can replace the Linux adapter. See the
+[managed gateway contract](architecture/standalone-gateway.md#managed-codex-gateway-for-hermes).

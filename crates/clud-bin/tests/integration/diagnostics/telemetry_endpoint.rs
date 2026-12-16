@@ -72,6 +72,8 @@ fn telemetry_round_trip_via_clud_log_subprocess() {
     });
     env.push(("CLUD_DAEMON_HTTP_SERVER".to_string(), url.clone()));
     env.push(("CLUD_TEST_MARKER".to_string(), "42".to_string()));
+    // The 2 s default is a hook caller's budget, not this test's.
+    env.push(("CLUD_LOG_POST_TIMEOUT_MS".to_string(), "60000".to_string()));
     env.push((
         "CLUD_DAEMON_HTTP_TOKEN".to_string(),
         "test-capability".to_string(),

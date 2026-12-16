@@ -345,7 +345,9 @@ CLI surface and backend resolution:
 - `claude_js_fallback.rs` - private Node.js (`v22.23.5`) + pure-JS
   `@anthropic-ai/claude-code@2.1.112` fallback under `~/.clud/harnesses/claude-js/`
   when the native Claude Code binary dies with `SIGILL` or `SIGABRT` on a CPU
-  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039).
+  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039), or when the
+  installed `claude` is a Node.js script whose Node.js runtime cannot run it
+  (Node.js 25 removed `SlowBuffer`, #3306).
 - `claude_temp_home_install.rs` - fallback for Claude Code's native installer
   when the home volume is too small or not writable (a live USB such as the
   Arch ISO): `backend_bootstrap.rs` reruns the installer once with `HOME` in
@@ -526,6 +528,7 @@ which test tier a change belongs in — lives in
 - `gc/worktree_registrations.rs` — dead `git worktree` registration count + prune (#2397);
   `clud gc prune worktree-registrations` ([contract](../../../docs/architecture/gc-and-registry.md)).
 - `gc/session_tmp_cap.rs` — `tmp.max_bytes` size cap for `~/.clud/tmp` (#2397, DD-194); `clud gc prune tmp`.
+- `gc/session_tmp_ceiling.rs` — `tmp.live_unit_max_bytes`: cold build state evicted from live units over the ceiling (#3200, DD-249).
 - `gc/undeletable.rs` — aggregates deletion failures into the single "N paths could not be removed" line (#2397).
 - `gc/` - `clud gc list` / `prune` / `purge` / `all` / `reconcile` CLI handlers and
   daemon-watch root derivation. The GC registry and its shared watcher live inside
@@ -979,6 +982,9 @@ For a subcommand's syntax and flags, see the generated [CLI grammar](../../../do
   adds `--plugin-dir` and the seed prompt (#1851).
 - `clud computer-use {status,install,doctor,grant,mcp}` -> `computer_use::run`
   (`computer_use/serve.rs`); [computer-use.md](../../../docs/architecture/computer-use.md).
+- `clud mcp serve [--stdio]` -> `mcp_serve::run_command` (stable external stdio MCP
+  bridge that delegates to a newer running daemon's pinned binary to prevent version
+  skew, #2981); [daemon-ipc.md](../../../docs/architecture/daemon-ipc.md#external-mcp-bridge-clud-mcp-serve---stdio).
 - `clud --detach`, `clud attach`, `clud list`, `clud kill`, `clud logs` -> all
   in `daemon/` (dispatched from `daemon::handle_special_command`).
 - `clud gc branches [--retire]` -> `gc/branches.rs` (report, retire, `SessionStart` nudge; DD-230) over `daemon/gc_service/repo_branch*.rs`.
@@ -1082,6 +1088,7 @@ Agent deletion (`safe-rm`, trash, roots, the hook redirect): [rm tools](../../..
 - `block_bad_cmd_shell.rs` — the scanner's bridge to `shell_ast` (#1962): `parse_command` (seeded with the hook's environment and the payload cwd) and `rule_words` (argv with only `env`/`command`/`exec` unwrapped); no rule splits command text by hand. Scanner-level tests for capture and the location guards are in `block_bad_cmd_ast_tests.rs`.
 - `block_bad_cmd_rm_redirect.rs` — the hook's redirect of an agent's own `rm`/`rmdir`/`unlink`/`find -delete`/`xargs rm` to safe-rm, and `rm_tool_only`, the no-prompt allow.
 - `block_bad_cmd_strace_attach.rs` — the unfiltered tracer-attach guard (#2998): refuses `strace -p`/`--attach` without `--seccomp-bpf`, any attach to more than 8 targets, and `ltrace -p`; launch mode (`strace -f ./cmd`) is untouched; override `CLUD_BAD_CMD_OVERRIDE=strace-attach-unfiltered:<reason>`; tests in `block_bad_cmd_strace_attach_tests.rs`.
+- `block_bad_cmd_self_kill.rs` — the session-ancestor / hosting-terminal kill guard (#3188): refuses `kill`, `pkill`, `killall`, `flatpak kill`, `taskkill`, and `Stop-Process` targeting any ancestor PID, pre-existing env-inferred hosting terminal (e.g. Flatpak Konsole behind `flatpak-spawn --host`), or broadcast group (`0`, `-1`, `-<ancestor_pgid>`); `kill -0` probes and unrelated PIDs stay allowed; override `CLUD_BAD_CMD_OVERRIDE=kill-session-ancestor:<reason>`; tests in `block_bad_cmd_self_kill_tests.rs`.
 - `block_bad_cmd_wait_loop.rs` — the hand-written wait guard (#1880): refuses `while`/`until`, sleeping `for` loops, `tail -f`, `watch` and `sleep` chained to a `gh` status read, naming verified process-session, background or bounded-foreground capabilities as the replacement (#2004); tests in `block_bad_cmd_wait_loop_tests.rs`; contract in [hook-dispatch.md](../../../docs/architecture/hook-dispatch.md#hand-written-wait-guard-1880), [DD-168](../../../docs/DESIGN_DECISIONS.md#dd-168-hand-written-waits-are-refused-a-short-standalone-sleep-is-not).
 - `block_bad_cmd_wait_scan.rs` — #1972 helpers for the wait guard: peels wrapper programs (`timeout`, `nohup`, `env`, `xargs`, …), extracts `-c`/`eval`/`python -c` payloads, heredoc scripts and literal script files, and judges Python poll loops; tests and the audit corpus runner in `block_bad_cmd_wait_scan_tests.rs` (fixture `../tests/fixtures/wait_loop/corpus.json`); [DD-169](../../../docs/DESIGN_DECISIONS.md#dd-169-a-wrapper-an-embedded-script-or-another-tool-does-not-launder-a-wait).
 - `block_bad_cmd_repeat.rs` — the repeated-identical-call guard (#1674): `decide` over an injected `Streak`, per-session hash-only state under `<state>/repeat-guard/`, fail-open; tests in `block_bad_cmd_repeat_tests.rs`; contract in [hook-dispatch.md](../../../docs/architecture/hook-dispatch.md#repeated-call-guard-1674), [DD-140](../../../docs/DESIGN_DECISIONS.md#dd-140-the-repeated-call-guard-denies-call-201-of-an-identical-streak-and-fails-open).
@@ -1108,7 +1115,8 @@ Agent deletion (`safe-rm`, trash, roots, the hook redirect): [rm tools](../../..
 - `shim_main.rs` also owns the session-local GitHub CLI relay, the PR-watch and
   run-watch translations, and `gh_shim::plan` (read broker in front of either
   `gh.backend`; tests in `shim_main/gh_relay_tests.rs`); see
-  [gh-watch-shim.md](../../../docs/architecture/gh-watch-shim.md).
+  [gh-watch-shim.md](../../../docs/architecture/gh-watch-shim.md) for the
+  bounded ghd delegation in `shim_main/ghd_watch.rs`.
 - `gh_broker/` — the session `gh api` read broker (#1743): `classify.rs`
   (which argv is a brokerable read or a possible write), `client.rs` (shim
   side and loopback replay), `service.rs` (daemon side: TTL, single-flight,

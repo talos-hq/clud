@@ -90,8 +90,10 @@ def require_recovery_changes(paths: list[str]) -> None:
     # These independently refreshed data files are not read from the harness:
     # full CI and all shipped artifacts still use the immutable original tag.
     model_data = {
+        "crates/clud-bin/assets/codex-models.json",
         "crates/clud-bin/assets/openrouter-catalog.json",
         "crates/clud-bin/assets/server-settings.json",
+        "models/selection-policy.json",
     }
     # The Pages verifier checks generated output. It changes neither the
     # catalog schema nor the bytes installed by the release.

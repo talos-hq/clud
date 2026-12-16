@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled
 
 ROOT = Path(__file__).resolve().parent.parent
 TELEMETRY = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "hooks" / "telemetry.py"
@@ -76,11 +78,12 @@ def _run_hook_with_open_stdin(
     assert proc.stdout is not None
     assert proc.stderr is not None
     if payload is not None:
-        proc.stdin.write(payload)
-        proc.stdin.flush()
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.write(payload)
+            proc.stdin.flush()
 
     try:
-        returncode = proc.wait(timeout=timeout)
+        returncode = proc.wait(timeout=scaled(timeout))
     except process.TimeoutExpired:
         proc.kill()
         stdout, stderr = proc.communicate(timeout=1.0)

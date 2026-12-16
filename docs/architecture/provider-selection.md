@@ -263,12 +263,17 @@ flag because Claude settings do not accept it.
   so `/effort` stays live (DD-059). Explicit model, effort, and context
   selections replace only their corresponding child-profile values.
 - Direct OpenRouter uses the Claude harness with
-  `openrouter-claude-sonnet` as its reviewed clud profile and
-  `~anthropic/claude-sonnet-latest` as the wire ID. Because `anthropic/*` and
-  `~anthropic/*` IDs do not identify a unique gateway, they never infer the
-  OpenRouter provider; use `--openrouter`, `--provider openrouter`, or the
-  provider-qualified clud model ID. OpenRouter's live `/v1/models` response,
-  rather than clud's static catalog, owns additional picker inventory.
+  `openrouter-deepseek-flash` as its reviewed clud profile and
+  `deepseek/deepseek-v4.1-flash-1017` as the default wire ID (configurable via
+  the `openrouter` section in `server-settings.json`, #3252). All unconstrained
+  Claude Code slots (`opus`, `sonnet`, `haiku`, `subagent`, `fable`) default to
+  the resolved OpenRouter model rather than Anthropic Opus/Sonnet aliases.
+  Because `deepseek/*`, `anthropic/*`, and `~anthropic/*` IDs do not identify a
+  unique gateway, they never infer the OpenRouter provider; use `--openrouter`,
+  `--provider openrouter`, or the provider-qualified clud model ID
+  (`openrouter-deepseek-flash` / `openrouter-claude-sonnet`). OpenRouter's live
+  `/v1/models` response, rather than clud's static catalog, owns additional
+  picker inventory.
 
 ### Claude Code merges discovery with its built-in catalog
 
@@ -313,8 +318,9 @@ OpenRouter is the routing gateway, not the interactive harness. Claude Code
 remains the frontend and receives the resolved main-model wire ID through its
 `--model` argument. Selection has three supported entry points:
 
-1. `clud --openrouter` resolves the reviewed
-   `~anthropic/claude-sonnet-latest` default.
+1. `clud --openrouter` resolves the served/reviewed DeepSeek default
+   (`deepseek/deepseek-v4.1-flash-1017`, `openrouter-deepseek-flash`) across
+   the main and subagent/role slots (#3252).
 2. `clud --openrouter --model <wire-id>` pins any explicit OpenRouter alias or
    catalog slug before launch. Unknown full IDs pass through losslessly because
    OpenRouter owns that namespace.

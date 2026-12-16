@@ -3,10 +3,11 @@
 Some values in clud must be changeable without a release, so they are served
 from this repository (#1192,
 [DD-072](../DESIGN_DECISIONS.md#dd-072-server-side-settings-are-one-baked-in-json-document-with-per-section-last-known-good)).
-Today the served values are DeepSeek's model names (#1192), the OpenRouter
-model-context map (#1258), and the `per_turn_effort` enable flip (#1528). The
-larger OpenRouter pricing catalog (#1256) is a separate document with its own
-cache and consumer.
+Today the served values are Codex's default model/effort/families (`codex`),
+Codex compatibility version (`codex_compatibility`), DeepSeek's model names
+(#1192), the OpenRouter model-context map (#1258), and the `per_turn_effort`
+enable flip (#1528). The larger OpenRouter pricing catalog (#1256) is a
+separate document with its own cache and consumer.
 
 ## The document
 
@@ -22,6 +23,16 @@ https://raw.githubusercontent.com/zackees/clud/main/crates/clud-bin/assets/serve
 {
   "schema_version": 1,
   "sections": {
+    "codex": {
+      "default_model": "gpt-6.3-astra",
+      "default_effort": "medium",
+      "families": {
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6.2-sol",
+        "terra": "gpt-6.1-terra",
+        "luna": "gpt-6-luna"
+      }
+    },
     "deepseek": { "default_model": "deepseek-flash", "subagent_model": "deepseek-flash[1m]" },
     "model_contexts": { "xiaomi/mimo-v2.6-flash": 1048576, "~anthropic/claude-sonnet-latest": 1000000 },
     "per_turn_effort": { "enabled": false }
@@ -140,6 +151,23 @@ The same edit also becomes the built-in copy in the next release.
    JSON.
 4. **Read it.** Call `server_settings::snapshot().section::<YourSection>()`, or add
    a cached accessor like `server_settings::deepseek()`.
+
+## The `codex` section
+
+`codex` holds the server-side Codex default ("King Champion") model, its
+default reasoning effort (`medium`, `low`, etc.), and the latest verified
+stable wire IDs per family (`astra`, `sol`, `terra`, `luna`).
+
+- **Who reads it.** `server_settings::codex()`, `codex_runtime::active_choice()`,
+  `main.rs`, `daemon/api_session_http.rs` (for MCP `session_start`), `daemon/http.rs`
+  (`GET /v1/models`, consumed by MCP `list_models`), and `codex_bridge.rs`
+  (`GET /v1/models` and `POST /v1/messages`).
+- **Who writes it.** `models/refresh_server_settings.py`, run daily alongside
+  `ci/refresh_model_contexts.py` by `.github/workflows/refresh-model-contexts.yml`
+  (or manually via `workflow_dispatch` with optional `codex_default_family`,
+  `codex_default_model`, and `codex_default_effort` inputs). It scrapes
+  OpenRouter and models.dev, respects `models/selection-policy.json`, and
+  opens an auto-merge PR updating `sections.codex` and `assets/codex-models.json`.
 
 ## The `model_contexts` map (#1258)
 

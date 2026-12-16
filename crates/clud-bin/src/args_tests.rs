@@ -1447,6 +1447,37 @@ fn test_session_show_parses() {
 }
 
 #[test]
+fn test_mcp_serve_parses_with_and_without_stdio_and_dry_run() {
+    let plain = parse(&["clud", "mcp", "serve"]);
+    assert!(plain.passthrough.is_empty());
+    assert!(matches!(
+        plain.command,
+        Some(Command::Mcp {
+            subcommand: crate::args::McpSubcommand::Serve { stdio: false },
+        })
+    ));
+
+    let stdio = parse(&["clud", "mcp", "serve", "--stdio"]);
+    assert!(stdio.passthrough.is_empty());
+    assert!(matches!(
+        stdio.command,
+        Some(Command::Mcp {
+            subcommand: crate::args::McpSubcommand::Serve { stdio: true },
+        })
+    ));
+
+    let dry = parse(&["clud", "mcp", "serve", "--stdio", "--dry-run"]);
+    assert!(dry.dry_run);
+    assert!(dry.passthrough.is_empty());
+    assert!(matches!(
+        dry.command,
+        Some(Command::Mcp {
+            subcommand: crate::args::McpSubcommand::Serve { stdio: true },
+        })
+    ));
+}
+
+#[test]
 fn test_logs_with_session_id() {
     let args = parse(&["clud", "logs", "sess-abc"]);
     match args.command {
@@ -1797,9 +1828,10 @@ fn with_no_model_flag_the_boundary_is_the_previous_model_selection() {
             None,
         )
         .unwrap();
+    // #3252: bare --openrouter defaults to DeepSeek.
     assert_eq!(
         args.model_allowlist(),
-        vec!["~anthropic/claude-sonnet-latest".to_string()]
+        vec!["deepseek/deepseek-v4.1-flash-1017".to_string()]
     );
     assert!(args.model_pin_is_from_previous_selection());
     // A selection with no wire id falls back to its CLI id.
@@ -2266,4 +2298,32 @@ fn harness_antigravity_aliases_and_setup_provider_parse() {
     );
     assert!(combined.antigravity);
     assert_eq!(combined.harness, Some(HarnessSelection::Antigravity));
+}
+
+#[test]
+fn install_migration_provider_is_local_repeatable_and_validated() {
+    let parsed = Args::try_parse_from([
+        "clud",
+        "install",
+        "hermes",
+        "--configure-only",
+        "--yes",
+        "--migrate-provider",
+        "clud-codex",
+        "--migrate-provider",
+        "openrouter",
+    ])
+    .unwrap();
+    assert!(parsed.passthrough.is_empty());
+    let Some(Command::Install(options)) = parsed.command else {
+        panic!("install");
+    };
+    assert_eq!(
+        options.to_options().migrate_providers,
+        ["clud-codex", "openrouter"]
+    );
+    assert!(!options.migrate_credentials);
+    assert!(
+        Args::try_parse_from(["clud", "install", "hermes", "--migrate-provider", "typo"]).is_err()
+    );
 }

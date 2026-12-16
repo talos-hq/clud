@@ -119,6 +119,77 @@ pub fn discover_in(home: &Path) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+/// Node.js majors that can run the pure-JS `@anthropic-ai/claude-code`
+/// release. Node.js 25 removed `SlowBuffer` (DEP0030), which the bundled
+/// `safe-buffer` / `buffer-equal-constant-time` still reference, crashing
+/// claude-code at startup with `TypeError: Cannot read properties of
+/// undefined (reading 'prototype')` (#3306). Node.js below 18 lacks APIs
+/// Claude Code requires.
+pub const MIN_SUPPORTED_NODE_MAJOR: u32 = 18;
+pub const MAX_SUPPORTED_NODE_MAJOR: u32 = 24;
+
+/// Whether `path` is a Node.js-script `claude` whose interpreter cannot run
+/// it, so clud should engage its private Node.js fallback instead (#3306).
+/// Native binaries and clud's own `/bin/sh` wrapper return `false`.
+pub fn needs_node_fallback(path: &Path) -> bool {
+    if host::WINDOWS {
+        return false;
+    }
+    let Some(interpreter) = node_interpreter_for(path) else {
+        return false;
+    };
+    let version = crate::backend_bootstrap::run_captured_command_with_deadline(
+        vec![
+            interpreter.to_string_lossy().into_owned(),
+            "--version".to_string(),
+        ],
+        Duration::from_secs(10),
+    );
+    let Ok((0, output)) = version else {
+        return false;
+    };
+    parse_node_major(&output).is_some_and(|major| !node_major_supported(major))
+}
+
+/// The `node` binary a `#!` script names, resolved from its shebang line.
+fn node_interpreter_for(script: &Path) -> Option<PathBuf> {
+    let mut file = File::open(script).ok()?;
+    let mut buf = [0u8; 256];
+    let read = file.read(&mut buf).ok()?;
+    let head = String::from_utf8_lossy(&buf[..read]);
+    let interpreter = node_shebang_interpreter(head.lines().next()?)?;
+    if interpreter.contains('/') {
+        let path = PathBuf::from(&interpreter);
+        path.is_file().then_some(path)
+    } else {
+        which::which(&interpreter).ok()
+    }
+}
+
+fn node_shebang_interpreter(first_line: &str) -> Option<String> {
+    let rest = first_line.strip_prefix("#!")?.trim();
+    let mut parts = rest.split_whitespace();
+    let first = parts.next()?;
+    let base = Path::new(first).file_name()?.to_string_lossy();
+    if base == "env" {
+        let candidate = parts.find(|part| !part.starts_with('-'))?;
+        let name = Path::new(candidate).file_name()?.to_string_lossy();
+        return name.starts_with("node").then(|| candidate.to_string());
+    }
+    base.starts_with("node").then(|| first.to_string())
+}
+
+fn parse_node_major(output: &str) -> Option<u32> {
+    output.lines().find_map(|line| {
+        let version = line.trim().strip_prefix('v')?;
+        version.split('.').next()?.parse().ok()
+    })
+}
+
+fn node_major_supported(major: u32) -> bool {
+    (MIN_SUPPORTED_NODE_MAJOR..=MAX_SUPPORTED_NODE_MAJOR).contains(&major)
+}
+
 /// Yellow warning printed when engaging the Node.js compatibility fallback.
 pub fn engaged_warning(cpu_diagnostic: &str, prefix: &Path) -> String {
     format!(
@@ -711,5 +782,67 @@ mod tests {
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"#!/bin/sh\n").unwrap();
         assert_eq!(discover_in(home.path()), Some(exe));
+    }
+
+    #[test]
+    fn node_shebang_interpreter_extracts_node_and_ignores_other_shebangs() {
+        assert_eq!(
+            node_shebang_interpreter("#!/usr/bin/env node"),
+            Some("node".to_string())
+        );
+        assert_eq!(
+            node_shebang_interpreter("#!/usr/bin/env -S node --no-warnings"),
+            Some("node".to_string())
+        );
+        assert_eq!(
+            node_shebang_interpreter("#!/opt/homebrew/bin/node"),
+            Some("/opt/homebrew/bin/node".to_string())
+        );
+        assert_eq!(node_shebang_interpreter("#!/bin/sh"), None);
+        assert_eq!(node_shebang_interpreter("#!/usr/bin/env bash"), None);
+        assert_eq!(node_shebang_interpreter("\x7fELF binary"), None);
+    }
+
+    #[test]
+    fn node_25_is_incompatible_and_18_through_24_are_supported() {
+        assert_eq!(parse_node_major("v25.0.0\n"), Some(25));
+        assert_eq!(parse_node_major("v18.20.8\n"), Some(18));
+        assert_eq!(parse_node_major("garbage"), None);
+        assert!(!node_major_supported(25));
+        assert!(!node_major_supported(17));
+        for major in 18..=24 {
+            assert!(node_major_supported(major), "v{major} should be supported");
+        }
+    }
+
+    #[test]
+    fn claude_script_under_node_25_needs_the_private_node_fallback() {
+        if host::WINDOWS {
+            return;
+        }
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let make_node = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\necho v{version}\n")).unwrap();
+            crate::platform::shim_fs::set_mode(&path, 0o755).unwrap();
+            path
+        };
+        let node25 = make_node("node25", "25.0.0");
+        let node24 = make_node("node24", "24.10.0");
+        let script = |name: &str, interpreter: &Path| {
+            let path = dir.path().join(name);
+            fs::write(
+                &path,
+                format!("#!{}\nconsole.log('x')\n", interpreter.display()),
+            )
+            .unwrap();
+            path
+        };
+        assert!(needs_node_fallback(&script("claude-25", &node25)));
+        assert!(!needs_node_fallback(&script("claude-24", &node24)));
+        // A native binary (no Node shebang) is never redirected.
+        let native = dir.path().join("claude-native");
+        fs::write(&native, b"\x7fELFnot-a-script").unwrap();
+        assert!(!needs_node_fallback(&native));
     }
 }

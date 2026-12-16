@@ -628,7 +628,18 @@ def test_cliproxyapi_paren_thinking_suffix_is_accepted_on_the_model_id() -> None
     assert 'model_reasoning_effort="high"' in data["command"]
 
 
+def _built_in_codex_default() -> tuple[str, str]:
+    settings = json.loads(
+        (Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/server-settings.json")
+        .read_text(encoding="utf-8")
+    )
+    codex = settings["sections"]["codex"]
+    return codex["default_model"], codex["default_effort"]
+
+
 def test_dry_run_codex() -> None:
+    expected_wire, expected_effort = _built_in_codex_default()
+    expected_family = expected_wire.rsplit("-", 1)[-1]
     result = _run("--dry-run", "--codex", "-p", "hello")
     assert result.returncode == 0
     data = json.loads(result.stdout)
@@ -639,15 +650,15 @@ def test_dry_run_codex() -> None:
     assert data["effective_harness"] == "codex"
     assert data["provider_source"] == "cli"
     assert data["harness_source"] == "built_in_default"
-    assert data["model_selection"]["model"] == "codex-sol"
-    assert data["model_selection"]["wire_model"] == "gpt-6-sol"
+    assert data["model_selection"]["model"] == f"codex-{expected_family}"
+    assert data["model_selection"]["wire_model"] == expected_wire
     assert data["codex_model_source"] in {"published", "last_good", "built_in"}
-    assert data["model_selection"]["effort"] == "low"
-    assert data["model_selection"]["model_source"] == "catalog_default"
-    assert data["model_selection"]["effort_source"] == "catalog_default"
-    assert data["command"].count("gpt-6-sol") == 1
-    assert 'model_reasoning_effort="low"' in data["command"]
-    assert not any("terra" in arg or arg == "medium" for arg in data["command"])
+    assert data["model_selection"]["effort"] == expected_effort
+    assert data["model_selection"]["model_source"] in {"server_default", "catalog_default"}
+    assert data["model_selection"]["effort_source"] in {"server_default", "catalog_default"}
+    assert data["command"].count(expected_wire) == 1
+    assert f'model_reasoning_effort="{expected_effort}"' in data["command"]
+    assert not any("terra" in arg for arg in data["command"])
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -686,6 +697,8 @@ def test_codex_builtins_seed_interactive_dry_run(
     assert data["launch_mode"] == "subprocess"  # no terminal under pytest (DD-086)
     assert "exec" not in data["command"]
     assert prompt_fragment in data["command"][-1]
+    if verb == "do":
+        assert "issue readiness was not checked in --dry-run" in data["command"][-1]
 
 
 def test_grind_seeds_the_native_loop_on_the_claude_harness() -> None:
@@ -731,7 +744,7 @@ def test_openrouter_grind_dry_run_is_one_credential_free_claude_session() -> Non
     assert data["provider_source"] == "cli"
     selection = data["model_selection"]
     assert selection["provider"] == "openrouter"
-    assert selection["wire_model"] == "~anthropic/claude-sonnet-latest"
+    assert selection["wire_model"] == "deepseek/deepseek-v4.1-flash-1017"
     assert selection["model_source"]
     assert selection["wire_model"] in data["allowed_models"]
     assert data["command"][-1] == f"/grind {url}"
@@ -771,8 +784,8 @@ def test_a_fresh_openrouter_grind_launch_is_pinned_to_its_resolved_model() -> No
     fresh = _run("--dry-run", "--openrouter", "grind", url)
     assert fresh.returncode == 0, fresh.stderr
     data = json.loads(fresh.stdout)
-    assert data["model_selection"]["model_source"] == "catalog_default"
-    assert data["allowed_models"] == ["~anthropic/claude-sonnet-latest"]
+    assert data["model_selection"]["model_source"] == "server_default"
+    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1017"]
     assert data["pinned_from_previous_selection"] is True
     pinned = _run(
         "--dry-run", "--openrouter", "--model", "~anthropic/claude-haiku-latest", "grind", url
@@ -890,9 +903,9 @@ def test_dry_run_exposes_the_resolved_route() -> None:
     route = _dry_run_route("--openrouter")["route"]
     assert route["backend"] == "direct"
     assert route["provider"] == "openrouter"
-    assert route["slots"]["main"]["wire_id"] == "~anthropic/claude-sonnet-latest"
-    # The catalog's reviewed window for the reviewed Sonnet row.
-    assert route["context"]["max_tokens"] == 1000000
+    assert route["slots"]["main"]["wire_id"] == "deepseek/deepseek-v4.1-flash-1017"
+    # The served datasheet window for the default DeepSeek OpenRouter model (#3252).
+    assert route["context"]["max_tokens"] == 1048576
     assert "per_turn_capability" in route["effort"]
     assert route["upstream_routing"] is None
     assert route["timeout_ms"] == 600000
@@ -924,11 +937,11 @@ def test_dry_run_route_reflects_a_pin_and_provider_only() -> None:
     pinned = _dry_run_route(
         "--openrouter",
         "--allow-model",
-        "openrouter-claude-sonnet",
+        "openrouter-deepseek-flash",
         "--provider-only",
         "parasail/fp8",
     )["route"]
-    assert pinned["allowlist"] == ["openrouter-claude-sonnet"]
+    assert pinned["allowlist"] == ["openrouter-deepseek-flash"]
     # A pin turns discovery off: clud does not advertise rows the boundary
     # would then have to be enforced against (DD-054).
     assert pinned["discovery"]["policy"] == "off"
@@ -1183,8 +1196,8 @@ def test_dry_run_openrouter_is_keyless_and_uses_stable_provider_identity() -> No
     assert data["model_provider"] == "openrouter"
     assert data["effective_harness"] == "claude"
     assert data["model_selection"]["provider"] == "openrouter"
-    assert data["model_selection"]["model"] == "openrouter-claude-sonnet"
-    assert data["model_selection"]["wire_model"] == "~anthropic/claude-sonnet-latest"
+    assert data["model_selection"]["model"] == "openrouter-deepseek-flash"
+    assert data["model_selection"]["wire_model"] == "deepseek/deepseek-v4.1-flash-1017"
     assert "sk-or-" not in result.stdout
     assert "sk-or-" not in result.stderr
 
@@ -1301,18 +1314,20 @@ def test_dry_run_reports_independent_provider_and_harness() -> None:
     assert data["harness_source"] == "cli"
     assert data["backend"] == "claude"
     assert "--harness" not in data["command"]
+    expected_wire, expected_effort = _built_in_codex_default()
+    expected_family = expected_wire.rsplit("-", 1)[-1]
     model_index = data["command"].index("--model")
-    assert data["model_selection"]["model"] == "codex-sol"
-    assert data["model_selection"]["wire_model"] == "gpt-6-sol"
+    assert data["model_selection"]["model"] == f"codex-{expected_family}"
+    assert data["model_selection"]["wire_model"] == expected_wire
     assert data["codex_model_source"] in {"published", "last_good", "built_in"}
-    assert data["model_selection"]["effort"] == "low"
-    assert data["model_selection"]["model_source"] == "catalog_default"
-    assert data["model_selection"]["effort_source"] == "catalog_default"
-    assert data["command"][model_index + 1] == "clud-claude-codex-sol"
+    assert data["model_selection"]["effort"] == expected_effort
+    assert data["model_selection"]["model_source"] in {"server_default", "catalog_default"}
+    assert data["model_selection"]["effort_source"] in {"server_default", "catalog_default"}
+    assert data["command"][model_index + 1] == f"clud-claude-codex-{expected_family}"
     settings = json.loads(data["command"][data["command"].index("--settings") + 1])
-    assert settings["effortLevel"] == "low"
+    assert settings["effortLevel"] == expected_effort
     assert "--effort" not in data["command"]
-    assert not any("terra" in arg or arg == "medium" for arg in data["command"])
+    assert not any("terra" in arg for arg in data["command"])
 
 
 @pytest.mark.parametrize("harness", ["codex", "claude"])
@@ -1346,12 +1361,13 @@ def test_saved_codex_profile_overrides_sol_low_default(tmp_path: Path, harness: 
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert data["model_selection"]["model"] == "codex-terra"
-    assert data["model_selection"]["wire_model"] == "gpt-5.6-terra"
+    wire_terra = data["model_selection"]["wire_model"]
+    assert wire_terra.endswith("-terra"), wire_terra
     assert data["model_selection"]["effort"] == "high"
     assert data["model_selection"]["model_source"] == "provider_setting"
     assert data["model_selection"]["effort_source"] == "provider_setting"
     if harness == "codex":
-        assert "gpt-5.6-terra" in data["command"]
+        assert wire_terra in data["command"]
         assert 'model_reasoning_effort="high"' in data["command"]
     else:
         assert "clud-claude-codex-terra" in data["command"]
@@ -1879,7 +1895,7 @@ def test_dry_run_openrouter_default_is_pinned_and_inherited() -> None:
     result = _run("--dry-run", "--openrouter", "-p", "hello")
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
-    assert data["allowed_models"] == ["~anthropic/claude-sonnet-latest"]
+    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1017"]
     assert data["pinned_from_previous_selection"] is True
 
 

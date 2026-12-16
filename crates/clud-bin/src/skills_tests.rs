@@ -420,10 +420,110 @@ fn bundled_includes_all_known_skills() {
 }
 
 #[test]
+fn clud_pr_stack_skill_captures_draft_attested_rollup_workflow() {
+    let bundled = BUNDLED_SKILLS
+        .iter()
+        .find(|skill| skill.name == "clud-pr-stack")
+        .expect("clud-pr-stack must be bundled");
+    let parsed = parse_frontmatter(bundled);
+    assert_eq!(parsed.name, "clud-pr-stack");
+    assert!(!parsed.triggers.is_empty());
+
+    let flat = flattened("clud-pr-stack");
+    for required in [
+        "N/5",
+        "Attested; queued for stacked rollup PR",
+        "gh pr create --draft",
+        "Closes #<p1>",
+        "RED -> GREEN",
+        "\"$CLUD_EXE\" gc branches --retire",
+        "Never admin-merge (`--admin`)",
+        "Do NOT use `/clud-pr-stack` when:",
+        "gh pr ready",
+        "merge queue",
+        "Do you want to push this PR (or PR stack(s)) to the merge queue?",
+    ] {
+        assert!(
+            flat.contains(required),
+            "clud-pr-stack skill missing required guidance: {required:?}"
+        );
+    }
+}
+
+#[test]
+fn pr_delivery_skills_enforce_merge_queue_push_and_ambiguity_question() {
+    let question = "Do you want to push this PR (or PR stack(s)) to the merge queue?";
+    for skill_name in ["clud-pr-stack", "clud-git", "clud-fix-quick"] {
+        let flat = flattened(skill_name);
+        assert!(
+            flat.contains(question),
+            "{skill_name} must raise the ambiguity question {question:?}"
+        );
+        assert!(
+            flat.contains("gh pr ready"),
+            "{skill_name} must document flipping draft PRs to ready before queueing"
+        );
+        assert!(
+            flat.contains("merge queue"),
+            "{skill_name} must direct pushed changes into the merge queue"
+        );
+    }
+}
+
+#[test]
 fn bundled_includes_dell_idrac_skill() {
     assert!(BUNDLED_SKILLS
         .iter()
         .any(|skill| skill.name == "clud-dell-idrac"));
+}
+
+#[test]
+fn hermes_install_skill_is_auto_invocable_and_forbids_deleting_user_settings() {
+    let dir = TemporaryDirectory::new().unwrap();
+    install_to(dir.path(), BUNDLED_SKILLS).unwrap();
+    install_explicit_invocation_policies(dir.path(), BUNDLED_SKILLS).unwrap();
+
+    let body = std::fs::read_to_string(dir.path().join("clud-hermes-install/SKILL.md")).unwrap();
+    assert!(body.contains(MANAGED_BY_CLUD_MARKER));
+    assert!(
+        !body.contains("disable-model-invocation"),
+        "clud-hermes-install must remain automatically invocable"
+    );
+    assert!(
+        !dir.path()
+            .join("clud-hermes-install/agents/openai.yaml")
+            .exists(),
+        "clud-hermes-install must not emit an explicit-only Codex policy"
+    );
+
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "Never Delete or Overwrite User Settings Without Explicit Request",
+        "OPENROUTER_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "config.yaml",
+        "auth.json",
+        "CLUD_REMOTE_PROXY_ORIGIN",
+        "hermes setup",
+        "hermes desktop",
+        "backup",
+        "RED -> GREEN",
+    ] {
+        assert!(
+            flat.contains(needle),
+            "clud-hermes-install skill lacks required guidance: {needle:?}"
+        );
+    }
+    assert!(
+        crate::remote_connect::proxy::REMOTE_SESSION_SKILLS.contains(&"clud-hermes-install"),
+        "clud remote sessions must seed clud-hermes-install"
+    );
+    assert!(
+        crate::remote_connect::proxy::REMOTE_SESSION_DIRECTIVE.contains("clud-hermes-install")
+            && crate::remote_connect::proxy::REMOTE_SESSION_DIRECTIVE
+                .contains("without an explicit user request"),
+        "clud remote session directive must name clud-hermes-install and the no-delete rule"
+    );
 }
 
 /// Issue #531: the Docker-recovery skill must trigger on the failure
@@ -1366,7 +1466,7 @@ fn explicit_only_invocation_policy_matches_frontmatter_and_codex_yaml() {
 }
 
 #[test]
-fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_idempotent() {
+fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and_is_idempotent() {
     let home = TemporaryDirectory::new().unwrap();
     std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
     assert!(!home.path().join(".gemini/config").exists());
@@ -1379,7 +1479,7 @@ fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_ide
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 23);
+    assert_eq!(first.installed.len(), 25);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1387,9 +1487,11 @@ fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_ide
     for expected in [
         "clud-git",
         "clud-git-diff",
+        "clud-pr-stack",
         "clud-edit",
         "clud-review",
         "clud-secret",
+        "clud-hermes-install",
         "video-use",
     ] {
         assert!(
@@ -1419,7 +1521,7 @@ fn antigravity_presence_gating_installs_23_skills_without_skills_json_and_is_ide
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 23);
+    assert_eq!(second.skipped_existing.len(), 25);
 }
 
 #[test]
@@ -1465,7 +1567,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 22);
+    assert_eq!(report.installed.len(), 24);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1498,9 +1600,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 34);
-    assert_eq!(count_for(SkillTarget::Codex), 25);
-    assert_eq!(count_for(SkillTarget::Antigravity), 23);
+    assert_eq!(count_for(SkillTarget::Claude), 36);
+    assert_eq!(count_for(SkillTarget::Codex), 27);
+    assert_eq!(count_for(SkillTarget::Antigravity), 25);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());

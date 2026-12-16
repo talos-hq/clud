@@ -16,11 +16,87 @@ use crate::provider_catalog;
 /// Every section this build validates. A section missing here is treated as
 /// unknown: kept verbatim in the cache, never decoded.
 pub(crate) const SECTIONS: &[SectionSpec] = &[
+    SectionSpec::of::<CodexSettings>(),
     SectionSpec::of::<CodexCompatibility>(),
     SectionSpec::of::<DeepSeekSettings>(),
+    SectionSpec::of::<OpenRouterSettings>(),
     SectionSpec::of::<ModelContexts>(),
     SectionSpec::of::<PerTurnEffort>(),
 ];
+
+/// Server-side Codex default ("King Champion") model, reasoning effort, and
+/// latest stable family slugs. Changing this section on `main` upgrades every
+/// installed `clud` build (native CLI, Claude bridge, gateway, and MCP) without
+/// shipping a binary release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CodexSettings {
+    /// Direct-launch default model when neither `--model` nor a saved profile
+    /// names one (e.g. `gpt-6.3-astra`).
+    pub default_model: String,
+    /// Reasoning effort for `default_model` when neither `--effort` nor a saved
+    /// profile pins one (e.g. `medium` or `low`).
+    pub default_effort: String,
+    /// Latest verified stable wire IDs per Codex family (`astra`, `sol`,
+    /// `terra`, `luna`).
+    #[serde(default)]
+    pub families: BTreeMap<String, String>,
+}
+
+impl CodexSettings {
+    pub fn parsed_default_effort(&self) -> provider_catalog::EffortLevel {
+        provider_catalog::EffortLevel::parse(&self.default_effort)
+            .filter(|effort| *effort != provider_catalog::EffortLevel::None)
+            .unwrap_or(provider_catalog::EffortLevel::Medium)
+    }
+
+    pub fn family(&self, name: &str) -> Option<&str> {
+        self.families.get(name).map(String::as_str)
+    }
+}
+
+impl Section for CodexSettings {
+    const KEY: &'static str = "codex";
+
+    fn validate(&self) -> Result<(), String> {
+        if !is_codex_model_id(&self.default_model) {
+            return Err("default_model is not a valid Codex model ID".to_string());
+        }
+        let effort_valid = provider_catalog::EffortLevel::parse(&self.default_effort)
+            .is_some_and(|effort| effort != provider_catalog::EffortLevel::None);
+        if !effort_valid {
+            return Err(format!(
+                "default_effort {:?} must be one of low, medium, high, xhigh, max",
+                self.default_effort
+            ));
+        }
+        for (family, model_id) in &self.families {
+            if !matches!(family.as_str(), "astra" | "sol" | "terra" | "luna") {
+                return Err(format!("unknown Codex family {family:?}"));
+            }
+            if !crate::codex_runtime::is_stable_family_id(model_id, family) {
+                return Err(format!(
+                    "families.{family} ({model_id:?}) is not a valid stable Codex model ID"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_codex_model_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_MODEL_ID_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && provider_catalog::infer_provider(value) == Some(ModelProvider::Codex)
+}
+
+/// Codex's server-side settings for this process.
+pub fn codex() -> &'static CodexSettings {
+    static SETTINGS: OnceLock<CodexSettings> = OnceLock::new();
+    SETTINGS.get_or_init(|| super::snapshot().section())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CodexCompatibility {
@@ -113,14 +189,82 @@ pub fn deepseek() -> &'static DeepSeekSettings {
     SETTINGS.get_or_init(|| super::snapshot().section())
 }
 
+/// OpenRouter default model names (#3252). OpenRouter routes DeepSeek and
+/// other models by `<org>/<model>` slug; serving them from `server-settings.json`
+/// lets default slug rotations ship without a clud release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpenRouterSettings {
+    /// Direct-launch default when neither `--model` nor a saved profile names one.
+    pub default_model: String,
+    /// Wire ID for Claude Code's haiku and subagent slots when unconstrained.
+    pub subagent_model: String,
+}
+
+impl Section for OpenRouterSettings {
+    const KEY: &'static str = "openrouter";
+
+    fn validate(&self) -> Result<(), String> {
+        for (field, value) in [
+            ("default_model", &self.default_model),
+            ("subagent_model", &self.subagent_model),
+        ] {
+            if !is_openrouter_model_id(value) {
+                return Err(format!("{field} is not a valid OpenRouter model ID"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_openrouter_model_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_CONTEXT_MODEL_ID_LEN || value.contains("://") {
+        return false;
+    }
+    let Some((org, model)) = value.split_once('/') else {
+        return false;
+    };
+    if org.is_empty() || model.is_empty() || model.contains('/') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        part.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'~')
+        })
+    };
+    valid_part(org) && valid_part(model)
+}
+
+/// OpenRouter's settings for this process.
+pub fn openrouter() -> &'static OpenRouterSettings {
+    static SETTINGS: OnceLock<OpenRouterSettings> = OnceLock::new();
+    SETTINGS.get_or_init(|| super::snapshot().section())
+}
+
 /// Served default model for `provider`, if its model names are served.
 pub fn provider_default_model(provider: ModelProvider) -> Option<&'static str> {
-    (provider == ModelProvider::DeepSeek).then(|| deepseek().default_model.as_str())
+    match provider {
+        ModelProvider::DeepSeek => Some(deepseek().default_model.as_str()),
+        ModelProvider::OpenRouter => Some(openrouter().default_model.as_str()),
+        ModelProvider::Codex => Some(codex().default_model.as_str()),
+        _ => None,
+    }
+}
+
+/// Served default reasoning effort for `provider`, if its effort is served.
+pub fn provider_default_effort(provider: ModelProvider) -> Option<provider_catalog::EffortLevel> {
+    match provider {
+        ModelProvider::Codex => Some(codex().parsed_default_effort()),
+        _ => None,
+    }
 }
 
 /// Served haiku/subagent wire ID for `provider`, if its model names are served.
 pub fn provider_subagent_model(provider: ModelProvider) -> Option<&'static str> {
-    (provider == ModelProvider::DeepSeek).then(|| deepseek().subagent_model.as_str())
+    match provider {
+        ModelProvider::DeepSeek => Some(deepseek().subagent_model.as_str()),
+        ModelProvider::OpenRouter => Some(openrouter().subagent_model.as_str()),
+        _ => None,
+    }
 }
 
 /// Exact context windows by wire ID, served from OpenRouter's public model
@@ -259,12 +403,17 @@ fn dynamic_codex_context_window(
     wire_id: &str,
     choice: &crate::codex_runtime::Choice,
 ) -> Option<u32> {
-    let cli_id = if wire_id == choice.sol {
+    let cli_id = if wire_id == choice.astra {
+        "codex-astra"
+    } else if wire_id == choice.sol {
         "codex-sol"
     } else if wire_id == choice.luna {
         "codex-luna"
     } else if wire_id == choice.terra {
         "codex-terra"
+    } else if wire_id == choice.default_model {
+        return provider_catalog::reviewed_default_model(ModelProvider::Codex)
+            .and_then(|entry| entry.claude_max_context_tokens);
     } else {
         return None;
     };
@@ -319,13 +468,22 @@ mod tests {
     #[test]
     fn future_codex_wire_id_uses_reviewed_context() {
         let choice = crate::codex_runtime::Choice {
+            astra: "gpt-7-astra".to_string(),
             sol: "gpt-7-sol".to_string(),
             luna: "gpt-7-luna".to_string(),
             terra: "gpt-7-terra".to_string(),
+            astra_source: crate::codex_runtime::Source::Published,
             sol_source: crate::codex_runtime::Source::Published,
             luna_source: crate::codex_runtime::Source::Published,
             terra_source: crate::codex_runtime::Source::Published,
+            default_model: "gpt-7-astra".to_string(),
+            default_effort: provider_catalog::EffortLevel::Medium,
+            default_source: crate::codex_runtime::Source::Published,
         };
+        assert_eq!(
+            dynamic_codex_context_window("gpt-7-astra", &choice),
+            Some(1_050_000)
+        );
         assert_eq!(
             dynamic_codex_context_window("gpt-7-sol", &choice),
             Some(1_050_000)
@@ -335,6 +493,68 @@ mod tests {
             dynamic_codex_context_window("gpt-7-terra", &choice),
             Some(1_050_000)
         );
+    }
+
+    #[test]
+    fn built_in_codex_settings_are_valid_and_cover_all_families() {
+        let settings = built_in::<CodexSettings>();
+        assert_eq!(settings.validate(), Ok(()));
+        assert!(settings.default_model.starts_with("gpt-"));
+        assert_ne!(
+            settings.parsed_default_effort(),
+            provider_catalog::EffortLevel::None
+        );
+        for family in ["astra", "sol", "terra", "luna"] {
+            let model = settings
+                .family(family)
+                .unwrap_or_else(|| panic!("missing built-in family {family}"));
+            assert!(
+                crate::codex_runtime::is_stable_family_id(model, family),
+                "invalid built-in family {family}: {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_section_validates_models_efforts_and_families() {
+        let valid: CodexSettings = serde_json::from_value(serde_json::json!({
+            "default_model": "gpt-6.3-astra",
+            "default_effort": "low",
+            "families": {
+                "astra": "gpt-6.3-astra",
+                "sol": "gpt-6.2-sol",
+                "terra": "gpt-6.1-terra",
+                "luna": "gpt-6-luna"
+            }
+        }))
+        .unwrap();
+        assert_eq!(valid.validate(), Ok(()));
+        assert_eq!(
+            valid.parsed_default_effort(),
+            provider_catalog::EffortLevel::Low
+        );
+
+        let bad_model: CodexSettings = serde_json::from_value(serde_json::json!({
+            "default_model": "claude-opus-5",
+            "default_effort": "medium"
+        }))
+        .unwrap();
+        assert!(bad_model.validate().is_err());
+
+        let bad_effort: CodexSettings = serde_json::from_value(serde_json::json!({
+            "default_model": "gpt-6.3-astra",
+            "default_effort": "none"
+        }))
+        .unwrap();
+        assert!(bad_effort.validate().is_err());
+
+        let bad_family: CodexSettings = serde_json::from_value(serde_json::json!({
+            "default_model": "gpt-6.3-astra",
+            "default_effort": "medium",
+            "families": { "astra": "gpt-6.3-sol" }
+        }))
+        .unwrap();
+        assert!(bad_family.validate().is_err());
     }
 
     fn deepseek_section(default_model: &str, subagent_model: &str) -> Result<(), String> {
@@ -374,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn served_model_names_are_deepseek_flash_and_apply_only_to_deepseek() {
+    fn served_model_names_cover_deepseek_openrouter_and_codex() {
         assert_eq!(
             provider_default_model(ModelProvider::DeepSeek),
             Some("deepseek-flash")
@@ -383,13 +603,75 @@ mod tests {
             provider_subagent_model(ModelProvider::DeepSeek),
             Some("deepseek-flash[1m]")
         );
-        for provider in ModelProvider::ALL
-            .iter()
-            .copied()
-            .filter(|provider| *provider != ModelProvider::DeepSeek)
-        {
+        assert_eq!(
+            provider_default_model(ModelProvider::OpenRouter),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        assert_eq!(
+            provider_subagent_model(ModelProvider::OpenRouter),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        let built_in_codex = built_in::<CodexSettings>();
+        assert_eq!(
+            provider_default_model(ModelProvider::Codex),
+            Some(built_in_codex.default_model.as_str())
+        );
+        assert_eq!(
+            provider_default_effort(ModelProvider::Codex),
+            Some(built_in_codex.parsed_default_effort())
+        );
+        assert_eq!(provider_subagent_model(ModelProvider::Codex), None);
+        for provider in ModelProvider::ALL.iter().copied().filter(|provider| {
+            !matches!(
+                provider,
+                ModelProvider::DeepSeek | ModelProvider::OpenRouter | ModelProvider::Codex
+            )
+        }) {
             assert_eq!(provider_default_model(provider), None, "{provider}");
+            assert_eq!(provider_default_effort(provider), None, "{provider}");
             assert_eq!(provider_subagent_model(provider), None, "{provider}");
+        }
+    }
+
+    fn openrouter_section(default_model: &str, subagent_model: &str) -> Result<(), String> {
+        OpenRouterSettings {
+            default_model: default_model.to_string(),
+            subagent_model: subagent_model.to_string(),
+        }
+        .validate()
+    }
+
+    #[test]
+    fn openrouter_section_validates_slugs_and_rejects_urls_or_control_chars() {
+        for valid in [
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v5-flash:nitro",
+            "~anthropic/claude-sonnet-latest",
+            "openrouter/auto",
+        ] {
+            assert_eq!(openrouter_section(valid, valid), Ok(()), "{valid:?}");
+        }
+        let too_long = format!("deepseek/{}", "a".repeat(MAX_CONTEXT_MODEL_ID_LEN));
+        for invalid in [
+            "",
+            "deepseek-flash",
+            "https://openrouter.ai/api/v1",
+            "deepseek/",
+            "/deepseek-v4",
+            "a/b/c",
+            "deepseek/model with space",
+            "deepseek/model\n",
+            "deepseek/model@high",
+            too_long.as_str(),
+        ] {
+            assert!(
+                openrouter_section(invalid, "deepseek/deepseek-v4.1-flash-1017").is_err(),
+                "default {invalid:?}"
+            );
+            assert!(
+                openrouter_section("deepseek/deepseek-v4.1-flash-1017", invalid).is_err(),
+                "subagent {invalid:?}"
+            );
         }
     }
 

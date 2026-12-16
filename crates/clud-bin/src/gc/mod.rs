@@ -27,6 +27,7 @@ mod scanner;
 pub mod session_state;
 pub mod session_tmp;
 pub mod session_tmp_cap;
+pub mod session_tmp_ceiling;
 mod session_tmp_continuation;
 pub mod session_tmp_live;
 pub mod target_prune;

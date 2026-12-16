@@ -39,6 +39,8 @@ pub const WATCH_PATH: &str = "/gh/watch";
 /// Daemon route (GET) that returns the newest ledger rows, oldest first, as
 /// a JSON array: what each brokered read cost upstream.
 pub const LEDGER_PATH: &str = "/gh/ledger";
+/// The active flight snapshot, authenticated with the daemon API bearer token.
+pub(crate) const FLIGHTS_PATH: &str = "/debug/flights";
 /// Daemon route (GET) that answers `{"ok":true}` at once. The shim probes it
 /// with a short timeout before a read, so a wedged listener costs about a
 /// second, not the read timeout (#3204).

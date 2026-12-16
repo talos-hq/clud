@@ -214,6 +214,24 @@ forever, completed workflow runs and their job and check listings included:
 `gh run rerun` reopens a completed run under the same id, and a `304`
 revalidation is free, so every object has a TTL.
 
+### Flight deadlines and diagnostics
+
+Concurrent requests for a key share one leader. A joiner waits up to 40 s.
+An independent watchdog fails and evicts a leader's flight after 60 s by
+default, even when it has no joiners. Set
+`CLUD_GH_BROKER_FLIGHT_TIMEOUT_SECS` in the daemon environment to a positive
+integer to change that limit. A timed-out read returns HTTP 504 so the shim
+can fall back to the real `gh`. The watchdog logs the stalled stage and frees
+the key for another attempt. If a blocking call stays stuck, its worker
+continues to occupy one of the daemon's bounded broker slots.
+
+`clud daemon flights` reads `GET /debug/flights` from the running daemon.
+The endpoint requires the daemon API bearer token and returns a JSON array
+with each flight's key hash, endpoint, age in milliseconds, typed stage and
+current joiner count. The endpoint label includes numeric pagination
+parameters. Collection stages identify the upstream page and indicate when
+it is being verified.
+
 ### Write invalidation
 
 After any non-read `gh` call in a session, the shim posts `/gh/invalidate`.
@@ -446,6 +464,7 @@ recording ghd.
 | `crates/clud-bin/src/gh_broker/service.rs` | TTL, single-flight, revalidation, the floor's deferrals, invalidation, ledger, `/gh/read` and `/gh/invalidate` bodies |
 | `crates/clud-bin/src/gh_broker/service/watch.rs` | subscriptions: the `/gh/watch` body |
 | `crates/clud-bin/src/gh_broker/budget.rs` | rate-limit windows per identity, the reserve |
+| `crates/clud-bin/src/gh_broker/service/flights.rs` | active flights, typed stages and watchdog deadlines |
 | `crates/clud-bin/src/gh_broker/service/merged.rs` | merged reads: the conditional pass over every page, the re-check, fallback |
 | `crates/clud-bin/src/gh_broker/collection.rs` | collection plans, page URLs and widths, page parsing, order checks, change counts, rendering |
 | `crates/clud-bin/src/gh_broker/scope.rs` | invalidation tags of reads and writes |

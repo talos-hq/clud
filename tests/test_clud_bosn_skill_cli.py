@@ -38,10 +38,12 @@ def test_documented_command_families_exist_in_installed_bosn():
         [bosn, "--help"], capture_output=True, text=True, check=False, timeout=10
     )
     usage = result.stdout + result.stderr
-    for command in (
-        "bosn run --task",
-        "bosn run --stack",
-        "bosn daemon status --state-dir",
-        "bosn gc owned --state-dir",
+    for command_variants in (
+        ("bosn run --task",),
+        ("bosn run --stack",),
+        ("bosn daemon status --state-dir", "bosn daemon status [--state-dir"),
+        ("bosn gc owned --state-dir",),
     ):
-        assert command in usage
+        assert any(variant in usage for variant in command_variants), (
+            f"expected one of {command_variants!r} in bosn --help"
+        )

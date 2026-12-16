@@ -482,10 +482,15 @@ The bearer is an ephemeral server capability, never an OpenRouter/provider key.
 The real OpenRouter credential remains on clud.bot.
 
 Claude and Codex configuration paths point into a session-owned temporary
-configuration directory; no credential is written there. It holds only a seeded
-Claude `.claude.json` marking onboarding complete, and clud's launch-scope picker
-stays out of the way. Claude's per-folder trust check still appears: it is a safety
-decision, not a credential. A missing Claude Code still prompts to install it. A nested `clud -p`
+configuration directory; no credential is written there. It holds a seeded
+Claude `.claude.json` marking onboarding complete plus a session-scoped
+`plugin/` directory (`--plugin-dir`) carrying core bundled skills
+(`clud-hermes-install`, `clud-computer-use`, `clud-secret`) so they remain
+available even with `--setting-sources ""`, and appends the remote session
+safety directive forbidding deletion or overwrite of existing user settings
+without an explicit user request. clud's launch-scope picker stays out of the
+way. Claude's per-folder trust check still appears: it is a safety decision, not
+a credential. A missing Claude Code still prompts to install it. A nested `clud -p`
 launch recognizes the private `CLUD_REMOTE_PROXY_ORIGIN`,
 `CLUD_REMOTE_PROXY_TOKEN` and `CLUD_REMOTE_PROXY_MODEL` environment context before
 credential-based provider selection. It uses the direct Claude wire protocol,

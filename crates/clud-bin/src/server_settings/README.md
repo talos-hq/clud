@@ -22,8 +22,12 @@ and the reasoning in
   caller waits on for a bounded time, the backoff after a failure, and the
   `ureq` fetch.
 - `sections.rs` - the `SECTIONS` registry and the section types:
-  `DeepSeekSettings`, with `deepseek()`, `provider_default_model()`, and
-  `provider_subagent_model()`; `ModelContexts` (#1258), with
+  `CodexSettings`, with `codex()`, `provider_default_model()`, and
+  `provider_default_effort()` (server-side Codex "King Champion" default model,
+  effort, and latest family map); `CodexCompatibility`;
+  `DeepSeekSettings` (`deepseek()`) and `OpenRouterSettings` (`openrouter()`, #3252),
+  both wired into `provider_default_model()` and `provider_subagent_model()`;
+  `ModelContexts` (#1258), with
   `model_contexts()` and `effective_context_window()`, the exact context
   window for a wire ID (catalog `claude_max_context_tokens` wins, then the
   served OpenRouter datasheet row); and `PerTurnEffort` (#1528), with
@@ -32,8 +36,12 @@ and the reasoning in
 
 ## Callers
 
-- `main.rs` calls `provider_default_model` for a direct launch when neither the
-  CLI nor saved settings name a model.
+- `main.rs` and `daemon/api_session_http.rs` call `provider_default_model` /
+  `provider_default_effort` (and `codex_runtime::active_choice()`) for direct
+  launches when neither CLI nor saved settings name a model.
+- `daemon/http.rs` (`GET /v1/models`, consumed by MCP `list_models`) and
+  `codex_bridge.rs` read `codex()` / `codex_runtime` so MCP and gateway clients
+  pick up server-side Codex upgrades without a release.
 - `foreground_runtime.rs` calls `provider_subagent_model`,
   `effective_context_window`, and `per_turn_effort_enabled` when it builds the
   child environment for an Anthropic-compatible provider — the latter two

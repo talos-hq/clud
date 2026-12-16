@@ -163,6 +163,22 @@ pub struct CatalogModel {
 
 pub const MODELS: &[CatalogModel] = &[
     CatalogModel {
+        cli_id: "codex-astra",
+        provider: ModelProvider::Codex,
+        wire_id: "gpt-6.3-astra",
+        discovery_id: Some("clud-claude-codex-astra"),
+        display_name: "Codex Astra (OpenAI)",
+        legacy_aliases: &["astra", "codex-6.3", "codex-astra-6.3"],
+        supported_efforts: SOL_6_1_EFFORTS,
+        supported_context_windows: AUTO_CONTEXT,
+        default_effort: Some(EffortLevel::Medium),
+        default_context_window: None,
+        provider_default: true,
+        claude_max_context_tokens: Some(1_050_000),
+        claude_compact_window: None,
+        supports_images: true,
+    },
+    CatalogModel {
         cli_id: "codex-sol",
         provider: ModelProvider::Codex,
         wire_id: "gpt-6-sol",
@@ -173,7 +189,7 @@ pub const MODELS: &[CatalogModel] = &[
         supported_context_windows: AUTO_CONTEXT,
         default_effort: Some(EffortLevel::Low),
         default_context_window: None,
-        provider_default: true,
+        provider_default: false,
         claude_max_context_tokens: Some(1_050_000),
         claude_compact_window: None,
         supports_images: true,
@@ -310,11 +326,30 @@ pub const MODELS: &[CatalogModel] = &[
         supports_images: true,
     },
     CatalogModel {
+        cli_id: "openrouter-deepseek-flash",
+        provider: ModelProvider::OpenRouter,
+        wire_id: "deepseek/deepseek-v4.1-flash-1017",
+        // Default reviewed OpenRouter row (#3252): routes bare `--openrouter`
+        // to DeepSeek rather than expensive Anthropic Opus/Sonnet aliases.
+        // Context window comes from server-settings `model_contexts` (1M).
+        discovery_id: Some("clud-claude-openrouter-deepseek-flash"),
+        display_name: "DeepSeek V4.1 Flash via OpenRouter",
+        legacy_aliases: &[],
+        supported_efforts: ANTHROPIC_EFFORTS,
+        supported_context_windows: AUTO_CONTEXT,
+        default_effort: Some(EffortLevel::Low),
+        default_context_window: None,
+        provider_default: true,
+        claude_max_context_tokens: None,
+        claude_compact_window: None,
+        supports_images: true,
+    },
+    CatalogModel {
         cli_id: "openrouter-claude-sonnet",
         provider: ModelProvider::OpenRouter,
         wire_id: "~anthropic/claude-sonnet-latest",
-        // One reviewed row, advertised only in unified mode so the route can be
-        // selected and failed over (#968). OpenRouter's live gateway discovery
+        // Kept as an explicit opt-in reviewed row for `--model openrouter-claude-sonnet`
+        // and unified-mode failover (#968). OpenRouter's live gateway discovery
         // still owns its changing inventory in a direct `--openrouter` launch;
         // that inventory is deliberately not mirrored here.
         discovery_id: Some("clud-claude-openrouter-sonnet"),
@@ -324,7 +359,7 @@ pub const MODELS: &[CatalogModel] = &[
         supported_context_windows: AUTO_CONTEXT,
         default_effort: Some(EffortLevel::Low),
         default_context_window: None,
-        provider_default: true,
+        provider_default: false,
         claude_max_context_tokens: None,
         claude_compact_window: None,
         supports_images: true,
@@ -529,9 +564,37 @@ pub fn model_by_any_id(value: &str) -> Option<CatalogModel> {
 }
 
 pub fn non_claude_model_by_any_id(value: &str) -> Option<CatalogModel> {
-    catalog_match(value).filter(|entry| {
-        entry.provider != ModelProvider::Claude && entry.provider != ModelProvider::OpenRouter
-    })
+    catalog_match(value)
+        .or_else(|| dynamic_codex_catalog_match(value))
+        .filter(|entry| {
+            entry.provider != ModelProvider::Claude && entry.provider != ModelProvider::OpenRouter
+        })
+}
+
+fn dynamic_codex_catalog_match(value: &str) -> Option<CatalogModel> {
+    let trimmed = value.trim();
+    if !trimmed.starts_with("gpt-") {
+        return None;
+    }
+    if let Some(cli_id) = crate::codex_runtime::active_choice().cli_id_for_wire_id(trimmed) {
+        return model_by_cli_id(cli_id);
+    }
+    let codex_settings = crate::server_settings::codex();
+    for (family, wire_id) in &codex_settings.families {
+        if wire_id.eq_ignore_ascii_case(trimmed) {
+            return match family.as_str() {
+                "astra" => model_by_cli_id("codex-astra"),
+                "sol" => model_by_cli_id("codex-sol"),
+                "terra" => model_by_cli_id("codex-terra"),
+                "luna" => model_by_cli_id("codex-luna"),
+                _ => None,
+            };
+        }
+    }
+    if codex_settings.default_model.eq_ignore_ascii_case(trimmed) {
+        return reviewed_default_model(ModelProvider::Codex);
+    }
+    None
 }
 
 pub fn models_for_provider(provider: ModelProvider) -> impl Iterator<Item = CatalogModel> {
@@ -782,7 +845,14 @@ pub fn resolve(
     let (base_model, legacy_context_raw) = split_context_suffix(without_effort);
     let legacy_context = legacy_context_raw.map(str::to_string);
 
-    let catalog = catalog_match(base_model).or_else(|| catalog_match(without_effort));
+    let catalog = catalog_match(base_model)
+        .or_else(|| catalog_match(without_effort))
+        .or_else(|| {
+            requested_provider
+                .is_none_or(|provider| provider == ModelProvider::Codex)
+                .then(|| dynamic_codex_catalog_match(base_model))
+                .flatten()
+        });
     let inferred_provider = catalog
         .and_then(|entry| provider_inferred_from_catalog(entry, base_model))
         .or_else(|| inferred_provider_from_wire(base_model));
@@ -855,7 +925,8 @@ pub fn resolve(
         || base_model.to_string(),
         |entry| {
             if entry.provider == ModelProvider::Codex
-                && base_model.eq_ignore_ascii_case(entry.wire_id)
+                && (base_model.eq_ignore_ascii_case(entry.wire_id)
+                    || base_model.starts_with("gpt-"))
             {
                 base_model.to_string()
             } else {
@@ -949,10 +1020,38 @@ pub fn resolve_for_launch_with_server_default(
     use_catalog_default: bool,
     server_default: Option<&str>,
 ) -> Result<Option<ResolvedModelSelection>, SelectionError> {
+    resolve_for_launch_with_server_defaults(
+        provider,
+        cli_model,
+        cli_effort,
+        cli_context_window,
+        saved,
+        use_catalog_default,
+        server_default,
+        None,
+    )
+}
+
+/// As [`resolve_for_launch_with_server_default`], also accepting a served
+/// default reasoning effort (`server_settings::provider_default_effort`) that
+/// outranks the catalog default when neither CLI nor saved settings chose an
+/// effort.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_for_launch_with_server_defaults(
+    provider: ModelProvider,
+    cli_model: Option<&str>,
+    cli_effort: Option<&str>,
+    cli_context_window: Option<&str>,
+    saved: Option<ProviderSelectionDefaults<'_>>,
+    use_catalog_default: bool,
+    server_default: Option<&str>,
+    server_default_effort: Option<EffortLevel>,
+) -> Result<Option<ResolvedModelSelection>, SelectionError> {
     let catalog_default = use_catalog_default
         .then(|| reviewed_default_model(provider))
         .flatten();
     let server_default = server_default.filter(|_| use_catalog_default);
+    let server_default_effort = server_default_effort.filter(|_| use_catalog_default);
     let saved = saved.unwrap_or_default();
     let (model, model_source) = if let Some(model) = cli_model {
         (Some(model), Some(SelectionSource::Cli))
@@ -1007,7 +1106,10 @@ pub fn resolve_for_launch_with_server_default(
             .and_then(model_by_cli_id)
             .or(catalog_default.filter(|_| !served));
         if selection.effort.is_none() {
-            if let Some(effort) = selected_catalog.and_then(|entry| entry.default_effort) {
+            if let Some(effort) = server_default_effort.filter(|_| served) {
+                selection.effort = Some(effort);
+                selection.effort_source = Some(SelectionSource::ServerDefault);
+            } else if let Some(effort) = selected_catalog.and_then(|entry| entry.default_effort) {
                 selection.effort = Some(effort);
                 selection.effort_source = Some(SelectionSource::CatalogDefault);
             }
@@ -1131,10 +1233,7 @@ fn codex_wire_identity(value: &str) -> Option<String> {
             crate::codex_runtime::wire_id(row.cli_id, row.wire_id)
         });
     }
-    if value.ends_with("-sol") && value == crate::codex_runtime::active_choice().sol {
-        return Some(value.to_string());
-    }
-    if value.ends_with("-luna") && value == crate::codex_runtime::active_choice().luna {
+    if value.starts_with("gpt-") && crate::codex_runtime::active_choice().knows_wire_id(value) {
         return Some(value.to_string());
     }
     None
@@ -1796,17 +1895,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(selection.provider, ModelProvider::Codex);
-        assert_eq!(selection.model.as_deref(), Some("codex-sol"));
-        assert_eq!(selection.wire_model.as_deref(), Some("gpt-6-sol"));
+        assert_eq!(selection.model.as_deref(), Some("codex-astra"));
+        assert_eq!(selection.wire_model.as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(
             selection.model_source,
             Some(SelectionSource::CatalogDefault)
         );
-        assert_eq!(selection.effort, Some(EffortLevel::Low));
+        assert_eq!(selection.effort, Some(EffortLevel::Medium));
         assert_eq!(
             selection.effort_source,
             Some(SelectionSource::CatalogDefault)
         );
+    }
+
+    #[test]
+    fn server_default_model_and_effort_apply_for_codex_and_yield_to_cli() {
+        let served = resolve_for_launch_with_server_defaults(
+            ModelProvider::Codex,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Some("gpt-6.3-astra"),
+            Some(EffortLevel::Low),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(served.wire_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(served.model_source, Some(SelectionSource::ServerDefault));
+        assert_eq!(served.effort, Some(EffortLevel::Low));
+        assert_eq!(served.effort_source, Some(SelectionSource::ServerDefault));
+
+        let overridden = resolve_for_launch_with_server_defaults(
+            ModelProvider::Codex,
+            None,
+            Some("high"),
+            None,
+            None,
+            true,
+            Some("gpt-6.3-astra"),
+            Some(EffortLevel::Low),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(overridden.wire_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(overridden.effort, Some(EffortLevel::High));
+        assert_eq!(overridden.effort_source, Some(SelectionSource::Cli));
+
+        // Server-known wire IDs not in the static catalog (e.g. gpt-6.2-sol
+        // from built-in server-settings families) resolve to their family row
+        // while preserving the exact wire ID.
+        let served_sol = resolve(Some(ModelProvider::Codex), Some("gpt-6.2-sol"), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(served_sol.model.as_deref(), Some("codex-sol"));
+        assert_eq!(served_sol.wire_model.as_deref(), Some("gpt-6.2-sol"));
     }
 
     #[test]
@@ -1829,7 +1973,7 @@ mod tests {
         let high = resolve_for_launch(ModelProvider::Codex, None, Some("high"), None, None, true)
             .unwrap()
             .unwrap();
-        assert_eq!(high.model.as_deref(), Some("codex-sol"));
+        assert_eq!(high.model.as_deref(), Some("codex-astra"));
         assert_eq!(high.effort, Some(EffortLevel::High));
         assert_eq!(high.model_source, Some(SelectionSource::CatalogDefault));
         assert_eq!(high.effort_source, Some(SelectionSource::Cli));
@@ -2115,10 +2259,13 @@ mod tests {
         let selection = resolve_for_launch(ModelProvider::OpenRouter, None, None, None, None, true)
             .unwrap()
             .unwrap();
-        assert_eq!(selection.model.as_deref(), Some("openrouter-claude-sonnet"));
+        assert_eq!(
+            selection.model.as_deref(),
+            Some("openrouter-deepseek-flash")
+        );
         assert_eq!(
             selection.wire_model.as_deref(),
-            Some("~anthropic/claude-sonnet-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(ModelProvider::OpenRouter.wire_prefixes(), &[] as &[&str]);
         assert_eq!(
@@ -2126,10 +2273,22 @@ mod tests {
             None,
             "an Anthropic-owned wire alias must not imply the OpenRouter gateway"
         );
+        assert_eq!(
+            infer_provider("deepseek/deepseek-v4.1-flash-1017"),
+            None,
+            "an OpenRouter DeepSeek wire slug must not imply the OpenRouter gateway without --openrouter"
+        );
         assert!(matches!(
             resolve(None, Some("~anthropic/claude-sonnet-latest"), None, None),
             Err(SelectionError::UnknownModel(_))
         ));
+        assert_eq!(
+            resolve(None, Some("openrouter-deepseek-flash"), None, None)
+                .unwrap()
+                .unwrap()
+                .provider,
+            ModelProvider::OpenRouter
+        );
         assert_eq!(
             resolve(None, Some("openrouter-claude-sonnet"), None, None)
                 .unwrap()

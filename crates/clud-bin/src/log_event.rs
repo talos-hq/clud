@@ -32,6 +32,18 @@ pub const ENV_DAEMON_HTTP_TOKEN: &str = "CLUD_DAEMON_HTTP_TOKEN";
 /// must not block on a stuck daemon.
 const POST_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Env override for [`POST_TIMEOUT`] in milliseconds (1..=120_000), so a test
+/// on a loaded runner is not held to a hook caller's latency budget.
+const ENV_POST_TIMEOUT_MS: &str = "CLUD_LOG_POST_TIMEOUT_MS";
+
+fn post_timeout() -> Duration {
+    std::env::var(ENV_POST_TIMEOUT_MS)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| (1..=120_000).contains(ms))
+        .map_or(POST_TIMEOUT, Duration::from_millis)
+}
+
 /// Payload posted to `POST /telemetry/log` on the daemon. Mirrors the
 /// `TelemetryEntry` shape on the receiving side, minus the daemon-added
 /// `received_at_ms` field.
@@ -86,7 +98,7 @@ pub fn run(cmd: &str, fail_on_no_server: bool) -> i32 {
     };
 
     let result = ureq::AgentBuilder::new()
-        .timeout(POST_TIMEOUT)
+        .timeout(post_timeout())
         .build()
         .post(&url)
         .set("Content-Type", "application/json")

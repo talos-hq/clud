@@ -1,6 +1,6 @@
 """Startup large-source-file guard — see zackees/clud#132.
 
-The guard runs once at clud launch and prints a `[clud] warning:` block
+The guard runs on verbose clud launches and prints a `[clud] warning:` block
 to stderr listing the top 4 source files in the repo that exceed the
 ~1000 LOC threshold (40 kB). The check has a 1 s hard deadline.
 """
@@ -55,7 +55,10 @@ def test_warns_with_synthetic_large_files() -> None:
             # template happens to multiply out to under-threshold size.
             size = 50 * 1024 + idx * 1024
             (tmp_path / name).write_text("x" * size)
-        result = _run(tmp_path, "--dry-run", "-p", "hello")
+        quiet = _run(tmp_path, "--dry-run", "-p", "hello")
+        assert quiet.returncode == 0, quiet.stderr
+        assert WARNING_HEADER not in quiet.stderr
+        result = _run(tmp_path, "--verbose", "--dry-run", "-p", "hello")
         assert result.returncode == 0, result.stderr
         assert WARNING_HEADER in result.stderr, (
             f"warning header missing from stderr:\n{result.stderr}"
@@ -78,7 +81,7 @@ def test_silent_in_tiny_tempdir() -> None:
         # in some CI images and would add ~50ms of latency anyway).
         (tmp_path / ".git").mkdir()
         (tmp_path / "hello.rs").write_text("fn main() {}\n")
-        result = _run(tmp_path, "--dry-run", "-p", "hi")
+        result = _run(tmp_path, "--verbose", "--dry-run", "-p", "hi")
         assert result.returncode == 0, result.stderr
         assert WARNING_HEADER not in result.stderr, (
             f"unexpected warning in tiny repo:\n{result.stderr}"
@@ -92,7 +95,7 @@ def test_silent_outside_git_repo() -> None:
         # No `.git` marker — `loop_spec::git_root_from` falls back to `tmp`,
         # `run()` short-circuits because the dir has no `.git`.
         (tmp_path / "huge.rs").write_text("x" * (100 * 1024))
-        result = _run(tmp_path, "--dry-run", "-p", "hi")
+        result = _run(tmp_path, "--verbose", "--dry-run", "-p", "hi")
         assert result.returncode == 0, result.stderr
         assert WARNING_HEADER not in result.stderr, (
             f"unexpected warning in non-git dir:\n{result.stderr}"
@@ -102,7 +105,7 @@ def test_silent_outside_git_repo() -> None:
 def test_guard_does_not_blow_startup_budget() -> None:
     """Sanity-check: even in the clud repo, dry-run completes well under 5s."""
     start = time.monotonic()
-    result = _run(ROOT, "--dry-run", "-p", "hello")
+    result = _run(ROOT, "--verbose", "--dry-run", "-p", "hello")
     elapsed = time.monotonic() - start
     assert result.returncode == 0
     # 5s is generous — the guard alone has a 1s hard deadline, and the rest

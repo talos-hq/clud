@@ -85,7 +85,7 @@ pub const CUSTOM_MODEL_OPTION_PREFIX: &str = "ANTHROPIC_CUSTOM_MODEL_OPTION";
 
 /// The gateway's current slot bindings on the Codex bridge. The bridge cannot
 /// serve Anthropic model IDs, so both roles bind to honest Codex rows.
-pub const CODEX_BRIDGE_OPUS_MODEL: &str = "clud-claude-codex-sol";
+pub const CODEX_BRIDGE_OPUS_MODEL: &str = "clud-claude-codex-astra";
 pub const CODEX_BRIDGE_SONNET_MODEL: &str = "clud-claude-codex-terra";
 
 /// The environment the precedence rules consult, kept explicit so resolving a

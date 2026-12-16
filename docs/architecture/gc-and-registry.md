@@ -715,6 +715,24 @@ round trip. Its report distinguishes live from unknown units and names an unavai
 liveness source; that unavailable source makes the command fail, so scheduled jobs
 cannot report success for an unperformed collection.
 
+**Hard links and the live-unit ceiling (#3200).** The idle measurement ignores the mtime of a
+regular file with more than one hard link (`platform::session_tmp_live::hard_link_count`: `nlink`
+on Unix, `GetFileInformationByHandle` on Windows, asked only when the file would raise the newest
+mtime): soldr links toolchain-store objects into its roots, so one in-place rewrite of a shared
+inode used to make every unit holding a soldr root look freshly written. Directory mtimes and
+single-link files still prove use. While the tree is still over the cap after the eviction pass,
+each kept unit above `tmp.live_unit_max_bytes` (seeded 50 GiB, `0` disables) is trimmed, biggest
+first, by `gc::session_tmp_ceiling`: directories up to four levels below it that carry a
+build-cache marker (`CACHEDIR.TAG`, `.rustc_info.json`, or soldr's `state.sqlite3` plus
+`daemon-bringup.jsonl`) are evicted oldest-first until the unit fits, but only when quiet for 24 h
+(re-measured before removal) and not containing any process cwd, scratch-env path or environment
+path value (`LiveSignals::references`, which ignores ancestor references because the unit is
+already known live). Plain files and plain-data directories are never candidates, and an
+unavailable census trims nothing. A unit still over the ceiling is named in a warning (daemon log
+and `clud gc prune tmp`), and the report lists the five biggest units with the pass's verdict for
+each; `clud gc prune tmp --dry-run` always prints them
+([DD-249](../DESIGN_DECISIONS.md#dd-249-a-live-session-temp-unit-has-a-ceiling-enforced-by-evicting-cold-build-state-beneath-it)).
+
 Loose files beneath a live cwd or scratch directory strictly inside the managed
 temp root are also live. The root itself, `$HOME`, and `/` do not pin the entire
 tree. After those liveness checks, an idle loose file beneath a sealed Unix

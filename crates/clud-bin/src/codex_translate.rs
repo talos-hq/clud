@@ -234,6 +234,13 @@ pub enum SystemPlacement {
 /// selections still win. A request naming a model through
 /// [`resolve_selection`] still wins.
 pub fn default_model_spec() -> ModelSpec {
+    let choice = crate::codex_runtime::active_choice();
+    if !choice.default_model.is_empty() {
+        return ModelSpec {
+            model: choice.default_model.clone(),
+            effort: None,
+        };
+    }
     let model = provider_catalog::reviewed_default_model(ModelProvider::Codex)
         .expect("the Codex catalog must contain exactly one reviewed provider default");
     ModelSpec {
@@ -794,22 +801,33 @@ fn effort_for(request: &MessagesRequest, spec: &ModelSpec) -> Result<Effort, Tra
         .and_then(|config| config.effort.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let effort = if let Some(effort) = spec.effort {
-        effort
+    let (effort, inferred_from_thinking) = if let Some(effort) = spec.effort {
+        (effort, false)
     } else if let Some(value) = stated {
-        Effort::parse(value).ok_or_else(|| {
-            invalid(
-                SelectionError::UnknownEffort {
-                    given: value.to_string(),
-                }
-                .to_string(),
-            )
-        })?
+        (
+            Effort::parse(value).ok_or_else(|| {
+                invalid(
+                    SelectionError::UnknownEffort {
+                        given: value.to_string(),
+                    }
+                    .to_string(),
+                )
+            })?,
+            false,
+        )
+    } else if let Some(inferred) = effort_from_thinking(request.thinking.as_ref()) {
+        (inferred, true)
     } else {
-        effort_from_thinking(request.thinking.as_ref()).unwrap_or_else(|| spec.effective_effort())
+        (spec.effective_effort(), false)
     };
     if let Some(model) = crate::codex_model::model_by_id(&spec.model) {
         if !model.supported_efforts.contains(&effort) {
+            if inferred_from_thinking
+                && effort == Effort::None
+                && model.supported_efforts.contains(&Effort::Low)
+            {
+                return Ok(Effort::Low);
+            }
             return Err(invalid(format!(
                 "unsupported effort '{}' for model '{}'",
                 effort.as_str(),
@@ -1414,8 +1432,8 @@ mod tests {
         assert!(out.stream);
         assert!(!out.store);
         assert_eq!(out.include, vec!["reasoning.encrypted_content"]);
-        // Effort is always set, defaulting to low for the reviewed Sol row.
-        assert_eq!(out.reasoning, Some(Reasoning { effort: "low" }));
+        // Effort is always set, defaulting to medium for the reviewed Astra row.
+        assert_eq!(out.reasoning, Some(Reasoning { effort: "medium" }));
         assert_eq!(out.parallel_tool_calls, Some(true));
     }
 
@@ -1835,6 +1853,7 @@ mod tests {
     fn the_budget_ladder_never_emits_minimal_and_can_reach_max() {
         let effort = |thinking: serde_json::Value| {
             ok(json!({
+                "model": "sol",
                 "messages": [{"role": "user", "content": "x"}],
                 "thinking": thinking
             }))
@@ -1858,6 +1877,23 @@ mod tests {
         for budget in [-1, 0, 512, 1024, 8192, 24576, 32768, 200_000, i64::MAX] {
             assert_ne!(enabled(budget), "minimal", "budget {budget}");
         }
+    }
+
+    #[test]
+    fn inferred_disabled_thinking_clamps_to_low_for_astra_while_explicit_none_fails() {
+        let disabled = ok(json!({
+            "model": "gpt-6.3-astra",
+            "messages": [{"role": "user", "content": "x"}],
+            "thinking": {"type": "disabled"}
+        }));
+        assert_eq!(disabled.model, "gpt-6.3-astra");
+        assert_eq!(disabled.reasoning, Some(Reasoning { effort: "low" }));
+
+        let explicit = translate(json!({
+            "model": "gpt-6.3-astra@none",
+            "messages": [{"role": "user", "content": "x"}]
+        }));
+        assert!(explicit.is_err());
     }
 
     /// A stated budget is a choice; a missing one is not. The harness sends
@@ -1995,7 +2031,7 @@ mod tests {
             assert_eq!(resolved(Some(claude)), default, "{claude}");
         }
         assert_eq!(resolved(None), default);
-        assert_eq!(default_model_spec().model, "gpt-6-sol");
+        assert_eq!(default_model_spec().model, "gpt-6.3-astra");
     }
 
     /// Issue #820: every model the picker can name has to reach the wire as
@@ -2090,7 +2126,7 @@ mod tests {
                 "store": false,
                 "include": ["reasoning.encrypted_content"],
                 "parallel_tool_calls": true,
-                "reasoning": {"effort": "low"},
+                "reasoning": {"effort": "medium"},
                 "input": [{
                     "type": "message",
                     "role": "user",
@@ -2225,7 +2261,7 @@ mod tests {
         assert_eq!(body["instructions"], "shared instructions");
         assert_eq!(body["tools"][0]["name"], "lookup");
         assert_eq!(body["parallel_tool_calls"], true);
-        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning"]["effort"], "medium");
         assert_eq!(body["service_tier"], "priority");
         assert_eq!(body["prompt_cache_key"], "session-1");
         assert_eq!(body["text"], json!({}));

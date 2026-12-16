@@ -180,14 +180,16 @@ See [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) for full rationale.
 - **Unknown flag passthrough** — unrelated backend flags are forwarded unchanged; top-level flag-shaped near misses are rejected with a clap suggestion, and `--` is the explicit forwarding escape hatch. Exact `-deepseek` and Unicode-dash spellings of public clud options are corrected before parsing.
 - **Test-first** — every feature has both Rust `#[test]` and Python subprocess tests.
 - **OpenRouter model selection** — OpenRouter is a gateway while Claude Code
-  remains the frontend. `clud --openrouter` uses the reviewed Sonnet alias,
+  remains the frontend. `clud --openrouter` defaults to DeepSeek
+  (`deepseek/deepseek-v4.1-flash-1017`, configurable via `server-settings.json`,
+  [DD-249](docs/DESIGN_DECISIONS.md#dd-249-clud---openrouter-defaults-to-deepseek-across-all-slots-and-skips-anthropic-first-run-onboarding)),
   `--model <wire-id>` pins startup, and Claude Code's `/model` shows the live
   gateway-discovered rows **alongside** its own built-in ones — discovery adds
   rows and cannot subtract them, so the picker is not constrainable from clud
   ([DD-054](docs/DESIGN_DECISIONS.md#dd-054-the-model-picker-belongs-to-the-harness-and-discovery-only-adds-rows)).
   Do not add a second clud-side picker or fold changing OpenRouter
-  inventory into the static catalog. Preserve independent role-model mappings
-  and treat non-Claude models as best-effort; see
+  inventory into the static catalog. Preserve explicit `--model` overrides and
+  treat non-Claude models as best-effort; see
   [`provider-selection.md`](docs/architecture/provider-selection.md#openrouter-model-selection-contract).
 
 ## Code Quality Standards
@@ -471,6 +473,19 @@ Things that bite:
   build/test job pair in `ci.yml`. They cannot be one matrix (GitHub `needs:`
   on a matrix is all-or-nothing, which would serialize every lane behind the
   slowest); `tests/test_ci_matrix.py` fails if the two drift apart.
+- **Pre-compress artifacts before `actions/upload-artifact` on self-hosted
+  runners.** `compression-level: 0` on `actions/upload-artifact` only makes
+  sense for raw files on GitHub-hosted Azure runners (multi-Gbps Azure-to-Azure
+  uplink, avoiding single-threaded Node.js zlib); self-hosted Dell runners
+  share a ~30–35 Mbps site WAN uplink, so uploading uncompressed binaries with
+  `compression-level: 0` creates a severe WAN bottleneck. Always pre-compress
+  build/test bundles with `zstd` (level 9, `zstd -9 -T0`) — and prefer soldr's
+  in-process multithreaded `tar`/`zstd` archiver whenever `soldr` is installed
+  (`soldr archive --stage-dir <DIR> --output <FILE.tar.zst>`, extracted with
+  `soldr archive --input <FILE.tar.zst> --extract-dir <DIR>`) — then pass
+  `compression-level: 0` to `actions/upload-artifact` so Node.js does not
+  re-compress an already-compressed `.zst` archive. See
+  [`ci.md`](docs/architecture/ci.md#artifact-upload-compression-on-self-hosted-runners).
 
 ## Design principles (fleet directives, zackees/ci.yml#163)
 
