@@ -9236,6 +9236,16 @@ this user that reaches the broker runs elevated, which removes the
 separation UAC gives for that time. The same picker text, cap and policy file
 (`%ProgramData%\clud\policy.toml`, Administrators/SYSTEM-owned) apply.
 
+**Amendment (#3296, dialog redesign & "This session" duration).** `lokr 0.1.5`
+(on `kernal-api 0.1.49`, forge-ci/lokr#15) replaces the `"1 hour"` slot with
+`"This session"` (`id: "session"`, capped at `SESSION_CAP` = 4 hours and ending
+immediately on session exit), unifies the primary action label to `OK`, and
+retitles elevation/consent windows to `Authentication Required`. Existing
+root-owned `policy.toml` files carrying `sudo.max_remember = "1h"` continue to
+parse as `Choice::Session` while preserving a strict 1-hour ceiling via
+`Policy::max_duration` so an upgrade never silently widens a 1-hour policy cap
+to 4 hours (#3298).
+
 ## DD-245: the cua driver is resolved before the harness starts, and a server that cannot start is not registered
 
 **Superseded in part by [DD-247](#dd-247-the-cua-driver-downloads-on-the-first-tool-call-behind-a-snapshot-mcp-front):** no launch downloads the driver any more; only the rule that a server that can never start is not registered remains.
