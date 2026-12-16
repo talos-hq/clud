@@ -212,6 +212,6 @@ def test_hosted_crate_checks_discover_all_libraries_and_share_cached_test_artifa
     env = checks["Test dylint crates"]["env"]
     assert env["RUSTUP_TOOLCHAIN"] == attest.DYLINT_TOOLCHAIN
     assert env["CARGO_TARGET_DIR"] == "${{ github.workspace }}/target/dylint-tests"
-    assert 'test -f "$DYLINT_DRIVER_PATH/nightly-2026-11-13/dylint-driver"' in checks[
+    assert 'test -f "$DYLINT_DRIVER_PATH/nightly-2026-08-15/dylint-driver"' in checks[
         "Test dylint crates"
     ]["run"]

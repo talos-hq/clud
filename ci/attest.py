@@ -50,7 +50,7 @@ LOG_DIR = ROOT / "target" / "attest"
 CROSS_TARGET_ROOT = ROOT / "target" / "attest-cross"
 LINUX = "x86_64-unknown-linux-gnu"
 # Must equal `SOLDR_DYLINT_TOOLCHAIN` in .github/workflows/_dylint.yml.
-DYLINT_TOOLCHAIN = "nightly-2026-11-13"
+DYLINT_TOOLCHAIN = "nightly-2026-08-15"
 DYLINT_CROSS_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-apple-darwin")
 # Never inherited by a lane: hosted jobs do not set them, and they change what
 # a nested tool sees. SOLDR_PORCELAIN replaces the stdout of the `cargo

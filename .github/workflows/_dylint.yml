@@ -40,7 +40,7 @@ env:
   SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
   # Each lint crate pins this nightly in rust-toolchain.toml; naming it here
   # too keeps CI's stable selector from overriding the pin.
-  SOLDR_DYLINT_TOOLCHAIN: nightly-2026-11-13
+  SOLDR_DYLINT_TOOLCHAIN: nightly-2026-08-15
   # soldr#4186: see _build-target.yml; widen the stall window until the
   # CPU-aware no-progress detector ships.
   SOLDR_COMPILE_STALL_DUMP_SECS: "1800"
@@ -178,10 +178,10 @@ jobs:
           # (its store may be partial; an exact-hit key is never re-saved).
           job-status: ${{ job.status }}
           toolchain: 1.95.0
-          dylint-toolchain: nightly-2026-11-13
+          dylint-toolchain: nightly-2026-08-15
           dylint: true
-          cargo-dylint-version: 6.6.0
-          dylint-link-version: 6.6.0
+          cargo-dylint-version: 6.2.0
+          dylint-link-version: 6.2.0
           # zccache keeps each target's nightly check-mode dependency units
           # (saved from main only). Warm passes check just workspace crates.
           # One key per leg: the legs check different targets, and a shared
@@ -214,14 +214,14 @@ jobs:
         if: steps.skip.outputs.reduced != 'true'
         run: |
           [ "$DYLINT_PASS" = "crates" ] || { echo "not the crates leg"; exit 0; }
-          soldr rustup component add --toolchain nightly-2026-11-13 rustfmt
+          soldr rustup component add --toolchain nightly-2026-08-15 rustfmt
           for manifest in dylints/*/Cargo.toml; do
             (cd "$(dirname "$manifest")" && soldr cargo fmt --all -- --check)
           done
       - name: Test dylint crates
         if: steps.skip.outputs.reduced != 'true'
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-11-13
+          RUSTUP_TOOLCHAIN: nightly-2026-08-15
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/dylint-tests
         run: |
           [ "$DYLINT_PASS" = "crates" ] || { echo "not the crates leg"; exit 0; }
@@ -233,12 +233,12 @@ jobs:
           # both names, and the toolchain still needs the short alias.
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
           : "${DYLINT_DRIVER_PATH:?}"
-          host="$(RUSTUP_TOOLCHAIN=nightly-2026-11-13 soldr rustc -vV | sed -n 's/^host: //p')"
-          qualified="nightly-2026-11-13-${host}"
+          host="$(RUSTUP_TOOLCHAIN=nightly-2026-08-15 soldr rustc -vV | sed -n 's/^host: //p')"
+          qualified="nightly-2026-08-15-${host}"
           test -f "$DYLINT_DRIVER_PATH/$qualified/dylint-driver"
           test -d "${RUSTUP_HOME:?}/toolchains/$qualified"
-          test -f "$DYLINT_DRIVER_PATH/nightly-2026-11-13/dylint-driver"
-          ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-11-13"
+          test -f "$DYLINT_DRIVER_PATH/nightly-2026-08-15/dylint-driver"
+          ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-08-15"
           # Discover every library, including ban_dirs_home_dir. Run from
           # each crate so its linker config applies (RUST-016), sharing
           # compatible test artifacts with the cache enabled. Nested UI
