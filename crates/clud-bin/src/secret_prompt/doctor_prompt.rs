@@ -2,6 +2,8 @@
 //! involved, of which lokr would run, which display backends exist and whether
 //! a prompt window really opens.
 use super::lokr::{self, Source};
+use super::session::{Open, Reply, Window};
+use super::sudo_grant::{self, Choice, Facts};
 use super::{Failure, Options};
 use clap::Parser;
 use std::path::Path;
@@ -135,6 +137,87 @@ fn host_backends() -> Backends {
     )
 }
 
+fn demo_open(kind: &'static str, timeout: Duration) -> Open {
+    let facts = Facts {
+        session: true,
+        ..Facts::default()
+    };
+    let is_consent = kind == "consent";
+    let (reason, footer) = if is_consent {
+        (
+            "Testing the clud administrator consent dialog (clud doctor --prompt)",
+            "Test mode: press Enter or click OK to accept, or press Escape to cancel.",
+        )
+    } else {
+        (
+            "Testing the clud sudo password dialog (clud doctor --prompt)",
+            "Test mode: type anything and press Enter (or type \"wrong\" to test retry), or press Escape to cancel.",
+        )
+    };
+    Open {
+        kind,
+        title: Some("Authentication Required".into()),
+        command: Some("id --user (demo only — nothing is executed)".into()),
+        host: Some(super::sudo::host_name()),
+        reason: Some(reason.into()),
+        account: (!is_consent).then(|| "demo".into()),
+        requester: Some("clud doctor --prompt".into()),
+        max_attempts: (!is_consent).then_some(3),
+        durations: facts.picker(sudo_grant::until_label),
+        deadline_secs: Some(super::session::deadline_secs(timeout)),
+        footer: Some(footer.into()),
+    }
+}
+
+/// Open the real `--session` elevation dialog against a built-in demo verifier
+/// (no sudo is touched; submitting anything succeeds, or type `"wrong"` to test
+/// inline retry). Falls back to the legacy single-shot prompt when lokr does
+/// not support `--session`.
+fn open_test_dialog(timeout: Duration) -> Result<(), Failure> {
+    let kind = if crate::platform::host::WINDOWS {
+        "consent"
+    } else {
+        "elevation"
+    };
+    let open = demo_open(kind, timeout);
+    let mut window = match Window::open(open, None) {
+        Ok(window) => window,
+        Err(Failure::Unavailable) => {
+            let dir =
+                kernal_api::platform::fs::TemporaryDirectory::new().map_err(|_| Failure::Sink)?;
+            let options = test_options(&dir.path().join("credential"));
+            return lokr::request_within(&options, timeout);
+        }
+        Err(error) => return Err(error),
+    };
+    for attempt in 1..=3 {
+        let answer = window.answer()?;
+        let chosen = Choice::from_id(answer.duration_id.as_deref());
+        if kind == "elevation" && answer.secret.as_str() == "wrong" {
+            let attempts_left = 3 - attempt;
+            let reply = Reply::Rejected {
+                attempt: if attempts_left == 0 {
+                    attempt
+                } else {
+                    attempt + 1
+                },
+                attempts_left,
+                message: None,
+            };
+            if attempts_left == 0 {
+                window.conclude(&reply);
+                return Ok(());
+            }
+            window.send(&reply)?;
+            continue;
+        }
+        window.conclude(&Reply::Accepted);
+        println!("selected duration: {}", chosen.label());
+        return Ok(());
+    }
+    Ok(())
+}
+
 /// `clud doctor --prompt [--no-open]`: exit 0 when a prompt can open.
 pub fn run(open_window: bool) -> i32 {
     let located = lokr::locate();
@@ -179,16 +262,17 @@ pub fn run(open_window: bool) -> i32 {
         println!("window: not tested (--no-open)");
         return 0;
     }
-    println!(
-        "opening a test prompt (type anything and submit, or cancel); nothing is stored or run..."
-    );
-    let Ok(dir) = kernal_api::platform::fs::TemporaryDirectory::new() else {
-        eprintln!("clud doctor --prompt: FAIL: cannot create a temporary directory");
-        return 1;
-    };
-    let options = test_options(&dir.path().join("credential"));
+    if crate::platform::host::WINDOWS {
+        println!(
+            "opening a test consent prompt (press Enter or click OK, or Escape to cancel); nothing is stored or run..."
+        );
+    } else {
+        println!(
+            "opening a test prompt (type anything and press Enter, or Escape to cancel); nothing is stored or run..."
+        );
+    }
     let timeout = TEST_WINDOW_TIMEOUT.min(lokr::prompt_timeout());
-    let (passed, reason) = verdict(lokr::request_within(&options, timeout), &backends);
+    let (passed, reason) = verdict(open_test_dialog(timeout), &backends);
     if passed {
         println!("window: ok ({reason})");
         0
@@ -251,6 +335,28 @@ mod tests {
     fn test_prompt_options_are_valid() {
         let options = test_options(Path::new("/tmp/x"));
         assert!(options.to_file.is_some());
+    }
+
+    #[test]
+    fn demo_open_matches_redesign_contract_for_elevation_and_consent() {
+        let elevation = demo_open("elevation", Duration::from_secs(30));
+        assert_eq!(elevation.title.as_deref(), Some("Authentication Required"));
+        assert_eq!(elevation.account.as_deref(), Some("demo"));
+        let ids: Vec<_> = elevation
+            .durations
+            .as_deref()
+            .expect("demo includes duration picker")
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(ids, ["once", "session", "8h", "24h"]);
+
+        let consent = demo_open("consent", Duration::from_secs(30));
+        assert_eq!(consent.title.as_deref(), Some("Authentication Required"));
+        assert_eq!(consent.account, None);
+        assert_eq!(consent.max_attempts, None);
+        assert!(consent.reason.as_deref().unwrap().contains("consent"));
+        assert!(!consent.footer.as_deref().unwrap().contains("wrong"));
     }
 
     #[test]

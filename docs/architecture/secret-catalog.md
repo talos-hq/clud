@@ -128,7 +128,7 @@ So `clud sudo` is the parent of every sudo it runs.
 5. clud runs `sudo -k` to drop the ticket.
 
 **Durations** (#3121 section 6, [DD-244](../DESIGN_DECISIONS.md#dd-244-clud-sudo-remembers-authorization-per-session-through-a-leader-process-never-the-password)).
-The window offers **Just this once | 1 hour | 8 hours | 24 hours**, default
+The window offers **Just this once | This session | 8 hours | 24 hours**, default
 once; the last choice is never remembered. Inside a clud session the steps
 above run in a per-session leader process (`secret_prompt/sudo_cache.rs`,
 `platform/<os>/sudo_cache.rs`) that receives the caller's stdio by
@@ -136,7 +136,7 @@ descriptor passing and stays the parent of every `sudo`.
 
 - *Just this once*: the command runs, then `sudo -k`, and the leader exits.
   No ticket outlives the call.
-- *1, 8 or 24 hours*: after sudo accepts the password, `sudo -n -v` checks
+- *This session, 8 hours or 24 hours*: after sudo accepts the password, `sudo -n -v` checks
   that sudo keeps a ticket at all. If it does not (`timestamp_timeout=0`) the
   window shows Downgraded and the command still runs once. Otherwise the
   leader keeps the ticket alive (`sudo -n -v` every 60 s) until an absolute
@@ -151,10 +151,12 @@ descriptor passing and stays the parent of every `sudo`.
   helper line says `all of your processes on this computer` instead of `this
   clud session`.
 - Caps: 24 hours for local requests, 4 hours through `clud remote` (8 and
-  24 hours disabled). The root-owned policy file
-  (`/etc/clud/policy.toml`, macOS `/Library/Application Support/clud/policy.toml`)
-  may set `[sudo] max_remember = "once" | "1h" | "8h" | "24h"` (longer options
-  show `Limited by this computer's policy.`) and `remember = "sudo-policy"`
+  24 hours disabled) and as the safety ceiling for `This session` (`SESSION_CAP`,
+  which also ends immediately when the clud session exits). The root-owned policy
+  file (`/etc/clud/policy.toml`, macOS `/Library/Application Support/clud/policy.toml`)
+  may set `[sudo] max_remember = "once" | "session" | "8h" | "24h"` (legacy `"1h"`
+  remains accepted and maps to `session` while preserving its 1-hour ceiling; longer
+  options show `Limited by this computer's policy.`) and `remember = "sudo-policy"`
   (never refresh: sudo's own `timestamp_timeout` ends the grant). A file not
   owned by root, or writable by group or others, is ignored with a warning;
   one that does not parse limits everything to once.
@@ -206,7 +208,7 @@ asks for consent, not a password, and elevates through UAC:
   the agent's reason and the duration picker, with no password field;
   Enter continues and Escape cancels (exit 3). An older lokr cannot draw it
   and the call exits 5 naming lokr.
-- On Continue, clud starts itself elevated with `ShellExecuteExW("runas")` as
+- On OK, clud starts itself elevated with `ShellExecuteExW("runas")` as
   a broker (`clud sudo --internal-broker <spec>`); Windows shows UAC. No at
   UAC exits 3, a policy refusal exits 1, and nothing runs in either case.
 - The broker listens on `\\.\pipe\clud-sudo-<user>-<session>`. Its DACL
@@ -218,7 +220,7 @@ asks for consent, not a password, and elevates through UAC:
   command runs in the caller's directory and environment with the elevated
   token; stdout, stderr and the exit code are relayed back. stdin is not
   forwarded. Each command goes to the Application event log (source `clud`).
-- `Just this once` serves one command and exits. `1 hour | 8 hours | 24
+- `Just this once` serves one command and exits. `This session | 8 hours | 24
   hours` keep the broker until an absolute deadline (wall clock, so sleep
   counts), `clud sudo --forget [--all]`, or the clud session's exit. The
   record `%LOCALAPPDATA%\clud\sudo\<session>.json` is for `--status` and

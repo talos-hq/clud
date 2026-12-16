@@ -11,7 +11,7 @@
 //! and environment; the leader runs `sudo` with them and answers the exit
 //! code. The password is never stored: only sudo's own ticket outlives a call.
 //!
-//! A grant exists only when the picker said so (1, 8 or 24 hours). It ends
+//! A grant exists only when the picker said so (This session, 8 hours or 24 hours). It ends
 //! at an absolute deadline on a clock that counts suspend, on `clud sudo
 //! --forget [--all]`, when the clud session that asked exits, or when sudo
 //! refuses a refresh; every end runs `sudo -k`. "Just this once" leaves no
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
         let status = Reply::Status(Some(GrantInfo {
             grant_id: "ab".into(),
-            choice: "1 hour".into(),
+            choice: "This session".into(),
             scope: "this clud session".into(),
             started_unix: 1,
             deadline_unix: 3601,

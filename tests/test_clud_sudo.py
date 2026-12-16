@@ -449,7 +449,7 @@ def _opened_durations(prompt) -> dict[str, dict]:
 def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None:
     """#3108, #3121 6.1: a chosen duration keeps the leader's ticket, so the
     next `clud sudo` in the session runs without a prompt until --forget."""
-    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="1h")
+    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="session")
     try:
         first, _calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
@@ -458,9 +458,9 @@ def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None
         assert "AGENT-STDIN" in first.stdout
         assert len(prompts) == 1
         durations = _opened_durations(prompts[0])
-        assert list(durations) == ["once", "1h", "8h", "24h"]
+        assert list(durations) == ["once", "session", "8h", "24h"]
         assert all(option["enabled"] for option in durations.values())
-        assert "this clud session" in durations["1h"]["detail"]
+        assert "this clud session" in durations["session"]["detail"]
         assert prompts[0]["replies"][-1] == {"type": "accepted"}
         second, _calls, prompts = _sudo(tmp_path, "password", [], extra_env=cache_env)
         assert second.returncode == 0, second.stderr
@@ -468,7 +468,9 @@ def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None
         assert len(prompts) == 1, "the follow-up command must not prompt again"
         status, _calls, _prompts = _sudo(tmp_path, "password", [], "--status", extra_env=cache_env)
         assert status.returncode == 0, status.stderr
-        assert "administrator access is active for this clud session (1 hour)" in status.stdout
+        assert (
+            "administrator access is active for this clud session (This session)" in status.stdout
+        )
         assert "left" in status.stdout
     finally:
         forgot, _calls, _prompts = _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
@@ -516,7 +518,7 @@ def test_a_policy_without_tickets_downgrades_then_disables_durations(tmp_path: P
         assert len(prompts) == 2, "nothing could be remembered"
         durations = _opened_durations(prompts[1])
         assert durations["once"]["enabled"]
-        for key in ("1h", "8h", "24h"):
+        for key in ("session", "8h", "24h"):
             assert not durations[key]["enabled"]
             assert "asks for the password every time" in durations[key]["why_disabled"]
     finally:
@@ -527,14 +529,14 @@ def test_a_policy_without_tickets_downgrades_then_disables_durations(tmp_path: P
 def test_a_global_ticket_is_described_as_user_wide(tmp_path: Path) -> None:
     """#3121 8.3 item 10: with timestamp_type=global the helper line says the
     grant covers all of the user's processes."""
-    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="1h")
+    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="session")
     try:
         first, _calls, _prompts = _sudo(tmp_path, "global", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
         _sudo(tmp_path, "global", [], "--forget", extra_env=cache_env)
         second, _calls, prompts = _sudo(tmp_path, "global", ["CANCEL"], extra_env=cache_env)
         assert second.returncode == 3, second.stderr
-        detail = _opened_durations(prompts[-1])["1h"]["detail"]
+        detail = _opened_durations(prompts[-1])["session"]["detail"]
         assert "all of your processes on this computer" in detail
     finally:
         _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
@@ -550,7 +552,7 @@ def test_a_grant_ends_when_its_clud_session_exits(tmp_path: Path) -> None:
 
     session = process.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     cache_env, runtime = _session_env(
-        tmp_path, FAKE_LOKR_DURATION="1h", RUNNING_PROCESS_ORIGINATOR=f"CLUD:{session.pid}"
+        tmp_path, FAKE_LOKR_DURATION="session", RUNNING_PROCESS_ORIGINATOR=f"CLUD:{session.pid}"
     )
     try:
         first, _calls, _prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)

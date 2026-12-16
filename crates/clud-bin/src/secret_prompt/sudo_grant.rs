@@ -1,7 +1,7 @@
 //! How long a `clud sudo` approval lasts (talos-hq/clud#3121 sections 6.1,
 //! 6.3 and 6.4; F12).
 //!
-//! The person typing the password chooses: **Just this once | 1 hour |
+//! The person typing the password chooses: **Just this once | This session |
 //! 8 hours | 24 hours**, default once. A longer choice becomes an absolute
 //! deadline on the session leader (`sudo_cache.rs`), which keeps sudo's own
 //! ticket alive until then and runs `sudo -k` at the end. Nothing here
@@ -22,6 +22,8 @@ use crate::platform::sudo_cache as host;
 pub(crate) const LOCAL_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// Requests through `clud remote` keep remote connect's cap (DD-216).
 pub(crate) const REMOTE_CAP: Duration = crate::remote_connect::leader::CAP;
+/// Safety ceiling for the "This session" grant (also ends immediately on session exit).
+pub(crate) const SESSION_CAP: Duration = REMOTE_CAP;
 /// `CLUD_SUDO_REMEMBER_SECS`: `0` hides the picker (never remember); a
 /// positive value caps every grant at that many seconds.
 pub(crate) const REMEMBER_ENV: &str = "CLUD_SUDO_REMEMBER_SECS";
@@ -40,18 +42,18 @@ pub(crate) const DOWNGRADED: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum Choice {
     Once,
-    Hour,
+    Session,
     EightHours,
     Day,
 }
 
 impl Choice {
-    pub(crate) const ALL: [Self; 4] = [Self::Once, Self::Hour, Self::EightHours, Self::Day];
+    pub(crate) const ALL: [Self; 4] = [Self::Once, Self::Session, Self::EightHours, Self::Day];
 
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Once => "once",
-            Self::Hour => "1h",
+            Self::Session => "session",
             Self::EightHours => "8h",
             Self::Day => "24h",
         }
@@ -60,7 +62,7 @@ impl Choice {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Once => "Just this once",
-            Self::Hour => "1 hour",
+            Self::Session => "This session",
             Self::EightHours => "8 hours",
             Self::Day => "24 hours",
         }
@@ -68,21 +70,25 @@ impl Choice {
 
     /// How long the grant lasts; zero for once.
     pub(crate) fn length(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::Once => 0,
-            Self::Hour => 60 * 60,
-            Self::EightHours => 8 * 60 * 60,
-            Self::Day => 24 * 60 * 60,
-        })
+        match self {
+            Self::Once => Duration::ZERO,
+            Self::Session => SESSION_CAP,
+            Self::EightHours => Duration::from_secs(8 * 60 * 60),
+            Self::Day => Duration::from_secs(24 * 60 * 60),
+        }
     }
 
     /// The choice lokr reported. Anything unknown, or none, is once: a
-    /// grant only ever comes from an explicit choice.
+    /// grant only ever comes from an explicit choice. Accepts legacy `"1h"`
+    /// as an alias for `Session`.
     pub(crate) fn from_id(id: Option<&str>) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|choice| Some(choice.id()) == id)
-            .unwrap_or(Self::Once)
+        match id {
+            Some("session" | "1h") => Self::Session,
+            other => Self::ALL
+                .into_iter()
+                .find(|choice| Some(choice.id()) == other)
+                .unwrap_or(Self::Once),
+        }
     }
 }
 
@@ -91,6 +97,9 @@ impl Choice {
 pub(crate) struct Policy {
     /// `sudo.max_remember`: the longest choice offered.
     pub max_remember: Option<Choice>,
+    /// Extra duration ceiling preserved for legacy `max_remember = "1h"` so an
+    /// existing 1-hour policy is never silently relaxed to `SESSION_CAP`.
+    pub max_duration: Option<Duration>,
     /// `sudo.remember = "sudo-policy"`: never refresh the ticket, so a grant
     /// lasts only as long as sudo's own `timestamp_timeout`.
     pub sudo_policy_only: bool,
@@ -106,14 +115,21 @@ pub(crate) fn parse_policy(text: &str) -> Result<Policy, String> {
     let mut policy = Policy::default();
     if let Some(value) = sudo.get("max_remember") {
         let text = value.as_str().ok_or("sudo.max_remember must be a string")?;
-        policy.max_remember = Some(
-            Choice::ALL
-                .into_iter()
-                .find(|choice| choice.id() == text)
-                .ok_or_else(|| {
-                    format!("sudo.max_remember = {text:?}: expected once, 1h, 8h or 24h")
-                })?,
-        );
+        policy.max_remember = Some(match text {
+            "once" => Choice::Once,
+            "session" => Choice::Session,
+            "1h" => {
+                policy.max_duration = Some(Duration::from_secs(60 * 60));
+                Choice::Session
+            }
+            "8h" => Choice::EightHours,
+            "24h" => Choice::Day,
+            _ => {
+                return Err(format!(
+                    "sudo.max_remember = {text:?}: expected once, session, 1h, 8h or 24h"
+                ))
+            }
+        });
     }
     if let Some(value) = sudo.get("remember") {
         match value.as_str() {
@@ -171,6 +187,7 @@ pub(crate) fn load_policy_from(path: &Path, trusted: bool) -> Policy {
         );
         Policy {
             max_remember: Some(Choice::Once),
+            max_duration: None,
             sudo_policy_only: false,
         }
     })
@@ -249,6 +266,9 @@ impl Facts {
     /// The longest grant these facts allow.
     pub(crate) fn cap(&self) -> Duration {
         let mut cap = if self.remote { REMOTE_CAP } else { LOCAL_CAP };
+        if let Some(policy_cap) = self.policy.max_duration {
+            cap = cap.min(policy_cap);
+        }
         if let Some(user) = self.user_cap {
             cap = cap.min(user);
         }
@@ -319,6 +339,8 @@ impl Facts {
         let length = choice.length().min(self.cap());
         let end = if self.policy.sudo_policy_only {
             format!("For at most {}", until(length))
+        } else if choice == Choice::Session {
+            format!("Until the session exits (up to {})", until(length))
         } else {
             format!("Until {}", until(length))
         };
@@ -383,6 +405,7 @@ mod tests {
             assert_eq!(Choice::from_id(Some(choice.id())), choice);
         }
         assert_eq!(Choice::from_id(None), Choice::Once);
+        assert_eq!(Choice::from_id(Some("1h")), Choice::Session);
         assert_eq!(Choice::from_id(Some("forever")), Choice::Once);
         assert_eq!(Choice::Day.length(), LOCAL_CAP);
         assert!(Choice::Once.length().is_zero());
@@ -392,15 +415,20 @@ mod tests {
     fn picker_offers_four_options_with_once_first_and_enabled() {
         let picker = facts().picker(|_| "18:42 today".into()).unwrap();
         let ids: Vec<_> = picker.iter().map(|option| option.id.as_str()).collect();
-        assert_eq!(ids, ["once", "1h", "8h", "24h"]);
+        assert_eq!(ids, ["once", "session", "8h", "24h"]);
         assert!(picker.iter().all(|option| option.enabled));
         assert_eq!(picker[0].detail.as_deref(), Some("Only this command."));
-        let hour = picker[1].detail.as_deref().unwrap();
+        let session = picker[1].detail.as_deref().unwrap();
         assert!(
-            hour.starts_with("Until 18:42 today, this clud session can run"),
-            "{hour}"
+            session.starts_with(
+                "Until the session exits (up to 18:42 today), this clud session can run"
+            ),
+            "{session}"
         );
-        assert!(hour.ends_with("Revoke with: clud sudo --forget"), "{hour}");
+        assert!(
+            session.ends_with("Revoke with: clud sudo --forget"),
+            "{session}"
+        );
     }
 
     #[test]
@@ -410,7 +438,7 @@ mod tests {
             ..facts()
         };
         assert!(hidden.picker(|_| String::new()).is_none());
-        assert_eq!(hidden.grant_length(Choice::Hour), None);
+        assert_eq!(hidden.grant_length(Choice::Session), None);
         let short = Facts {
             user_cap: Some(Duration::from_secs(5)),
             ..facts()
@@ -425,7 +453,7 @@ mod tests {
     #[test]
     fn policy_cap_disables_longer_options_with_the_policy_reason() {
         let capped = Facts {
-            policy: parse_policy("[sudo]\nmax_remember = \"1h\"\n").unwrap(),
+            policy: parse_policy("[sudo]\nmax_remember = \"session\"\n").unwrap(),
             ..facts()
         };
         let picker = capped.picker(|_| String::new()).unwrap();
@@ -434,9 +462,20 @@ mod tests {
         assert_eq!(picker[2].why_disabled.as_deref(), Some(WHY_POLICY));
         assert_eq!(capped.grant_length(Choice::Day), None);
         assert_eq!(
-            capped.grant_length(Choice::Hour),
-            Some(Choice::Hour.length())
+            capped.grant_length(Choice::Session),
+            Some(Choice::Session.length())
         );
+        // Legacy "1h" in existing policy files maps to Session while preserving its 1-hour ceiling.
+        let legacy = Facts {
+            policy: parse_policy("[sudo]\nmax_remember = \"1h\"\n").unwrap(),
+            ..facts()
+        };
+        assert_eq!(legacy.policy.max_remember, Some(Choice::Session));
+        assert_eq!(
+            legacy.grant_length(Choice::Session),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(legacy.grant_length(Choice::EightHours), None);
     }
 
     #[test]
