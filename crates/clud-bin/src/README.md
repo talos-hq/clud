@@ -345,7 +345,9 @@ CLI surface and backend resolution:
 - `claude_js_fallback.rs` - private Node.js (`v22.23.5`) + pure-JS
   `@anthropic-ai/claude-code@2.1.112` fallback under `~/.clud/harnesses/claude-js/`
   when the native Claude Code binary dies with `SIGILL` or `SIGABRT` on a CPU
-  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039).
+  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039), or when the
+  installed `claude` is a Node.js script whose Node.js runtime cannot run it
+  (Node.js 25 removed `SlowBuffer`, #3306).
 - `claude_temp_home_install.rs` - fallback for Claude Code's native installer
   when the home volume is too small or not writable (a live USB such as the
   Arch ISO): `backend_bootstrap.rs` reruns the installer once with `HOME` in

@@ -421,6 +421,20 @@ pub trait BackendBootstrapHost {
         let _ = spec;
         None
     }
+    /// A found `claude` that is a Node.js script whose interpreter cannot run
+    /// it (Node.js 25 removed `SlowBuffer`, #3306).
+    fn claude_node_incompatible(&mut self, _path: &Path) -> bool {
+        false
+    }
+    /// An already-installed private Node.js + pure-JS Claude Code fallback.
+    fn claude_js_fallback_path(&mut self) -> Option<PathBuf> {
+        None
+    }
+    /// Install the private Node.js + pure-JS Claude Code fallback and return
+    /// its executable path.
+    fn install_claude_js_fallback(&mut self) -> Result<PathBuf, String> {
+        Err("Node.js fallback is not available".to_string())
+    }
 }
 
 pub struct ProductionBackendBootstrapHost;
@@ -452,6 +466,18 @@ impl BackendBootstrapHost for ProductionBackendBootstrapHost {
         }
         crate::claude_temp_home_install::discover().or_else(crate::claude_js_fallback::discover)
     }
+
+    fn claude_node_incompatible(&mut self, path: &Path) -> bool {
+        crate::claude_js_fallback::needs_node_fallback(path)
+    }
+
+    fn claude_js_fallback_path(&mut self) -> Option<PathBuf> {
+        crate::claude_js_fallback::discover()
+    }
+
+    fn install_claude_js_fallback(&mut self) -> Result<PathBuf, String> {
+        install_claude_js_fallback_for_node()
+    }
 }
 
 /// Locate an already-installed backend for callers outside the install
@@ -479,11 +505,26 @@ where
     H: BackendBootstrapHost + ?Sized,
 {
     if let Some(path) = host.find_backend(backend) {
-        return Some(path);
+        return Some(prefer_node_fallback(host, backend, path));
     }
-    host.native_backend_path(spec)
-        .filter(|path| path.is_file())
-        .or_else(|| host.temp_install_path(spec))
+    if let Some(path) = host.native_backend_path(spec).filter(|path| path.is_file()) {
+        return Some(prefer_node_fallback(host, backend, path));
+    }
+    host.temp_install_path(spec)
+}
+
+/// #3306: a Node.js-script `claude` running on an incompatible Node.js is
+/// replaced by the private Node.js fallback once that fallback is installed.
+fn prefer_node_fallback<H>(host: &mut H, backend: Backend, path: PathBuf) -> PathBuf
+where
+    H: BackendBootstrapHost + ?Sized,
+{
+    if backend == Backend::Claude && host.claude_node_incompatible(&path) {
+        if let Some(fallback) = host.claude_js_fallback_path() {
+            return fallback;
+        }
+    }
+    path
 }
 
 pub fn resolve_backend_path<R, W, H>(
@@ -507,6 +548,17 @@ where
     // sitting at the fallback location — which is the very path this
     // function accepts *after* the installer runs.
     if let Some(path) = locate_backend(host, backend, &spec) {
+        if backend == Backend::Claude && !dry_run && host.claude_node_incompatible(Path::new(&path))
+        {
+            let fallback = host.install_claude_js_fallback().map_err(|message| {
+                BackendBootstrapError::BackendInstallerFailed {
+                    product_name: spec.product_name,
+                    message,
+                    install_command: spec.manual_install_command,
+                }
+            })?;
+            return Ok(fallback.to_string_lossy().to_string());
+        }
         return Ok(path.to_string_lossy().to_string());
     }
 
@@ -872,6 +924,31 @@ fn posix_installer_failure_with_cpu(error: String, missing_cpu: &[&str]) -> Stri
         signal_failure_message(sig, code, missing_cpu)
     } else {
         error
+    }
+}
+
+/// Engage clud's private Node.js + pure-JS Claude Code fallback when the
+/// installed `claude` is a Node.js script whose Node.js runtime cannot run it
+/// (Node.js 25 removed `SlowBuffer`, crashing claude-code at startup; #3306).
+fn install_claude_js_fallback_for_node() -> Result<PathBuf, String> {
+    use crate::claude_js_fallback as js_fallback;
+    let home = crate::home::user_home().ok_or_else(|| {
+        "Node.js fallback for Claude Code: home directory unavailable".to_string()
+    })?;
+    let prefix = js_fallback::managed_prefix(&home);
+    let diag = "Claude Code is a Node.js script whose Node.js runtime cannot run it \
+                (Node.js 25 removed SlowBuffer, crashing claude-code at startup; #3306)";
+    eprintln!("{}", js_fallback::engaged_warning(diag, &prefix));
+    match js_fallback::install(&home) {
+        Ok(done) => {
+            eprintln!("{}", js_fallback::installed_warning(&done));
+            Ok(done.binary)
+        }
+        Err(err) => Err(format!(
+            "{diag}; private Node.js fallback ({}@{}) also failed: {err}",
+            js_fallback::CLAUDE_JS_PACKAGE,
+            js_fallback::CLAUDE_JS_VERSION
+        )),
     }
 }
 
@@ -1529,6 +1606,10 @@ mod tests {
         verified: Vec<(Backend, PathBuf)>,
         verify_result: Result<(), String>,
         temp_install: Option<PathBuf>,
+        incompatible_claude: Option<PathBuf>,
+        js_fallback: Option<PathBuf>,
+        js_fallback_install: Option<PathBuf>,
+        js_fallback_installs: usize,
     }
 
     impl Default for MockHost {
@@ -1544,6 +1625,10 @@ mod tests {
                 verified: Vec::new(),
                 verify_result: Ok(()),
                 temp_install: None,
+                incompatible_claude: None,
+                js_fallback: None,
+                js_fallback_install: None,
+                js_fallback_installs: 0,
             }
         }
     }
@@ -1581,6 +1666,75 @@ mod tests {
         fn temp_install_path(&self, _spec: &BackendInstallSpec) -> Option<PathBuf> {
             self.temp_install.clone()
         }
+
+        fn claude_node_incompatible(&mut self, path: &Path) -> bool {
+            self.incompatible_claude.as_deref() == Some(path)
+        }
+
+        fn claude_js_fallback_path(&mut self) -> Option<PathBuf> {
+            self.js_fallback.clone()
+        }
+
+        fn install_claude_js_fallback(&mut self) -> Result<PathBuf, String> {
+            self.js_fallback_installs += 1;
+            self.js_fallback_install
+                .clone()
+                .ok_or_else(|| "fallback install failed".to_string())
+        }
+    }
+
+    /// #3306: a `claude` node script whose Node.js is too new (v25 removed
+    /// `SlowBuffer`) is replaced by the ready private Node.js fallback.
+    #[test]
+    fn incompatible_node_claude_prefers_an_installed_private_node_fallback() {
+        let broken = PathBuf::from("/opt/homebrew/bin/claude");
+        let fallback = PathBuf::from("/home/u/.clud/harnesses/claude-js/2.1.112/bin/claude");
+        let mut host = MockHost {
+            find_results: VecDeque::from([Some(broken.clone())]),
+            incompatible_claude: Some(broken),
+            js_fallback: Some(fallback.clone()),
+            ..Default::default()
+        };
+        let (path, err) = resolve_with(Backend::Claude, false, false, "", &mut host).expect("path");
+        assert_eq!(path, fallback.to_string_lossy());
+        assert!(err.is_empty(), "no prompt or warning: {err}");
+        assert!(host.installer_runs.is_empty());
+        assert_eq!(host.js_fallback_installs, 0);
+    }
+
+    /// #3306: when the private Node.js fallback is not installed yet, the
+    /// broken Node.js `claude` triggers its install instead of launching a
+    /// process that crashes before showing the TUI.
+    #[test]
+    fn incompatible_node_claude_installs_the_private_node_fallback() {
+        let broken = PathBuf::from("/opt/homebrew/bin/claude");
+        let fallback = PathBuf::from("/home/u/.clud/harnesses/claude-js/2.1.112/bin/claude");
+        let mut host = MockHost {
+            find_results: VecDeque::from([Some(broken.clone())]),
+            incompatible_claude: Some(broken),
+            js_fallback_install: Some(fallback.clone()),
+            ..Default::default()
+        };
+        let (path, _err) =
+            resolve_with(Backend::Claude, false, false, "", &mut host).expect("path");
+        assert_eq!(path, fallback.to_string_lossy());
+        assert_eq!(host.js_fallback_installs, 1);
+        assert!(host.installer_runs.is_empty(), "no system installer rerun");
+    }
+
+    /// A compatible Node.js `claude` is launched as installed.
+    #[test]
+    fn compatible_claude_is_not_redirected_to_the_private_node_fallback() {
+        let claude = PathBuf::from("/usr/local/bin/claude");
+        let mut host = MockHost {
+            find_results: VecDeque::from([Some(claude.clone())]),
+            js_fallback: Some(PathBuf::from("/fallback/claude")),
+            ..Default::default()
+        };
+        let (path, _err) =
+            resolve_with(Backend::Claude, false, false, "", &mut host).expect("path");
+        assert_eq!(path, claude.to_string_lossy());
+        assert_eq!(host.js_fallback_installs, 0);
     }
 
     /// The temp-home fallback's binary is used, without a prompt, when
