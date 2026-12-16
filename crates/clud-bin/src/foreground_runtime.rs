@@ -2707,7 +2707,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lookup(env, "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"),
-            Some("Codex Sol (OpenAI)")
+            Some("Codex Astra (OpenAI)")
         );
         assert_eq!(
             lookup(env, "ANTHROPIC_DEFAULT_SONNET_MODEL"),
