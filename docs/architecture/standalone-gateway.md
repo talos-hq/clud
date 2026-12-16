@@ -232,8 +232,10 @@ Every Claude launch (except the Codex->Claude bridge) registers this same
 server with Claude Code through one `--mcp-config=<json>` token, using the
 venv `python` beside the `clud` binary (`command/mcp_config.rs`). The agent
 can then delegate to Codex sub-agents with `mcp__clud__session_start`
-(`backend="codex"`). A build with no sibling `python`, such as a dev binary
-under `target/`, registers nothing.
+(`backend="codex"`). A native install with no sibling `python` runs the
+embedded bridge from a persistent venv that `uv` builds once, never a resident
+`uv run` ([DD-249](../DESIGN_DECISIONS.md#dd-249-the-native-mcp-bridge-runs-from-a-persistent-venv-never-a-resident-uv-run));
+with neither a sibling `python` nor `uv`, it registers nothing.
 
 ## MCP discovery for Hermes
 
