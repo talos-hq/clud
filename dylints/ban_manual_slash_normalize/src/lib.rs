@@ -1,4 +1,5 @@
 #![feature(rustc_private)]
+#![feature(default_field_values)]
 
 extern crate rustc_ast;
 extern crate rustc_errors;

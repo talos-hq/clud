@@ -16,8 +16,8 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-DYLINT_VERSION = "6.2.0"
-DYLINT_NIGHTLY = "nightly-2026-08-15"
+DYLINT_VERSION = "6.6.0"
+DYLINT_NIGHTLY = "nightly-2026-11-13"
 #: Every Dylint lint crate. Each carries its own nightly pin, lockfile and
 #: linker config, so each must satisfy the same lockstep.
 LINT_DIRS = sorted(p.parent for p in (ROOT / "dylints").glob("*/Cargo.toml"))
@@ -55,9 +55,9 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert "env -u RUSTUP_TOOLCHAIN soldr dylint prepare" in workflow
     assert "env -u RUSTUP_TOOLCHAIN soldr dylint --all -- --workspace --all-targets" in workflow
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in workflow
-    assert "SOLDR_DYLINT_TOOLCHAIN: nightly-2026-08-15" in workflow
+    assert "SOLDR_DYLINT_TOOLCHAIN: nightly-2026-11-13" in workflow
     assert "dylint: true" in workflow
-    assert "soldr rustup component add --toolchain nightly-2026-08-15 rustfmt" in workflow
+    assert "soldr rustup component add --toolchain nightly-2026-11-13 rustfmt" in workflow
     assert "soldr cargo fmt" in workflow
     assert "--no-cache" not in workflow
     # Every nightly the workflow names must be the one the lint crate pins;

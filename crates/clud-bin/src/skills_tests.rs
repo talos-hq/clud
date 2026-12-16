@@ -1479,7 +1479,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 24);
+    assert_eq!(first.installed.len(), 25);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1521,7 +1521,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 24);
+    assert_eq!(second.skipped_existing.len(), 25);
 }
 
 #[test]
@@ -1567,7 +1567,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 23);
+    assert_eq!(report.installed.len(), 24);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1600,9 +1600,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 35);
-    assert_eq!(count_for(SkillTarget::Codex), 26);
-    assert_eq!(count_for(SkillTarget::Antigravity), 24);
+    assert_eq!(count_for(SkillTarget::Claude), 36);
+    assert_eq!(count_for(SkillTarget::Codex), 27);
+    assert_eq!(count_for(SkillTarget::Antigravity), 25);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());

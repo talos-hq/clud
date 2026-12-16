@@ -1797,9 +1797,10 @@ fn with_no_model_flag_the_boundary_is_the_previous_model_selection() {
             None,
         )
         .unwrap();
+    // #3252: bare --openrouter defaults to DeepSeek.
     assert_eq!(
         args.model_allowlist(),
-        vec!["~anthropic/claude-sonnet-latest".to_string()]
+        vec!["deepseek/deepseek-v4.1-flash-1017".to_string()]
     );
     assert!(args.model_pin_is_from_previous_selection());
     // A selection with no wire id falls back to its CLI id.
