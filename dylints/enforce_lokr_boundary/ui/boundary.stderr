@@ -1,0 +1,34 @@
+error: direct elevation executable `sudo` is outside the lokr boundary; route sudo, keyring, and secret prompts through `clud::secret_prompt` / `clud::secrets_catalog` (#3103)
+  --> $DIR/crates/clud-bin/src/outside.rs:7:13
+   |
+LL |     let _ = Command::new("sudo");
+   |             ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(enforce_lokr_boundary)]` on by default
+
+error: direct elevation executable `/usr/bin/sudo` is outside the lokr boundary; route sudo, keyring, and secret prompts through `clud::secret_prompt` / `clud::secrets_catalog` (#3103)
+  --> $DIR/crates/clud-bin/src/outside.rs:8:13
+   |
+LL |     let _ = which::which("/usr/bin/sudo");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct `keyring::...` access is outside the lokr boundary; route sudo, keyring, and secret prompts through `clud::secret_prompt` / `clud::secrets_catalog` (#3103)
+  --> $DIR/crates/clud-bin/src/outside.rs:9:13
+   |
+LL |     let _ = keyring::Entry::new("svc", "usr");
+   |             ^^^^^^^^^^^^^^^^^^^
+
+error: direct `rpassword::...` access is outside the lokr boundary; route sudo, keyring, and secret prompts through `clud::secret_prompt` / `clud::secrets_catalog` (#3103)
+  --> $DIR/crates/clud-bin/src/outside.rs:10:13
+   |
+LL |     let _ = rpassword::prompt_password("pw");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct `lokr::...` access is outside the lokr boundary; route sudo, keyring, and secret prompts through `clud::secret_prompt` / `clud::secrets_catalog` (#3103)
+  --> $DIR/crates/clud-bin/src/outside.rs:11:5
+   |
+LL |     lokr::scan();
+   |     ^^^^^^^^^^
+
+error: aborting due to 5 previous errors
+

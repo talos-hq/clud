@@ -15,7 +15,7 @@ use super::entry::InstallIntent;
 use crate::platform::host;
 use crate::platform::self_install as fs_host;
 
-const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 // Package-manager/debug installations may include symbols larger than a
 // published asset. Bound prior-file hashing separately without relaxing downloads.
 const MAX_PRIOR_BINARY_BYTES: u64 = 1024 * 1024 * 1024;
@@ -63,7 +63,6 @@ impl Fingerprint {
 }
 
 pub fn plan(intent: InstallIntent, modify_path: bool) -> Result<InstallPlan, String> {
-    crate::managed_lokr::require_distribution()?;
     let destination = approved_destination()?;
     inspect_destination(&destination, false)?;
     let backup = destination.with_extension("clud-backup");
@@ -154,7 +153,7 @@ impl InstallPlan {
             self.destination.display(),
             self.replacement.as_deref().unwrap_or("none; create new executable"),
             self.path_proposal,
-            crate::managed_lokr::preview()
+            crate::secret_prompt::lokr_preview()
         )
     }
 }
@@ -275,10 +274,6 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
     make_executable(&stage_path)?;
     let stage = stage.into_temp_path();
     verify_version(&stage_path, &plan.version)?;
-    // Install the verified companion before committing clud, so dependency failure
-    // leaves the user's existing clud executable intact. Native bytes are offline;
-    // wheel builds fetch the same checksum-pinned helper before this commit.
-    crate::managed_lokr::ensure_installed()?;
     commit(&plan.destination, &stage, &plan.version, &stage_digest)?;
     Ok(())
 }
@@ -490,10 +485,6 @@ pub(crate) fn validate_native_header(
     file.seek(SeekFrom::Start(0))
         .map_err(|error| error.to_string())?;
     Ok(())
-}
-
-pub(crate) fn validate_host_executable(file: &mut File) -> Result<(), String> {
-    validate_native_header(file, current_os(), current_arch(), Flavor::Native)
 }
 
 fn run_version(path: &Path) -> Result<String, String> {

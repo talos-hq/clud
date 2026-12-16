@@ -104,19 +104,6 @@ pub fn file_identity(meta: &fs::Metadata) -> FileIdentity {
 }
 
 /// Creates the install directory chain with private (0700) permissions.
-/// GNU desktop lokr uses a system loader or Nix-ld; musl-only hosts use the fallback.
-pub fn lokr_gnu_loader_available() -> bool {
-    if !super::host::LINUX {
-        return false;
-    }
-    let loader = if super::host::AARCH64 {
-        "/lib/ld-linux-aarch64.so.1"
-    } else {
-        "/lib64/ld-linux-x86-64.so.2"
-    };
-    Path::new(loader).is_file()
-}
-
 pub fn create_install_dir(parent: &Path) -> Result<(), String> {
     create_private_dirs(parent)
 }

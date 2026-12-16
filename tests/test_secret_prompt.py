@@ -480,23 +480,40 @@ def test_secret_delegates_to_fake_lokr(tmp_path: Path) -> None:
     fake.chmod(0o700)
     for code, status in [(0, "stored"), (3, "cancelled"), (1, "failed"), (7, "failed")]:
         result = _run(
-            "secret", "--title", "GitHub deployment token",
-            "--label", "Configure GitHub deployment; find it in developer settings",
-            "--hint", "GitHub token", "--multiline", "--pattern", "ghp_[a-z]+",
-            "--to-command", "consumer", "--stdin",
+            "secret",
+            "--title",
+            "GitHub deployment token",
+            "--label",
+            "Configure GitHub deployment; find it in developer settings",
+            "--hint",
+            "GitHub token",
+            "--multiline",
+            "--pattern",
+            "ghp_[a-z]+",
+            "--to-command",
+            "consumer",
+            "--stdin",
             input_data="AGENT_PIPE_MUST_NOT_REACH_LOKR",
             env_overrides={
-                "CLUD_INTEGRATION_TESTS": "1", "CLUD_TEST_LOKR_BINARY": str(fake),
-                "LOKR_ARGV": str(record), "LOKR_STDIN": str(tmp_path / "stdin"),
-                "LOKR_EXIT": str(code), "LOKR_TEST_MODE": "1",
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_LOKR_BINARY": str(fake),
+                "LOKR_ARGV": str(record),
+                "LOKR_STDIN": str(tmp_path / "stdin"),
+                "LOKR_EXIT": str(code),
+                "LOKR_TEST_MODE": "1",
             },
         )
         assert result.returncode == (code if code in (0, 3) else 1), result.stderr
         assert result.stdout.strip() == status
         assert "NEVER_RELAY" not in result.stdout + result.stderr
         args = json.loads(record.read_text())
-        assert args[:5] == ["request", "--title", "GitHub deployment token", "--message",
-                            "Configure GitHub deployment; find it in developer settings"]
+        assert args[:5] == [
+            "request",
+            "--title",
+            "GitHub deployment token",
+            "--message",
+            "Configure GitHub deployment; find it in developer settings",
+        ]
         assert args[-3:] == ["--to-command", "consumer", "--stdin"]
         assert "--multiline" in args
         assert "--hint" in args
@@ -538,17 +555,27 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     env = _isolated_clud_env(Path(CLUD), home, tmp_path / "state")
-    env.update({
-        "CLUD_INTEGRATION_TESTS": "1", "CLUD_TEST_LOKR_BINARY": str(fake),
-        "LOKR_ARGV": str(record), "LOKR_TEST_MODE": "1",
-        "CLUD_TEST_SECRET_STORE_DIR": str(vault),
-    })
-    flags = ["--title", "OpenRouter API token",
-             "--message", "Configure OpenRouter; find the token in OpenRouter settings",
-             "--vault", "openrouter"]
+    env.update(
+        {
+            "CLUD_INTEGRATION_TESTS": "1",
+            "CLUD_TEST_LOKR_BINARY": str(fake),
+            "LOKR_ARGV": str(record),
+            "LOKR_TEST_MODE": "1",
+            "CLUD_TEST_SECRET_STORE_DIR": str(vault),
+        }
+    )
+    flags = [
+        "--title",
+        "OpenRouter API token",
+        "--message",
+        "Configure OpenRouter; find the token in OpenRouter settings",
+        "--vault",
+        "openrouter",
+    ]
     for command in [[CLUD, "secret"], [str(alias)]]:
-        result = process.run([*command, *flags], env=env, capture_output=True,
-                             text=True, timeout=20)
+        result = process.run(
+            [*command, *flags], env=env, capture_output=True, text=True, timeout=20
+        )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "stored"
         assert "FAKE_LOKR_VAULT_VALUE" not in result.stdout + result.stderr + record.read_text()
@@ -558,9 +585,14 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
         stored = list(vault.iterdir())
         assert len(stored) == 1
         assert stored[0].read_text() == "FAKE_LOKR_VAULT_VALUE"
-    refused = process.run([str(alias), *flags, "--internal-vault-stdin", "--dry-run"],
-                          env=env, input="MUST_NOT_STORE", capture_output=True,
-                          text=True, timeout=10)
+    refused = process.run(
+        [str(alias), *flags, "--internal-vault-stdin", "--dry-run"],
+        env=env,
+        input="MUST_NOT_STORE",
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
     assert refused.returncode == 2
     assert stored[0].read_text() == "FAKE_LOKR_VAULT_VALUE"
 
@@ -582,32 +614,46 @@ def test_secret_lokr_file_and_keyring_flag_mapping(tmp_path: Path) -> None:
         "pathlib.Path(os.environ['LOKR_ARGV']).write_text(json.dumps(sys.argv[1:]))\n"
     )
     fake.chmod(0o700)
-    for sink in [("--to-file", str(tmp_path / "private file")),
-                 ("--to-keyring", "fixture service", "fixture user")]:
+    for sink in [
+        ("--to-file", str(tmp_path / "private file")),
+        ("--to-keyring", "fixture service", "fixture user"),
+    ]:
         result = _run(
-            "secret", "--title", "GitHub deployment token",
-            "--message", "Configure GitHub; find it in developer settings", *sink,
+            "secret",
+            "--title",
+            "GitHub deployment token",
+            "--message",
+            "Configure GitHub; find it in developer settings",
+            *sink,
             env_overrides={
-                "CLUD_INTEGRATION_TESTS": "1", "CLUD_TEST_LOKR_BINARY": str(fake),
-                "LOKR_ARGV": str(record), "LOKR_TEST_MODE": "1",
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_LOKR_BINARY": str(fake),
+                "LOKR_ARGV": str(record),
+                "LOKR_TEST_MODE": "1",
             },
         )
         assert result.returncode == 0, result.stderr
-        assert json.loads(record.read_text())[-len(sink):] == list(sink)
+        assert json.loads(record.read_text())[-len(sink) :] == list(sink)
     assert not (tmp_path / "private file").exists()
 
 
 def test_secret_missing_lokr_fails_closed(tmp_path: Path) -> None:
     result = _run(
-        "secret", "--title", "GitHub deployment token",
-        "--message", "Configure GitHub; find it in developer settings",
-        "--to-file", str(tmp_path / "destination"),
-        env_overrides={"CLUD_INTEGRATION_TESTS": "1",
-                       "CLUD_TEST_LOKR_BINARY": str(tmp_path / "missing-lokr")},
+        "secret",
+        "--title",
+        "GitHub deployment token",
+        "--message",
+        "Configure GitHub; find it in developer settings",
+        "--to-file",
+        str(tmp_path / "destination"),
+        env_overrides={
+            "CLUD_INTEGRATION_TESTS": "1",
+            "CLUD_TEST_LOKR_BINARY": str(tmp_path / "missing-lokr"),
+        },
     )
     assert result.returncode == 1
     assert result.stdout.strip() == "failed"
-    assert "Install forge-ci/lokr" in result.stderr
+    assert "lokr is unavailable" in result.stderr
     assert not (tmp_path / "destination").exists()
 
 
@@ -632,10 +678,16 @@ def test_secret_catalog_delegates_stdio_to_fake_lokr(tmp_path: Path) -> None:
     fake.chmod(0o700)
     request = '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
     for command, route in [("secrets-mcp", "mcp"), ("secrets-daemon", "daemon")]:
-        result = _run(command, input_data=request, env_overrides={
-            "CLUD_INTEGRATION_TESTS": "1", "CLUD_TEST_LOKR_BINARY": str(fake),
-            "LOKR_ARGV": str(record), "LOKR_TEST_MODE": "1",
-        })
+        result = _run(
+            command,
+            input_data=request,
+            env_overrides={
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_LOKR_BINARY": str(fake),
+                "LOKR_ARGV": str(record),
+                "LOKR_TEST_MODE": "1",
+            },
+        )
         assert result.returncode == 0, result.stderr
         # running-process captures logical lines without the final terminator.
         assert result.stdout.splitlines() == request.splitlines()

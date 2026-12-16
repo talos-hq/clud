@@ -1585,6 +1585,17 @@ pub enum Command {
     /// lokr's background credential scanner.
     #[command(hide = true)]
     SecretsDaemon,
+    /// Internal in-process lokr entrypoint for linked session/request prompts (#3103).
+    #[command(
+        name = "secrets-lokr",
+        hide = true,
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    SecretsLokr {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Computer use through the pinned cua-driver: status, install, doctor, grant.
     #[command(name = "computer-use")]
     ComputerUse {

@@ -348,12 +348,8 @@ impl Window {
             return Err(Failure::Unavailable);
         }
         let deadline = open.deadline_secs.map(Duration::from_secs);
-        let binary = super::lokr::locate()?.0;
-        let argv = vec![
-            binary.to_string_lossy().into_owned(),
-            "request".to_owned(),
-            "--session".to_owned(),
-        ];
+        let mut argv = super::lokr::command_prefix()?;
+        argv.extend(["request".to_owned(), "--session".to_owned()]);
         let (child, channel) = host::spawn(&argv).map_err(|_| Failure::Unavailable)?;
         // A lokr that never answers must not hold the caller forever.
         let _ = host::set_read_timeout(&channel, deadline.map(|d| d + DEADLINE_SLACK));

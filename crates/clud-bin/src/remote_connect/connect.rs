@@ -384,7 +384,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
     let proxy =
         proxy::SessionProxy::new(base.as_str(), &session.client_token, &session.proxy_model)?;
     let config = kernal_api::platform::fs::TemporaryDirectory::in_directory(
-        &std::env::temp_dir(),
+        std::env::temp_dir(),
         "clud-remote-auth-",
     )
     .map_err(|_| "cannot isolate remote agent credentials")?;

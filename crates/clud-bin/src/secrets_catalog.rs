@@ -36,14 +36,39 @@ pub fn antigravity_server_entry(exe: &Path) -> serde_json::Value {
     })
 }
 
-/// Runs lokr's MCP server on inherited stdio.
+/// Runs lokr's MCP server on inherited stdio using the linked `lokr` library (#3103).
 pub fn serve() -> i32 {
-    crate::secret_prompt::catalog("mcp")
+    if std::env::var_os("CLUD_TEST_LOKR_BINARY").is_some() {
+        return crate::secret_prompt::catalog("mcp");
+    }
+    let exe: std::ffi::OsString = std::env::current_exe()
+        .map(Into::into)
+        .unwrap_or_else(|_| "clud".into());
+    let options = ::lokr::ServerOptions {
+        daemon_command: vec![exe.clone(), "secrets-daemon".into()],
+        ask_command: vec![exe, "secrets-lokr".into(), "request".into()],
+    };
+    match ::lokr::serve_stdio(&options) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("clud secrets-mcp: {error}");
+            1
+        }
+    }
 }
 
-/// Runs lokr's background scanner.
+/// Runs lokr's background scanner using the linked `lokr` library (#3103).
 pub fn daemon() -> i32 {
-    crate::secret_prompt::catalog("daemon")
+    if std::env::var_os("CLUD_TEST_LOKR_BINARY").is_some() {
+        return crate::secret_prompt::catalog("daemon");
+    }
+    match ::lokr::run_daemon() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("clud secrets-daemon: {error}");
+            1
+        }
+    }
 }
 
 #[cfg(test)]

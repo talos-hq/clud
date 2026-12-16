@@ -307,7 +307,7 @@ pub struct LeaderListener {
 impl LeaderListener {
     pub fn bind() -> io::Result<Self> {
         let dir = kernal_api::platform::fs::TemporaryDirectory::in_directory(
-            &std::env::temp_dir(),
+            std::env::temp_dir(),
             "clud-remote-shell-",
         )?;
         let listener = UnixListener::bind(dir.path().join("s"))?;

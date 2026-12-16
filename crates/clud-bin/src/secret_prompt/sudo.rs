@@ -459,7 +459,7 @@ impl<'a> Asker<'a> {
                 self.window = Some(window);
                 Ok(answer.secret)
             }
-            Err(error @ (Failure::Unavailable | Failure::NoLokr)) => {
+            Err(error @ Failure::Unavailable) => {
                 let program = askpass_program().ok_or(error)?;
                 let secret = askpass(&program, self.options, account);
                 self.askpass = Some(program);
@@ -796,7 +796,7 @@ fn dry_run(options: &SudoOptions) -> i32 {
         "{}\n{}\nPrompt engine: {}\nIf sudo needs no password: sudo -n {command}\nOtherwise: sudo -S -v with one lokr window (at most 3 tries in it, and a choice of Just this once | This session | 8 hours | 24 hours, default once), then sudo -n {command} (or sudo -S -p '' {command} when sudo keeps no ticket)",
         prompt.title,
         prompt.label,
-        crate::managed_lokr::preview()
+        super::lokr::preview()
     );
     0
 }
@@ -842,13 +842,6 @@ pub(crate) fn failure_message(error: Failure) -> (i32, String) {
                 format!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here."),
             )
         }
-        Failure::NoLokr => (
-            EXIT_NO_PROMPT,
-            format!(
-                "clud sudo: {} Do not ask for the password in chat; report that sudo could not be authorized here.",
-                super::NO_LOKR_MESSAGE
-            ),
-        ),
         Failure::Stalled => (
             1,
             format!(
@@ -919,7 +912,7 @@ fn authorize(
             1,
             format!("clud sudo: sudo rejected the password {attempts} times; nothing was run."),
         ),
-        Err(error @ (Failure::Unavailable | Failure::NoLokr)) => {
+        Err(error @ Failure::Unavailable) => {
             let (code, message) = failure_message(error);
             Exec::NoPrompt(code, message)
         }
@@ -1114,12 +1107,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_lokr_is_named_and_never_blamed_on_the_desktop() {
-        let (code, message) = failure_message(Failure::NoLokr);
+    fn unavailable_prompt_never_blames_missing_lokr_binary() {
+        let (code, message) = failure_message(Failure::Unavailable);
         assert_eq!(code, EXIT_NO_PROMPT);
-        assert!(message.contains("lokr is not installed"), "{message}");
-        assert!(message.contains("clud doctor --prompt"), "{message}");
-        assert!(!message.contains("desktop session"), "{message}");
+        assert!(
+            message.contains("no masked prompt is available"),
+            "{message}"
+        );
     }
 
     #[test]

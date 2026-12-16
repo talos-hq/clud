@@ -48,7 +48,7 @@ pub fn installed_warning(done: &TempHomeInstall) -> String {
 /// It is kept on purpose: the installed binary lives there.
 pub fn create_temp_home() -> Result<PathBuf, String> {
     kernal_api::platform::fs::TemporaryDirectory::in_directory(
-        &std::env::temp_dir(),
+        std::env::temp_dir(),
         TEMP_HOME_PREFIX,
     )
     .map(kernal_api::platform::fs::TemporaryDirectory::persist)

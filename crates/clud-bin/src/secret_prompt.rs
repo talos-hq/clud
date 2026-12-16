@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 mod gui;
 #[path = "secret_prompt/lokr.rs"]
 mod lokr;
-pub(crate) use lokr::catalog;
+pub use lokr::run_embedded as run_embedded_lokr;
+pub(crate) use lokr::{catalog, preview as lokr_preview, vault_delete, vault_get, vault_set};
 #[path = "secret_prompt/doctor_prompt.rs"]
 mod doctor_prompt;
 #[path = "secret_prompt/session.rs"]
@@ -79,8 +80,6 @@ pub enum Vault {
 pub(super) enum Failure {
     Cancelled,
     Unavailable,
-    /// No pinned lokr and none on PATH: nothing could be launched (#3118).
-    NoLokr,
     Invalid,
     Sink,
     Pattern,
@@ -91,9 +90,6 @@ pub(super) enum Failure {
 }
 
 type Secret = Zeroizing<String>;
-
-/// What to say when lokr cannot be resolved, instead of blaming the desktop.
-pub(crate) const NO_LOKR_MESSAGE: &str = "lokr is not installed: this clud build has no pinned lokr and none was found next to clud or on PATH, so no prompt could be started. Install forge-ci/lokr >=0.1.1 from https://github.com/forge-ci/lokr/releases and put it on PATH, or use a published clud installer; then run `clud doctor --prompt` to check.";
 
 const LOGIN_WARNING: &str = "This is NOT your computer or login password.";
 
@@ -188,7 +184,7 @@ pub fn run(options: &Options) -> i32 {
             "{}\n{}\nPrompt engine: {}",
             options.prompt_text(),
             gui::destination_label(options),
-            crate::managed_lokr::preview()
+            lokr::preview()
         );
         return 0;
     }
@@ -215,8 +211,7 @@ fn report(result: Result<(), Failure>) -> i32 {
                 "{}",
                 match error {
                     Failure::Unavailable =>
-                        "lokr is unavailable or could not prompt. Reinstall the published clud native installer for its verified companion. Install forge-ci/lokr >=0.1.0 from https://github.com/forge-ci/lokr/releases for development PATH lookup; crates.io 0.0.1 is not functional. Tests require a fake lokr or fixture.",
-                    Failure::NoLokr => NO_LOKR_MESSAGE,
+                        "lokr is unavailable or could not open a prompt window in this environment. Tests require a fake lokr or fixture.",
                     Failure::Pattern => "The credential does not match the expected format. Request a new prompt explicitly.",
                     Failure::Invalid =>
                         "The credential is empty, too large or invalid for this input mode.",

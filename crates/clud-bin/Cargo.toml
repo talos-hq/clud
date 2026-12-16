@@ -56,6 +56,7 @@ kernal-api = { workspace = true, features = [
     "fs-watch",
     "ipc-async",
     "fs",
+    "json",
     "secure-random",
     "command-arguments",
     "config-toml",
@@ -64,6 +65,10 @@ kernal-api = { workspace = true, features = [
     "http-client-rustls",
     "http-server",
 ] }
+# #3103: Link lokr directly as a Rust library dependency instead of bundling or
+# extracting an external executable. All sudo/secrets UI, catalog, MCP, and
+# keyring operations flow through this boundary (enforced by dylint).
+lokr = { git = "https://github.com/forge-ci/lokr.git", rev = "a22d6cdc2155a2b020ab52dfb024c4f9f103b1db" }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,
 # DD-219): ephemeral X25519, HKDF-SHA256 and ChaCha20-Poly1305. All three
@@ -221,16 +226,6 @@ libc = "0.2"
 # Windows keep the default source. Its zero-timeout poll never reports an
 # event; callers use `selector::event_ready` instead of `poll(Duration::ZERO)`.
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
-# Issue #877: Keychain-backed DeepSeek API-key storage.
-keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
-
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-# Issue #877: Secret Service-backed storage; deliberately excludes kernel keyutils.
-# async-secret-service (not sync-secret-service) so the backend is zbus, a pure-Rust
-# D-Bus client -- sync-secret-service pulls in dbus-secret-service -> libdbus-sys,
-# which needs the system libdbus C library and its headers at build time. async-io
-# gives zbus a runtime without pulling in all of tokio.
-keyring = { version = "=3.6.3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 eframe = { version = "=0.37.0", default-features = false, features = ["wgpu"] }

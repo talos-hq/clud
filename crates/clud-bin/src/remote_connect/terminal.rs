@@ -316,7 +316,7 @@ impl Terminal {
     }
     pub fn configure_proxy(&mut self, proxy: super::proxy::SessionProxy) -> Result<(), String> {
         let config = kernal_api::platform::fs::TemporaryDirectory::in_directory(
-            &std::env::temp_dir(),
+            std::env::temp_dir(),
             "clud-remote-auth-",
         )
         .map_err(|_| "cannot isolate remote agent credentials")?;

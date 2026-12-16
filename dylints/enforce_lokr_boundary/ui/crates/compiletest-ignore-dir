@@ -1,0 +1,1 @@
+# Tells dylint_testing's compiletest walker not to treat fixture modules as standalone UI tests.

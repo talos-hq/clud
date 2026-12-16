@@ -19,6 +19,13 @@ workspace build because they use rustc internals and pin their own nightly.
   resolves method calls, UFCS and function items. The shared gateway socket
   registry, Codex bridge and conversation history, and shared streaming redaction state are also covered.
   As in Soldr, production targets are linted and test harnesses are exempt.
+- `enforce_lokr_boundary` denies direct `sudo`/`gsudo`/`doas`/`pkexec`
+  spawning or lookups, OS keyring / ad-hoc secret-prompt crate usage
+  (`keyring`, `secret_service`, `rpassword`, `rprompt`), and direct `lokr::*`
+  crate calls outside `crates/clud-bin/src/secret_prompt/`,
+  `crates/clud-bin/src/secrets_catalog.rs`, and their host transport helpers
+  under `crates/clud-bin/src/platform/{unix,windows,linux,macos}/{lokr_session,sudo_broker,sudo_cache}.rs`
+  (#3103).
 - `enforce_platform_boundary` denies naming a host outside a platform
   boundary, the same rule soldr, zccache and fbuild enforce (#1946, #1953).
   It covers host keys (`windows`, `unix`, `target_os`, ...) in
