@@ -1,6 +1,6 @@
 //! Session-scoped inference routing. Never consult or persist provider credentials.
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::args::Args;
 use crate::backend::{Backend, HarnessSelection, ModelProvider};
@@ -12,6 +12,22 @@ pub(crate) const MODEL: &str = "CLUD_REMOTE_PROXY_MODEL";
 /// The loopback model endpoint of the session socket (`bridge.rs`), when the
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
+
+/// Bundled skills seeded into every `clud remote` session's isolated Claude
+/// plugin directory so the remote agent sees them even with `--setting-sources ""`.
+pub(crate) const REMOTE_SESSION_SKILLS: &[&str] =
+    &["clud-hermes-install", "clud-computer-use", "clud-secret"];
+
+/// System-prompt guidance appended inside a `clud remote` Claude launch.
+pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
+
+const REMOTE_PLUGIN_MANIFEST: &str = concat!(
+    "{\n",
+    "  \"name\": \"clud-remote-skills\",\n",
+    "  \"version\": \"0.0.0\",\n",
+    "  \"description\": \"Session-scoped bundled skills for clud remote\"\n",
+    "}\n"
+);
 
 pub struct SessionProxy {
     origin: String,
@@ -144,16 +160,18 @@ impl SessionProxy {
         env.into_iter().collect()
     }
 
-    /// Mark the session's own Claude configuration as onboarded. The first-run
-    /// wizard is not needed: the session bearer is the only credential, and
-    /// this file holds none.
+    /// Mark the session's own Claude configuration as onboarded and seed the
+    /// session-scoped plugin holding core bundled skills (including
+    /// `clud-hermes-install`). The first-run wizard is not needed: the session
+    /// bearer is the only credential, and these files hold none.
     pub fn seed_agent_config(config: &Path) -> std::io::Result<()> {
         let claude = config.join("claude");
         std::fs::create_dir_all(&claude)?;
         std::fs::write(
             claude.join(".claude.json"),
             r#"{"hasCompletedOnboarding":true}"#,
-        )
+        )?;
+        seed_remote_plugin(config)
     }
 
     pub fn runtime_environment(
@@ -182,6 +200,41 @@ pub fn active_model() -> Option<String> {
         .flatten()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// Session-scoped plugin directory seeded by [`SessionProxy::seed_agent_config`],
+/// resolved from `$CLAUDE_CONFIG_DIR`'s parent when running inside a remote proxy session.
+pub(crate) fn session_plugin_dir() -> Option<PathBuf> {
+    if !active() {
+        return None;
+    }
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")?;
+    session_plugin_dir_for_claude_config(Path::new(&config))
+}
+
+fn session_plugin_dir_for_claude_config(claude_config: &Path) -> Option<PathBuf> {
+    let plugin = claude_config.parent()?.join("plugin");
+    plugin
+        .join(".claude-plugin")
+        .join("plugin.json")
+        .is_file()
+        .then_some(plugin)
+}
+
+fn seed_remote_plugin(config: &Path) -> std::io::Result<()> {
+    let plugin = config.join("plugin");
+    let manifest_dir = plugin.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest_dir)?;
+    std::fs::write(manifest_dir.join("plugin.json"), REMOTE_PLUGIN_MANIFEST)?;
+    crate::skills::install_selected_under(&plugin, REMOTE_SESSION_SKILLS).map_err(
+        |err| match err {
+            crate::skills::InstallError::Io(io) => io,
+            crate::skills::InstallError::NoHomeDir => {
+                std::io::Error::new(std::io::ErrorKind::NotFound, err.to_string())
+            }
+        },
+    )?;
+    Ok(())
 }
 
 fn scrub(key: &str) -> bool {
@@ -376,6 +429,27 @@ mod tests {
         let text = std::fs::read_to_string(config.path().join("claude/.claude.json")).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value, serde_json::json!({"hasCompletedOnboarding": true}));
+
+        let plugin = session_plugin_dir_for_claude_config(&config.path().join("claude"))
+            .expect("seeded remote config must include a plugin dir");
+        assert_eq!(plugin, config.path().join("plugin"));
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["name"], "clud-remote-skills");
+        for skill in REMOTE_SESSION_SKILLS {
+            let skill_path = plugin
+                .join("skills") // skill-source-lint: allow (asserts seeded remote plugin layout, not a writer)
+                .join(skill)
+                .join("SKILL.md");
+            let body = std::fs::read_to_string(&skill_path)
+                .unwrap_or_else(|e| panic!("missing seeded remote skill {skill}: {e}"));
+            assert!(
+                !body.contains(BEARER),
+                "seeded remote skill {skill} must hold no credential"
+            );
+        }
     }
 
     #[test]

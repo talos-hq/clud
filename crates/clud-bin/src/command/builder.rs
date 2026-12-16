@@ -1815,12 +1815,22 @@ fn apply_claude_soul_and_instructions(
     active_soul: Option<&crate::soul::ActiveSoulBundle>,
     soul_directive: Option<&str>,
 ) {
+    if crate::remote_connect::proxy::active() {
+        append_instructions(
+            instructions,
+            crate::remote_connect::proxy::REMOTE_SESSION_DIRECTIVE,
+        );
+    }
     if let Some(directive) = soul_directive {
         append_instructions(instructions, directive);
     }
     if !instructions.is_empty() {
         cmd.push("--append-system-prompt".into());
         cmd.push(std::mem::take(instructions));
+    }
+    if let Some(plugin_dir) = crate::remote_connect::proxy::session_plugin_dir() {
+        cmd.push("--plugin-dir".into());
+        cmd.push(plugin_dir.to_string_lossy().into_owned());
     }
     if let Some(plugin_dir) = active_soul.and_then(|s| s.claude_plugin_dir.as_deref()) {
         cmd.push("--plugin-dir".into());

@@ -71,6 +71,12 @@ every backend's skills dir on launch. `clud-loop` was retired once
   loop, recovering a missing driver with `clud computer-use`, macOS TCC,
   Windows sessions, Linux X11 vs Wayland limits, and safety rules. Contract:
   [computer-use.md](../../../../docs/architecture/computer-use.md).
+- [clud-hermes-install/](clud-hermes-install/SKILL.md) - Automatically invocable
+  playbook for installing, configuring, launching, and troubleshooting Hermes
+  Agent / Hermes Slim (especially inside `clud remote`): scrubs child-process
+  proxy env vars and strictly forbids deleting, wiping, resetting, or
+  overwriting existing user settings or credentials without an explicit user
+  request. Also loaded into `clud remote` sessions via a session-scoped plugin.
 - [video-use/](video-use/SKILL.md) - Explicit-only `/video-use` bridge to the
   pinned browser-use/video-use checkout via `clud video --path`; no context
   cost until invoked. Contract:

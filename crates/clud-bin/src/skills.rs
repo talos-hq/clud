@@ -472,6 +472,12 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
+        name: "clud-hermes-install",
+        skill_md: include_str!("../assets/skills/clud-hermes-install/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
+    },
+    BundledSkill {
         name: "video-use",
         skill_md: include_str!("../assets/skills/video-use/SKILL.md"),
         required_capabilities: &[],
