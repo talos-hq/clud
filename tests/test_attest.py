@@ -150,7 +150,7 @@ LIBS = frozenset(
 )
 REAL_DYLINT = [
     *(f"    0.20 Building workspace metadata entry `{lib}`" for lib in sorted(LIBS)),
-    "   10.63 Checking with toolchain `nightly-2026-11-13-x86_64-unknown-linux-gnu`",
+    "   10.63 Checking with toolchain `nightly-2026-08-15-x86_64-unknown-linux-gnu`",
     "   11.21     0.33     Checking cfg-if v1.0.4",
 ]
 
