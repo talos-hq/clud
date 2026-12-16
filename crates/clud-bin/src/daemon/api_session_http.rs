@@ -250,6 +250,61 @@ fn new_claude_session_id() -> Result<String, String> {
     crate::session_history::new_session_uuid()
 }
 
+fn map_codex_daemon_model_arg(
+    raw: &str,
+    provider: ModelProvider,
+    choice: &crate::codex_runtime::Choice,
+) -> String {
+    let trimmed = raw.trim();
+    let (base, effort_suffix) = match trimmed.rsplit_once('@') {
+        Some((head, tail)) if crate::provider_catalog::EffortLevel::parse(tail).is_some() => {
+            (head.trim(), Some(tail))
+        }
+        _ => (trimmed, None),
+    };
+    if base.starts_with("gpt-") {
+        return raw.to_string();
+    }
+    let Some(entry) = crate::provider_catalog::non_claude_model_by_any_id(base)
+        .filter(|entry| entry.provider == provider)
+    else {
+        return raw.to_string();
+    };
+    let wire = crate::codex_runtime::wire_id_for_choice(entry.cli_id, entry.wire_id, choice);
+    match effort_suffix {
+        Some(suffix) => format!("{wire}@{suffix}"),
+        None => wire,
+    }
+}
+
+fn apply_codex_daemon_selection(args: &mut Args, provider: ModelProvider) {
+    let (choice, _) = crate::codex_runtime::daemon_choice();
+    let requested_model = args
+        .model
+        .as_deref()
+        .map(|raw| map_codex_daemon_model_arg(raw, provider, &choice));
+    let (server_default, server_effort) = if requested_model.is_none() {
+        (
+            Some(choice.default_model.as_str()),
+            Some(choice.default_effort),
+        )
+    } else {
+        (None, None)
+    };
+    if let Ok(selection) = crate::provider_catalog::resolve_for_launch_with_server_defaults(
+        provider,
+        requested_model.as_deref(),
+        args.effort.as_deref(),
+        args.context_window.as_deref(),
+        None,
+        true,
+        server_default,
+        server_effort,
+    ) {
+        args.resolved_model_selection = selection;
+    }
+}
+
 pub(super) fn turn_plan(
     record: &ApiSessionRecord,
     message: String,
@@ -272,7 +327,8 @@ pub(super) fn turn_plan(
     if let Some(model) = &record.resolved_settings.model {
         argv.extend(["--model".to_string(), model.clone()]);
     }
-    let args = Args::try_parse_from(argv).map_err(|_| "stored settings are invalid".to_string())?;
+    let mut args =
+        Args::try_parse_from(argv).map_err(|_| "stored settings are invalid".to_string())?;
     let provider = record
         .resolved_settings
         .model_provider
@@ -289,6 +345,9 @@ pub(super) fn turn_plan(
         Some("unified") => RoutingMode::Unified,
         _ => RoutingMode::Direct,
     };
+    if provider == ModelProvider::Codex && routing_mode == RoutingMode::Direct {
+        apply_codex_daemon_selection(&mut args, provider);
+    }
     let target = ResolvedLaunchTarget {
         routing_mode,
         model_provider: provider,
@@ -679,6 +738,42 @@ mod tests {
         let codex_plan = turn_plan(&codex, "hello".to_string()).unwrap();
         assert_eq!(codex_plan.backend, ApiSessionBackend::Codex);
         assert!(codex_plan.command.iter().any(|part| part == "exec"));
+        assert!(codex_plan
+            .command
+            .windows(2)
+            .any(|pair| pair == ["-m", "test-model"]));
+
+        let mut codex_default = record(&temp, ApiSessionBackend::Codex);
+        codex_default.resolved_settings.model = None;
+        let default_plan = turn_plan(&codex_default, "hello".to_string()).unwrap();
+        assert!(
+            default_plan
+                .command
+                .windows(2)
+                .any(|pair| pair == ["-m", "gpt-6.3-astra"]),
+            "default Codex session turn must use server-default Astra 6.3: {:?}",
+            default_plan.command
+        );
+        assert!(
+            default_plan
+                .command
+                .windows(2)
+                .any(|pair| pair == ["-c", "model_reasoning_effort=\"medium\""]),
+            "default Codex session turn must use server-default effort: {:?}",
+            default_plan.command
+        );
+
+        let mut codex_alias = record(&temp, ApiSessionBackend::Codex);
+        codex_alias.resolved_settings.model = Some("astra@low".into());
+        let alias_plan = turn_plan(&codex_alias, "hello".to_string()).unwrap();
+        assert!(alias_plan
+            .command
+            .windows(2)
+            .any(|pair| pair == ["-m", "gpt-6.3-astra"]));
+        assert!(alias_plan
+            .command
+            .windows(2)
+            .any(|pair| pair == ["-c", "model_reasoning_effort=\"low\""]));
         assert!(turn_plan(&claude, " ".to_string()).is_err());
     }
 
@@ -793,5 +888,23 @@ mod tests {
             first > 1
         );
         assert!(events_query("/v1/sessions/a/events?after=1&limit=0", first).is_err());
+    }
+
+    #[test]
+    fn daemon_codex_model_arg_maps_family_aliases_and_preserves_effort_suffix() {
+        let mut choice = crate::codex_runtime::active_choice().clone();
+        choice.astra = "gpt-6.4-astra".to_string();
+        assert_eq!(
+            map_codex_daemon_model_arg("astra@low", ModelProvider::Codex, &choice),
+            "gpt-6.4-astra@low"
+        );
+        assert_eq!(
+            map_codex_daemon_model_arg("codex-astra", ModelProvider::Codex, &choice),
+            "gpt-6.4-astra"
+        );
+        assert_eq!(
+            map_codex_daemon_model_arg("gpt-6.3-astra@high", ModelProvider::Codex, &choice),
+            "gpt-6.3-astra@high"
+        );
     }
 }

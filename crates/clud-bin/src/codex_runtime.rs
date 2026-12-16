@@ -1,8 +1,11 @@
 //! Published Codex model choices, checked against the local Codex account.
 
+pub const FALLBACK_ASTRA: &str = "gpt-6.3-astra";
 pub const FALLBACK_SOL: &str = "gpt-6-sol";
 pub const FALLBACK_LUNA: &str = "gpt-6-luna";
 pub const FALLBACK_TERRA: &str = "gpt-5.6-terra";
+pub const FALLBACK_DEFAULT_EFFORT: crate::provider_catalog::EffortLevel =
+    crate::provider_catalog::EffortLevel::Medium;
 const BUNDLED_MODELS: &str = include_str!("../assets/codex-models.json");
 const CACHE_PATH: &str = ".clud/cache/models/manifest.json";
 const LAST_GOOD_PATH: &str = ".clud/cache/models/last-good.json";
@@ -104,18 +107,27 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct LastGood {
     schema_version: u64,
+    #[serde(default)]
+    astra: Option<String>,
     sol: Option<String>,
     luna: Option<String>,
     terra: Option<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    default_effort: Option<String>,
 }
 
 impl LastGood {
     fn from_manifest(manifest: &Manifest) -> Self {
         Self {
             schema_version: 1,
+            astra: manifest.families.astra.clone(),
             sol: Some(manifest.families.sol.clone()),
             luna: Some(manifest.families.luna.clone()),
             terra: manifest.families.terra.clone(),
+            default_model: Some(manifest.defaults.codex.model.clone()),
+            default_effort: Some(manifest.defaults.codex.effort.clone()),
         }
     }
 
@@ -123,6 +135,10 @@ impl LastGood {
         let value = crate::server_settings::parse_strict_json(bytes, 64 * 1024)?;
         let state: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
         if state.schema_version != 1
+            || state
+                .astra
+                .as_deref()
+                .is_some_and(|id| !stable_id(id, "astra"))
             || state.sol.as_deref().is_some_and(|id| !stable_id(id, "sol"))
             || state
                 .luna
@@ -132,6 +148,14 @@ impl LastGood {
                 .terra
                 .as_deref()
                 .is_some_and(|id| !stable_id(id, "terra"))
+            || state
+                .default_model
+                .as_deref()
+                .is_some_and(|id| !any_stable_codex_id(id))
+            || state
+                .default_effort
+                .as_deref()
+                .is_some_and(|effort| parse_codex_effort(effort).is_none())
         {
             return Err("invalid last-good Codex models".to_string());
         }
@@ -151,6 +175,8 @@ fn read_last_good(path: &Path) -> Option<LastGood> {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Families {
+    #[serde(default)]
+    pub astra: Option<String>,
     pub sol: String,
     pub luna: String,
     pub terra: Option<String>,
@@ -175,6 +201,21 @@ pub struct Manifest {
     trigger: String,
     families: Families,
     defaults: Defaults,
+}
+
+pub(crate) fn is_stable_family_id(id: &str, family: &str) -> bool {
+    stable_id(id, family)
+}
+
+fn any_stable_codex_id(id: &str) -> bool {
+    ["astra", "sol", "luna", "terra"]
+        .iter()
+        .any(|family| stable_id(id, family))
+}
+
+fn parse_codex_effort(value: &str) -> Option<crate::provider_catalog::EffortLevel> {
+    crate::provider_catalog::EffortLevel::parse(value)
+        .filter(|effort| *effort != crate::provider_catalog::EffortLevel::None)
 }
 
 fn stable_id(id: &str, family: &str) -> bool {
@@ -250,7 +291,12 @@ impl Manifest {
         if !valid_checked_at(&document.checked_at) {
             return Err("invalid model manifest timestamp".to_string());
         }
-        if !stable_id(&document.families.sol, "sol")
+        if document
+            .families
+            .astra
+            .as_deref()
+            .is_some_and(|id| !stable_id(id, "astra"))
+            || !stable_id(&document.families.sol, "sol")
             || !stable_id(&document.families.luna, "luna")
             || document
                 .families
@@ -258,18 +304,29 @@ impl Manifest {
                 .as_deref()
                 .is_some_and(|id| !stable_id(id, "terra"))
         {
-            return Err("invalid stable Sol or Luna model ID".to_string());
+            return Err("invalid stable Codex model ID".to_string());
         }
-        if document.defaults.codex.model != document.families.sol
-            || document.defaults.codex.effort != "low"
+        if !any_stable_codex_id(&document.defaults.codex.model)
+            || parse_codex_effort(&document.defaults.codex.effort).is_none()
         {
-            return Err("manifest Codex default must be Sol/low".to_string());
+            return Err(
+                "manifest Codex default must name a valid stable Codex model and valid effort"
+                    .to_string(),
+            );
         }
         Ok(document)
     }
 
     pub fn families(&self) -> &Families {
         &self.families
+    }
+
+    pub fn default_model(&self) -> &str {
+        &self.defaults.codex.model
+    }
+
+    pub fn default_effort(&self) -> &str {
+        &self.defaults.codex.effort
     }
 }
 
@@ -424,22 +481,46 @@ impl Source {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
+    pub astra: String,
     pub sol: String,
     pub luna: String,
     pub terra: String,
+    pub astra_source: Source,
     pub sol_source: Source,
     pub luna_source: Source,
     pub terra_source: Source,
+    pub default_model: String,
+    pub default_effort: crate::provider_catalog::EffortLevel,
+    pub default_source: Source,
 }
 
 impl Choice {
     pub fn source_for(&self, cli_id: &str) -> Option<Source> {
         match cli_id {
+            "codex-astra" => Some(self.astra_source),
             "codex-sol" => Some(self.sol_source),
             "codex-luna" => Some(self.luna_source),
             "codex-terra" => Some(self.terra_source),
             _ => None,
         }
+    }
+
+    pub fn cli_id_for_wire_id(&self, wire_id: &str) -> Option<&'static str> {
+        if wire_id == self.astra {
+            Some("codex-astra")
+        } else if wire_id == self.sol {
+            Some("codex-sol")
+        } else if wire_id == self.luna {
+            Some("codex-luna")
+        } else if wire_id == self.terra {
+            Some("codex-terra")
+        } else {
+            None
+        }
+    }
+
+    pub fn knows_wire_id(&self, wire_id: &str) -> bool {
+        self.cli_id_for_wire_id(wire_id).is_some() || wire_id == self.default_model
     }
 }
 
@@ -469,6 +550,12 @@ fn stable_version(id: &str, family: &str) -> Option<(u64, u64)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
+fn bundled_checked_at() -> Option<String> {
+    let document: Value = serde_json::from_str(BUNDLED_MODELS).ok()?;
+    let checked_at = document.get("checked_at")?.as_str()?;
+    valid_checked_at(checked_at).then(|| checked_at.to_string())
+}
+
 fn bundled_model(
     family: &str,
     published: Option<&Manifest>,
@@ -491,50 +578,262 @@ fn choose(
     last_good: Option<&LastGood>,
     available: &[String],
 ) -> Choice {
-    let (sol, sol_source) = choose_family(
-        published.map(|value| value.families.sol.as_str()),
-        last_good.and_then(|value| value.sol.as_deref()),
+    choose_with_server_settings(published, last_good, available, None, false, true)
+}
+
+fn pick_family(
+    primary: Option<&str>,
+    secondary: Option<&str>,
+    last_good: Option<&str>,
+    available: &[String],
+    built_in: &str,
+    offline_override: Option<&str>,
+) -> (String, Source) {
+    if available.is_empty() {
+        return (
+            offline_override.unwrap_or(built_in).to_string(),
+            Source::BuiltIn,
+        );
+    }
+    if let Some(id) = primary.filter(|id| available.iter().any(|item| item == id)) {
+        return (id.to_string(), Source::Published);
+    }
+    if let Some(id) = secondary.filter(|id| available.iter().any(|item| item == id)) {
+        return (id.to_string(), Source::Published);
+    }
+    choose_family(None, last_good, available, built_in)
+}
+
+fn family_candidates<'a>(
+    name: &str,
+    pub_id: Option<&'a str>,
+    settings_if_live: Option<&'a crate::server_settings::CodexSettings>,
+    prefer_server_settings: bool,
+) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
+    let srv_id = settings_if_live.and_then(|settings| settings.family(name));
+    if prefer_server_settings {
+        (srv_id, pub_id, srv_id)
+    } else {
+        (pub_id, srv_id, None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_family_slot(
+    name: &str,
+    pub_id: Option<&str>,
+    last_good: Option<&str>,
+    published: Option<&Manifest>,
+    available: &[String],
+    built_in: &str,
+    settings_if_live: Option<&crate::server_settings::CodexSettings>,
+    prefer_server_settings: bool,
+) -> (String, Source) {
+    let (primary, secondary, offline) =
+        family_candidates(name, pub_id, settings_if_live, prefer_server_settings);
+    let (selected, source) =
+        pick_family(primary, secondary, last_good, available, built_in, offline);
+    if prefer_server_settings && source == Source::Published {
+        return (selected, source);
+    }
+    bundled_model(name, published, available)
+        .filter(|model| stable_version(model, name) > stable_version(&selected, name))
+        .map_or((selected, source), |model| (model, Source::BuiltIn))
+}
+
+fn choose_with_server_settings(
+    published: Option<&Manifest>,
+    last_good: Option<&LastGood>,
+    available: &[String],
+    served_settings: Option<&crate::server_settings::CodexSettings>,
+    prefer_server_settings: bool,
+    allow_stale_manifest: bool,
+) -> Choice {
+    let settings_if_live = prefer_server_settings.then_some(served_settings).flatten();
+    let (astra, astra_source) = resolve_family_slot(
+        "astra",
+        published.and_then(|v| v.families.astra.as_deref()),
+        last_good.and_then(|v| v.astra.as_deref()),
+        published,
+        available,
+        FALLBACK_ASTRA,
+        settings_if_live,
+        prefer_server_settings,
+    );
+    let (sol, sol_source) = resolve_family_slot(
+        "sol",
+        published.map(|v| v.families.sol.as_str()),
+        last_good.and_then(|v| v.sol.as_deref()),
+        published,
         available,
         FALLBACK_SOL,
+        settings_if_live,
+        prefer_server_settings,
     );
-    let (luna, luna_source) = choose_family(
-        published.map(|value| value.families.luna.as_str()),
-        last_good.and_then(|value| value.luna.as_deref()),
+    let (luna, luna_source) = resolve_family_slot(
+        "luna",
+        published.map(|v| v.families.luna.as_str()),
+        last_good.and_then(|v| v.luna.as_deref()),
+        published,
         available,
         FALLBACK_LUNA,
+        settings_if_live,
+        prefer_server_settings,
     );
-    let (terra, terra_source) = choose_family(
-        published.and_then(|value| value.families.terra.as_deref()),
-        last_good.and_then(|value| value.terra.as_deref()),
+    let (terra, terra_source) = resolve_family_slot(
+        "terra",
+        published.and_then(|v| v.families.terra.as_deref()),
+        last_good.and_then(|v| v.terra.as_deref()),
+        published,
         available,
         FALLBACK_TERRA,
+        settings_if_live,
+        prefer_server_settings,
     );
-    let (sol, sol_source) = bundled_model("sol", published, available)
-        .filter(|model| stable_version(model, "sol") > stable_version(&sol, "sol"))
-        .map_or((sol, sol_source), |model| (model, Source::BuiltIn));
-    let (luna, luna_source) = bundled_model("luna", published, available)
-        .filter(|model| stable_version(model, "luna") > stable_version(&luna, "luna"))
-        .map_or((luna, luna_source), |model| (model, Source::BuiltIn));
-    let (terra, terra_source) = bundled_model("terra", published, available)
-        .filter(|model| stable_version(model, "terra") > stable_version(&terra, "terra"))
-        .map_or((terra, terra_source), |model| (model, Source::BuiltIn));
+    let (default_model, default_effort, default_source) = choose_default(
+        published,
+        last_good,
+        available,
+        served_settings,
+        prefer_server_settings,
+        allow_stale_manifest,
+        (&astra, astra_source),
+        (&sol, sol_source),
+        (&terra, terra_source),
+        (&luna, luna_source),
+    );
     Choice {
+        astra,
         sol,
         luna,
         terra,
+        astra_source,
         sol_source,
         luna_source,
         terra_source,
+        default_model,
+        default_effort,
+        default_source,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_default(
+    published: Option<&Manifest>,
+    last_good: Option<&LastGood>,
+    available: &[String],
+    served_settings: Option<&crate::server_settings::CodexSettings>,
+    prefer_server_settings: bool,
+    allow_stale_manifest: bool,
+    astra: (&str, Source),
+    sol: (&str, Source),
+    terra: (&str, Source),
+    luna: (&str, Source),
+) -> (String, crate::provider_catalog::EffortLevel, Source) {
+    let from_settings = |settings: &crate::server_settings::CodexSettings| {
+        let model = settings.default_model.as_str();
+        let effort = settings.parsed_default_effort();
+        if available.iter().any(|item| item == model) {
+            Some((
+                model.to_string(),
+                effort,
+                if prefer_server_settings {
+                    Source::Published
+                } else {
+                    Source::BuiltIn
+                },
+            ))
+        } else if available.is_empty() {
+            // Unverified offline/no-app-server fallback: never label Published
+            // so `persist_last_good` will not cache an unverified model.
+            Some((model.to_string(), effort, Source::BuiltIn))
+        } else {
+            None
+        }
+    };
+    let manifest_is_stale = !allow_stale_manifest
+        && published.is_some_and(|manifest| {
+            bundled_checked_at()
+                .is_some_and(|bundled| manifest.checked_at.as_str() < bundled.as_str())
+        });
+    let from_manifest = |manifest: &Manifest| {
+        if manifest_is_stale {
+            return None;
+        }
+        let model = manifest.defaults.codex.model.as_str();
+        let effort = parse_codex_effort(&manifest.defaults.codex.effort)?;
+        available
+            .iter()
+            .any(|item| item == model)
+            .then(|| (model.to_string(), effort, Source::Published))
+    };
+
+    if prefer_server_settings {
+        if let Some(found) = served_settings.and_then(from_settings) {
+            return found;
+        }
+        if let Some(found) = published.and_then(from_manifest) {
+            return found;
+        }
+    } else {
+        if let Some(found) = published.and_then(from_manifest) {
+            return found;
+        }
+        if let Some(found) = served_settings.and_then(from_settings) {
+            return found;
+        }
+    }
+
+    if let Some(state) = last_good {
+        if let Some(model) = state
+            .default_model
+            .as_deref()
+            .filter(|id| available.iter().any(|item| item == id))
+        {
+            let effort = state
+                .default_effort
+                .as_deref()
+                .and_then(parse_codex_effort)
+                .unwrap_or(FALLBACK_DEFAULT_EFFORT);
+            return (model.to_string(), effort, Source::LastGood);
+        }
+    }
+
+    if !available.is_empty() {
+        for (model, effort, source) in [
+            (astra.0, FALLBACK_DEFAULT_EFFORT, astra.1),
+            (sol.0, crate::provider_catalog::EffortLevel::Low, sol.1),
+            (
+                terra.0,
+                crate::provider_catalog::EffortLevel::Medium,
+                terra.1,
+            ),
+            (luna.0, crate::provider_catalog::EffortLevel::Medium, luna.1),
+        ] {
+            if available.iter().any(|item| item == model) {
+                return (model.to_string(), effort, source);
+            }
+        }
+    }
+
+    (astra.0.to_string(), FALLBACK_DEFAULT_EFFORT, astra.1)
 }
 
 fn updated_last_good(previous: Option<&LastGood>, choice: &Choice) -> LastGood {
     let mut state = previous.cloned().unwrap_or(LastGood {
         schema_version: 1,
+        astra: None,
         sol: None,
         luna: None,
         terra: None,
+        default_model: None,
+        default_effort: None,
     });
+    if choice.astra_source == Source::Published {
+        state.astra = Some(choice.astra.clone());
+    } else if choice.astra_source == Source::LastGood {
+        state.astra.get_or_insert_with(|| choice.astra.clone());
+    }
     if choice.sol_source == Source::Published {
         state.sol = Some(choice.sol.clone());
     } else if choice.sol_source == Source::LastGood {
@@ -549,6 +848,17 @@ fn updated_last_good(previous: Option<&LastGood>, choice: &Choice) -> LastGood {
         state.terra = Some(choice.terra.clone());
     } else if choice.terra_source == Source::LastGood {
         state.terra.get_or_insert_with(|| choice.terra.clone());
+    }
+    if choice.default_source == Source::Published {
+        state.default_model = Some(choice.default_model.clone());
+        state.default_effort = Some(choice.default_effort.as_str().to_string());
+    } else if choice.default_source == Source::LastGood {
+        state
+            .default_model
+            .get_or_insert_with(|| choice.default_model.clone());
+        state
+            .default_effort
+            .get_or_insert_with(|| choice.default_effort.as_str().to_string());
     }
     state
 }
@@ -598,17 +908,107 @@ pub fn active_choice() -> &'static Choice {
     CHOICE.get_or_init(load_choice)
 }
 
+/// Resolve the current Codex choice for long-lived daemon endpoints
+/// (`GET /v1/models` and daemon session turns). Re-reads the on-disk
+/// `server-settings.json` and model manifest caches without spawning
+/// `codex app-server` or blocking on network I/O, so server-side default
+/// upgrades apply to a running daemon without a restart.
+pub fn daemon_choice() -> (Choice, crate::server_settings::CodexSettings) {
+    let baseline = active_choice();
+    let has_override_url = std::env::var("CLUD_MODEL_MANIFEST_URL")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        || std::env::var(crate::server_settings::URL_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    if cfg!(test) || has_override_url {
+        return (baseline.clone(), crate::server_settings::codex().clone());
+    }
+    let live_snap = crate::server_settings::live_snapshot();
+    let (codex_settings, settings_origin) =
+        live_snap.section_with_origin::<crate::server_settings::CodexSettings>();
+    let cached_manifest = cache_path().as_deref().and_then(read_cached);
+    let choice = resolve_daemon_choice(
+        baseline,
+        cached_manifest.as_ref(),
+        &codex_settings,
+        settings_origin,
+    );
+    (choice, codex_settings)
+}
+
+fn resolve_daemon_choice(
+    baseline: &Choice,
+    cached_manifest: Option<&Manifest>,
+    codex_settings: &crate::server_settings::CodexSettings,
+    settings_origin: crate::server_settings::Origin,
+) -> Choice {
+    let mut choice = baseline.clone();
+    let manifest_is_fresh_enough = cached_manifest.is_some_and(|manifest| {
+        bundled_checked_at().is_none_or(|bundled| manifest.checked_at.as_str() >= bundled.as_str())
+    });
+    if manifest_is_fresh_enough {
+        if let Some(manifest) = cached_manifest {
+            if let Some(astra) = manifest.families.astra.as_deref() {
+                choice.astra = astra.to_string();
+                choice.astra_source = Source::Published;
+            }
+            choice.sol = manifest.families.sol.clone();
+            choice.sol_source = Source::Published;
+            choice.luna = manifest.families.luna.clone();
+            choice.luna_source = Source::Published;
+            if let Some(terra) = manifest.families.terra.as_deref() {
+                choice.terra = terra.to_string();
+                choice.terra_source = Source::Published;
+            }
+            if let Some(effort) = parse_codex_effort(&manifest.defaults.codex.effort) {
+                choice.default_model = manifest.defaults.codex.model.clone();
+                choice.default_effort = effort;
+                choice.default_source = Source::Published;
+            }
+        }
+    }
+    if settings_origin != crate::server_settings::Origin::BuiltIn {
+        if let Some(astra) = codex_settings.family("astra") {
+            choice.astra = astra.to_string();
+            choice.astra_source = Source::Published;
+        }
+        if let Some(sol) = codex_settings.family("sol") {
+            choice.sol = sol.to_string();
+            choice.sol_source = Source::Published;
+        }
+        if let Some(terra) = codex_settings.family("terra") {
+            choice.terra = terra.to_string();
+            choice.terra_source = Source::Published;
+        }
+        if let Some(luna) = codex_settings.family("luna") {
+            choice.luna = luna.to_string();
+            choice.luna_source = Source::Published;
+        }
+        if let Some(effort) = parse_codex_effort(&codex_settings.default_effort) {
+            choice.default_model = codex_settings.default_model.clone();
+            choice.default_effort = effort;
+            choice.default_source = Source::Published;
+        }
+    }
+    choice
+}
+
 /// Resolve a stable catalog row to its current account-checked wire ID.
 pub fn wire_id(cli_id: &str, built_in: &str) -> String {
-    if matches!(cli_id, "codex-sol" | "codex-luna" | "codex-terra") {
+    if matches!(
+        cli_id,
+        "codex-astra" | "codex-sol" | "codex-luna" | "codex-terra"
+    ) {
         wire_id_for_choice(cli_id, built_in, active_choice())
     } else {
         built_in.to_string()
     }
 }
 
-fn wire_id_for_choice(cli_id: &str, built_in: &str, choice: &Choice) -> String {
+pub(crate) fn wire_id_for_choice(cli_id: &str, built_in: &str, choice: &Choice) -> String {
     match cli_id {
+        "codex-astra" => choice.astra.clone(),
         "codex-sol" => choice.sol.clone(),
         "codex-luna" => choice.luna.clone(),
         "codex-terra" => choice.terra.clone(),
@@ -666,12 +1066,24 @@ fn load_choice() -> Choice {
         Ok(models) => models,
         Err(error) => {
             crate::loop_console::diagnostic!(
-                "[clud] Codex model/list unavailable ({error}); using built-in Sol/low"
+                "[clud] Codex model/list unavailable ({error}); using server/built-in Codex defaults"
             );
             Vec::new()
         }
     };
-    let choice = choose(served.as_ref(), last_good.as_ref(), &available);
+    let snapshot = crate::server_settings::snapshot();
+    let (served_settings, settings_origin) =
+        snapshot.section_with_origin::<crate::server_settings::CodexSettings>();
+    let prefer_server_settings =
+        url_override.is_none() && settings_origin != crate::server_settings::Origin::BuiltIn;
+    let choice = choose_with_server_settings(
+        served.as_ref(),
+        last_good.as_ref(),
+        &available,
+        Some(&served_settings),
+        prefer_server_settings,
+        url_override.is_some(),
+    );
     if !fresh && !recently_attempted {
         if let (Some(path), Some(manifest)) = (path.as_deref(), served.as_ref()) {
             if let Err(error) = write_json_atomic(path, manifest) {
@@ -686,9 +1098,17 @@ fn load_choice() -> Choice {
             );
         }
     }
-    if choice.sol_source != Source::Published || choice.luna_source != Source::Published {
+    if choice.astra_source != Source::Published
+        || choice.sol_source != Source::Published
+        || choice.luna_source != Source::Published
+    {
         crate::loop_console::diagnostic!(
-            "[clud] Codex model sources: Sol {} ({:?}), Luna {} ({:?}); effort low",
+            "[clud] Codex model sources: default {}@{} ({:?}), Astra {} ({:?}), Sol {} ({:?}), Luna {} ({:?})",
+            choice.default_model,
+            choice.default_effort,
+            choice.default_source,
+            choice.astra,
+            choice.astra_source,
             choice.sol,
             choice.sol_source,
             choice.luna,
@@ -776,37 +1196,178 @@ mod tests {
         assert_eq!(fallback.sol, "gpt-6-sol");
     }
 
+    fn bundled_families() -> (String, String, String, String) {
+        let document: Value = serde_json::from_str(BUNDLED_MODELS).expect("valid bundled JSON");
+        let families = document["families"].as_object().expect("families object");
+        (
+            families["astra"].as_str().unwrap().to_string(),
+            families["sol"].as_str().unwrap().to_string(),
+            families["terra"].as_str().unwrap().to_string(),
+            families["luna"].as_str().unwrap().to_string(),
+        )
+    }
+
     #[test]
-    fn bundled_sol_and_terra_are_selected_when_locally_available() {
-        let available = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"].map(str::to_string);
+    fn bundled_astra_sol_and_terra_are_selected_when_locally_available() {
+        let (astra, sol, terra, luna) = bundled_families();
+        let available = [astra.clone(), sol.clone(), terra.clone(), luna];
         let choice = choose(None, None, &available);
-        assert_eq!(choice.sol, "gpt-6.1-sol");
-        assert_eq!(choice.terra, "gpt-6.1-terra");
+        assert_eq!(choice.astra, astra);
+        assert_eq!(choice.sol, sol);
+        assert_eq!(choice.terra, terra);
+        assert_eq!(choice.astra_source, Source::BuiltIn);
         assert_eq!(choice.sol_source, Source::BuiltIn);
         assert_eq!(choice.terra_source, Source::BuiltIn);
         assert_eq!(
+            wire_id_for_choice("codex-astra", FALLBACK_ASTRA, &choice),
+            astra
+        );
+        assert_eq!(
             wire_id_for_choice("codex-terra", FALLBACK_TERRA, &choice),
-            "gpt-6.1-terra"
+            terra
         );
     }
 
     #[test]
     fn newer_bundled_models_supersede_stale_publication_but_not_newer_rollback() {
-        let available = ["gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra"].map(str::to_string);
+        let (_, bundled_sol, bundled_terra, _) = bundled_families();
+        let available = [
+            "gpt-6-sol".to_string(),
+            bundled_sol.clone(),
+            bundled_terra.clone(),
+        ];
         let mut published = manifest("gpt-6-sol", "gpt-6-luna");
         let choice = choose(Some(&published), None, &available);
-        assert_eq!(choice.sol, "gpt-6.1-sol");
-        assert_eq!(choice.terra, "gpt-6.1-terra");
+        assert_eq!(choice.sol, bundled_sol);
+        assert_eq!(choice.terra, bundled_terra);
         published.checked_at = "2099-01-01T00:00:00Z".to_string();
         let rollback = choose(Some(&published), None, &available);
         assert_eq!(rollback.sol, "gpt-6-sol");
         assert_eq!(rollback.sol_source, Source::Published);
         published.checked_at = "2026-09-26T21:00:00Z".to_string();
-        published.families.sol = "gpt-7-sol".to_string();
+        published.families.sol = "gpt-99-sol".to_string();
         let mut newer_available = available.to_vec();
-        newer_available.push("gpt-7-sol".to_string());
+        newer_available.push("gpt-99-sol".to_string());
         let newer = choose(Some(&published), None, &newer_available);
-        assert_eq!(newer.sol, "gpt-7-sol");
+        assert_eq!(newer.sol, "gpt-99-sol");
+    }
+
+    #[test]
+    fn manifest_supports_astra_family_and_non_sol_default_effort() {
+        let document = json!({
+            "schema_version": 1,
+            "source": "openrouter+models.dev-merge",
+            "checked_at": "2026-12-15T00:00:00Z",
+            "trigger": "manual",
+            "families": {
+                "astra": "gpt-6.4-astra",
+                "sol": "gpt-6.2-sol",
+                "luna": "gpt-6-luna",
+                "terra": "gpt-6.1-terra"
+            },
+            "defaults": {"codex": {"model": "gpt-6.4-astra", "effort": "low"}}
+        });
+        let parsed = Manifest::parse(document.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.default_model(), "gpt-6.4-astra");
+        assert_eq!(parsed.default_effort(), "low");
+        let available = ["gpt-6.4-astra", "gpt-6.2-sol", "gpt-6-luna"].map(str::to_string);
+        let choice = choose(Some(&parsed), None, &available);
+        assert_eq!(choice.astra, "gpt-6.4-astra");
+        assert_eq!(choice.astra_source, Source::Published);
+        assert_eq!(choice.default_model, "gpt-6.4-astra");
+        assert_eq!(
+            choice.default_effort,
+            crate::provider_catalog::EffortLevel::Low
+        );
+        assert_eq!(choice.default_source, Source::Published);
+    }
+
+    #[test]
+    fn server_settings_drive_codex_default_model_and_effort_and_outrank_stale_manifest() {
+        let settings: crate::server_settings::CodexSettings = serde_json::from_value(json!({
+            "default_model": "gpt-6.4-astra",
+            "default_effort": "low",
+            "families": {
+                "astra": "gpt-6.4-astra",
+                "sol": "gpt-6.2-sol",
+                "terra": "gpt-6.1-terra",
+                "luna": "gpt-6-luna"
+            }
+        }))
+        .unwrap();
+        let stale_manifest = manifest("gpt-6-sol", "gpt-6-luna");
+        let available =
+            ["gpt-6.4-astra", "gpt-6.2-sol", "gpt-6-sol", "gpt-6-luna"].map(str::to_string);
+        let choice = choose_with_server_settings(
+            Some(&stale_manifest),
+            None,
+            &available,
+            Some(&settings),
+            true,
+            false,
+        );
+        assert_eq!(choice.astra, "gpt-6.4-astra");
+        assert_eq!(choice.default_model, "gpt-6.4-astra");
+        assert_eq!(
+            choice.default_effort,
+            crate::provider_catalog::EffortLevel::Low
+        );
+        assert_eq!(choice.default_source, Source::Published);
+
+        // Even with built-in server settings (`prefer_server_settings = false`),
+        // a stale pre-release Pages manifest older than `codex-models.json`
+        // must not downgrade the binary's built-in Astra default back to Sol;
+        // a newer rollback manifest (`2099`) still wins.
+        let built_in_settings =
+            crate::server_settings::built_in::<crate::server_settings::CodexSettings>();
+        let available_with_astra = [
+            built_in_settings.default_model.clone(),
+            "gpt-6-sol".to_string(),
+            "gpt-6-luna".to_string(),
+        ];
+        let stale_ignored = choose_with_server_settings(
+            Some(&stale_manifest),
+            None,
+            &available_with_astra,
+            Some(&built_in_settings),
+            false,
+            false,
+        );
+        assert_eq!(stale_ignored.default_model, built_in_settings.default_model);
+        let mut rollback_manifest = manifest("gpt-6-sol", "gpt-6-luna");
+        rollback_manifest.checked_at = "2099-01-01T00:00:00Z".to_string();
+        let rollback_honored = choose_with_server_settings(
+            Some(&rollback_manifest),
+            None,
+            &available_with_astra,
+            Some(&built_in_settings),
+            false,
+            false,
+        );
+        assert_eq!(rollback_honored.default_model, "gpt-6-sol");
+        assert_eq!(rollback_honored.default_source, Source::Published);
+
+        // When model/list is unavailable (`available.is_empty()`), server settings
+        // keep choice.astra consistent with default_model but never mark Published
+        // (so unverified models are never persisted to last-good.json).
+        let offline = choose_with_server_settings(None, None, &[], Some(&settings), true, false);
+        assert_eq!(offline.astra, "gpt-6.4-astra");
+        assert_eq!(offline.default_model, "gpt-6.4-astra");
+        assert_eq!(offline.default_source, Source::BuiltIn);
+        let persisted = updated_last_good(None, &offline);
+        assert_eq!(persisted.default_model, None);
+    }
+
+    #[test]
+    fn account_without_astra_falls_back_to_available_sol_instead_of_unavailable_astra() {
+        let available = ["gpt-6-sol", "gpt-6-luna"].map(str::to_string);
+        let choice = choose(None, None, &available);
+        assert_eq!(choice.default_model, "gpt-6-sol");
+        assert_eq!(
+            choice.default_effort,
+            crate::provider_catalog::EffortLevel::Low
+        );
+        assert_eq!(choice.default_source, Source::BuiltIn);
     }
 
     #[test]
@@ -1033,5 +1594,63 @@ mod tests {
             wire_id_for_choice("codex-terra", "gpt-5.6-terra", &choice),
             "gpt-5.6-terra"
         );
+    }
+
+    #[test]
+    fn daemon_choice_honors_live_server_settings_over_cached_manifest() {
+        let baseline = choose(None, None, &[]);
+        let mut stale_manifest = manifest("gpt-6.2-sol", "gpt-6-luna");
+        stale_manifest.checked_at = "2026-11-18T00:00:00Z".to_string();
+        let built_in_settings = crate::server_settings::codex().clone();
+
+        // Stale manifest is ignored when server settings are built-in.
+        let unchanged = resolve_daemon_choice(
+            &baseline,
+            Some(&stale_manifest),
+            &built_in_settings,
+            crate::server_settings::Origin::BuiltIn,
+        );
+        assert_eq!(unchanged.default_model, baseline.default_model);
+        assert_eq!(unchanged.default_effort, baseline.default_effort);
+
+        // Fresh manifest applies when server settings are built-in.
+        let mut fresh_manifest = manifest("gpt-7-sol", "gpt-7-luna");
+        fresh_manifest.checked_at = "2099-01-01T00:00:00Z".to_string();
+        fresh_manifest.families.astra = Some("gpt-6.4-astra".to_string());
+        fresh_manifest.defaults.codex.model = "gpt-6.4-astra".to_string();
+        fresh_manifest.defaults.codex.effort = "high".to_string();
+        let from_manifest = resolve_daemon_choice(
+            &baseline,
+            Some(&fresh_manifest),
+            &built_in_settings,
+            crate::server_settings::Origin::BuiltIn,
+        );
+        assert_eq!(from_manifest.default_model, "gpt-6.4-astra");
+        assert_eq!(
+            from_manifest.default_effort,
+            crate::provider_catalog::EffortLevel::High
+        );
+        assert_eq!(from_manifest.default_source, Source::Published);
+
+        // Cached server-settings.json takes precedence over the manifest.
+        let mut live_settings = built_in_settings;
+        live_settings.default_model = "gpt-6.5-astra".to_string();
+        live_settings.default_effort = "low".to_string();
+        live_settings
+            .families
+            .insert("astra".to_string(), "gpt-6.5-astra".to_string());
+        let from_settings = resolve_daemon_choice(
+            &baseline,
+            Some(&fresh_manifest),
+            &live_settings,
+            crate::server_settings::Origin::Cached,
+        );
+        assert_eq!(from_settings.default_model, "gpt-6.5-astra");
+        assert_eq!(from_settings.astra, "gpt-6.5-astra");
+        assert_eq!(
+            from_settings.default_effort,
+            crate::provider_catalog::EffortLevel::Low
+        );
+        assert_eq!(from_settings.default_source, Source::Published);
     }
 }

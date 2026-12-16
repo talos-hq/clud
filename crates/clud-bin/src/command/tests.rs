@@ -358,7 +358,7 @@ fn args_with_codex_catalog_default() -> Args {
 }
 
 #[test]
-fn native_codex_catalog_default_is_sol_at_low_effort() {
+fn native_codex_catalog_default_is_astra_at_medium_effort() {
     let args = args_with_codex_catalog_default();
     let target =
         crate::backend::resolve_launch_target(false, true, false, None, None, None).unwrap();
@@ -366,7 +366,7 @@ fn native_codex_catalog_default_is_sol_at_low_effort() {
     assert_eq!(
         plan.command
             .windows(2)
-            .filter(|pair| pair == &["-m", "gpt-6-sol"])
+            .filter(|pair| pair == &["-m", "gpt-6.3-astra"])
             .count(),
         1,
         "{}",
@@ -375,7 +375,7 @@ fn native_codex_catalog_default_is_sol_at_low_effort() {
     assert_eq!(
         plan.command
             .windows(2)
-            .filter(|pair| pair == &["-c", "model_reasoning_effort=\"low\""])
+            .filter(|pair| pair == &["-c", "model_reasoning_effort=\"medium\""])
             .count(),
         1,
         "{}",
@@ -384,17 +384,17 @@ fn native_codex_catalog_default_is_sol_at_low_effort() {
     assert!(!plan
         .command
         .iter()
-        .any(|arg| arg.contains("terra") || arg == "medium"));
+        .any(|arg| arg.contains("terra") || arg == "low"));
 }
 
 #[test]
-fn codex_through_claude_catalog_default_is_sol_at_low_effort() {
+fn codex_through_claude_catalog_default_is_astra_at_medium_effort() {
     let args = args_with_codex_catalog_default();
     let plan = build_launch_plan_for_target(&args, bridge_target(), "claude");
     assert_eq!(
         plan.command
             .windows(2)
-            .filter(|pair| pair == &["--model", "clud-claude-codex-sol"])
+            .filter(|pair| pair == &["--model", "clud-claude-codex-astra"])
             .count(),
         1,
         "{}",
@@ -403,7 +403,7 @@ fn codex_through_claude_catalog_default_is_sol_at_low_effort() {
     assert_eq!(
         plan.command
             .windows(2)
-            .filter(|pair| pair == &["--effort", "low"])
+            .filter(|pair| pair == &["--effort", "medium"])
             .count(),
         1,
         "{}",
@@ -412,7 +412,7 @@ fn codex_through_claude_catalog_default_is_sol_at_low_effort() {
     assert!(!plan
         .command
         .iter()
-        .any(|arg| arg.contains("terra") || arg == "medium"));
+        .any(|arg| arg.contains("terra") || arg == "low"));
 }
 
 fn deepseek_harness_target() -> ResolvedLaunchTarget {
@@ -1044,12 +1044,12 @@ fn model_less_bridge_effort_pins_the_reviewed_default_model() {
     assert!(plan
         .command
         .windows(2)
-        .any(|pair| pair == ["--model", "clud-claude-codex-sol"]));
+        .any(|pair| pair == ["--model", "clud-claude-codex-astra"]));
     assert!(plan
         .command
         .windows(2)
         .any(|pair| pair == ["--effort", "high"]));
-    assert_eq!(plan.codex_model.as_deref(), Some("gpt-6-sol@high"));
+    assert_eq!(plan.codex_model.as_deref(), Some("gpt-6.3-astra@high"));
 }
 
 #[test]

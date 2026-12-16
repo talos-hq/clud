@@ -1503,13 +1503,27 @@ fn resolve_model_selection(
     // Only a launch that would otherwise fall back to the catalog default asks
     // for the served model name, so an explicit or saved model never waits on
     // the network (#1192).
-    let server_default = (direct_launch
+    let use_server_default = direct_launch
         && args.model.is_none()
-        && saved_selection.and_then(|saved| saved.model).is_none())
-    .then(|| clud::server_settings::provider_default_model(launch_target.model_provider))
-    .flatten();
+        && saved_selection.and_then(|saved| saved.model).is_none();
+    let (server_default, server_default_effort) = if use_server_default {
+        if launch_target.model_provider == backend::ModelProvider::Codex {
+            let choice = clud::codex_runtime::active_choice();
+            (
+                Some(choice.default_model.as_str()),
+                Some(choice.default_effort),
+            )
+        } else {
+            (
+                clud::server_settings::provider_default_model(launch_target.model_provider),
+                clud::server_settings::provider_default_effort(launch_target.model_provider),
+            )
+        }
+    } else {
+        (None, None)
+    };
     args.resolved_model_selection =
-        match clud::provider_catalog::resolve_for_launch_with_server_default(
+        match clud::provider_catalog::resolve_for_launch_with_server_defaults(
             launch_target.model_provider,
             args.model.as_deref(),
             args.effort.as_deref(),
@@ -1517,6 +1531,7 @@ fn resolve_model_selection(
             saved_selection,
             direct_launch,
             server_default,
+            server_default_effort,
         ) {
             Ok(selection) => selection,
             Err(error) => {
@@ -2482,8 +2497,25 @@ fn print_dry_run_and_exit(
         // provider's model would spawn `codex` for nothing (#2756).
         "codex_model_source": plan.model_selection.as_ref()
             .filter(|selection| selection.provider == backend::ModelProvider::Codex)
-            .and_then(|selection| selection.model.as_deref())
-            .and_then(|model| clud::codex_runtime::active_choice().source_for(model))
+            .and_then(|selection| {
+                let choice = clud::codex_runtime::active_choice();
+                selection
+                    .model
+                    .as_deref()
+                    .and_then(|model| choice.source_for(model))
+                    .or_else(|| {
+                        selection
+                            .wire_model
+                            .as_deref()
+                            .and_then(|wire| choice.cli_id_for_wire_id(wire))
+                            .and_then(|cli_id| choice.source_for(cli_id))
+                    })
+                    .or_else(|| {
+                        (selection.model_source
+                            == Some(clud::provider_catalog::SelectionSource::ServerDefault))
+                        .then_some(choice.default_source)
+                    })
+            })
             .map(clud::codex_runtime::Source::as_str),
         // The cost boundary, auditable without a paid request: every
         // model this launch may reach, not just the one it starts on

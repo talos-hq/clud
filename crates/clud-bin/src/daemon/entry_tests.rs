@@ -558,8 +558,10 @@ fn repeat_command_pins_the_resolved_codex_catalog_default() {
     let command = build_repeat_once_command(&args, &plan).unwrap();
     assert!(command
         .windows(2)
-        .any(|part| part == ["--model", "gpt-6-sol"]));
-    assert!(command.windows(2).any(|part| part == ["--effort", "low"]));
+        .any(|part| part == ["--model", "gpt-6.3-astra"]));
+    assert!(command
+        .windows(2)
+        .any(|part| part == ["--effort", "medium"]));
     assert!(!command
         .iter()
         .any(|part| part.contains("terra") || part == "high"));

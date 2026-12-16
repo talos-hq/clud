@@ -82,6 +82,29 @@ def observed_model_ids() -> set[str]:
     return observed
 
 
+def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
+    """Read and validate ``models/selection-policy.json``."""
+    path = policy_path or POLICY_PATH
+    policy = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(policy, dict):
+        raise ValueError("selection policy must be a JSON object")
+    blocked_ids = policy.get("blocked_chatgpt_backend_models", [])
+    if not isinstance(blocked_ids, list) or not all(
+        isinstance(value, str) for value in blocked_ids
+    ):
+        raise ValueError("invalid blocked ChatGPT backend model policy")
+    for key in ("default_codex_family", "default_codex_model", "default_codex_effort"):
+        val = policy.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"invalid {key} in selection policy")
+    return {
+        "blocked_chatgpt_backend_models": blocked_ids,
+        "default_codex_family": policy.get("default_codex_family"),
+        "default_codex_model": policy.get("default_codex_model"),
+        "default_codex_effort": policy.get("default_codex_effort"),
+    }
+
+
 def _previous_document() -> dict[str, Any] | None:
     error: Exception | None = None
     for url in MODEL_MANIFEST_URLS:
@@ -100,24 +123,44 @@ def _previous_document() -> dict[str, Any] | None:
     raise OSError("no published model manifest is reachable") from error
 
 
-def stage_site(destination: Path, *, trigger: str, now: datetime) -> str:
+def stage_site(
+    destination: Path,
+    *,
+    trigger: str,
+    now: datetime,
+    default_family: str | None = None,
+    default_model: str | None = None,
+    default_effort: str | None = None,
+) -> str:
     """Return 'publish', 'unchanged', or 'recent-manual'. Errors leave Pages untouched."""
     previous = _previous_document()
     if not should_publish(previous, now=now, trigger=trigger):
         return "recent-manual"
     checked_at = now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
-    blocked_ids = policy["blocked_chatgpt_backend_models"]
-    if not isinstance(blocked_ids, list) or not all(
-        isinstance(value, str) for value in blocked_ids
-    ):
-        raise ValueError("invalid blocked ChatGPT backend model policy")
+    policy = load_policy()
+    explicit_family = (default_family or "").strip()
+    explicit_model = (default_model or "").strip()
+    effective_family = explicit_family or policy["default_codex_family"]
+    effective_model = explicit_model or (
+        None if explicit_family else policy["default_codex_model"]
+    )
+    effective_effort = (default_effort or "").strip() or policy["default_codex_effort"]
     document = merge_manifest(
-        previous, observed_model_ids(), checked_at=checked_at, trigger=trigger,
-        blocked_ids=blocked_ids,
+        previous,
+        observed_model_ids(),
+        checked_at=checked_at,
+        trigger=trigger,
+        blocked_ids=policy["blocked_chatgpt_backend_models"],
+        default_family=effective_family,
+        default_model=effective_model,
+        default_effort=effective_effort,
     )
     validate_manifest(document)
-    if previous and previous.get("families") == document["families"]:
+    if (
+        previous
+        and previous.get("families") == document["families"]
+        and previous.get("defaults") == document["defaults"]
+    ):
         return "unchanged"
     # Pages deployment replaces the entire site. Preserve the already-verified
     # installer subtree byte for byte, and only then add the new model document.
@@ -145,11 +188,17 @@ def main() -> None:
     parser.add_argument("destination", type=Path)
     parser.add_argument("--trigger", choices=("manual", "nightly"), required=True)
     parser.add_argument("--github-output", type=Path)
+    parser.add_argument("--default-family", default="")
+    parser.add_argument("--default-model", default="")
+    parser.add_argument("--default-effort", default="")
     args = parser.parse_args()
     result = stage_site(
         args.destination,
         trigger=args.trigger,
         now=datetime.now(timezone.utc),
+        default_family=args.default_family or None,
+        default_model=args.default_model or None,
+        default_effort=args.default_effort or None,
     )
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as output:

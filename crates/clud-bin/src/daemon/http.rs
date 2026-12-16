@@ -928,6 +928,11 @@ impl DashboardCtx {
             (Method::Get, "/v1/health") => {
                 respond_json(request, 200, br#"{"status":"ok","api_version":"v1"}"#)
             }
+            (Method::Get, "/v1/models") => respond_json(
+                request,
+                200,
+                &serde_json::to_vec(&models_document()).unwrap_or_else(|_| b"{}".to_vec()),
+            ),
             (Method::Get, crate::gh_broker::FLIGHTS_PATH) => respond_json(
                 request,
                 200,
@@ -965,6 +970,58 @@ impl DashboardCtx {
     }
 }
 
+fn models_document() -> serde_json::Value {
+    let (choice, codex_settings) = crate::codex_runtime::daemon_choice();
+    let codex_models: Vec<serde_json::Value> =
+        crate::provider_catalog::models_for_provider(crate::backend::ModelProvider::Codex)
+            .map(|entry| {
+                let wire_id =
+                    crate::codex_runtime::wire_id_for_choice(entry.cli_id, entry.wire_id, &choice);
+                let is_default = wire_id == choice.default_model;
+                let default_effort = if is_default {
+                    choice.default_effort.as_str()
+                } else {
+                    entry
+                        .default_effort
+                        .map_or("medium", crate::provider_catalog::EffortLevel::as_str)
+                };
+                serde_json::json!({
+                    "id": wire_id,
+                    "cli_id": entry.cli_id,
+                    "discovery_id": entry.discovery_id,
+                    "display_name": entry.display_name,
+                    "aliases": entry.legacy_aliases,
+                    "default": is_default,
+                    "default_effort": default_effort,
+                    "supported_efforts": entry
+                        .supported_efforts
+                        .iter()
+                        .map(|effort| effort.as_str())
+                        .collect::<Vec<_>>(),
+                    "source": choice
+                        .source_for(entry.cli_id)
+                        .map_or("built_in", crate::codex_runtime::Source::as_str),
+                })
+            })
+            .collect();
+    serde_json::json!({
+        "codex": {
+            "default_model": choice.default_model,
+            "default_effort": choice.default_effort.as_str(),
+            "default_source": choice.default_source.as_str(),
+            "server_default_model": codex_settings.default_model,
+            "server_default_effort": codex_settings.default_effort,
+            "families": {
+                "astra": choice.astra,
+                "sol": choice.sol,
+                "terra": choice.terra,
+                "luna": choice.luna,
+            },
+            "models": codex_models,
+        }
+    })
+}
+
 const OPENAPI_JSON: &str = r##"{"openapi":"3.1.0","info":{"title":"clud daemon API","version":"v1"},"paths":{"/v1/health":{"get":{"responses":{"200":{"description":"healthy"},"401":{"$ref":"#/components/responses/Error"}}}},"/v1/openapi.json":{"get":{"responses":{"200":{"description":"schema"},"401":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions":{"get":{"responses":{"200":{"description":"logical sessions","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/Session"}}}}},"401":{"$ref":"#/components/responses/Error"}}},"post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/CreateSession"}}}},"responses":{"201":{"description":"created","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Session"}}}},"400":{"$ref":"#/components/responses/Error"},"401":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"},"422":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"get":{"responses":{"200":{"description":"session","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Session"}}}},"404":{"$ref":"#/components/responses/Error"}}},"delete":{"responses":{"200":{"description":"terminated","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TerminalResponse"}}}},"404":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}/interrupt":{"post":{"responses":{"200":{"description":"interrupted","content":{"application/json":{"schema":{"$ref":"#/components/schemas/InterruptResponse"}}}},"404":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}/turns":{"post":{"parameters":[{"name":"Idempotency-Key","in":"header","required":false,"schema":{"type":"string"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/TurnRequest"}}}},"responses":{"200":{"description":"idempotent replay","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TurnResponse"}}}},"202":{"description":"started","content":{"application/json":{"schema":{"$ref":"#/components/schemas/TurnResponse"}}}},"400":{"$ref":"#/components/responses/Error"},"404":{"$ref":"#/components/responses/Error"},"409":{"$ref":"#/components/responses/Error"},"422":{"$ref":"#/components/responses/Error"}}}},"/v1/sessions/{id}/events":{"get":{"parameters":[{"name":"after","in":"query","schema":{"type":"integer","minimum":0}},{"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":128}}],"responses":{"200":{"description":"bounded cursor events","content":{"application/json":{"schema":{"$ref":"#/components/schemas/EventsResponse"}}}},"400":{"$ref":"#/components/responses/Error"},"404":{"$ref":"#/components/responses/Error"}}}}},"components":{"schemas":{"CreateSession":{"type":"object","required":["backend","cwd"],"properties":{"backend":{"enum":["claude","codex","antigravity"]},"cwd":{"type":"string","description":"existing directory; stored as canonical absolute path"},"name":{"type":"string"},"model":{"type":"string"},"safe":{"type":"boolean"}}},"Session":{"type":"object","required":["id","backend","cwd","state","generation"]},"TurnRequest":{"type":"object","required":["message"],"properties":{"message":{"type":"string","minLength":1,"maxLength":65536},"interrupt_running":{"type":"boolean"}}},"TurnResponse":{"type":"object","required":["session_id","turn_id","status"]},"InterruptResponse":{"type":"object","required":["status","forced"]},"TerminalResponse":{"type":"object","required":["status"]},"EventsResponse":{"type":"object","required":["events","next_cursor","retention_gap"],"properties":{"events":{"type":"array","items":{"$ref":"#/components/schemas/Event"}},"next_cursor":{"type":"integer"},"retention_gap":{"type":"boolean"}}},"Event":{"type":"object","required":["cursor","at_ms","kind","data"]},"Error":{"type":"object","required":["code","message"]}},"responses":{"Error":{"description":"stable API error","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}}}}}"##;
 
 fn openapi_document() -> serde_json::Value {
@@ -973,6 +1030,12 @@ fn openapi_document() -> serde_json::Value {
     let id_parameter =
         serde_json::json!({"name":"id","in":"path","required":true,"schema":{"type":"string"}});
     // Operator injection (docs/architecture/session-inject.md).
+    document["paths"]["/v1/models"] = serde_json::json!({"get":{
+        "responses":{
+            "200":{"description":"server-side resolved provider models and defaults"},
+            "401":{"$ref":"#/components/responses/Error"}
+        }
+    }});
     document["paths"]["/v1/sessions/{id}/inject"] = serde_json::json!({"post":{
         "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/InjectRequest"}}}},
         "responses":{"202":{"description":"accepted: queued, delivered or failed","content":{"application/json":{"schema":{"$ref":"#/components/schemas/InjectResponse"}}}},
