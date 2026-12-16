@@ -22,7 +22,7 @@ from tests import process
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 
 POLICY_TEXT = attest.POLICY.read_text(encoding="utf-8")
-CLIPPY = "skip_lint-linux-x64"
+LINT = "skip_lint"
 PASS = [sys.executable, "-c", "pass"]
 REPOSITORY = "talos-hq/clud"
 NUMBER = 4242
@@ -66,7 +66,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _commit(root, "ci-attestations.yml", POLICY_TEXT, "base: policy")
     _git(root, "branch", "base")
     _commit(root, "src/lib.rs", "pub fn f() {}\n", "feature")
-    Repo(root).lane("clippy").run(PASS)
+    Repo(root).lane("rust").run(PASS)
     return root
 
 
@@ -123,9 +123,8 @@ def test_first_entry_on_the_attested_tree_reduces_the_proven_job(repo: Path) -> 
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
     decision = _judge(repo, queue_head=queued)
     outputs = decision.outputs()
-    assert outputs[CLIPPY] == "true", decision.reason
-    # Only the lane that ran is credited; the Dylint legs still run hosted.
-    assert {k for k, v in outputs.items() if v == "true"} == {CLIPPY}
+    assert outputs[LINT] == "true", decision.reason
+    assert {k for k, v in outputs.items() if v == "true"} == {LINT}
 
 
 def test_a_tree_mismatch_runs_hosted(repo: Path) -> None:
@@ -136,7 +135,7 @@ def test_a_tree_mismatch_runs_hosted(repo: Path) -> None:
     merged = _git(repo, "merge-tree", "--write-tree", moved, "HEAD")
     queued = _git(repo, "commit-tree", merged, "-p", moved, "-m", "queue")
     decision = _judge(repo, queue_head=queued, base=moved)
-    assert decision.outputs()[CLIPPY] == "false"
+    assert decision.outputs()[LINT] == "false"
     assert "tree differs" in decision.reason
 
 
@@ -144,7 +143,7 @@ def test_an_untrusted_signer_runs_hosted(repo: Path) -> None:
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
     head = _git(repo, "rev-parse", "HEAD")
     decision = _judge(repo, queue_head=queued, graphql=_graphql(head, login="stranger"))
-    assert decision.outputs()[CLIPPY] == "false"
+    assert decision.outputs()[LINT] == "false"
     assert "not in the base's" in decision.reason
 
 
@@ -152,7 +151,7 @@ def test_an_unsigned_head_runs_hosted(repo: Path) -> None:
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
     head = _git(repo, "rev-parse", "HEAD")
     decision = _judge(repo, queue_head=queued, graphql=_graphql(head, valid=False))
-    assert decision.outputs()[CLIPPY] == "false"
+    assert decision.outputs()[LINT] == "false"
     assert "no GitHub-verified signature" in decision.reason
 
 
@@ -161,8 +160,8 @@ def test_a_fork_or_a_moved_head_runs_hosted(repo: Path) -> None:
     head = _git(repo, "rev-parse", "HEAD")
     fork = _judge(repo, queue_head=queued, graphql=_graphql(head, fork=True))
     moved = _judge(repo, queue_head=queued, graphql=_graphql("0" * 40))
-    assert fork.outputs()[CLIPPY] == "false"
-    assert moved.outputs()[CLIPPY] == "false"
+    assert fork.outputs()[LINT] == "false"
+    assert moved.outputs()[LINT] == "false"
 
 
 def test_a_batched_entry_runs_hosted(repo: Path) -> None:
@@ -171,7 +170,7 @@ def test_a_batched_entry_runs_hosted(repo: Path) -> None:
     earlier = _git(repo, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "entry 1")
     queued = _squash(repo, "HEAD", earlier)
     decision = _judge(repo, queue_head=queued)
-    assert decision.outputs()[CLIPPY] == "false"
+    assert decision.outputs()[LINT] == "false"
     assert "batched" in decision.reason
 
 
@@ -179,22 +178,22 @@ def test_shadow_reports_the_decision_but_reduces_nothing(repo: Path) -> None:
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
     shadow = attest_queue.QueuePolicy("shadow", SIGNERS.signers)
     decision = _judge(repo, queue_head=queued, policy=shadow)
-    assert "proves ci.yml:lint-linux-x64" in decision.reason
+    assert "proves ci.yml:lint" in decision.reason
     assert set(decision.outputs().values()) == {"false"}
 
 
 def test_a_head_that_edits_the_queue_switch_is_untrusted(repo: Path) -> None:
     _commit(repo, attest_queue.QUEUE_POLICY, 'forward = "on"\n', "turn it on")
-    Repo(repo).lane("clippy").run(PASS)
+    Repo(repo).lane("rust").run(PASS)
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
     decision = _judge(repo, queue_head=queued)
-    assert decision.outputs()[CLIPPY] == "false"
+    assert decision.outputs()[LINT] == "false"
 
 
 def test_an_unattested_head_runs_hosted(repo: Path) -> None:
     _commit(repo, "src/lib.rs", "pub fn g() {}\n", "after the stamp")
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
-    assert _judge(repo, queue_head=queued).outputs()[CLIPPY] == "false"
+    assert _judge(repo, queue_head=queued).outputs()[LINT] == "false"
 
 
 def test_the_switch_file_enables_signed_forwarding() -> None:

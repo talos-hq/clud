@@ -1,11 +1,25 @@
-"""Bundle the separately-built web terminal next to clud in desktop wheels."""
+"""Bundle and content-hash cache the separately-built web terminal companion."""
 
 from __future__ import annotations
 
+import hashlib
+import os
+import shutil
 import zipfile
 from pathlib import Path
+from uuid import uuid4
 
 from ci.wheel_rewrite import new_entry, rewrite_wheel, wheel_dist_info_dir
+
+#: Expected native binary format per desktop target triple for fail-closed cache validation.
+WEBTERM_TARGET_FORMATS: dict[str, tuple[str, str]] = {
+    "x86_64-pc-windows-msvc": ("pe", "x86_64"),
+    "aarch64-pc-windows-msvc": ("pe", "aarch64"),
+    "x86_64-apple-darwin": ("macho", "x86_64"),
+    "aarch64-apple-darwin": ("macho", "aarch64"),
+}
+
+_IGNORED_DIRS = frozenset({"target", ".git", "__pycache__"})
 
 
 def desktop_target(target: str) -> bool:
@@ -14,6 +28,112 @@ def desktop_target(target: str) -> bool:
 
 def companion_name(target: str) -> str:
     return "clud-webterm.exe" if "windows" in target else "clud-webterm"
+
+
+def webterm_input_digest(
+    source_dir: Path,
+    target: str,
+    profile: str,
+    rustc_version: str,
+) -> str:
+    """Compute a deterministic content digest over all clud-webterm inputs (#3179)."""
+    hasher = hashlib.sha256()
+    for part in ("clud-webterm-v1", target, profile, rustc_version.strip()):
+        hasher.update(part.encode("utf-8") + b"\0")
+    files: list[Path] = []
+    for root, dirs, names in os.walk(source_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_DIRS)
+        root_path = Path(root)
+        for name in sorted(names):
+            candidate = root_path / name
+            if candidate.is_file() and not candidate.is_symlink():
+                files.append(candidate)
+    for path in sorted(files, key=lambda p: p.relative_to(source_dir).as_posix()):
+        rel = path.relative_to(source_dir).as_posix().encode("utf-8")
+        data = path.read_bytes()
+        hasher.update(rel + b"\0" + str(len(data)).encode("ascii") + b"\0")
+        hasher.update(data)
+    return hasher.hexdigest()[:24]
+
+
+def cached_companion_path(cache_dir: Path, target: str, profile: str, digest: str) -> Path:
+    return cache_dir / f"{target}-{profile}-{digest}-{companion_name(target)}"
+
+
+def _verify_companion_bytes(data: bytes, target: str) -> bool:
+    fmt = WEBTERM_TARGET_FORMATS.get(target)
+    if fmt is None:
+        return bool(data)
+    from installer.verify_native_assets import verify_format
+
+    kind, arch = fmt
+    try:
+        verify_format(data, kind, arch)
+    except ValueError:
+        return False
+    return True
+
+
+def restore_cached_companion(
+    cache_dir: Path,
+    destination: Path,
+    *,
+    target: str,
+    profile: str,
+    digest: str,
+) -> bool:
+    """Copy a verified cached clud-webterm binary to ``destination``. Returns True on hit."""
+    cached = cached_companion_path(cache_dir, target, profile, digest)
+    if not cached.is_file() or cached.is_symlink():
+        return False
+    try:
+        data = cached.read_bytes()
+    except OSError:
+        return False
+    if not _verify_companion_bytes(data, target):
+        print(f"webterm-cache: ignoring invalid cached binary {cached.name}", flush=True)
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(data)
+        if "windows" not in target:
+            tmp.chmod(0o755)
+        tmp.replace(destination)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
+def store_cached_companion(
+    cache_dir: Path,
+    source: Path,
+    *,
+    target: str,
+    profile: str,
+    digest: str,
+) -> Path | None:
+    """Atomically store a verified built clud-webterm binary in ``cache_dir``."""
+    if not source.is_file() or source.is_symlink():
+        return None
+    try:
+        data = source.read_bytes()
+    except OSError:
+        return None
+    if not _verify_companion_bytes(data, target):
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = cached_companion_path(cache_dir, target, profile, digest)
+    tmp = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
+    try:
+        shutil.copyfile(source, tmp)
+        if "windows" not in target:
+            tmp.chmod(0o755)
+        tmp.replace(dest)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return None
+    return dest
 
 
 def add_companion(wheel: Path, companion: Path, target: str) -> None:

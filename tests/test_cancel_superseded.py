@@ -57,5 +57,5 @@ def test_ci_runs_the_canceller_only_for_merge_groups() -> None:
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     job = workflow.split("\n  cancel-superseded:\n", 1)[1].split("\n  # ---", 1)[0]
     assert "github.event_name == 'merge_group'" in job
-    assert "python -m ci.cancel_superseded" in job
+    assert '"$py" -m ci.cancel_superseded' in job
     assert "actions: write" in job
