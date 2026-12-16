@@ -219,6 +219,10 @@ pub(super) fn launch_claimed_turn_with_client_env(
         ));
     }
     let overlay = plan.overlay;
+    let resurrect_ctx = plan.resurrect_token.map(|token| ResurrectObserveContext {
+        token,
+        cwd: session.cwd.to_string_lossy().into_owned(),
+    });
     let mut config = turn_process_config(
         plan.command,
         session.cwd.clone(),
@@ -226,11 +230,11 @@ pub(super) fn launch_claimed_turn_with_client_env(
         session_id,
         plan.unsafe_mode,
     );
-    if !plan.soul_env.is_empty() {
-        if let Some(ref mut env) = config.env {
-            env.extend(plan.soul_env);
-        }
-    }
+    apply_turn_plan_env(
+        &mut config,
+        plan.soul_env,
+        resurrect_ctx.as_ref().map(|ctx| ctx.token.as_str()),
+    );
     if backend == ApiSessionBackend::Antigravity {
         config.stderr_mode = StderrMode::Pipe;
     }
@@ -258,25 +262,18 @@ pub(super) fn launch_claimed_turn_with_client_env(
             ProcessIdentity::observe(pid).unwrap_or_else(|| ProcessIdentity::pid_only(pid)),
         );
     }
-    let drain_process = Arc::clone(&process);
-    let drain_store = store.clone();
-    let drain_session = session_id.to_string();
-    let drain_turn = turn.id.clone();
-    let log = api_turn_log_path(store.state_dir(), &drain_session, turn.generation);
-    let drain_handle = thread::spawn(move || {
-        drain_jsonl(
-            drain_process,
-            drain_store,
-            drain_session,
-            drain_turn,
-            backend,
-            log,
-        )
-    });
-    let wait_process = Arc::clone(&process);
-    let wait_store = store;
-    let wait_session = session_id.to_string();
-    let wait_turn = turn.id;
+    let log = api_turn_log_path(store.state_dir(), session_id, turn.generation);
+    let drain_handle = {
+        let (p, s, sid, tid) = (
+            Arc::clone(&process),
+            store.clone(),
+            session_id.to_string(),
+            turn.id.clone(),
+        );
+        thread::spawn(move || drain_jsonl(p, s, sid, tid, backend, log, resurrect_ctx))
+    };
+    let (wait_process, wait_session, wait_turn) =
+        (Arc::clone(&process), session_id.to_string(), turn.id);
     thread::spawn(move || {
         let _overlay = overlay;
         let code = wait_process.wait(None).unwrap_or(1);
@@ -292,10 +289,28 @@ pub(super) fn launch_claimed_turn_with_client_env(
             (0, _, _) => (ApiTurnState::Completed, "exit_0".into()),
             (code, _, _) => (ApiTurnState::Failed, format!("exit_{code}")),
         };
-        let _ = wait_store.finish_turn(&wait_session, &wait_turn, state, Some(reason));
+        let _ = store.finish_turn(&wait_session, &wait_turn, state, Some(reason));
         super::board::release_session_turn(&wait_session, &wait_turn);
     });
     Ok(process)
+}
+
+fn apply_turn_plan_env(
+    config: &mut ProcessConfig,
+    soul_env: Vec<(String, String)>,
+    resurrect_token: Option<&str>,
+) {
+    if let Some(ref mut env) = config.env {
+        if !soul_env.is_empty() {
+            env.extend(soul_env);
+        }
+        crate::resurrect::apply_token_env(env, resurrect_token);
+    }
+}
+
+struct ResurrectObserveContext {
+    token: String,
+    cwd: String,
 }
 
 fn drain_jsonl(
@@ -305,13 +320,14 @@ fn drain_jsonl(
     turn_id: String,
     backend: ApiSessionBackend,
     log_path: std::path::PathBuf,
+    resurrect: Option<ResurrectObserveContext>,
 ) -> Option<bool> {
     let mut result = None;
     let mut observe = |event: running_process::StreamEvent| {
         super::board::touch_session_turn(&session_id, &turn_id);
         let provider_output = backend != ApiSessionBackend::Antigravity
             || event.stream == running_process::StreamKind::Stdout;
-        if let Some(failed) = observe_line(
+        if let Some(failed) = observe_line_with_resurrect(
             &store,
             &session_id,
             &turn_id,
@@ -319,6 +335,7 @@ fn drain_jsonl(
             &event.line,
             &log_path,
             provider_output,
+            resurrect.as_ref(),
         ) {
             result = Some(failed);
         }
@@ -342,6 +359,7 @@ fn drain_jsonl(
     result
 }
 
+#[cfg(test)]
 fn observe_line(
     store: &ApiSessionStore,
     session_id: &str,
@@ -350,6 +368,29 @@ fn observe_line(
     bytes: &[u8],
     log_path: &Path,
     provider_output: bool,
+) -> Option<bool> {
+    observe_line_with_resurrect(
+        store,
+        session_id,
+        turn_id,
+        backend,
+        bytes,
+        log_path,
+        provider_output,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_line_with_resurrect(
+    store: &ApiSessionStore,
+    session_id: &str,
+    turn_id: &str,
+    backend: ApiSessionBackend,
+    bytes: &[u8],
+    log_path: &Path,
+    provider_output: bool,
+    resurrect: Option<&ResurrectObserveContext>,
 ) -> Option<bool> {
     append_raw_line(log_path, bytes);
     let line = String::from_utf8_lossy(bytes).to_string();
@@ -372,6 +413,16 @@ fn observe_line(
     match parse_backend_event(backend, &line) {
         BackendEvent::ProviderSessionId(id) => {
             observe_identity(store, session_id, turn_id, &id);
+            if backend == ApiSessionBackend::Codex {
+                if let Some(ctx) = resurrect {
+                    crate::resurrect::observe_codex_thread(
+                        Some(store.state_dir()),
+                        Some(&ctx.token),
+                        &id,
+                        Some(&ctx.cwd),
+                    );
+                }
+            }
         }
         BackendEvent::Opaque(value) => {
             let _ = store.append_event(

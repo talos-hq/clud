@@ -520,6 +520,14 @@ pub(crate) fn build_headless_turn_plan(
     plan.stream_json_progress = false;
     plan.prompt_summary = false;
     plan.launch_mode = LaunchMode::Subprocess;
+    // Daemon-managed headless turns must never inherit an ambient
+    // CLUD_RESURRECT_TOKEN from the daemon process environment (#3301).
+    plan.resurrect_token = args
+        .resurrect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
     Ok(plan)
 }
 
@@ -1070,6 +1078,7 @@ fn build_antigravity_launch_plan(
         pinned_from_previous_selection: false,
         route: None,
         antigravity_overlay,
+        resurrect_token: crate::resurrect::active_token(args),
     };
     plan.route = Some(crate::route_plan::resolve(
         &plan,
@@ -1786,6 +1795,7 @@ fn build_launch_plan_for_target_at(
         pinned_from_previous_selection: args.model_pin_is_from_previous_selection(),
         route: None,
         antigravity_overlay: None,
+        resurrect_token: crate::resurrect::active_token(args),
     };
     // Resolve once for every runtime renderer and dry run.
     plan.route = Some(crate::route_plan::resolve(

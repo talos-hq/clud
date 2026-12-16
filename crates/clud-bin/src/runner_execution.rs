@@ -211,6 +211,7 @@ pub fn run_plan_pty(
         .flatten();
     let mut pty_env = child_env_for_backend(plan.backend, plan.unsafe_mode);
     apply_soul_env(&mut pty_env, &plan.soul_env);
+    crate::resurrect::apply_token_env(&mut pty_env, plan.resurrect_token.as_deref());
     let (runtime, statusline_injected) = match ForegroundRuntime::start_with_statusline(
         plan,
         pty_env,
@@ -707,6 +708,7 @@ pub(super) fn start_subprocess_runtime(
     };
     let mut sub_env = child_env_for_backend(plan.backend, plan.unsafe_mode);
     apply_soul_env(&mut sub_env, &plan.soul_env);
+    crate::resurrect::apply_token_env(&mut sub_env, plan.resurrect_token.as_deref());
     ForegroundRuntime::start_with_statusline(plan, sub_env, injection.as_ref(), writer)
         .map(|(runtime, _)| runtime)
         .map_err(|error| error.to_string())

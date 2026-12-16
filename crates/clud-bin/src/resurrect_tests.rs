@@ -421,3 +421,331 @@ fn issue_3286_daemon_unreachable_classification() {
         "daemon busy"
     )));
 }
+
+#[test]
+fn issue_3300_explicit_provider_flag_blocks_foreign_harness_model_effort_and_conversation() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let mut binding = sample_binding(
+        "tok-agy",
+        "antigravity",
+        &canonical_cwd(dir.path()),
+        Some("agy-conv-1"),
+        5_000,
+    );
+    binding.model = Some("gemini-4".into());
+    binding.effort = Some("high".into());
+
+    for argv in [
+        &[
+            "clud",
+            "--provider",
+            "claude",
+            "--resurrect-token",
+            "tok-agy",
+        ][..],
+        &[
+            "clud",
+            "--provider",
+            "deepseek",
+            "--resurrect-token",
+            "tok-agy",
+        ][..],
+        &[
+            "clud",
+            "--provider",
+            "codex",
+            "--resurrect-token",
+            "tok-agy",
+        ][..],
+        &[
+            "clud",
+            "--harness",
+            "default",
+            "--provider",
+            "claude",
+            "--resurrect-token",
+            "tok-agy",
+        ][..],
+    ] {
+        let mut args = parse(argv);
+        let applied = apply_binding_to_args(&mut args, &binding, |_, _, _| true);
+        assert!(
+            applied.restored_conversation_id.is_none(),
+            "argv={argv:?} must not leak Antigravity conversation_id"
+        );
+        assert!(args.resume.is_none(), "argv={argv:?}");
+        assert!(args.model.is_none(), "argv={argv:?}");
+        assert!(args.effort.is_none(), "argv={argv:?}");
+    }
+}
+
+#[test]
+fn issue_3300_matching_provider_flag_restores_saved_binding_normally() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let cwd = canonical_cwd(dir.path());
+
+    let mut claude_binding =
+        sample_binding("tok-claude", "claude", &cwd, Some("claude-conv-1"), 5_000);
+    claude_binding.provider = Some("claude".into());
+    claude_binding.model = Some("claude-opus-4-6".into());
+    claude_binding.effort = Some("max".into());
+
+    let mut args = parse(&[
+        "clud",
+        "--provider",
+        "claude",
+        "--resurrect-token",
+        "tok-claude",
+    ]);
+    let applied = apply_binding_to_args(&mut args, &claude_binding, |_, _, _| true);
+    assert_eq!(
+        applied.restored_conversation_id.as_deref(),
+        Some("claude-conv-1")
+    );
+    assert_eq!(args.resume, Some(Some("claude-conv-1".to_string())));
+    assert_eq!(args.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(args.effort.as_deref(), Some("max"));
+
+    let mut codex_binding =
+        sample_binding("tok-codex", "codex", &cwd, Some("codex-thread-1"), 5_000);
+    codex_binding.provider = Some("codex".into());
+    codex_binding.model = Some("gpt-5.4".into());
+    codex_binding.effort = Some("high".into());
+
+    let mut codex_args = parse(&[
+        "clud",
+        "--provider",
+        "codex",
+        "--resurrect-token",
+        "tok-codex",
+    ]);
+    let applied_codex = apply_binding_to_args(&mut codex_args, &codex_binding, |_, _, _| true);
+    assert_eq!(
+        applied_codex.restored_conversation_id.as_deref(),
+        Some("codex-thread-1")
+    );
+    assert_eq!(codex_args.resume, Some(Some("codex-thread-1".to_string())));
+    assert_eq!(codex_args.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(codex_args.effort.as_deref(), Some("high"));
+
+    // Bare `--harness default` (without --provider) still restores the saved
+    // harness alongside its model/effort/conversation_id so it never leaks
+    // Antigravity settings onto a different default harness.
+    let mut agy_binding = sample_binding(
+        "tok-agy-default",
+        "antigravity",
+        &cwd,
+        Some("agy-conv-9"),
+        5_000,
+    );
+    agy_binding.model = Some("gemini-4".into());
+    let mut default_harness_args = parse(&[
+        "clud",
+        "--harness",
+        "default",
+        "--resurrect-token",
+        "tok-agy-default",
+    ]);
+    let applied_default =
+        apply_binding_to_args(&mut default_harness_args, &agy_binding, |_, _, _| true);
+    assert_eq!(
+        applied_default.restored_conversation_id.as_deref(),
+        Some("agy-conv-9")
+    );
+    assert_eq!(
+        default_harness_args.harness,
+        Some(HarnessSelection::Antigravity)
+    );
+    assert!(default_harness_args.antigravity);
+    assert_eq!(default_harness_args.model.as_deref(), Some("gemini-4"));
+}
+
+#[test]
+fn issue_3302_codex_conversation_exists_checks_sessions_store_and_falls_back_safely() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = dir.path();
+
+    // Conservative when ~/.codex/sessions does not exist.
+    assert!(conversation_exists_under(
+        home,
+        "codex",
+        "01a1a5ed-757d-7dc2-806a-accb8ba0b306",
+        home
+    ));
+
+    // Create Codex's dated rollout layout with one live sibling session.
+    let day_dir = home
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("15");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    std::fs::write(
+        day_dir.join("rollout-2026-12-15T10-00-00-01a1a5ed-live-1111.jsonl"),
+        "{\"type\":\"session_meta\"}\n",
+    )
+    .unwrap();
+
+    assert!(conversation_exists_under(
+        home,
+        "codex",
+        "01a1a5ed-live-1111",
+        home
+    ));
+    assert!(!conversation_exists_under(
+        home,
+        "codex",
+        "01a1a5ed-deleted-2222",
+        home
+    ));
+
+    let binding = sample_binding(
+        "tok-codex-deleted",
+        "codex",
+        &canonical_cwd(home),
+        Some("01a1a5ed-deleted-2222"),
+        6_000,
+    );
+    let mut args = parse(&["clud", "--resurrect-token", "tok-codex-deleted", "-c", "0"]);
+    let applied = apply_binding_to_args(&mut args, &binding, |harness, cid, cwd| {
+        conversation_exists_under(home, harness, cid, cwd)
+    });
+    assert!(applied.restored_conversation_id.is_none());
+    assert!(
+        args.resume.is_none(),
+        "must not hijack live sibling codex thread"
+    );
+    assert!(!args.continue_session);
+    assert!(!args.last);
+    let msg = applied
+        .diagnostic
+        .expect("must warn on deleted codex thread");
+    assert!(msg.contains("01a1a5ed-deleted-2222"), "{msg}");
+    assert!(msg.contains("tok-codex-deleted"), "{msg}");
+}
+
+#[test]
+fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobbering_metadata() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let db = dir.path().join("data.redb");
+    let cwd = canonical_cwd(dir.path());
+
+    // Codex PreToolUse payload uses session_id + turn_id (not thread_id).
+    let turn_payload = serde_json::json!({
+        "session_id": "01a1a5ed-codex-turn-1",
+        "turn_id": "turn-42",
+        "cwd": cwd
+    })
+    .to_string();
+    let (id, extracted_cwd, harness) = extract_hook_binding(&turn_payload).unwrap();
+    assert_eq!(id, "01a1a5ed-codex-turn-1");
+    assert!(extracted_cwd.is_some());
+    assert_eq!(harness.as_deref(), Some("codex"));
+
+    // Codex payload with transcript_path under .codex/sessions/rollout-*.jsonl.
+    let transcript_payload = serde_json::json!({
+        "session_id": "01a1a5ed-codex-rollout-2",
+        "transcript_path": "/home/alice/.codex/sessions/2026/12/15/rollout-2026-12-15T10-00-00-01a1a5ed-codex-rollout-2.jsonl",
+        "cwd": cwd
+    })
+    .to_string();
+    let (id2, _, harness2) = extract_hook_binding(&transcript_payload).unwrap();
+    assert_eq!(id2, "01a1a5ed-codex-rollout-2");
+    assert_eq!(harness2.as_deref(), Some("codex"));
+
+    // Pre-existing Codex token binding metadata must not be clobbered on live update.
+    let mut initial = sample_binding("tok-codex-meta", "codex", &cwd, None, 7_000);
+    initial.provider = Some("codex".into());
+    initial.model = Some("gpt-5.4".into());
+    initial.effort = Some("high".into());
+    initial.safe = true;
+    with_locked_registry(Some(&db), |reg| {
+        reg.upsert_terminal_session(&initial)?;
+        reg.update_terminal_session_conversation(
+            "tok-codex-meta",
+            &id,
+            Some(&cwd),
+            harness.as_deref(),
+            None,
+            7_050,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let updated = with_locked_registry(Some(&db), |reg| reg.get_terminal_session("tok-codex-meta"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        updated.conversation_id.as_deref(),
+        Some("01a1a5ed-codex-turn-1")
+    );
+    assert_eq!(updated.harness, "codex");
+    assert_eq!(updated.provider.as_deref(), Some("codex"));
+    assert_eq!(updated.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(updated.effort.as_deref(), Some("high"));
+    assert!(updated.safe);
+    assert_eq!(updated.created_unix, 7_000);
+    assert_eq!(updated.updated_unix, 7_050);
+
+    // CODEX_THREAD_ID env fallback when hook JSON omits session/thread id.
+    let minimal_payload = serde_json::json!({ "cwd": cwd }).to_string();
+    let (env_id, _, env_harness) =
+        extract_hook_binding_with_env(&minimal_payload, Some("01a1a5ed-env-thread-3")).unwrap();
+    assert_eq!(env_id, "01a1a5ed-env-thread-3");
+    assert_eq!(env_harness.as_deref(), Some("codex"));
+
+    // Inherited CODEX_THREAD_ID must NOT mislabel a foreign Claude session_id payload.
+    let foreign_claude_payload = serde_json::json!({
+        "session_id": "claude-sess-unrelated",
+        "cwd": cwd
+    })
+    .to_string();
+    let (foreign_id, _, foreign_harness) =
+        extract_hook_binding_with_env(&foreign_claude_payload, Some("01a1a5ed-outer-codex"))
+            .unwrap();
+    assert_eq!(foreign_id, "claude-sess-unrelated");
+    assert_eq!(foreign_harness, None);
+}
+
+#[test]
+fn issue_3301_apply_token_env_sets_and_replaces_resurrect_token() {
+    let mut env = vec![
+        ("PATH".to_string(), "/usr/bin".to_string()),
+        (ENV_RESURRECT_TOKEN.to_string(), "tok-old".to_string()),
+    ];
+    apply_token_env(&mut env, Some("tok-new"));
+    let tokens: Vec<&str> = env
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(ENV_RESURRECT_TOKEN))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(tokens, vec!["tok-new"]);
+
+    // Blank / None leaves existing env untouched.
+    apply_token_env(&mut env, None);
+    apply_token_env(&mut env, Some("   "));
+    let tokens_after: Vec<&str> = env
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(ENV_RESURRECT_TOKEN))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(tokens_after, vec!["tok-new"]);
+}
+
+#[test]
+fn issue_3301_build_launch_plan_populates_resurrect_token_for_antigravity_and_claude() {
+    let claude_args = parse(&["clud", "--claude", "--resurrect-token", "tok-plan-claude"]);
+    let claude_plan =
+        crate::command::build_launch_plan(&claude_args, crate::backend::Backend::Claude, "claude");
+    assert_eq!(
+        claude_plan.resurrect_token.as_deref(),
+        Some("tok-plan-claude")
+    );
+
+    let agy_args = parse(&["clud", "--antigravity", "--resurrect-token", "tok-plan-agy"]);
+    let agy_plan =
+        crate::command::build_launch_plan(&agy_args, crate::backend::Backend::Antigravity, "agy");
+    assert_eq!(agy_plan.resurrect_token.as_deref(), Some("tok-plan-agy"));
+}
