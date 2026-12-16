@@ -130,7 +130,10 @@ Missing or ambiguous targets exit 2; `--dry-run` prints the diff. The
 `/clud-edit` skill carries the agent-facing grammar.
 
 PR watcher callers select a declared session/background/foreground wait and
-required-check or all-check completion scope. An empty head check rollup stays
+required-check or all-check completion scope. Use `pr_merge_watch` or
+`ghd pr-wait OWNER/REPO#N --timeout SECONDS` for a bounded wait. Never poll
+GitHub status from an agent loop. See [ghd waits](../../../../docs/architecture/gh-watch-shim.md#ghd-waits)
+for exit handling and when to use `--until merged`. An empty head check rollup stays
 pending even if a workflow completed, bounded by the watch deadline; repositories
 without workflows retain the explicit `NO-CHECKS` exit. Before cancelling for
 failure, the watcher re-fetches the failing run and its latest attempt's jobs;

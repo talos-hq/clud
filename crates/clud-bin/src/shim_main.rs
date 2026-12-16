@@ -16,6 +16,7 @@
 
 pub(crate) mod admin_merge;
 mod dispatch;
+mod ghd_watch;
 mod info;
 
 use std::ffi::OsString;
@@ -179,6 +180,9 @@ pub(crate) mod gh_shim {
     }
 
     fn relay(session: &GhSession, args: &[OsString], recorder: &Recorder) -> i32 {
+        if let Some(code) = super::ghd_watch::run(session, args) {
+            return code;
+        }
         if let Some(code) = upgrade_watch(session, args, recorder) {
             return code;
         }
@@ -235,7 +239,9 @@ pub(crate) mod gh_shim {
     fn upgrade_watch(session: &GhSession, args: &[OsString], recorder: &Recorder) -> Option<i32> {
         if let (true, Some(watcher)) = (session.fail_fast, session.watcher.as_deref()) {
             match watch_words(args) {
-                Ok(Some(words)) => return Some(watch(watcher, &words, recorder)),
+                Ok(Some(words)) => {
+                    return Some(bundled_pr_watch(session, watcher, &words, recorder));
+                }
                 Ok(None) => {}
                 Err(code) => return Some(code),
             }
@@ -488,8 +494,20 @@ pub(crate) mod gh_shim {
         Ok(args)
     }
 
-    fn watch(clud: &Path, words: &[&str], recorder: &Recorder) -> i32 {
+    fn bundled_pr_watch(
+        session: &GhSession,
+        clud: &Path,
+        words: &[&str],
+        recorder: &Recorder,
+    ) -> i32 {
         match pr_watch_argv(words) {
+            Ok(args) if session.ghd_for_wait().is_some() => super::run_child(
+                "gh",
+                clud,
+                &args,
+                recorder,
+                &[("CLUD_PR_MERGE_WATCH_LEGACY", std::ffi::OsStr::new("1"))],
+            ),
             Ok(args) => exec(clud, &args, recorder),
             Err(value) => invalid(&value),
         }

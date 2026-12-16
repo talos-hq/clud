@@ -51,6 +51,7 @@ Exit codes:
      check-run data for several polls, or no repository could be resolved;
      the final event carries gh's stderr
  11  QUEUED: a run waited longer than `--max-queued` to start (off by default)
+     or ghd reported admission to the merge queue
  12  NOT_ENQUEUED: a followed PR's auto-merge was withdrawn before the merge
      queue took it, so nothing will merge it
  13  EJECTED: the merge queue removed the PR (the reason is
@@ -75,6 +76,11 @@ at green on the PR's own checks and only reports that the merge is pending.
 `--until merged` follows the PR directly until it merges, reporting queue
 position and state changes and a persistent UNMERGEABLE entry distinctly. It
 only observes the queue and never cancels workflow runs.
+
+With `CLUD_GH_BACKEND=ghd`, default observation uses the decisive PR wait
+from ghd 0.3.0 or newer. Exit 0 reports merged or checks passed. For a
+landing decision that needs clud's review and mergeability checks, use
+`--legacy`. To follow a queued PR to its actual merge, use `--until merged`.
 
 `--enqueue-when-ready` (opt-in) closes the gap on a repo whose merge queue is
 not fed by auto-merge: once the PR is CLEAN, non-draft and every required
@@ -184,38 +190,52 @@ import argparse
 import base64
 import fnmatch
 import json
+import math
 import os
-import socket
 import re
+import shutil
 import signal
+import socket
 import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from enum import IntEnum
 from pathlib import Path
 from typing import NoReturn, TextIO
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
-EXIT_GREEN = 0
-EXIT_REQUIRED_FAIL = 1
+
+class WatchExit(IntEnum):
+    GREEN = 0
+    REQUIRED_FAIL = 1
+    PR_CLOSED = 3
+    TIMEOUT = 4
+    GITHUB_UNREACHABLE = 10
+    QUEUED = 11
+    EJECTED = 13
+
+
+EXIT_GREEN = WatchExit.GREEN
+EXIT_REQUIRED_FAIL = WatchExit.REQUIRED_FAIL
 EXIT_REVIEW_ACTIVITY = 2
-EXIT_PR_CLOSED = 3
-EXIT_TIMEOUT = 4
+EXIT_PR_CLOSED = WatchExit.PR_CLOSED
+EXIT_TIMEOUT = WatchExit.TIMEOUT
 EXIT_APPROVAL_REQUIRED = 5
 EXIT_NEVER_REPORTED = 6
 EXIT_STALE = 7
 EXIT_NO_CHECKS = 8
 EXIT_CONFLICT = 9
-EXIT_GITHUB_UNREACHABLE = 10
-EXIT_QUEUED = 11
+EXIT_GITHUB_UNREACHABLE = WatchExit.GITHUB_UNREACHABLE
+EXIT_QUEUED = WatchExit.QUEUED
 # #2035: a followed PR lost its auto-merge before it was queued, so nothing
 # will merge it.
 EXIT_NOT_ENQUEUED = 12
 # #2035: the merge queue removed the PR, or a required check failed on its
 # merge-group commit.
-EXIT_EJECTED = 13
+EXIT_EJECTED = WatchExit.EJECTED
 EXIT_UNMERGEABLE = 14
 # sysexits EX_USAGE. argparse exits 2 on a usage error, which is also this
 # tool's "new review activity" verdict, so a bad flag read as a review (#1331).
@@ -5106,6 +5126,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=20,
         help="seconds between polls (default 20)",
     )
+    p.add_argument("--legacy", action="store_true", help="use clud's bundled PR watcher")
     p.add_argument(
         "--timeout",
         type=int,
@@ -5299,6 +5320,117 @@ def _print_triggers(repo: str | None, base: str) -> int:
     return EXIT_GREEN
 
 
+_GHD_MAX_TIMEOUT = 1800
+_GHD_VERSION = re.compile(r"^ghd (\d+)\.(\d+)\.(\d+)(-[\w.-]+)?(?:\+[\w.-]+)?(?:\s|$)")
+_GHD_EXITS = {
+    (0, "checks_passed"): WatchExit.GREEN,
+    (0, "merged"): WatchExit.GREEN,
+    (3, "queued"): WatchExit.QUEUED,
+    (4, "timeout"): WatchExit.TIMEOUT,
+    (10, "check_failed"): WatchExit.REQUIRED_FAIL,
+    (10, "dequeued"): WatchExit.EJECTED,
+    (10, "closed"): WatchExit.PR_CLOSED,
+}
+_GHD_FALLBACK = {
+    (11, "github_not_found"),
+    (11, "github_forbidden"),
+    (12, "github_auth_required"),
+}
+
+
+def _ghd_eligible(ns: argparse.Namespace, opts: CancelOptions) -> bool:
+    # Explicit legacy policies are only implemented by the bundled watcher.
+    return (
+        os.environ.get("CLUD_GH_BACKEND") == "ghd"
+        and os.environ.get("GH_HOST", "").lower() in {"", "github.com"}
+        and os.environ.get("CLUD_PR_MERGE_WATCH_LEGACY") != "1"
+        and not ns.legacy
+        and ns.merge_wait
+        and not any((ns.until, ns.land_when_ready, ns.enqueue_when_ready, opts.on))
+        and ns.require is None
+        and ns.max_queued is None
+        and ns.no_checks_grace == DEFAULT_NO_CHECKS_GRACE_SEC
+        and ns.coderabbit_wait == DEFAULT_CODERABBIT_WAIT_SEC
+        and ns.broker_wait
+        and ns.timeout > 0
+    )
+
+
+def _ghd_supported(executable: str, log: WatchLog, deadline: float) -> bool:
+    try:
+        probe = RunningProcess.run(
+            [executable, "--version"], capture_output=True, stderr=PIPE, text=True,
+            timeout=min(2.0, max(0.001, deadline - time.monotonic())),
+        )
+    except (OSError, RuntimeError, TimeoutError, TimeoutExpired):
+        return False
+    version = _GHD_VERSION.match(probe.stdout or "")
+    if probe.returncode != 0 or version is None:
+        return False
+    major, minor, patch, prerelease = version.groups()
+    release = (int(major), int(minor), int(patch))
+    supported = release > (0, 3, 0) or (release == (0, 3, 0) and prerelease is None)
+    if not supported:
+        log.emit("ghd_fallback", reason="unsupported_version")
+    return supported
+
+
+def _ghd_result(code: int, stdout: str, log: WatchLog) -> WatchExit | None:
+    try:
+        document = json.loads(stdout)
+    except (ValueError, TypeError):
+        document = {}
+    if not isinstance(document, dict):
+        document = {}
+    outcome, reason = document.get("outcome"), document.get("reason")
+    if code in {11, 12} and isinstance(reason, str) and (code, reason) in _GHD_FALLBACK:
+        log.emit("ghd_fallback", reason=reason, ghd_exit=code)
+        return None
+    verdict = _GHD_EXITS.get((code, outcome)) if isinstance(outcome, str) else None
+    if verdict is None:
+        print(f"GITHUB-UNREACHABLE  ghd pr-wait returned exit {code} without a known result")
+        verdict, outcome = WatchExit.GITHUB_UNREACHABLE, "github_unreachable"
+    else:
+        label = "PR-STATE" if outcome in {"merged", "closed"} else "GHD"
+        print(f"{label}  {outcome.upper()}")
+        checks = document.get("failing_checks")
+        if verdict == WatchExit.REQUIRED_FAIL and isinstance(checks, list):
+            for check in checks:
+                if isinstance(check, dict):
+                    print(f"FAIL  {check.get('name', '')} {check.get('url', '')}".rstrip())
+    log.emit("EXIT", code=verdict, reason=outcome, ghd_exit=code, result=document)
+    log.close()
+    return verdict
+
+
+def _ghd_watch(repo: str, pr: int, deadline: float, log: WatchLog) -> WatchExit | None:
+    executable = shutil.which("ghd")
+    if executable is None or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
+        return None
+    if not _ghd_supported(executable, log, deadline):
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _ghd_result(4, '{"outcome":"timeout"}', log)
+    seconds = min(_GHD_MAX_TIMEOUT, math.ceil(remaining))
+    try:
+        result = RunningProcess.run(
+            [executable, "pr-wait", f"{repo}#{pr}", "--timeout", str(seconds)],
+            capture_output=True, stderr=PIPE, text=True, timeout=min(remaining, seconds + 30),
+        )
+    except (TimeoutError, TimeoutExpired):
+        if seconds < remaining:
+            log.emit("ghd_fallback", reason="child_timeout")
+            return None
+        return _ghd_result(4, '{"outcome":"timeout"}', log)
+    except (OSError, RuntimeError):
+        return None
+    if result.returncode == 4 and seconds < remaining:
+        log.emit("ghd_fallback", reason="ghd_timeout_cap")
+        return None
+    return _ghd_result(result.returncode, result.stdout or "", log)
+
+
 def main(argv: list[str] | None = None) -> int:
     global FOLLOW, MERGE_WAIT, EXPLICIT_MERGE_WAIT, QUIET, ENQUEUE_WHEN_READY, MAX_ENQUEUES
     global LAND_WHEN_READY, MERGE_METHOD, KEEP_BRANCH
@@ -5326,7 +5458,14 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_GREEN
     install_kill_handlers()
     try:
-        FOLLOW = (ns.interval, time.monotonic() + ns.timeout)
+        deadline = time.monotonic() + ns.timeout
+        if _ghd_eligible(ns, opts):
+            delegated = _ghd_watch(repo, pr_number, deadline, log)
+            if delegated is not None:
+                return delegated
+            if time.monotonic() >= deadline:
+                _finish_exit(EXIT_TIMEOUT, "timeout", log)
+        FOLLOW = (ns.interval, deadline)
         MERGE_WAIT = ns.merge_wait
         LAND_WHEN_READY = ns.land_when_ready
         MERGE_METHOD = ns.merge_method
@@ -5340,7 +5479,7 @@ def main(argv: list[str] | None = None) -> int:
             pr_number,
             repo,
             ns.interval,
-            ns.timeout,
+            max(0, math.ceil(deadline - time.monotonic())),
             ns.require,
             opts,
             log,

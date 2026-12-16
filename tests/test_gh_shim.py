@@ -44,6 +44,141 @@ def _session(alias: Path) -> dict[str, str]:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.parametrize(
+    ("args", "code", "body", "checks", "expected", "delegated"),
+    [
+        (
+            ["pr", "checks", "7", "--watch"],
+            0,
+            '{"outcome":"checks_passed"}',
+            '[{"bucket":"pass","name":"build","link":""}]',
+            0,
+            "pr-wait",
+        ),
+        (
+            ["pr", "checks", "7", "--watch"],
+            3,
+            '{"outcome":"queued"}',
+            '[{"bucket":"pending","name":"build","link":""}]',
+            93,
+            "pr-wait",
+        ),
+        (["pr", "checks", "7", "--watch"], 4, '{"outcome":"timeout"}', "[]", 8, "pr-wait"),
+        (
+            ["pr", "checks", "7", "--watch"],
+            10,
+            '{"outcome":"check_failed"}',
+            '[{"bucket":"fail","name":"build","link":""}]',
+            1,
+            "pr-wait",
+        ),
+        (["pr", "checks", "7", "--watch", "--required"], 0, "{}", "[]", 94, None),
+        (
+            ["run", "watch", "7", "--exit-status"],
+            10,
+            '{"state":"completed","conclusion":"failure"}',
+            "[]",
+            1,
+            "wait",
+        ),
+        (
+            ["run", "watch", "7", "--exit-status"],
+            0,
+            '{"state":"completed","conclusion":"skipped"}',
+            "[]",
+            1,
+            "wait",
+        ),
+        (
+            ["run", "watch", "7"],
+            10,
+            '{"state":"completed","conclusion":"failure"}',
+            "[]",
+            0,
+            "wait",
+        ),
+        (["run", "watch", "7"], 0, '{"state":"completed","conclusion":"success"}', "[]", 0, "wait"),
+    ],
+)
+def test_ghd_watch_delegation(
+    tmp_path: Path,
+    args: list[str],
+    code: int,
+    body: str,
+    checks: str,
+    expected: int,
+    delegated: str | None,
+) -> None:
+    alias = _alias(tmp_path)
+    real_gh = tmp_path / "real-gh"
+    real_gh.write_text(
+        f"""#!/bin/sh
+case "$*" in
+    *--watch*) exit 93 ;;
+    *'--json bucket,name,link'*) printf '%s\\n' '{checks}'; exit 0 ;;
+esac
+exit 93
+""",
+        encoding="utf-8",
+    )
+    fake_clud = tmp_path / "fake-clud"
+    fake_clud.write_text(
+        '#!/bin/sh\n[ "$CLUD_PR_MERGE_WATCH_LEGACY" = 1 ] || exit 95\nexit 94\n',
+        encoding="utf-8",
+    )
+    ghd = tmp_path / "ghd"
+    ghd.write_text(
+        f"""#!/bin/sh
+case "$1" in
+    --version) echo 'ghd 0.3.0 (linux)'; exit 0 ;;
+    gh) shift; exec "$GHD_REAL_GH" "$@" ;;
+esac
+printf '%s\\n' "$@" > "$WATCH_LOG"
+printf '%s\\n' '{body}'
+exit {code}
+""",
+        encoding="utf-8",
+    )
+    for binary in (real_gh, fake_clud, ghd):
+        binary.chmod(0o755)
+    log = tmp_path / "wait-args"
+    env = (
+        os.environ.copy()
+        | _session(alias)
+        | {
+            "CLUD_GH_BACKEND": "ghd",
+            "CLUD_GH_SHIM_TARGET": str(real_gh),
+            "CLUD_EXE": str(fake_clud),
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "WATCH_LOG": str(log),
+        }
+    )
+    result = process.run(
+        [str(alias), *args, "-R", "o/r"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == expected, result
+    if delegated == "pr-wait":
+        assert log.read_text().splitlines() == ["pr-wait", "o/r#7", "--timeout", "1800"]
+    elif delegated == "wait":
+        assert log.read_text().splitlines() == [
+            "wait",
+            "run",
+            "o/r#7",
+            "--until",
+            "completed",
+            "--timeout",
+            "1800",
+        ]
+    else:
+        assert not log.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
 def test_pr_checks_watch_routes_to_bundled_watcher_and_preserves_exit(tmp_path: Path) -> None:
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir()

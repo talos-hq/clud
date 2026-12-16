@@ -46,11 +46,40 @@ any miss relays the call unchanged. After a call that may write, the alias
 also asks the broker to revalidate its cache; see
 [gh-read-broker.md](gh-read-broker.md).
 
+## ghd waits
+
+With `CLUD_GH_BACKEND=ghd`, the shim probes `ghd --version` with a two-second
+deadline. With ghd 0.3.0 or newer, a numeric `gh pr checks N --watch` on
+GitHub.com uses `ghd pr-wait OWNER/REPO#N`. An explicit `-R` supplies the
+repository. Otherwise the real gh resolves its default repository.
+
+A decisive PR event can arrive while advisory checks are still running. After
+ghd reports a PR event, the shim reads the check buckets once from gh. If
+checks still need to finish, the real gh continues the original command within
+the remaining deadline. The shim returns 0 for success, 1 for failure and 8
+when its deadline expires. With `--fail-fast`, a reported check failure can
+finish the wait immediately. Check filters, output options and custom refresh
+intervals stay on their existing paths.
+
+The bundled `pr_merge_watch` tool uses the same ghd version requirement for
+default observation in a ghd session. It translates the decisive outcome to
+its own exit status and records the result in the watch log. Queue admission
+returns 11 and is an intermediate result. Use `--until merged` to follow
+the merge itself, or `--legacy` to use clud's review and mergeability checks.
+Explicit cancellation, landing and custom check policies use the bundled
+watcher. ghd 0.3.0 accepts up to 1,800 seconds per wait. If a longer tool
+deadline has time remaining after ghd times out, the bundled watcher uses it.
+
 ## `gh run watch`
+
+`gh run watch RUN_ID [-R OWNER/REPO] [--exit-status]` uses
+`ghd wait run OWNER/REPO#RUN_ID --until completed` on the same backend.
+The completed run's conclusion controls the exit status when `--exit-status`
+is present. A deadline returns 124.
 
 `gh run watch <id>` re-reads the run over REST every 3 seconds (`-i`) for
 as long as the run lasts, with no ETag. A few agents watching runs this way
-drained the shared 5,000/h core limit. The alias therefore hands it to
+drained the shared 5,000/h core limit. The alias's bundled fallback is
 `CLUD_EXE tool run github/run_watch.py <id> [--repo R] [--interval N]`.
 The bundled watcher polls at least 30 s apart, revalidates with ETags, and
 exits 124 on a resumable timeout. This upgrade does not depend on
@@ -59,7 +88,7 @@ is implied (the watcher exits 1 when the run fails) and `--compact` is
 dropped. A run watch the watcher cannot take is refused with exit 2 and a
 message naming `github/run_watch.py` and `github/pr_merge_watch.py`. That
 covers no run id (gh would prompt), an unknown flag, non-UTF-8 arguments,
-and a session without `CLUD_EXE`. It is never relayed to the real `gh`
+and a session without `CLUD_EXE`. The fallback never relays to the real `gh`
 ([DD-222](../DESIGN_DECISIONS.md#dd-222-the-read-broker-sits-in-front-of-the-ghd-backend-and-gh-run-watch-is-upgraded)).
 `gh_shim::run_watch_argv` is the translation. `shim_main/gh_relay_tests.rs`
 and `tests/test_gh_shim.py` pin it.
