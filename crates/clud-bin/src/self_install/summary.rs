@@ -76,7 +76,7 @@ impl Facts {
             source: plan.source_label.clone(),
             sha256: plan.source_sha256.clone(),
             path_edit: plan.path_proposal.clone(),
-            prompt_engine: crate::managed_lokr::preview(),
+            prompt_engine: crate::secret_prompt::lokr_preview(),
         }
     }
 

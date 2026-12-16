@@ -215,7 +215,7 @@ pub(crate) fn run(options: &SudoOptions) -> i32 {
         println!(
             "Authentication Required\nRun as administrator: {}\nPrompt engine: {}\nIf clud is already elevated: run it directly.\nOtherwise: a lokr consent window (no password field; Just this once | This session | 8 hours | 24 hours, default once), then the Windows UAC prompt for an elevated clud broker, which runs the command and relays its output.",
             display_command(&command),
-            crate::managed_lokr::preview()
+            super::lokr::preview()
         );
         return 0;
     }

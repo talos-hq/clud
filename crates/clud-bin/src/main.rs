@@ -20,6 +20,17 @@ fn main() {
     if let Some(code) = multicall::maybe_run(&argv) {
         std::process::exit(code);
     }
+    // #3103: dispatch internal in-process `lokr` invocations before clap so
+    // `--version`, `--dry-run`, and `request --session` never collide with
+    // clud's global flags or incur CLI startup overhead.
+    if argv.get(1).and_then(|s| s.to_str()) == Some("secrets-lokr") {
+        let rest: Vec<String> = argv
+            .iter()
+            .skip(2)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        std::process::exit(clud::secret_prompt::run_embedded_lokr(&rest));
+    }
     // #1743: a session launched by an older clud keeps its alias dir until
     // something relinks it. Its statusline, hooks and `clud tool` calls run
     // the installed clud by path, so the first of them after an upgrade
@@ -691,6 +702,7 @@ fn dispatch_credential_command(args: &args::Args) -> Option<i32> {
         args::Command::Sudo(options) => clud::secret_prompt::run_sudo(options),
         args::Command::SecretsMcp => clud::secrets_catalog::serve(),
         args::Command::SecretsDaemon => clud::secrets_catalog::daemon(),
+        args::Command::SecretsLokr { args } => clud::secret_prompt::run_embedded_lokr(args),
         args::Command::Mcp { subcommand } => clud::mcp_serve::run_command(args, subcommand),
         args::Command::ComputerUse { action } => clud::computer_use::run(action),
         args::Command::PrCheck => {

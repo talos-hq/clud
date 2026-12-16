@@ -170,7 +170,7 @@ def run_first_install(argv: list[str], env: dict[str, str], destination: Path):
 
 
 def installed_lokr_path(env: dict[str, str], destination: Path) -> Path:
-    """Use the selected bundle's preview, allowing older cached lokr versions."""
+    """Verify the installed clud binary reports the linked in-process lokr (#3103)."""
     sink = destination.parent / "preview-must-not-exist"
     preview = run_process(
         [
@@ -198,13 +198,10 @@ def installed_lokr_path(env: dict[str, str], destination: Path) -> Path:
         ),
         "",
     )
-    assert engine.startswith("Prompt engine: bundled lokr "), engine
-    companion = Path(engine.partition(" at ")[2])
-    home = Path(env["USERPROFILE"] if sys.platform == "win32" else env["HOME"])
-    assert companion.parent.parent == home / ".clud/libexec/lokr"
-    assert companion.is_file()
+    assert engine.startswith("Prompt engine: linked lokr "), engine
+    assert "(in-process)" in engine, engine
     assert not sink.exists()
-    return companion
+    return destination
 
 
 def assert_crlf(output: bytes) -> None:
@@ -459,7 +456,7 @@ def test_installed_lokr_release_accepts_headless_probe(installer_target) -> None
     assert installed.returncode == 0, installed.stderr.decode(errors="replace")
     companion = installed_lokr_path(env, destination)
     probe = run_process(
-        [str(companion), "--dry-run"],
+        [str(companion), "secrets-lokr", "--dry-run"],
         env=env,
         capture_output=True,
         timeout=30,
@@ -469,7 +466,7 @@ def test_installed_lokr_release_accepts_headless_probe(installer_target) -> None
     report = json.loads(probe.stdout)
     assert report["status"] == "ok"
     assert report["interactive"] is False
-    assert companion.parent.name.startswith(f"{report['version']}-")
+    assert report["version"]
 
 
 def test_interrupted_commit_restores_backup_before_reinstall(installer_target) -> None:
