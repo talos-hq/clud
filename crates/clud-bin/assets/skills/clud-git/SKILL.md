@@ -27,6 +27,13 @@ Once the PR head matches, confirm the feature branch still points at that commit
 
 Pass the PR URL and verified head SHA to the repository's merge mechanism or authorized watcher. Queue admission, auto-merge and direct merges each follow repository policy and user authorization. Auto-merge enabled and queue admission are intermediate states. When the task requires a merge, observe the PR by explicit repository and number until it merges or a blocker requires intervention. Recheck the PR head before any merge or queue action. On fixup, confirm ownership and check out the feature branch again, fix and validate, then repeat publication and handoff for the new SHA. After merge, retire the branch from the checkout with `"$CLUD_EXE" gc branches --retire`. For PR-only work, return the verified URL once publication and checkout release have been handled.
 
+**Merge-queue push vs ambiguous intent:**
+
+- **If the user asks to push a change (or push a PR / PR stack):** push it **all the way into the merge queue** — do not stop at a bare `git push` or leave the PR / stacked rollup PR parked in draft. Flip any draft PR to ready (`gh pr ready <PR>`), wait for required checks to turn green, and submit it to the merge queue (`"$CLUD_EXE" tool run github/pr_merge.py -- <PR> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <PR> --auto --squash` per repository policy; never bypass protections with `--admin`).
+- **If delivery intent is ambiguous** (the user did not specify whether to stop at a draft/open PR or push into the merge queue): **raise an explicit question to the user**:
+
+  > Do you want to push this PR (or PR stack(s)) to the merge queue?
+
 ## Do you need a worktree at all?
 
 Default: **no**. Work in the current checkout, on a branch: `git fetch origin && git switch -c <branch> origin/main` when the tree is clean. A fresh worktree starts with a cold Cargo `target/`: on clud, 46–72 s and 889 MB for a `check` alone, more for a test build (#1685, `docs/architecture/skill-system.md`). Read-only work (triage, review, investigation) reads at a revision with `git show <rev>:<path>`, `git grep <pattern> <rev>` and `gh`, and never needs a checkout.

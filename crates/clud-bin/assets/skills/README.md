@@ -40,6 +40,11 @@ every backend's skills dir on launch. `clud-loop` was retired once
 - [clud-issue-triage/](clud-issue-triage/README.md) - Triage GitHub issues:
   close ones that are clearly resolved and silently file follow-ups for
   un-addressed CodeRabbit comments; supports single, last-week, or all.
+- [clud-pr-stack/](clud-pr-stack/SKILL.md) - Reduce hosted CI validation runs
+  from `N` down to `N/5` by attesting and holding up to 5 individual sub-PRs as
+  drafts, then landing one stacked rollup PR per batch through normal CI and
+  merge-queue flow to auto-close every sub-PR and issue on merge (never
+  admin-merge).
 - [clud-tag-release/](clud-tag-release/README.md) - Observe automatic clud
   releases, recover missing handoffs, or manually tag other tag-driven repos.
 - [clud-docker-rust-app-dev/](clud-docker-rust-app-dev/README.md) - Build a

@@ -190,7 +190,13 @@ does not currently expose an equivalent instruction channel.
 For implementation tasks in a repository with a remote, finish the delivery:
 branch from the default branch when appropriate, commit, run the repository's
 validation, push and open a PR referencing the issue (`Closes #N` for the
-final fix). Both landing modes direct the agent to the bundled `clud-git`
+final fix). When the user says to push a change (or push a PR / PR stack),
+push it all the way into the merge queue (flip any draft PR or stacked rollup
+PR to ready with `gh pr ready`, wait for required checks to pass, and enqueue
+with `github/pr_merge.py --match-head-commit <head-sha>` or `gh pr merge --auto`);
+if whether to push into the merge queue is ambiguous, raise an explicit question
+to the user: `Do you want to push this PR (or PR stack(s)) to the merge queue?`.
+Both landing modes direct the agent to the bundled `clud-git`
 skill. It verifies that the open PR holds the intended commit and returns a
 clean checkout to the default branch before the wait, keeping the feature
 branch available for fixes. Observe hosted checks with `github/pr_merge_watch.py`, fix failures,
