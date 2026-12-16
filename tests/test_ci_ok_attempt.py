@@ -58,8 +58,9 @@ process.env.GITHUB_RUN_ATTEMPT = '2';
 """
     harness = harness.replace("CONCLUSION", json.dumps(conclusion))
     harness = harness.replace("JOBS", json.dumps(jobs))
+    # Hang ceiling only: node start-up is slow on a loaded runner.
     result = process.run(
         ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stderr
