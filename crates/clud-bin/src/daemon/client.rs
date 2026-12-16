@@ -1220,7 +1220,7 @@ fn send_resurrect_gc_with_timeout(
     timeout: Duration,
 ) -> io::Result<GcReply> {
     let request = DaemonRequest::Gc { payload };
-    match send_daemon_request_over_tcp(state_dir, &request, Some(timeout))? {
+    match send_daemon_request_over_tcp(state_dir, &request, timeout, Some(MAX_RESPONSE_BYTES))? {
         DaemonResponse::Gc { reply } => Ok(reply),
         DaemonResponse::Error { message } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!(
