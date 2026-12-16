@@ -29,7 +29,8 @@ attempts. Exit 3 means the user cancelled and nothing ran.
   carry from one shell tool call to the next, so `sudo -v` followed by
   `sudo cmd` in a later call still fails. The person typing the password
   chooses how long it lasts: Just this once (the default; the next call asks
-  again), 1 hour, 8 hours or 24 hours for this clud session. `clud sudo
+  again), This session (capped at 4 hours and ending on session exit), 8 hours
+  or 24 hours for this clud session. `clud sudo
   --status` shows whether access is active and the time left; run
   `clud sudo --forget` when the privileged work is done.
 - Plain `sudo cmd`, `sudo -S`, `sudo -A`/`SUDO_ASKPASS` and `sudo -v` are
