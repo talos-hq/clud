@@ -32,7 +32,7 @@ pub fn default_trash_dir() -> std::io::Result<PathBuf> {
     Ok(home.join(".clud").join("trash"))
 }
 
-pub(super) fn state_dir(args: &Args) -> PathBuf {
+pub(crate) fn state_dir(args: &Args) -> PathBuf {
     if let Some(path) = &args.daemon_state_dir {
         return path.clone();
     }

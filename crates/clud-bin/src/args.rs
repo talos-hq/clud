@@ -1566,6 +1566,11 @@ pub enum Command {
     /// Serve Claude or Codex and optional Anthropic-compatible provider models
     /// to local API clients.
     Serve(Box<ServeArgs>),
+    /// Run clud's MCP bridge over stdio without pinning a separate bridge venv (#2981).
+    Mcp {
+        #[command(subcommand)]
+        subcommand: McpSubcommand,
+    },
     /// Acquire a credential in a masked window and deliver it directly to a sink.
     Secret(crate::secret_prompt::Options),
     /// Run one command as root; a needed sudo password comes from the masked prompt.
@@ -2306,6 +2311,19 @@ pub enum ResurrectSubcommand {
     },
 }
 
+/// Subcommands under `clud mcp`. See `crates/clud-bin/src/mcp_serve.rs`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpSubcommand {
+    /// Serve clud's MCP tools over stdio, delegating to the running daemon's
+    /// binary when a newer daemon is active so bridge and daemon versions stay
+    /// aligned across upgrades (#2981).
+    Serve {
+        /// Communicate over stdin/stdout (default and currently only transport).
+        #[arg(long = "stdio")]
+        stdio: bool,
+    },
+}
+
 /// Subcommands under `clud daemon`. See `crates/clud-bin/src/daemon/`.
 #[derive(Subcommand, Debug, Clone)]
 pub enum DaemonSubcommand {
@@ -2440,6 +2458,7 @@ pub(crate) const TOP_LEVEL_SUBCOMMANDS: &[&str] = &[
     "connect",
     "gate",
     "serve",
+    "mcp",
     "do-prompt",
     "grind-scripts",
     "grind-facts",
@@ -3046,6 +3065,8 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--list",
     // `clud extern trust --list` / `--revoke` bool flags.
     "--revoke",
+    // `clud mcp serve --stdio` bool flag (#2981).
+    "--stdio",
 ];
 pub(crate) const SPLITTER_SHORT_BOOL_FLAGS: &[&str] = &["-c", "-v", "-h", "-V", "-y"];
 
