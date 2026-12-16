@@ -87,3 +87,52 @@ fn collecting_remover_clears_trees_files_and_missing_paths_without_failures() {
     assert!(failures.is_empty(), "{failures:?}");
     assert!(!tree.exists());
 }
+
+#[test]
+fn foreign_non_root_uid_denials_are_not_counted_as_actionable() {
+    let mut u = Undeletable::default();
+    u.record_with_owner(
+        Path::new("/tmp/userns/rustup"),
+        &denied(),
+        Some(101_000),
+        Some(1000),
+    );
+    assert_eq!(u.count(), 1);
+    assert_eq!(u.foreign_denied(), 1);
+    assert_eq!(u.actionable_count(), 0);
+    let line = u.summary_line().unwrap();
+    assert!(line.contains("owned by uid 101000"), "{line}");
+}
+
+#[test]
+fn root_self_and_non_permission_failures_stay_actionable() {
+    let mut u = Undeletable::default();
+    u.record_with_owner(Path::new("/tmp/root-tree"), &denied(), Some(0), Some(1000));
+    u.record_with_owner(
+        Path::new("/tmp/self-tree"),
+        &denied(),
+        Some(1000),
+        Some(1000),
+    );
+    u.record_with_owner(
+        Path::new("/tmp/io-err"),
+        &io::Error::other("busy"),
+        Some(101_000),
+        Some(1000),
+    );
+    assert_eq!(u.count(), 3);
+    assert_eq!(u.foreign_denied(), 0);
+    assert_eq!(u.actionable_count(), 3);
+}
+
+#[test]
+fn merge_preserves_foreign_denied_accounting() {
+    let mut a = Undeletable::default();
+    a.record_with_owner(Path::new("/a"), &denied(), Some(101_000), Some(1000));
+    let mut b = Undeletable::default();
+    b.record_with_owner(Path::new("/b"), &denied(), Some(0), Some(1000));
+    a.merge(&b);
+    assert_eq!(a.count(), 2);
+    assert_eq!(a.foreign_denied(), 1);
+    assert_eq!(a.actionable_count(), 1);
+}

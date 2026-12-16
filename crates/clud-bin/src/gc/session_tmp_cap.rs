@@ -80,8 +80,11 @@ pub struct CapReport {
     /// Idle units retained because their liveness could not be established.
     pub kept_unknown: usize,
     pub liveness_unavailable: Option<&'static str>,
-    /// Units whose removal failed.
+    /// Units whose removal hit an actionable error.
     pub failed: usize,
+    /// Units skipped solely because of permission-denied paths owned by a
+    /// foreign non-root uid (e.g. userns container debris, #3246).
+    pub unremovable_foreign: usize,
     /// Every path that could not be removed, for one summary line (#2397).
     pub undeletable: super::undeletable::Undeletable,
     /// `tmp.live_unit_max_bytes`; `0` disables the ceiling (#3200).
@@ -111,6 +114,8 @@ pub enum UnitState {
     NotNeeded,
     Evicted,
     Failed,
+    /// Skipped solely because of foreign-uid permission-denied debris (#3246).
+    UnremovableForeign,
     /// Written to within [`MIN_IDLE`], or the walk could not establish it.
     LiveRecentWrite,
     /// A process or tracked session points at it.
@@ -126,6 +131,7 @@ impl UnitState {
             Self::Evicted if dry_run => "would evict",
             Self::Evicted => "evicted",
             Self::Failed => "eviction failed",
+            Self::UnremovableForeign => "skipped: foreign-uid permission denied",
             Self::LiveRecentWrite => "live: written within 6 h",
             Self::LiveReferenced => "live: process or session reference",
             Self::Unknown => "kept: liveness unavailable",
@@ -134,6 +140,13 @@ impl UnitState {
 }
 
 impl CapReport {
+    /// Exit status for `clud gc prune tmp` (#3246): fail on actionable removal
+    /// errors or unavailable liveness signals, but not on foreign-uid-only
+    /// permission-denied debris that the invoking user can never remove.
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.failed > 0 || self.liveness_unavailable.is_some())
+    }
+
     /// The one line `clud gc prune` prints.
     pub fn summary_line(&self) -> String {
         if self.cap == 0 {
@@ -151,8 +164,13 @@ impl CapReport {
         } else {
             "evicted"
         };
+        let foreign_suffix = if self.unremovable_foreign > 0 {
+            format!(", {} foreign-uid skipped", self.unremovable_foreign)
+        } else {
+            String::new()
+        };
         let mut summary = format!(
-            "tmp: {} over the {} cap; {verb} {} idle unit(s) ({}), kept {} live, {} unknown, {} failed.",
+            "tmp: {} over the {} cap; {verb} {} idle unit(s) ({}), kept {} live, {} unknown, {} failed{foreign_suffix}.",
             super::cli::format_bytes(self.total_bytes),
             super::cli::format_bytes(self.cap),
             self.evicted,
@@ -377,8 +395,13 @@ fn evict_one(
     }
     if !report.dry_run {
         delete_audit::record(SITE, &unit.path, "session-tmp over tmp.max_bytes");
+        let before_actionable = report.undeletable.actionable_count();
         if !remove_path(root, &unit.path, unit.is_dir, &mut report.undeletable) {
-            return UnitState::Failed;
+            return if report.undeletable.actionable_count() > before_actionable {
+                UnitState::Failed
+            } else {
+                UnitState::UnremovableForeign
+            };
         }
     }
     UnitState::Evicted
@@ -455,6 +478,7 @@ pub fn enforce_limits_at(
                 remaining = remaining.saturating_sub(unit.bytes);
             }
             UnitState::Failed => report.failed += 1,
+            UnitState::UnremovableForeign => report.unremovable_foreign += 1,
             UnitState::Unknown => report.kept_unknown += 1,
             UnitState::LiveRecentWrite | UnitState::LiveReferenced => report.kept_live += 1,
             UnitState::NotNeeded => {}
