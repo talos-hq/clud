@@ -123,7 +123,7 @@ the CLI, aliases, and running daemon. Restart Hermes or use
 | `session_status`, `session_result`, `session_wait`, `session_kill` | Inspect, collect, wait for, or stop an agent session. |
 | `session_wait_any` | Wait once on a whole fan-out of sessions and return as soon as **any** child seals. |
 | `session_inject` | Steer a running session: queue a note or directive for its next turn, or interrupt it. |
-| `run`, `run_json`, `dry_run` | Run `clud -p` and block until it finishes (text or JSON result), or print the resolved launch without running it. |
+| `run`, `run_json`, `dry_run`, `list_models` | Run `clud -p` and block until it finishes (text or JSON result), print the resolved launch without running it, or list live server-updated backend models. |
 | `board_whoami`, `board_post`, `board_read` | Exchange messages with other agents on clud's bulletin board; `board_read` can wait for a message. |
 | `board_status`, `board_agents`, `board_repos` | Set your "what I'm working on now" slot and worktree activity lease; list agents or repo/worktree occupancy (active vs idle) to prevent agent stomping. |
 
