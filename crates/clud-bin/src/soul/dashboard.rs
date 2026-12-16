@@ -37,7 +37,7 @@ pub struct SoulSessionSummary {
 }
 
 impl SoulSessionSummary {
-    /// Short single-line label for toasts and window titles (e.g. `soul: Talos [org:talos-hq, auto]`).
+    /// Short single-line label for window titles (e.g. `soul: Talos [org:talos-hq, auto]`).
     #[must_use]
     pub fn toast_label(&self) -> String {
         let Some(primary) = self.layers.last() else {
