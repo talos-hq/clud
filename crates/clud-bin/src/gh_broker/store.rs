@@ -117,8 +117,22 @@ impl Store {
     /// Insert or replace one object. `body` is `None` to keep the stored
     /// body (a `304` revalidation).
     pub fn put(&self, key: &str, meta: &ObjectMeta, body: Option<&[u8]>) -> Result<(), String> {
+        self.put_if(key, meta, body, || true)
+    }
+
+    pub(super) fn put_if(
+        &self,
+        key: &str,
+        meta: &ObjectMeta,
+        body: Option<&[u8]>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let bytes = serde_json::to_vec(meta).map_err(err)?;
         let txn = self.db.begin_write().map_err(err)?;
+        // Acquiring redb's single writer may have blocked past flight expiry.
+        if !current() {
+            return Ok(());
+        }
         {
             let mut metas = txn.open_table(OBJECT_META).map_err(err)?;
             let mut bodies = txn.open_table(OBJECT_BODY).map_err(err)?;
@@ -228,8 +242,20 @@ impl Store {
     }
 
     pub fn put_collection(&self, key: &str, state: &CollectionState) -> Result<(), String> {
+        self.put_collection_if(key, state, || true)
+    }
+
+    pub(super) fn put_collection_if(
+        &self,
+        key: &str,
+        state: &CollectionState,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let bytes = serde_json::to_vec(state).map_err(err)?;
         let txn = self.db.begin_write().map_err(err)?;
+        if !current() {
+            return Ok(());
+        }
         {
             let mut table = txn.open_table(COLLECTIONS).map_err(err)?;
             table.insert(key, bytes.as_slice()).map_err(err)?;
@@ -251,6 +277,11 @@ impl Store {
             }
         }
         txn.commit().map_err(err)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_writer(&self) -> redb::WriteTransaction {
+        self.db.begin_write().unwrap()
     }
 
     pub fn append_ledger(&self, entry: &LedgerEntry) -> Result<(), String> {

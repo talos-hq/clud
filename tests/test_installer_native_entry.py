@@ -68,6 +68,8 @@ def assert_fresh_shell_lookup(shell: str, env: dict[str, str], installed: Path) 
 def isolated_env(home: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = str(home)
+    # A loaded runner can take longer than the 15 s default to start a login shell.
+    env["CLUD_INSTALLER_SHELL_PROBE_SECS"] = "120"
     if sys.platform == "win32":
         env["USERPROFILE"] = str(home)
         env.pop("LOCALAPPDATA", None)

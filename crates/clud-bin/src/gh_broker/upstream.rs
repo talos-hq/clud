@@ -41,6 +41,23 @@ pub struct UpstreamRequest<'a> {
 /// inject a counting fake.
 pub trait Upstream: Send + Sync {
     fn fetch(&self, request: &UpstreamRequest<'_>) -> Result<Response, String>;
+
+    fn fetch_tracked(
+        &self,
+        request: &UpstreamRequest<'_>,
+        _progress: &dyn Fn(ProcessStage) -> bool,
+    ) -> Result<Response, String> {
+        self.fetch(request)
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessStage {
+    Start,
+    Wait,
+    Kill,
+    Drain,
 }
 
 /// Responses larger than this are not brokered; the shim falls back.
@@ -113,6 +130,17 @@ impl GhCli {
 
 impl Upstream for GhCli {
     fn fetch(&self, request: &UpstreamRequest<'_>) -> Result<Response, String> {
+        self.fetch_tracked(request, &|_| true)
+    }
+
+    fn fetch_tracked(
+        &self,
+        request: &UpstreamRequest<'_>,
+        progress: &dyn Fn(ProcessStage) -> bool,
+    ) -> Result<Response, String> {
+        if !progress(ProcessStage::Start) {
+            return Err("gh broker flight timed out".into());
+        }
         let process = NativeProcess::new(ProcessConfig {
             command: crate::subprocess::command_spec_for_subprocess(Self::argv(request)),
             cwd: None,
@@ -129,21 +157,17 @@ impl Upstream for GhCli {
         process
             .start()
             .map_err(|error| format!("start gh: {error}"))?;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match process.wait(Some(Duration::from_millis(100))) {
-                Ok(_) => break,
-                Err(running_process::ProcessError::Timeout) if Instant::now() < deadline => {
-                    if process.captured_stream_bytes(StreamKind::Stdout) > MAX_RESPONSE_BYTES {
-                        let _ = process.kill();
-                        return Err("gh response too large to broker".into());
-                    }
-                }
-                Err(error) => {
-                    let _ = process.kill();
-                    return Err(format!("gh api: {error}"));
-                }
-            }
+        if let Err(error) = wait_for_exit(
+            progress,
+            |timeout| process.wait(Some(timeout)),
+            || process.captured_stream_bytes(StreamKind::Stdout),
+        ) {
+            progress(ProcessStage::Kill);
+            let _ = process.kill();
+            return Err(error);
+        }
+        if !progress(ProcessStage::Drain) {
+            return Err("gh broker flight timed out".into());
         }
         let stdout = process.drain_stream_raw(StreamKind::Stdout);
         if stdout.len() > MAX_RESPONSE_BYTES {
@@ -154,6 +178,28 @@ impl Upstream for GhCli {
             let text = String::from_utf8_lossy(&stderr);
             format!("gh api printed no response: {}", text.trim())
         })
+    }
+}
+
+pub(super) fn wait_for_exit(
+    progress: &dyn Fn(ProcessStage) -> bool,
+    wait: impl Fn(Duration) -> Result<i32, running_process::ProcessError>,
+    captured: impl Fn() -> usize,
+) -> Result<(), String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if !progress(ProcessStage::Wait) {
+            return Err("gh broker flight timed out".into());
+        }
+        match wait(Duration::from_millis(100)) {
+            Ok(_) => return Ok(()),
+            Err(running_process::ProcessError::Timeout) if Instant::now() < deadline => {
+                if captured() > MAX_RESPONSE_BYTES {
+                    return Err("gh response too large to broker".into());
+                }
+            }
+            Err(error) => return Err(format!("gh api: {error}")),
+        }
     }
 }
 

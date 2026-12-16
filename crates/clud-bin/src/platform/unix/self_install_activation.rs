@@ -562,6 +562,18 @@ fn reclaim_terminal_foreground() {
     }
 }
 
+/// How long one fresh-shell lookup may take. A loaded CI runner can need far
+/// more than a developer machine, so `CLUD_INSTALLER_SHELL_PROBE_SECS` (1..=300)
+/// raises the ceiling without changing the default.
+fn shell_probe_limit() -> Duration {
+    let secs = std::env::var("CLUD_INSTALLER_SHELL_PROBE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| (1..=300).contains(secs))
+        .unwrap_or(15);
+    Duration::from_secs(secs)
+}
+
 fn verify_fresh_shells(
     destination: &Path,
     plan: &ActivationHost,
@@ -580,7 +592,7 @@ fn verify_fresh_shells(
             "printf '__CLUD_INSTALL_PATH__'; command -v clud; printf '__CLUD_INSTALL_VERSION__'; clud --version".into(),
         ];
         let process = crate::subprocess::ManagedSubprocess::start(command, None, env, true, None)?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + shell_probe_limit();
         let mut output = Vec::new();
         loop {
             if Instant::now() >= deadline {
