@@ -4,9 +4,9 @@
 //! elevates one process at a time and asks on the secure desktop. So:
 //!
 //! 1. clud shows lokr's **consent** window (no password field): the exact
-//!    command, the agent's reason and the duration picker, `Continue`
+//!    command, the agent's reason and the duration picker, `OK`
 //!    focused by Enter, Escape cancels. UAC cannot show any of that.
-//! 2. On `Continue`, clud starts itself elevated through UAC
+//! 2. On `OK`, clud starts itself elevated through UAC
 //!    (`ShellExecuteExW("runas")`) as the **broker**
 //!    (`clud sudo --internal-broker SPEC`).
 //! 3. The broker listens on a named pipe whose DACL lets only the calling
@@ -16,7 +16,7 @@
 //!    elevated token in the caller's directory and environment and relays
 //!    stdout, stderr and the exit code back over the pipe.
 //! 4. `Just this once`: the broker serves that one command and exits.
-//!    `1 hour | 8 hours | 24 hours`: it stays until an absolute deadline,
+//!    `This session | 8 hours | 24 hours`: it stays until an absolute deadline,
 //!    `clud sudo --forget [--all]`, or the clud session's exit, so later calls
 //!    in the session run with no window and no UAC prompt.
 //!
@@ -97,7 +97,7 @@ fn write_json(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()>
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BrokerSpec {
     pub pipe: String,
-    /// The choice's id (`once`, `1h`, `8h`, `24h`); the broker re-checks it
+    /// The choice's id (`once`, `session`, `8h`, `24h`); the broker re-checks it
     /// against its own reading of the policy file.
     pub grant: String,
     /// The calling user's SID: the only non-admin the pipe admits.
@@ -213,7 +213,7 @@ pub(crate) fn run(options: &SudoOptions) -> i32 {
     };
     if options.dry_run {
         println!(
-            "clud needs administrator access\nRun as administrator: {}\nPrompt engine: {}\nIf clud is already elevated: run it directly.\nOtherwise: a lokr consent window (no password field; Just this once | 1 hour | 8 hours | 24 hours, default once), then the Windows UAC prompt for an elevated clud broker, which runs the command and relays its output.",
+            "Authentication Required\nRun as administrator: {}\nPrompt engine: {}\nIf clud is already elevated: run it directly.\nOtherwise: a lokr consent window (no password field; Just this once | This session | 8 hours | 24 hours, default once), then the Windows UAC prompt for an elevated clud broker, which runs the command and relays its output.",
             display_command(&command),
             crate::managed_lokr::preview()
         );
@@ -395,6 +395,7 @@ fn consent(
     }
     let open = session::Open {
         kind: "consent",
+        title: Some("Authentication Required".into()),
         command: Some(display_command(command)),
         host: Some(sudo::host_name()),
         reason: options
@@ -418,7 +419,7 @@ fn consent(
     };
     let alert: Box<dyn FnOnce()> = Box::new(|| {
         super::lokr::alert_user(
-            "clud needs administrator access",
+            "Authentication Required — clud",
             "Click the clud window, then press Enter to continue.",
         );
     });
@@ -1052,8 +1053,8 @@ mod tests {
 
     #[test]
     fn a_grant_starts_with_the_first_command_and_answers_status_and_forget() {
-        let mut broker = broker_for("1h");
-        assert_eq!(broker.length, Some(Duration::from_secs(3600)));
+        let mut broker = broker_for("session");
+        assert_eq!(broker.length, Some(sudo_grant::SESSION_CAP));
         let mut stream = request(&Request::Run {
             command: echo("x"),
             reason: None,
@@ -1062,8 +1063,8 @@ mod tests {
         });
         assert!(matches!(broker.serve(&mut stream), Served::Ran));
         let info = broker.status().expect("a grant is active");
-        assert_eq!(info.choice, "1 hour");
-        assert!(info.remaining_secs > 3500);
+        assert_eq!(info.choice, "This session");
+        assert!(info.remaining_secs > sudo_grant::SESSION_CAP.as_secs() - 100);
         let mut stream = request(&Request::Status);
         assert!(matches!(broker.serve(&mut stream), Served::Other));
         let mut stream = request(&Request::Forget);
@@ -1076,7 +1077,7 @@ mod tests {
             session: true,
             policy: sudo_grant::Policy {
                 max_remember: Some(Choice::Once),
-                sudo_policy_only: false,
+                ..sudo_grant::Policy::default()
             },
             ..Facts::default()
         };

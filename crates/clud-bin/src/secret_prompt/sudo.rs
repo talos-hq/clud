@@ -370,6 +370,7 @@ fn open_message(
     };
     super::session::Open {
         kind: "elevation",
+        title: Some("Authentication Required".into()),
         command: Some(kernal_api::arguments::join_posix(&options.command)),
         host: Some(host),
         reason: options
@@ -440,7 +441,7 @@ impl<'a> Asker<'a> {
         }
         let alert: Box<dyn FnOnce()> = Box::new(|| {
             super::lokr::alert_user(
-                "clud needs administrator access",
+                "Authentication Required — clud",
                 "Click the clud password window to type your password.",
             );
         });
@@ -739,7 +740,7 @@ fn dry_run(options: &SudoOptions) -> i32 {
     let prompt = prompt_options(options, 1);
     let command = kernal_api::arguments::join_posix(&options.command);
     println!(
-        "{}\n{}\nPrompt engine: {}\nIf sudo needs no password: sudo -n {command}\nOtherwise: sudo -S -v with one lokr window (at most 3 tries in it, and a choice of Just this once | 1 hour | 8 hours | 24 hours, default once), then sudo -n {command} (or sudo -S -p '' {command} when sudo keeps no ticket)",
+        "{}\n{}\nPrompt engine: {}\nIf sudo needs no password: sudo -n {command}\nOtherwise: sudo -S -v with one lokr window (at most 3 tries in it, and a choice of Just this once | This session | 8 hours | 24 hours, default once), then sudo -n {command} (or sudo -S -p '' {command} when sudo keeps no ticket)",
         prompt.title,
         prompt.label,
         crate::managed_lokr::preview()

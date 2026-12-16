@@ -95,8 +95,8 @@ def test_once_in_a_session_asks_again_next_time(tmp_path: Path) -> None:
     assert "no administrator access is active" in status.stdout
 
 
-def test_an_hour_grant_runs_later_commands_without_asking_until_forgotten(tmp_path: Path) -> None:
-    env = _session(tmp_path, CLUD_TEST_SUDO_DURATION="1h")
+def test_a_session_grant_runs_later_commands_without_asking_until_forgotten(tmp_path: Path) -> None:
+    env = _session(tmp_path, CLUD_TEST_SUDO_DURATION="session")
     try:
         first = _sudo(env)
         assert first.returncode == 7, first.stderr
@@ -108,7 +108,9 @@ def test_an_hour_grant_runs_later_commands_without_asking_until_forgotten(tmp_pa
         assert "RAN-ELEVATED" in second.stdout
         status = _sudo(env, "--status")
         assert status.returncode == 0, status.stderr
-        assert "administrator access is active for this clud session (1 hour)" in status.stdout
+        assert (
+            "administrator access is active for this clud session (This session)" in status.stdout
+        )
         records = list((Path(env["LOCALAPPDATA"]) / "clud" / "sudo").glob("*.json"))
         assert len(records) == 1
     finally:
