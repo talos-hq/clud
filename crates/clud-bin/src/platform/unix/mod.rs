@@ -32,6 +32,7 @@ pub mod large_file_guard;
 pub mod log_event;
 pub mod login_env;
 pub mod lokr_session;
+pub mod managed_codex;
 #[cfg(test)]
 mod nounset;
 pub mod optimize;

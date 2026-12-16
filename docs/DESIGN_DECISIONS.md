@@ -9432,3 +9432,31 @@ release, and it only changes when the `mcp` pin does.
 - Make `openrouter-deepseek-flash` (`deepseek/deepseek-v4.1-flash-1017`) OpenRouter's `provider_default: true` catalog row while retaining `openrouter-claude-sonnet` as an explicit opt-in row (`provider_default: false`).
 - Set OpenRouter's `role_models: None` and `subagent_wire_id: "deepseek/deepseek-v4.1-flash-1017"` in `provider_registry.rs` (matching DeepSeek and Kimi), so every unconstrained slot uses the resolved OpenRouter model rather than escalating to Anthropic Opus. Explicit `--model` and saved `providers.openrouter.model` overrides remain unaffected.
 - Ensure `"hasCompletedOnboarding": true` in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) on non-Claude setup and before launching Claude Code on a non-Claude provider route, merging only that boolean key into valid JSON objects and refusing to touch malformed files.
+
+## DD-252: a configured Hermes Codex gateway uses a Linux user service until the daemon can start at login
+
+**Context:** Hermes stores the loopback gateway URL and a durable client token.
+A gateway launched in a terminal or a transient unit disappears after reboot.
+The existing clud daemon starts lazily through `daemon/client.rs::ensure_daemon`,
+can retire when idle, and has no registration to start at login. Changing its
+idle timeout would not provide reboot recovery.
+
+**Decision:** When credential migration selects `clud-codex`, Linux installs a
+managed systemd user unit inside `platform/` and enables it at login. It runs
+the ordinary `clud serve --codex --port 8317` entrypoint, preserving loopback
+binding, authentication and the saved client token. The unit retries failures
+every five seconds without a start limit, including a temporarily occupied port.
+Installation atomically updates managed files and only reloads and enables the
+unit; it never stops or restarts an existing transient service. Unsupported
+hosts keep the migrated provider and receive an explicit manual startup notice.
+
+**Rationale:** Reusing the daemon would be preferable once its lifecycle owns
+login startup. Adding that cross-platform lifecycle now would expand this
+installer fix substantially. A user service provides login recovery without
+root or linger, while retaining the existing gateway implementation and secret
+store. Per-provider consent avoids installing a service for unrelated providers.
+
+**Consequences:** Availability starts at user login, not before login. The
+supervisor must replace this machine's pre-existing transient unit separately.
+A future daemon login lifecycle can replace the Linux adapter. See the
+[managed gateway contract](architecture/standalone-gateway.md#managed-codex-gateway-for-hermes).
