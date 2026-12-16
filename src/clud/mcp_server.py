@@ -31,6 +31,7 @@ import codecs
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import secrets
@@ -47,6 +48,7 @@ from pathlib import Path
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
+from mcp.server.session import ServerSession
 
 from clud import mcp_validate as v
 from clud.backend_protocol import (
@@ -70,6 +72,7 @@ from clud.backend_protocol import (
     SessionRecord,
     SubmittedTurn,
     SubmitTurn,
+    TurnState,
     UnreadableSession,
 )
 from clud.serve_mcp import GatewayManager
@@ -81,6 +84,7 @@ from clud.serve_mcp import GatewayManager
 _RESULT_CHAR_CAP = 1_000_000
 _LOG_LINE_CAP = 2_000
 
+_logger = logging.getLogger(__name__)
 _gateway = GatewayManager()
 
 
@@ -104,7 +108,9 @@ server = MCPServer(
         'call session_start with backend="codex", backend="claude", or '
         'backend="antigravity" and a self-contained prompt and cwd, then '
         "session_wait or session_result for its result. Use run for short blocking "
-        "jobs. Pass model to pick a specific model. Read the board with board_read "
+        "jobs. Pass model to pick a specific model, or call list_models to inspect "
+        "the current server-updated defaults (including Codex Astra 6.3). Read the "
+        "board with board_read "
         "— pass wait_seconds instead of polling, it blocks until a message arrives "
         "— for messages from clud, Hermes or other agents, and answer with "
         "board_post. To steer a running session_start session without restarting "
@@ -312,6 +318,8 @@ _CLIENT_TOOL_DEADLINE_S = 600
 #: without chatter. Callers on a higher client deadline may pass a larger
 #: `wait_seconds` explicitly; nothing here clamps an explicit budget.
 _DEFAULT_WAIT_SECONDS = 300
+_SEAL_WATCH_SECONDS = 24 * 60 * 60
+_seal_watchers: set[asyncio.Task[None]] = set()
 #: Session states in which no turn can still be running.
 _TERMINAL_SESSION_STATES = frozenset({"idle", "failed", "terminated"})
 #: Turn states that mean "this turn is over, for good or ill".
@@ -813,6 +821,73 @@ async def _wait_for_turn(
         await asyncio.sleep(_WAIT_TICK_SECONDS)
 
 
+def _seal_message(
+    record: SessionRecord, session_id: str, turn_id: str, text: str = ""
+) -> str:
+    turn = record.turn(turn_id)
+    disposition = (turn.disposition if turn else None) or ""
+    exit_code = None
+    if disposition.startswith("exit_"):
+        try:
+            exit_code = int(disposition.removeprefix("exit_"))
+        except ValueError:
+            pass
+    created = turn.created_at_ms if turn else None
+    completed = turn.completed_at_ms if turn else None
+    if isinstance(created, int) and isinstance(completed, int):
+        elapsed_ms = max(0, completed - created)
+    else:
+        elapsed_ms = int(_elapsed_s(record, turn_id) * 1000)
+    first_line = text.splitlines()[0] if text else ""
+    turn_state = turn.state if turn else None
+    return json.dumps(
+        {
+            "kind": "clud.session.sealed",
+            "schema": 1,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "state": (
+                "idle"
+                if turn_state in (TurnState.COMPLETED, TurnState.INTERRUPTED)
+                else "failed"
+            ),
+            "exit_code": exit_code,
+            "summary": first_line[:400],
+            "elapsed_ms": elapsed_ms,
+        }
+    )
+
+
+async def _announce_seal(
+    session: ServerSession, endpoint: DaemonEndpoint, session_id: str, turn_id: str
+) -> None:
+    """Watch one submitted turn and make one delivery attempt when it seals."""
+    try:
+        with anyio.move_on_after(_SEAL_WATCH_SECONDS):
+            record, _ = await _wait_for_turn(endpoint, session_id, turn_id, _SEAL_WATCH_SECONDS)
+            if record.turn_done(turn_id):
+                text = ""
+                try:
+                    collected = await _collect_events(
+                        endpoint, session_id, after=0, turn_id=turn_id
+                    )
+                    text = collected.text
+                except Exception:
+                    _logger.debug(
+                        "Seal watcher could not fetch events for %s/%s",
+                        session_id,
+                        turn_id,
+                        exc_info=True,
+                    )
+                await session.send_log_message(
+                    level="info",
+                    logger="clud.session",
+                    data=_seal_message(record, session_id, turn_id, text),
+                )
+    except (asyncio.CancelledError, Exception):
+        _logger.debug("Seal watcher stopped for %s/%s", session_id, turn_id, exc_info=True)
+
+
 _MAX_WAIT_ANY_SESSIONS = 16
 
 
@@ -1126,10 +1201,10 @@ async def session_start(
     `session_result`, block with `session_wait`) even if this call's client
     stops waiting. Nothing here kills the run.
 
-    `wait_seconds` is the optional synchronous shortcut: 0 (default) returns the
-    handle the instant the turn is submitted; a positive value blocks — with an
-    early return the moment the turn seals — up to that many seconds, then
-    returns the partial result with `done: false`. Keep a positive value below
+    At `wait_seconds=0` (default), this returns the handle as soon as the turn
+    is submitted and schedules a seal notification. A positive value blocks
+    until the turn seals or the wait expires, returning a partial result with
+    `done: false` on expiry. Keep a positive value below
     the client's tool-call deadline (Hermes: `timeouts.tools.sequential_call`,
     420 s by default) or the client will abandon the wait while the turn keeps
     running. For longer work, return immediately and wait out-of-band.
@@ -1146,7 +1221,8 @@ async def session_start(
         cwd: Absolute path (or `~`/relative, normalised) to run in. Defaults to
             the bridge's working directory.
         model: Optional model override (`--model`), e.g. "claude-opus-5" or,
-            with backend="codex", "gpt-6-astra".
+            with backend="codex", "gpt-6.3-astra" (or leave empty to use the
+            server-updated default; call `list_models` to inspect live models).
         safe: Create the session in non-YOLO ("safe") mode (omits the harness's
             permission-bypass flag).
         name: Optional human label for the session.
@@ -1166,6 +1242,13 @@ async def session_start(
         return _dump(exc.payload())
 
     if not wait_seconds:
+        mcp_session = getattr(ctx, "session", None)
+        if mcp_session is not None:
+            watcher = asyncio.create_task(
+                _announce_seal(mcp_session, endpoint, session_id, turn_id)
+            )
+            _seal_watchers.add(watcher)
+            watcher.add_done_callback(_seal_watchers.discard)
         return _dump(
             {
                 "session_id": session_id,
@@ -2307,6 +2390,171 @@ async def run_json(
     )
     del waited_s
     return json.dumps(result, indent=2)
+
+
+def _merge_str_map(target: dict[str, str], raw: object) -> None:
+    if not isinstance(raw, dict):
+        return
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, str):
+            target[key] = val
+
+
+_BUNDLED_CODEX_CHECKED_AT = "2026-12-15T00:00:00Z"
+_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, str] = {
+    "astra": "medium",
+    "sol": "low",
+    "terra": "medium",
+    "luna": "medium",
+}
+
+
+def _extract_manifest_codex(doc: dict[str, object]) -> tuple[object, object]:
+    checked_at = doc.get("checked_at")
+    if not isinstance(checked_at, str) or checked_at < _BUNDLED_CODEX_CHECKED_AT:
+        return None, None
+    defaults = doc.get("defaults")
+    codex_default = defaults.get("codex") if isinstance(defaults, dict) else None
+    return codex_default, doc.get("families")
+
+
+def _extract_server_settings_codex(doc: dict[str, object]) -> tuple[object, object]:
+    sections = doc.get("sections")
+    if not isinstance(sections, dict):
+        return None, None
+    codex = sections.get("codex")
+    if not isinstance(codex, dict):
+        return None, None
+    return codex, codex.get("families")
+
+
+def _apply_codex_cache(
+    path: Path,
+    *,
+    extract_section,
+    model_key: str,
+    effort_key: str,
+    source_name: str,
+    state: dict[str, object],
+    families: dict[str, str],
+) -> None:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(doc, dict):
+        return
+    section, fam_map = extract_section(doc)
+    _merge_str_map(families, fam_map)
+    if not isinstance(section, dict):
+        return
+    model = section.get(model_key)
+    if isinstance(model, str) and model:
+        state["default_model"] = model
+        state["source"] = source_name
+    effort = section.get(effort_key)
+    if isinstance(effort, str) and effort:
+        state["default_effort"] = effort
+
+
+def _cached_codex_models_fallback() -> dict[str, object]:
+    """Read server-updated Codex models from clud's local caches when talking to an older daemon."""
+    home = Path.home()
+    families: dict[str, str] = {
+        "astra": "gpt-6.3-astra",
+        "sol": "gpt-6.2-sol",
+        "terra": "gpt-6.1-terra",
+        "luna": "gpt-6-luna",
+    }
+    state: dict[str, object] = {
+        "default_model": "gpt-6.3-astra",
+        "default_effort": "medium",
+        "source": "built_in",
+    }
+    # Apply Pages manifest first, then server-settings.json on top so live
+    # server-settings overrides from `main` take precedence over stale Pages.
+    _apply_codex_cache(
+        home / ".clud" / "cache" / "models" / "manifest.json",
+        extract_section=_extract_manifest_codex,
+        model_key="model",
+        effort_key="effort",
+        source_name="published_cache",
+        state=state,
+        families=families,
+    )
+    _apply_codex_cache(
+        home / ".clud" / "cache" / "server-settings" / "server-settings.json",
+        extract_section=_extract_server_settings_codex,
+        model_key="default_model",
+        effort_key="default_effort",
+        source_name="server_settings_cache",
+        state=state,
+        families=families,
+    )
+    default_model = str(state["default_model"])
+    default_effort = str(state["default_effort"])
+    source = str(state["source"])
+    models = [
+        {
+            "id": wire_id,
+            "cli_id": f"codex-{family}",
+            "discovery_id": f"clud-claude-codex-{family}",
+            "default": wire_id == default_model,
+            "default_effort": (
+                default_effort
+                if wire_id == default_model
+                else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, "medium")
+            ),
+            "source": source,
+        }
+        for family, wire_id in families.items()
+    ]
+    return {
+        "codex": {
+            "default_model": default_model,
+            "default_effort": default_effort,
+            "default_source": source,
+            "families": families,
+            "models": models,
+        }
+    }
+
+
+@server.tool()
+async def list_models(backend: str = "") -> str:
+    """Return the current server-updated provider models and defaults (e.g. Codex Astra 6.3).
+
+    Reads live server-side settings and published model manifests via the clud
+    daemon so newly promoted models (such as Codex 6.3 / Astra 6.3 or future
+    releases) appear automatically without upgrading the MCP bridge.
+
+    Args:
+        backend: Optional backend filter (currently "codex", or "" for all).
+    """
+    filter_backend = (backend or "").strip().lower()
+    if filter_backend and filter_backend not in ("codex", "claude", "antigravity"):
+        return _dump(
+            v.ToolError(
+                "invalid_argument",
+                f"backend must be '', 'codex', 'claude', or 'antigravity', not {backend!r}",
+                "Pass backend='codex' or omit backend to inspect all server-updated models.",
+            ).payload()
+        )
+    payload: dict[str, object] | None = None
+    try:
+        endpoint = await _discover_api()
+        status, body = await _api(endpoint, HttpMethod.GET, "/v1/models")
+        if status == 200 and isinstance(body, dict):
+            payload = body
+    except Exception:
+        payload = None
+    if payload is None:
+        payload = _cached_codex_models_fallback()
+    if filter_backend:
+        if filter_backend in payload:
+            return _dump({filter_backend: payload[filter_backend]})
+        return _dump({filter_backend: {"note": "managed by harness default"}})
+    return _dump(payload)
 
 
 @server.tool()

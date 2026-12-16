@@ -143,6 +143,7 @@ class TurnRecord:
     generation: int | None
     disposition: str | None
     completed_at_ms: int | None
+    created_at_ms: int | None = None
 
     @classmethod
     def from_wire(cls, payload: object) -> "TurnRecord":
@@ -153,6 +154,7 @@ class TurnRecord:
             generation=_optional(fields, "generation", int),
             disposition=_optional(fields, "disposition", str),
             completed_at_ms=_optional(fields, "completed_at_ms", int),
+            created_at_ms=_optional(fields, "created_at_ms", int),
         )
 
     def to_summary(self) -> dict[str, object]:

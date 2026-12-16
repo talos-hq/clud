@@ -14,6 +14,8 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -23,6 +25,10 @@ from tests.test_mcp_server import _fake_clud, _FakeCtx
 def _run(coro):
     """Run one bridge coroutine to completion."""
     return asyncio.run(coro)
+
+
+def _seal_context() -> SimpleNamespace:
+    return SimpleNamespace(session=SimpleNamespace(send_log_message=AsyncMock()))
 
 
 class _DaemonState:
@@ -116,6 +122,33 @@ def _make_handler(state: _DaemonState):  # noqa: C901
             route, _, query = path.partition("?")
             if route == "/v1/health":
                 return self._send(200, {"status": "ok", "api_version": "v1"})
+            if route == "/v1/models":
+                return self._send(
+                    200,
+                    {
+                        "codex": {
+                            "default_model": "gpt-6.3-astra",
+                            "default_effort": "medium",
+                            "default_source": "published",
+                            "families": {
+                                "astra": "gpt-6.3-astra",
+                                "sol": "gpt-6.2-sol",
+                                "terra": "gpt-6.1-terra",
+                                "luna": "gpt-6-luna",
+                            },
+                            "models": [
+                                {
+                                    "id": "gpt-6.3-astra",
+                                    "cli_id": "codex-astra",
+                                    "discovery_id": "clud-claude-codex-astra",
+                                    "default": True,
+                                    "default_effort": "medium",
+                                    "source": "published",
+                                }
+                            ],
+                        }
+                    },
+                )
             if route.startswith("/v1/sessions/") and route.endswith("/events"):
                 after = 0
                 limit = 128
@@ -264,7 +297,7 @@ def _jsonl_event(cursor: int, turn_id: str, line: str) -> dict:
 
 def test_session_start_returns_handle_immediately_without_waiting(bridge, wired, tmp_path):
     payload = _result(
-        _run(bridge.session_start("hello", _FakeCtx(), cwd=str(tmp_path), wait_seconds=0))
+        _run(bridge.session_start("hello", _seal_context(), cwd=str(tmp_path), wait_seconds=0))
     )
     assert payload["session_id"] == "sess-created-1"
     assert payload["turn_id"] == "turn-1"
@@ -278,7 +311,7 @@ def test_session_start_returns_handle_immediately_without_waiting(bridge, wired,
 
 
 def test_session_start_declares_mcp_origin_at_creation(bridge, wired, tmp_path):
-    _run(bridge.session_start("hello", _FakeCtx(), cwd=str(tmp_path), wait_seconds=0))
+    _run(bridge.session_start("hello", _seal_context(), cwd=str(tmp_path), wait_seconds=0))
     creates = [r for r in wired.requests if r[0] == "POST" and r[1] == "/v1/sessions"]
     assert len(creates) == 1
     assert creates[0][3]["origin"] == "mcp"
@@ -286,12 +319,150 @@ def test_session_start_declares_mcp_origin_at_creation(bridge, wired, tmp_path):
 
 def test_session_start_with_wait_returns_the_sealed_answer(bridge, wired, tmp_path):
     wired.events = [_event(1, "turn-1", "the answer")]
-    payload = _result(
-        _run(bridge.session_start("hello", _FakeCtx(), cwd=str(tmp_path), wait_seconds=30))
-    )
+    ctx = _seal_context()
+
+    async def start():
+        result = await bridge.session_start("hello", ctx, cwd=str(tmp_path), wait_seconds=30)
+        assert not bridge._seal_watchers
+        return _result(result)
+
+    payload = _run(start())
     assert payload["done"] is True
     assert payload["text"] == "the answer"
     assert payload["turn"]["disposition"] == "exit_0"
+    ctx.session.send_log_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("turn_state", "disposition", "state", "exit_code", "first_line"),
+    [
+        ("completed", "exit_0", "idle", 0, "é" * 401),
+        ("failed", "exit_-9", "failed", -9, "failed first line"),
+        ("killed", "terminal_kill_pending", "failed", None, "interrupted first line"),
+    ],
+)
+def test_session_start_announces_seal_once(
+    bridge, monkeypatch, turn_state, disposition, state, exit_code, first_line
+):
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    sealed = bridge.SessionRecord.from_wire(
+        {
+            "state": "running",  # A newer turn started before the watcher saw the seal.
+            "turns": [
+                {
+                    "id": "turn-1",
+                    "state": turn_state,
+                    "disposition": disposition,
+                    "created_at_ms": 1000,
+                    "completed_at_ms": 2250,
+                },
+                {"id": "turn-2", "state": "running"},
+            ],
+        }
+    )
+    waiting = bridge.SessionRecord.from_wire(
+        {"state": "running", "turns": [{"id": "turn-1", "state": "running"}]}
+    )
+    poller = AsyncMock(side_effect=[waiting, sealed])
+    monkeypatch.setattr(bridge, "_session_record", poller)
+    monkeypatch.setattr(
+        bridge,
+        "_collect_events",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                text=first_line + "\nsecond line", events=(), truncated=False
+            )
+        ),
+    )
+    monkeypatch.setattr(bridge, "_WAIT_TICK_SECONDS", 0)
+    monkeypatch.setattr(
+        bridge, "_resolve_and_start", AsyncMock(return_value=(endpoint, "sess-1", "turn-1"))
+    )
+    ctx = _seal_context()
+
+    async def start_and_wait_for_notification():
+        payload = _result(await bridge.session_start("hello", ctx, wait_seconds=0))
+        assert payload["done"] is False
+        ctx.session.send_log_message.assert_not_awaited()
+        (watcher,) = bridge._seal_watchers
+        await watcher
+        assert not bridge._seal_watchers
+
+    _run(start_and_wait_for_notification())
+    assert poller.await_count == 2
+    poller.assert_awaited_with(endpoint, "sess-1")
+    ctx.session.send_log_message.assert_awaited_once()
+    notification = ctx.session.send_log_message.await_args.kwargs
+    assert isinstance(notification["data"], str)
+    assert notification | {"data": json.loads(notification["data"])} == {
+        "level": "info",
+        "logger": "clud.session",
+        "data": {
+            "kind": "clud.session.sealed",
+            "schema": 1,
+            "session_id": "sess-1",
+            "turn_id": "turn-1",
+            "state": state,
+            "exit_code": exit_code,
+            "summary": first_line[:400],
+            "elapsed_ms": 1250,
+        },
+    }
+
+
+def test_seal_watcher_swallows_send_failure(bridge, monkeypatch, caplog):
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    sealed = bridge.SessionRecord.from_wire(
+        {"state": "failed", "turns": [{"id": "turn-1", "state": "failed"}]}
+    )
+    monkeypatch.setattr(bridge, "_wait_for_turn", AsyncMock(return_value=(sealed, 0)))
+    monkeypatch.setattr(
+        bridge,
+        "_collect_events",
+        AsyncMock(return_value=SimpleNamespace(text="", events=(), truncated=False)),
+    )
+    session = _seal_context().session
+    session.send_log_message.side_effect = BrokenPipeError("stdio closed")
+
+    with caplog.at_level("DEBUG", logger=bridge.__name__):
+        _run(bridge._announce_seal(session, endpoint, "sess-1", "turn-1"))
+
+    session.send_log_message.assert_awaited_once()
+    assert "Seal watcher stopped for sess-1/turn-1" in caplog.text
+
+
+@pytest.mark.parametrize("error", [OSError("daemon closed"), asyncio.CancelledError()])
+def test_seal_watcher_swallows_poll_failure(bridge, monkeypatch, caplog, error):
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    monkeypatch.setattr(bridge, "_wait_for_turn", AsyncMock(side_effect=error))
+    session = _seal_context().session
+
+    with caplog.at_level("DEBUG", logger=bridge.__name__):
+        _run(bridge._announce_seal(session, endpoint, "sess-1", "turn-1"))
+
+    session.send_log_message.assert_not_awaited()
+    assert "Seal watcher stopped for sess-1/turn-1" in caplog.text
+
+
+def test_seal_watcher_stops_at_deadline(bridge, monkeypatch, caplog):
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    monkeypatch.setattr(bridge, "_SEAL_WATCH_SECONDS", 0.01)
+    session = _seal_context().session
+
+    async def check_deadline():
+        async def stalled_poll(*args):
+            await asyncio.Event().wait()
+
+        poller = AsyncMock(side_effect=stalled_poll)
+        monkeypatch.setattr(bridge, "_wait_for_turn", poller)
+        await asyncio.wait_for(bridge._announce_seal(session, endpoint, "sess-1", "turn-1"), 1)
+        poller.assert_awaited_once_with(endpoint, "sess-1", "turn-1", 0.01)
+
+    with caplog.at_level("DEBUG", logger=bridge.__name__):
+        _run(check_deadline())
+
+    session.send_log_message.assert_not_awaited()
+    assert "Seal watcher stopped for sess-1/turn-1" not in caplog.text
 
 
 def test_session_start_rejects_unknown_backend_and_empty_prompt(bridge, wired):
@@ -310,7 +481,7 @@ def test_session_start_resumes_an_existing_session_without_creating_one(bridge, 
     payload = _result(
         _run(
             bridge.session_start(
-                "more", _FakeCtx(), cwd=str(tmp_path), resume_session_id="sess-old"
+                "more", _seal_context(), cwd=str(tmp_path), resume_session_id="sess-old"
             )
         )
     )
@@ -863,3 +1034,105 @@ def test_session_tools_catch_transport_errors(bridge, monkeypatch, tmp_path) -> 
     )
     assert ran["ok"] is False
     assert "transport error" in ran["message"]
+
+
+def test_list_models_returns_server_updated_codex_6_3_from_daemon(bridge, wired):
+    payload = _result(_run(bridge.list_models(backend="codex")))
+    assert payload["ok"] is True
+    assert payload["codex"]["default_model"] == "gpt-6.3-astra"
+    assert payload["codex"]["default_effort"] == "medium"
+    assert payload["codex"]["families"]["astra"] == "gpt-6.3-astra"
+    assert any(m["id"] == "gpt-6.3-astra" and m["default"] for m in payload["codex"]["models"])
+
+    bad = _result(_run(bridge.list_models(backend="bogus")))
+    assert bad["ok"] is False
+    assert bad["code"] == "invalid_argument"
+
+
+def test_list_models_falls_back_to_server_settings_and_manifest_caches(
+    bridge, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(
+        bridge, "_discover_api", lambda: (_ for _ in ()).throw(RuntimeError("offline"))
+    )
+    manifest_dir = tmp_path / ".clud" / "cache" / "models"
+    manifest_dir.mkdir(parents=True)
+    settings_dir = tmp_path / ".clud" / "cache" / "server-settings"
+    settings_dir.mkdir(parents=True)
+
+    # 1. Stale pre-release manifest does not downgrade built-in Astra 6.3, and
+    # non-default Sol keeps its catalog default effort ("low").
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "checked_at": "2026-10-27T02:35:59Z",
+                "families": {"sol": "gpt-6.1-sol", "luna": "gpt-6-luna"},
+                "defaults": {"codex": {"model": "gpt-6.1-sol", "effort": "low"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_payload = _result(_run(bridge.list_models(backend="codex")))
+    assert stale_payload["ok"] is True
+    assert stale_payload["codex"]["default_model"] == "gpt-6.3-astra"
+    assert stale_payload["codex"]["default_effort"] == "medium"
+    assert stale_payload["codex"]["default_source"] == "built_in"
+    sol_row = next(m for m in stale_payload["codex"]["models"] if m["cli_id"] == "codex-sol")
+    assert sol_row["default_effort"] == "low"
+
+    # 2. Fresh manifest applies when no server-settings cache overrides it.
+    (manifest_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "checked_at": "2026-12-16T00:00:00Z",
+                "families": {
+                    "astra": "gpt-6.4-astra",
+                    "sol": "gpt-6.2-sol",
+                    "terra": "gpt-6.1-terra",
+                    "luna": "gpt-6-luna",
+                },
+                "defaults": {"codex": {"model": "gpt-6.4-astra", "effort": "low"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = _result(_run(bridge.list_models(backend="codex")))
+    assert payload["ok"] is True
+    assert payload["codex"]["default_model"] == "gpt-6.4-astra"
+    assert payload["codex"]["default_effort"] == "low"
+    assert payload["codex"]["default_source"] == "published_cache"
+
+    # 3. Cached server-settings.json takes precedence over manifest.json.
+    (settings_dir / "server-settings.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sections": {
+                    "codex": {
+                        "default_model": "gpt-6.5-astra",
+                        "default_effort": "high",
+                        "families": {"astra": "gpt-6.5-astra"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    served_payload = _result(_run(bridge.list_models(backend="codex")))
+    assert served_payload["ok"] is True
+    assert served_payload["codex"]["default_model"] == "gpt-6.5-astra"
+    assert served_payload["codex"]["default_effort"] == "high"
+    assert served_payload["codex"]["default_source"] == "server_settings_cache"
+
+    # 4. Corrupt / non-object JSON in either cache falls back cleanly without crashing.
+    (manifest_dir / "manifest.json").write_text("[]", encoding="utf-8")
+    (settings_dir / "server-settings.json").write_text(
+        json.dumps({"sections": None}), encoding="utf-8"
+    )
+    corrupt_payload = _result(_run(bridge.list_models(backend="codex")))
+    assert corrupt_payload["ok"] is True
+    assert corrupt_payload["codex"]["default_model"] == "gpt-6.3-astra"
+    assert corrupt_payload["codex"]["default_effort"] == "medium"
+    assert corrupt_payload["codex"]["default_source"] == "built_in"
