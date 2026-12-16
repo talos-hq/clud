@@ -32,6 +32,12 @@ const SUDO: &str = "sudo";
 /// How long sudo may take to answer (PAM delays, lecture); user think time
 /// at the prompt is not counted.
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// If `sudo -S -v` stays silent this long before asking for a password (e.g.
+/// Touch ID `pam_tid` on macOS or `pam_fprintd` on Linux waiting on a
+/// biometric sensor), tell the user why the command is waiting (#3307).
+const SILENT_WAIT_NOTICE_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const WAITING_FOR_SUDO_NOTICE: &str =
+    "Waiting for sudo... (approve Touch ID / fingerprint or waiting on PAM)";
 /// sudo prints this (`-S -p`) each time it reads a password, on every flavour,
 /// followed by `:` and the account it asks for (`%p`, spec 5.3).
 const PASSWORD_REQUEST: &str = "clud-sudo-password-request";
@@ -581,6 +587,45 @@ fn askpass(
     }
 }
 
+/// Read the next line from `sudo -S -v`, notifying once via `on_silent_wait`
+/// if sudo stays silent past `wait_delay` before its first password prompt
+/// (e.g. `pam_tid` Touch ID or `pam_fprintd` biometric wait; #3307).
+fn read_sudo_prompt_line(
+    process: &NativeProcess,
+    attempts: u32,
+    notified_waiting: &mut bool,
+    wait_delay: Duration,
+    total_timeout: Duration,
+    on_silent_wait: &mut dyn FnMut(),
+) -> ReadStatus<Vec<u8>> {
+    let deadline = Instant::now() + total_timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ReadStatus::Timeout;
+        }
+        let silent_probe = attempts == 0 && !*notified_waiting && wait_delay < remaining;
+        let slice = if silent_probe { wait_delay } else { remaining };
+        match process.read_stream(StreamKind::Stdout, Some(slice)) {
+            ReadStatus::Timeout if silent_probe => {
+                *notified_waiting = true;
+                on_silent_wait();
+            }
+            status => return status,
+        }
+    }
+}
+
+fn notify_silent_sudo_wait() {
+    eprintln!("clud sudo: {WAITING_FOR_SUDO_NOTICE}");
+    if !super::test_mode() && !super::real_ui_disabled() {
+        super::lokr::notify_user(
+            "Waiting for sudo...",
+            "sudo is waiting for authentication (e.g. Touch ID or fingerprint).",
+        );
+    }
+}
+
 /// One `sudo -S -p <marker> -v` session. sudo prints the marker each time it
 /// reads a password; the first request opens one lokr window and each later
 /// one is a retry in that window. Keeping stdin open until sudo exits means a
@@ -592,9 +637,17 @@ fn authenticate(options: &SudoOptions, facts: super::sudo_grant::Facts) -> Resul
     process.start().map_err(|_| Failure::Sink)?;
     let mut asker = Asker::new(options, facts);
     let mut attempts = 0;
+    let mut notified_waiting = false;
     let mut last: Option<Secret> = None;
     loop {
-        match process.read_stream(StreamKind::Stdout, Some(VALIDATE_TIMEOUT)) {
+        match read_sudo_prompt_line(
+            &process,
+            attempts,
+            &mut notified_waiting,
+            SILENT_WAIT_NOTICE_DELAY,
+            VALIDATE_TIMEOUT,
+            &mut notify_silent_sudo_wait,
+        ) {
             ReadStatus::Line(mut line) => {
                 let account = requested_account(&String::from_utf8_lossy(&line));
                 line.zeroize();
@@ -1147,5 +1200,97 @@ mod tests {
     fn password_reaches_sudo_as_one_stdin_line() {
         let line = password_line(&Zeroizing::new("synthetic".into()));
         assert_eq!(&line[..], b"synthetic\n");
+    }
+
+    #[test]
+    fn silent_sudo_wait_triggers_indicator_once_before_prompt_arrives() {
+        if !crate::platform::host::UNIX {
+            return;
+        }
+        let process = NativeProcess::new(ProcessConfig {
+            command: CommandSpec::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "sleep 0.18; printf 'clud-sudo-password-request:alice\\n'".into(),
+            ]),
+            cwd: None,
+            env: None,
+            capture: true,
+            stderr_mode: StderrMode::Stdout,
+            stdin_mode: StdinMode::Null,
+            create_process_group: false,
+            creationflags: None,
+            nice: None,
+            address_space_limit_bytes: None,
+        });
+        process.start().expect("start slow-pam stub");
+        let mut notified = false;
+        let mut notice_count = 0u32;
+        let status = read_sudo_prompt_line(
+            &process,
+            0,
+            &mut notified,
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            &mut || notice_count += 1,
+        );
+        let _ = process.wait(Some(Duration::from_secs(2)));
+        assert!(notified, "silent-wait indicator should have fired");
+        assert_eq!(notice_count, 1, "indicator must fire at most once");
+        match status {
+            ReadStatus::Line(line) => {
+                assert_eq!(
+                    requested_account(&String::from_utf8_lossy(&line)),
+                    Some(Some("alice".into()))
+                );
+            }
+            other => panic!("expected prompt line after silent wait, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fast_sudo_prompt_skips_silent_wait_indicator() {
+        if !crate::platform::host::UNIX {
+            return;
+        }
+        let process = NativeProcess::new(ProcessConfig {
+            command: CommandSpec::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'clud-sudo-password-request:bob\\n'".into(),
+            ]),
+            cwd: None,
+            env: None,
+            capture: true,
+            stderr_mode: StderrMode::Stdout,
+            stdin_mode: StdinMode::Null,
+            create_process_group: false,
+            creationflags: None,
+            nice: None,
+            address_space_limit_bytes: None,
+        });
+        process.start().expect("start fast-pam stub");
+        let mut notified = false;
+        let mut notice_count = 0u32;
+        let status = read_sudo_prompt_line(
+            &process,
+            0,
+            &mut notified,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            &mut || notice_count += 1,
+        );
+        let _ = process.wait(Some(Duration::from_secs(2)));
+        assert!(!notified);
+        assert_eq!(notice_count, 0);
+        match status {
+            ReadStatus::Line(line) => {
+                assert_eq!(
+                    requested_account(&String::from_utf8_lossy(&line)),
+                    Some(Some("bob".into()))
+                );
+            }
+            other => panic!("expected immediate prompt line, got {other:?}"),
+        }
     }
 }

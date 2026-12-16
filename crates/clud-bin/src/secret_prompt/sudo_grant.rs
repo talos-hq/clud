@@ -35,6 +35,8 @@ pub(crate) const WHY_NO_TICKET: &str =
     "Not available: this computer's sudo policy asks for the password every time.";
 pub(crate) const WHY_REMOTE: &str = "Not available for requests made through clud remote.";
 pub(crate) const WHY_NO_SESSION: &str = "Not available outside a clud session.";
+pub(crate) const WHY_OVER_THE_SHOULDER: &str =
+    "Not available: UAC elevates to a different administrator account; only 'Just this once' is allowed.";
 pub(crate) const DOWNGRADED: &str =
     "This computer's sudo policy does not keep authorization. Approved for this command only.";
 
@@ -256,6 +258,9 @@ pub(crate) struct Facts {
     /// `CLUD_SUDO_REMEMBER_SECS`: `Some(ZERO)` hides the picker; a positive
     /// value caps every grant.
     pub user_cap: Option<Duration>,
+    /// Windows over-the-shoulder UAC / Administrator Protection where the
+    /// elevated token belongs to a different account than the caller (#3307).
+    pub over_the_shoulder: bool,
 }
 
 pub(crate) fn user_cap_from(value: Option<&str>) -> Option<Duration> {
@@ -293,6 +298,9 @@ impl Facts {
         }
         if self.remote && choice.length() > REMOTE_CAP {
             return Some(WHY_REMOTE);
+        }
+        if self.over_the_shoulder {
+            return Some(WHY_OVER_THE_SHOULDER);
         }
         if !self.session {
             return Some(WHY_NO_SESSION);
