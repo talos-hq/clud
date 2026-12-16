@@ -72,6 +72,7 @@ from clud.backend_protocol import (
     SessionRecord,
     SubmittedTurn,
     SubmitTurn,
+    TurnState,
     UnreadableSession,
 )
 from clud.serve_mcp import GatewayManager
@@ -820,32 +821,36 @@ async def _wait_for_turn(
         await asyncio.sleep(_WAIT_TICK_SECONDS)
 
 
-def _seal_message(record: dict, session_id: str, turn_id: str) -> str:
-    turn = _turn_entry(record, turn_id)
-    disposition = turn.get("disposition") or ""
+def _seal_message(
+    record: SessionRecord, session_id: str, turn_id: str, text: str = ""
+) -> str:
+    turn = record.turn(turn_id)
+    disposition = (turn.disposition if turn else None) or ""
     exit_code = None
     if disposition.startswith("exit_"):
         try:
             exit_code = int(disposition.removeprefix("exit_"))
         except ValueError:
             pass
-    created = turn.get("created_at_ms")
-    completed = turn.get("completed_at_ms")
+    created = turn.created_at_ms if turn else None
+    completed = turn.completed_at_ms if turn else None
     if isinstance(created, int) and isinstance(completed, int):
         elapsed_ms = max(0, completed - created)
     else:
-        elapsed_ms = int(_elapsed_s(turn or record) * 1000)
-    # Use the same retained output as session_result, from the sealed snapshot.
-    events = [event for event in record.get("events", []) if event.get("turn_id") == turn_id]
-    text = _extract_text(events)
+        elapsed_ms = int(_elapsed_s(record, turn_id) * 1000)
     first_line = text.splitlines()[0] if text else ""
+    turn_state = turn.state if turn else None
     return json.dumps(
         {
             "kind": "clud.session.sealed",
             "schema": 1,
             "session_id": session_id,
             "turn_id": turn_id,
-            "state": "idle" if turn.get("state") in ("completed", "interrupted") else "failed",
+            "state": (
+                "idle"
+                if turn_state in (TurnState.COMPLETED, TurnState.INTERRUPTED)
+                else "failed"
+            ),
             "exit_code": exit_code,
             "summary": first_line[:400],
             "elapsed_ms": elapsed_ms,
@@ -854,17 +859,30 @@ def _seal_message(record: dict, session_id: str, turn_id: str) -> str:
 
 
 async def _announce_seal(
-    session: ServerSession, base: str, token: str, session_id: str, turn_id: str
+    session: ServerSession, endpoint: DaemonEndpoint, session_id: str, turn_id: str
 ) -> None:
     """Watch one submitted turn and make one delivery attempt when it seals."""
     try:
         with anyio.move_on_after(_SEAL_WATCH_SECONDS):
-            record, _ = await _wait_for_turn(base, token, session_id, turn_id, _SEAL_WATCH_SECONDS)
-            if _turn_done(record, turn_id):
+            record, _ = await _wait_for_turn(endpoint, session_id, turn_id, _SEAL_WATCH_SECONDS)
+            if record.turn_done(turn_id):
+                text = ""
+                try:
+                    collected = await _collect_events(
+                        endpoint, session_id, after=0, turn_id=turn_id
+                    )
+                    text = collected.text
+                except Exception:
+                    _logger.debug(
+                        "Seal watcher could not fetch events for %s/%s",
+                        session_id,
+                        turn_id,
+                        exc_info=True,
+                    )
                 await session.send_log_message(
                     level="info",
                     logger="clud.session",
-                    data=_seal_message(record, session_id, turn_id),
+                    data=_seal_message(record, session_id, turn_id, text),
                 )
     except (asyncio.CancelledError, Exception):
         _logger.debug("Seal watcher stopped for %s/%s", session_id, turn_id, exc_info=True)
@@ -1224,9 +1242,13 @@ async def session_start(
         return _dump(exc.payload())
 
     if not wait_seconds:
-        watcher = asyncio.create_task(_announce_seal(ctx.session, base, token, session_id, turn_id))
-        _seal_watchers.add(watcher)
-        watcher.add_done_callback(_seal_watchers.discard)
+        mcp_session = getattr(ctx, "session", None)
+        if mcp_session is not None:
+            watcher = asyncio.create_task(
+                _announce_seal(mcp_session, endpoint, session_id, turn_id)
+            )
+            _seal_watchers.add(watcher)
+            watcher.add_done_callback(_seal_watchers.discard)
         return _dump(
             {
                 "session_id": session_id,

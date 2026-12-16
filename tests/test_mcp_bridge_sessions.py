@@ -344,29 +344,39 @@ def test_session_start_with_wait_returns_the_sealed_answer(bridge, wired, tmp_pa
 def test_session_start_announces_seal_once(
     bridge, monkeypatch, turn_state, disposition, state, exit_code, first_line
 ):
-    sealed = {
-        "state": "running",  # A newer turn started before the watcher saw the seal.
-        "turns": [
-            {
-                "id": "turn-1",
-                "state": turn_state,
-                "disposition": disposition,
-                "created_at_ms": 1000,
-                "completed_at_ms": 2250,
-            },
-            {"id": "turn-2", "state": "running"},
-        ],
-        "events": [
-            _event(1, "turn-2", "unrelated output"),
-            _event(2, "turn-1", first_line + "\nsecond line"),
-        ],
-    }
-    waiting = {"state": "running", "turns": [{"id": "turn-1", "state": "running"}]}
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    sealed = bridge.SessionRecord.from_wire(
+        {
+            "state": "running",  # A newer turn started before the watcher saw the seal.
+            "turns": [
+                {
+                    "id": "turn-1",
+                    "state": turn_state,
+                    "disposition": disposition,
+                    "created_at_ms": 1000,
+                    "completed_at_ms": 2250,
+                },
+                {"id": "turn-2", "state": "running"},
+            ],
+        }
+    )
+    waiting = bridge.SessionRecord.from_wire(
+        {"state": "running", "turns": [{"id": "turn-1", "state": "running"}]}
+    )
     poller = AsyncMock(side_effect=[waiting, sealed])
     monkeypatch.setattr(bridge, "_session_record", poller)
+    monkeypatch.setattr(
+        bridge,
+        "_collect_events",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                text=first_line + "\nsecond line", events=(), truncated=False
+            )
+        ),
+    )
     monkeypatch.setattr(bridge, "_WAIT_TICK_SECONDS", 0)
     monkeypatch.setattr(
-        bridge, "_resolve_and_start", AsyncMock(return_value=("base", "tok", "sess-1", "turn-1"))
+        bridge, "_resolve_and_start", AsyncMock(return_value=(endpoint, "sess-1", "turn-1"))
     )
     ctx = _seal_context()
 
@@ -380,7 +390,7 @@ def test_session_start_announces_seal_once(
 
     _run(start_and_wait_for_notification())
     assert poller.await_count == 2
-    poller.assert_awaited_with("base", "tok", "sess-1")
+    poller.assert_awaited_with(endpoint, "sess-1")
     ctx.session.send_log_message.assert_awaited_once()
     notification = ctx.session.send_log_message.await_args.kwargs
     assert isinstance(notification["data"], str)
@@ -401,13 +411,21 @@ def test_session_start_announces_seal_once(
 
 
 def test_seal_watcher_swallows_send_failure(bridge, monkeypatch, caplog):
-    sealed = {"state": "failed", "turns": [{"id": "turn-1", "state": "failed"}]}
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    sealed = bridge.SessionRecord.from_wire(
+        {"state": "failed", "turns": [{"id": "turn-1", "state": "failed"}]}
+    )
     monkeypatch.setattr(bridge, "_wait_for_turn", AsyncMock(return_value=(sealed, 0)))
+    monkeypatch.setattr(
+        bridge,
+        "_collect_events",
+        AsyncMock(return_value=SimpleNamespace(text="", events=(), truncated=False)),
+    )
     session = _seal_context().session
     session.send_log_message.side_effect = BrokenPipeError("stdio closed")
 
     with caplog.at_level("DEBUG", logger=bridge.__name__):
-        _run(bridge._announce_seal(session, "base", "tok", "sess-1", "turn-1"))
+        _run(bridge._announce_seal(session, endpoint, "sess-1", "turn-1"))
 
     session.send_log_message.assert_awaited_once()
     assert "Seal watcher stopped for sess-1/turn-1" in caplog.text
@@ -415,17 +433,19 @@ def test_seal_watcher_swallows_send_failure(bridge, monkeypatch, caplog):
 
 @pytest.mark.parametrize("error", [OSError("daemon closed"), asyncio.CancelledError()])
 def test_seal_watcher_swallows_poll_failure(bridge, monkeypatch, caplog, error):
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
     monkeypatch.setattr(bridge, "_wait_for_turn", AsyncMock(side_effect=error))
     session = _seal_context().session
 
     with caplog.at_level("DEBUG", logger=bridge.__name__):
-        _run(bridge._announce_seal(session, "base", "tok", "sess-1", "turn-1"))
+        _run(bridge._announce_seal(session, endpoint, "sess-1", "turn-1"))
 
     session.send_log_message.assert_not_awaited()
     assert "Seal watcher stopped for sess-1/turn-1" in caplog.text
 
 
 def test_seal_watcher_stops_at_deadline(bridge, monkeypatch, caplog):
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
     monkeypatch.setattr(bridge, "_SEAL_WATCH_SECONDS", 0.01)
     session = _seal_context().session
 
@@ -435,8 +455,8 @@ def test_seal_watcher_stops_at_deadline(bridge, monkeypatch, caplog):
 
         poller = AsyncMock(side_effect=stalled_poll)
         monkeypatch.setattr(bridge, "_wait_for_turn", poller)
-        await asyncio.wait_for(bridge._announce_seal(session, "base", "tok", "sess-1", "turn-1"), 1)
-        poller.assert_awaited_once_with("base", "tok", "sess-1", "turn-1", 0.01)
+        await asyncio.wait_for(bridge._announce_seal(session, endpoint, "sess-1", "turn-1"), 1)
+        poller.assert_awaited_once_with(endpoint, "sess-1", "turn-1", 0.01)
 
     with caplog.at_level("DEBUG", logger=bridge.__name__):
         _run(check_deadline())
