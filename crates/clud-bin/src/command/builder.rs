@@ -520,6 +520,14 @@ pub(crate) fn build_headless_turn_plan(
     plan.stream_json_progress = false;
     plan.prompt_summary = false;
     plan.launch_mode = LaunchMode::Subprocess;
+    // Daemon-managed headless turns must never inherit an ambient
+    // CLUD_RESURRECT_TOKEN from the daemon process environment (#3301).
+    plan.resurrect_token = args
+        .resurrect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
     Ok(plan)
 }
 

@@ -527,6 +527,37 @@ fn issue_3300_matching_provider_flag_restores_saved_binding_normally() {
     assert_eq!(codex_args.resume, Some(Some("codex-thread-1".to_string())));
     assert_eq!(codex_args.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(codex_args.effort.as_deref(), Some("high"));
+
+    // Bare `--harness default` (without --provider) still restores the saved
+    // harness alongside its model/effort/conversation_id so it never leaks
+    // Antigravity settings onto a different default harness.
+    let mut agy_binding = sample_binding(
+        "tok-agy-default",
+        "antigravity",
+        &cwd,
+        Some("agy-conv-9"),
+        5_000,
+    );
+    agy_binding.model = Some("gemini-4".into());
+    let mut default_harness_args = parse(&[
+        "clud",
+        "--harness",
+        "default",
+        "--resurrect-token",
+        "tok-agy-default",
+    ]);
+    let applied_default =
+        apply_binding_to_args(&mut default_harness_args, &agy_binding, |_, _, _| true);
+    assert_eq!(
+        applied_default.restored_conversation_id.as_deref(),
+        Some("agy-conv-9")
+    );
+    assert_eq!(
+        default_harness_args.harness,
+        Some(HarnessSelection::Antigravity)
+    );
+    assert!(default_harness_args.antigravity);
+    assert_eq!(default_harness_args.model.as_deref(), Some("gemini-4"));
 }
 
 #[test]
@@ -664,6 +695,18 @@ fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobberi
         extract_hook_binding_with_env(&minimal_payload, Some("01a1a5ed-env-thread-3")).unwrap();
     assert_eq!(env_id, "01a1a5ed-env-thread-3");
     assert_eq!(env_harness.as_deref(), Some("codex"));
+
+    // Inherited CODEX_THREAD_ID must NOT mislabel a foreign Claude session_id payload.
+    let foreign_claude_payload = serde_json::json!({
+        "session_id": "claude-sess-unrelated",
+        "cwd": cwd
+    })
+    .to_string();
+    let (foreign_id, _, foreign_harness) =
+        extract_hook_binding_with_env(&foreign_claude_payload, Some("01a1a5ed-outer-codex"))
+            .unwrap();
+    assert_eq!(foreign_id, "claude-sess-unrelated");
+    assert_eq!(foreign_harness, None);
 }
 
 #[test]

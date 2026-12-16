@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 from tests import process
@@ -115,11 +116,18 @@ def test_resurrect_codex_hook_capture_e2e(tmp_path: Path) -> None:
     proj_dir = tmp_path / "codex-proj"
     proj_dir.mkdir()
     scan_name = "clud-cmd-scan.exe" if os.name == "nt" else "clud-cmd-scan"
-    scan_bin = tmp_path / scan_name
-    try:
-        os.link(binary, scan_bin)
-    except OSError:
-        scan_bin.symlink_to(binary)
+    sibling_scan = Path(binary).with_name(scan_name)
+    if sibling_scan.is_file():
+        scan_bin = sibling_scan
+    else:
+        scan_bin = tmp_path / scan_name
+        try:
+            os.link(binary, scan_bin)
+        except OSError:
+            try:
+                scan_bin.symlink_to(binary)
+            except OSError:
+                shutil.copy2(binary, scan_bin)
 
     env = dict(os.environ)
     env["HOME"] = str(tmp_path)

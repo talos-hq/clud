@@ -386,7 +386,9 @@ fn args_has_explicit_harness_or_provider(args: &Args) -> bool {
         || args.openrouter
         || args.unified
         || args.provider.is_some()
-        || args.harness.is_some()
+        || args
+            .harness
+            .is_some_and(|harness| harness != HarnessSelection::Default)
         || args.mode.is_some()
 }
 
@@ -430,13 +432,7 @@ fn explicit_harness_from_args(args: &Args) -> Option<HarnessSelection> {
         return Some(HarnessSelection::Codex);
     }
     if let Some(provider) = args.provider {
-        return Some(match provider.native_harness() {
-            Backend::Antigravity => HarnessSelection::Antigravity,
-            Backend::Claude => HarnessSelection::Claude,
-            Backend::Codex => HarnessSelection::Codex,
-            Backend::DeepSeek => HarnessSelection::DeepSeek,
-            Backend::OpenCode => HarnessSelection::OpenCode,
-        });
+        return Some(HarnessSelection::for_backend(provider.native_harness()));
     }
     None
 }
@@ -851,7 +847,7 @@ pub fn extract_hook_binding_with_env(
         || object.contains_key("threadId")
         || has_codex_turn_id
         || has_codex_transcript
-        || codex_env_id.is_some()
+        || codex_env_id == Some(conversation_id.as_str())
     {
         Some("codex".to_string())
     } else {

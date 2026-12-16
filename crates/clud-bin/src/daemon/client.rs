@@ -341,6 +341,7 @@ fn spawn_detached_daemon(state_dir: &Path) -> io::Result<()> {
         let mut command = Command::new(program); // running-process: command-builder
         command.arg("__daemon").arg("--state-dir").arg(state_dir);
         command.env_remove(running_process::ORIGINATOR_ENV_VAR);
+        command.env_remove(crate::resurrect::ENV_RESURRECT_TOKEN);
         // Dropping a `DaemonChild` does not terminate the process.
         running_process::spawn_daemon_breaking_away_with_env_policy(
             &mut command,

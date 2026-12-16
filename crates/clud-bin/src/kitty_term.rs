@@ -11,7 +11,6 @@ const ENV_CONFIG_OVERRIDE: &str = "CLUD_KITTY_TERM_CONFIG";
 /// Handle only an explicit Kitty terminal request before ordinary startup.
 pub fn handle(args: &Args) -> Option<i32> {
     clear_shell_wrapper_env();
-    export_resurrect_token_for_spawn(args);
     if args.shell.is_some() {
         return handle_shell(args);
     }
@@ -84,7 +83,7 @@ fn launch_shell(args: &Args) -> Result<i32, String> {
     let bash = crate::shell::git_bash_resolver::resolve_or_fetch_git_bash(&home)
         .map_err(|error| format!("resolving Git Bash: {error}"))?;
     let argv = shell_argv(args, &binary, &config, &bash, &executable, &cwd);
-    let process = ManagedSubprocess::start_inheriting_env(argv, None, false, None)?;
+    let process = start_terminal_subprocess(argv, crate::resurrect::active_token(args).as_deref())?;
     process.wait(None)
 }
 
@@ -113,17 +112,17 @@ fn clear_shell_wrapper_env() {
     }
 }
 
-/// Carry an explicit `--resurrect-token` into `CLUD_RESURRECT_TOKEN` before
-/// spawning the desktop terminal wrapper so child processes inherit it even
-/// before ordinary startup calls `resurrect::export_early_token_env` (#3301).
-fn export_resurrect_token_for_spawn(args: &Args) {
-    if !(args.kitty_term || args.shell.is_some()) {
-        return;
-    }
-    if let Some(token) = crate::resurrect::active_token(args) {
-        // SAFETY: called from startup dispatch, before clud starts threads
-        // that read the environment, matching `clear_shell_wrapper_env`.
-        unsafe { std::env::set_var(crate::resurrect::ENV_RESURRECT_TOKEN, token) };
+fn start_terminal_subprocess(
+    argv: Vec<String>,
+    resurrect_token: Option<&str>,
+) -> Result<ManagedSubprocess, String> {
+    match resurrect_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(token) => {
+            let mut env: Vec<(String, String)> = std::env::vars().collect();
+            crate::resurrect::apply_token_env(&mut env, Some(token));
+            ManagedSubprocess::start_without_stdin(argv, None, env, false, None)
+        }
+        None => ManagedSubprocess::start_inheriting_env(argv, None, false, None),
     }
 }
 
@@ -239,7 +238,7 @@ fn launch(args: &Args) -> Result<i32, String> {
         std::env::current_dir().map_err(|error| format!("reading current directory: {error}"))?;
     let (binary, config) = companion_paths(&executable)?;
     let argv = launch_argv(args, &binary, &config, &executable, &cwd);
-    let process = ManagedSubprocess::start_inheriting_env(argv, None, false, None)?;
+    let process = start_terminal_subprocess(argv, crate::resurrect::active_token(args).as_deref())?;
     process.wait(None)
 }
 
@@ -344,12 +343,13 @@ mod tests {
             "--",
             "--kitty-term",
         ]);
-        let argv = launch_argv(
+        let argv = launch_argv_with_token(
             &args,
             Path::new("C:/bin/clud-kittyterm/wezterm-gui.exe"),
             Path::new("C:/bin/clud-kittyterm/clud-kittyterm.lua"),
             Path::new("C:/bin/clud.exe"),
             Path::new("C:/work"),
+            None,
         );
         assert_eq!(
             argv,
@@ -399,13 +399,14 @@ mod tests {
                 matches!(args.command, Some(crate::args::Command::Loop(_))),
                 "{raw:?}"
             );
-            let argv = shell_argv(
+            let argv = shell_argv_with_token(
                 &args,
                 Path::new("W.exe"),
                 Path::new("c.lua"),
                 Path::new("bash.exe"),
                 Path::new("clud.exe"),
                 Path::new("C:/work"),
+                None,
             );
             let forwarded = &argv[argv.iter().position(|a| a == "clud.exe").unwrap() + 1..];
             assert_eq!(forwarded, ["loop", "/fix it", "--", "--shell", "x"]);
