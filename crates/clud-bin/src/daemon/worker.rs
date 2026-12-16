@@ -331,6 +331,7 @@ fn start_worker_runtime(
         env.retain(|(key, _)| !crate::soul::is_soul_strip_key(key));
         env.extend(plan.soul_env.iter().cloned());
     }
+    crate::resurrect::apply_token_env(&mut env, plan.resurrect_token.as_deref());
     ForegroundRuntime::start(plan, env).map_err(|err| io::Error::other(err.to_string()))
 }
 

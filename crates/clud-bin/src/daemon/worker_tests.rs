@@ -50,6 +50,7 @@ fn cross_route_plan() -> LaunchPlan {
         coauthor: crate::attribution::Coauthor::default(),
         route: None,
         antigravity_overlay: None,
+        resurrect_token: None,
     }
 }
 
@@ -70,6 +71,28 @@ fn worker_cross_route_runtime_exposes_bridge_only_to_the_child_environment() {
     assert!(env
         .iter()
         .any(|(key, val)| key == "CLUD_BOARD_OWNER" && val == "worker-test-id"));
+}
+
+#[test]
+fn issue_3301_worker_runtime_propagates_resurrect_token_and_overrides_stale_client_env() {
+    let identity = WorkerBoardIdentity {
+        id: "worker-resurrect-test".to_string(),
+        parent: None,
+    };
+    let mut plan = cross_route_plan();
+    plan.resurrect_token = Some("tok-daemon-worker-99".to_string());
+    let stale_client_env = vec![(
+        crate::resurrect::ENV_RESURRECT_TOKEN.to_string(),
+        "tok-stale".to_string(),
+    )];
+    let runtime = start_worker_runtime(&plan, &[], &stale_client_env, &identity).unwrap();
+    let token_entries: Vec<&str> = runtime
+        .env()
+        .iter()
+        .filter(|(key, _)| key == crate::resurrect::ENV_RESURRECT_TOKEN)
+        .map(|(_, val)| val.as_str())
+        .collect();
+    assert_eq!(token_entries, vec!["tok-daemon-worker-99"]);
 }
 
 fn test_shared(tmp: &TemporaryDirectory) -> Arc<WorkerShared> {

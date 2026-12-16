@@ -144,6 +144,10 @@ pub struct LaunchPlan {
     /// soul/video overlay as direct foreground launches and hold its lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity_overlay: Option<crate::antigravity_cli::AntigravityOverlaySpec>,
+    /// Active terminal resurrect token (`CLUD_RESURRECT_TOKEN`) injected into
+    /// child agent processes across foreground and daemon launches (#3301).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resurrect_token: Option<String>,
 }
 
 impl LaunchPlan {
@@ -206,6 +210,7 @@ mod tests {
             coauthor: crate::attribution::Coauthor::default(),
             route: None,
             antigravity_overlay: None,
+            resurrect_token: None,
         }
     }
 
@@ -287,8 +292,33 @@ mod tests {
         assert_eq!(plan.effective_harness, None);
         assert_eq!(plan.provider_source, None);
         assert_eq!(plan.harness_source, None);
+        assert_eq!(plan.resurrect_token, None);
         assert_eq!(plan.model_provider(), ModelProvider::Codex);
         assert_eq!(plan.effective_harness(), Backend::Codex);
+    }
+
+    #[test]
+    fn issue_3301_launch_plan_resurrect_token_round_trips_and_omits_when_none() {
+        let mut plan = plan_with_metadata(
+            ModelProvider::Claude,
+            HarnessSelection::Claude,
+            Backend::Claude,
+            PreferenceSource::Cli,
+            PreferenceSource::Cli,
+        );
+        let without_token = serde_json::to_string(&plan).unwrap();
+        assert!(
+            !without_token.contains("resurrect_token"),
+            "skip_serializing_if must omit None: {without_token}"
+        );
+
+        plan.resurrect_token = Some("tok-launch-plan-1".to_string());
+        let with_token = serde_json::to_string(&plan).unwrap();
+        let decoded: LaunchPlan = serde_json::from_str(&with_token).unwrap();
+        assert_eq!(
+            decoded.resurrect_token.as_deref(),
+            Some("tok-launch-plan-1")
+        );
     }
 }
 

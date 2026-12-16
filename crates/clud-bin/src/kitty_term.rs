@@ -11,6 +11,7 @@ const ENV_CONFIG_OVERRIDE: &str = "CLUD_KITTY_TERM_CONFIG";
 /// Handle only an explicit Kitty terminal request before ordinary startup.
 pub fn handle(args: &Args) -> Option<i32> {
     clear_shell_wrapper_env();
+    export_resurrect_token_for_spawn(args);
     if args.shell.is_some() {
         return handle_shell(args);
     }
@@ -112,6 +113,46 @@ fn clear_shell_wrapper_env() {
     }
 }
 
+/// Carry an explicit `--resurrect-token` into `CLUD_RESURRECT_TOKEN` before
+/// spawning the desktop terminal wrapper so child processes inherit it even
+/// before ordinary startup calls `resurrect::export_early_token_env` (#3301).
+fn export_resurrect_token_for_spawn(args: &Args) {
+    if !(args.kitty_term || args.shell.is_some()) {
+        return;
+    }
+    if let Some(token) = crate::resurrect::active_token(args) {
+        // SAFETY: called from startup dispatch, before clud starts threads
+        // that read the environment, matching `clear_shell_wrapper_env`.
+        unsafe { std::env::set_var(crate::resurrect::ENV_RESURRECT_TOKEN, token) };
+    }
+}
+
+fn has_resurrect_token_flag(raw_argv: &[String]) -> bool {
+    for item in raw_argv.iter().skip(1) {
+        if item == "--" {
+            break;
+        }
+        if item == "--resurrect-token" || item.starts_with("--resurrect-token=") {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_forwarded_resurrect_token(
+    argv: &mut Vec<String>,
+    raw_argv: &[String],
+    token: Option<&str>,
+) {
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    if !has_resurrect_token_flag(raw_argv) {
+        argv.push("--resurrect-token".into());
+        argv.push(token.to_string());
+    }
+}
+
 fn shell_argv(
     args: &Args,
     binary: &Path,
@@ -119,6 +160,27 @@ fn shell_argv(
     bash: &Path,
     executable: &Path,
     cwd: &Path,
+) -> Vec<String> {
+    let token = crate::resurrect::active_token(args);
+    shell_argv_with_token(
+        args,
+        binary,
+        config,
+        bash,
+        executable,
+        cwd,
+        token.as_deref(),
+    )
+}
+
+fn shell_argv_with_token(
+    args: &Args,
+    binary: &Path,
+    config: &Path,
+    bash: &Path,
+    executable: &Path,
+    cwd: &Path,
+    resurrect_token: Option<&str>,
 ) -> Vec<String> {
     let mut argv = vec![
         binary.to_string_lossy().into_owned(),
@@ -138,6 +200,7 @@ fn shell_argv(
         "clud".into(),
         executable.to_string_lossy().into_owned(),
     ];
+    push_forwarded_resurrect_token(&mut argv, &args.raw_argv, resurrect_token);
     // The flag precedes the subcommand, so only its first spelling is clud's;
     // a later `--shell` belongs to the prompt or a backend.
     let mut items = args.raw_argv.iter().skip(1);
@@ -223,6 +286,18 @@ fn launch_argv(
     executable: &Path,
     cwd: &Path,
 ) -> Vec<String> {
+    let token = crate::resurrect::active_token(args);
+    launch_argv_with_token(args, binary, config, executable, cwd, token.as_deref())
+}
+
+fn launch_argv_with_token(
+    args: &Args,
+    binary: &Path,
+    config: &Path,
+    executable: &Path,
+    cwd: &Path,
+    resurrect_token: Option<&str>,
+) -> Vec<String> {
     let mut argv = vec![
         binary.to_string_lossy().into_owned(),
         "--config-file".into(),
@@ -235,6 +310,7 @@ fn launch_argv(
         "--".into(),
         executable.to_string_lossy().into_owned(),
     ];
+    push_forwarded_resurrect_token(&mut argv, &args.raw_argv, resurrect_token);
     let mut backend_arguments = false;
     for item in args.raw_argv.iter().skip(1) {
         if item == "--" {
@@ -363,6 +439,69 @@ mod tests {
         assert_eq!(
             platform_error(false, "x86_64"),
             Some("--kitty-term is currently supported on Windows only")
+        );
+    }
+
+    #[test]
+    fn issue_3301_kitty_term_forwards_resurrect_token_from_env_without_duplicating_explicit_flag() {
+        let from_env = parse(&["clud", "--kitty-term", "--codex", "--", "--foo"]);
+        let argv_env = launch_argv_with_token(
+            &from_env,
+            Path::new("W.exe"),
+            Path::new("c.lua"),
+            Path::new("clud.exe"),
+            Path::new("C:/work"),
+            Some("tok-from-env"),
+        );
+        let forwarded_env = &argv_env[argv_env.iter().position(|a| a == "clud.exe").unwrap() + 1..];
+        assert_eq!(
+            forwarded_env,
+            [
+                "--resurrect-token",
+                "tok-from-env",
+                "--codex",
+                "--",
+                "--foo"
+            ]
+        );
+
+        let explicit = parse(&[
+            "clud",
+            "--kitty-term",
+            "--resurrect-token",
+            "tok-explicit",
+            "--codex",
+        ]);
+        let argv_explicit = launch_argv_with_token(
+            &explicit,
+            Path::new("W.exe"),
+            Path::new("c.lua"),
+            Path::new("clud.exe"),
+            Path::new("C:/work"),
+            Some("tok-explicit"),
+        );
+        let forwarded_explicit =
+            &argv_explicit[argv_explicit.iter().position(|a| a == "clud.exe").unwrap() + 1..];
+        assert_eq!(
+            forwarded_explicit,
+            ["--resurrect-token", "tok-explicit", "--codex"]
+        );
+
+        let shell_args = parse(&["clud", "--shell", "bash", "--codex"]);
+        let argv_shell = shell_argv_with_token(
+            &shell_args,
+            Path::new("W.exe"),
+            Path::new("c.lua"),
+            Path::new("bash.exe"),
+            Path::new("clud.exe"),
+            Path::new("C:/work"),
+            Some("tok-shell-1"),
+        );
+        let forwarded_shell =
+            &argv_shell[argv_shell.iter().position(|a| a == "clud.exe").unwrap() + 1..];
+        assert_eq!(
+            forwarded_shell,
+            ["--resurrect-token", "tok-shell-1", "--codex"]
         );
     }
 }

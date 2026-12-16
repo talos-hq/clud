@@ -399,7 +399,13 @@ pub fn default_conversation_exists(harness: &str, conv_id: &str, cwd: &Path) -> 
     let Some(home) = crate::home::user_home() else {
         return true;
     };
-    conversation_exists_under(&home, harness, conv_id, cwd)
+    conversation_exists_under_with_codex_home(
+        &home,
+        std::env::var_os("CODEX_HOME").as_deref(),
+        harness,
+        conv_id,
+        cwd,
+    )
 }
 
 fn explicit_harness_from_args(args: &Args) -> Option<HarnessSelection> {
@@ -407,7 +413,9 @@ fn explicit_harness_from_args(args: &Args) -> Option<HarnessSelection> {
         return Some(HarnessSelection::Antigravity);
     }
     if let Some(h) = args.harness {
-        return Some(h);
+        if h != HarnessSelection::Default {
+            return Some(h);
+        }
     }
     if args.claude
         || args.deepseek
@@ -421,6 +429,15 @@ fn explicit_harness_from_args(args: &Args) -> Option<HarnessSelection> {
     if args.codex {
         return Some(HarnessSelection::Codex);
     }
+    if let Some(provider) = args.provider {
+        return Some(match provider.native_harness() {
+            Backend::Antigravity => HarnessSelection::Antigravity,
+            Backend::Claude => HarnessSelection::Claude,
+            Backend::Codex => HarnessSelection::Codex,
+            Backend::DeepSeek => HarnessSelection::DeepSeek,
+            Backend::OpenCode => HarnessSelection::OpenCode,
+        });
+    }
     None
 }
 
@@ -432,8 +449,47 @@ fn is_safe_conversation_id(conv_id: &str) -> bool {
         && !conv_id.contains('\\')
 }
 
+/// Bounded recursive check for Codex rollout files under `<codex_home>/sessions`.
+/// Codex writes `<sessions>/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` (or flat
+/// `<id>.jsonl`). Returns `true` conservatively if the root directory itself
+/// cannot be read.
+fn codex_session_file_exists(dir: &Path, conv_id: &str, depth: usize) -> bool {
+    const MAX_DEPTH: usize = 4;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return depth == 0;
+    };
+    let exact_name = format!("{conv_id}.jsonl");
+    let suffix = format!("-{conv_id}.jsonl");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = entry.file_name().to_str() {
+            if (name == exact_name || name.ends_with(&suffix)) && path.is_file() {
+                return true;
+            }
+        }
+        if depth < MAX_DEPTH
+            && path.is_dir()
+            && codex_session_file_exists(&path, conv_id, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn conversation_exists_under(
     home: &Path,
+    harness: &str,
+    conv_id: &str,
+    cwd: &Path,
+) -> bool {
+    conversation_exists_under_with_codex_home(home, None, harness, conv_id, cwd)
+}
+
+pub(crate) fn conversation_exists_under_with_codex_home(
+    home: &Path,
+    codex_home_env: Option<&std::ffi::OsStr>,
     harness: &str,
     conv_id: &str,
     cwd: &Path,
@@ -467,6 +523,13 @@ pub(crate) fn conversation_exists_under(
                 }
             }
             false
+        }
+        "codex" => {
+            let sessions = crate::home::codex_home_dir_with(home, codex_home_env).join("sessions");
+            if !sessions.is_dir() {
+                return true;
+            }
+            codex_session_file_exists(&sessions, conv_id, 0)
         }
         _ => true,
     }
@@ -656,6 +719,17 @@ pub fn active_token(args: &Args) -> Option<String> {
         .or_else(|| non_empty_env(ENV_RESURRECT_TOKEN))
 }
 
+/// Inject `CLUD_RESURRECT_TOKEN` into a child environment vector, replacing
+/// any existing entry so foreground, daemon, and terminal launches carry the
+/// exact active token (#3301).
+pub fn apply_token_env(env: &mut Vec<(String, String)>, token: Option<&str>) {
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    env.retain(|(key, _)| !key.eq_ignore_ascii_case(ENV_RESURRECT_TOKEN));
+    env.push((ENV_RESURRECT_TOKEN.to_string(), token.to_string()));
+}
+
 /// Record the launch binding in `data.redb` right before spawning the backend
 /// process so a crash or reboot immediately afterwards still knows the exact
 /// harness, provider, model, cwd, and any already-selected conversation ID.
@@ -704,12 +778,33 @@ pub fn record_launch_binding(
     let _ = upsert_binding(args.daemon_state_dir.as_deref(), args.no_daemon, &binding);
 }
 
+fn looks_like_codex_transcript_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/.codex/")
+        || lower.contains("\\.codex\\")
+        || Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+}
+
 /// Extract `(conversation_id, cwd, harness)` from a raw JSON hook payload
 /// emitted by Antigravity, Claude, or Codex.
 #[must_use]
 pub fn extract_hook_binding(raw_json: &str) -> Option<(String, Option<String>, Option<String>)> {
+    extract_hook_binding_with_env(raw_json, None)
+}
+
+/// Same as [`extract_hook_binding`], with an optional `CODEX_THREAD_ID`
+/// fallback from the hook process environment (#3302).
+#[must_use]
+pub fn extract_hook_binding_with_env(
+    raw_json: &str,
+    codex_thread_env: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
     let value: Value = serde_json::from_str(raw_json).ok()?;
     let object = value.as_object()?;
+    let codex_env_id = codex_thread_env.map(str::trim).filter(|id| !id.is_empty());
     let conversation_id = object
         .get("conversationId")
         .or_else(|| object.get("session_id"))
@@ -718,7 +813,8 @@ pub fn extract_hook_binding(raw_json: &str) -> Option<(String, Option<String>, O
         .or_else(|| object.get("threadId"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|id| !id.is_empty())?
+        .filter(|id| !id.is_empty())
+        .or(codex_env_id)?
         .to_string();
 
     let cwd = object
@@ -738,11 +834,25 @@ pub fn extract_hook_binding(raw_json: &str) -> Option<(String, Option<String>, O
                 .map(|c| canonical_cwd(Path::new(c)))
         });
 
+    let has_codex_turn_id = object
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    let has_codex_transcript = object
+        .get("transcript_path")
+        .and_then(Value::as_str)
+        .is_some_and(looks_like_codex_transcript_path);
+
     let harness = if crate::antigravity_cli::hooks::is_antigravity_payload(&value)
         || object.contains_key("conversationId")
     {
         Some("antigravity".to_string())
-    } else if object.contains_key("thread_id") || object.contains_key("threadId") {
+    } else if object.contains_key("thread_id")
+        || object.contains_key("threadId")
+        || has_codex_turn_id
+        || has_codex_transcript
+        || codex_env_id.is_some()
+    {
         Some("codex".to_string())
     } else {
         None
@@ -758,7 +868,10 @@ pub fn observe_hook(_event: &str, raw_json: &str) {
     let Some(token) = non_empty_env(ENV_RESURRECT_TOKEN) else {
         return;
     };
-    let Some((conversation_id, cwd, harness)) = extract_hook_binding(raw_json) else {
+    let codex_thread = non_empty_env("CODEX_THREAD_ID");
+    let Some((conversation_id, cwd, harness)) =
+        extract_hook_binding_with_env(raw_json, codex_thread.as_deref())
+    else {
         return;
     };
     let state_dir = non_empty_env(crate::daemon::ENV_STATE_DIR).map(PathBuf::from);
@@ -769,6 +882,38 @@ pub fn observe_hook(_event: &str, raw_json: &str) {
         &conversation_id,
         cwd.as_deref(),
         harness.as_deref(),
+        None,
+        crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
+        HOOK_DIRECT_LOCK_TIMEOUT,
+    );
+}
+
+/// Best-effort live observer for Codex `thread.started` / session identity
+/// events emitted during runtime or daemon-managed turns (#3302).
+pub fn observe_codex_thread(
+    state_dir: Option<&Path>,
+    token: Option<&str>,
+    thread_id: &str,
+    cwd: Option<&str>,
+) {
+    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let thread_id = thread_id.trim();
+    if thread_id.is_empty() {
+        return;
+    }
+    let canonical = cwd
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| canonical_cwd(Path::new(c)));
+    let _ = update_conversation_with_timeouts(
+        state_dir,
+        false,
+        token,
+        thread_id,
+        canonical.as_deref(),
+        Some("codex"),
         None,
         crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
         HOOK_DIRECT_LOCK_TIMEOUT,

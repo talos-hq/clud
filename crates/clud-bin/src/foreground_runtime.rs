@@ -2380,6 +2380,7 @@ pub(crate) mod tests {
             coauthor: crate::attribution::Coauthor::default(),
             route: None,
             antigravity_overlay: None,
+            resurrect_token: None,
         }
     }
 

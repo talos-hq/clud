@@ -1070,6 +1070,7 @@ fn build_antigravity_launch_plan(
         pinned_from_previous_selection: false,
         route: None,
         antigravity_overlay,
+        resurrect_token: crate::resurrect::active_token(args),
     };
     plan.route = Some(crate::route_plan::resolve(
         &plan,
@@ -1786,6 +1787,7 @@ fn build_launch_plan_for_target_at(
         pinned_from_previous_selection: args.model_pin_is_from_previous_selection(),
         route: None,
         antigravity_overlay: None,
+        resurrect_token: crate::resurrect::active_token(args),
     };
     // Resolve once for every runtime renderer and dry run.
     plan.route = Some(crate::route_plan::resolve(

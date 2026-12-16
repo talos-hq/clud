@@ -55,6 +55,7 @@ fn plan(executable: PathBuf, cwd: &Path, args: Vec<String>) -> LaunchPlan {
         coauthor: clud::attribution::Coauthor::default(),
         route: None,
         antigravity_overlay: None,
+        resurrect_token: None,
     }
 }
 

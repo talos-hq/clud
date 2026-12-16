@@ -47,6 +47,7 @@ fn plan(provider: ModelProvider, harness: Backend) -> LaunchPlan {
         coauthor: crate::attribution::Coauthor::default(),
         route: None,
         antigravity_overlay: None,
+        resurrect_token: None,
     }
 }
 
