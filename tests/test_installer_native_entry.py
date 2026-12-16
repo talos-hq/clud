@@ -21,6 +21,7 @@ from tests._timeouts import scaled
 from tests.process import run as run_process
 
 if sys.platform != "win32":
+    import fcntl
     import pty
     import termios
 
@@ -650,14 +651,34 @@ def test_running_windows_target_remains_valid(installer_target) -> None:
     assert not destination.with_suffix(".clud-backup").exists()
 
 
+def _spawn_posix_pty(argv: list[str], env: dict[str, str]) -> tuple[int, int, list]:
+    """Open a POSIX PTY, snapshot its cooked termios, and fork/exec `argv`."""
+    master, slave = pty.openpty()
+    # Capture initial cooked termios BEFORE fork so the child cannot enter raw
+    # mode before we snapshot `original` (which caused flaky mismatches).
+    original = termios.tcgetattr(slave)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(master)
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            for fd in (0, 1, 2):
+                os.dup2(slave, fd)
+            if slave > 2:
+                os.close(slave)
+            os.execve(argv[0], argv, env)
+        except BaseException:
+            os._exit(127)
+    os.close(slave)
+    return pid, master, original
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX PTY")
 def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    pid, master = pty.fork()
-    if pid == 0:
-        binary = str(clud_binary())
-        os.execve(binary, [binary, "--installer"], isolated_env(home))
-    original = termios.tcgetattr(master)
+    binary = str(clud_binary())
+    pid, master, original = _spawn_posix_pty([binary, "--installer"], isolated_env(home))
     output = bytearray()
     sent = False
     status = None
