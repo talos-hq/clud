@@ -2319,6 +2319,8 @@ pub enum DaemonSubcommand {
     Restart,
     /// Stop the daemon if it is running without starting a replacement.
     Stop,
+    /// List active GitHub broker flights with their ages, stages and joiner counts.
+    Flights,
     /// Print the current running-process adoption preview.
     #[command(name = "running-process", alias = "servicedef")]
     RunningProcess {

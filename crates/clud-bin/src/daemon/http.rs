@@ -794,15 +794,10 @@ struct DashboardCtx {
 }
 
 impl DashboardCtx {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-    )]
     fn serve(&self, request: Request) {
         let Self {
             port,
             access,
-            api_token,
             state_dir,
             gc_tx,
             ipc_port,
@@ -810,62 +805,16 @@ impl DashboardCtx {
             live_sessions_provider,
             stores,
             activity,
-            api_lifecycle,
             gh_broker,
+            ..
         } = self;
         let (port, ipc_port, started_at_unix) = (*port, *ipc_port, *started_at_unix);
         let method = request.method().clone();
         let url = request.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
         let host = request_header(&request, "Host");
-        if path.starts_with("/v1/") {
-            let authorized = access.allows_host(host.as_deref(), port)
-                && crate::dashboard_auth::allows_bearer(
-                    api_token,
-                    request_header(&request, "Authorization").as_deref(),
-                );
-            if !authorized {
-                respond_json(
-                    request,
-                    401,
-                    br#"{"code":"unauthorized","message":"bearer authentication required"}"#,
-                );
-                return;
-            }
-            match (method.clone(), path.as_str()) {
-                (Method::Get, "/v1/health") => {
-                    respond_json(request, 200, br#"{"status":"ok","api_version":"v1"}"#)
-                }
-                (Method::Get, "/v1/openapi.json") => respond_json(
-                    request,
-                    200,
-                    &serde_json::to_vec(&openapi_document()).unwrap_or_else(|_| b"{}".to_vec()),
-                ),
-                _ => {
-                    let Some(request) = super::board::handle(request, &method, &path, &url) else {
-                        return;
-                    };
-                    let Some(request) = super::souls_http::handle(request, &method, &path, &url)
-                    else {
-                        return;
-                    };
-                    let Some(request) = super::api_session_inject::handle_http(
-                        request,
-                        &method,
-                        &path,
-                        api_lifecycle,
-                    ) else {
-                        return;
-                    };
-                    super::api_session_http::handle(
-                        request,
-                        method,
-                        &path,
-                        state_dir.clone(),
-                        api_lifecycle,
-                    )
-                }
-            }
+        if path.starts_with("/v1/") || path == crate::gh_broker::FLIGHTS_PATH {
+            self.serve_api(request, method, &path, &url, host.as_deref());
             return;
         }
         let cookie = request_header(&request, "Cookie");
@@ -931,9 +880,7 @@ impl DashboardCtx {
                 let guard = activity.as_ref().map(DaemonActivity::start_connection);
                 spawn_gh_route(request, Arc::clone(gh_broker), guard, GhRoute::Watch);
             }
-            (Method::Get, crate::gh_broker::PING_PATH) => {
-                respond_json(request, 200, br#"{"ok":true}"#);
-            }
+            (Method::Get, crate::gh_broker::PING_PATH) => respond_json(request, 200, PING_BODY),
             (Method::Get, crate::gh_broker::LEDGER_PATH) => {
                 let (status, bytes) = gh_broker.handle_ledger();
                 respond_json(request, status, &bytes);
@@ -952,6 +899,67 @@ impl DashboardCtx {
             }
             _ => {
                 respond_text(request, 404, b"not found");
+            }
+        }
+    }
+
+    fn serve_api(
+        &self,
+        request: Request,
+        method: Method,
+        path: &str,
+        url: &str,
+        host: Option<&str>,
+    ) {
+        let authorized = self.access.allows_host(host, self.port)
+            && crate::dashboard_auth::allows_bearer(
+                &self.api_token,
+                request_header(&request, "Authorization").as_deref(),
+            );
+        if !authorized {
+            respond_json(
+                request,
+                401,
+                br#"{"code":"unauthorized","message":"bearer authentication required"}"#,
+            );
+            return;
+        }
+        match (method, path) {
+            (Method::Get, "/v1/health") => {
+                respond_json(request, 200, br#"{"status":"ok","api_version":"v1"}"#)
+            }
+            (Method::Get, crate::gh_broker::FLIGHTS_PATH) => respond_json(
+                request,
+                200,
+                &serde_json::to_vec(&self.gh_broker.flight_snapshot()).expect("serialize flights"),
+            ),
+            (Method::Get, "/v1/openapi.json") => respond_json(
+                request,
+                200,
+                &serde_json::to_vec(&openapi_document()).unwrap_or_else(|_| b"{}".to_vec()),
+            ),
+            (method, _) => {
+                let Some(request) = super::board::handle(request, &method, path, url) else {
+                    return;
+                };
+                let Some(request) = super::souls_http::handle(request, &method, path, url) else {
+                    return;
+                };
+                let Some(request) = super::api_session_inject::handle_http(
+                    request,
+                    &method,
+                    path,
+                    &self.api_lifecycle,
+                ) else {
+                    return;
+                };
+                super::api_session_http::handle(
+                    request,
+                    method,
+                    path,
+                    self.state_dir.clone(),
+                    &self.api_lifecycle,
+                );
             }
         }
     }
@@ -1136,8 +1144,10 @@ const MAX_GH_READS: usize = 64;
 const GH_READ_DEADLINE: Duration = Duration::from_secs(50);
 /// A watch blocks up to 55 s by design.
 const GH_WATCH_DEADLINE: Duration = Duration::from_secs(70);
-static GH_WATCHES: AtomicUsize = AtomicUsize::new(0);
-static GH_READS: AtomicUsize = AtomicUsize::new(0);
+/// The `/gh/ping` answer.
+const PING_BODY: &[u8] = br#"{"ok":true}"#;
+static GH_WATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GH_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Run `work` on its own thread and wait at most `deadline` for its result.
 /// `None` means it is still running: the caller answers 504 and drops the
@@ -1154,6 +1164,14 @@ fn run_bounded<T: Send + 'static>(
         })
         .ok()?;
     rx.recv_timeout(deadline).ok()
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_gh_read(
+    request: Request,
+    broker: Arc<crate::gh_broker::service::GhBroker>,
+) {
+    spawn_gh_route(request, broker, None, GhRoute::Read);
 }
 
 /// #1743: answer one `/gh/read` or `/gh/watch` request on its own thread.

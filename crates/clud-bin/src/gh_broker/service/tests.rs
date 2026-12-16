@@ -1,7 +1,7 @@
 use super::*;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Records every upstream request; answers 304 to a matching
@@ -280,42 +280,269 @@ fn http_handler_refuses_a_gh_target_that_is_not_a_real_executable() {
     assert_eq!(w.calls.load(Ordering::SeqCst), 0);
 }
 
+/// #3206: a leader whose fetch never returns must not hold joiners forever.
+/// The request deadline is independent of the watchdog's leader deadline.
 #[test]
-fn flight_wait_returns_a_typed_timeout_before_publication() {
-    let flight = Flight::default();
-    let result = flight.wait_until(Deadline::after(Duration::ZERO));
-    assert!(matches!(result, Err(ReadError::FlightTimedOut)));
-
-    flight.finish(Err(ReadError::Deferred)).unwrap();
-    let result = flight.wait_until(Deadline::after(Duration::from_secs(1)));
-    assert!(matches!(result, Err(ReadError::Deferred)));
+fn a_joiner_can_give_up_before_the_watchdog_deadline() {
+    let (release, gate) = mpsc::channel();
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let broker = Arc::new(
+        GhBroker::new(
+            dir.path().join(crate::gh_broker::STORE_FILE),
+            Box::new(FakeUpstream {
+                calls: Arc::new(AtomicUsize::new(0)),
+                conditional: Arc::new(Mutex::new(Vec::new())),
+                status: 200,
+                gate: Some(Mutex::new(gate)),
+            }),
+            Box::new(|| 1_000_000),
+        )
+        .with_flight_wait(Duration::from_millis(300)),
+    );
+    let leader = {
+        let broker = Arc::clone(&broker);
+        std::thread::spawn(move || broker.read(&read("repos/o/r/pulls/9", &[])))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let joined = broker.read(&read("repos/o/r/pulls/9", &[]));
+    assert_eq!(joined, Err(ReadError::TimedOut));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(broker.flight_snapshot().len(), 1);
+    release.send(()).unwrap();
+    let _ = leader.join();
 }
 
+const JOBS: &str =
+    "repos/obsproject/obs-studio/actions/runs/123/attempts/1/jobs?per_page=30&page=2";
+const COLLECTION: &str = "repos/o/r/issues/123/comments";
+const WATCHDOG_LIMIT: Duration = Duration::from_millis(900);
+
+struct StalledPage {
+    endpoint: &'static str,
+    entered: mpsc::Sender<()>,
+    gate: Mutex<Option<mpsc::Receiver<()>>>,
+    native_wait: bool,
+}
+
+impl Upstream for StalledPage {
+    fn fetch(&self, request: &UpstreamRequest<'_>) -> Result<Response, String> {
+        self.fetch_tracked(request, &|_| true)
+    }
+
+    fn fetch_tracked(
+        &self,
+        request: &UpstreamRequest<'_>,
+        progress: &dyn Fn(super::super::upstream::ProcessStage) -> bool,
+    ) -> Result<Response, String> {
+        if request.endpoint == self.endpoint {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let block = || {
+                    self.entered.send(()).unwrap();
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                };
+                if self.native_wait {
+                    super::super::upstream::wait_for_exit(
+                        progress,
+                        |_| {
+                            block();
+                            Ok(0)
+                        },
+                        || 0,
+                    )?;
+                } else {
+                    block();
+                }
+            }
+        }
+        let body = if request.endpoint == format!("{COLLECTION}?per_page=100") {
+            serde_json::to_vec(
+                &(1..=100)
+                    .map(|id| {
+                        serde_json::json!({
+                            "id": id,
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z"
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        } else {
+            b"[]".to_vec()
+        };
+        Ok(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: Arc::new(body),
+        })
+    }
+}
+
+struct Watchdog {
+    _dir: kernal_api::platform::fs::TemporaryDirectory,
+    gh: PathBuf,
+    broker: Arc<GhBroker>,
+    release: mpsc::Sender<()>,
+    blocked: mpsc::Receiver<()>,
+}
+
+fn watchdog(endpoint: &'static str, native_wait: bool) -> Watchdog {
+    let (release, gate) = mpsc::channel();
+    let (entered, blocked) = mpsc::channel();
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let gh = dir.path().join(if crate::platform::host::WINDOWS {
+        "gh.exe"
+    } else {
+        "gh"
+    });
+    std::fs::write(&gh, b"fake upstream target").unwrap();
+    crate::platform::shim_fs::set_mode(&gh, 0o755).unwrap();
+    let broker = Arc::new(GhBroker::with_flight_limit(
+        dir.path().join(crate::gh_broker::STORE_FILE),
+        Box::new(StalledPage {
+            endpoint,
+            entered,
+            gate: Mutex::new(Some(gate)),
+            native_wait,
+        }),
+        Box::new(|| 1_000_000),
+        WATCHDOG_LIMIT,
+    ));
+    // Move the one-time database initialization out of the test deadline.
+    broker.store().unwrap();
+    Watchdog {
+        _dir: dir,
+        gh,
+        broker,
+        release,
+        blocked,
+    }
+}
+
+impl Watchdog {
+    fn start_leader(
+        &self,
+        endpoint: &'static str,
+    ) -> std::thread::JoinHandle<Result<Response, ReadError>> {
+        let broker = Arc::clone(&self.broker);
+        let gh = self.gh.clone();
+        std::thread::spawn(move || {
+            broker.read(&BrokerRead {
+                gh: &gh,
+                ..read(endpoint, &[])
+            })
+        })
+    }
+}
 
 #[test]
-fn a_joiner_gives_up_on_a_hung_leader_and_frees_the_key() {
-    let mut w = world();
-    Arc::get_mut(&mut w.broker).unwrap().flight_wait = Duration::ZERO;
-    let key = "repos/o/r/pulls/9";
-    let (stalled, is_leader) = w.broker.join_flight(key).unwrap();
-    assert!(is_leader);
-    let (joining, is_leader) = w.broker.join_flight(key).unwrap();
-    assert!(!is_leader);
-    assert!(Arc::ptr_eq(&stalled, &joining));
+fn paginated_job_joiners_are_released_when_the_leader_stalls() {
+    let w = watchdog(JOBS, true);
+    let leader = w.start_leader(JOBS);
+    w.blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    let flights = w.broker.flight_snapshot();
+    assert_eq!(flights.len(), 1);
+    assert!(flights[0].endpoint.ends_with(JOBS));
     assert!(matches!(
-        w.broker.await_flight(key, &joining),
-        Err(ReadError::FlightTimedOut)
+        flights[0].stage,
+        Stage::FetchUpstream {
+            process: Some(super::super::upstream::ProcessStage::Wait)
+        }
     ));
+    assert_joiners_time_out(&w, JOBS);
+    assert!(
+        w.broker
+            .read(&BrokerRead {
+                gh: &w.gh,
+                ..read(JOBS, &[])
+            })
+            .is_ok(),
+        "the evicted key can be led again"
+    );
+    w.release.send(()).unwrap();
+    assert_eq!(leader.join().unwrap(), Err(ReadError::TimedOut));
+}
 
-    let (replacement, is_leader) = w.broker.join_flight(key).unwrap();
-    assert!(is_leader);
-    assert!(!Arc::ptr_eq(&stalled, &replacement));
-    // A late waiter for the old flight must leave its replacement registered.
+fn assert_joiners_time_out(w: &Watchdog, endpoint: &str) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    const JOINERS: usize = 3;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let body = serde_json::to_string(&ReadRequest {
+        gh: w.gh.to_string_lossy().into_owned(),
+        endpoint: endpoint.into(),
+        hostname: None,
+        env: Vec::new(),
+        session_id: None,
+        fresh: false,
+        interactive: false,
+    })
+    .unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..JOINERS {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(client, "POST /gh/read HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let request = server
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        crate::daemon::spawn_test_gh_read(request, Arc::clone(&w.broker));
+        clients.push(client);
+    }
+    for mut client in clients {
+        let mut response = String::new();
+        // This reaches EOF only once the daemon has closed the client socket.
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 504 "), "{response}");
+    }
+    drop(server);
+    assert!(w.broker.flight_snapshot().is_empty());
+}
+
+#[test]
+fn a_collection_page_stall_releases_joiners() {
+    let w = watchdog("repos/o/r/issues/123/comments?per_page=100&page=2", false);
+    let leader = w.start_leader(COLLECTION);
+    w.blocked.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(matches!(
-        w.broker.await_flight(key, &stalled),
-        Err(ReadError::FlightTimedOut)
+        w.broker.flight_snapshot()[0].stage,
+        Stage::CollectionPage {
+            page: 2,
+            verifying: false,
+            ..
+        }
     ));
-    let (joining, is_leader) = w.broker.join_flight(key).unwrap();
-    assert!(!is_leader);
-    assert!(Arc::ptr_eq(&replacement, &joining));
+    assert_joiners_time_out(&w, COLLECTION);
+    w.release.send(()).unwrap();
+    assert_eq!(leader.join().unwrap(), Err(ReadError::TimedOut));
+}
+
+#[test]
+fn a_blocked_store_put_releases_joiners_without_waiting_for_the_writer() {
+    let w = watchdog(JOBS, false);
+    let store = w.broker.store().unwrap();
+    let writer = store.hold_writer();
+    let leader = w.start_leader(JOBS);
+    w.blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+    w.release.send(()).unwrap();
+    assert_joiners_time_out(&w, JOBS);
+    assert!(!leader.is_finished(), "the store writer is still held");
+    drop(writer);
+    assert_eq!(leader.join().unwrap(), Err(ReadError::TimedOut));
+    let request = BrokerRead {
+        gh: &w.gh,
+        ..read(JOBS, &[])
+    };
+    assert!(store.get(&request.key()).unwrap().is_none());
 }
