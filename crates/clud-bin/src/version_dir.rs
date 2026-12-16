@@ -272,6 +272,35 @@ pub fn install_aliases(
     Ok(())
 }
 
+/// Locate the pinned `image/clud` executable for `version` under `versions_root`
+/// (`~/.clud/state/versions`), preferring the most recently used build when
+/// multiple hashes exist for the same release string.
+pub fn find_image_for_version(versions_root: &Path, version: &str) -> Option<PathBuf> {
+    let prefix = format!("v{version}-");
+    let entries = fs::read_dir(versions_root).ok()?;
+    let mut best: Option<(u64, String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !path.is_dir() {
+            continue;
+        }
+        let image = VersionDir { root: path.clone() }.image();
+        if !image.is_file() {
+            continue;
+        }
+        let used = read_last_used(&path).unwrap_or(0);
+        let replace = match &best {
+            None => true,
+            Some((best_used, best_name, _)) => (used, &name) > (*best_used, best_name),
+        };
+        if replace {
+            best = Some((used, name, image));
+        }
+    }
+    best.map(|(_, _, image)| image)
+}
+
 /// Every existing `<build>/<leaf>` under `home`, whichever build owns it. A
 /// session's PATH can hold another build's aliases, and those must never be
 /// mistaken for the real `gh` or `git`.

@@ -88,6 +88,11 @@ pub(super) struct DaemonInfo {
     /// `None` for daemon.json files written by clud <= 2.0.14.
     #[serde(default)]
     pub(super) version: Option<String>,
+    /// Issue #2981: executable path of the running daemon (typically its pinned
+    /// `~/.clud/state/versions/v<version>-<hash>/image/clud`). Additive so
+    /// older daemons omit it and deserialize cleanly as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) executable: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

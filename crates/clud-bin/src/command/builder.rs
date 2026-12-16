@@ -1631,6 +1631,7 @@ fn build_launch_plan_for_target_at(
         | Some(Command::Remote { .. } | Command::CludBot)
         | Some(Command::Connect { .. })
         | Some(Command::Serve(_))
+        | Some(Command::Mcp { .. })
         | Some(Command::Secret(_))
         | Some(Command::Sudo(_))
         | Some(Command::SecretsMcp)
