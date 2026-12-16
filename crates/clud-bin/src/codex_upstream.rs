@@ -1563,11 +1563,13 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 )));
             }
             Err(ureq::Error::Transport(error)) => {
-                return Err(if is_timeout_transport(&error) {
-                    UpstreamError::Timeout
-                } else {
-                    UpstreamError::Transport("connection failed")
-                });
+                return Err(
+                    if Instant::now() >= send_deadline && is_timeout_transport(&error) {
+                        UpstreamError::Timeout
+                    } else {
+                        UpstreamError::Transport("connection failed")
+                    },
+                );
             }
         };
 
@@ -3479,9 +3481,29 @@ mod live_probe {
             let mut saw_beta = false;
             for attempt in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0_u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let mut req_buf = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers_str = String::from_utf8_lossy(&req_buf[..pos]);
+                        let content_len = headers_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
                 if req.contains("openai-beta: responses=experimental") {
                     saw_beta = true;
                 }
@@ -3497,6 +3519,9 @@ mod live_probe {
                         body.len()
                     );
                 }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.read(&mut chunk);
             }
             saw_beta
         });

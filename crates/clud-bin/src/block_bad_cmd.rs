@@ -1387,12 +1387,6 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         };
         *command = Value::String(rewritten_command.clone());
         let explicit_codex = is_explicit_codex_hook(raw_payload, &payload.tool_name);
-        if explicit_codex && !input.contains_key("command") {
-            input.insert(
-                "command".to_string(),
-                Value::String(rewritten_command.clone()),
-            );
-        }
         // #1087: the rewrite proves the *removal* is safe, nothing else. When
         // the command carries other, unvetted statements (`… && git push
         // --force …`), a blanket `allow` would launder them past the user's
@@ -1449,11 +1443,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
                 "cannot rewrite a payload without a string command, script or cmd",
             );
         };
-        *command = Value::String(rewritten.clone());
-        if is_explicit_codex_hook(raw_payload, &payload.tool_name) && !input.contains_key("command")
-        {
-            input.insert("command".to_string(), Value::String(rewritten));
-        }
+        *command = Value::String(rewritten);
         let output = with_hook_notice(allow_with_updated_input_json(updated), event, &payload);
         emit_hook_stdout(output);
         return 0;
