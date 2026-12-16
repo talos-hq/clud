@@ -25,9 +25,9 @@ use serde_json::{Map, Value};
 
 pub use sections::{
     built_in_effective_context_window, built_in_effective_context_window_with_source, deepseek,
-    effective_context_window, effective_context_window_with_source, model_contexts,
+    effective_context_window, effective_context_window_with_source, model_contexts, openrouter,
     per_turn_effort, per_turn_effort_enabled, provider_default_model, provider_subagent_model,
-    ContextWindowSource, DeepSeekSettings, ModelContexts, PerTurnEffort,
+    ContextWindowSource, DeepSeekSettings, ModelContexts, OpenRouterSettings, PerTurnEffort,
 };
 
 /// The built-in copy, and the single source of the file served from `main`.

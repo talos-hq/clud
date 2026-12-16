@@ -126,14 +126,11 @@ pub const ANTHROPIC_COMPAT_PROVIDERS: &[AnthropicCompatProvider] = &[
         anthropic_base_url: "https://openrouter.ai/api",
         credential_probe_url: "https://openrouter.ai/api/v1/key",
         login_command: "clud auth login openrouter",
-        subagent_wire_id: "~anthropic/claude-opus-latest",
-        role_models: Some(AnthropicCompatRoleModels {
-            opus: "~anthropic/claude-opus-latest",
-            sonnet: "~anthropic/claude-sonnet-latest",
-            haiku: "~anthropic/claude-haiku-latest",
-            fable: Some("~anthropic/claude-fable-latest"),
-            subagent: "~anthropic/claude-opus-latest",
-        }),
+        // Default all unconstrained slots to DeepSeek (#3252), matching
+        // DeepSeek and Kimi, so bare `clud --openrouter` never silently
+        // escalates subagents or Opus/Fable slots to Anthropic flagship models.
+        subagent_wire_id: "deepseek/deepseek-v4.1-flash-1017",
+        role_models: None,
         explicitly_empty_anthropic_api_key: true,
         enable_gateway_model_discovery: true,
     },

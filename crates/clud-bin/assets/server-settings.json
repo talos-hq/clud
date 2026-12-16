@@ -8,6 +8,10 @@
       "default_model": "deepseek-flash",
       "subagent_model": "deepseek-flash[1m]"
     },
+    "openrouter": {
+      "default_model": "deepseek/deepseek-v4.1-flash-1017",
+      "subagent_model": "deepseek/deepseek-v4.1-flash-1017"
+    },
     "model_contexts": {
       "aion-labs/aion-2.0": 131072,
       "aion-labs/aion-3.0": 131072,

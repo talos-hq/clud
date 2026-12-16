@@ -180,14 +180,16 @@ See [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) for full rationale.
 - **Unknown flag passthrough** — unrelated backend flags are forwarded unchanged; top-level flag-shaped near misses are rejected with a clap suggestion, and `--` is the explicit forwarding escape hatch. Exact `-deepseek` and Unicode-dash spellings of public clud options are corrected before parsing.
 - **Test-first** — every feature has both Rust `#[test]` and Python subprocess tests.
 - **OpenRouter model selection** — OpenRouter is a gateway while Claude Code
-  remains the frontend. `clud --openrouter` uses the reviewed Sonnet alias,
+  remains the frontend. `clud --openrouter` defaults to DeepSeek
+  (`deepseek/deepseek-v4.1-flash-1017`, configurable via `server-settings.json`,
+  [DD-249](docs/DESIGN_DECISIONS.md#dd-249-clud---openrouter-defaults-to-deepseek-across-all-slots-and-skips-anthropic-first-run-onboarding)),
   `--model <wire-id>` pins startup, and Claude Code's `/model` shows the live
   gateway-discovered rows **alongside** its own built-in ones — discovery adds
   rows and cannot subtract them, so the picker is not constrainable from clud
   ([DD-054](docs/DESIGN_DECISIONS.md#dd-054-the-model-picker-belongs-to-the-harness-and-discovery-only-adds-rows)).
   Do not add a second clud-side picker or fold changing OpenRouter
-  inventory into the static catalog. Preserve independent role-model mappings
-  and treat non-Claude models as best-effort; see
+  inventory into the static catalog. Preserve explicit `--model` overrides and
+  treat non-Claude models as best-effort; see
   [`provider-selection.md`](docs/architecture/provider-selection.md#openrouter-model-selection-contract).
 
 ## Code Quality Standards

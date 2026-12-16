@@ -177,3 +177,82 @@ fn notice_never_tells_the_user_to_hand_edit_trust() {
     assert!(!notice.contains(TRUST_KEY), "{notice}");
     assert!(!notice.contains(CLAUDE_JSON), "{notice}");
 }
+
+#[test]
+fn ensure_onboarding_creates_merges_is_idempotent_and_preserves_malformed() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let missing = tmp.path().join("fresh/.claude.json");
+    assert_eq!(ensure_onboarding_complete_at(&missing), Ok(true));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&missing).unwrap()).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({ "hasCompletedOnboarding": true })
+    );
+    // Second call is a no-op.
+    assert_eq!(ensure_onboarding_complete_at(&missing), Ok(false));
+
+    // Merges into an existing state file without disturbing other keys.
+    let existing = tmp.path().join("existing.json");
+    write_state(
+        &existing,
+        r#"{"numStartups":4,"projects":{"/repo":{"hasTrustDialogAccepted":true}}}"#,
+    );
+    assert_eq!(ensure_onboarding_complete_at(&existing), Ok(true));
+    let merged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&existing).unwrap()).unwrap();
+    assert_eq!(merged["hasCompletedOnboarding"], true);
+    assert_eq!(merged["numStartups"], 4);
+    assert_eq!(merged["projects"]["/repo"]["hasTrustDialogAccepted"], true);
+
+    // Malformed JSON and non-object JSON are refused and left byte-identical.
+    for raw in ["{not valid json", "[1, 2, 3]"] {
+        let bad = tmp.path().join("bad.json");
+        write_state(&bad, raw);
+        assert!(ensure_onboarding_complete_at(&bad).is_err(), "{raw:?}");
+        assert_eq!(fs::read_to_string(&bad).unwrap(), raw);
+    }
+}
+
+#[test]
+fn onboarding_helper_runs_only_for_non_claude_providers_on_claude_harness() {
+    use crate::args::Args;
+    use crate::backend::{
+        HarnessSelection, ModelProvider, PreferenceSource, ResolvedLaunchTarget, RoutingMode,
+    };
+    use crate::command::build_launch_plan_for_target;
+
+    let plan_for = |provider: ModelProvider| {
+        let args = Args::parse_from(["clud", "-p", "hi"]);
+        let target = ResolvedLaunchTarget {
+            routing_mode: RoutingMode::Direct,
+            model_provider: provider,
+            requested_harness: HarnessSelection::Claude,
+            effective_harness: Backend::Claude,
+            provider_source: PreferenceSource::Cli,
+            harness_source: PreferenceSource::BuiltInDefault,
+        };
+        build_launch_plan_for_target(&args, target, "claude")
+    };
+
+    let tmp = TemporaryDirectory::new().unwrap();
+    let claude_json = tmp.path().join(".claude.json");
+    let native_claude = plan_for(ModelProvider::Claude);
+    assert_eq!(
+        ensure_onboarding_complete_for_launch_at(&native_claude, &claude_json),
+        Ok(false)
+    );
+    assert!(
+        !claude_json.exists(),
+        "native Claude launches must not auto-skip Anthropic onboarding"
+    );
+
+    let openrouter = plan_for(ModelProvider::OpenRouter);
+    assert_eq!(
+        ensure_onboarding_complete_for_launch_at(&openrouter, &claude_json),
+        Ok(true)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+    assert_eq!(parsed["hasCompletedOnboarding"], true);
+}

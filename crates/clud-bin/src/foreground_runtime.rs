@@ -326,6 +326,9 @@ impl ForegroundRuntime {
         runtime.apply_attribution(plan)?;
         runtime.apply_session_history(plan);
         if plan.effective_harness() == Backend::Claude && !cfg!(test) {
+            if let Err(err) = crate::workspace_trust::ensure_onboarding_complete_for_launch(plan) {
+                eprintln!("[clud] warning: could not mark Claude onboarding complete: {err}");
+            }
             crate::launch_context::record_launch(
                 &launch_context_plan_facts_for_env(plan, &ambient),
                 &ambient,
@@ -3847,27 +3850,27 @@ pub(crate) mod tests {
         assert_eq!(lookup(&child, "OPENROUTER_API_KEY"), None);
         assert_eq!(
             lookup(&child, "ANTHROPIC_MODEL"),
-            Some("~anthropic/claude-sonnet-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-            Some("~anthropic/claude-opus-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_SONNET_MODEL"),
-            Some("~anthropic/claude-sonnet-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-            Some("~anthropic/claude-haiku-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(
             lookup(&child, "CLAUDE_CODE_SUBAGENT_MODEL"),
-            Some("~anthropic/claude-opus-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_FABLE_MODEL"),
-            Some("~anthropic/claude-fable-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(
             lookup(&child, "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"),
@@ -3878,7 +3881,7 @@ pub(crate) mod tests {
         // 200k unknown-model default.
         assert_eq!(
             lookup(&child, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
-            Some("1000000")
+            Some("1048576")
         );
         assert_eq!(
             lookup(&base, "ANTHROPIC_API_KEY"),

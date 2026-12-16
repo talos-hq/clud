@@ -310,11 +310,30 @@ pub const MODELS: &[CatalogModel] = &[
         supports_images: true,
     },
     CatalogModel {
+        cli_id: "openrouter-deepseek-flash",
+        provider: ModelProvider::OpenRouter,
+        wire_id: "deepseek/deepseek-v4.1-flash-1017",
+        // Default reviewed OpenRouter row (#3252): routes bare `--openrouter`
+        // to DeepSeek rather than expensive Anthropic Opus/Sonnet aliases.
+        // Context window comes from server-settings `model_contexts` (1M).
+        discovery_id: Some("clud-claude-openrouter-deepseek-flash"),
+        display_name: "DeepSeek V4.1 Flash via OpenRouter",
+        legacy_aliases: &[],
+        supported_efforts: ANTHROPIC_EFFORTS,
+        supported_context_windows: AUTO_CONTEXT,
+        default_effort: Some(EffortLevel::Low),
+        default_context_window: None,
+        provider_default: true,
+        claude_max_context_tokens: None,
+        claude_compact_window: None,
+        supports_images: true,
+    },
+    CatalogModel {
         cli_id: "openrouter-claude-sonnet",
         provider: ModelProvider::OpenRouter,
         wire_id: "~anthropic/claude-sonnet-latest",
-        // One reviewed row, advertised only in unified mode so the route can be
-        // selected and failed over (#968). OpenRouter's live gateway discovery
+        // Kept as an explicit opt-in reviewed row for `--model openrouter-claude-sonnet`
+        // and unified-mode failover (#968). OpenRouter's live gateway discovery
         // still owns its changing inventory in a direct `--openrouter` launch;
         // that inventory is deliberately not mirrored here.
         discovery_id: Some("clud-claude-openrouter-sonnet"),
@@ -324,7 +343,7 @@ pub const MODELS: &[CatalogModel] = &[
         supported_context_windows: AUTO_CONTEXT,
         default_effort: Some(EffortLevel::Low),
         default_context_window: None,
-        provider_default: true,
+        provider_default: false,
         claude_max_context_tokens: None,
         claude_compact_window: None,
         supports_images: true,
@@ -2115,10 +2134,13 @@ mod tests {
         let selection = resolve_for_launch(ModelProvider::OpenRouter, None, None, None, None, true)
             .unwrap()
             .unwrap();
-        assert_eq!(selection.model.as_deref(), Some("openrouter-claude-sonnet"));
+        assert_eq!(
+            selection.model.as_deref(),
+            Some("openrouter-deepseek-flash")
+        );
         assert_eq!(
             selection.wire_model.as_deref(),
-            Some("~anthropic/claude-sonnet-latest")
+            Some("deepseek/deepseek-v4.1-flash-1017")
         );
         assert_eq!(ModelProvider::OpenRouter.wire_prefixes(), &[] as &[&str]);
         assert_eq!(
@@ -2126,10 +2148,22 @@ mod tests {
             None,
             "an Anthropic-owned wire alias must not imply the OpenRouter gateway"
         );
+        assert_eq!(
+            infer_provider("deepseek/deepseek-v4.1-flash-1017"),
+            None,
+            "an OpenRouter DeepSeek wire slug must not imply the OpenRouter gateway without --openrouter"
+        );
         assert!(matches!(
             resolve(None, Some("~anthropic/claude-sonnet-latest"), None, None),
             Err(SelectionError::UnknownModel(_))
         ));
+        assert_eq!(
+            resolve(None, Some("openrouter-deepseek-flash"), None, None)
+                .unwrap()
+                .unwrap()
+                .provider,
+            ModelProvider::OpenRouter
+        );
         assert_eq!(
             resolve(None, Some("openrouter-claude-sonnet"), None, None)
                 .unwrap()

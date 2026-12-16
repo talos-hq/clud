@@ -9420,3 +9420,15 @@ mode on every platform (Windows has no `exec`), and a clud launcher process
 would add a resident process per session. **Why key the venv by requirement,
 not clud version?** One venv survives upgrades instead of leaving one per
 release, and it only changes when the `mcp` pin does.
+
+## DD-251: `clud --openrouter` defaults to DeepSeek across all slots and skips Anthropic first-run onboarding
+
+**Status:** Accepted (#3252). Extends [DD-054](#dd-054-the-model-picker-belongs-to-the-harness-and-discovery-only-adds-rows) and [DD-072](#dd-072-server-side-settings-are-one-baked-in-json-document-with-per-section-last-known-good).
+
+**Context:** `clud setup` and `clud.bot` already default OpenRouter to DeepSeek (`deepseek/deepseek-v4.1-flash-1017`), but bare `clud --openrouter` fell back to `openrouter-claude-sonnet` (`~anthropic/claude-sonnet-latest`) in `provider_catalog.rs` and kept an Anthropic `role_models` table (`~anthropic/claude-opus-latest`, `~anthropic/claude-sonnet-latest`, `~anthropic/claude-haiku-latest`, `~anthropic/claude-fable-latest`) in `provider_registry.rs`. As a result, bare `--openrouter` launches and Claude Code subagent/opus slots silently routed to expensive flagship Anthropic Opus models. Separately, fresh Claude Code installs lacking `"hasCompletedOnboarding": true` in `~/.claude.json` prompted users to log into an Anthropic account even when launching through `--openrouter` or another non-Claude provider.
+
+**Decision:**
+- Serve OpenRouter's `default_model` and `subagent_model` (`deepseek/deepseek-v4.1-flash-1017`) from an additive `openrouter` section in `server-settings.json` (without bumping `schema_version`), mirroring `deepseek`, so future slug rotations ship without a binary release.
+- Make `openrouter-deepseek-flash` (`deepseek/deepseek-v4.1-flash-1017`) OpenRouter's `provider_default: true` catalog row while retaining `openrouter-claude-sonnet` as an explicit opt-in row (`provider_default: false`).
+- Set OpenRouter's `role_models: None` and `subagent_wire_id: "deepseek/deepseek-v4.1-flash-1017"` in `provider_registry.rs` (matching DeepSeek and Kimi), so every unconstrained slot uses the resolved OpenRouter model rather than escalating to Anthropic Opus. Explicit `--model` and saved `providers.openrouter.model` overrides remain unaffected.
+- Ensure `"hasCompletedOnboarding": true` in `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) on non-Claude setup and before launching Claude Code on a non-Claude provider route, merging only that boolean key into valid JSON objects and refusing to touch malformed files.
