@@ -14,8 +14,8 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-DYLINT_VERSION = "6.6.0"
-DYLINT_NIGHTLY = "nightly-2026-11-13"
+DYLINT_VERSION = "6.2.0"
+DYLINT_NIGHTLY = "nightly-2026-08-15"
 LINT_DIRS = sorted(p.parent for p in (ROOT / "dylints").glob("*/Cargo.toml"))
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
@@ -53,7 +53,7 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert "dylint: true" in lint_job
     assert f"cargo-dylint-version: {DYLINT_VERSION}" in lint_job
     assert f"dylint-link-version: {DYLINT_VERSION}" in lint_job
-    assert f"soldr rustup component add --toolchain {DYLINT_NIGHTLY} rustfmt" in lint_job
+    assert "soldr rustup component add --toolchain nightly-2026-08-15 rustfmt" in lint_job
     assert "for manifest in dylints/*/Cargo.toml; do" in lint_job
     assert "--no-cache" not in lint_job
     assert set(re.findall(r"nightly-\d{4}-\d{2}-\d{2}", lint_job)) == {DYLINT_NIGHTLY}
