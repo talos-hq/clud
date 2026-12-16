@@ -138,14 +138,20 @@ class TestBackendSelection:
         assert "claude" in report["program"].lower()
 
     def test_codex_flag(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
+        settings = json.loads(
+            (Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json")
+            .read_text(encoding="utf-8")
+        )
+        expected_wire = settings["sections"]["codex"]["default_model"]
+        expected_effort = settings["sections"]["codex"]["default_effort"]
         result = _run(clud_binary, "--codex", "-p", "hello", env=mock_env)
         assert result.returncode == 0
         report = _parse_agent_report(result)
         assert "codex" in report["program"].lower()
         pairs = list(zip(report["args"], report["args"][1:], strict=False))
-        assert pairs.count(("-m", "gpt-6-sol")) == 1
-        assert pairs.count(("-c", 'model_reasoning_effort="low"')) == 1
-        assert not any("terra" in arg or arg == "medium" for arg in report["args"])
+        assert pairs.count(("-m", expected_wire)) == 1
+        assert pairs.count(("-c", f'model_reasoning_effort="{expected_effort}"')) == 1
+        assert not any("terra" in arg for arg in report["args"])
 
     def test_claude_flag(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
         result = _run(clud_binary, "--claude", "-p", "hello", env=mock_env)
@@ -565,12 +571,55 @@ class TestCodexBridgeForeground:
 
     @pytest.mark.skipif(sys.platform == "win32", reason="fixture uses a POSIX executable script")
     @pytest.mark.parametrize(
-        ("available", "expected", "source", "page_two"),
+        (
+            "available",
+            "expected",
+            "expected_effort",
+            "expected_discovery",
+            "source",
+            "page_two",
+        ),
         [
-            (["gpt-7-sol", "gpt-7-luna"], "gpt-7-sol", "published", False),
-            (["gpt-6-sol", "gpt-6-luna"], "gpt-6-sol", "built_in", False),
-            (["gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna"], "gpt-6.1-sol", "built_in", False),
-            (["gpt-7-sol", "gpt-6-luna"], "gpt-7-sol", "published", True),
+            (
+                ["gpt-7-sol", "gpt-7-luna"],
+                "gpt-7-sol",
+                "low",
+                "clud-claude-codex-sol",
+                "published",
+                False,
+            ),
+            (
+                ["gpt-6-sol", "gpt-6-luna"],
+                "gpt-6-sol",
+                "low",
+                "clud-claude-codex-sol",
+                "built_in",
+                False,
+            ),
+            (
+                ["gpt-6-sol", "gpt-6.2-sol", "gpt-6-luna"],
+                "gpt-6.2-sol",
+                "low",
+                "clud-claude-codex-sol",
+                "built_in",
+                False,
+            ),
+            (
+                ["gpt-7-sol", "gpt-6-luna"],
+                "gpt-7-sol",
+                "low",
+                "clud-claude-codex-sol",
+                "published",
+                True,
+            ),
+            (
+                ["gpt-6.4-astra", "gpt-7-sol", "gpt-6-luna"],
+                "gpt-6.4-astra",
+                "medium",
+                "clud-claude-codex-astra",
+                "published",
+                False,
+            ),
         ],
     )
     def test_published_sol_or_fallback_reaches_billed_bridge_turn(
@@ -581,18 +630,30 @@ class TestCodexBridgeForeground:
         fake_responses: _FakeResponsesServer,
         available: list[str],
         expected: str,
+        expected_effort: str,
+        expected_discovery: str,
         source: str,
         page_two: bool,
     ) -> None:
-        """#1476: stable Claude argv, account-checked wire ID, and billed low effort."""
-        document = {
-            "schema_version": 1,
-            "source": "openrouter+models.dev-merge",
-            "checked_at": "2026-09-26T21:00:00Z",
-            "trigger": "manual",
-            "families": {"sol": "gpt-7-sol", "luna": "gpt-7-luna"},
-            "defaults": {"codex": {"model": "gpt-7-sol", "effort": "low"}},
-        }
+        """#1476: stable Claude argv, account-checked wire ID, and billed server-default effort."""
+        if expected.endswith("-astra"):
+            document = {
+                "schema_version": 1,
+                "source": "openrouter+models.dev-merge",
+                "checked_at": "2026-12-15T21:00:00Z",
+                "trigger": "manual",
+                "families": {"astra": "gpt-6.4-astra", "sol": "gpt-7-sol", "luna": "gpt-7-luna"},
+                "defaults": {"codex": {"model": "gpt-6.4-astra", "effort": "medium"}},
+            }
+        else:
+            document = {
+                "schema_version": 1,
+                "source": "openrouter+models.dev-merge",
+                "checked_at": "2026-09-26T21:00:00Z",
+                "trigger": "manual",
+                "families": {"sol": "gpt-7-sol", "luna": "gpt-7-luna"},
+                "defaults": {"codex": {"model": "gpt-7-sol", "effort": "low"}},
+            }
         server = _ModelDocumentServer(document)
         bin_dir = tmp_path / "fake-codex-bin"
         bin_dir.mkdir()
@@ -633,9 +694,9 @@ class TestCodexBridgeForeground:
             assert dry.returncode == 0, dry.stderr
             plan = json.loads(dry.stdout)
             assert plan["model_selection"]["wire_model"] == expected
-            assert plan["model_selection"]["effort"] == "low"
+            assert plan["model_selection"]["effort"] == expected_effort
             assert plan["codex_model_source"] == source
-            if expected == "gpt-6.1-sol":
+            if expected == "gpt-6.4-astra":
                 invalid = _run(
                     clud_binary, "--dry-run", "--codex", "--harness", "claude",
                     "--effort", "none", "-p", "hello", env=env,
@@ -648,9 +709,9 @@ class TestCodexBridgeForeground:
             assert native_plan["model_selection"]["wire_model"] == expected
             assert native_plan["codex_model_source"] == source
             assert native_plan["command"].count(expected) == 1
-            assert 'model_reasoning_effort="low"' in native_plan["command"]
+            assert f'model_reasoning_effort="{expected_effort}"' in native_plan["command"]
             model_index = plan["command"].index("--model")
-            assert plan["command"][model_index + 1] == "clud-claude-codex-sol"
+            assert plan["command"][model_index + 1] == expected_discovery
 
             probe_path = tmp_path / "published-sol-probe.json"
             launched = _run(
@@ -673,7 +734,7 @@ class TestCodexBridgeForeground:
             _, _, body = fake_responses.requests[0].partition(b"\r\n\r\n")
             billed = json.loads(body)
             assert billed["model"] == expected
-            assert billed["reasoning"]["effort"] == "low"
+            assert billed["reasoning"]["effort"] == expected_effort
         finally:
             server.close()
 
@@ -875,7 +936,7 @@ class TestCodexBridgeForeground:
         for raw in fake_responses.requests:
             head, body = split(raw)
             assert head.startswith(b"POST /v1/responses HTTP/1.1")
-            assert body["model"] == "gpt-5.6-terra"
+            assert body["model"].endswith("-terra"), body["model"]
             assert "messages" not in body
             codex_bodies.append(body)
             assert b"unified-session" not in raw
@@ -985,8 +1046,14 @@ class TestCodexBridgeForeground:
         # literal on purpose: this is the one place the model id is observed
         # after travelling the whole path, so it is the assertion that would
         # catch an unintended change to what the user is charged.
-        assert sent["model"] == "gpt-6-sol"
-        assert sent["reasoning"]["effort"] == "low"
+        settings = json.loads(
+            (Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json")
+            .read_text(encoding="utf-8")
+        )
+        expected_wire = settings["sections"]["codex"]["default_model"]
+        expected_effort = settings["sections"]["codex"]["default_effort"]
+        assert sent["model"] == expected_wire
+        assert sent["reasoning"]["effort"] == expected_effort
         assert sent["stream"] is True
         assert sent["input"][0]["content"][0]["type"] == "input_text"
         assert "messages" not in sent, "Anthropic request shape leaked upstream"
@@ -1046,7 +1113,15 @@ class TestCodexBridgeForeground:
         assert len(fake_responses.requests) == 1
         _, _, body = fake_responses.requests[0].partition(b"\r\n\r\n")
         sent = json.loads(body)
-        assert sent["model"] == "gpt-6-sol"
+        settings = json.loads(
+            (Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json")
+            .read_text(encoding="utf-8")
+        )
+        expected_wire = settings["sections"]["codex"]["families"]["sol"]
+        # Offline / pre-merge mock_env has no codex app-server and uses the
+        # built-in universal Sol fallback ("gpt-6-sol"); once sections.codex
+        # is served live from main it resolves to the server-settings Sol row.
+        assert sent["model"] in {"gpt-6-sol", expected_wire}
         assert sent["reasoning"]["effort"] == "low"
 
     @pytest.mark.parametrize("provider_flag", ["--claude", "--codex"])

@@ -2,14 +2,20 @@
 
 Issue #1476 separates current Codex model discovery from clud releases. The
 strict, small `https://talos-hq.github.io/clud/models/manifest.json` document
-contains the latest verified stable Sol, Luna, and Terra wire IDs, a Sol/low default,
-source, and check time. It is not the installer `manifest.json` catalog.
+contains the latest verified stable Astra, Sol, Luna, and Terra wire IDs, the
+active Codex default model and effort (configured via
+`models/selection-policy.json` or `workflow_dispatch` inputs, currently Astra
+6.3 at medium effort), source, and check time. It is not the installer
+`manifest.json` catalog.
 
 `models/publish.py` reads OpenRouter's public OpenAI namespace and
 models.dev's public OpenAI catalog; no key is needed. Only exact stable
-`gpt-N[.N]-sol`, `gpt-N[.N]-luna`, and `gpt-N[.N]-terra` IDs can be selected.
-`python -m models.refresh_openrouter` refreshes the checked-in
-`crates/clud-bin/assets/codex-models.json` from the public OpenRouter models endpoint.
+`gpt-N[.N]-astra`, `gpt-N[.N]-sol`, `gpt-N[.N]-luna`, and `gpt-N[.N]-terra` IDs
+can be selected. `python -m models.refresh_openrouter` refreshes the checked-in
+`crates/clud-bin/assets/codex-models.json` from the public OpenRouter models
+endpoint, and `python -m models.refresh_server_settings` keeps
+`crates/clud-bin/assets/server-settings.json` (`sections.codex`) and
+`codex-models.json` synchronized on the daily `refresh-model-contexts.yml` run.
 The runtime embeds this snapshot and uses its models only when the installed
 Codex App Server lists them as locally available. A snapshot newer than the
 published document advances an older model version; a later server publication

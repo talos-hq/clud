@@ -1,6 +1,11 @@
 name: Model Pages
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - models/selection-policy.json
+      - crates/clud-bin/assets/codex-models.json
   pull_request:
     paths:
       - models/**
@@ -9,6 +14,19 @@ on:
       - .github/workflows/model-pages.yml
       - .github/workflows/install-pages.yml
   workflow_dispatch:
+    inputs:
+      default_family:
+        description: 'Optional Codex default family override (astra, sol, terra, luna)'
+        required: false
+        default: ''
+      default_model:
+        description: 'Optional exact Codex default wire ID override (e.g. gpt-6.3-astra)'
+        required: false
+        default: ''
+      default_effort:
+        description: 'Optional Codex default reasoning effort override (low, medium, high, xhigh, max)'
+        required: false
+        default: ''
   schedule:
     - cron: '23 5 * * *'
 
@@ -40,9 +58,16 @@ jobs:
       - name: Stage complete Pages artifact
         id: stage
         if: github.event_name != 'pull_request'
+        env:
+          DEFAULT_FAMILY: ${{ inputs.default_family }}
+          DEFAULT_MODEL: ${{ inputs.default_model }}
+          DEFAULT_EFFORT: ${{ inputs.default_effort }}
         run: |
           if [ "${{ github.event_name }}" = schedule ]; then trigger=nightly; else trigger=manual; fi
-          python -m models.publish site --trigger "$trigger" --github-output "$GITHUB_OUTPUT"
+          python -m models.publish site --trigger "$trigger" --github-output "$GITHUB_OUTPUT" \
+            --default-family "$DEFAULT_FAMILY" \
+            --default-model "$DEFAULT_MODEL" \
+            --default-effort "$DEFAULT_EFFORT"
       - name: Validate reused installer catalog and new model document
         if: steps.stage.outputs.result == 'publish'
         run: |
@@ -108,11 +133,12 @@ jobs:
           fi
           python - <<'PY'
           import json
+          import re
           from pathlib import Path
           models = json.loads(Path('models.json').read_text(encoding='utf-8'))
           assert models['schema_version'] == 1
-          assert models['defaults']['codex']['model'] == models['families']['sol']
-          assert models['defaults']['codex']['effort'] == 'low'
+          assert re.fullmatch(r'gpt-[1-9][0-9]*(?:\.[0-9]+)?-(?:astra|sol|luna|terra)', models['defaults']['codex']['model'])
+          assert models['defaults']['codex']['effort'] in {'low', 'medium', 'high', 'xhigh', 'max'}
           PY
           python -m installer.verify_site public-site
 

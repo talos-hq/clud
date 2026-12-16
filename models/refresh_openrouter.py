@@ -9,7 +9,7 @@ from pathlib import Path
 
 from models.publish import OPENROUTER_MODELS, _model_ids, fetch_json
 
-MODEL_ID = re.compile(r"^gpt-([1-9][0-9]*)(?:\.([0-9]+))?-(sol|luna|terra)$")
+MODEL_ID = re.compile(r"^gpt-([1-9][0-9]*)(?:\.([0-9]+))?-(astra|sol|luna|terra)$")
 DESTINATION = Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/codex-models.json"
 
 
@@ -24,16 +24,26 @@ def latest_models(ids: set[str]) -> dict[str, str]:
         entry = ((int(major), int(minor or 0)), model_id)
         if family not in found or entry > found[family]:
             found[family] = entry
-    if set(found) != {"sol", "luna", "terra"}:
+    required = {"sol", "luna", "terra"}
+    if not required.issubset(found):
         raise ValueError("OpenRouter is missing a stable Sol, Luna, or Terra model")
-    return {family: found[family][1] for family in ("sol", "terra", "luna")}
+    return {
+        family: found[family][1]
+        for family in ("astra", "sol", "terra", "luna")
+        if family in found
+    }
 
 
 def main() -> None:
     ids = _model_ids(fetch_json(OPENROUTER_MODELS), openrouter=True)
+    checked_at = (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
     document = {
         "source": OPENROUTER_MODELS,
-        "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "checked_at": checked_at,
         "families": latest_models(ids),
     }
     DESTINATION.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
