@@ -324,3 +324,22 @@ fn a_hook_that_overruns_its_timeout_fails_open() {
         outcome.notices
     );
 }
+
+#[test]
+fn exit_zero_json_block_reason_detects_block_and_permission_deny() {
+    assert_eq!(
+        exit_zero_json_block_reason(r#"{"decision": "block", "reason": "nope"}"#),
+        Some("nope".to_string())
+    );
+    assert_eq!(
+        exit_zero_json_block_reason(
+            r#"{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "policy"}}"#
+        ),
+        Some("policy".to_string())
+    );
+    assert_eq!(
+        exit_zero_json_block_reason(r#"{"hookSpecificOutput": {"additionalContext": "ok"}}"#),
+        None
+    );
+    assert_eq!(exit_zero_json_block_reason(""), None);
+}

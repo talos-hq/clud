@@ -341,7 +341,7 @@ impl HarnessSetupAction for CodexHookNormalizeAction {
 
     fn run(&self, ctx: &mut SetupContext<'_>) -> Result<(), SetupError> {
         let clud_dir = ctx.home.join(".clud");
-        let hooks_path = ctx.home.join(".codex").join("hooks.json");
+        let hooks_path = crate::home::codex_home_dir(ctx.home).join("hooks.json");
         if let Err(error) =
             codex_hook_normalize::run_at(&clud_dir, &hooks_path, ctx.out, ctx.verbose)
         {
@@ -372,7 +372,7 @@ impl HarnessSetupAction for CodexCmdScanInstallAction {
 
     fn run(&self, ctx: &mut SetupContext<'_>) -> Result<(), SetupError> {
         let clud_dir = ctx.home.join(".clud");
-        let codex_dir = ctx.home.join(".codex");
+        let codex_dir = crate::home::codex_home_dir(ctx.home);
         if let Err(error) =
             crate::codex_cmd_scan_install::run_at(&clud_dir, &codex_dir, ctx.out, ctx.verbose)
         {

@@ -382,16 +382,25 @@ fn humanize(duration: Duration) -> String {
 /// Accumulates translated Anthropic SSE frames into one `Message` object.
 ///
 /// Anthropic's non-streaming reply is exactly the stream's fixed point, so
+#[derive(Debug, Default)]
+struct IndexedBlock {
+    block: serde_json::Value,
+    text: Vec<String>,
+    thinking: Vec<String>,
+    signature: Vec<String>,
+    partial_json: Vec<String>,
+}
+
 /// this walks the same events rather than introducing a parallel mapping.
 #[derive(Debug, Default)]
 pub struct MessageAggregator {
     id: String,
     model: String,
-    blocks: Vec<serde_json::Value>,
-    text: Vec<String>,
-    partial_json: Vec<String>,
+    blocks: BTreeMap<usize, IndexedBlock>,
+    last_index: Option<usize>,
     stop_reason: String,
     input_tokens: u64,
+    cached_input_tokens: u64,
     output_tokens: u64,
     errored: bool,
     provider_error: Option<ProviderFailure>,
@@ -421,43 +430,43 @@ impl MessageAggregator {
                         .pointer("/usage/input_tokens")
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(0);
+                    if let Some(cached) = message
+                        .pointer("/usage/cache_read_input_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        self.cached_input_tokens = cached;
+                    }
                 }
             }
             Some("content_block_start") => {
-                self.flush_open_block();
                 if let Some(block) = value.get("content_block") {
-                    self.blocks.push(block.clone());
+                    let index = value
+                        .get("index")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or_else(|| self.blocks.len());
+                    self.blocks.insert(
+                        index,
+                        IndexedBlock {
+                            block: block.clone(),
+                            ..IndexedBlock::default()
+                        },
+                    );
+                    self.last_index = Some(index);
                 }
             }
-            Some("content_block_delta") => {
-                match value.pointer("/delta/type").and_then(|kind| kind.as_str()) {
-                    Some("text_delta") => self.text.push(string_at_pointer(&value, "/delta/text")),
-                    Some("input_json_delta") => self
-                        .partial_json
-                        .push(string_at_pointer(&value, "/delta/partial_json")),
-                    _ => {}
-                }
-            }
-            Some("content_block_stop") => self.flush_open_block(),
-            Some("message_delta") => {
-                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                    self.stop_reason = reason.to_string();
-                }
-                if let Some(tokens) = value
-                    .pointer("/usage/output_tokens")
+            Some("content_block_delta") => self.apply_content_block_delta(&value),
+            Some("content_block_stop") => {
+                if let Some(index) = value
+                    .get("index")
                     .and_then(serde_json::Value::as_u64)
+                    .map(|n| n as usize)
+                    .or(self.last_index)
                 {
-                    self.output_tokens = tokens;
-                }
-                // message_start carried a placeholder; the real count only
-                // arrives with the terminal usage.
-                if let Some(tokens) = value
-                    .pointer("/usage/input_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    self.input_tokens = tokens;
+                    self.flush_block(index);
                 }
             }
+            Some("message_delta") => self.apply_message_delta(&value),
             Some("error") => {
                 self.errored = true;
                 // Keep the classification the translator already computed.
@@ -476,28 +485,76 @@ impl MessageAggregator {
         }
     }
 
-    /// Fold the deltas collected since the last block boundary into the block
-    /// they belong to.
-    fn flush_open_block(&mut self) {
-        let text = std::mem::take(&mut self.text).concat();
-        let json = std::mem::take(&mut self.partial_json).concat();
-        let Some(block) = self.blocks.last_mut() else {
+    fn apply_content_block_delta(&mut self, value: &serde_json::Value) {
+        let index = value
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize)
+            .or(self.last_index);
+        let Some(entry) = index.and_then(|idx| self.blocks.get_mut(&idx)) else {
             return;
         };
-        match block.get("type").and_then(serde_json::Value::as_str) {
+        match value.pointer("/delta/type").and_then(|kind| kind.as_str()) {
+            Some("text_delta") => entry.text.push(string_at_pointer(value, "/delta/text")),
+            Some("thinking_delta") => entry
+                .thinking
+                .push(string_at_pointer(value, "/delta/thinking")),
+            Some("signature_delta") => entry
+                .signature
+                .push(string_at_pointer(value, "/delta/signature")),
+            Some("input_json_delta") => entry
+                .partial_json
+                .push(string_at_pointer(value, "/delta/partial_json")),
+            _ => {}
+        }
+    }
+
+    fn apply_message_delta(&mut self, value: &serde_json::Value) {
+        if let Some(reason) = value.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
+            self.stop_reason = reason.to_string();
+        }
+        if let Some(tokens) = value
+            .pointer("/usage/output_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.output_tokens = tokens;
+        }
+        if let Some(tokens) = value
+            .pointer("/usage/input_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.input_tokens = tokens;
+        }
+        if let Some(cached) = value
+            .pointer("/usage/cache_read_input_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            self.cached_input_tokens = cached;
+        }
+    }
+
+    fn flush_block(&mut self, index: usize) {
+        let Some(entry) = self.blocks.get_mut(&index) else {
+            return;
+        };
+        let text = std::mem::take(&mut entry.text).concat();
+        let thinking = std::mem::take(&mut entry.thinking).concat();
+        let signature = std::mem::take(&mut entry.signature).concat();
+        let json = std::mem::take(&mut entry.partial_json).concat();
+        match entry.block.get("type").and_then(serde_json::Value::as_str) {
             Some("text") if !text.is_empty() => {
-                block["text"] = serde_json::json!(text);
+                entry.block["text"] = serde_json::json!(text);
+            }
+            Some("thinking") => {
+                if !thinking.is_empty() {
+                    entry.block["thinking"] = serde_json::json!(thinking);
+                }
+                if !signature.is_empty() {
+                    entry.block["signature"] = serde_json::json!(signature);
+                }
             }
             Some("tool_use") if !json.is_empty() => {
-                // Only write when something was buffered. `finish` may flush a
-                // block that `content_block_stop` already closed, and an
-                // unconditional write would clobber the parsed arguments with
-                // the empty-buffer reading.
-                // Fragments are only valid JSON once joined. An unparseable
-                // join means the turn was truncated; an empty object is the
-                // safe reading, since a malformed `input` would make the
-                // client reject a turn it could otherwise partly use.
-                block["input"] = serde_json::from_str(&json).unwrap_or(serde_json::json!({}));
+                entry.block["input"] = serde_json::from_str(&json).unwrap_or(serde_json::json!({}));
             }
             _ => {}
         }
@@ -512,19 +569,28 @@ impl MessageAggregator {
     }
 
     pub fn finish(mut self) -> serde_json::Value {
-        self.flush_open_block();
+        let indices: Vec<usize> = self.blocks.keys().copied().collect();
+        for index in indices {
+            self.flush_block(index);
+        }
+        let blocks: Vec<serde_json::Value> =
+            self.blocks.into_values().map(|entry| entry.block).collect();
+        let mut usage = serde_json::json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        });
+        if self.cached_input_tokens > 0 {
+            usage["cache_read_input_tokens"] = serde_json::json!(self.cached_input_tokens);
+        }
         serde_json::json!({
             "id": self.id,
             "type": "message",
             "role": "assistant",
             "model": self.model,
-            "content": self.blocks,
+            "content": blocks,
             "stop_reason": self.stop_reason,
             "stop_sequence": null,
-            "usage": {
-                "input_tokens": self.input_tokens,
-                "output_tokens": self.output_tokens,
-            },
+            "usage": usage,
         })
     }
 }
@@ -551,6 +617,7 @@ struct AttemptOutcome {
     authentication_failure: bool,
     in_band_failure: Option<InBandFailure>,
     in_band_provider_failure: bool,
+    response_incomplete: bool,
     output_items: Vec<serde_json::Value>,
     /// `response.created` is merely a protocol envelope. This becomes true
     /// only when the upstream frame can yield text, reasoning, or a tool call.
@@ -583,6 +650,11 @@ fn record_successful_turn(
     pending_input: &[serde_json::Value],
     output_items: &[serde_json::Value],
 ) -> Result<bool, PipelineError> {
+    // #3278: never commit an incomplete turn whose function_call arguments
+    // were truncated into invalid JSON; doing so poisons every later turn.
+    if output_items.iter().any(has_truncated_function_call) {
+        return Ok(false);
+    }
     let pending_input = pending_input
         .iter()
         .filter(|item| !is_developer_item(item))
@@ -592,6 +664,18 @@ fn record_successful_turn(
         Ok(()) => Ok(false),
         Err(HistoryError::HistoryLimit | HistoryError::ItemTooLarge) => Ok(true),
         Err(error) => Err(history_error(error)),
+    }
+}
+
+fn has_truncated_function_call(item: &serde_json::Value) -> bool {
+    if item.get("type").and_then(serde_json::Value::as_str) != Some("function_call") {
+        return false;
+    }
+    match item.get("arguments").and_then(serde_json::Value::as_str) {
+        Some(args) if !args.trim().is_empty() => {
+            serde_json::from_str::<serde_json::Value>(args).is_err()
+        }
+        _ => false,
     }
 }
 
@@ -607,6 +691,44 @@ fn capture_output_item(
             output_items.push(item.clone());
         }
     }
+}
+
+fn response_is_incomplete(frame: &crate::codex_sse::SseFrame) -> bool {
+    serde_json::from_str::<serde_json::Value>(&frame.data)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(|kind| kind == "response.incomplete")
+        })
+        .unwrap_or(false)
+}
+
+fn pre_output_provider_failure(
+    deferred_frames: &[String],
+    in_band_failure: Option<InBandFailure>,
+    request_shape: serde_json::Value,
+) -> ProviderFailure {
+    let mut aggregator = MessageAggregator::new();
+    for frame in deferred_frames {
+        aggregator.push_frame(frame);
+    }
+    let mut failure = aggregator
+        .provider_error()
+        .cloned()
+        .unwrap_or(ProviderFailure {
+            kind: "api_error".to_string(),
+            message: "upstream stream failed".to_string(),
+            diagnostic: None,
+        });
+    if let Some(in_band) = in_band_failure {
+        failure.diagnostic = Some(Box::new(InBandDiagnostic {
+            failure: in_band,
+            request_shape,
+        }));
+    }
+    failure
 }
 
 fn response_terminated(frame: &crate::codex_sse::SseFrame) -> bool {
@@ -1145,6 +1267,7 @@ impl<C: CredentialSource> Pipeline<C> {
         let mut translator = StreamTranslator::new(model, message_id).with_tool_names(tool_names);
         let mut output_items = Vec::new();
         let mut completed = false;
+        let mut response_incomplete = false;
         let mut visible = false;
         let mut deferred_frames: Vec<String> = Vec::new();
         let delivered = AtomicBool::new(false);
@@ -1174,6 +1297,7 @@ impl<C: CredentialSource> Pipeline<C> {
             let mut pump = |chunk: &[u8]| -> Result<(), UpstreamError> {
                 for frame in decoder.push(chunk) {
                     completed |= response_terminated(&frame);
+                    response_incomplete |= response_is_incomplete(&frame);
                     capture_output_item(&frame, &mut output_items);
                     forward(translator.push(&frame))?;
                 }
@@ -1186,6 +1310,7 @@ impl<C: CredentialSource> Pipeline<C> {
             Ok(_) => {
                 for frame in decoder.finish() {
                     completed |= response_terminated(&frame);
+                    response_incomplete |= response_is_incomplete(&frame);
                     capture_output_item(&frame, &mut output_items);
                     forward(translator.push(&frame)).map_err(PipelineError::Upstream)?;
                 }
@@ -1205,6 +1330,7 @@ impl<C: CredentialSource> Pipeline<C> {
                         authentication_failure: false,
                         in_band_failure: None,
                         in_band_provider_failure: false,
+                        response_incomplete,
                         output_items,
                         visible,
                         deferred_frames,
@@ -1238,6 +1364,7 @@ impl<C: CredentialSource> Pipeline<C> {
             authentication_failure,
             in_band_failure,
             in_band_provider_failure,
+            response_incomplete,
             output_items,
             visible,
             deferred_frames,
@@ -1294,6 +1421,17 @@ impl<C: CredentialSource> Pipeline<C> {
             if let Some(error) = first.pre_output_failure {
                 return Err(PipelineError::Upstream(error));
             }
+            // #3278: when an in-band provider failure arrives before any
+            // visible output was emitted, propagate it as a typed
+            // `PipelineError::Provider` so the bridge returns the real HTTP
+            // error status instead of committing HTTP 200 SSE.
+            if !first.visible && first.in_band_provider_failure {
+                return Err(PipelineError::Provider(pre_output_provider_failure(
+                    &first.deferred_frames,
+                    first.in_band_failure,
+                    request_shape,
+                )));
+            }
             emit_deferred_frames(&first.deferred_frames, sink)?;
             if first.in_band_provider_failure {
                 return Ok(StreamSummary {
@@ -1309,9 +1447,15 @@ impl<C: CredentialSource> Pipeline<C> {
                     history_append_rejected: false,
                 });
             }
-            let history_append_rejected = match history {
-                Some(history) => record_successful_turn(history, &turn_input, &first.output_items)?,
-                None => false,
+            let history_append_rejected = if first.response_incomplete {
+                false
+            } else {
+                match history {
+                    Some(history) => {
+                        record_successful_turn(history, &turn_input, &first.output_items)?
+                    }
+                    None => false,
+                }
             };
             return Ok(StreamSummary {
                 model,
@@ -1322,7 +1466,11 @@ impl<C: CredentialSource> Pipeline<C> {
                 authentication_failure: first.authentication_failure,
                 in_band_failure: first.in_band_failure,
                 request_shape,
-                output_items: first.output_items,
+                output_items: if first.response_incomplete {
+                    Vec::new()
+                } else {
+                    first.output_items
+                },
                 history_append_rejected,
             });
         }
@@ -1342,15 +1490,15 @@ impl<C: CredentialSource> Pipeline<C> {
         history
             .replace_history(&compact_output)
             .map_err(history_error)?;
-        upstream_input = compact_output;
-        // This is where the wedge was born. `replace_history` just discarded
-        // the `function_call` that `turn_input`'s pending tool result belongs
-        // to, so re-appending it unchanged produces exactly the request the
-        // Responses API refuses — and `record_successful_turn` below then
-        // persists the orphan, poisoning every subsequent turn.
         let mut turn_input = turn_input;
-        let repaired = repair_orphaned_outputs(&mut turn_input, &upstream_input);
-        append_pending_input(&mut upstream_input, &turn_input);
+        let repaired = repair_orphaned_outputs(&mut turn_input, &compact_output);
+        // #3278: keep developer instructions ahead of compacted history so the
+        // prefix matches `#2551` on the following turn.
+        let (developer, rest): (Vec<_>, Vec<_>) =
+            turn_input.iter().cloned().partition(is_developer_item);
+        upstream_input = developer;
+        append_pending_input(&mut upstream_input, &compact_output);
+        append_pending_input(&mut upstream_input, &rest);
         // Re-validate: the check at assembly ran against the pre-compaction
         // history, so it says nothing about the input actually being sent now.
         validate_continuation_input(&upstream_input, &[])?;
@@ -1364,6 +1512,13 @@ impl<C: CredentialSource> Pipeline<C> {
         )?;
         if let Some(error) = retry.pre_output_failure {
             return Err(PipelineError::Upstream(error));
+        }
+        if !retry.visible && retry.in_band_provider_failure {
+            return Err(PipelineError::Provider(pre_output_provider_failure(
+                &retry.deferred_frames,
+                retry.in_band_failure,
+                request_shape,
+            )));
         }
         emit_deferred_frames(&retry.deferred_frames, sink)?;
         if retry.in_band_provider_failure {
@@ -1380,8 +1535,11 @@ impl<C: CredentialSource> Pipeline<C> {
                 history_append_rejected: false,
             });
         }
-        let history_append_rejected =
-            record_successful_turn(history, &turn_input, &retry.output_items)?;
+        let history_append_rejected = if retry.response_incomplete {
+            false
+        } else {
+            record_successful_turn(history, &turn_input, &retry.output_items)?
+        };
         Ok(StreamSummary {
             model,
             usage: retry.usage,
@@ -1391,7 +1549,11 @@ impl<C: CredentialSource> Pipeline<C> {
             authentication_failure: retry.authentication_failure,
             in_band_failure: retry.in_band_failure,
             request_shape,
-            output_items: retry.output_items,
+            output_items: if retry.response_incomplete {
+                Vec::new()
+            } else {
+                retry.output_items
+            },
             history_append_rejected,
         })
     }
@@ -1469,7 +1631,7 @@ impl<C: CredentialSource> Pipeline<C> {
         body: &[u8],
         history: Option<&mut ConversationHistory>,
     ) -> Result<PreparedTurn, PipelineError> {
-        let replay = crate::codex_translate::history_replay(
+        let mut replay = crate::codex_translate::history_replay(
             body,
             history
                 .as_deref()
@@ -1479,15 +1641,39 @@ impl<C: CredentialSource> Pipeline<C> {
                 .and_then(ConversationHistory::proxy_replay_start),
         )
         .map_err(PipelineError::Translate)?;
-        let (request, tool_names, request_shape, translated_input) = self.prepare(&replay.body)?;
+        let (request, tool_names, request_shape, mut translated_input) =
+            self.prepare(&replay.body)?;
         let (upstream_input, turn_input, recovered) = match history {
             Some(history) => {
+                // #3277: map sanitized/provisional downstream tool_use_ids back
+                // to the raw upstream call_id stored in canonical history.
+                history.remap_sanitized_call_ids(&mut translated_input);
+                history.remap_sanitized_call_ids(&mut replay.pending_input);
                 let assembled = history_aware_input(
                     &history.snapshot(),
                     &translated_input,
                     &replay.pending_input,
                 );
-                validate_continuation_input(&assembled.0, &translated_input)?;
+                let assembled = match validate_continuation_input(&assembled.0, &translated_input) {
+                    Ok(()) => assembled,
+                    Err(PipelineError::ContinuationInvariant(failure))
+                        if failure.unmatched_call_count > 0 && !history.is_empty() =>
+                    {
+                        // #3277: user interrupt (Esc/Ctrl+C) or `/rewind` left
+                        // an unresolved function_call in canonical history that
+                        // the client's replay no longer carries. If the client
+                        // replay itself is self-consistent, re-seed canonical
+                        // history instead of permanently wedging with HTTP 400
+                        // (malformed replays that still carry unmatched calls
+                        // continue to fail closed here).
+                        let mut reseeded = translated_input.clone();
+                        repair_orphaned_outputs(&mut reseeded, &[]);
+                        validate_continuation_input(&reseeded, &translated_input)?;
+                        history.clear();
+                        (reseeded.clone(), reseeded, 0)
+                    }
+                    Err(err) => return Err(err),
+                };
                 // Arm before upstream; only a successful canonical append clears
                 // this marker, including for in-band and transport failures.
                 history.begin_turn(replay.pending_start, replay.replay_end);
@@ -2487,5 +2673,119 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
         assert!(serde_json::to_string(&upstream_input)
             .unwrap()
             .contains("18C"));
+    }
+
+    #[test]
+    fn message_aggregator_handles_interleaved_parallel_tool_calls_thinking_and_cache() {
+        let mut agg = MessageAggregator::new();
+        for frame in [
+            r#"data: {"type":"message_start","message":{"id":"msg_1","model":"gpt-6.1","usage":{"input_tokens":100}}}"#,
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"enc_sig"}}"#,
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"Read","input":{}}}"#,
+            r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"c2","name":"Bash","input":{}}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}"#,
+            r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"a.rs\"}"}}"#,
+            r#"data: {"type":"content_block_stop","index":2}"#,
+            r#"data: {"type":"content_block_stop","index":1}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":90}}"#,
+        ] {
+            agg.push_frame(frame);
+        }
+        let msg = agg.finish();
+        assert_eq!(msg["content"][0]["thinking"], "step 1");
+        assert_eq!(msg["content"][0]["signature"], "enc_sig");
+        assert_eq!(msg["content"][1]["input"], json!({"path": "a.rs"}));
+        assert_eq!(msg["content"][2]["input"], json!({"cmd": "ls"}));
+        assert_eq!(msg["usage"]["cache_read_input_tokens"], 90);
+    }
+
+    #[test]
+    fn record_successful_turn_skips_truncated_function_call() {
+        let store = crate::codex_history::ConversationStore::default();
+        store
+            .with_history("trunc", |history| {
+                let rejected = record_successful_turn(
+                    history,
+                    &[json!({"type": "message", "role": "user", "content": []})],
+                    &[json!({"type": "function_call", "call_id": "c1", "name": "Bash", "arguments": "{\"cmd\":"})],
+                )
+                .unwrap();
+                assert!(!rejected);
+                assert!(history.snapshot().is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn rewound_transcript_reconciles_unresolved_canonical_function_call() {
+        let store = crate::codex_history::ConversationStore::default();
+        let pipeline = pipeline("http://127.0.0.1:1");
+        store
+            .with_history("rewind", |history| {
+                // Canonical history holds an unresolved function_call from an
+                // interrupted turn.
+                history
+                    .append_successful_turn(
+                        &[json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]})],
+                        &[json!({"type": "function_call", "call_id": "call_interrupted", "name": "Bash", "arguments": "{}"})],
+                    )
+                    .unwrap();
+                // Client rewound / interrupted and sends a fresh self-consistent
+                // user prompt without the abandoned tool_use.
+                let body = serde_json::to_vec(&json!({
+                    "model": "claude-x",
+                    "messages": [{"role": "user", "content": "actually do something else"}]
+                }))
+                .unwrap();
+                let prepared = pipeline
+                    .prepare_turn(&body, Some(history))
+                    .expect("rewound self-consistent replay must re-seed instead of HTTP 400");
+                assert!(history.is_empty(), "stale canonical history cleared on re-seed");
+                assert!(prepared
+                    .upstream_input
+                    .iter()
+                    .all(|item| response_item_kind(item) != "function_call"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn punctuated_call_id_round_trips_through_sse_and_pipeline_continuation() {
+        let raw_call_id = "call:abc.123/tool|0";
+        let sanitized = crate::codex_sse::sanitize_tool_id(raw_call_id);
+        assert_ne!(sanitized, raw_call_id);
+
+        let store = crate::codex_history::ConversationStore::default();
+        store
+            .with_history("punct", |history| {
+                history
+                    .append_successful_turn(
+                        &[json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]})],
+                        &[json!({"type": "function_call", "id": "fc_1", "call_id": raw_call_id, "name": "Bash", "arguments": "{}"})],
+                    )
+                    .unwrap();
+                let mut translated = vec![
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}),
+                    json!({"type": "function_call", "call_id": sanitized.clone(), "name": "Bash", "arguments": "{}"}),
+                    json!({"type": "function_call_output", "call_id": sanitized.clone(), "output": "ok"}),
+                ];
+                let mut pending = vec![
+                    json!({"type": "function_call_output", "call_id": sanitized, "output": "ok"}),
+                ];
+                history.remap_sanitized_call_ids(&mut translated);
+                history.remap_sanitized_call_ids(&mut pending);
+                let (upstream_input, _, _) =
+                    history_aware_input(&history.snapshot(), &translated, &pending);
+                validate_continuation_input(&upstream_input, &translated)
+                    .expect("sanitized call_id must remap back to raw call_id without HTTP 400");
+                Ok(())
+            })
+            .unwrap();
     }
 }

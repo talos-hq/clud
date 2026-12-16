@@ -200,18 +200,40 @@ fn run_one(entry: &HookEntry, repo_root: &Path, payload: &str) -> Result<OneResu
         stderr.push_str(&line_of(&line));
     }
 
+    Ok(interpret_exit_status(entry, exit_code, stdout, stderr))
+}
+
+fn interpret_exit_status(
+    entry: &HookEntry,
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+) -> OneResult {
     let mut log_messages = vec![format!(
         "clud_hook_ran command={:?} exit={exit_code}",
         entry.command
     )];
     if exit_code == 0 {
-        return Ok(OneResult {
+        if let Some(reason) = exit_zero_json_block_reason(&stdout) {
+            log_messages.push(format!(
+                "clud_hook_blocked_json command={:?}",
+                entry.command
+            ));
+            return OneResult {
+                blocked: true,
+                reason,
+                stdout: (!stdout.trim().is_empty()).then_some(stdout),
+                log_messages,
+                notice: None,
+            };
+        }
+        return OneResult {
             blocked: false,
             reason: String::new(),
             stdout: None,
             log_messages,
             notice: None,
-        });
+        };
     }
     if exit_code != BLOCKING_EXIT_CODE {
         // Same posture as the harness: only 2 blocks. Anything else is the
@@ -221,7 +243,7 @@ fn run_one(entry: &HookEntry, repo_root: &Path, payload: &str) -> Result<OneResu
             entry.command,
             trailing_detail(&stderr)
         );
-        return Ok(OneResult {
+        return OneResult {
             blocked: false,
             reason: String::new(),
             stdout: None,
@@ -231,22 +253,61 @@ fn run_one(entry: &HookEntry, repo_root: &Path, payload: &str) -> Result<OneResu
                 &format!("exited {exit_code}"),
                 &stderr,
             )),
-        });
+        };
     }
 
     log_messages.push(format!("clud_hook_blocked command={:?}", entry.command));
     let reason = blocking_reason(entry, &stderr, &stdout);
-    Ok(OneResult {
+    OneResult {
         blocked: true,
         reason,
-        stdout: (!stdout.trim().is_empty()).then(|| stdout.clone()),
+        stdout: (!stdout.trim().is_empty()).then_some(stdout),
         log_messages,
         notice: None,
-    })
+    }
 }
 
 /// The harness's blocking exit code.
 const BLOCKING_EXIT_CODE: i32 = 2;
+
+/// Detect structured exit-0 JSON block/deny responses from project hooks
+/// (`{"decision": "block", "reason": "..."}` or
+/// `{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "..."}}`).
+fn exit_zero_json_block_reason(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if parsed
+        .get("decision")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|decision| decision.eq_ignore_ascii_case("block"))
+    {
+        let reason = parsed
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("blocked by project hook");
+        return Some(reason.to_string());
+    }
+    let specific = parsed.get("hookSpecificOutput")?;
+    if specific
+        .get("permissionDecision")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|decision| decision.eq_ignore_ascii_case("deny"))
+    {
+        let reason = specific
+            .get("permissionDecisionReason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("denied by project hook");
+        return Some(reason.to_string());
+    }
+    None
+}
 
 fn blocking_reason(entry: &HookEntry, stderr: &str, stdout: &str) -> String {
     // A blocking hook's message is conventionally on stderr; fall back to

@@ -578,15 +578,15 @@ fn tool_choice(choice: Option<&Value>, tool_names: &HashSet<String>) -> Option<V
     match choice? {
         Value::String(spec) => match spec.as_str() {
             "auto" => Some(json!({ "type": "auto" })),
-            // "none" is left unset: it means no tools may run, and the absence of
-            // tool_choice is the Anthropic way to say nothing is forced.
-            "none" => None,
+            // #3278: preserve explicit `"none"` so downstream translators do
+            // not fall back to default `"auto"` and allow tool calls.
+            "none" => Some(json!({ "type": "none" })),
             "required" => (!tool_names.is_empty()).then(|| json!({ "type": "any" })),
             _ => None,
         },
         Value::Object(spec) => {
             if spec.get("type").and_then(Value::as_str) == Some("none") {
-                return None;
+                return Some(json!({ "type": "none" }));
             }
             let name = spec
                 .get("name")
@@ -2336,5 +2336,18 @@ mod response_tests {
     #[test]
     fn the_renderer_rejects_a_body_that_is_not_json() {
         assert!(render_response_body("claude-x", b"not json").is_err());
+    }
+
+    #[test]
+    fn tool_choice_none_is_preserved_as_explicit_none() {
+        let names = HashSet::from(["Bash".to_string()]);
+        assert_eq!(
+            tool_choice(Some(&json!("none")), &names),
+            Some(json!({ "type": "none" }))
+        );
+        assert_eq!(
+            tool_choice(Some(&json!({ "type": "none" })), &names),
+            Some(json!({ "type": "none" }))
+        );
     }
 }

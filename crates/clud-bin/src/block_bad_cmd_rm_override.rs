@@ -344,11 +344,12 @@ fn reason_in(
 ) -> Option<String> {
     let script = super::block_bad_cmd_shell::parse_command_with_home(command, dialect, cwd, home);
     let names_override = names_override(command, &script);
+    let safe_temp_vars = safe_mktemp_variables(command);
     let alts = pre_cd_cwds(command, &script.invocations, cwd);
     let mut writes_settings = false;
     let mut unverifiable: Option<String> = None;
     for invocation in &script.invocations {
-        match protected_operand(invocation, home, &alts) {
+        match protected_operand(invocation, home, &alts, &safe_temp_vars) {
             Destination::Safe => {}
             Destination::Protected => writes_settings = true,
             Destination::Unverifiable => {
@@ -359,7 +360,7 @@ fn reason_in(
             if !redirect.writes_file() {
                 continue;
             }
-            match destination_verdict(&redirect.target, invocation, home, &alts) {
+            match destination_verdict(&redirect.target, invocation, home, &alts, &safe_temp_vars) {
                 Destination::Safe => {}
                 Destination::Protected => writes_settings = true,
                 Destination::Unverifiable => {
@@ -586,7 +587,197 @@ fn pre_cd_cwds(command: &str, invocations: &[Invocation], cwd: Option<&Path>) ->
     cwds
 }
 
-fn protected_operand(invocation: &Invocation, home: Option<&Path>, alts: &[String]) -> Destination {
+/// Collect shell variable names assigned solely from a safe `mktemp` or
+/// `safe-mktemp` command substitution (without any `-p`/`--tmpdir` pointing at
+/// home or `.clud`/`settings.json`), so writes like `> "$body"` or `> "$d/foo"`
+/// can be verified as safe temp paths rather than `[unverifiable-target]` (#3275).
+fn safe_mktemp_variables(command: &str) -> Vec<String> {
+    // Any `TMPDIR` assignment or conditional `||` branch could redirect
+    // `mktemp` or reassign the variable out of band; fail closed.
+    let lower_cmd = command.to_ascii_lowercase();
+    if lower_cmd.contains("tmpdir=") || command.contains("||") {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let mut disqualified: Vec<String> = Vec::new();
+    for segment in command.split(['\n', ';']) {
+        for piece in segment.split("&&") {
+            let trimmed = piece.trim();
+            let trimmed = trimmed
+                .strip_prefix("export ")
+                .or_else(|| trimmed.strip_prefix("local "))
+                .map_or(trimmed, str::trim_start);
+            let Some((lhs, rhs)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if lhs.is_empty()
+                || !lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || lhs.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            let rhs = rhs.trim();
+            let rhs_unquoted = rhs
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(rhs);
+            let inner = rhs_unquoted
+                .strip_prefix("$(")
+                .and_then(|s| s.strip_suffix(')'))
+                .map(str::trim);
+            if inner.is_some_and(is_safe_mktemp_command) {
+                if !candidates.iter().any(|name| name == lhs) {
+                    candidates.push(lhs.to_string());
+                }
+            } else if !disqualified.iter().any(|name| name == lhs) {
+                disqualified.push(lhs.to_string());
+            }
+        }
+    }
+    candidates.retain(|name| !disqualified.iter().any(|bad| bad == name));
+    candidates
+}
+
+fn is_tmp_dir_path(val: &str) -> bool {
+    let val = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(val);
+    val == "/tmp" || val.starts_with("/tmp/")
+}
+
+fn is_safe_mktemp_command(sub: &str) -> bool {
+    // Reject any shell operator, pipeline, subshell, or variable expansion
+    // inside `$(...)` so `mktemp | sed ...` can never be whitelisted.
+    if sub.contains(['|', '&', ';', '`', '$', '<', '>', '(', ')', '\n', '\r']) {
+        return false;
+    }
+    let mut parts = sub.split_whitespace();
+    let Some(prog) = parts.next() else {
+        return false;
+    };
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    if !matches!(base, "mktemp" | "safe-mktemp") {
+        return false;
+    }
+    let lower = sub.to_ascii_lowercase();
+    if lower.contains(".clud")
+        || lower.contains("settings.json")
+        || lower.contains("..")
+        || lower.contains('~')
+    {
+        return false;
+    }
+    // Reject custom temp roots (`-p`, `--tmpdir`, attached `-p...`, or combined
+    // short flags carrying `p` like `-dp`) unless strictly under `/tmp`.
+    let tokens: Vec<&str> = sub.split_whitespace().skip(1).collect();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let token = tokens[idx];
+        if token == "-p" || token == "--tmpdir" {
+            let next = tokens.get(idx + 1).copied().unwrap_or("");
+            if !is_tmp_dir_path(next) {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--tmpdir=") {
+            if !is_tmp_dir_path(val) {
+                return false;
+            }
+            idx += 1;
+            continue;
+        }
+        if token.starts_with('-') && !token.starts_with("--") && token[1..].contains('p') {
+            // Attached `-p/path` or combined `-dp /path`: fail closed.
+            return false;
+        }
+        if !token.starts_with('-') && token.contains('/') && !is_tmp_dir_path(token) {
+            return false;
+        }
+        idx += 1;
+    }
+    true
+}
+
+/// Whether a non-literal path expression (e.g. `"$body"`, `$d/foo.txt`,
+/// `${d}/out`) resolves under a variable proven to come from `safe_mktemp_variables`
+/// and carries no traversal or settings filename suffix.
+fn target_is_safe_mktemp_var(text: &str, safe_temp_vars: &[String]) -> bool {
+    if safe_temp_vars.is_empty() {
+        return false;
+    }
+    let unquoted = text
+        .trim()
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or_else(|| text.trim());
+    let Some(after_dollar) = unquoted.strip_prefix('$') else {
+        return false;
+    };
+    let (var_name, rest) = if let Some(braced) = after_dollar.strip_prefix('{') {
+        let Some((name, tail)) = braced.split_once('}') else {
+            return false;
+        };
+        (name, tail)
+    } else {
+        let end = after_dollar
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_dollar.len());
+        (&after_dollar[..end], &after_dollar[end..])
+    };
+    if !safe_temp_vars.iter().any(|name| name == var_name) {
+        return false;
+    }
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    !lower.contains("..")
+        && !lower.contains(".clud")
+        && !lower.contains("settings.json")
+        && !rest.contains('$')
+        && !rest.contains('`')
+}
+
+/// Return `true` only when the entire raw shell word is enclosed in one
+/// unbroken single- or double-quoted span (so bash performs neither glob nor
+/// brace expansion on any part of it). Partially quoted words like
+/// `'/home/u/'{.clud,x}'/settings.json'` return `false`.
+fn is_fully_quoted_raw(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    if bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+        return !bytes[1..bytes.len() - 1].contains(&b'\'');
+    }
+    if bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        let mut escaped = false;
+        for &b in &bytes[1..bytes.len() - 1] {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return false;
+            }
+        }
+        return !escaped;
+    }
+    false
+}
+
+fn protected_operand(
+    invocation: &Invocation,
+    home: Option<&Path>,
+    alts: &[String],
+    safe_temp_vars: &[String],
+) -> Destination {
     if read_only_invocation(invocation) {
         return Destination::Safe;
     }
@@ -607,20 +798,35 @@ fn protected_operand(invocation: &Invocation, home: Option<&Path>, alts: &[Strin
         };
     };
     let mut verdict = Destination::Safe;
-    for word in invocation.effective_argv().iter().skip(1) {
-        let Some(word) = word.as_literal() else {
-            // An unknown word on a writer could be the target: refuse, but do
-            // not claim the target was the settings file.
-            if mutator {
+    let argv = invocation.effective_argv();
+    let raw_offset = invocation.words.len().saturating_sub(argv.len());
+    for (idx, word) in argv.iter().enumerate().skip(1) {
+        let Some(literal) = word.as_literal() else {
+            // An unknown word on a writer could be the target: refuse, unless
+            // it is proven to expand from a safe `mktemp` / `safe-mktemp` variable.
+            if mutator && !target_is_safe_mktemp_var(word.text(), safe_temp_vars) {
                 verdict = merge_verdict(verdict, Destination::Unverifiable);
             }
             continue;
         };
+        let raw_quoted = invocation
+            .raw
+            .get(raw_offset + idx)
+            .is_some_and(|raw| is_fully_quoted_raw(raw));
         // A known protected operand on an unknown writer is refused too:
         // passing a target to a script does not establish its authority.
-        let word = word.strip_prefix("of=").unwrap_or(word);
+        let literal = literal.strip_prefix("of=").unwrap_or(literal);
         for cwd in std::iter::once(cwd).chain(alts.iter().map(String::as_str)) {
-            verdict = merge_verdict(verdict, operand_verdict(word, cwd, home));
+            let item_verdict = if raw_quoted {
+                if protected_file(literal, cwd, home) {
+                    Destination::Protected
+                } else {
+                    Destination::Safe
+                }
+            } else {
+                operand_verdict(literal, cwd, home)
+            };
+            verdict = merge_verdict(verdict, item_verdict);
         }
     }
     verdict
@@ -683,20 +889,23 @@ fn expand_braces(word: &str) -> Option<Vec<String>> {
 }
 
 /// Byte offsets of the first balanced `{...,...}` group: open, close, and its
-/// top-level commas. A group with no comma is literal text in bash.
+/// top-level commas. A group with no comma — or containing whitespace/newlines
+/// such as Python dicts, JSON objects, or Rust code blocks — is literal text in
+/// bash, never a shell brace expansion (#3275).
 fn first_brace_group(text: &str) -> Option<(usize, usize, Vec<usize>)> {
     let mut from = 0;
     while let Some(offset) = text[from..].find('{') {
         let open = from + offset;
-        let (mut depth, mut commas) = (0_usize, Vec::new());
+        let (mut depth, mut commas, mut has_ws) = (0_usize, Vec::new(), false);
         for (index, ch) in text[open..].char_indices() {
             match ch {
                 '{' => depth += 1,
                 ',' if depth == 1 => commas.push(open + index),
+                c if c.is_whitespace() => has_ws = true,
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        if !commas.is_empty() {
+                        if !commas.is_empty() && !has_ws {
                             return Some((open, open + index, commas));
                         }
                         break;
@@ -914,7 +1123,11 @@ fn destination_verdict(
     invocation: &Invocation,
     home: Option<&Path>,
     alts: &[String],
+    safe_temp_vars: &[String],
 ) -> Destination {
+    if target.as_literal().is_none() && target_is_safe_mktemp_var(target.text(), safe_temp_vars) {
+        return Destination::Safe;
+    }
     let (Some(target), Some(cwd), Some(home)) =
         (target.as_literal(), invocation.cwd.as_literal(), home)
     else {
@@ -1984,6 +2197,36 @@ mod tests {
             "less -N notes.txt".to_string(),
         ] {
             assert_eq!(reason(&command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn code_snippets_and_safe_mktemp_writes_do_not_false_positive_unverifiable() {
+        // #3275: quoted code snippets with braces (`lock.lock_bounded().expect`,
+        // Python dicts/sets) and safe `mktemp`/`safe-mktemp` variable writes
+        // (`$body`, `$d/foo`) must not trip `[unverifiable-target]`.
+        for command in [
+            "python -c 'data = {1, 2, 3}; items = {4, 5, 6}; other = {7, 8, 9}; print(\"lock.lock_bounded().expect\")'",
+            "python -c 'a={1,2}\nb={3,4}\nc={5,6}\nd={7,8}\ne={9,10}\nf={11,12}\ng={13,14}\nh={15,16}\ni={17,18}'",
+            "d=$(mktemp -d) && echo hi > \"$d/foo.txt\"",
+            "body=$(mktemp); cat <<'EOF' > \"$body\"\nhello world\nEOF",
+            "d=$(safe-mktemp /tmp/scratch-XXXXXX) && echo ok | tee \"$d/out.log\"",
+        ] {
+            assert_eq!(reason(command), None, "{command}");
+        }
+        // Traversal, TMPDIR override, combined flags, pipes, conditional
+        // reassignments, and partially-quoted brace/glob attacks remain refused.
+        for unsafe_cmd in [
+            "d=$(mktemp -d) && echo hi > \"$d/../../.clud/settings.json\"",
+            "d=$(mktemp -p ~/.clud) && echo hi > \"$d/settings.json\"",
+            "TMPDIR=~/.clud; d=$(mktemp -d) && echo hi > \"$d/settings.json\"",
+            "d=$(mktemp -dp /home/u/.clud) && echo hi > \"$d/settings.json\"",
+            "d=$(mktemp | sed s/tmp/home/) && echo hi > \"$d/foo\"",
+            "d=$(mktemp); false || d=/home/u/.clud/settings.json; echo hi > \"$d\"",
+            "tee '/home/u/'{.clud,x}'/settings.json'",
+            "tee '/home/u/.cl'*'/settings.json'",
+        ] {
+            assert!(reason(unsafe_cmd).is_some(), "{unsafe_cmd}");
         }
     }
 }

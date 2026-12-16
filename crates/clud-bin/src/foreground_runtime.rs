@@ -613,6 +613,7 @@ impl ForegroundRuntime {
             crate::loop_plan_mode::ALLOW_ENV,
             if plan.allow_plan_mode { "1" } else { "0" },
         );
+        apply_codex_runtime_env_policy(&mut env, plan);
         apply_route_context(&mut env, plan);
         Ok(Self {
             env,
@@ -1511,6 +1512,98 @@ fn harvested_roots(plan: &LaunchPlan, repo_root: &Path) -> Vec<PathBuf> {
 /// The flag takes one or more directories, so values are consumed until the
 /// next flag. Scanning stops at `--`, past which the tokens belong to whatever
 /// the user is invoking rather than to the harness.
+fn apply_codex_runtime_env_policy(env: &mut Vec<(String, String)>, plan: &LaunchPlan) {
+    let harness = plan.effective_harness();
+    let harness_name = match harness {
+        Backend::Claude => "claude",
+        Backend::Codex => "codex",
+        Backend::DeepSeek => "deepseek",
+        Backend::OpenCode => "opencode",
+        Backend::Antigravity => "antigravity",
+    };
+    set_env(env, crate::block_bad_cmd::HARNESS_ENV, harness_name);
+    if harness != Backend::Codex {
+        return;
+    }
+    // #3275: nested `clud --codex` launches from Claude Code must not inherit
+    // the parent's `CLAUDE_PROJECT_DIR`, which broke Codex detection and repo
+    // hook rooting.
+    env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLAUDE_PROJECT_DIR"));
+
+    // #3276: disarm clud's `BASH_ENV` `set -u` (`bash-nounset.sh`) for Codex
+    // shells unless explicitly opted in via `CLUD_CODEX_BASH_NOUNSET=1`,
+    // preserving user-owned `BASH_ENV` and `rm` shim PATH protection.
+    let keep_nounset = env
+        .iter()
+        .find(|(key, _)| key == "CLUD_CODEX_BASH_NOUNSET")
+        .map(|(_, value)| value.as_str() == "1")
+        .unwrap_or_else(|| std::env::var("CLUD_CODEX_BASH_NOUNSET").ok().as_deref() == Some("1"));
+    let has_clud_nounset = env
+        .iter()
+        .find(|(key, _)| key == crate::shell::nounset::BASH_ENV_KEY)
+        .is_some_and(|(_, value)| crate::shell::nounset::is_clud_nounset_script(value));
+    if !keep_nounset && has_clud_nounset {
+        let prev = env
+            .iter()
+            .find(|(key, _)| key == crate::shell::nounset::PREV_KEY)
+            .map(|(_, value)| value.clone());
+        env.retain(|(key, _)| {
+            key != crate::shell::nounset::BASH_ENV_KEY && key != crate::shell::nounset::PREV_KEY
+        });
+        let has_rm_shim = env
+            .iter()
+            .any(|(key, _)| key == crate::shim_session::RM_SHIM_DIR_KEY);
+        if has_rm_shim {
+            for (key, value) in crate::shell::nounset::rm_path_overrides(prev) {
+                set_env(env, &key, &value);
+            }
+        } else if let Some(prev_val) = prev.filter(|v| !v.is_empty()) {
+            set_env(env, crate::shell::nounset::BASH_ENV_KEY, &prev_val);
+        }
+    }
+
+    // #3276: include Codex `--add-dir` directories in `CLUD_RM_ROOTS` so
+    // `safe-rm` permits deletions inside user-granted directories.
+    append_add_dir_to_rm_roots(env, plan);
+}
+
+fn append_add_dir_to_rm_roots(env: &mut Vec<(String, String)>, plan: &LaunchPlan) {
+    let added: Vec<PathBuf> = add_dir_arguments(&plan.command)
+        .into_iter()
+        .map(|raw| {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                path
+            } else if let Some(cwd) = plan.cwd.as_deref() {
+                PathBuf::from(cwd).join(path)
+            } else {
+                path
+            }
+        })
+        .collect();
+    if added.is_empty() {
+        return;
+    }
+    let mut roots: Vec<PathBuf> = env
+        .iter()
+        .find(|(key, _)| key == crate::rm_tool::ROOTS_ENV)
+        .map(|(_, val)| std::env::split_paths(val).collect())
+        .unwrap_or_default();
+    if roots.is_empty() {
+        return;
+    }
+    for dir in added {
+        if !roots.iter().any(|existing| existing == &dir) {
+            roots.push(dir);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(&roots) {
+        if let Some(text) = joined.to_str() {
+            set_env(env, crate::rm_tool::ROOTS_ENV, text);
+        }
+    }
+}
+
 fn add_dir_arguments(command: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     let mut index = 1;
@@ -5248,6 +5341,97 @@ pub(crate) mod tests {
         assert_eq!(
             crate::clud_settings::load_codex_cli_login_import_at(home.path()).unwrap(),
             Some(CodexCliLoginImport::Never)
+        );
+    }
+
+    #[test]
+    fn codex_runtime_env_sets_harness_strips_claude_dir_disarms_nounset_and_adds_dirs() {
+        let extra = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let extra_str = extra.path().to_string_lossy().into_owned();
+        let mut launch = plan(ModelProvider::Codex, Backend::Codex);
+        launch.command.push("--add-dir".to_string());
+        launch.command.push(extra_str.clone());
+        let nounset_path = crate::shell::nounset::env_overrides()
+            .into_iter()
+            .find(|(k, _)| k == crate::shell::nounset::BASH_ENV_KEY)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| "/tmp/bash-nounset.sh".to_string());
+        let base = vec![
+            (
+                "CLAUDE_PROJECT_DIR".to_string(),
+                "/parent/claude".to_string(),
+            ),
+            (
+                crate::shell::nounset::BASH_ENV_KEY.to_string(),
+                nounset_path,
+            ),
+            (
+                crate::rm_tool::ROOTS_ENV.to_string(),
+                "/workspace/repo".to_string(),
+            ),
+        ];
+        let mut env = base;
+        apply_codex_runtime_env_policy(&mut env, &launch);
+
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get(crate::block_bad_cmd::HARNESS_ENV), Some("codex"));
+        assert_eq!(get("CLAUDE_PROJECT_DIR"), None);
+        assert!(
+            get(crate::shell::nounset::BASH_ENV_KEY)
+                .is_none_or(|v| !crate::shell::nounset::is_clud_nounset_script(v)),
+            "clud nounset script should be disarmed for Codex"
+        );
+        let roots: Vec<PathBuf> =
+            std::env::split_paths(get(crate::rm_tool::ROOTS_ENV).expect("CLUD_RM_ROOTS preserved"))
+                .collect();
+        assert!(roots.iter().any(|p| p == extra.path()), "{roots:?}");
+
+        // Claude launches keep BASH_ENV untouched and export CLUD_HARNESS=claude.
+        let claude_launch = plan(ModelProvider::Claude, Backend::Claude);
+        let mut claude_env = vec![(
+            crate::shell::nounset::BASH_ENV_KEY.to_string(),
+            "/tmp/bash-nounset.sh".to_string(),
+        )];
+        apply_codex_runtime_env_policy(&mut claude_env, &claude_launch);
+        assert_eq!(
+            claude_env
+                .iter()
+                .find(|(k, _)| k == crate::block_bad_cmd::HARNESS_ENV)
+                .map(|(_, v)| v.as_str()),
+            Some("claude")
+        );
+        assert_eq!(
+            claude_env
+                .iter()
+                .find(|(k, _)| k == crate::shell::nounset::BASH_ENV_KEY)
+                .map(|(_, v)| v.as_str()),
+            Some("/tmp/bash-nounset.sh")
+        );
+
+        // Opt-in CLUD_CODEX_BASH_NOUNSET=1 in client env preserves bash-nounset.sh.
+        let nounset_path = crate::shell::nounset::env_overrides()
+            .into_iter()
+            .find(|(k, _)| k == crate::shell::nounset::BASH_ENV_KEY)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| "/tmp/bash-nounset.sh".to_string());
+        let mut opt_in_env = vec![
+            ("CLUD_CODEX_BASH_NOUNSET".to_string(), "1".to_string()),
+            (
+                crate::shell::nounset::BASH_ENV_KEY.to_string(),
+                nounset_path.clone(),
+            ),
+        ];
+        apply_codex_runtime_env_policy(&mut opt_in_env, &launch);
+        assert_eq!(
+            opt_in_env
+                .iter()
+                .find(|(k, _)| k == crate::shell::nounset::BASH_ENV_KEY)
+                .map(|(_, v)| v.as_str()),
+            Some(nounset_path.as_str())
         );
     }
 }

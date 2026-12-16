@@ -3727,9 +3727,9 @@ fn dispatch_unified_attempt(
             codex_chat::serve_codex_translated(stream, turn, payload, chat)
         }
         ModelProvider::Codex if unified.codex_available => {
-            // Codex is a valid destination but never a probe source: its
-            // pipeline commits through a different path, so a descent that
-            // lands here stops here.
+            // #3278: propagate pre-commit Codex failure status and honor
+            // `probe` so unified failover can advance to the next rung on
+            // pre-commit 429/5xx/exhausted failures.
             serve_messages(
                 stream,
                 config,
@@ -3742,8 +3742,8 @@ fn dispatch_unified_attempt(
                 turn.log,
                 turn.cache_health,
                 turn.redaction,
-            );
-            ProxyOutcome::local(200)
+                probe,
+            )
         }
         // Only a registry provider whose key this launch lacks, or Codex
         // without credentials, reaches here. Defense in depth: such routes
@@ -5261,6 +5261,7 @@ fn serve_codex_discovery_messages(
         log,
         cache_health,
         None,
+        false,
     );
 }
 
@@ -5299,12 +5300,13 @@ fn serve_messages(
     log: Option<&SharedBridgeLog>,
     cache_health: &SharedCacheHealth,
     redaction: Option<&SharedSession>,
-) {
+    probe: bool,
+) -> ProxyOutcome {
     let redacted = match redact_request(body, redaction) {
         Ok(body) => body,
         Err(_) => {
             let _ = write_error(stream, 500);
-            return;
+            return ProxyOutcome::local(500);
         }
     };
     // A tool-less side call (session title, summary) arrives under the main
@@ -5325,8 +5327,14 @@ fn serve_messages(
         Ok(pipeline) => pipeline,
         Err(error) => {
             let failure = PipelineError::Upstream(error);
+            if probe {
+                if let Some(verdict) = codex_pre_commit_failover_verdict(&failure) {
+                    return ProxyOutcome::Declined(verdict);
+                }
+            }
+            let status = failure.http_status();
             let _ = write_pipeline_error(stream, &failure, log);
-            return;
+            return ProxyOutcome::local(status);
         }
     };
     let message_id = new_message_id();
@@ -5342,12 +5350,13 @@ fn serve_messages(
         pipeline: &pipeline,
         message_id: &message_id,
         redaction,
+        probe,
     };
 
     if streaming {
-        serve_messages_streaming(stream, &turn);
+        serve_messages_streaming(stream, &turn)
     } else {
-        serve_messages_complete(stream, &turn);
+        serve_messages_complete(stream, &turn)
     }
 }
 
@@ -5404,6 +5413,49 @@ struct MessagesTurn<'a> {
     pipeline: &'a Pipeline<ResolvedCredentials>,
     message_id: &'a str,
     redaction: Option<&'a SharedSession>,
+    probe: bool,
+}
+
+/// Classify a pre-commit Codex pipeline failure for unified failover probing (#3278).
+///
+/// Returns `Some(verdict)` only when nothing has been written to the client
+/// stream and the failure means this route cannot serve the turn (so a fallback
+/// rung should be tried instead).
+fn codex_pre_commit_failover_verdict(error: &PipelineError) -> Option<RouteVerdict> {
+    match error {
+        PipelineError::Upstream(UpstreamError::Status(failure)) => {
+            let verdict = RouteVerdict::from_failure(failure);
+            if verdict.fails_over() {
+                Some(verdict)
+            } else if failure.status() == 429 || failure.status() >= 500 {
+                // Codex retries already ran inside `UpstreamClient::stream`;
+                // an exhausted 429/5xx on a probed turn should move to the
+                // fallback rung instead of failing the turn outright (#3278).
+                Some(RouteVerdict::ProviderFault)
+            } else {
+                None
+            }
+        }
+        PipelineError::Upstream(UpstreamError::Transport(_) | UpstreamError::Timeout) => {
+            Some(RouteVerdict::ProviderFault)
+        }
+        PipelineError::Upstream(UpstreamError::Credentials(reason)) => {
+            if reason.to_ascii_lowercase().contains("temporar") {
+                Some(RouteVerdict::ProviderFault)
+            } else {
+                Some(RouteVerdict::Unauthenticated)
+            }
+        }
+        PipelineError::Provider(failure) => match failure.kind.as_str() {
+            "billing_error" => Some(RouteVerdict::Drained),
+            "rate_limit_error" | "overloaded_error" | "api_error" => {
+                Some(RouteVerdict::ProviderFault)
+            }
+            "authentication_error" => Some(RouteVerdict::Unauthenticated),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Enter the turn's unified route, marking a cache boundary on a switch, and
@@ -5418,6 +5470,9 @@ fn cache_fuse_tripped_on_entry(
         if history.enter_route(route) {
             lock_cache_health(turn.cache_health).mark_boundary(conversation_id);
         }
+    }
+    if std::env::var("CLUD_CACHE_HEALTH_FUSE").ok().as_deref() == Some("0") {
+        return false;
     }
     lock_cache_health(turn.cache_health).health(conversation_id) == CacheHealth::FuseTripped
 }
@@ -5468,7 +5523,7 @@ fn stream_with_redaction(
 }
 
 /// The streaming (`"stream": true`) half of `serve_messages`.
-fn serve_messages_streaming(stream: &mut TcpStream, turn: &MessagesTurn<'_>) {
+fn serve_messages_streaming(stream: &mut TcpStream, turn: &MessagesTurn<'_>) -> ProxyOutcome {
     let (config, log, conversation_key) = (turn.config, turn.log, turn.conversation_key);
     let mut writer = EventStreamWriter::new(stream, config);
     let streamed = turn
@@ -5502,6 +5557,7 @@ fn serve_messages_streaming(stream: &mut TcpStream, turn: &MessagesTurn<'_>) {
             if !summary.history_append_rejected {
                 let _ = writer.finish();
             }
+            ProxyOutcome::local(200)
         }
         Ok(Some(Err(error))) => {
             log_continuation_invariant(&error, conversation_key, log);
@@ -5515,17 +5571,43 @@ fn serve_messages_streaming(stream: &mut TcpStream, turn: &MessagesTurn<'_>) {
                 // changes the status we can send and nothing else.
                 warn_once_on_terminal_failure(&error);
                 let _ = writer.finish();
+                ProxyOutcome::local(200)
             } else {
+                if let PipelineError::Provider(failure) = &error {
+                    if failure.kind == "authentication_error" {
+                        mark_auth_recheck(&config.auth_recheck, turn.pipeline);
+                    }
+                    if let Some(diagnostic) = &failure.diagnostic {
+                        log_in_band_failure(
+                            log,
+                            &diagnostic.failure,
+                            request_phase(turn.body),
+                            diagnostic.request_shape.clone(),
+                        );
+                    }
+                }
+                if turn.probe {
+                    if let Some(verdict) = codex_pre_commit_failover_verdict(&error) {
+                        return ProxyOutcome::Declined(verdict);
+                    }
+                }
+                let status = error.http_status();
                 let _ = write_pipeline_error(stream, &error, log);
+                ProxyOutcome::local(status)
             }
         }
         Err(error) => {
             let failure = PipelineError::Translate(
                 crate::codex_translate::TranslateError::Invalid(error.to_string()),
             );
+            let status = failure.http_status();
             let _ = write_pipeline_error(stream, &failure, log);
+            ProxyOutcome::local(status)
         }
-        Ok(None) => write_cache_fuse_refusal(stream, log, conversation_key),
+        Ok(None) => {
+            write_cache_fuse_refusal(stream, log, conversation_key);
+            ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)
+        }
     }
 }
 
@@ -5573,7 +5655,7 @@ fn report_stream_summary(turn: &MessagesTurn<'_>, summary: &crate::codex_pipelin
 }
 
 /// The non-streaming half of `serve_messages`: one complete JSON response.
-fn serve_messages_complete(stream: &mut TcpStream, turn: &MessagesTurn<'_>) {
+fn serve_messages_complete(stream: &mut TcpStream, turn: &MessagesTurn<'_>) -> ProxyOutcome {
     let (config, log, conversation_key) = (turn.config, turn.log, turn.conversation_key);
     match turn
         .conversations
@@ -5619,7 +5701,7 @@ fn serve_messages_complete(stream: &mut TcpStream, turn: &MessagesTurn<'_>) {
                 });
             Ok(Some(completed))
         }) {
-        Ok(Some(Ok(()))) => {}
+        Ok(Some(Ok(()))) => ProxyOutcome::local(200),
         Ok(Some(Err(error))) => {
             log_continuation_invariant(&error, conversation_key, log);
             if let PipelineError::Provider(failure) = &error {
@@ -5635,15 +5717,27 @@ fn serve_messages_complete(stream: &mut TcpStream, turn: &MessagesTurn<'_>) {
                     );
                 }
             }
+            if turn.probe {
+                if let Some(verdict) = codex_pre_commit_failover_verdict(&error) {
+                    return ProxyOutcome::Declined(verdict);
+                }
+            }
+            let status = error.http_status();
             let _ = write_pipeline_error(stream, &error, log);
+            ProxyOutcome::local(status)
         }
         Err(error) => {
             let failure = PipelineError::Translate(
                 crate::codex_translate::TranslateError::Invalid(error.to_string()),
             );
+            let status = failure.http_status();
             let _ = write_pipeline_error(stream, &failure, log);
+            ProxyOutcome::local(status)
         }
-        Ok(None) => write_cache_fuse_refusal(stream, log, conversation_key),
+        Ok(None) => {
+            write_cache_fuse_refusal(stream, log, conversation_key);
+            ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)
+        }
     }
 }
 
@@ -14595,19 +14689,9 @@ Connection: close
                 r#"{"model":"claude-x","messages":[{"role":"user","content":"first"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"pending"}],"stream":true}"#,
             ),
         );
-        assert_eq!(status(&failed), 200, "{failed}");
-        let failed_body = decode_chunked_body(&failed);
-        assert_eq!(
-            failed_body.matches("event: message_start").count(),
-            1,
-            "{failed_body}"
-        );
-        assert_eq!(
-            failed_body.matches("context is too long").count(),
-            1,
-            "{failed_body}"
-        );
-        assert!(!failed_body.contains("recovered"), "{failed_body}");
+        assert_eq!(status(&failed), 400, "{failed}");
+        assert!(failed.contains("context is too long"), "{failed}");
+        assert!(!failed.contains("recovered"), "{failed}");
 
         let later = request(
             bridge.socket_addr(),
@@ -14742,7 +14826,7 @@ Connection: close
         );
         bridge.shutdown().unwrap();
 
-        assert_eq!(status(&second), 200, "{second}");
+        assert_eq!(status(&second), 400, "{second}");
         assert!(second.contains("context is too long"), "{second}");
         let text = std::fs::read_to_string(log_path).unwrap();
         assert!(
@@ -15424,4 +15508,68 @@ fn a_gemini_refusal_keeps_the_status_and_speaks_the_gemini_envelope() {
     .unwrap();
     assert_eq!(throttled["error"]["status"], "RESOURCE_EXHAUSTED");
     assert_eq!(throttled["error"]["code"], 429);
+}
+
+#[cfg(test)]
+#[test]
+fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
+    use crate::codex_pipeline::{PipelineError, ProviderFailure};
+    use crate::codex_upstream::{UpstreamError, UpstreamFailure};
+    use crate::route_health::RouteVerdict;
+
+    let rate_limited = PipelineError::Upstream(UpstreamError::Status(UpstreamFailure::from_parts(
+        429,
+        |_| None,
+        r#"{"error":{"message":"too many requests"}}"#,
+        crate::route_health::MAX_COOLDOWN,
+    )));
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&rate_limited),
+        Some(RouteVerdict::ProviderFault)
+    );
+
+    let gateway_outage =
+        PipelineError::Upstream(UpstreamError::Status(UpstreamFailure::from_parts(
+            502,
+            |_| None,
+            "bad gateway",
+            crate::route_health::MAX_COOLDOWN,
+        )));
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&gateway_outage),
+        Some(RouteVerdict::ProviderFault)
+    );
+
+    let timeout = PipelineError::Upstream(UpstreamError::Timeout);
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&timeout),
+        Some(RouteVerdict::ProviderFault)
+    );
+
+    let drained = PipelineError::Provider(ProviderFailure {
+        kind: "billing_error".into(),
+        message: "quota".into(),
+        diagnostic: None,
+    });
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&drained),
+        Some(RouteVerdict::Drained)
+    );
+
+    let unauth = PipelineError::Provider(ProviderFailure {
+        kind: "authentication_error".into(),
+        message: "expired".into(),
+        diagnostic: None,
+    });
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&unauth),
+        Some(RouteVerdict::Unauthenticated)
+    );
+
+    let malformed = PipelineError::Provider(ProviderFailure {
+        kind: "invalid_request_error".into(),
+        message: "bad".into(),
+        diagnostic: None,
+    });
+    assert_eq!(codex_pre_commit_failover_verdict(&malformed), None);
 }

@@ -166,7 +166,6 @@ const PROJECT_CONFIGS: [(&str, &str); 3] = [
     (".claude", "settings.local.json"),
     (".codex", "hooks.json"),
 ];
-const USER_CONFIGS: [(&str, &str); 2] = [(".claude", "settings.json"), (".codex", "hooks.json")];
 
 pub(crate) fn hook_config_paths(
     repo_root: &Path,
@@ -177,9 +176,14 @@ pub(crate) fn hook_config_paths(
         paths.push((repo_root.join(dir).join(file), ConfigScope::Project));
     }
     if let Some(home) = home {
-        for (dir, file) in USER_CONFIGS {
-            paths.push((home.join(dir).join(file), ConfigScope::User));
-        }
+        paths.push((
+            home.join(".claude").join("settings.json"),
+            ConfigScope::User,
+        ));
+        paths.push((
+            crate::home::codex_home_dir(home).join("hooks.json"),
+            ConfigScope::User,
+        ));
     }
     paths
 }

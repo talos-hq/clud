@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -294,6 +295,9 @@ _EVENT_PAGE_LIMIT = 128
 #: Bound on events accumulated by one result/collect call, so a long run cannot
 #: pull an unbounded transcript into a single tool result.
 _RESULT_EVENT_CAP = 2048
+#: Maximum total events scanned when filtering a multi-turn session by `turn_id`
+#: so turn 2+ results are not lost behind 2048+ turn 1 events (#3279).
+_MAX_SCAN_EVENTS = 16384
 #: Poll cadence for `session_wait`. One second matches the daemon's own tick and
 #: keeps a wait cheap (a local loopback GET) while still returning promptly.
 _WAIT_TICK_SECONDS = 1.0
@@ -302,16 +306,12 @@ _WAIT_TICK_SECONDS = 1.0
 #: MCP clients it serves sit at or below that, so a blocking wait has to leave
 #: headroom under it.
 _CLIENT_TOOL_DEADLINE_S = 600
-#: Default `session_wait` budget: the client deadline minus a 60 s margin, so one
-#: wait covers as much of a child's life as a single tool call safely can.
-#:
-#: Why not the old 300 s: measured over one day (2026-11-08), 68% of 195 waits hit
-#: their budget and returned `done: false`, and each timeout costs the caller a
-#: full request at its live context (~366 k tokens in the sessions measured) just
-#: to re-arm the wait. A 540 s budget collapsed 195 wait turns to 144 over the
-#: same 96 children. Callers on a tighter client deadline pass a smaller value
-#: explicitly; nothing here clamps an explicit budget.
-_DEFAULT_WAIT_SECONDS = 540
+#: Default `session_wait` / `session_wait_any` budget: 300 s leaves 120 s of
+#: headroom below Hermes's documented 420 s `timeouts.tools.sequential_call`
+#: ceiling (#3279) while staying long enough to cover most build/test turns
+#: without chatter. Callers on a higher client deadline may pass a larger
+#: `wait_seconds` explicitly; nothing here clamps an explicit budget.
+_DEFAULT_WAIT_SECONDS = 300
 #: Session states in which no turn can still be running.
 _TERMINAL_SESSION_STATES = frozenset({"idle", "failed", "terminated"})
 #: Turn states that mean "this turn is over, for good or ill".
@@ -636,9 +636,25 @@ def _elapsed_s(record: SessionRecord, turn_id: str = "") -> float:
     return max(0.0, (end_ms - record.created_at_ms) / 1000)
 
 
+#: Transport and wire-framing exceptions that daemon HTTP calls can raise on a
+#: transient restart, socket reset, or truncated response (#3279).
+_TRANSPORT_ERRORS = (
+    OSError,
+    urllib.error.URLError,
+    TimeoutError,
+    http.client.HTTPException,
+    json.JSONDecodeError,
+)
+
+
 async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionRecord:
     """GET and decode one session record."""
-    status, record = await _api(endpoint, HttpMethod.GET, f"/v1/sessions/{session_id}")
+    try:
+        status, record = await _api(endpoint, HttpMethod.GET, f"/v1/sessions/{session_id}")
+    except _TRANSPORT_ERRORS as exc:
+        raise SessionError(
+            f"session lookup transport error: {exc}", session_id=session_id
+        ) from exc
     try:
         if status != 200:
             raise ValueError("unexpected session status")
@@ -649,6 +665,25 @@ async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionR
         ) from exc
 
 
+async def _fetch_event_page(
+    endpoint: DaemonEndpoint, session_id: str, cursor: int
+) -> EventPage:
+    try:
+        status, page = await _api(
+            endpoint,
+            HttpMethod.GET,
+            f"/v1/sessions/{session_id}/events?after={cursor}&limit={_EVENT_PAGE_LIMIT}",
+        )
+    except _TRANSPORT_ERRORS as exc:
+        raise SessionError(f"event fetch transport error: {exc}", session_id=session_id) from exc
+    if status != 200:
+        raise SessionError(f"event fetch failed ({status}): {page}", session_id=session_id)
+    try:
+        return EventPage.from_wire(page)
+    except ValueError as exc:
+        raise SessionError(f"invalid event page: {exc}", session_id=session_id) from exc
+
+
 async def _collect_events(
     endpoint: DaemonEndpoint, session_id: str, after: int = 0, turn_id: str = ""
 ) -> CollectedEvents:
@@ -656,33 +691,44 @@ async def _collect_events(
 
     Pages with `after=<cursor>` so a caller can continue from `next_cursor`
     without re-reading (and without losing output to the daemon's bounded event
-    retention, which surfaces as `retention_gap`).
+    retention, which surfaces as `retention_gap`). Filters by `turn_id` before
+    enforcing `_RESULT_EVENT_CAP` so multi-turn sessions with >2048 earlier
+    events do not drop later turns' output (#3279).
     """
     cursor = max(0, int(after or 0))
-    events: list[SessionEvent] = []
+    selected_list: list[SessionEvent] = []
     retention_gap = False
-    while len(events) < _RESULT_EVENT_CAP:
-        status, page = await _api(
-            endpoint,
-            HttpMethod.GET,
-            f"/v1/sessions/{session_id}/events?after={cursor}&limit={_EVENT_PAGE_LIMIT}",
-        )
-        if status != 200:
-            raise SessionError(f"event fetch failed ({status}): {page}", session_id=session_id)
-        try:
-            parsed = EventPage.from_wire(page)
-        except ValueError as exc:
-            raise SessionError(f"invalid event page: {exc}", session_id=session_id) from exc
+    truncated = False
+    scanned = 0
+    while scanned < _MAX_SCAN_EVENTS:
+        parsed = await _fetch_event_page(endpoint, session_id, cursor)
         page_events = parsed.events
         if not page_events:
             break
         retention_gap = retention_gap or parsed.retention_gap
-        events.extend(page_events)
+        scanned += len(page_events)
+        matching = (
+            page_events if not turn_id else tuple(e for e in page_events if e.turn_id == turn_id)
+        )
+        remaining = _RESULT_EVENT_CAP - len(selected_list)
+        if len(matching) > remaining:
+            if remaining > 0:
+                taken = matching[:remaining]
+                selected_list.extend(taken)
+                last_seq = taken[-1].seq
+                cursor = (
+                    last_seq if last_seq is not None and last_seq > cursor else cursor + remaining
+                )
+            truncated = True
+            break
+        selected_list.extend(matching)
         cursor = parsed.next_cursor if parsed.next_cursor is not None else cursor + len(page_events)
         if len(page_events) < _EVENT_PAGE_LIMIT:
             break
-    selected = tuple(event for event in events if not turn_id or event.turn_id == turn_id)
-    return CollectedEvents(selected, _extract_text(selected), cursor, retention_gap)
+    else:
+        truncated = True
+    selected = tuple(selected_list)
+    return CollectedEvents(selected, _extract_text(selected), cursor, retention_gap, truncated)
 
 
 async def _start_turn(
@@ -715,7 +761,12 @@ async def _start_turn(
             model=model or None,
             board_parent=_board_identity() or None,
         )
-        status, created = await _api(endpoint, HttpMethod.POST, "/v1/sessions", request.to_wire())
+        try:
+            status, created = await _api(
+                endpoint, HttpMethod.POST, "/v1/sessions", request.to_wire()
+            )
+        except _TRANSPORT_ERRORS as exc:
+            raise SessionError(f"create session transport error: {exc}") from exc
         try:
             if status != 201:
                 raise ValueError("unexpected create status")
@@ -723,13 +774,16 @@ async def _start_turn(
         except ValueError as exc:
             raise SessionError(f"create session failed ({status}): {created}") from exc
 
-    status, turn = await _api(
-        endpoint,
-        HttpMethod.POST,
-        f"/v1/sessions/{session_id}/turns",
-        SubmitTurn(prompt).to_wire(),
-        {"Idempotency-Key": uuid.uuid4().hex},
-    )
+    try:
+        status, turn = await _api(
+            endpoint,
+            HttpMethod.POST,
+            f"/v1/sessions/{session_id}/turns",
+            SubmitTurn(prompt).to_wire(),
+            {"Idempotency-Key": uuid.uuid4().hex},
+        )
+    except _TRANSPORT_ERRORS as exc:
+        raise SessionError(f"submit turn transport error: {exc}", session_id=session_id) from exc
     try:
         if status not in (200, 202):
             raise ValueError("unexpected submit status")
@@ -872,6 +926,7 @@ async def _wait_any_payload(
                         "text",
                         "next_cursor",
                         "retention_gap",
+                        "truncated",
                         "last_error",
                     )
                 }
@@ -975,6 +1030,7 @@ async def _result_payload(
         "text": collected.text,
         "next_cursor": collected.next_cursor,
         "retention_gap": collected.retention_gap,
+        "truncated": collected.truncated,
         "last_error": snapshot["last_error"],
         "directives": snapshot["directives"],
     }
@@ -1221,13 +1277,9 @@ async def session_wait(
     text, `next_wait_seconds`, and a note telling you to RE-ARM this wait —
     never an error, and the run keeps going on the daemon.
 
-    The default budget is 540 s, i.e. the 600 s client tool-call deadline this
-    bridge designs against minus a 60 s margin: one wait should cover as much of
-    the child's life as a single call safely can. Do not shave it down "to be
-    safe" — a shorter budget only adds round-trips, and each one re-sends the
-    whole conversation. If your client abandons tool calls earlier than 600 s
-    (Hermes: `timeouts.tools.sequential_call`), pass a value under that deadline
-    instead of relying on the default.
+    The default budget is 300 s, leaving 120 s of headroom below Hermes's
+    420 s `timeouts.tools.sequential_call` ceiling (#3279). Callers on a higher
+    client deadline may pass a larger `wait_seconds` explicitly.
 
     Do NOT poll `session_status`/`session_result` in a loop between waits: those
     return instantly and usually just say "still running", which costs a full
@@ -1235,8 +1287,8 @@ async def session_wait(
 
     Args:
         session_id: The id returned by `session_start`.
-        wait_seconds: Maximum seconds to block (default 540, under the 600 s
-            client tool-call deadline).
+        wait_seconds: Maximum seconds to block (default 300, under Hermes's
+            420 s sequential tool-call ceiling).
         turn_id: Turn to wait for; empty means the session's latest turn.
         after: Event cursor to start collecting text from.
         include_events: Include the normalised event records in the result.
@@ -1289,9 +1341,9 @@ async def session_wait_any(
 
     Args:
         session_ids: Session ids returned by `session_start` (1 to 16).
-        wait_seconds: Maximum seconds to block (default 540, the same budget as
-            `session_wait`, under the 600 s client tool-call deadline). Pass a
-            smaller value only when your client abandons tool calls earlier.
+        wait_seconds: Maximum seconds to block (default 300, the same budget as
+            `session_wait`, under Hermes's 420 s sequential tool-call ceiling).
+            Pass a larger value explicitly if your client permits longer calls.
         include_events: Include the normalised event records for the session
             that woke you.
 
@@ -1350,7 +1402,10 @@ async def session_kill(session_id: str, ctx: Context) -> str:
         endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    status, payload = await _api(endpoint, HttpMethod.DELETE, f"/v1/sessions/{session_id}")
+    try:
+        status, payload = await _api(endpoint, HttpMethod.DELETE, f"/v1/sessions/{session_id}")
+    except _TRANSPORT_ERRORS as exc:
+        return _dump({"error": f"kill transport error: {exc}", "session_id": session_id})
     if status != 200:
         return _dump({"error": f"kill failed ({status}): {payload}", "session_id": session_id})
     return _dump({"session_id": session_id, "status": "terminated"})
@@ -1438,7 +1493,16 @@ async def session_inject(
         ticket=ticket or None,
     )
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/inject"
-    status, payload = await _api(endpoint, HttpMethod.POST, path, request.to_wire())
+    try:
+        status, payload = await _api(endpoint, HttpMethod.POST, path, request.to_wire())
+    except _TRANSPORT_ERRORS as exc:
+        return _dump(
+            {
+                "accepted": False,
+                "session_id": session_id,
+                "error": f"inject transport error: {exc}",
+            }
+        )
     if status == 202:
         try:
             return _dump(InjectionReply.from_wire(payload).to_wire())
@@ -1489,7 +1553,7 @@ _board_first_read_done = False
 #: abandoned client-side — the agent pays the turn and gets nothing, the exact
 #: waste this removes. So the wait is capped below the common deadline and the
 #: payload says it was capped rather than silently shortening.
-BOARD_MAX_WAIT_SECONDS = _DEFAULT_WAIT_SECONDS
+BOARD_MAX_WAIT_SECONDS = 540
 
 #: Wait suggested to a caller that polled with no budget and found nothing.
 #: Short enough that a truly empty board still returns promptly, long enough
@@ -2221,13 +2285,17 @@ async def run_json(
             "session_result instead of relaunching."
         )
 
-    collected = await _collect_events(endpoint, session_id, turn_id=turn_id)
+    try:
+        collected = await _collect_events(endpoint, session_id, turn_id=turn_id)
+    except (SessionError, v.ToolError) as exc:
+        return _dump(exc.payload())
     result = {
         "session_id": session_id,
         "turn_id": turn_id,
         "state": record.state,
         "text": collected.text,
         "events": collected.to_wire_events(),
+        "truncated": collected.truncated,
     }
     turn = record.turn(turn_id)
     _attach_antigravity_result(

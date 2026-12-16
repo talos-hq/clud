@@ -998,3 +998,21 @@ fn record_redaction_keeps_deletion_targets_and_refusals_exact() {
         .any(|entry| entry["path"] == outside.to_string_lossy().as_ref()
             && entry["action"] == "refused"));
 }
+
+#[test]
+fn parse_args_accepts_harmless_rm_compat_flags_and_rejects_no_preserve_root() {
+    let opts = parse_args(&args(&[
+        "--dir",
+        "--one-file-system",
+        "--preserve-root",
+        "-i",
+        "-I",
+        "--interactive=never",
+        "target.txt",
+    ]))
+    .expect("harmless rm flags should parse")
+    .expect("not --help");
+    assert!(opts.dir);
+    assert_eq!(opts.paths, vec!["target.txt"]);
+    assert!(parse_args(&args(&["--no-preserve-root", "target.txt"])).is_err());
+}

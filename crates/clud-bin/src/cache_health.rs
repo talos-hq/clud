@@ -4,6 +4,7 @@
 //! response text, credentials, or a raw harness session identifier.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 /// Provider-reported token counts for one completed request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,10 @@ const MAX_CONVERSATIONS: usize = 256;
 const LARGE_INPUT_TOKENS: u64 = 50_000;
 const MAX_LOW_CACHE_PERCENT: u64 = 10;
 const CONSECUTIVE_LOW_CACHE_TURNS: u8 = 3;
+/// Provider prompt-cache entries expire after ~5 minutes of inactivity. A turn
+/// arriving past this idle window starts a fresh cold window instead of
+/// tripping the safety fuse (#3277).
+pub const IDLE_RESET_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -56,6 +61,7 @@ struct Window {
     low_cache_turns: u8,
     health: CacheHealth,
     totals: UsageTotals,
+    last_recorded: Option<Instant>,
 }
 
 impl Default for Window {
@@ -65,6 +71,7 @@ impl Default for Window {
             low_cache_turns: 0,
             health: CacheHealth::Cold,
             totals: UsageTotals::default(),
+            last_recorded: None,
         }
     }
 }
@@ -98,11 +105,30 @@ impl CacheHealthTracker {
     /// ignored so malformed telemetry cannot trip, reset, or poison a later
     /// valid health window.
     pub fn record(&mut self, conversation: &str, usage: TokenUsage) -> CacheHealth {
+        self.record_at(conversation, usage, Instant::now())
+    }
+
+    /// Testable time-injected core of [`Self::record`].
+    pub fn record_at(
+        &mut self,
+        conversation: &str,
+        usage: TokenUsage,
+        now: Instant,
+    ) -> CacheHealth {
         if !usage.is_valid() {
             return self.health(conversation);
         }
         self.touch(conversation);
         let window = self.windows.entry(conversation.to_string()).or_default();
+        if window
+            .last_recorded
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_WINDOW)
+        {
+            window.cold_turn_pending = true;
+            window.low_cache_turns = 0;
+            window.health = CacheHealth::Cold;
+        }
+        window.last_recorded = Some(now);
         window.totals.request_count = window.totals.request_count.saturating_add(1);
         window.totals.input_tokens = window
             .totals
@@ -304,5 +330,30 @@ mod tests {
         );
         tracker.mark_boundary("session-safe-main");
         assert_eq!(tracker.totals("session-safe-main"), UsageTotals::default());
+    }
+
+    #[test]
+    fn idle_gap_past_cache_ttl_resets_cold_window_instead_of_tripping_fuse() {
+        let mut tracker = CacheHealthTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(tracker.record_at("sess-idle", LARGE, t0), CacheHealth::Cold);
+        assert_eq!(
+            tracker.record_at("sess-idle", LARGE, t0 + Duration::from_secs(10)),
+            CacheHealth::Degraded
+        );
+        assert_eq!(
+            tracker.record_at("sess-idle", LARGE, t0 + Duration::from_secs(20)),
+            CacheHealth::Degraded
+        );
+        // After a >5 minute idle gap, the next large uncached turn is cold
+        // again rather than tripping FuseTripped (#3277).
+        assert_eq!(
+            tracker.record_at(
+                "sess-idle",
+                LARGE,
+                t0 + Duration::from_secs(20) + IDLE_RESET_WINDOW
+            ),
+            CacheHealth::Cold
+        );
     }
 }

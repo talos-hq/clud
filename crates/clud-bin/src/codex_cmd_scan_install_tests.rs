@@ -212,3 +212,149 @@ fn trust_hash_matches_the_session_flag_hash_clud_already_ships() {
     );
     assert_ne!(hash, codex_hook_trust_hash("*", SCAN_COMMAND, 600));
 }
+
+#[test]
+fn sync_hooks_trust_updates_matching_hash_when_timeout_normalizes() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let (clud_dir, codex_dir) = layout(tmp.path());
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let hooks_path = codex_dir.join("hooks.json");
+    let before = json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "clud-cmd-scan", "timeout": 5}]
+            }]
+        }
+    });
+    std::fs::write(&hooks_path, before.to_string()).unwrap();
+    let old_hash = codex_hook_trust_hash("*", SCAN_COMMAND, 5);
+    let key = state_key(&codex_dir, 0);
+    let config = format!(
+        "[hooks.state.\"{}\"]\ntrusted_hash = \"{old_hash}\"\n",
+        key.replace('\\', "\\\\")
+    );
+    std::fs::write(codex_dir.join("config.toml"), &config).unwrap();
+
+    let mut out = Vec::new();
+    let outcome =
+        crate::codex_hook_normalize::run_at(&clud_dir, &hooks_path, &mut out, true).unwrap();
+    assert_eq!(outcome.changed, 1);
+    assert_eq!(
+        trusted_hash(&codex_dir, &key),
+        Some(codex_hook_trust_hash("*", SCAN_COMMAND, 30))
+    );
+}
+
+#[test]
+fn ensure_trust_repairs_stale_sha256_hash_for_cmd_scan() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let (clud_dir, codex_dir) = layout(tmp.path());
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let (first, _) = run(&clud_dir, &codex_dir);
+    assert!(first.hooks_written && first.trust_written);
+    let key = state_key(&codex_dir, 0);
+    let expected = codex_hook_trust_hash("*", SCAN_COMMAND, DEFAULT_TIMEOUT);
+    assert_eq!(
+        trusted_hash(&codex_dir, &key).as_deref(),
+        Some(expected.as_str())
+    );
+
+    // Corrupt with a stale sha256 hash; run_at must repair it.
+    let stale = format!(
+        "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n",
+        key.replace('\\', "\\\\")
+    );
+    std::fs::write(codex_dir.join("config.toml"), &stale).unwrap();
+    let (repaired, _) = run(&clud_dir, &codex_dir);
+    assert!(!repaired.hooks_written && repaired.trust_written);
+    assert_eq!(
+        trusted_hash(&codex_dir, &key).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[test]
+fn active_trusted_global_cmd_scan_checks_hooks_trust_and_opt_out() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let (clud_dir, codex_dir) = layout(tmp.path());
+    assert!(!has_active_trusted_global_cmd_scan_at(
+        &clud_dir, &codex_dir
+    ));
+
+    let (installed, _) = run(&clud_dir, &codex_dir);
+    assert!(installed.hooks_written && installed.trust_written);
+    assert!(has_active_trusted_global_cmd_scan_at(&clud_dir, &codex_dir));
+
+    // Stale trust hash -> false (so builder falls back to `-c`).
+    let key = state_key(&codex_dir, 0);
+    let stale = format!(
+        "[hooks.state.\"{}\"]\ntrusted_hash = \"sha256:deadbeef\"\n",
+        key.replace('\\', "\\\\")
+    );
+    std::fs::write(codex_dir.join("config.toml"), &stale).unwrap();
+    assert!(!has_active_trusted_global_cmd_scan_at(
+        &clud_dir, &codex_dir
+    ));
+
+    // Re-repair -> true again.
+    let _ = run(&clud_dir, &codex_dir);
+    assert!(has_active_trusted_global_cmd_scan_at(&clud_dir, &codex_dir));
+
+    // Opt-out in settings.json -> false.
+    let settings = json!({"hooks": {OPT_OUT_KEY: false}});
+    std::fs::write(clud_dir.join(SETTINGS_FILE_NAME), settings.to_string()).unwrap();
+    assert!(!has_active_trusted_global_cmd_scan_at(
+        &clud_dir, &codex_dir
+    ));
+}
+
+#[test]
+fn sync_hooks_trust_updates_post_tool_use_and_stop_events() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let (_clud_dir, codex_dir) = layout(tmp.path());
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let hooks_path = codex_dir.join("hooks.json");
+    let before = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "my-post-hook", "timeout": 5}]
+            }],
+            "Stop": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "my-stop-hook", "timeout": 5}]
+            }]
+        }
+    });
+    let after = json!({
+        "hooks": {
+            "PostToolUse": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "my-post-hook", "timeout": 30}]
+            }],
+            "Stop": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "my-stop-hook", "timeout": 30}]
+            }]
+        }
+    });
+    let post_old =
+        codex_hook_group_trust_hash("post_tool_use", &before["hooks"]["PostToolUse"][0]).unwrap();
+    let stop_old = codex_hook_group_trust_hash("stop", &before["hooks"]["Stop"][0]).unwrap();
+    let post_key = format!("{}:post_tool_use:0:0", hooks_path.to_string_lossy());
+    let stop_key = format!("{}:stop:0:0", hooks_path.to_string_lossy());
+    let config = format!(
+        "[hooks.state.\"{}\"]\ntrusted_hash = \"{post_old}\"\n[hooks.state.\"{}\"]\ntrusted_hash = \"{stop_old}\"\n",
+        post_key.replace('\\', "\\\\"),
+        stop_key.replace('\\', "\\\\"),
+    );
+    std::fs::write(codex_dir.join("config.toml"), &config).unwrap();
+
+    assert!(sync_hooks_trust_in_config(&codex_dir, &hooks_path, &before, &after).unwrap());
+    let post_new =
+        codex_hook_group_trust_hash("post_tool_use", &after["hooks"]["PostToolUse"][0]).unwrap();
+    let stop_new = codex_hook_group_trust_hash("stop", &after["hooks"]["Stop"][0]).unwrap();
+    assert_eq!(trusted_hash(&codex_dir, &post_key), Some(post_new));
+    assert_eq!(trusted_hash(&codex_dir, &stop_key), Some(stop_new));
+}

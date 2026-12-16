@@ -311,7 +311,7 @@ pub(super) fn opts_out(command: &str) -> bool {
 }
 
 fn shell_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "Bash" | "bash" | "Shell" | "shell")
+    super::block_bad_cmd_gate::gates_tool(tool_name)
 }
 
 fn session_file(state_dir: &Path, session_id: &str) -> PathBuf {
@@ -409,10 +409,7 @@ pub(super) fn outcome(
     let Some(session_id) = session_id.filter(|id| !id.is_empty()) else {
         return Outcome::Allow;
     };
-    let Some(command) = tool_input
-        .and_then(|input| input.get("command"))
-        .and_then(Value::as_str)
-    else {
+    let Some(command) = super::shell_command_from_input(tool_input) else {
         return Outcome::Allow;
     };
     if opts_out(command) {

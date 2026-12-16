@@ -735,6 +735,11 @@ pub(super) const CLAUDE_WORKER_AGENT: &str = concat!(
 /// (`docs/architecture/secret-catalog.md#sudo`).
 pub(super) const TOOL_CALL_RULES: &str = "Tool-call rules clud enforces (a refused call is a wasted round trip): never wait with a while/until/sleep loop, `watch` or `tail -f`, in Bash or Monitor; use run_in_background and its completion notification, or a tool with its own deadline (pr_merge_watch, clud ci). Prefer `(cd DIR && CMD)` or absolute paths over a bare `cd`. Run one GitHub mutation (push, PR create, merge, issue or API write) per call. Passwords: when a command needs sudo, run `clud sudo -- <cmd>` (masked desktop prompt, same call; plain `sudo` is refused); for any other password or token use `clud secret`. Never ask for a password in chat or tell the user to run the command themselves.";
 
+/// Codex-native counterpart of [`TOOL_CALL_RULES`] (#3276): names Codex's
+/// `exec_command` + `write_stdin` instead of Claude-only `Monitor` /
+/// `run_in_background`.
+pub(super) const CODEX_TOOL_CALL_RULES: &str = "Tool-call rules clud enforces (a refused call is a wasted round trip): never wait with a while/until/sleep loop, `watch` or `tail -f`; use a persistent `exec_command` session polled via `write_stdin` with empty input, or a tool with its own deadline (pr_merge_watch, clud ci). Prefer `(cd DIR && CMD)` or absolute paths over a bare `cd`. Run one GitHub mutation (push, PR create, merge, issue or API write) per call. Passwords: when a command needs sudo, run `clud sudo -- <cmd>` (masked desktop prompt, same call; plain `sudo` is refused); for any other password or token use `clud secret`. Never ask for a password in chat or tell the user to run the command themselves.";
+
 /// Bounded diagnostics for the two reads agents repeat most: whole GitHub
 /// threads and whole noisy test logs. Both bundled tools keep the complete
 /// data in a private artifact and print a byte-capped view, so the same
@@ -1241,11 +1246,17 @@ fn build_launch_plan_for_target_at(
 
     if matches!(backend, Backend::Codex) {
         // Codex resolves session-flag hook trust from the subcommand's config
-        // layer. Keep these overrides alongside the exec/resume flags.
-        let scan = "clud-cmd-scan";
-        let matcher = CODEX_HOOK_MATCHER;
-        cmd.extend(["-c".into(), format!("hooks.PreToolUse=[{{matcher=\"{matcher}\",hooks=[{{type=\"command\",command=\"{scan}\"}}]}}]")]);
-        cmd.extend(["-c".into(), format!("hooks.state={{\"/<session-flags>/config.toml:pre_tool_use:0:0\"={{trusted_hash=\"{}\"}}}}", codex_hook_hash(scan))]);
+        // layer. Skip injecting the duplicate `-c hooks.PreToolUse` /
+        // `-c hooks.state` overrides when global `CODEX_HOME/hooks.json` +
+        // `config.toml` already has an active trusted catch-all `clud-cmd-scan`
+        // entry (#3274); keep the `-c` fallback whenever opted out, missing, or
+        // untrusted.
+        if !crate::codex_cmd_scan_install::has_active_trusted_global_cmd_scan() {
+            let scan = "clud-cmd-scan";
+            let matcher = CODEX_HOOK_MATCHER;
+            cmd.extend(["-c".into(), format!("hooks.PreToolUse=[{{matcher=\"{matcher}\",hooks=[{{type=\"command\",command=\"{scan}\"}}]}}]")]);
+            cmd.extend(["-c".into(), format!("hooks.state={{\"/<session-flags>/config.toml:pre_tool_use:0:0\"={{trusted_hash=\"{}\"}}}}", codex_hook_hash(scan))]);
+        }
         let (mut instructions, has_user_instructions) =
             configured_codex_instructions(args, cwd, codex_passthrough_instructions);
         cmd.extend(computer_use_codex_overrides(
@@ -1277,7 +1288,7 @@ fn build_launch_plan_for_target_at(
             instructions.push_str(&crate::deletion_rules::generated().instructions);
         }
         append_instructions(&mut instructions, land);
-        append_instructions(&mut instructions, TOOL_CALL_RULES);
+        append_instructions(&mut instructions, CODEX_TOOL_CALL_RULES);
         if agent_mode {
             append_instructions(&mut instructions, BOUNDED_DIAGNOSTIC_ROUTING);
             append_instructions(&mut instructions, BOUNDED_READ_ROUTING);
@@ -1819,9 +1830,13 @@ fn existing_codex_instructions(args: &Args, cwd: &Path) -> Option<String> {
     }) {
         return Some(value);
     }
-    let config_dir = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| crate::home::user_home().map(|home| home.join(".codex")))?;
+    let config_dir = crate::home::user_home()
+        .map(|home| crate::home::codex_home_dir(&home))
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })?;
     let user_config = std::fs::read_to_string(config_dir.join("config.toml"))
         .ok()
         .and_then(|text| crate::toml_value::parse(&text).ok());
