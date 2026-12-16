@@ -265,6 +265,11 @@ pub fn seed_global_settings_defaults(document: &mut Value) {
         // #2397 (DD-194): size cap, oldest idle sessions evicted first; 0 disables.
         tmp.entry("max_bytes".to_string())
             .or_insert(json!(crate::gc::session_tmp_cap::DEFAULT_TMP_MAX_BYTES));
+        // #3200: per-unit ceiling for live session scratch; 0 disables.
+        tmp.entry("live_unit_max_bytes".to_string())
+            .or_insert(json!(
+                crate::gc::session_tmp_ceiling::DEFAULT_LIVE_UNIT_MAX_BYTES
+            ));
     }
 
     if let Some(cache) = seed_object_entry(document, "cache") {
@@ -1060,6 +1065,30 @@ pub fn tmp_max_bytes_from(document: &Value) -> u64 {
         .and_then(|item| item.get("max_bytes"))
         .and_then(Value::as_u64)
         .unwrap_or(crate::gc::session_tmp_cap::DEFAULT_TMP_MAX_BYTES)
+}
+
+/// `tmp.live_unit_max_bytes` (#3200): while `~/.clud/tmp` is over
+/// `tmp.max_bytes`, a live unit above this gives up cold build state beneath
+/// it. `0` disables; absent or not a non-negative integer means the default.
+pub fn load_tmp_live_unit_max_bytes() -> Result<u64, SettingsError> {
+    let home = crate::home::user_home().ok_or(SettingsError::NoHomeDir)?;
+    load_tmp_live_unit_max_bytes_at(&home)
+}
+
+pub fn load_tmp_live_unit_max_bytes_at(home: &Path) -> Result<u64, SettingsError> {
+    let lock_path = home.join(CLUD_DIR_NAME).join(LOCK_FILE_NAME);
+    let _lock = acquire_lock(&lock_path)?;
+    let document = read_settings_or_legacy(home)?;
+    Ok(tmp_live_unit_max_bytes_from(&document))
+}
+
+/// Pure reader for `tmp.live_unit_max_bytes`.
+pub fn tmp_live_unit_max_bytes_from(document: &Value) -> u64 {
+    document
+        .get("tmp")
+        .and_then(|item| item.get("live_unit_max_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::gc::session_tmp_ceiling::DEFAULT_LIVE_UNIT_MAX_BYTES)
 }
 
 /// `trash.max_bytes` (#1672): when `~/.clud/trash` holds more than this, the

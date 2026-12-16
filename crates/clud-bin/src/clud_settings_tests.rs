@@ -143,6 +143,38 @@ fn tmp_max_bytes_defaults_and_parses() {
     assert_eq!(seeded["tmp"]["max_bytes"], json!(DEFAULT_TMP_MAX_BYTES));
 }
 
+/// #3200: `tmp.live_unit_max_bytes` defaults to 50 GiB, `0` disables, malformed falls back.
+#[test]
+fn tmp_live_unit_max_bytes_defaults_and_parses() {
+    use crate::gc::session_tmp_ceiling::DEFAULT_LIVE_UNIT_MAX_BYTES;
+    assert_eq!(DEFAULT_LIVE_UNIT_MAX_BYTES, 50 * 1024 * 1024 * 1024);
+    let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    assert_eq!(
+        load_tmp_live_unit_max_bytes_at(home.path()).unwrap(),
+        DEFAULT_LIVE_UNIT_MAX_BYTES
+    );
+    for (doc, want) in [
+        (json!({}), DEFAULT_LIVE_UNIT_MAX_BYTES),
+        (json!({"tmp": {"live_unit_max_bytes": 0}}), 0),
+        (json!({"tmp": {"live_unit_max_bytes": 99}}), 99),
+        (
+            json!({"tmp": {"live_unit_max_bytes": -1}}),
+            DEFAULT_LIVE_UNIT_MAX_BYTES,
+        ),
+        (
+            json!({"tmp": {"max_bytes": 5}}),
+            DEFAULT_LIVE_UNIT_MAX_BYTES,
+        ),
+    ] {
+        assert_eq!(tmp_live_unit_max_bytes_from(&doc), want, "{doc}");
+    }
+    let seeded = seeded_global_settings_document();
+    assert_eq!(
+        seeded["tmp"]["live_unit_max_bytes"],
+        json!(DEFAULT_LIVE_UNIT_MAX_BYTES)
+    );
+}
+
 /// #1672: the trash size cap defaults to the 10 GiB tmp.max_bytes cap, `0` disables it, and a
 /// malformed value falls back to the default.
 #[test]
