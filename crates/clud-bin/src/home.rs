@@ -15,8 +15,22 @@
 //! ignored. `dirs::home_dir` and `std::env::home_dir` are banned outside this
 //! module by the `ban_dirs_home_dir` Dylint lint and `ci/banned_home_dir.py`.
 
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+/// The user's Codex config directory: `CODEX_HOME` when set and non-empty,
+/// otherwise `<home>/.codex`.
+pub fn codex_home_dir(home: &Path) -> PathBuf {
+    codex_home_dir_with(home, std::env::var_os("CODEX_HOME").as_deref())
+}
+
+/// Pure precedence rule behind [`codex_home_dir`], seamed for tests.
+pub fn codex_home_dir_with(home: &Path, codex_home_env: Option<&OsStr>) -> PathBuf {
+    codex_home_env
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+}
 
 /// The user's home directory, or `None` when nothing names one.
 pub fn user_home() -> Option<PathBuf> {
@@ -84,5 +98,19 @@ mod tests {
     #[test]
     fn nothing_set_and_no_os_answer_is_none() {
         assert_eq!(resolve(false, None, None, || None), None);
+    }
+
+    #[test]
+    fn codex_home_dir_honors_codex_home_env_when_non_empty() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            codex_home_dir_with(home, Some(OsStr::new("/custom/codex"))),
+            PathBuf::from("/custom/codex")
+        );
+        assert_eq!(
+            codex_home_dir_with(home, Some(OsStr::new(""))),
+            home.join(".codex")
+        );
+        assert_eq!(codex_home_dir_with(home, None), home.join(".codex"));
     }
 }

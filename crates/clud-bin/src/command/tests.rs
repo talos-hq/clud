@@ -150,27 +150,49 @@ fn command_without_deletion_policy(p: &LaunchPlan) -> Vec<String> {
         // `every_claude_launch_bounds_the_general_purpose_subagent`.
         command.retain(|arg| !arg.starts_with("--agents="));
     } else if command[0] == "codex" {
-        for prefix in [
-            "hooks.PreToolUse=",
-            "hooks.state=",
-            "developer_instructions=",
-        ] {
+        let mut hook_override_count = 0usize;
+        for prefix in ["hooks.PreToolUse=", "hooks.state="] {
             let indexes: Vec<_> = command
                 .iter()
                 .enumerate()
                 .filter_map(|(i, arg)| arg.starts_with(prefix).then_some(i))
                 .collect();
-            assert_eq!(indexes.len(), 1, "missing or duplicate {prefix}");
-            let index = indexes[0];
-            assert_eq!(command[index - 1], "-c");
-            if let Some(exec_index) = command
-                .iter()
-                .position(|arg| arg == "exec" || arg == "resume")
-            {
-                assert!(index > exec_index, "hook config must follow subcommand");
+            assert!(indexes.len() <= 1, "duplicate {prefix}: {indexes:?}");
+            if let Some(&index) = indexes.first() {
+                hook_override_count += 1;
+                assert_eq!(command[index - 1], "-c");
+                if let Some(exec_index) = command
+                    .iter()
+                    .position(|arg| arg == "exec" || arg == "resume")
+                {
+                    assert!(index > exec_index, "hook config must follow subcommand");
+                }
+                command.drain(index - 1..index + 1);
             }
-            command.drain(index - 1..index + 1);
         }
+        assert!(
+            hook_override_count == 0 || hook_override_count == 2,
+            "hooks.PreToolUse and hooks.state must be injected or skipped together"
+        );
+        let indexes: Vec<_> = command
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| arg.starts_with("developer_instructions=").then_some(i))
+            .collect();
+        assert_eq!(
+            indexes.len(),
+            1,
+            "missing or duplicate developer_instructions="
+        );
+        let index = indexes[0];
+        assert_eq!(command[index - 1], "-c");
+        if let Some(exec_index) = command
+            .iter()
+            .position(|arg| arg == "exec" || arg == "resume")
+        {
+            assert!(index > exec_index, "hook config must follow subcommand");
+        }
+        command.drain(index - 1..index + 1);
     }
     command
 }
@@ -1376,20 +1398,25 @@ fn landing_instructions_cover_both_backends_and_no_land() {
 
 #[test]
 fn tool_call_rules_reach_both_backends_even_without_landing() {
-    for backend in ["--claude", "--codex"] {
+    for (backend, expected) in [
+        ("--claude", super::builder::TOOL_CALL_RULES),
+        ("--codex", super::builder::CODEX_TOOL_CALL_RULES),
+    ] {
         for extra in [None, Some("--no-land")] {
             let mut argv = vec!["clud", backend];
             argv.extend(extra);
             argv.extend(["-p", "hello"]);
             let p = plan(&argv);
             assert!(
-                p.command
-                    .iter()
-                    .any(|arg| arg.contains(super::builder::TOOL_CALL_RULES)),
+                p.command.iter().any(|arg| arg.contains(expected)),
                 "{backend} {extra:?} is missing the tool-call rules"
             );
         }
     }
+    assert!(!super::builder::CODEX_TOOL_CALL_RULES.contains("Monitor"));
+    assert!(!super::builder::CODEX_TOOL_CALL_RULES.contains("run_in_background"));
+    assert!(super::builder::CODEX_TOOL_CALL_RULES.contains("exec_command"));
+    assert!(super::builder::CODEX_TOOL_CALL_RULES.contains("write_stdin"));
 }
 
 #[test]

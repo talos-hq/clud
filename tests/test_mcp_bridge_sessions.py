@@ -441,16 +441,14 @@ def test_an_unrecorded_turn_is_not_reported_done_while_the_session_lives(bridge,
     assert payload["done"] is False
 
 
-def test_session_wait_default_budget_uses_the_whole_client_deadline(bridge):
-    """A 300 s default made 68% of measured waits time out and re-arm."""
+def test_session_wait_default_budget_stays_below_hermes_client_ceiling(bridge):
+    """#3279: default 300 s wait leaves headroom below Hermes's 420 s ceiling."""
     import inspect
 
     default = inspect.signature(bridge.session_wait).parameters["wait_seconds"].default
-    assert default == bridge._DEFAULT_WAIT_SECONDS == 540
-    # The budget must leave headroom under the client's tool-call deadline, and
-    # be big enough that one wait usually covers a child turn.
-    assert 300 < default < bridge._CLIENT_TOOL_DEADLINE_S
-    assert bridge._CLIENT_TOOL_DEADLINE_S - default >= 30
+    assert default == bridge._DEFAULT_WAIT_SECONDS == 300
+    assert default <= 360
+    assert default < 420 < bridge._CLIENT_TOOL_DEADLINE_S
 
 
 def test_a_timed_out_wait_says_re_arm_instead_of_poll(bridge, wired):
@@ -771,3 +769,97 @@ def test_older_bridge_drives_newer_daemon_sessions_across_version_skew(
     health_reqs = [req for req in daemon.requests if req[1] == "/v1/health"]
     assert health_reqs, "bridge must verify /v1/health before trusting daemon.json"
     assert health_reqs[0][2]["authorization"] == "Bearer newer-daemon-tok"
+
+
+def test_collect_events_filters_turn_id_before_cap_and_reports_truncated(
+    bridge, monkeypatch
+) -> None:
+    """#3279: turn 2 output survives even when turn 1 emitted > 2048 events."""
+    from urllib.parse import urlsplit
+
+    pages: list[list[dict]] = []
+    # 17 pages * 128 = 2176 events for turn-1, then 2 events for turn-2.
+    total_t1 = 2176
+    seq = 1
+    while seq <= total_t1:
+        chunk = []
+        for _ in range(128):
+            chunk.append(_event(seq, "turn-1", "t1"))
+            seq += 1
+        pages.append(chunk)
+    pages.append([_event(seq, "turn-2", "turn-two-answer")])
+
+    async def fake_api(endpoint, method, path, body=None, headers=None):
+        query = urlsplit(path).query
+        after = int(dict(part.split("=", 1) for part in query.split("&"))["after"])
+        page_idx = after // 128
+        if page_idx >= len(pages):
+            return 200, {"events": [], "next_cursor": after, "retention_gap": False}
+        evs = pages[page_idx]
+        return 200, {"events": evs, "next_cursor": after + len(evs), "retention_gap": False}
+
+    monkeypatch.setattr(bridge, "_api", fake_api)
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+    collected = _run(bridge._collect_events(endpoint, "sess-1", after=0, turn_id="turn-2"))
+    assert collected.text == "turn-two-answer"
+    assert collected.truncated is False
+
+    # A single turn exceeding the 2048-event cap reports truncated=True and
+    # exposes `"truncated": True` on session_result.
+    collected_t1 = _run(bridge._collect_events(endpoint, "sess-1", after=0, turn_id="turn-1"))
+    assert len(collected_t1.events) == bridge._RESULT_EVENT_CAP
+    assert collected_t1.truncated is True
+
+    async def fake_discover():
+        return endpoint
+
+    async def fake_api_with_session(ep, method, path, body=None, headers=None):
+        if path == "/v1/sessions/sess-1":
+            return 200, {
+                "id": "sess-1",
+                "backend": "codex",
+                "state": "idle",
+                "current_turn_id": "turn-1",
+                "turns": [{"id": "turn-1", "state": "completed"}],
+            }
+        return await fake_api(ep, method, path, body, headers)
+
+    monkeypatch.setattr(bridge, "_discover_api", fake_discover)
+    monkeypatch.setattr(bridge, "_api", fake_api_with_session)
+    res = _result(_run(bridge.session_result("sess-1", _FakeCtx(), turn_id="turn-1")))
+    assert res["ok"] is True
+    assert res["truncated"] is True
+
+
+def test_session_tools_catch_transport_errors(bridge, monkeypatch, tmp_path) -> None:
+    """#3279: transport glitches return structured JSON errors instead of raising."""
+    endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
+
+    async def fake_discover():
+        return endpoint
+
+    async def boom(*args, **kwargs):
+        raise OSError("connection reset by peer")
+
+    monkeypatch.setattr(bridge, "_discover_api", fake_discover)
+    monkeypatch.setattr(bridge, "_api", boom)
+
+    killed = _result(_run(bridge.session_kill("sess-1", _FakeCtx())))
+    assert killed["ok"] is False
+    assert "transport error" in killed["message"]
+
+    injected = _result(_run(bridge.session_inject("sess-1", "steer", _FakeCtx())))
+    assert injected["ok"] is False
+    assert "transport error" in injected["message"]
+
+    started = _result(
+        _run(bridge.session_start("hello", _FakeCtx(), backend="codex", cwd=str(tmp_path)))
+    )
+    assert started["ok"] is False
+    assert "transport error" in started["message"]
+
+    ran = _result(
+        _run(bridge.run_json("hello", _FakeCtx(), backend="codex", cwd=str(tmp_path)))
+    )
+    assert ran["ok"] is False
+    assert "transport error" in ran["message"]

@@ -677,7 +677,7 @@ pub fn frontend_hook_commands(repo_root: &Path, home: Option<&Path>) -> Vec<Sens
     ];
     if let Some(home) = home {
         candidates.push(home.join(".claude").join("settings.json"));
-        candidates.push(home.join(".codex").join("hooks.json"));
+        candidates.push(crate::home::codex_home_dir(home).join("hooks.json"));
     }
     for path in candidates {
         let Ok(text) = std::fs::read_to_string(&path) else {

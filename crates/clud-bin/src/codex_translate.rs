@@ -385,7 +385,10 @@ pub enum ToolResultContent {
 
 #[derive(Debug, Deserialize)]
 pub struct ToolDefinition {
+    #[serde(default)]
     pub name: String,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
     pub description: Option<String>,
     pub input_schema: Option<serde_json::Value>,
 }
@@ -928,8 +931,20 @@ fn tool_result_output(content: Option<&ToolResultContent>, is_error: bool) -> Fu
                 }
             }
             if parts.is_empty() {
-                FunctionCallOutput::Text(String::new())
+                FunctionCallOutput::Text(prefix.trim_end().to_string())
             } else {
+                if is_error
+                    && !parts
+                        .iter()
+                        .any(|part| matches!(part, ContentPart::InputText { .. }))
+                {
+                    parts.insert(
+                        0,
+                        ContentPart::InputText {
+                            text: prefix.trim_end().to_string(),
+                        },
+                    );
+                }
                 FunctionCallOutput::Parts(parts)
             }
         }
@@ -977,12 +992,14 @@ fn capped_tool_result(
         return Ok(output);
     }
     let limit = super::tool_result_cap::configured_limit();
-    let cap = |text: &str| {
-        super::tool_result_cap::cap(text, limit)
-            .map_err(|error| invalid(format!("could not spill shell tool output: {error}")))
+    // #3278: if spilling to a temp file fails (e.g. unwritable temp dir),
+    // degrade to the original unspilled text instead of failing the turn with
+    // a non-retryable HTTP 400.
+    let cap = |text: &str| -> String {
+        super::tool_result_cap::cap(text, limit).unwrap_or_else(|_| text.to_owned())
     };
     match output {
-        FunctionCallOutput::Text(text) => Ok(FunctionCallOutput::Text(cap(&text)?)),
+        FunctionCallOutput::Text(text) => Ok(FunctionCallOutput::Text(cap(&text))),
         FunctionCallOutput::Parts(mut parts) => {
             let text = parts
                 .iter()
@@ -995,7 +1012,7 @@ fn capped_tool_result(
             if limit == 0 || text.len() <= limit {
                 return Ok(FunctionCallOutput::Parts(parts));
             }
-            let capped = cap(&text)?;
+            let capped = cap(&text);
             let mut first = true;
             parts.retain_mut(|part| match part {
                 ContentPart::InputText { text } if first => {
@@ -1054,7 +1071,7 @@ fn translate_message(
                         push_message(items, role, std::mem::take(&mut parts));
                         items.push(InputItem::FunctionCall {
                             call_id: shorten_identifier(id),
-                            name: shorten_identifier(name),
+                            name: sanitize_tool_name(name),
                             arguments: tool_use_arguments(input),
                         });
                     }
@@ -1097,21 +1114,27 @@ fn translate_message(
     Ok(())
 }
 
-/// Normalise a Claude tool schema into Responses `parameters`.
-///
-/// An object schema with no `properties` is rejected upstream, so an empty map
-/// is injected. Claude-only keys are stripped.
+/// Normalise a Claude tool schema into Responses `parameters` recursively
+/// (#3278): strips Claude-only keys and injects `properties: {}` on any object
+/// schema lacking it (top-level or nested).
 fn normalize_tool_parameters(schema: Option<&serde_json::Value>) -> serde_json::Value {
     let mut schema = match schema {
         Some(serde_json::Value::Object(map)) => map.clone(),
         _ => return serde_json::json!({"type": "object", "properties": {}}),
     };
+    normalize_schema_object(&mut schema, true);
+    serde_json::Value::Object(schema)
+}
+
+fn normalize_schema_object(schema: &mut serde_json::Map<String, serde_json::Value>, is_root: bool) {
     for key in ["$schema", "cache_control", "defer_loading"] {
         schema.remove(key);
     }
-    schema
-        .entry("type")
-        .or_insert_with(|| serde_json::json!("object"));
+    if is_root {
+        schema
+            .entry("type")
+            .or_insert_with(|| serde_json::json!("object"));
+    }
     if schema.get("type").and_then(serde_json::Value::as_str) == Some("object")
         && !schema.contains_key("properties")
     {
@@ -1120,7 +1143,82 @@ fn normalize_tool_parameters(schema: Option<&serde_json::Value>) -> serde_json::
             serde_json::Value::Object(serde_json::Map::new()),
         );
     }
-    serde_json::Value::Object(schema)
+    if let Some(serde_json::Value::Object(props)) = schema.get_mut("properties") {
+        for value in props.values_mut() {
+            if let serde_json::Value::Object(child) = value {
+                normalize_schema_object(child, false);
+            }
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(serde_json::Value::Object(child)) = schema.get_mut(key) {
+            normalize_schema_object(child, false);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(serde_json::Value::Array(items)) = schema.get_mut(key) {
+            for item in items {
+                if let serde_json::Value::Object(child) = item {
+                    normalize_schema_object(child, false);
+                }
+            }
+        }
+    }
+    for key in ["$defs", "definitions"] {
+        if let Some(serde_json::Value::Object(defs)) = schema.get_mut(key) {
+            for value in defs.values_mut() {
+                if let serde_json::Value::Object(child) = value {
+                    normalize_schema_object(child, false);
+                }
+            }
+        }
+    }
+}
+
+/// Sanitize a tool name into OpenAI Responses' `^[a-zA-Z0-9_-]{1,64}$` grammar
+/// (#3278). Preserves legal names (applying `shorten_identifier` for length)
+/// and deterministically hashes illegal bytes so distinct names never collide.
+fn sanitize_tool_name(name: &str) -> String {
+    let legal = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if legal {
+        return shorten_identifier(name);
+    }
+    let masked: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let digest = kernal_api::hash::Sha256Hasher::digest(name.as_bytes());
+    let suffix: String = digest
+        .as_bytes()
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let keep = MAX_IDENTIFIER_LEN.saturating_sub(suffix.len() + 1);
+    let boundary = keep.min(masked.len());
+    format!("{}_{}", &masked[..boundary], suffix)
+}
+
+/// Anthropic built-in server tools (`advisor_*`, `web_search_*`,
+/// `tool_search_tool_*`, etc.) carry no function schema and are not callable
+/// on the OpenAI Responses Codex route (#3278).
+fn is_anthropic_server_tool(definition: &ToolDefinition) -> bool {
+    if definition.name.trim().is_empty() {
+        return true;
+    }
+    match definition.kind.as_deref() {
+        None | Some("custom" | "function") => false,
+        Some(_) => definition.input_schema.is_none(),
+    }
 }
 
 fn translate_tool_choice(
@@ -1132,7 +1230,7 @@ fn translate_tool_choice(
         "none" => ResponsesToolChoice::Mode("none"),
         "tool" => match choice.name.as_ref() {
             Some(name) => {
-                let shortened = shorten_identifier(name);
+                let shortened = sanitize_tool_name(name);
                 // Prefer the shortened form we actually sent in `tools`.
                 let name = tool_names
                     .iter()
@@ -1187,8 +1285,9 @@ pub fn translate_request(
     let tools = request.tools.as_ref().map(|definitions| {
         definitions
             .iter()
+            .filter(|definition| !is_anthropic_server_tool(definition))
             .map(|definition| {
-                let short = shorten_identifier(&definition.name);
+                let short = sanitize_tool_name(&definition.name);
                 if short != definition.name {
                     tool_names.insert(short.clone(), definition.name.clone());
                 }
@@ -1208,8 +1307,9 @@ pub fn translate_request(
         // Both references default to allowing parallel calls.
         None => (None, Some(true)),
     };
-    // Upstream rejects `tool_choice` without `tools`.
-    let tool_choice = tools.as_ref().and(tool_choice);
+    // Upstream rejects `tool_choice` without non-empty `tools` (#3278).
+    let has_tools = tools.as_ref().is_some_and(|defs| !defs.is_empty());
+    let tool_choice = has_tools.then_some(tool_choice).flatten();
 
     let selection = resolve_selection(request.model.as_deref(), &options.model)?;
     let effort = effort_for(request, &selection)?;
@@ -2212,6 +2312,82 @@ mod tests {
             malformed.is_err(),
             "missing encrypted_content must not deserialize"
         );
+    }
+
+    #[test]
+    fn recursive_schema_tool_name_sanitization_server_tool_filter_and_is_error() {
+        let translated = translate_request(
+            &serde_json::from_value(json!({
+                "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "mcp.server:run", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": true, "content": []}]}
+                ],
+                "tools": [
+                    {"type": "advisor_20260301", "name": "advisor"},
+                    {
+                        "name": "mcp.server:run",
+                        "description": "run tool",
+                        "input_schema": {
+                            "type": "object",
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
+                            "properties": {
+                                "nested": {
+                                    "type": "object",
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                "items_list": {
+                                    "type": "array",
+                                    "items": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                ],
+                "tool_choice": {"type": "tool", "name": "mcp.server:run"}
+            }))
+            .unwrap(),
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+
+        let tools = translated.request.tools.as_ref().unwrap();
+        assert_eq!(tools.len(), 1, "Anthropic advisor server tool filtered out");
+        let sanitized_name = &tools[0].name;
+        assert!(sanitized_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        assert_eq!(
+            translated
+                .tool_names
+                .get(sanitized_name)
+                .map(String::as_str),
+            Some("mcp.server:run")
+        );
+        // Nested object schemas received `properties: {}` and lost `cache_control`.
+        let nested = &tools[0].parameters["properties"]["nested"];
+        assert!(nested.get("properties").is_some());
+        assert!(nested.get("cache_control").is_none());
+        assert!(tools[0].parameters["properties"]["items_list"]["items"]
+            .get("properties")
+            .is_some());
+        // Empty `is_error: true` tool result preserves "ERROR:" marker.
+        assert!(translated.request.input.iter().any(|item| matches!(
+            item,
+            InputItem::FunctionCallOutput { output: FunctionCallOutput::Text(t), .. } if t == "ERROR:"
+        )));
+
+        // Empty tools list after filtering omits tool_choice.
+        let empty_tools = translate_request(
+            &serde_json::from_value(json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "advisor_20260301", "name": "advisor"}],
+                "tool_choice": {"type": "any"}
+            }))
+            .unwrap(),
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        assert!(empty_tools.request.tool_choice.is_none());
     }
 }
 

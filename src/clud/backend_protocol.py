@@ -409,6 +409,7 @@ class CollectedEvents:
     text: str
     next_cursor: int
     retention_gap: bool
+    truncated: bool = False
 
     def to_wire_events(self) -> list[dict[str, object]]:
         return [event.wire for event in self.events]

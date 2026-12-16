@@ -241,6 +241,7 @@ fn normalize_codex_batch_hook_exit_codes(path: &std::path::Path) -> std::io::Res
     let text = fs::read_to_string(path)?;
     let mut json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let before = json.clone();
     let mut changed = 0usize;
     normalize_value(&mut json, &mut changed);
     if changed == 0 {
@@ -248,7 +249,24 @@ fn normalize_codex_batch_hook_exit_codes(path: &std::path::Path) -> std::io::Res
     }
     let mut body = serde_json::to_string_pretty(&json).map_err(std::io::Error::other)?;
     body.push('\n');
-    fs::write(path, body)
+    fs::write(path, body)?;
+    if let Some(codex_dir) = path.parent() {
+        let _ = crate::codex_cmd_scan_install::sync_hooks_trust_in_config(
+            codex_dir, path, &before, &json,
+        );
+    }
+    if let Some(home) = crate::home::user_home() {
+        let user_codex = crate::home::codex_home_dir(&home);
+        if path.parent() != Some(user_codex.as_path()) {
+            let _ = crate::codex_cmd_scan_install::sync_hooks_trust_in_config(
+                &user_codex,
+                path,
+                &before,
+                &json,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn normalize_value(value: &mut serde_json::Value, changed: &mut usize) {

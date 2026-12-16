@@ -245,19 +245,26 @@ mod tests {
                 command.drain(index..index + 2);
             }
         } else {
-            for prefix in [
-                "hooks.PreToolUse=",
-                "hooks.state=",
-                "developer_instructions=",
-            ] {
-                let index = command
-                    .iter()
-                    .position(|arg| arg.starts_with(prefix))
-                    .unwrap();
-                assert_eq!(command[index - 1], "-c");
-                assert!(index > command.iter().position(|arg| arg == "exec").unwrap());
-                command.drain(index - 1..index + 1);
+            let mut hook_override_count = 0usize;
+            for prefix in ["hooks.PreToolUse=", "hooks.state="] {
+                if let Some(index) = command.iter().position(|arg| arg.starts_with(prefix)) {
+                    hook_override_count += 1;
+                    assert_eq!(command[index - 1], "-c");
+                    assert!(index > command.iter().position(|arg| arg == "exec").unwrap());
+                    command.drain(index - 1..index + 1);
+                }
             }
+            assert!(
+                hook_override_count == 0 || hook_override_count == 2,
+                "hooks.PreToolUse and hooks.state must be injected or skipped together"
+            );
+            let index = command
+                .iter()
+                .position(|arg| arg.starts_with("developer_instructions="))
+                .unwrap();
+            assert_eq!(command[index - 1], "-c");
+            assert!(index > command.iter().position(|arg| arg == "exec").unwrap());
+            command.drain(index - 1..index + 1);
         }
         command
     }

@@ -746,10 +746,7 @@ pub(super) fn poll_query(command: &str) -> bool {
 /// query under a different wait dressing shares one count. Falls back to the
 /// exact [`call_key`] when the command has no readable core.
 pub(super) fn poll_key(tool_name: &str, tool_input: Option<&Value>) -> String {
-    let command = tool_input
-        .and_then(|input| input.get("command"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let command = super::shell_command_from_input(tool_input).unwrap_or("");
     if let Some(files) = local_file_poll(command) {
         let digest =
             Sha256::digest(format!("{HASH_DOMAIN}filepoll\0{tool_name}\0{files}").as_bytes());
@@ -1052,10 +1049,7 @@ pub(super) fn outcome(
         return Outcome::Allow;
     };
     let key = call_key(tool_name, tool_input);
-    let command = tool_input
-        .and_then(|input| input.get("command"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let command = super::shell_command_from_input(tool_input).unwrap_or("");
     let query = poll_query(command);
     let poll = poll_key(tool_name, tool_input);
     let past = Past {
@@ -1088,12 +1082,17 @@ pub(super) fn poll_deny_message(count: u32, limit: u32) -> String {
 }
 
 pub(super) fn deny_message(tool_name: &str, count: u32, limit: u32) -> String {
+    let wait_hint = if super::is_codex_session() {
+        "use a persistent session (`exec_command` + `write_stdin`)"
+    } else {
+        "use a persistent session (`exec_command` + `write_stdin`) or run it once with `run_in_background` and act on its completion notice"
+    };
     format!(
         "[clud repeat-guard] this exact {tool_name} call has now been issued {count} times in a \
          row (limit {limit}). Stop repeating it: re-read the last result and make a fresh \
-         decision. Do not poll: to wait on something, run it once with `run_in_background` and \
-         act on its completion notice, or for a PR's CI run \
-         `clud tool run github/pr_merge_watch.py <PR>` (#1894). Otherwise change the call. To allow one repeat deliberately, prefix the command with \
+         decision. Do not poll: to wait on something, {wait_hint}, \
+         or for a PR's CI run `clud tool run github/pr_merge_watch.py <PR>` (#1894). Otherwise \
+         change the call. To allow one repeat deliberately, prefix the command with \
          `{ALLOW_REPEAT_TOKEN}` (audited in the hook log)."
     )
 }

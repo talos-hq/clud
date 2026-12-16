@@ -85,6 +85,7 @@ fn capture_messages(turn: &UnifiedTurn<'_>, payload: &[u8]) -> io::Result<Captur
                 log,
                 cache_health,
                 redaction,
+                false,
             );
         });
         reader.read_to_end(&mut raw)

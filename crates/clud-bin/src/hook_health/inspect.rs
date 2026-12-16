@@ -199,7 +199,7 @@ pub(in crate::hook_health) fn collect_codex(
     let project_hooks = repo_root.join(".codex").join("hooks.json");
     let mut paths = vec![project_hooks.clone()];
     if let Some(home) = home {
-        paths.push(home.join(".codex").join("hooks.json"));
+        paths.push(crate::home::codex_home_dir(home).join("hooks.json"));
     }
 
     for path in paths {
@@ -223,7 +223,7 @@ pub(in crate::hook_health) fn collect_codex_legacy_hook_feature_configs(
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = home {
-        paths.push(home.join(".codex").join("config.toml"));
+        paths.push(crate::home::codex_home_dir(home).join("config.toml"));
     }
     paths.push(repo_root.join(".codex").join("config.toml"));
 
@@ -259,7 +259,9 @@ pub(in crate::hook_health) fn apply_codex_activity_state(
     home: Option<&Path>,
 ) {
     let trusted_hook_keys = home
-        .map(|home| trusted_codex_hook_state_keys(&home.join(".codex").join("config.toml")))
+        .map(|home| {
+            trusted_codex_hook_state_keys(&crate::home::codex_home_dir(home).join("config.toml"))
+        })
         .unwrap_or_default();
 
     let mut missing_trust_sources = BTreeSet::new();
@@ -311,7 +313,7 @@ pub(in crate::hook_health) fn apply_codex_activity_state(
 }
 
 fn inspect_codex_project_trust(repo_root: &Path, home: &Path) -> CodexProjectTrust {
-    let config_path = home.join(".codex").join("config.toml");
+    let config_path = crate::home::codex_home_dir(home).join("config.toml");
     let canonical_key = codex_project_key(repo_root);
     let mut trust = CodexProjectTrust {
         config_path: config_path.clone(),

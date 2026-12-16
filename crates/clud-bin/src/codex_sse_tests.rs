@@ -1072,3 +1072,159 @@ fn frame_decoder_replaces_invalid_bytes_and_flushes_a_truncated_tail() {
     assert_eq!(frames[0].data, "a\u{FFFD}b");
     assert_eq!(frames[1].data, "c\u{FFFD}");
 }
+
+#[test]
+fn response_incomplete_mid_tool_call_reports_max_tokens_not_tool_use() {
+    let stream = [
+        upstream("response.created", json!({})),
+        upstream(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {
+                "type": "function_call", "call_id": "call_1", "name": "Bash", "arguments": ""
+            }}),
+        ),
+        upstream(
+            "response.function_call_arguments.delta",
+            json!({"output_index": 0, "delta": "{\"command\": \"echo"}),
+        ),
+        upstream(
+            "response.incomplete",
+            json!({"response": {"incomplete_details": {"reason": "max_output_tokens"}}}),
+        ),
+    ]
+    .concat();
+    let frames = run(&stream, 4096);
+    let bodies = bodies(&frames);
+    let delta = bodies
+        .iter()
+        .find(|b| b["type"] == "message_delta")
+        .expect("message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+}
+
+#[test]
+fn refusal_deltas_and_invalid_request_error_are_translated() {
+    let stream = [
+        upstream("response.created", json!({})),
+        upstream(
+            "response.refusal.delta",
+            json!({"output_index": 0, "content_index": 0, "delta": "Cannot comply."}),
+        ),
+        upstream(
+            "response.refusal.done",
+            json!({"output_index": 0, "content_index": 0}),
+        ),
+        upstream("response.completed", json!({})),
+    ]
+    .concat();
+    let frames = run(&stream, 4096);
+    let bodies = bodies(&frames);
+    assert!(bodies
+        .iter()
+        .any(|b| b["type"] == "content_block_delta" && b["delta"]["text"] == "Cannot comply."));
+    assert_eq!(
+        upstream_error_type(&json!({"error": {"type": "invalid_request_error"}})),
+        "invalid_request_error"
+    );
+}
+
+#[test]
+fn merge_identity_upgrades_provisional_item_id_when_call_id_arrives() {
+    let mut call = CallState::default();
+    merge_identity(&mut call, &json!({"id": "fc_temp", "name": "Bash"}));
+    assert_eq!(call.call_id.as_deref(), Some("fc_temp"));
+    assert!(call.call_id_provisional);
+    merge_identity(
+        &mut call,
+        &json!({"id": "fc_temp", "call_id": "call_real", "name": "Bash"}),
+    );
+    assert_eq!(call.call_id.as_deref(), Some("call_real"));
+    assert!(!call.call_id_provisional);
+}
+
+#[test]
+fn seeded_arguments_dedup_handles_multi_chunk_echo_without_dropping_normal_deltas() {
+    // Seeded arguments echoed across multiple deltas must not double-append (#3278).
+    let stream = [
+        upstream("response.created", json!({})),
+        upstream(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {
+                "type": "function_call", "call_id": "call_s", "name": "Bash",
+                "arguments": "{\"a\":1}"
+            }}),
+        ),
+        upstream(
+            "response.function_call_arguments.delta",
+            json!({"output_index": 0, "delta": "{\"a\":"}),
+        ),
+        upstream(
+            "response.function_call_arguments.delta",
+            json!({"output_index": 0, "delta": "1}"}),
+        ),
+        upstream("response.completed", json!({})),
+    ]
+    .concat();
+    let frames = run(&stream, 4096);
+    let partial: String = bodies(&frames)
+        .iter()
+        .filter(|b| b["type"] == "content_block_delta" && b["delta"]["type"] == "input_json_delta")
+        .filter_map(|b| b["delta"]["partial_json"].as_str())
+        .collect();
+    assert_eq!(partial, "{\"a\":1}");
+
+    // Non-seeded repeated single-character deltas (e.g. two spaces) are preserved.
+    let spaces = [
+        upstream("response.created", json!({})),
+        upstream(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {
+                "type": "function_call", "call_id": "call_sp", "name": "Bash", "arguments": ""
+            }}),
+        ),
+        upstream(
+            "response.function_call_arguments.delta",
+            json!({"output_index": 0, "delta": " "}),
+        ),
+        upstream(
+            "response.function_call_arguments.delta",
+            json!({"output_index": 0, "delta": " "}),
+        ),
+        upstream("response.completed", json!({})),
+    ]
+    .concat();
+    let sp_frames = run(&spaces, 4096);
+    let sp_partial: String = bodies(&sp_frames)
+        .iter()
+        .filter(|b| b["type"] == "content_block_delta" && b["delta"]["type"] == "input_json_delta")
+        .filter_map(|b| b["delta"]["partial_json"].as_str())
+        .collect();
+    assert_eq!(sp_partial, "  ");
+}
+
+#[test]
+fn in_band_failure_recognizes_invalid_request_error_and_refusal_done_after_text() {
+    let f = InBandFailure::from_upstream(&json!({
+        "response": {"error": {"type": "invalid_request_error", "message": "bad"}}
+    }));
+    assert_eq!(f.category, "malformed_request");
+
+    // Refusal done fallback still emits refusal even when an earlier text delta arrived.
+    let stream = [
+        upstream("response.created", json!({})),
+        upstream(
+            "response.output_text.delta",
+            json!({"output_index": 0, "content_index": 0, "delta": "prefix "}),
+        ),
+        upstream(
+            "response.refusal.done",
+            json!({"output_index": 0, "content_index": 1, "refusal": "Refused."}),
+        ),
+        upstream("response.completed", json!({})),
+    ]
+    .concat();
+    let frames = run(&stream, 4096);
+    assert!(bodies(&frames)
+        .iter()
+        .any(|b| b["type"] == "content_block_delta" && b["delta"]["text"] == "Refused."));
+}

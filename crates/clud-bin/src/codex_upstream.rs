@@ -347,6 +347,17 @@ const NON_RETRYABLE_STATUSES: &[u16] = &[400, 401, 403, 404, 405, 409, 413, 422]
 
 fn classify(status: u16, body_prefix: &str) -> FailureClass {
     let body = body_prefix.to_ascii_lowercase();
+    // #3278: a genuine 5xx server outage whose body carries a transient marker
+    // (or is empty) must not be misclassified as a permanent/policy rejection
+    // because of a loose 3-character substring like `"zdr"`.
+    if status >= 500
+        && (body.trim().is_empty()
+            || TRANSIENT_SIGNATURES
+                .iter()
+                .any(|signature| body.contains(signature)))
+    {
+        return FailureClass::Transient;
+    }
     if EXHAUSTED_SIGNATURES
         .iter()
         .any(|signature| body.contains(signature))
@@ -378,13 +389,6 @@ fn classify(status: u16, body_prefix: &str) -> FailureClass {
         return FailureClass::Transient;
     }
     if status >= 500 {
-        if body.trim().is_empty()
-            || TRANSIENT_SIGNATURES
-                .iter()
-                .any(|signature| body.contains(signature))
-        {
-            return FailureClass::Transient;
-        }
         return FailureClass::Unknown;
     }
     FailureClass::Permanent
@@ -823,9 +827,27 @@ impl<C: CredentialSource> UpstreamClient<C> {
     }
 
     fn agent(&self) -> ureq::Agent {
+        self.agent_with_timeouts(self.config.connect_timeout, self.config.read_timeout)
+    }
+
+    fn streaming_agent(&self, overall_remaining: Duration) -> ureq::Agent {
+        let base_read = match self.config.first_frame_timeout {
+            Some(first) => self.config.read_timeout.min(first),
+            None => self.config.read_timeout,
+        };
+        let connect_timeout = self.config.connect_timeout.min(overall_remaining);
+        let read_timeout = base_read.min(overall_remaining);
+        self.agent_with_timeouts(connect_timeout, read_timeout)
+    }
+
+    fn agent_with_timeouts(
+        &self,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> ureq::Agent {
         let builder = ureq::AgentBuilder::new()
-            .timeout_connect(self.config.connect_timeout)
-            .timeout_read(self.config.read_timeout);
+            .timeout_connect(connect_timeout)
+            .timeout_read(read_timeout);
         match &self.shutdown_sockets {
             Some(sockets) => crate::serve_transport::tracked_agent(builder, sockets),
             None => builder.build(),
@@ -900,42 +922,91 @@ impl<C: CredentialSource> UpstreamClient<C> {
     }
 
     /// Send a typed non-streaming compaction request with the same credential
-    /// source and header allowlist as an inference request.
+    /// source, beta header, retry/401 recovery, and header allowlist as an
+    /// inference request (#3278).
     pub fn compact(
         &self,
         body: &[u8],
         cancel: &AtomicBool,
     ) -> Result<crate::codex_translate::CompactResponse, UpstreamError> {
-        if cancel.load(Ordering::Acquire) {
-            return Err(UpstreamError::Cancelled);
-        }
-        let target = self.credentials.resolve()?;
-        let body = self.redacted_body(body, &target)?;
-        let request = self.request(&target, &target.compact_url(), "application/json", false);
-        let response = match request.send_bytes(&body) {
-            Ok(response) => response,
-            Err(ureq::Error::Status(status, response)) => {
-                return Err(UpstreamError::Status(capture_failure(
-                    status,
-                    response,
-                    self.config.max_retry_delay,
-                )));
+        let deadline = Instant::now() + self.config.overall_timeout;
+        let mut refreshed_auth = false;
+        let max_attempts = self.config.max_attempts.clamp(1, 3);
+        let mut target = self.credentials.resolve()?;
+        let mut attempt = 0_u32;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(UpstreamError::Cancelled);
             }
-            Err(ureq::Error::Transport(_)) => {
-                return Err(UpstreamError::Transport("connection failed"));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(UpstreamError::Timeout);
             }
-        };
-        let mut body = Vec::new();
-        let mut reader = response
-            .into_reader()
-            .take(self.config.max_response_bytes.saturating_add(1) as u64);
-        reader
-            .read_to_end(&mut body)
-            .map_err(|_| UpstreamError::Transport("read failed"))?;
-        if body.len() > self.config.max_response_bytes {
-            return Err(UpstreamError::TooLarge);
+            let redacted = self.redacted_body(body, &target)?;
+            let request = self
+                .request(&target, &target.compact_url(), "application/json", true)
+                .timeout(remaining);
+            let response = match request.send_bytes(&redacted) {
+                Ok(response) => response,
+                Err(ureq::Error::Status(401, response)) if !refreshed_auth => {
+                    let failure = capture_failure(401, response, self.config.max_retry_delay);
+                    refreshed_auth = true;
+                    if let Some(recovered) = self.credentials.recover_after_unauthorized(&target)? {
+                        target = recovered;
+                        // Do not burn an inference retry slot on the one-time
+                        // 401 credential refresh (so `max_attempts == 1` still
+                        // retries once with the refreshed token).
+                        continue;
+                    }
+                    return Err(UpstreamError::Status(failure));
+                }
+                Err(ureq::Error::Status(status, response)) => {
+                    let failure = capture_failure(status, response, self.config.max_retry_delay);
+                    let retryable = matches!(failure.class, FailureClass::Transient);
+                    let err = UpstreamError::Status(failure);
+                    if retryable && attempt + 1 < max_attempts {
+                        let delay = self
+                            .retry_backoff(&err, attempt + 1)
+                            .min(deadline.saturating_duration_since(Instant::now()));
+                        attempt += 1;
+                        if wait_or_cancel(delay, cancel) {
+                            return Err(UpstreamError::Cancelled);
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(ureq::Error::Transport(error)) => {
+                    let err = if is_timeout_transport(&error) {
+                        UpstreamError::Timeout
+                    } else {
+                        UpstreamError::Transport("connection failed")
+                    };
+                    if attempt + 1 < max_attempts {
+                        let delay = self
+                            .retry_backoff(&err, attempt + 1)
+                            .min(deadline.saturating_duration_since(Instant::now()));
+                        attempt += 1;
+                        if wait_or_cancel(delay, cancel) {
+                            return Err(UpstreamError::Cancelled);
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            let mut raw = Vec::new();
+            let mut reader = response
+                .into_reader()
+                .take(self.config.max_response_bytes.saturating_add(1) as u64);
+            reader
+                .read_to_end(&mut raw)
+                .map_err(|_| UpstreamError::Transport("read failed"))?;
+            if raw.len() > self.config.max_response_bytes {
+                return Err(UpstreamError::TooLarge);
+            }
+            return serde_json::from_slice(&raw).map_err(|_| UpstreamError::CompactMalformed);
         }
-        serde_json::from_slice(&body).map_err(|_| UpstreamError::CompactMalformed)
     }
 
     /// Stream one Responses request, handing each chunk to `sink` as it lands.
@@ -1090,8 +1161,29 @@ impl<C: CredentialSource> UpstreamClient<C> {
         self.request(target, url, accept, true)
     }
 
+    fn identity_request_with_agent(
+        &self,
+        agent: ureq::Agent,
+        target: &UpstreamTarget,
+        url: &str,
+        accept: &str,
+    ) -> ureq::Request {
+        self.request_with_agent(agent, target, url, accept, true)
+    }
+
     fn request(
         &self,
+        target: &UpstreamTarget,
+        url: &str,
+        accept: &str,
+        beta: bool,
+    ) -> ureq::Request {
+        self.request_with_agent(self.agent(), target, url, accept, beta)
+    }
+
+    fn request_with_agent(
+        &self,
+        agent: ureq::Agent,
         target: &UpstreamTarget,
         url: &str,
         accept: &str,
@@ -1102,8 +1194,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             None if target.official_subscription => (self.compatibility_version)(Lookup::Current),
             None => CODEX_CLIENT_VERSION.to_string(),
         };
-        let mut request = self
-            .agent()
+        let mut request = agent
             .post(url)
             .set("Content-Type", "application/json")
             .set("Accept", accept)
@@ -1437,17 +1528,28 @@ impl<C: CredentialSource> UpstreamClient<C> {
             .map(|timeout| Instant::now() + timeout);
         let send_deadline = attempt_deadline.map_or(deadline, |at| at.min(deadline));
 
-        // Every header is constructed in `identity_request`; nothing from the
-        // downstream request is copied, so the harness's Anthropic bearer
-        // cannot travel upstream. `session-id`/`thread-id` are hyphenated
-        // upstream, not underscored.
-        let request = self.identity_request(target, &target.responses_url(), "text/event-stream");
-
-        let remaining = send_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let overall_remaining = deadline.saturating_duration_since(Instant::now());
+        if overall_remaining.is_zero() || send_deadline <= Instant::now() {
             return Err(UpstreamError::Timeout);
         }
-        let response = match request.timeout(remaining).send_bytes(&body) {
+
+        // Every header is constructed in `identity_request_with_agent`; nothing
+        // from the downstream request is copied, so the harness's Anthropic
+        // bearer cannot travel upstream.
+        let request = self.identity_request_with_agent(
+            self.streaming_agent(overall_remaining),
+            target,
+            &target.responses_url(),
+            "text/event-stream",
+        );
+
+        // #3278: never set `Request::timeout()` on a streaming request: in
+        // ureq 2.x it overrides `timeout_read()` and hard-caps the entire
+        // streaming response body. `streaming_agent()` bounds per-read waits by
+        // `read_timeout.min(first_frame_timeout).min(overall_remaining)` while
+        // the read loop below enforces `first_frame_timeout`, `read_timeout`
+        // (idle), and `deadline` (overall) independently.
+        let response = match request.send_bytes(&body) {
             Ok(response) => response,
             // The response is *read*, not discarded. Its headers carry the
             // `cf-ray` that distinguishes an edge failure from an application
@@ -1461,18 +1563,17 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 )));
             }
             Err(ureq::Error::Transport(error)) => {
-                return Err(
-                    if Instant::now() >= send_deadline && is_timeout_transport(&error) {
-                        UpstreamError::Timeout
-                    } else {
-                        UpstreamError::Transport("connection failed")
-                    },
-                );
+                return Err(if is_timeout_transport(&error) {
+                    UpstreamError::Timeout
+                } else {
+                    UpstreamError::Transport("connection failed")
+                });
             }
         };
 
         let mut reader = response.into_reader();
         let first_frame_deadline = attempt_deadline;
+        let mut idle_since = Instant::now();
         let mut buffer = [0_u8; 8192];
         let mut total = 0_usize;
         loop {
@@ -1487,18 +1588,24 @@ impl<C: CredentialSource> UpstreamClient<C> {
             }
             let count = match reader.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(count) => count,
+                Ok(count) => {
+                    idle_since = Instant::now();
+                    count
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    return Err(
-                        if Instant::now() >= deadline
-                            || (!delivered.load(Ordering::Acquire)
-                                && first_frame_deadline.is_some_and(|at| Instant::now() >= at))
-                        {
-                            UpstreamError::Timeout
-                        } else {
-                            UpstreamError::Transport("read timed out")
-                        },
-                    );
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(UpstreamError::Cancelled);
+                    }
+                    if Instant::now() >= deadline
+                        || (!delivered.load(Ordering::Acquire)
+                            && first_frame_deadline.is_some_and(|at| Instant::now() >= at))
+                    {
+                        return Err(UpstreamError::Timeout);
+                    }
+                    if idle_since.elapsed() >= self.config.read_timeout {
+                        return Err(UpstreamError::Transport("read timed out"));
+                    }
+                    continue;
                 }
                 Err(_) => return Err(UpstreamError::Transport("read failed")),
             };
@@ -3313,5 +3420,113 @@ mod live_probe {
             usage[1].1.saturating_mul(100) >= usage[1].0.saturating_mul(80),
             "the second request must cache at least 80% of its fixed prefix"
         );
+    }
+
+    #[test]
+    fn active_stream_past_first_frame_timeout_is_not_killed() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for i in 0..5 {
+                let chunk = format!("data: {{\"chunk\":{i}}}\n\n");
+                let _ = write!(stream, "{:x}\r\n{chunk}\r\n", chunk.len());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let config = UpstreamConfig {
+            first_frame_timeout: Some(Duration::from_millis(60)),
+            read_timeout: Duration::from_millis(500),
+            overall_timeout: Duration::from_secs(5),
+            max_attempts: 1,
+            ..UpstreamConfig::default()
+        };
+        let mut target = UpstreamTarget::subscription("Bearer tok".to_string());
+        target.base_url = url;
+        struct FixedTarget(UpstreamTarget);
+        impl CredentialSource for FixedTarget {
+            fn resolve(&self) -> Result<UpstreamTarget, UpstreamError> {
+                Ok(self.0.clone())
+            }
+        }
+        let client = UpstreamClient::new(FixedTarget(target), config);
+        let mut received = String::new();
+        let outcome = client
+            .stream(b"{}", &AtomicBool::new(false), &mut |chunk| {
+                received.push_str(&String::from_utf8_lossy(chunk));
+                Ok(())
+            })
+            .expect("active stream lasting > first_frame_timeout must complete");
+        assert_eq!(outcome.attempts, 1);
+        assert!(received.contains("\"chunk\":4"), "{received}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn compact_sends_beta_header_and_retries_after_401_even_with_max_attempts_one() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut saw_beta = false;
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("openai-beta: responses=experimental") {
+                    saw_beta = true;
+                }
+                if attempt == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                } else {
+                    let body = r#"{"output":[]}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+            saw_beta
+        });
+        struct RefreshOnceCreds {
+            url: String,
+        }
+        impl CredentialSource for RefreshOnceCreds {
+            fn resolve(&self) -> Result<UpstreamTarget, UpstreamError> {
+                let mut target = UpstreamTarget::subscription("Bearer old-tok".to_string());
+                target.base_url = self.url.clone();
+                Ok(target)
+            }
+            fn recover_after_unauthorized(
+                &self,
+                _failed: &UpstreamTarget,
+            ) -> Result<Option<UpstreamTarget>, UpstreamError> {
+                let mut target = UpstreamTarget::subscription("Bearer new-tok".to_string());
+                target.base_url = self.url.clone();
+                Ok(Some(target))
+            }
+        }
+        let config = UpstreamConfig {
+            max_attempts: 1,
+            ..UpstreamConfig::default()
+        };
+        let client = UpstreamClient::new(RefreshOnceCreds { url }, config);
+        let resp = client
+            .compact(b"{}", &AtomicBool::new(false))
+            .expect("401 refresh must retry even when max_attempts == 1");
+        assert!(resp.output.is_empty());
+        assert!(server.join().unwrap(), "OpenAI-Beta header must be sent");
     }
 }

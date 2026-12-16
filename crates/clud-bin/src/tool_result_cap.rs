@@ -54,7 +54,7 @@ pub(crate) fn cap(text: &str, limit: usize) -> io::Result<String> {
 fn render(text: &str, limit: usize, path: &std::path::Path) -> String {
     let data = text.as_bytes();
     let edge = limit / 2;
-    let head_end = data[..edge]
+    let mut head_end = data[..edge]
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |i| i + 1);
@@ -65,6 +65,17 @@ fn render(text: &str, limit: usize, path: &std::path::Path) -> String {
             .position(|byte| *byte == b'\n')
             .map_or(data.len(), |i| tail_start + i + 1);
     }
+    // #3278: when a substantial single-line output (e.g. minified JSON) has no
+    // newlines within either edge, line-boundary clipping would omit 100% of
+    // the payload. Fall back to UTF-8 char-boundary head/tail edges so the
+    // model still sees both ends of the output.
+    if head_end == 0 && tail_start == data.len() && edge >= 16 {
+        head_end = floor_char_boundary(text, edge);
+        tail_start = ceil_char_boundary(text, data.len().saturating_sub(edge));
+        if tail_start < head_end {
+            tail_start = head_end;
+        }
+    }
     let omitted = &data[head_end..tail_start];
     let lines = omitted.iter().filter(|byte| **byte == b'\n').count()
         + usize::from(!omitted.is_empty() && !omitted.ends_with(b"\n"));
@@ -73,10 +84,26 @@ fn render(text: &str, limit: usize, path: &std::path::Path) -> String {
         .filter(|byte| **byte == b'\n')
         .count()
         + 1;
-    let end = start + lines - 1;
+    let end = start + lines.saturating_sub(1);
     let path = kernal_api::arguments::quote_posix(&path.to_string_lossy());
     let marker = format!("[{lines} lines / {} bytes omitted; re-read with clud tool run code/slice.py {path} --lines {start}-{end}; {limit}-byte head/tail budget plus marker (may exceed cap)]\n", omitted.len());
     format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 #[cfg(test)]
@@ -141,5 +168,15 @@ mod tests {
         assert!(tiny.contains("1 lines / 3 bytes omitted"));
         assert!(tiny.contains("1-byte head/tail budget plus marker (may exceed cap)"));
         assert!(!tiny.ends_with("abc"));
+    }
+
+    #[test]
+    fn single_long_line_retains_utf8_char_boundary_edges() {
+        let text = format!("START_{}_END", "é".repeat(3000));
+        let path = std::path::Path::new("/tmp/single.txt");
+        let emitted = render(&text, 4096, path);
+        assert!(emitted.starts_with("START_"), "{emitted}");
+        assert!(emitted.ends_with("_END"), "{emitted}");
+        assert!(emitted.contains("omitted; re-read with clud tool run code/slice.py"));
     }
 }

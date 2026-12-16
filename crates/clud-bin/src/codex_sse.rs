@@ -195,9 +195,17 @@ fn parse_frame(raw: &str) -> Option<SseFrame> {
 struct CallState {
     index: Option<u32>,
     call_id: Option<String>,
+    /// `true` when `call_id` came from fallback `item.id` rather than
+    /// `item.call_id`, so a later `call_id` can replace it (#3277).
+    call_id_provisional: bool,
     name: Option<String>,
     /// Everything received so far, whether buffered or already emitted.
     arguments: String,
+    /// Non-empty `arguments` seeded on `response.output_item.added`, plus how
+    /// much of that seed has already been echoed back by subsequent deltas, so
+    /// single- or multi-chunk delta replays of the seed never double-append (#3278).
+    seeded_arguments: Option<String>,
+    seeded_delta_seen: usize,
     /// How much of `arguments` has been forwarded downstream.
     emitted: usize,
     closed: bool,
@@ -232,11 +240,13 @@ impl InBandFailure {
         let category = match code {
             Some("context_length_exceeded") => "context_length",
             Some("cyber_policy") => "policy",
-            _ if value
-                .pointer("/response/error/type")
-                .or_else(|| value.pointer("/error/type"))
-                .and_then(serde_json::Value::as_str)
-                == Some("invalid_request") =>
+            _ if matches!(
+                value
+                    .pointer("/response/error/type")
+                    .or_else(|| value.pointer("/error/type"))
+                    .and_then(serde_json::Value::as_str),
+                Some("invalid_request" | "invalid_request_error")
+            ) =>
             {
                 "malformed_request"
             }
@@ -291,6 +301,7 @@ pub struct StreamTranslator {
     thinking: Option<ThinkingState>,
     saw_tool_call: bool,
     has_text_delta: bool,
+    has_refusal_delta: bool,
     input_tokens: u64,
     saw_input_tokens: bool,
     output_tokens: u64,
@@ -327,6 +338,7 @@ impl StreamTranslator {
             thinking: None,
             saw_tool_call: false,
             has_text_delta: false,
+            has_refusal_delta: false,
             input_tokens: 0,
             saw_input_tokens: false,
             output_tokens: 0,
@@ -383,20 +395,24 @@ impl StreamTranslator {
         match kind.as_str() {
             "response.created" | "response.in_progress" => self.ensure_started(&mut out),
 
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 self.ensure_started(&mut out);
                 self.finalize_thinking(&mut out);
-                self.has_text_delta = true;
+                if kind == "response.refusal.delta" {
+                    self.has_refusal_delta = true;
+                } else {
+                    self.has_text_delta = true;
+                }
                 let key = text_key(&value);
                 let index = self.ensure_text_block(key, &mut out);
                 if let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str) {
                     out.push(text_delta_frame(index, delta));
                 }
             }
-            "response.content_part.done" | "response.output_text.done" => {
-                if let Some(index) = self.text_indices.get(&text_key(&value)).copied() {
-                    self.close_block(index, &mut out);
-                }
+            "response.content_part.done"
+            | "response.output_text.done"
+            | "response.refusal.done" => {
+                self.handle_text_part_done(&kind, &value, &mut out);
             }
 
             // --- reasoning -------------------------------------------------
@@ -422,40 +438,36 @@ impl StreamTranslator {
                 }
             }
 
-            "response.output_item.added" => {
-                self.ensure_started(&mut out);
-                let Some(item) = value.get("item") else {
-                    return out;
-                };
-                match item.get("type").and_then(serde_json::Value::as_str) {
-                    Some("function_call") => {
-                        self.finalize_thinking(&mut out);
-                        let slot = self.slot_for(&value, item);
-                        merge_identity(&mut self.calls[slot], item);
-                        if let Some(seed) =
-                            item.get("arguments").and_then(serde_json::Value::as_str)
-                        {
-                            self.calls[slot].arguments.push_str(seed);
-                        }
-                        self.saw_tool_call = true;
-                        self.open_call(slot, &mut out);
-                    }
-                    Some("reasoning") => {
-                        // Close any previous item so an unterminated block
-                        // cannot leak into this one.
-                        self.finalize_thinking(&mut out);
-                    }
-                    _ => {}
-                }
-            }
+            "response.output_item.added" => self.handle_output_item_added(&value, &mut out),
 
             "response.function_call_arguments.delta" => {
                 self.ensure_started(&mut out);
                 self.finalize_thinking(&mut out);
                 let slot = self.slot_for(&value, &serde_json::Value::Null);
-                self.saw_tool_call = true;
                 if let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str) {
-                    self.calls[slot].arguments.push_str(delta);
+                    let call = &mut self.calls[slot];
+                    let mut append = delta;
+                    if let Some(seed) = call.seeded_arguments.as_deref() {
+                        let remaining_seed = &seed[call.seeded_delta_seen..];
+                        if let Some(rest) = delta.strip_prefix(remaining_seed) {
+                            call.seeded_arguments = None;
+                            call.seeded_delta_seen = 0;
+                            append = rest;
+                        } else if remaining_seed.starts_with(delta) {
+                            call.seeded_delta_seen += delta.len();
+                            if call.seeded_delta_seen == seed.len() {
+                                call.seeded_arguments = None;
+                                call.seeded_delta_seen = 0;
+                            }
+                            append = "";
+                        } else {
+                            call.seeded_arguments = None;
+                            call.seeded_delta_seen = 0;
+                        }
+                    }
+                    if !append.is_empty() {
+                        call.arguments.push_str(append);
+                    }
                 }
                 self.flush_call_arguments(slot, &mut out);
             }
@@ -488,7 +500,6 @@ impl StreamTranslator {
                                 self.calls[slot].arguments = arguments.to_string();
                             }
                         }
-                        self.saw_tool_call = true;
                         self.open_call(slot, &mut out);
                         self.flush_call_arguments(slot, &mut out);
                         if let Some(index) = self.calls[slot].index {
@@ -545,6 +556,9 @@ impl StreamTranslator {
         let mut out = Vec::new();
         self.ensure_started(&mut out);
         self.finalize_thinking(&mut out);
+        for slot in 0..self.calls.len() {
+            self.flush_call_arguments(slot, &mut out);
+        }
         for index in std::mem::take(&mut self.open_blocks) {
             out.push(content_block_stop_frame(index));
         }
@@ -685,6 +699,61 @@ impl StreamTranslator {
         ));
     }
 
+    fn handle_text_part_done(
+        &mut self,
+        kind: &str,
+        value: &serde_json::Value,
+        out: &mut Vec<String>,
+    ) {
+        if kind == "response.refusal.done" && !self.has_refusal_delta {
+            if let Some(refusal) = value
+                .get("refusal")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                self.ensure_started(out);
+                self.finalize_thinking(out);
+                let index = self.ensure_text_block(text_key(value), out);
+                out.push(text_delta_frame(index, refusal));
+            }
+        }
+        if let Some(index) = self.text_indices.get(&text_key(value)).copied() {
+            self.close_block(index, out);
+        }
+    }
+
+    fn handle_output_item_added(&mut self, value: &serde_json::Value, out: &mut Vec<String>) {
+        self.ensure_started(out);
+        let Some(item) = value.get("item") else {
+            return;
+        };
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("function_call") => {
+                self.finalize_thinking(out);
+                let slot = self.slot_for(value, item);
+                merge_identity(&mut self.calls[slot], item);
+                if let Some(seed) = item.get("arguments").and_then(serde_json::Value::as_str) {
+                    if !seed.is_empty()
+                        && (self.calls[slot].arguments.is_empty()
+                            || seed.starts_with(self.calls[slot].arguments.as_str()))
+                    {
+                        self.calls[slot].arguments = seed.to_string();
+                        self.calls[slot].seeded_arguments = Some(seed.to_string());
+                        self.calls[slot].seeded_delta_seen = 0;
+                    }
+                }
+                self.open_call(slot, out);
+                self.flush_call_arguments(slot, out);
+            }
+            Some("reasoning") => {
+                // Close any previous item so an unterminated block
+                // cannot leak into this one.
+                self.finalize_thinking(out);
+            }
+            _ => {}
+        }
+    }
+
     fn ensure_text_block(&mut self, key: (i64, i64), out: &mut Vec<String>) -> u32 {
         if let Some(index) = self.text_indices.get(&key) {
             return *index;
@@ -793,6 +862,7 @@ impl StreamTranslator {
         let name = self.tool_names.get(&name).cloned().unwrap_or(name);
         let index = self.allocate_index();
         self.calls[slot].index = Some(index);
+        self.saw_tool_call = true;
         self.open_blocks.push(index);
         out.push(anthropic_frame(
             "content_block_start",
@@ -833,6 +903,7 @@ impl StreamTranslator {
     fn close_block(&mut self, index: u32, out: &mut Vec<String>) {
         if let Some(position) = self.open_blocks.iter().position(|open| *open == index) {
             self.open_blocks.remove(position);
+            self.text_indices.retain(|_, open_idx| *open_idx != index);
             out.push(content_block_stop_frame(index));
         }
     }
@@ -918,7 +989,7 @@ fn is_legal_tool_id_byte(byte: u8) -> bool {
 /// all mask to `a_b`). The masked-and-hashed form is itself always legal
 /// and within the length cap, so it takes the fast path -- and is therefore
 /// a fixed point -- on any later application.
-fn sanitize_tool_id(id: &str) -> String {
+pub(crate) fn sanitize_tool_id(id: &str) -> String {
     if !id.is_empty() && id.bytes().all(is_legal_tool_id_byte) {
         return codex_translate::shorten_identifier(id);
     }
@@ -947,11 +1018,6 @@ fn sanitize_tool_id(id: &str) -> String {
 }
 
 fn map_stop_reason(kind: &str, value: &serde_json::Value, saw_tool_call: bool) -> String {
-    // A turn that produced a tool call is a tool_use turn regardless of what
-    // the transport called it.
-    if saw_tool_call {
-        return "tool_use".to_string();
-    }
     let raw = value
         .pointer("/response/stop_reason")
         .and_then(serde_json::Value::as_str)
@@ -961,10 +1027,20 @@ fn map_stop_reason(kind: &str, value: &serde_json::Value, saw_tool_call: bool) -
                 .and_then(serde_json::Value::as_str)
         })
         .unwrap_or("");
-    if raw.is_empty() && kind == "response.incomplete" {
-        // An incomplete response with no stated reason is, in practice, a
-        // length cutoff.
-        return "max_tokens".to_string();
+    // #3278: an incomplete response (token cutoff or content filter) must NOT
+    // report `tool_use` and hand the harness truncated JSON to execute.
+    if kind == "response.incomplete" {
+        return match raw {
+            "content_filter" | "refusal" => "refusal",
+            "model_context_window_exceeded" => "model_context_window_exceeded",
+            _ => "max_tokens",
+        }
+        .to_string();
+    }
+    // A completed turn that produced a tool call is a tool_use turn regardless
+    // of what the transport called it.
+    if saw_tool_call {
+        return "tool_use".to_string();
     }
     match raw {
         "max_tokens" | "max_output_tokens" => "max_tokens",
@@ -996,9 +1072,9 @@ fn upstream_error_type(value: &serde_json::Value) -> &'static str {
     match (code, kind) {
         ("invalid_token" | "token_expired" | "invalid_api_key" | "unauthorized", _)
         | (_, "authentication_error" | "invalid_token") => "authentication_error",
-        ("cyber_policy", _) | ("invalid_request", _) | (_, "invalid_request") => {
-            "invalid_request_error"
-        }
+        ("cyber_policy", _)
+        | ("invalid_request" | "invalid_request_error", _)
+        | (_, "invalid_request" | "invalid_request_error") => "invalid_request_error",
         ("rate_limit_exceeded", _) => "rate_limit_error",
         // `usage_limit_reached` is how the ChatGPT backend spells an
         // exhausted plan; it is a billing condition, not a throttle.
@@ -1027,16 +1103,25 @@ fn upstream_error_message(kind: &str) -> &'static str {
 
 fn merge_identity(call: &mut CallState, item: &serde_json::Value) {
     // `call_id` is the identifier a follow-up tool_result must quote; `id` is
-    // the item's own handle. Prefer the former, accept the latter.
-    if call.call_id.is_none() {
-        if let Some(call_id) = item
-            .get("call_id")
+    // the item's own handle. Prefer `call_id` even if `id` arrived provisionally
+    // on an earlier `output_item.added` event (#3277).
+    if let Some(call_id) = item
+        .get("call_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        if call.call_id.is_none() || call.call_id_provisional {
+            call.call_id = Some(call_id.to_string());
+            call.call_id_provisional = false;
+        }
+    } else if call.call_id.is_none() {
+        if let Some(item_id) = item
+            .get("id")
             .and_then(serde_json::Value::as_str)
-            .or_else(|| item.get("id").and_then(serde_json::Value::as_str))
+            .filter(|id| !id.is_empty())
         {
-            if !call_id.is_empty() {
-                call.call_id = Some(call_id.to_string());
-            }
+            call.call_id = Some(item_id.to_string());
+            call.call_id_provisional = true;
         }
     }
     if call.name.is_none() {

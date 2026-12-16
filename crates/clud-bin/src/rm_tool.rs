@@ -127,6 +127,20 @@ pub fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 "--recursive" => options.recursive = true,
                 "--force" => options.force = true,
                 "--verbose" => options.verbose = true,
+                "--dir" => options.dir = true,
+                // Standard harmless GNU/POSIX `rm` flags accepted after
+                // `rm` -> `safe-rm` redirect (#3276); `--no-preserve-root`
+                // stays rejected.
+                "--one-file-system"
+                | "--preserve-root"
+                | "--preserve-root=all"
+                | "--interactive"
+                | "--interactive=never"
+                | "--interactive=no"
+                | "--interactive=none"
+                | "--interactive=once"
+                | "--interactive=always"
+                | "--interactive=yes" => {}
                 "--help" | "-h" => return Ok(None),
                 other if !other.starts_with("--") => {
                     for flag in other[1..].chars() {
@@ -135,6 +149,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                             'f' => options.force = true,
                             'v' => options.verbose = true,
                             'd' => options.dir = true,
+                            'i' | 'I' => {}
                             _ => return Err(format!("unknown option {other:?}")),
                         }
                     }

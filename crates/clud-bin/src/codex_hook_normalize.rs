@@ -74,7 +74,7 @@ pub fn run_global_normalization(verbose: bool) {
         return;
     };
     let clud_dir = home.join(".clud");
-    let hooks_path = home.join(".codex").join("hooks.json");
+    let hooks_path = crate::home::codex_home_dir(&home).join("hooks.json");
     let mut stderr = io::stderr().lock();
     if let Err(e) = run_at(&clud_dir, &hooks_path, &mut stderr, verbose) {
         if verbose {
@@ -137,6 +137,7 @@ pub fn run_at<W: Write + ?Sized>(
         }
     };
 
+    let before = json.clone();
     let changed = normalize_value(&mut json);
     if changed == 0 {
         return Ok(NormalizeOutcome { changed: 0 });
@@ -148,6 +149,11 @@ pub fn run_at<W: Write + ?Sized>(
         rewritten.push('\n');
     }
     std::fs::write(hooks_path, rewritten)?;
+    if let Some(codex_dir) = hooks_path.parent() {
+        let _ = crate::codex_cmd_scan_install::sync_hooks_trust_in_config(
+            codex_dir, hooks_path, &before, &json,
+        );
+    }
 
     let plural = if changed == 1 { "" } else { "s" };
     let _ = writeln!(

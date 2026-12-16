@@ -113,9 +113,13 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn for_process(cwd: std::path::PathBuf) -> Self {
-        let root = std::env::var_os("CODEX_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| crate::home::user_home().map(|home| home.join(".codex")));
+        let root = crate::home::user_home()
+            .map(|home| crate::home::codex_home_dir(&home))
+            .or_else(|| {
+                std::env::var_os("CODEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            });
         Self {
             patches: crate::prompt_patch::CodexPatches::new(root, cwd),
             ..Self::default()

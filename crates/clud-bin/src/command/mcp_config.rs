@@ -178,6 +178,15 @@ pub(super) fn codex_overrides_for(server: &serde_json::Value) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(",")
         ));
+        // #3276: match computer_use/mod.rs so Codex does not pause for
+        // approval on every `mcp__clud__board_*` call or time out on a cold
+        // `uv run` startup.
+        out.push("-c".to_string());
+        out.push(format!("mcp_servers.{SERVER_NAME}.startup_timeout_sec=180"));
+        out.push("-c".to_string());
+        out.push(format!(
+            "mcp_servers.{SERVER_NAME}.default_tools_approval_mode=\"approve\""
+        ));
     }
     out
 }
@@ -298,6 +307,10 @@ mod tests {
                 "mcp_servers.clud.env={PYTHONPATH=\"/p\",CLUD_BIN=\"/b/clud\"}",
                 "-c",
                 "mcp_servers.clud.env_vars=[\"CLUD_BOARD_ID\",\"CLUD_BOARD_PARENT\",\"CLUD_BOARD_OWNER\",\"CLUD_SESSION_ID\"]",
+                "-c",
+                "mcp_servers.clud.startup_timeout_sec=180",
+                "-c",
+                "mcp_servers.clud.default_tools_approval_mode=\"approve\"",
             ]
         );
         assert!(out.iter().all(|arg| !arg.contains('>')), "cmd.exe redirect");

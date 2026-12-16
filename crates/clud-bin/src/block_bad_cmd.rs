@@ -359,15 +359,21 @@ fn parse_hook_format(raw: &str) -> HookFormat {
     }
 }
 
+#[derive(Debug, Clone)]
+enum CapturedHookStdout {
+    Json(Value),
+    Raw(String),
+}
+
 std::thread_local! {
-    static HOOK_STDOUT_CAPTURE: std::cell::RefCell<Option<Option<Value>>> =
+    static HOOK_STDOUT_CAPTURE: std::cell::RefCell<Option<Option<CapturedHookStdout>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn emit_hook_stdout(value: Value) {
     let captured = HOOK_STDOUT_CAPTURE.with(|cell| {
         if let Some(slot) = cell.borrow_mut().as_mut() {
-            *slot = Some(value.clone());
+            *slot = Some(CapturedHookStdout::Json(value.clone()));
             true
         } else {
             false
@@ -381,9 +387,10 @@ pub(super) fn emit_hook_stdout(value: Value) {
 fn emit_hook_raw_stdout(text: &str) {
     let captured = HOOK_STDOUT_CAPTURE.with(|cell| {
         if let Some(slot) = cell.borrow_mut().as_mut() {
-            if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-                *slot = Some(parsed);
-            }
+            *slot = Some(match serde_json::from_str::<Value>(text) {
+                Ok(parsed) => CapturedHookStdout::Json(parsed),
+                Err(_) => CapturedHookStdout::Raw(text.to_string()),
+            });
             true
         } else {
             false
@@ -411,16 +418,28 @@ pub fn evaluate_antigravity_hook_payload(event: &str, raw_stdin: &str) -> Value 
     crate::antigravity_cli::hooks::translate_hook_output(event, captured.as_ref(), code)
 }
 
-fn run_with_captured_stdout(
+fn run_with_captured_stdout_raw(
     invocation: &HookInvocation,
     preloaded: Option<StdinRead>,
-) -> (Option<Value>, i32) {
+) -> (Option<CapturedHookStdout>, i32) {
     HOOK_STDOUT_CAPTURE.with(|cell| {
         *cell.borrow_mut() = Some(None);
     });
     let code = run_for_event_inner(invocation, preloaded);
     let captured = HOOK_STDOUT_CAPTURE.with(|cell| cell.borrow_mut().take().flatten());
     (captured, code)
+}
+
+fn run_with_captured_stdout(
+    invocation: &HookInvocation,
+    preloaded: Option<StdinRead>,
+) -> (Option<Value>, i32) {
+    let (captured, code) = run_with_captured_stdout_raw(invocation, preloaded);
+    let json = match captured {
+        Some(CapturedHookStdout::Json(val)) => Some(val),
+        _ => None,
+    };
+    (json, code)
 }
 
 /// Set to `1` to bypass command policy, never settings-change authority.
@@ -487,9 +506,10 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
         )
     {
         let stdin = read_stdin_bounded();
-        let is_antigravity = serde_json::from_str::<Value>(&stdin.text)
-            .ok()
-            .is_some_and(|value| crate::antigravity_cli::hooks::is_antigravity_payload(&value));
+        let parsed = serde_json::from_str::<Value>(&stdin.text).ok();
+        let is_antigravity = parsed
+            .as_ref()
+            .is_some_and(crate::antigravity_cli::hooks::is_antigravity_payload);
         if is_antigravity {
             let (captured, code) = run_with_captured_stdout(invocation, Some(stdin));
             let translated = crate::antigravity_cli::hooks::translate_hook_output(
@@ -500,9 +520,167 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             println!("{translated}");
             return 0;
         }
+        if invocation.event == PRE_TOOL_USE_EVENT {
+            return run_pretool_with_dedup(invocation, stdin, parsed.as_ref());
+        }
         return run_for_event_inner(invocation, Some(stdin));
     }
     run_for_event_inner(invocation, None)
+}
+
+fn run_pretool_with_dedup(
+    invocation: &HookInvocation,
+    stdin: StdinRead,
+    parsed: Option<&Value>,
+) -> i32 {
+    let dedup_ids = parsed.and_then(block_bad_cmd_dedup::extract_dedup_ids);
+    let serves_declared = serves_declared_hooks(invocation);
+    let scoped_key = dedup_ids.map(|(_, tool_use_id)| {
+        block_bad_cmd_dedup::scoped_tool_use_id(tool_use_id, serves_declared)
+    });
+    if let (Some((session_id, tool_use_id)), Some(key)) = (dedup_ids, scoped_key.as_deref()) {
+        if let Some(cached) = block_bad_cmd_dedup::lookup(session_id, key) {
+            append_log(&format!(
+                "PRETOOL-DEDUP-HIT tool_use_id={tool_use_id:?} exit={}",
+                cached.exit_code
+            ));
+            if let Some(stdout) = cached.stdout {
+                emit_hook_stdout(stdout);
+            } else if let Some(raw) = cached.raw_stdout {
+                emit_hook_raw_stdout(&raw);
+            }
+            if let Some(stderr) = cached.stderr {
+                eprintln!("{stderr}");
+            }
+            return cached.exit_code;
+        }
+    }
+    let tool_name = parsed
+        .and_then(|v| v.get("tool_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let explicit_codex = parsed.is_some_and(|v| is_explicit_codex_hook(v, tool_name));
+    let (captured, mut code) = run_with_captured_stdout_raw(invocation, Some(stdin));
+    let mut final_json: Option<Value> = None;
+    let mut final_raw: Option<String> = None;
+    let mut promoted_to_deny = false;
+    match captured {
+        Some(CapturedHookStdout::Json(val)) => {
+            if explicit_codex {
+                let (sanitized, escalated_deny) = sanitize_codex_pretool_stdout_checked(val);
+                if escalated_deny && code == 0 {
+                    code = 2;
+                    promoted_to_deny = true;
+                }
+                final_json = sanitized;
+            } else {
+                final_json = Some(val);
+            }
+        }
+        Some(CapturedHookStdout::Raw(raw)) => {
+            final_raw = Some(raw);
+        }
+        None => {}
+    }
+    let deny_stderr = (code == 2).then(|| {
+        final_json
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/hookSpecificOutput/permissionDecisionReason")
+                    .or_else(|| v.get("reason"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("Command blocked by PreToolUse hook.")
+            .to_string()
+    });
+    if let (Some((session_id, _)), Some(key)) = (dedup_ids, scoped_key.as_deref()) {
+        block_bad_cmd_dedup::record(
+            session_id,
+            key,
+            &block_bad_cmd_dedup::CachedVerdict {
+                exit_code: code,
+                stdout: final_json.clone(),
+                raw_stdout: final_raw.clone(),
+                stderr: deny_stderr.clone(),
+            },
+        );
+    }
+    if let Some(stdout) = final_json {
+        emit_hook_stdout(stdout);
+    } else if let Some(raw) = final_raw {
+        emit_hook_raw_stdout(&raw);
+    }
+    if promoted_to_deny {
+        if let Some(stderr) = deny_stderr {
+            eprintln!("{stderr}");
+        }
+    }
+    code
+}
+
+/// Strip Codex-unsupported `PreToolUse` fields (`permissionDecision: "allow"`
+/// without `updatedInput`, or `permissionDecision: "ask"`) so Codex 0.177+
+/// never rejects hook output as a protocol error (#3274).
+///
+/// A defensive `ask` is converted into a fail-closed `deny` (never silently
+/// downgraded to allow) and returns `escalated_deny = true`.
+fn sanitize_codex_pretool_stdout_checked(mut value: Value) -> (Option<Value>, bool) {
+    let Some(specific) = value
+        .get_mut("hookSpecificOutput")
+        .and_then(Value::as_object_mut)
+    else {
+        return (Some(value), false);
+    };
+    let decision = specific
+        .get("permissionDecision")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let has_updated_input = specific.get("updatedInput").is_some();
+    let mut escalated_deny = false;
+    match decision.as_deref() {
+        Some("allow") if !has_updated_input => {
+            specific.remove("permissionDecision");
+            specific.remove("permissionDecisionReason");
+        }
+        Some("ask") => {
+            // Codex rejects `permissionDecision: "ask"` (with or without
+            // `updatedInput`). Fail closed as `deny` rather than stripping to
+            // a silent allow.
+            specific.insert("permissionDecision".into(), Value::String("deny".into()));
+            specific.remove("updatedInput");
+            if !specific.contains_key("permissionDecisionReason") {
+                specific.insert(
+                    "permissionDecisionReason".into(),
+                    Value::String(
+                        "Blocked by PreToolUse hook (Codex does not support `ask` rewrites)."
+                            .into(),
+                    ),
+                );
+            }
+            escalated_deny = true;
+        }
+        _ => {}
+    }
+    let has_useful_field = specific.keys().any(|key| key != "hookEventName");
+    if has_useful_field {
+        (Some(value), escalated_deny)
+    } else {
+        (None, escalated_deny)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sanitize_codex_pretool_stdout(value: Value) -> Option<Value> {
+    sanitize_codex_pretool_stdout_checked(value).0
+}
+
+/// Extract shell command text from `tool_input` across Claude (`command`),
+/// Codex (`cmd` / `command`), PowerShell (`script`), and Antigravity (`CommandLine`) schemas.
+pub(super) fn shell_command_from_input(tool_input: Option<&Value>) -> Option<&str> {
+    let obj = tool_input?.as_object()?;
+    ["command", "cmd", "script", "CommandLine"]
+        .iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
 }
 
 #[expect(
@@ -776,205 +954,20 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
             }
         }
     }
-    // #2233: count shell read-hops per file, not per command. An agent that
-    // has sliced one file N times is hunting without a map; the N+1-th slice
-    // is denied with a pointer to `code/outline.py`. Fail-open.
-    if event == PRE_TOOL_USE_EVENT {
-        if block_bad_cmd_hop::opts_out(&payload.command) {
-            append_log(&format!(
-                "FILE-HOP-GUARD-OVERRIDE: {} in command: file-hop guard bypassed                  for tool_name={:?}",
-                block_bad_cmd_hop::ALLOW_TOKEN,
-                payload.tool_name
-            ));
-        } else if let Some(reason) = block_bad_cmd_hop::reason(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-            &payload.cwd,
-        ) {
-            append_log(&format!("FILE-HOP-GUARD-BLOCKED: {reason}"));
-            emit_hook_stdout(deny_json(&reason));
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    // #2233: `pgrep -a` / `ps ... args` print each match's whole command line,
-    // and a gate or build process carries its heredoc in argv. Past a few
-    // unbounded dumps per session the next distinct one is refused once with
-    // the width-bounded form of the pipeline it just wrote. Fail-open.
-    if event == PRE_TOOL_USE_EVENT {
-        if block_bad_cmd_proc_scan::opts_out(&payload.command) {
-            append_log(&format!(
-                "PROC-SCAN-GUARD-OVERRIDE: {} in command: proc-scan guard bypassed for tool_name={:?}",
-                block_bad_cmd_proc_scan::ALLOW_TOKEN,
-                payload.tool_name
-            ));
-        } else if let Some(reason) = block_bad_cmd_proc_scan::reason(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-        ) {
-            append_log(&format!("PROC-SCAN-GUARD-BLOCKED: {reason}"));
-            emit_hook_stdout(deny_json(&reason));
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    // #2233: past a couple of raw `git status` reads in one checkout the next
-    // distinct one is refused once with the exact `git/state.py` call.
-    if event == PRE_TOOL_USE_EVENT && git_state_guard_denies(&payload) {
-        return 2;
-    }
-    // #2233: a multi-range shell read hunt (`sed -n` over several disjoint
-    // windows in one call) lands every window in the transcript, where each
-    // later request re-sends it. Past a few per session the hunt is refused
-    // once with the exact `code/slice.py` call for the ranges it named.
-    // Fail-open.
-    if event == PRE_TOOL_USE_EVENT {
-        if block_bad_cmd_hunt::opts_out(
-            payload
-                .tool_input
-                .as_ref()
-                .and_then(|input| input.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ) {
-            append_log(&format!(
-                "READ-HUNT-GUARD-OVERRIDE: {} in command: read-hunt guard bypassed for tool_name={:?}",
-                block_bad_cmd_hunt::ALLOW_TOKEN,
-                payload.tool_name
-            ));
-        } else if let Some(reason) = block_bad_cmd_hunt::reason(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-            &payload.cwd,
-        ) {
-            append_log(&format!("READ-HUNT-GUARD-BLOCKED: {reason}"));
-            emit_hook_stdout(deny_json(&reason));
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    // #2233: one `sed -n A,Bp` range that would print more than the bounded
-    // reader's cap lands all of it in the transcript, where every later request
-    // re-sends it. Past a few per session the next distinct oversized read is
-    // refused once with the exact `code/slice.py` call for the range it named.
-    // Fail-open.
-    if event == PRE_TOOL_USE_EVENT {
-        if block_bad_cmd_slice::opts_out(
-            payload
-                .tool_input
-                .as_ref()
-                .and_then(|input| input.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ) {
-            append_log(&format!(
-                "READ-SLICE-GUARD-OVERRIDE: {} in command: read-slice guard bypassed for tool_name={:?}",
-                block_bad_cmd_slice::ALLOW_TOKEN,
-                payload.tool_name
-            ));
-        } else if let Some(reason) = block_bad_cmd_slice::reason(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-            &payload.cwd,
-        ) {
-            append_log(&format!("READ-SLICE-GUARD-BLOCKED: {reason}"));
-            emit_hook_stdout(deny_json(&reason));
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    // #2233: a Read of a file whose bytes are unchanged since the same read in
-    // this session returns nothing new, and every later request pays for it
-    // again. Refused with the bounded alternatives named; fails open.
-    if event == PRE_TOOL_USE_EVENT {
-        if let Some(reason) = block_bad_cmd_reread::reason(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-        ) {
-            append_log(&format!("REREAD-GUARD-BLOCKED: {reason}"));
-            emit_hook_stdout(deny_json(&reason));
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    // #2233: a `Read` of a persisted tool output (Claude's
-    // `tool-results/<id>.txt` spill) re-injects an artifact the transcript
-    // deliberately kept as a 2 KB preview. The first whole-file read of one is
-    // refused once with the bounded alternatives; a ranged read or a retry
-    // passes. Fail open.
-    if event == PRE_TOOL_USE_EVENT {
-        if let Some(reason) = block_bad_cmd_persisted::reason(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-        ) {
-            append_log(&format!("PERSISTED-READ-BLOCKED: {reason}"));
-            emit_hook_stdout(deny_json(&reason));
-            eprintln!("{reason}");
-            return 2;
-        }
-    }
-    // #2233: an image read is retained forever, so N views of one screenshot
-    // path cost N frames on every later request. Past half the limit the call
-    // gets an advisory note; past the limit one refusal, then the retry runs.
-    let mut image_note: Option<String> = None;
-    if event == PRE_TOOL_USE_EVENT {
-        match block_bad_cmd_imgview::outcome(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-            &payload.cwd,
-        ) {
-            block_bad_cmd_imgview::Outcome::Deny(reason) => {
-                append_log(&format!("IMAGE-VIEW-BLOCKED: {reason}"));
+    // #2233 / #1988 / #2122 / #3275: soft context-hygiene guards. On Codex
+    // (where shell commands are the primary file reader and a PreToolUse deny
+    // throws an uncaught `Script error:` aborting the JS `exec` batch), these
+    // emit non-blocking `additionalContext` advisories unless
+    // `CLUD_CODEX_STRICT_HYGIENE=1` is set.
+    let hygiene_note = if event == PRE_TOOL_USE_EVENT {
+        let advisory_only = codex_advisory_hygiene(raw_payload, &payload.tool_name);
+        match evaluate_hygiene_guards(&payload, raw_payload, advisory_only) {
+            Ok(note) => note,
+            Err(reason) => {
                 emit_hook_stdout(deny_json(&reason));
                 eprintln!("{reason}");
                 return 2;
             }
-            block_bad_cmd_imgview::Outcome::Note(note) => image_note = Some(note),
-            block_bad_cmd_imgview::Outcome::Allow => {}
-        }
-    }
-
-    // #2233: `gh run view --log[-failed]` keeps a whole job log in the
-    // transcript, and every later request re-sends it. Past the limit the next
-    // distinct run's raw log is refused once with the bundled bounded reader
-    // (`github/ci_failure_report.py`: <=8 KiB summary + a private artifact).
-    let mut ci_log_note: Option<String> = None;
-    if event == PRE_TOOL_USE_EVENT {
-        match block_bad_cmd_cilog::outcome(
-            &payload.tool_name,
-            payload.tool_input.as_ref(),
-            payload.session_id.as_deref(),
-        ) {
-            block_bad_cmd_cilog::Outcome::Deny(reason) => {
-                append_log(&format!("CI-LOG-GUARD-BLOCKED: {reason}"));
-                emit_hook_stdout(deny_json(&reason));
-                eprintln!("{reason}");
-                return 2;
-            }
-            block_bad_cmd_cilog::Outcome::Note(note) => ci_log_note = Some(note),
-            block_bad_cmd_cilog::Outcome::Allow => {}
-        }
-    }
-
-    // #1988/#2122: classify the call; an advisory note rides on the final
-    // allow, and the one escalation deny is returned here.
-    let verify_note = if event == PRE_TOOL_USE_EVENT {
-        match block_bad_cmd_verify_ratio::verdict(&payload, raw_payload) {
-            Some(block_bad_cmd_verify_ratio::Verdict::Deny(reason)) => {
-                append_log(&format!("VERIFY-RATIO-ESCALATED: {reason}"));
-                emit_hook_stdout(deny_json(&reason));
-                eprintln!("{reason}");
-                return 2;
-            }
-            Some(block_bad_cmd_verify_ratio::Verdict::Note(note)) => Some(note),
-            None => None,
         }
     } else {
         None
@@ -1257,7 +1250,8 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         && payload.agent_type.as_deref() != Some(block_bad_cmd_grind_caps::GATE)
         // Codex may ignore `updatedInput` and run the original `cd`
         // (fail open), so it keeps the deny until that is verified.
-        && !is_codex_session();
+        && !is_codex_session()
+        && !is_explicit_codex_hook(raw_payload, &payload.tool_name);
     if evaluation.reason.is_none() {
         match block_cd_denial(&payload, &config, may_substitute) {
             Some(CdVerdict::Deny(reason)) => evaluation.reason = Some(reason),
@@ -1392,25 +1386,44 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
             return 2;
         };
         *command = Value::String(rewritten_command.clone());
+        let explicit_codex = is_explicit_codex_hook(raw_payload, &payload.tool_name);
+        if explicit_codex && !input.contains_key("command") {
+            input.insert(
+                "command".to_string(),
+                Value::String(rewritten_command.clone()),
+            );
+        }
         // #1087: the rewrite proves the *removal* is safe, nothing else. When
         // the command carries other, unvetted statements (`… && git push
         // --force …`), a blanket `allow` would launder them past the user's
         // permission prompt. Scope the allow to the removal-only case (#963's
         // `SP=/tmp/x; rm -rf "$SP"/*` still auto-allows); otherwise emit the
-        // rewrite as `ask` so the harness applies its normal decision to the
-        // rest.
+        // rewrite as `ask` on Claude, or deny cleanly on Codex (which rejects
+        // `permissionDecision: "ask"` with `updatedInput`, #3274).
         let decision = if rewrite_only_covers_removals(
             &payload.command,
             shell_dialect_for_payload(&payload),
         ) {
             allow_with_updated_input_json(updated_input)
+        } else if explicit_codex {
+            let reason = "Blocked unsafe compound removal: separate the deletion into its own `safe-rm` call using a literal path.";
+            emit_hook_stdout(deny_json(reason));
+            eprintln!(
+                "[block-bad-cmd hook] refusing to run {:?}: {reason}",
+                payload.tool_name
+            );
+            return 2;
         } else {
             append_log(
                 "rm_variable_resolution=rewrite_scoped_to_ask (compound has unvetted statements)",
             );
             ask_with_updated_input_json(updated_input)
         };
+        for capture in &evaluation.git_path_captures {
+            report_git_path_capture_to_daemon(capture, repo_root.as_deref());
+        }
         emit_hook_stdout(with_hook_notice(decision, event, &payload));
+        return 0;
     }
 
     // zackees/clud#532: the command is actually going to run, so any git
@@ -1426,15 +1439,21 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         let Some(mut updated) = payload.tool_input.clone() else {
             return block_bad_cmd_gate::gate_deny("cannot rewrite a payload without tool_input");
         };
-        let Some(command) = updated
-            .as_object_mut()
-            .and_then(|input| command_text_mut(input, &payload.tool_name))
-        else {
+        let Some(input) = updated.as_object_mut() else {
+            return block_bad_cmd_gate::gate_deny(
+                "cannot rewrite a payload without an object tool_input",
+            );
+        };
+        let Some(command) = command_text_mut(input, &payload.tool_name) else {
             return block_bad_cmd_gate::gate_deny(
                 "cannot rewrite a payload without a string command, script or cmd",
             );
         };
-        *command = Value::String(rewritten);
+        *command = Value::String(rewritten.clone());
+        if is_explicit_codex_hook(raw_payload, &payload.tool_name) && !input.contains_key("command")
+        {
+            input.insert("command".to_string(), Value::String(rewritten));
+        }
         let output = with_hook_notice(allow_with_updated_input_json(updated), event, &payload);
         emit_hook_stdout(output);
         return 0;
@@ -1442,8 +1461,12 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
 
     // A command that only runs `safe-rm` needs no
     // permission prompt; the tools enforce the session's roots themselves.
+    // On Codex, bare `permissionDecision: "allow"` without `updatedInput` is
+    // rejected as a hook protocol error (#3274), so fall through to normal
+    // empty-stdout / advisory allow.
     if posix_shell
         && evaluation.rewritten_command.is_none()
+        && !is_explicit_codex_hook(raw_payload, &payload.tool_name)
         && block_bad_cmd_rm_redirect::rm_tool_only(&payload.command)
     {
         append_log("allowed: safe-rm only");
@@ -1455,13 +1478,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     let stomp_note = (event == PRE_TOOL_USE_EVENT)
         .then(|| block_bad_cmd_stomp::advisory_note(raw_payload, &payload))
         .flatten();
-    if let Some(note) = merge_notes(
-        merge_notes(
-            merge_notes(merge_notes(verify_note, image_note), ci_log_note),
-            poll_note,
-        ),
-        stomp_note,
-    ) {
+    if let Some(note) = merge_notes(merge_notes(hygiene_note, poll_note), stomp_note) {
         append_log("allowed with an advisory note");
         let output = block_bad_cmd_verify_ratio::context_json(&note);
         emit_hook_stdout(with_hook_notice(output, event, &payload));
@@ -1475,38 +1492,172 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     0
 }
 
-/// #2233: `git status` prints part of a checkout's state and every later
-/// request re-sends it. Past a couple of raw reads in one checkout the next
-/// distinct one is refused once with the exact `git/state.py` call, which
-/// prints the whole state capped. Fail-open. Returns `true` when it printed a
-/// denial.
-fn git_state_guard_denies(payload: &HookPayloadView) -> bool {
-    let command = payload
-        .tool_input
-        .as_ref()
-        .and_then(|input| input.get("command"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if block_bad_cmd_gitstate::opts_out(command) {
+/// Record one hygiene guard refusal: returns `Err(reason)` in blocking mode,
+/// or folds into `advisory` (non-blocking `additionalContext`) on Codex (#3275).
+fn apply_hygiene_refusal(
+    tag: &str,
+    reason: String,
+    advisory_only: bool,
+    advisory: &mut Option<String>,
+) -> Result<(), String> {
+    if advisory_only {
+        append_log(&format!("{tag}-ADVISORY: {reason}"));
+        *advisory = merge_notes(advisory.take(), Some(reason));
+        Ok(())
+    } else {
+        append_log(&format!("{tag}-BLOCKED: {reason}"));
+        Err(reason)
+    }
+}
+
+/// Evaluate all soft context-hygiene guards (`file-hop`, `proc-scan`,
+/// `git-state`, `read-hunt`, `read-slice`/`cat`, `reread`, `persisted`,
+/// `image-view`, `ci-log`, `verify-ratio`). Returns `Ok(advisory_note)` when
+/// allowed, or `Err(reason)` when blocked.
+fn evaluate_hygiene_guards(
+    payload: &HookPayloadView,
+    raw_payload: &Value,
+    advisory_only: bool,
+) -> Result<Option<String>, String> {
+    let mut note: Option<String> = None;
+    let cmd = shell_command_from_input(payload.tool_input.as_ref()).unwrap_or(&payload.command);
+
+    if block_bad_cmd_hop::opts_out(cmd) {
         append_log(&format!(
-            "GIT-STATE-GUARD-OVERRIDE: {} in command: git-state guard bypassed for tool_name={:?}",
-            block_bad_cmd_gitstate::ALLOW_TOKEN,
+            "FILE-HOP-GUARD-OVERRIDE: {} in command for tool_name={:?}",
+            block_bad_cmd_hop::ALLOW_TOKEN,
             payload.tool_name
         ));
-        return false;
-    }
-    let Some(reason) = block_bad_cmd_gitstate::reason(
+    } else if let Some(reason) = block_bad_cmd_hop::reason(
         &payload.tool_name,
         payload.tool_input.as_ref(),
         payload.session_id.as_deref(),
         &payload.cwd,
-    ) else {
-        return false;
-    };
-    append_log(&format!("GIT-STATE-GUARD-BLOCKED: {reason}"));
-    emit_hook_stdout(deny_json(&reason));
-    eprintln!("{reason}");
-    true
+    ) {
+        apply_hygiene_refusal("FILE-HOP-GUARD", reason, advisory_only, &mut note)?;
+    }
+
+    if block_bad_cmd_proc_scan::opts_out(cmd) {
+        append_log(&format!(
+            "PROC-SCAN-GUARD-OVERRIDE: {} in command for tool_name={:?}",
+            block_bad_cmd_proc_scan::ALLOW_TOKEN,
+            payload.tool_name
+        ));
+    } else if let Some(reason) = block_bad_cmd_proc_scan::reason(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+    ) {
+        apply_hygiene_refusal("PROC-SCAN-GUARD", reason, advisory_only, &mut note)?;
+    }
+
+    if block_bad_cmd_gitstate::opts_out(cmd) {
+        append_log(&format!(
+            "GIT-STATE-GUARD-OVERRIDE: {} in command for tool_name={:?}",
+            block_bad_cmd_gitstate::ALLOW_TOKEN,
+            payload.tool_name
+        ));
+    } else if let Some(reason) = block_bad_cmd_gitstate::reason(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+        &payload.cwd,
+    ) {
+        apply_hygiene_refusal("GIT-STATE-GUARD", reason, advisory_only, &mut note)?;
+    }
+
+    evaluate_read_and_verify_hygiene(payload, raw_payload, cmd, advisory_only, &mut note)?;
+    Ok(note)
+}
+
+fn evaluate_read_and_verify_hygiene(
+    payload: &HookPayloadView,
+    raw_payload: &Value,
+    cmd: &str,
+    advisory_only: bool,
+    note: &mut Option<String>,
+) -> Result<(), String> {
+    if block_bad_cmd_hunt::opts_out(cmd) {
+        append_log(&format!(
+            "READ-HUNT-GUARD-OVERRIDE: {} in command for tool_name={:?}",
+            block_bad_cmd_hunt::ALLOW_TOKEN,
+            payload.tool_name
+        ));
+    } else if let Some(reason) = block_bad_cmd_hunt::reason(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+        &payload.cwd,
+    ) {
+        apply_hygiene_refusal("READ-HUNT-GUARD", reason, advisory_only, note)?;
+    }
+
+    if block_bad_cmd_slice::opts_out(cmd) {
+        append_log(&format!(
+            "READ-SLICE-GUARD-OVERRIDE: {} in command for tool_name={:?}",
+            block_bad_cmd_slice::ALLOW_TOKEN,
+            payload.tool_name
+        ));
+    } else if let Some(reason) = block_bad_cmd_slice::reason(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+        &payload.cwd,
+    ) {
+        apply_hygiene_refusal("READ-SLICE-GUARD", reason, advisory_only, note)?;
+    }
+
+    if let Some(reason) = block_bad_cmd_reread::reason(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+    ) {
+        apply_hygiene_refusal("REREAD-GUARD", reason, advisory_only, note)?;
+    }
+
+    if let Some(reason) = block_bad_cmd_persisted::reason(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+    ) {
+        apply_hygiene_refusal("PERSISTED-READ", reason, advisory_only, note)?;
+    }
+
+    match block_bad_cmd_imgview::outcome(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+        &payload.cwd,
+    ) {
+        block_bad_cmd_imgview::Outcome::Deny(reason) => {
+            apply_hygiene_refusal("IMAGE-VIEW", reason, advisory_only, note)?;
+        }
+        block_bad_cmd_imgview::Outcome::Note(n) => *note = merge_notes(note.take(), Some(n)),
+        block_bad_cmd_imgview::Outcome::Allow => {}
+    }
+
+    match block_bad_cmd_cilog::outcome(
+        &payload.tool_name,
+        payload.tool_input.as_ref(),
+        payload.session_id.as_deref(),
+    ) {
+        block_bad_cmd_cilog::Outcome::Deny(reason) => {
+            apply_hygiene_refusal("CI-LOG-GUARD", reason, advisory_only, note)?;
+        }
+        block_bad_cmd_cilog::Outcome::Note(n) => *note = merge_notes(note.take(), Some(n)),
+        block_bad_cmd_cilog::Outcome::Allow => {}
+    }
+
+    match block_bad_cmd_verify_ratio::verdict(payload, raw_payload) {
+        Some(block_bad_cmd_verify_ratio::Verdict::Deny(reason)) => {
+            apply_hygiene_refusal("VERIFY-RATIO", reason, advisory_only, note)?;
+        }
+        Some(block_bad_cmd_verify_ratio::Verdict::Note(n)) => {
+            *note = merge_notes(note.take(), Some(n));
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1829,11 +1980,68 @@ fn tier_b_fire_targets(
     targets
 }
 
-/// Whether this hook runs for a Codex session: Codex has no hook-argument
-/// surface, so it is detected by the absence of Claude Code's project-dir env
-/// var.
+/// Explicit harness marker set by `runner.rs` (`codex`, `claude`, etc.).
+pub const HARNESS_ENV: &str = "CLUD_HARNESS";
+/// Set to `1` to re-enable blocking soft hygiene guards on Codex (#3275).
+pub const CODEX_STRICT_HYGIENE_ENV: &str = "CLUD_CODEX_STRICT_HYGIENE";
+
+/// Whether this hook runs for a Codex session: prefers explicit `CLUD_HARNESS`,
+/// falling back to the absence of Claude Code's `CLAUDE_PROJECT_DIR` for bare
+/// `codex` sessions launched outside `clud`.
 fn is_codex_session() -> bool {
-    codex_without_project_dir(std::env::var_os("CLAUDE_PROJECT_DIR").as_deref())
+    is_codex_session_from_env(
+        std::env::var(HARNESS_ENV).ok().as_deref(),
+        std::env::var_os("CLAUDE_PROJECT_DIR").as_deref(),
+    )
+}
+
+pub(crate) fn is_codex_session_from_env(
+    harness: Option<&str>,
+    project_dir: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(harness) = harness.map(str::trim).filter(|s| !s.is_empty()) {
+        return harness.eq_ignore_ascii_case("codex");
+    }
+    codex_without_project_dir(project_dir)
+}
+
+/// Positive Codex signal used for Codex wire-protocol compliance (#3274) and
+/// non-blocking soft hygiene advisories (#3275), so minimal test harnesses
+/// without `CLAUDE_PROJECT_DIR` keep their existing Claude behavior.
+pub(crate) fn is_explicit_codex_hook(raw_payload: &Value, tool_name: &str) -> bool {
+    if let Ok(harness) = std::env::var(HARNESS_ENV) {
+        let trimmed = harness.trim();
+        if !trimmed.is_empty() {
+            return trimmed.eq_ignore_ascii_case("codex");
+        }
+    }
+    let codex_env = [
+        "CODEX_THREAD_ID",
+        "CODEX_SANDBOX",
+        "CODEX_CI",
+        "CODEX_MANAGED_BY_NPM",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+    if codex_env {
+        return true;
+    }
+    if raw_payload
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+    {
+        return true;
+    }
+    matches!(
+        block_bad_cmd_gate::tool_basename(tool_name).as_str(),
+        "exec_command" | "shell_command"
+    )
+}
+
+fn codex_advisory_hygiene(raw_payload: &Value, tool_name: &str) -> bool {
+    is_explicit_codex_hook(raw_payload, tool_name)
+        && std::env::var(CODEX_STRICT_HYGIENE_ENV).ok().as_deref() != Some("1")
 }
 
 pub(crate) fn codex_without_project_dir(project_dir: Option<&std::ffi::OsStr>) -> bool {
@@ -4415,6 +4623,8 @@ mod block_bad_cmd_stale_upstream;
 #[path = "block_bad_cmd_pr_checks.rs"]
 mod block_bad_cmd_pr_checks;
 
+#[path = "block_bad_cmd_dedup.rs"]
+mod block_bad_cmd_dedup;
 #[path = "block_bad_cmd_repeat.rs"]
 mod block_bad_cmd_repeat;
 
@@ -8066,5 +8276,123 @@ mod tests {
         });
         let stop_out = evaluate_antigravity_hook_payload("Stop", &stop_payload.to_string());
         assert_eq!(stop_out["decision"], "allow", "{stop_out}");
+    }
+
+    #[test]
+    fn sanitize_codex_pretool_stdout_strips_unsupported_allow_and_ask() {
+        // Bare permissionDecision: "allow" without updatedInput -> dropped (#3274).
+        assert_eq!(sanitize_codex_pretool_stdout(allow_json("safe-rm")), None);
+        // permissionDecision: "ask" with updatedInput -> fail closed as deny (#3274).
+        let (ask_out, escalated) = sanitize_codex_pretool_stdout_checked(
+            ask_with_updated_input_json(json!({"command": "x"})),
+        );
+        assert!(escalated);
+        let ask_out = ask_out.expect("ask should fail closed as deny");
+        assert_eq!(ask_out["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(ask_out["hookSpecificOutput"].get("updatedInput").is_none());
+        // allow WITH updatedInput survives.
+        let rewrite = allow_with_updated_input_json(json!({"command": "safe-rm x"}));
+        assert_eq!(
+            sanitize_codex_pretool_stdout(rewrite.clone()),
+            Some(rewrite)
+        );
+        // deny survives.
+        let deny = deny_json("blocked");
+        assert_eq!(sanitize_codex_pretool_stdout(deny.clone()), Some(deny));
+        // Bare allow carrying additionalContext strips allow but keeps context.
+        let with_ctx = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "additionalContext": "heads up"
+            }
+        });
+        let cleaned = sanitize_codex_pretool_stdout(with_ctx).unwrap();
+        assert!(cleaned["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none());
+        assert_eq!(
+            cleaned["hookSpecificOutput"]["additionalContext"],
+            "heads up"
+        );
+    }
+
+    #[test]
+    fn codex_session_detection_and_advisory_hygiene_behave_as_designed() {
+        use std::ffi::OsStr;
+        assert!(is_codex_session_from_env(
+            Some("codex"),
+            Some(OsStr::new("/leaked/claude/dir"))
+        ));
+        assert!(!is_codex_session_from_env(Some("claude"), None));
+        assert!(is_codex_session_from_env(None, None));
+        assert!(!is_codex_session_from_env(None, Some(OsStr::new("/repo"))));
+
+        // Positive Codex detection via turn_id and exec_command.
+        assert!(is_explicit_codex_hook(
+            &json!({"turn_id": "turn-1", "tool_name": "Bash"}),
+            "Bash"
+        ));
+        assert!(is_explicit_codex_hook(&json!({}), "exec_command"));
+
+        // Advisory-only mode folds hygiene refusal into note instead of Err.
+        let mut advisory = None;
+        apply_hygiene_refusal("FILE-HOP-GUARD", "hop note".into(), true, &mut advisory).unwrap();
+        assert_eq!(advisory.as_deref(), Some("hop note"));
+
+        // Strict mode returns Err.
+        let mut strict_note = None;
+        assert_eq!(
+            apply_hygiene_refusal("FILE-HOP-GUARD", "hop deny".into(), false, &mut strict_note),
+            Err("hop deny".to_string())
+        );
+
+        // Unified command extractor handles command, cmd, script, and CommandLine.
+        assert_eq!(
+            shell_command_from_input(Some(&json!({"cmd": "ls"}))),
+            Some("ls")
+        );
+        assert_eq!(
+            shell_command_from_input(Some(&json!({"command": "pwd"}))),
+            Some("pwd")
+        );
+        assert_eq!(
+            shell_command_from_input(Some(&json!({"script": "dir"}))),
+            Some("dir")
+        );
+        assert_eq!(
+            shell_command_from_input(Some(&json!({"CommandLine": "echo hi"}))),
+            Some("echo hi")
+        );
+    }
+
+    #[test]
+    fn dedup_scopes_separate_policy_and_declared_passes_and_preserve_raw_stdout() {
+        // #3274: Claude's CLUD_HOOK_DISPATCH=1 invokes both bare policy pass
+        // (`serves_declared = false`) and compiled `--event PreToolUse`
+        // (`serves_declared = true`) with the same tool_use_id; they must get
+        // distinct dedup keys so Tier B hooks are never bypassed.
+        let policy_key = block_bad_cmd_dedup::scoped_tool_use_id("call-99", false);
+        let declared_key = block_bad_cmd_dedup::scoped_tool_use_id("call-99", true);
+        assert_ne!(policy_key, declared_key);
+        assert_eq!(
+            block_bad_cmd_dedup::extract_dedup_ids(&json!({
+                "session_id": "s1",
+                "toolUseId": "call-camel"
+            })),
+            Some(("s1", "call-camel"))
+        );
+
+        // Non-JSON raw stdout from a Tier B hook must be captured instead of
+        // silently dropped when HOOK_STDOUT_CAPTURE is active.
+        HOOK_STDOUT_CAPTURE.with(|cell| {
+            *cell.borrow_mut() = Some(None);
+        });
+        emit_hook_raw_stdout("plain text denial\n");
+        let captured = HOOK_STDOUT_CAPTURE.with(|cell| cell.borrow_mut().take().flatten());
+        match captured {
+            Some(CapturedHookStdout::Raw(text)) => assert_eq!(text, "plain text denial\n"),
+            other => panic!("expected CapturedHookStdout::Raw, got {other:?}"),
+        }
     }
 }

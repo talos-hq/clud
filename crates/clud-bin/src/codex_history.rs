@@ -8,7 +8,7 @@
 //! turn so another request for the same conversation cannot observe a partial
 //! compaction replacement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use kernal_api::hash::Sha256Hasher as Sha256;
@@ -156,6 +156,12 @@ pub enum HistoryError {
     HistoryLimit,
 }
 
+#[derive(Debug, Default)]
+struct StoreInner {
+    map: HashMap<String, Arc<Mutex<ConversationHistory>>>,
+    recency: VecDeque<String>,
+}
+
 /// Thread-safe collection of per-conversation transcripts.
 ///
 /// There is intentionally no long-lived global singleton. The bridge owns this
@@ -164,7 +170,7 @@ pub enum HistoryError {
 #[derive(Debug, Clone)]
 pub struct ConversationStore {
     limits: HistoryLimits,
-    conversations: Arc<Mutex<HashMap<String, Arc<Mutex<ConversationHistory>>>>>,
+    conversations: Arc<Mutex<StoreInner>>,
 }
 
 impl Default for ConversationStore {
@@ -177,7 +183,7 @@ impl ConversationStore {
     pub fn new(limits: HistoryLimits) -> Self {
         Self {
             limits,
-            conversations: Arc::new(Mutex::new(HashMap::new())),
+            conversations: Arc::new(Mutex::new(StoreInner::default())),
         }
     }
 
@@ -194,15 +200,24 @@ impl ConversationStore {
     ) -> Result<T, HistoryError> {
         validate_conversation_id(conversation_id)?;
         let conversation = {
-            let mut conversations = lock(&self.conversations);
-            if let Some(conversation) = conversations.get(conversation_id) {
-                Arc::clone(conversation)
+            let mut store = lock(&self.conversations);
+            if let Some(conversation) = store.map.get(conversation_id).cloned() {
+                touch_recency(&mut store.recency, conversation_id);
+                conversation
             } else {
-                if conversations.len() >= self.limits.max_conversations {
+                if self.limits.max_conversations == 0 {
                     return Err(HistoryError::ConversationLimit);
                 }
+                while store.map.len() >= self.limits.max_conversations {
+                    if !evict_lru_idle(&mut store) {
+                        return Err(HistoryError::ConversationLimit);
+                    }
+                }
                 let conversation = Arc::new(Mutex::new(ConversationHistory::new(self.limits)));
-                conversations.insert(conversation_id.to_string(), Arc::clone(&conversation));
+                store
+                    .map
+                    .insert(conversation_id.to_string(), Arc::clone(&conversation));
+                store.recency.push_back(conversation_id.to_string());
                 conversation
             }
         };
@@ -212,17 +227,46 @@ impl ConversationStore {
 
     /// Evict all history at the bridge session boundary.
     pub fn clear(&self) {
-        lock(&self.conversations).clear();
+        let mut store = lock(&self.conversations);
+        store.map.clear();
+        store.recency.clear();
     }
 
     /// Evict every child key belonging to one Claude session.
     pub fn clear_session(&self, session_prefix: &str) {
-        lock(&self.conversations).retain(|key, _| !key.starts_with(session_prefix));
+        let mut store = lock(&self.conversations);
+        store.map.retain(|key, _| !key.starts_with(session_prefix));
+        store.recency.retain(|key| !key.starts_with(session_prefix));
     }
 
     #[cfg(test)]
     fn conversation_count(&self) -> usize {
-        lock(&self.conversations).len()
+        lock(&self.conversations).map.len()
+    }
+}
+
+fn touch_recency(recency: &mut VecDeque<String>, conversation_id: &str) {
+    if let Some(pos) = recency.iter().position(|key| key == conversation_id) {
+        recency.remove(pos);
+    }
+    recency.push_back(conversation_id.to_string());
+}
+
+fn evict_lru_idle(store: &mut StoreInner) -> bool {
+    let victim_pos = store.recency.iter().position(|key| {
+        store
+            .map
+            .get(key)
+            .is_some_and(|entry| Arc::strong_count(entry) == 1)
+    });
+    let Some(pos) = victim_pos else {
+        return false;
+    };
+    if let Some(key) = store.recency.remove(pos) {
+        store.map.remove(&key);
+        true
+    } else {
+        false
     }
 }
 
@@ -237,6 +281,9 @@ pub struct ConversationHistory {
     provider_compaction_len: Option<usize>,
     failed_turn: Option<FailedTurn>,
     proxy_replay_start: Option<usize>,
+    /// Maps sanitized or provisional downstream `tool_use_id`s back to the
+    /// raw upstream `function_call.call_id` stored in canonical history (#3277).
+    sanitized_call_ids: HashMap<String, String>,
 }
 
 /// Positions in the harness replay, independent of assistant message text.
@@ -263,6 +310,7 @@ impl ConversationHistory {
             provider_compaction_len: None,
             failed_turn: None,
             proxy_replay_start: None,
+            sanitized_call_ids: HashMap::new(),
         }
     }
 
@@ -336,8 +384,62 @@ impl ConversationHistory {
     fn clear_items(&mut self) {
         self.failed_turn = None;
         self.proxy_replay_start = None;
+        self.sanitized_call_ids.clear();
         self.items.clear();
         self.bytes = 0;
+    }
+
+    /// Rewrite any sanitized or provisional `call_id`s on incoming translated
+    /// `function_call_output` / `function_call` items back to the canonical
+    /// upstream `call_id` stored in history (#3277).
+    pub fn remap_sanitized_call_ids(&self, items: &mut [Value]) {
+        if self.sanitized_call_ids.is_empty() {
+            return;
+        }
+        for item in items {
+            let kind = item.get("type").and_then(Value::as_str);
+            if !matches!(kind, Some("function_call_output" | "function_call")) {
+                continue;
+            }
+            if let Some(current) = item.get("call_id").and_then(Value::as_str) {
+                if let Some(raw) = self.sanitized_call_ids.get(current) {
+                    item["call_id"] = Value::String(raw.clone());
+                }
+            }
+        }
+    }
+
+    fn record_call_id_aliases(&mut self, output: &[Value]) {
+        for item in output {
+            if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                continue;
+            }
+            let Some(raw_call_id) = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let sanitized = crate::codex_sse::sanitize_tool_id(raw_call_id);
+            if sanitized != raw_call_id {
+                self.sanitized_call_ids
+                    .insert(sanitized, raw_call_id.to_string());
+            }
+            if let Some(item_id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && *id != raw_call_id)
+            {
+                self.sanitized_call_ids
+                    .insert(item_id.to_string(), raw_call_id.to_string());
+                let sanitized_item = crate::codex_sse::sanitize_tool_id(item_id);
+                if sanitized_item != raw_call_id {
+                    self.sanitized_call_ids
+                        .insert(sanitized_item, raw_call_id.to_string());
+                }
+            }
+        }
     }
 
     /// Failed upstream attempts leave canonical items untouched. Retain their
@@ -409,6 +511,7 @@ impl ConversationHistory {
         turn.extend(input.iter().cloned());
         turn.extend(output.iter().cloned());
         self.append_items(turn)?;
+        self.record_call_id_aliases(output);
         self.failed_turn = None;
         self.proxy_replay_start = None;
         Ok(())
@@ -419,6 +522,8 @@ impl ConversationHistory {
         let replacement = self.encode_replacement(compact_output.iter().cloned())?;
         self.bytes = replacement.iter().map(|item| item.bytes).sum();
         self.items = replacement;
+        self.sanitized_call_ids.clear();
+        self.record_call_id_aliases(compact_output);
         self.provider_compaction_len = None;
         Ok(())
     }
@@ -913,6 +1018,16 @@ mod tests {
 
     #[test]
     fn conversation_and_history_limits_are_explicit() {
+        let zero_store = ConversationStore::new(HistoryLimits {
+            max_conversations: 0,
+            max_items_per_conversation: 1,
+            max_bytes_per_conversation: 1024,
+        });
+        assert_eq!(
+            zero_store.with_history("one", |_| Ok(())).unwrap_err(),
+            HistoryError::ConversationLimit
+        );
+
         let store = ConversationStore::new(HistoryLimits {
             max_conversations: 1,
             max_items_per_conversation: 1,
@@ -923,20 +1038,94 @@ mod tests {
                 history.append_successful_turn(&[item("message", serde_json::json!({}))], &[])
             })
             .unwrap();
-        assert_eq!(
-            store.with_history("two", |_| Ok(())).unwrap_err(),
-            HistoryError::ConversationLimit
-        );
+        // #3277: inserting past capacity evicts the least-recently-used idle
+        // conversation instead of permanently returning ConversationLimit.
+        store.with_history("two", |_| Ok(())).unwrap();
+        assert_eq!(store.conversation_count(), 1);
+        assert!(store
+            .with_history("one", |history| Ok(history.snapshot()))
+            .unwrap()
+            .is_empty());
         assert_eq!(
             store
                 .with_history("one", |history| {
                     history.append_successful_turn(
-                        &[item("message", serde_json::json!({"id": "two"}))],
+                        &[
+                            item("message", serde_json::json!({"id": "a"})),
+                            item("message", serde_json::json!({"id": "b"})),
+                        ],
                         &[],
                     )
                 })
                 .unwrap_err(),
             HistoryError::HistoryLimit
         );
+    }
+
+    #[test]
+    fn sanitized_and_provisional_call_ids_remap_back_to_raw_upstream_id() {
+        let store = ConversationStore::default();
+        store
+            .with_history("sess-remap", |history| {
+                history.append_successful_turn(
+                    &[],
+                    &[serde_json::json!({
+                        "type": "function_call",
+                        "id": "fc_provisional_1",
+                        "call_id": "call:abc.123",
+                        "name": "Bash",
+                        "arguments": "{}"
+                    })],
+                )?;
+                let sanitized = crate::codex_sse::sanitize_tool_id("call:abc.123");
+                assert_ne!(sanitized, "call:abc.123");
+                let mut items = vec![
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": sanitized,
+                        "output": "ok"
+                    }),
+                    serde_json::json!({
+                        "type": "function_call_output",
+                        "call_id": "fc_provisional_1",
+                        "output": "ok2"
+                    }),
+                ];
+                history.remap_sanitized_call_ids(&mut items);
+                assert_eq!(items[0]["call_id"], "call:abc.123");
+                assert_eq!(items[1]["call_id"], "call:abc.123");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn conversation_store_evicts_least_recently_used_entry() {
+        let store = ConversationStore::new(HistoryLimits {
+            max_conversations: 2,
+            max_items_per_conversation: 8,
+            max_bytes_per_conversation: 4096,
+        });
+        store
+            .with_history("a", |h| {
+                h.append_successful_turn(&[item("message", serde_json::json!({"id": "a"}))], &[])
+            })
+            .unwrap();
+        store
+            .with_history("b", |h| {
+                h.append_successful_turn(&[item("message", serde_json::json!({"id": "b"}))], &[])
+            })
+            .unwrap();
+        // Touch "a" so "b" becomes least recently used.
+        store.with_history("a", |_| Ok(())).unwrap();
+        store.with_history("c", |_| Ok(())).unwrap();
+        assert_eq!(store.conversation_count(), 2);
+        assert_eq!(
+            store.with_history("a", |h| Ok(h.snapshot().len())).unwrap(),
+            1
+        );
+        assert!(store
+            .with_history("b", |h| Ok(h.snapshot().is_empty()))
+            .unwrap());
     }
 }

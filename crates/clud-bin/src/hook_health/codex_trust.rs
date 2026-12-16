@@ -129,7 +129,10 @@ pub(in crate::hook_health) fn is_extended_key_for(key: &str, canonical_key: &str
 /// repo's hooks until the project is trusted here, and clud does not go
 /// around codex's model.
 pub fn codex_project_trusted(repo_root: &Path, home: &Path) -> bool {
-    codex_project_trusted_in_config(repo_root, &home.join(".codex").join("config.toml"))
+    codex_project_trusted_in_config(
+        repo_root,
+        &crate::home::codex_home_dir(home).join("config.toml"),
+    )
 }
 
 /// Check project trust in a specific Codex config, including CODEX_HOME overrides.
