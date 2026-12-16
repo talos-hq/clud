@@ -147,7 +147,10 @@ pub(super) fn mutation_chain_reason(
         ));
         return None;
     }
-    let watch_hint = if super::is_codex_session() {
+    let codex_only = std::env::var(super::HARNESS_ENV)
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("codex"));
+    let watch_hint = if codex_only {
         "using `exec_command` + `write_stdin`"
     } else {
         "using `exec_command` + `write_stdin` on Codex or `run_in_background` on Claude"

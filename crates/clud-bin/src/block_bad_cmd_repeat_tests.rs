@@ -258,6 +258,11 @@ fn deny_message_tells_the_model_to_stop_and_names_the_override() {
     assert!(!message.contains("sleep"), "{message}");
     assert!(message.contains("run_in_background"), "{message}");
     assert!(message.contains("pr_merge_watch"), "{message}");
+
+    // #3275: Codex shell tools omit Claude-only `run_in_background`.
+    let codex_msg = deny_message("exec_command", 201, 200);
+    assert!(codex_msg.contains("exec_command") && codex_msg.contains("write_stdin"));
+    assert!(!codex_msg.contains("run_in_background"), "{codex_msg}");
 }
 
 // ---- #2631: the patient poll the burst guard deliberately ignores ---------

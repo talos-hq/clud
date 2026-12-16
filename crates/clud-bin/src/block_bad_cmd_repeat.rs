@@ -1082,7 +1082,13 @@ pub(super) fn poll_deny_message(count: u32, limit: u32) -> String {
 }
 
 pub(super) fn deny_message(tool_name: &str, count: u32, limit: u32) -> String {
-    let wait_hint = if super::is_codex_session() {
+    let codex_only = matches!(
+        super::block_bad_cmd_gate::tool_basename(tool_name).as_str(),
+        "exec_command" | "shell_command"
+    ) || std::env::var(super::HARNESS_ENV)
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("codex"));
+    let wait_hint = if codex_only {
         "use a persistent session (`exec_command` + `write_stdin`)"
     } else {
         "use a persistent session (`exec_command` + `write_stdin`) or run it once with `run_in_background` and act on its completion notice"
