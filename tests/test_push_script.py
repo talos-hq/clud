@@ -22,10 +22,16 @@ def _argv(steps: list[push.Step]) -> list[str]:
 def test_default_plan_attests_host_lanes_pushes_and_opens_a_pr() -> None:
     steps = push.plan("feat/x", python="py", cross=False, test=False, pr=True)
     assert [s.name for s in steps] == ["attest", "push", "pr"]
-    assert _argv(steps)[0] == "py -m ci.attest clippy dylint rustfmt"
+    assert _argv(steps)[0] == "py -m ci.attest rust"
     # prooft amends HEAD's message, so the push needs a lease.
     assert _argv(steps)[1] == "git push --force-with-lease -u origin HEAD:refs/heads/feat/x"
     assert _argv(steps)[2] == "gh pr create --fill --base main --head feat/x"
+    assert (
+        push.PROOFT
+        == "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+    )
+    root_push = (push.ROOT / "push").read_text(encoding="utf-8")
+    assert push.PROOFT in root_push
 
 
 def test_cross_and_test_flags_extend_the_plan() -> None:
@@ -60,6 +66,8 @@ def test_a_feature_branch_with_a_clean_tree_is_allowed() -> None:
 def test_a_failing_step_stops_everything_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
     monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(push, "find_remote_gate", lambda *_, **__: None)
+    monkeypatch.setattr(push, "soldr_is_paired", lambda *_, **__: False)
     ran: list[str] = []
 
     def run(argv: Sequence[str]) -> int:
@@ -76,6 +84,8 @@ def test_an_existing_pr_is_reused(
     url = "https://github.com/talos-hq/clud/pull/1"
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): "", ("gh", "pr"): url}
     monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(push, "find_remote_gate", lambda *_, **__: None)
+    monkeypatch.setattr(push, "soldr_is_paired", lambda *_, **__: False)
     ran: list[str] = []
     assert push.main([], run=lambda argv: ran.append(argv[0]) or 0) == 0
     assert "gh" not in ran
@@ -117,7 +127,7 @@ def test_remote_bypass_and_prove_only_plan() -> None:
         "feat/x", python="py", cross=False, test=False, pr=True, push=False, remote_soldr=True
     )
     assert [s.name for s in steps] == ["attest"]
-    assert _argv(steps)[0] == "py -m ci.attest --remote-soldr clippy dylint rustfmt"
+    assert _argv(steps)[0] == "py -m ci.attest --remote-soldr rust"
 
 
 def test_paired_soldr_enables_remote_attestation_unless_local(

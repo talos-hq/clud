@@ -18,6 +18,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // thread `run()` executes on.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-arg=/STACK:8388608");
+        // Link advapi32 at the crate boundary instead of injecting
+        // `-C link-arg=advapi32.lib` into global Windows RUSTFLAGS, which
+        // invalidated every cooked dependency crate fingerprint (#3175).
+        println!("cargo:rustc-link-lib=advapi32");
     }
 
     // Issue #1016 item 3: give ELF builds a GNU build-id.

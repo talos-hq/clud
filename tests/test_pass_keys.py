@@ -1,7 +1,7 @@
-"""Pass-marker keys hash exactly the inputs each lint lane reads (#2078).
+"""Pass-marker keys hash exactly the inputs each build/clippy lane reads (#2078).
 
 A main push that only edits CI helpers, other workflows or repo config must
-reuse the Dylint and Clippy markers; an edit to the lane's own workflow, the
+reuse the build/clippy pass markers; an edit to the lane's own workflow, the
 scripts it runs, or any Rust input must miss them.
 """
 
@@ -24,7 +24,7 @@ SHARED_IGNORED = [
     ".github/workflows/ci.yml",
     ".github/workflows/_run-tests.yml",
     "ci.toml",
-    "local-gate.toml",
+    "ci-attestations.yml",
     "bosn.toml",
     "docs/architecture/ci.md",
     "bench/README.md",
@@ -67,11 +67,6 @@ NO_SHELL = shutil.which("awk") is None or shutil.which("bash") is None
     ("workflow", "own_inputs", "foreign"),
     [
         (
-            "_dylint.yml",
-            [".github/workflows/_dylint.yml"],
-            [".github/workflows/_build-target.yml", "ci/xbuild.py"],
-        ),
-        (
             "_build-target.yml",
             [
                 ".github/workflows/_build-target.yml",
@@ -82,7 +77,7 @@ NO_SHELL = shutil.which("awk") is None or shutil.which("bash") is None
                 "ci/process.py",
                 "ci/sync_build_python.sh",
             ],
-            [".github/workflows/_dylint.yml"],
+            [".github/workflows/_run-tests.yml"],
         ),
     ],
 )
