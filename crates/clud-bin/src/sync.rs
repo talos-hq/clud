@@ -283,12 +283,15 @@ impl DeadlineTcpStream {
     }
 }
 
+/// Cap individual socket timeout syscalls well below BSD/macOS `tvtohz` limits.
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn io_budget(deadline: Deadline) -> io::Result<Duration> {
     let budget = deadline.remaining();
     if budget.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok(budget)
+    Ok(budget.min(MAX_SOCKET_TIMEOUT))
 }
 
 impl Read for DeadlineTcpStream {

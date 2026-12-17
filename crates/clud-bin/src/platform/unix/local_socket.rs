@@ -63,11 +63,21 @@ impl LocalSocket {
     }
 
     pub(super) fn prepare_read(&self) -> io::Result<()> {
-        self.socket.set_read_timeout(Some(remaining(self.read)?))
+        match self.socket.set_read_timeout(Some(remaining(self.read)?)) {
+            Ok(()) => Ok(()),
+            // XNU/BSD returns EINVAL from setsockopt(SO_RCVTIMEO) once the
+            // socket is already shut down or disconnected.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn prepare_write(&self) -> io::Result<()> {
-        self.socket.set_write_timeout(Some(remaining(self.write)?))
+        match self.socket.set_write_timeout(Some(remaining(self.write)?)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn poll_readable(&self, timeout: Duration) -> io::Result<bool> {
@@ -98,12 +108,14 @@ impl AsRawFd for LocalSocket {
     }
 }
 
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn remaining(deadline: Deadline) -> io::Result<Duration> {
     let budget = deadline.remaining();
     if budget.is_zero() {
         Err(io::ErrorKind::TimedOut.into())
     } else {
-        Ok(budget)
+        Ok(budget.min(MAX_SOCKET_TIMEOUT))
     }
 }
 
