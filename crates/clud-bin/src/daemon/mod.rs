@@ -55,6 +55,7 @@ pub mod uv_cache_sweep;
 mod watch_service;
 mod wire_prost;
 mod worker;
+mod worker_registry;
 mod worker_shared;
 mod worker_wire_io;
 

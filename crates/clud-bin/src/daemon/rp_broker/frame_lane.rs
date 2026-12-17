@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use interprocess::local_socket::traits::Listener as _;
@@ -16,13 +15,13 @@ use running_process::broker::builders::{CacheManifestBuilder, ServiceDefinitionB
 use running_process::broker::protocol::CacheRootKind;
 use running_process::broker::protocol::{encode_framed, Frame};
 use running_process::broker::server::local_socket_name;
-use running_process::NativeProcess;
 
 use super::super::activity::DaemonActivity;
 use super::super::api_session_lifecycle::ApiSessionLifecycle;
 use super::super::client_leases::ClientLeaseRegistry;
 use super::super::gc_service::RegistryMsg;
 use super::super::proc_sampler::ProcSamplerHandle;
+use super::super::worker_registry::WorkerRegistry;
 use super::endpoint::{daemon_identity_path, endpoint_for_state_dir};
 use super::payload::answer_payload_frame;
 use super::{
@@ -128,7 +127,7 @@ fn remove_sidecar_if_ours(identity_path: &Path, owner: (u32, u64), sidecar_id: O
 #[allow(clippy::too_many_arguments)]
 pub(in crate::daemon) fn spawn_frame_lane(
     state_dir: &Path,
-    workers: Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: Arc<WorkerRegistry>,
     gc_tx: Option<mpsc::Sender<RegistryMsg>>,
     shutdown_requested: Arc<AtomicBool>,
     proc_sampler: ProcSamplerHandle,
@@ -346,7 +345,7 @@ pub(super) fn claim_endpoint(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_frame_lane(
     state_dir: &Path,
-    workers: Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: Arc<WorkerRegistry>,
     gc_tx: Option<mpsc::Sender<RegistryMsg>>,
     shutdown_requested: Arc<AtomicBool>,
     proc_sampler: ProcSamplerHandle,
@@ -432,7 +431,7 @@ pub(super) fn start_frame_lane(
 /// service to land does not re-open this question.
 struct ConnectionServices<'a> {
     state_dir: &'a Path,
-    workers: &'a Arc<Mutex<HashMap<String, Arc<NativeProcess>>>>,
+    workers: &'a Arc<WorkerRegistry>,
     gc_tx: Option<&'a mpsc::Sender<RegistryMsg>>,
     proc_sampler: Option<&'a ProcSamplerHandle>,
     client_leases: &'a ClientLeaseRegistry,

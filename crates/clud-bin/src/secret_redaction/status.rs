@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::toast::statusline::StatusStateWriter;
 
-use super::stream::SharedSession;
+use super::stream::{lock_session, SharedSession};
 
 pub struct Report {
     session: Option<SharedSession>,
@@ -25,7 +25,7 @@ impl Drop for Report {
         let (Some(session), Some(writer)) = (&self.session, &self.writer) else {
             return;
         };
-        let counts = session.lock().ok().map(|session| session.counts());
+        let counts = lock_session(session).ok().map(|session| session.counts());
         if let Some(counts) =
             counts.filter(|counts| !counts.kinds.is_empty() || counts.unknown_tokens != 0)
         {
@@ -38,7 +38,7 @@ impl Drop for Report {
 mod tests {
     use super::*;
     use crate::secret_redaction::reversible::Session;
-    use std::sync::Mutex;
+    use crate::sync::Mutex;
 
     #[test]
     fn request_completion_publishes_counts_without_tokens_or_values() {
@@ -50,7 +50,7 @@ mod tests {
         let token;
         {
             let _report = Report::new(Some(&session), Some(Arc::clone(&writer)));
-            let mut session = session.lock().unwrap();
+            let mut session = lock_session(&session).unwrap();
             token = session.redact_text(secret).into_owned();
             session.restore_text("clud_secret_deadbeef0000");
         }

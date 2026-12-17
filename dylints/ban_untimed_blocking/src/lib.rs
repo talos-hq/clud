@@ -390,6 +390,13 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
         return false;
     };
     source.starts_with("gh_broker/")
+        || source == "serve_transport.rs"
+        || source == "codex_bridge.rs"
+        || source == "codex_history.rs"
+        || source == "secret_redaction/status.rs"
+        || source == "secret_redaction/stream.rs"
+        || source == "codex_bridge/socket.rs"
+        || source == "codex_bridge/codex_chat.rs"
         || source == "gh_broker.rs"
         || source.starts_with("daemon/http/")
         || matches!(
@@ -398,9 +405,13 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
                 | "daemon/board_client.rs"
                 | "daemon/client_leases.rs"
                 | "daemon/client.rs"
+                | "daemon/checkout_claims.rs"
+                | "daemon/session_flags.rs"
                 | "daemon/client/tcp_rpc.rs"
                 | "daemon/rp_broker/client.rs"
                 | "daemon/server/tcp.rs"
+                | "daemon/server.rs"
+                | "daemon/worker_registry.rs"
                 | "daemon/worker/lifecycle.rs"
                 | "daemon/worker/tcp.rs"
                 | "daemon/worker_shared.rs"
@@ -419,6 +430,7 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
                 | "daemon/api_http_client.rs"
                 | "daemon/api_http_types.rs"
                 | "daemon/api_session_http.rs"
+                | "daemon/api_session_lifecycle.rs"
                 | "daemon/souls_http.rs"
         )
 }

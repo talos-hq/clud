@@ -17,14 +17,18 @@ use crate::failover::{FailoverLadder, FailoverRung};
 use crate::provider_catalog;
 use crate::provider_registry::AnthropicCompatRoute;
 use crate::route_health::{RouteLedger, RouteState, RouteVerdict};
-use crate::secret_redaction::stream::SharedSession;
+use crate::secret_redaction::stream::{lock_session, SharedSession};
+use crate::serve_transport::SocketRegistry;
+use crate::sync::{self, Deadline, JoinError, Mutex, MutexGuard, WaitError};
+
+mod socket;
 use base64::Engine as _;
-use std::collections::HashMap;
+use socket::BridgeSocket;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -92,7 +96,21 @@ const READ_POLL: Duration = Duration::from_millis(100);
 /// down, so there is nobody left to receive an error document.
 pub(crate) const ABANDON: u16 = 0;
 
-type ActiveConnections = Arc<Mutex<HashMap<usize, TcpStream>>>;
+const BRIDGE_START_BUDGET: Duration = Duration::from_secs(5);
+const BRIDGE_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+const REQUEST_SHUTDOWN_BUDGET: Duration = Duration::from_secs(4);
+// Route, status and cache bookkeeping should release in-memory state quickly.
+const STATE_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const STATE_HOLD_BUDGET: Duration = Duration::from_millis(250);
+// The log serializes filesystem output, but a stalled disk must not park turns.
+const LOG_LOCK_BUDGET: Duration = Duration::from_millis(500);
+const LOG_HOLD_BUDGET: Duration = Duration::from_secs(1);
+
+#[track_caller]
+fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>, WaitError> {
+    state.lock_for(Deadline::after(STATE_LOCK_BUDGET), STATE_HOLD_BUDGET)
+}
+
 type SharedBridgeLog = Arc<Mutex<BridgeLog>>;
 type SharedCacheHealth = Arc<Mutex<CacheHealthTracker>>;
 /// Launch-wide terminal usage is deliberately separate from the per-agent
@@ -379,23 +397,23 @@ impl UnifiedGatewayConfig {
     }
 
     /// Record a verdict against a route and report the state it leaves behind.
-    /// A poisoned ledger degrades to "no health known" rather than killing the
+    /// An unavailable ledger degrades to "no health known" rather than killing the
     /// turn: failover is a recovery mechanism and must not become a new way to
     /// fail.
     fn record_route(&self, route: ConversationRoute, verdict: RouteVerdict) -> Option<RouteState> {
-        let mut ledger = self.route_ledger.lock().ok()?;
+        let mut ledger = lock_state(&self.route_ledger).ok()?;
         Some(ledger.record(route, verdict, Instant::now()))
     }
 
     fn record_route_success(&self, route: ConversationRoute) {
-        if let Ok(mut ledger) = self.route_ledger.lock() {
+        if let Ok(mut ledger) = lock_state(&self.route_ledger) {
             ledger.record_success(route);
         }
     }
 
     /// The next rung below `after` that the ledger says can serve.
     fn next_rung(&self, after: Option<&str>, current: ConversationRoute) -> Option<FailoverRung> {
-        let ledger = self.route_ledger.lock().ok()?;
+        let ledger = lock_state(&self.route_ledger).ok()?;
         self.failover
             .next_available_excluding(after, Some(current), &ledger, Instant::now())
             .cloned()
@@ -465,7 +483,7 @@ pub struct BridgeConfig {
     standalone_port: u16,
     standalone_client_token: Option<String>,
     standalone_request_ids: Arc<AtomicUsize>,
-    standalone_upstreams: Arc<crate::serve_transport::UpstreamSockets>,
+    standalone_upstreams: Arc<crate::serve_transport::SocketRegistry>,
     standalone_claude_credential: Option<Arc<dyn StandaloneClaudeCredentialSource>>,
     history_limits: HistoryLimits,
     log_path: Option<std::path::PathBuf>,
@@ -505,7 +523,7 @@ impl Default for BridgeConfig {
             standalone_port: 0,
             standalone_client_token: None,
             standalone_request_ids: Arc::new(AtomicUsize::new(0)),
-            standalone_upstreams: Arc::new(crate::serve_transport::UpstreamSockets::default()),
+            standalone_upstreams: Arc::new(crate::serve_transport::SocketRegistry::default()),
             standalone_claude_credential: None,
             history_limits: HistoryLimits::default(),
             log_path: default_bridge_log_path(),
@@ -679,6 +697,10 @@ pub enum BridgeError {
     Spawn(io::Error),
     #[error("bridge worker panicked during shutdown")]
     Join,
+    #[error("bridge {0} timed out")]
+    Timeout(&'static str),
+    #[error("bridge socket cancellation failed: {0}")]
+    Cancel(io::Error),
     /// The launch named a model or effort that does not parse. Carries the
     /// selector's own message, which names the valid values.
     #[error("{0}")]
@@ -716,18 +738,19 @@ pub struct BridgeHandle {
     shutdown: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     conversations: ConversationStore,
-    connections: ActiveConnections,
-    upstream_sockets: Arc<crate::serve_transport::UpstreamSockets>,
+    connections: Arc<SocketRegistry>,
+    upstream_sockets: Arc<crate::serve_transport::SocketRegistry>,
     log: Option<SharedBridgeLog>,
     turn_requests: Arc<AtomicUsize>,
     status_usage: SharedStatusUsage,
-    join: Option<JoinHandle<()>>,
+    cleanup_pending: bool,
+    join: Option<JoinHandle<Result<(), BridgeError>>>,
 }
 
 impl BridgeHandle {
     pub fn start(mut config: BridgeConfig) -> Result<Self, BridgeError> {
         // A cloned configuration must not share shutdown state across listeners.
-        config.standalone_upstreams = Arc::new(crate::serve_transport::UpstreamSockets::default());
+        config.standalone_upstreams = Arc::new(crate::serve_transport::SocketRegistry::default());
         // Resolve the bounded remote/local model checks before the listener is
         // handed to Claude. A first /v1/messages request must not spend its
         // short response deadline waiting for Codex app-server model/list.
@@ -760,14 +783,14 @@ impl BridgeHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
         let conversations = ConversationStore::new(config.history_limits);
-        let connections = Arc::new(Mutex::new(HashMap::new()));
+        let connections = Arc::new(SocketRegistry::default());
         let log = config.log_path.clone().map(|path| {
             Arc::new(Mutex::new(BridgeLog::with_max_bytes(
                 path,
                 config.log_max_bytes,
             )))
         });
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let turn_requests = Arc::clone(&config.turn_requests);
         let status_usage = Arc::clone(&config.status_usage);
         let upstream_sockets = Arc::clone(&config.standalone_upstreams);
@@ -798,7 +821,16 @@ impl BridgeHandle {
                 )
             })
             .map_err(BridgeError::Spawn)?;
-        ready_rx.recv().map_err(|_| BridgeError::Join)?;
+        if let Err(error) = sync::recv(&ready_rx, Deadline::after(BRIDGE_START_BUDGET)) {
+            shutdown.store(true, Ordering::Release);
+            let _ = connections.cancel();
+            let _ = upstream_sockets.cancel();
+            let _ = sync::join(join, Deadline::after(BRIDGE_SHUTDOWN_BUDGET));
+            return Err(match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => BridgeError::Timeout("startup"),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => BridgeError::Join,
+            });
+        }
 
         Ok(Self {
             #[cfg(test)]
@@ -813,6 +845,7 @@ impl BridgeHandle {
             log,
             turn_requests,
             status_usage,
+            cleanup_pending: true,
             join: Some(join),
         })
     }
@@ -844,10 +877,9 @@ impl BridgeHandle {
         &self,
         writer: Arc<crate::toast::statusline::StatusStateWriter>,
     ) {
-        self.status_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writer = Some(writer);
+        if let Ok(mut status) = lock_state(&self.status_usage) {
+            status.writer = Some(writer);
+        }
     }
 
     #[cfg(test)]
@@ -856,29 +888,34 @@ impl BridgeHandle {
     }
 
     pub fn shutdown(&mut self) -> Result<(), BridgeError> {
-        let connections = lock_connections(&self.connections);
         self.shutdown.store(true, Ordering::Release);
-        self.upstream_sockets.cancel();
-        for stream in connections.values() {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-        drop(connections);
-        let was_running = self.join.is_some();
+        let downstream = self.connections.cancel();
+        let upstream = self.upstream_sockets.cancel();
         if let Some(join) = self.join.take() {
-            join.join().map_err(|_| BridgeError::Join)?;
+            match sync::join(join, Deadline::after(BRIDGE_SHUTDOWN_BUDGET)) {
+                Ok(result) => result?,
+                Err(JoinError::TimedOut(join)) => {
+                    self.join = Some(join);
+                    return Err(BridgeError::Timeout("shutdown"));
+                }
+                Err(JoinError::Panicked(_)) => return Err(BridgeError::Join),
+            }
         }
-        if was_running {
-            self.conversations.clear();
+        downstream.and(upstream).map_err(BridgeError::Cancel)?;
+        if self.cleanup_pending {
+            self.conversations
+                .clear()
+                .map_err(|_| BridgeError::Timeout("history cleanup"))?;
             if let Some(log) = &self.log {
-                let mut log = lock_log(log);
+                let mut log = lock_log(log).map_err(|_| BridgeError::Timeout("log flush"))?;
                 log.flush();
-                if log.has_notable_records() {
-                    crate::loop_console::diagnostic!(
-                        "[clud] codex bridge log: {}",
-                        log.path().display()
-                    );
+                let notable_path = log.has_notable_records().then(|| log.path().to_path_buf());
+                drop(log);
+                if let Some(path) = notable_path {
+                    crate::loop_console::diagnostic!("[clud] codex bridge log: {}", path.display());
                 }
             }
+            self.cleanup_pending = false;
         }
         Ok(())
     }
@@ -908,13 +945,12 @@ fn serve(
     shutdown: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     conversations: ConversationStore,
-    connections: ActiveConnections,
+    connections: Arc<SocketRegistry>,
     log: Option<SharedBridgeLog>,
     fallback_root: String,
     cache_health: SharedCacheHealth,
-) {
+) -> Result<(), BridgeError> {
     let mut workers = Vec::<JoinHandle<()>>::new();
-    let mut next_worker_id = 0_usize;
     // When every slot is busy, decline to *accept*: pending connections wait in
     // the kernel's listen backlog instead of being answered 503. The active
     // worker still has first-frame and stream-idle timeouts; healthy streaming
@@ -960,27 +996,15 @@ fn serve(
                         record_admission_queued(log.as_ref());
                         record_admission_acquired(log.as_ref(), wait);
                     }
-                    let shutdown_stream = match stream.try_clone() {
-                        Ok(stream) => stream,
+                    let socket = match connections.register(&stream) {
+                        Ok(socket) => socket,
                         Err(_) => {
                             active.fetch_sub(1, Ordering::AcqRel);
                             continue;
                         }
                     };
-                    let worker_id = next_worker_id;
-                    next_worker_id = next_worker_id.wrapping_add(1);
-                    {
-                        let mut registered = lock_connections(&connections);
-                        registered.insert(worker_id, shutdown_stream);
-                        if shutdown.load(Ordering::Acquire) {
-                            if let Some(stream) = registered.get(&worker_id) {
-                                let _ = stream.shutdown(Shutdown::Both);
-                            }
-                        }
-                    }
                     let worker_active = Arc::clone(&active);
                     let worker_conversations = conversations.clone();
-                    let worker_connections = Arc::clone(&connections);
                     let worker_shutdown = Arc::clone(&shutdown);
                     let worker_config = config.clone();
                     let worker_token = bearer_token.clone();
@@ -992,8 +1016,7 @@ fn serve(
                         .spawn(move || {
                             let _guard = ActiveWorker {
                                 active: worker_active,
-                                connections: worker_connections,
-                                worker_id,
+                                _socket: socket,
                             };
                             handle_connection(
                                 stream,
@@ -1009,7 +1032,6 @@ fn serve(
                         Ok(worker) => workers.push(worker),
                         Err(_) => {
                             active.fetch_sub(1, Ordering::AcqRel);
-                            lock_connections(&connections).remove(&worker_id);
                         }
                     }
                 }
@@ -1028,9 +1050,15 @@ fn serve(
         }
     }
     drop(listener);
+    let deadline = Deadline::after(REQUEST_SHUTDOWN_BUDGET);
     for worker in workers {
-        let _ = worker.join();
+        match sync::join(worker, deadline) {
+            Ok(()) => {}
+            Err(JoinError::TimedOut(_)) => return Err(BridgeError::Timeout("request shutdown")),
+            Err(JoinError::Panicked(_)) => return Err(BridgeError::Join),
+        }
     }
+    Ok(())
 }
 
 fn reserve_worker(active: &AtomicUsize, limit: usize) -> bool {
@@ -1041,30 +1069,20 @@ fn reserve_worker(active: &AtomicUsize, limit: usize) -> bool {
         .is_ok()
 }
 
-fn lock_connections(
-    connections: &ActiveConnections,
-) -> std::sync::MutexGuard<'_, HashMap<usize, TcpStream>> {
-    connections
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 struct ActiveWorker {
     active: Arc<AtomicUsize>,
-    connections: ActiveConnections,
-    worker_id: usize,
+    _socket: crate::serve_transport::SocketLease,
 }
 
 impl Drop for ActiveWorker {
     fn drop(&mut self) {
-        lock_connections(&self.connections).remove(&self.worker_id);
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     config: &BridgeConfig,
     bearer_token: &str,
     shutdown: &AtomicBool,
@@ -1085,12 +1103,7 @@ fn handle_connection(
     // body read, and response write is what made a real (multi-minute) model
     // response indistinguishable from a stalled socket.
     let header_deadline = Instant::now() + config.header_timeout;
-    if stream
-        .set_write_timeout(Some(config.header_timeout))
-        .is_err()
-    {
-        return;
-    }
+    let mut stream = BridgeSocket::new(stream, config.header_timeout);
 
     let Some(parsed) = admit_request(
         &mut stream,
@@ -1141,16 +1154,14 @@ const CLOSE_DRAIN_LIMIT: usize = 1 << 20;
 /// handler can answer without reading the body, and closing a socket with
 /// unread data sends a reset that can destroy the response before the client
 /// has read it. Windows does this routinely. Bounded in time and bytes.
-fn drain_before_close(stream: &mut TcpStream) {
-    if stream.shutdown(Shutdown::Write).is_err()
-        || stream.set_read_timeout(Some(CLOSE_DRAIN_TIMEOUT)).is_err()
-    {
+fn drain_before_close(stream: &mut BridgeSocket) {
+    if stream.shutdown(Shutdown::Write).is_err() {
         return;
     }
     let mut buffer = [0u8; 8192];
     let mut drained = 0;
-    let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
-    while drained < CLOSE_DRAIN_LIMIT && Instant::now() < deadline {
+    stream.set_read_deadline(Deadline::after(CLOSE_DRAIN_TIMEOUT));
+    while drained < CLOSE_DRAIN_LIMIT {
         match stream.read(&mut buffer) {
             Ok(read) if read > 0 => drained += read,
             _ => return,
@@ -1188,27 +1199,27 @@ impl ConnectionContext<'_> {
 /// checks. A refusal is recorded and answered here; `None` means the
 /// connection is done.
 fn admit_request(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     bearer_token: &str,
     shutdown: &AtomicBool,
     log: Option<&SharedBridgeLog>,
     header_deadline: Instant,
 ) -> Option<ParsedRequest> {
-    let mut parsed = match read_headers(stream, config.max_header_bytes, header_deadline, shutdown)
-    {
-        Ok(parsed) => parsed,
-        Err(ABANDON) => return None,
-        Err(status) => {
-            record_rejection(log, status, "request_headers");
-            let _ = write_error(stream, status);
-            return None;
-        }
-    };
+    let mut parsed =
+        match read_bridge_headers(stream, config.max_header_bytes, header_deadline, shutdown) {
+            Ok(parsed) => parsed,
+            Err(ABANDON) => return None,
+            Err(status) => {
+                record_rejection(log, status, "request_headers");
+                let _ = write_bridge_error(stream, status);
+                return None;
+            }
+        };
 
     if parsed.content_length > config.max_body_bytes {
         record_rejection(log, 413, "request_body_too_large");
-        let _ = write_error(stream, 413);
+        let _ = write_bridge_error(stream, 413);
         return None;
     }
     let authenticated = if config.standalone_client_auth {
@@ -1226,9 +1237,9 @@ fn admit_request(
             let remaining = parsed
                 .content_length
                 .saturating_sub(parsed.body_prefix.len());
-            let _ = crate::serve_transport::drain_rejected_body(stream, remaining, shutdown);
+            stream.drain_rejected_body(remaining, shutdown);
         }
-        let _ = write_error(stream, 401);
+        let _ = write_bridge_error(stream, 401);
         return None;
     }
     if config.standalone_client_auth {
@@ -1243,7 +1254,7 @@ fn admit_request(
 
 /// Dispatch one admitted request to its route handler.
 fn route_request(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
 
     connection: &ConnectionContext<'_>,
     mut parsed: ParsedRequest,
@@ -1337,7 +1348,7 @@ fn route_request(
                 );
             }
             record_rejection(log, 404, "unrouted_request");
-            let _ = write_error(stream, 404);
+            let _ = write_bridge_error(stream, 404);
         }
     }
 }
@@ -1348,7 +1359,7 @@ fn route_request(
 /// mutation they apply, so the dispatch stays one arm and the branch lives here
 /// -- `route_request` is already at the line cap.
 fn route_context_control(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -1387,7 +1398,7 @@ fn route_context_control(
 }
 
 /// Answer `GET /v1/models` in whichever catalog shape the launch serves.
-fn serve_catalog(stream: &mut TcpStream, config: &BridgeConfig, log: Option<&SharedBridgeLog>) {
+fn serve_catalog(stream: &mut BridgeSocket, config: &BridgeConfig, log: Option<&SharedBridgeLog>) {
     match &config.gateway_mode {
         GatewayMode::Codex => serve_codex_catalog(stream, config, log),
         GatewayMode::Unified(_) => serve_unified_catalog(stream, config, log),
@@ -1396,7 +1407,7 @@ fn serve_catalog(stream: &mut TcpStream, config: &BridgeConfig, log: Option<&Sha
 
 /// Answer `GET /_clud/route/status`; a Codex-only launch has no route plan.
 fn serve_route_status_or_404(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     log: Option<&SharedBridgeLog>,
 ) {
@@ -1404,7 +1415,7 @@ fn serve_route_status_or_404(
         GatewayMode::Unified(unified) => serve_route_status(stream, unified),
         GatewayMode::Codex => {
             record_rejection(log, 404, "route_status_unsupported");
-            let _ = write_error(stream, 404);
+            let _ = write_bridge_error(stream, 404);
         }
     }
 }
@@ -1412,13 +1423,13 @@ fn serve_route_status_or_404(
 /// Read a request body under the body budget. A failure is recorded under
 /// `reason` and answered here; `None` means the connection is done.
 fn read_request_body(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     reason: &'static str,
 ) -> Option<Vec<u8>> {
     let body_deadline = Instant::now() + connection.config.body_timeout;
-    match read_body(
+    match read_bridge_body(
         stream,
         std::mem::take(&mut parsed.body_prefix),
         parsed.content_length,
@@ -1429,7 +1440,7 @@ fn read_request_body(
         Err(ABANDON) => None,
         Err(status) => {
             record_rejection(connection.log, status, reason);
-            let _ = write_error(stream, status);
+            let _ = write_bridge_error(stream, status);
             None
         }
     }
@@ -1438,7 +1449,7 @@ fn read_request_body(
 /// Read a `/_clud/context/*` body and resolve the conversation it names,
 /// falling back to the one the request headers name.
 fn read_context_key(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     control: ContextControl,
@@ -1458,7 +1469,7 @@ fn read_context_key(
         Err(ABANDON) => None,
         Err(status) => {
             record_rejection(connection.log, status, "context_control_body");
-            let _ = write_error(stream, status);
+            let _ = write_bridge_error(stream, status);
             None
         }
     }
@@ -1466,7 +1477,7 @@ fn read_context_key(
 
 /// `POST /_clud/route/clear`: unified gateway only.
 fn route_clear(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
 ) {
@@ -1477,14 +1488,14 @@ fn route_clear(
         GatewayMode::Unified(unified) => serve_route_clear(stream, unified, &body),
         GatewayMode::Codex => {
             record_rejection(connection.log, 404, "route_clear_unsupported");
-            let _ = write_error(stream, 404);
+            let _ = write_bridge_error(stream, 404);
         }
     }
 }
 
 /// `POST /v1/messages/count_tokens`: unified gateway only.
 fn route_count_tokens(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -1518,7 +1529,7 @@ fn route_count_tokens(
 /// `POST /v1/messages`: one model turn, through the unified gateway or the
 /// Codex discovery translator.
 fn route_messages(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -1536,7 +1547,7 @@ fn route_messages(
         Ok(json) => json,
         Err(_) => {
             record_rejection(log, 400, "invalid_json");
-            let _ = write_error(stream, 400);
+            let _ = write_bridge_error(stream, 400);
             return;
         }
     };
@@ -1604,7 +1615,7 @@ fn route_messages(
 /// onto the gateway clud already has: no route in the ladder learns a second
 /// protocol, and nothing here changes the launch-scoped contract.
 fn route_chat_completions(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -1734,7 +1745,7 @@ fn parse_generate_content_route(path: &str) -> Option<GeminiCall<'_>> {
 /// Additive only: no route in the ladder learns a second protocol and the
 /// launch-scoped gateway contract is untouched.
 fn route_generate_content(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     call: &GeminiCall<'_>,
@@ -1786,13 +1797,13 @@ fn route_generate_content(
 }
 
 /// Answer a refused `generateContent` turn in the shape its client speaks.
-fn refuse_gemini(stream: &mut TcpStream, status: u16, message: &str) {
+fn refuse_gemini(stream: &mut BridgeSocket, status: u16, message: &str) {
     let envelope = crate::gemini_client_ingress::render_generate_content_error(status, message);
     let _ = write_response(stream, status, "application/json", &envelope, false);
 }
 
 /// Answer a refused `/v1/chat/completions` turn in the shape its client speaks.
-fn refuse_chat(stream: &mut TcpStream, status: u16, message: &str) {
+fn refuse_chat(stream: &mut BridgeSocket, status: u16, message: &str) {
     // Every refusal on this route is an OpenAI error envelope: the client did
     // not ask for, and cannot parse, an Anthropic one.
     let envelope = crate::openai_ingress::render_chat_error(status, message);
@@ -1816,7 +1827,7 @@ fn refuse_chat(stream: &mut TcpStream, status: u16, message: &str) {
 /// ported: clud's bridge is plain HTTP/1.1 and a websocket transport is a
 /// different lifecycle.
 fn route_responses(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -1878,7 +1889,7 @@ fn route_responses(
 }
 
 /// Answer a refused `/v1/responses` turn in the Responses error envelope.
-fn refuse_responses(stream: &mut TcpStream, status: u16, message: &str) {
+fn refuse_responses(stream: &mut BridgeSocket, status: u16, message: &str) {
     let envelope = crate::responses_ingress::render_response_error(status, message);
     let _ = write_response(stream, status, "application/json", &envelope, false);
 }
@@ -1897,7 +1908,7 @@ fn refuse_responses(stream: &mut TcpStream, status: u16, message: &str) {
 /// is the missing client-facing half -- one non-retried upstream call and the
 /// upstream's own envelope back, in the shape its client parses.
 fn route_responses_compact(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -1990,7 +2001,7 @@ fn compact_failure(error: &UpstreamError) -> (u16, &'static str) {
 /// refused by name rather than answered differently; see
 /// [`crate::completions_ingress`].
 fn route_completions(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -2052,7 +2063,7 @@ fn route_completions(
 }
 
 /// Answer a refused `/v1/completions` turn in the OpenAI error envelope.
-fn refuse_completions(stream: &mut TcpStream, status: u16, message: &str) {
+fn refuse_completions(stream: &mut BridgeSocket, status: u16, message: &str) {
     let envelope = crate::completions_ingress::render_completions_error(status, message);
     let _ = write_response(stream, status, "application/json", &envelope, false);
 }
@@ -2062,7 +2073,7 @@ fn refuse_completions(stream: &mut TcpStream, status: u16, message: &str) {
 /// the generic Anthropic 404, because a path under the prefix still means a
 /// Gemini client is talking to us.
 fn route_generate_content_path(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     path: &str,
@@ -2121,7 +2132,7 @@ fn gemini_advertised_rows(
 /// lives in [`crate::gemini_models`]; this function owns the mode gate, the
 /// advertisement record and the response.
 fn serve_gemini_models(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     log: Option<&SharedBridgeLog>,
 ) {
@@ -2153,7 +2164,7 @@ fn serve_gemini_models(
 /// Gemini's own error envelope for an unknown name. Only advertised rows
 /// resolve, so a client cannot read a row the listing would not offer.
 fn serve_gemini_model_detail(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     path: &str,
     log: Option<&SharedBridgeLog>,
@@ -2205,7 +2216,7 @@ fn serve_gemini_model_detail(
 /// A `stream: true` request is forwarded as `true` and the upstream SSE body is
 /// relayed as it arrives: see [`serve_images_stream`].
 fn route_images_generations(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -2229,7 +2240,7 @@ fn route_images_generations(
 /// on the generations door, and an edit is never retried because a retry is a
 /// second billed image.
 fn route_images_edits(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -2265,7 +2276,7 @@ impl ImagesDoor {
 /// Shared body of both images doors: codex availability, validation, one
 /// non-retried upstream call, and the OpenAI error envelope on refusal.
 fn serve_images(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -2352,7 +2363,7 @@ fn serve_images(
 /// body (DD-029's rule, as on the Messages relay). Never retried: a retry is a
 /// second billed image.
 fn serve_images_stream(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     client: &UpstreamClient<ResolvedCredentials>,
     body: &[u8],
     connection: &ConnectionContext<'_>,
@@ -2401,13 +2412,13 @@ fn serve_images_stream(
 /// the first chunk, so callers know whether a failure still fits in an error
 /// envelope.
 struct ChunkedImagesBody<'a> {
-    stream: &'a mut TcpStream,
+    stream: &'a mut BridgeSocket,
     started: bool,
     idle_timeout: Duration,
 }
 
 impl<'a> ChunkedImagesBody<'a> {
-    fn new(stream: &'a mut TcpStream, idle_timeout: Duration) -> Self {
+    fn new(stream: &'a mut BridgeSocket, idle_timeout: Duration) -> Self {
         Self {
             stream,
             started: false,
@@ -2416,8 +2427,8 @@ impl<'a> ChunkedImagesBody<'a> {
     }
 
     fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
+        self.stream.set_write_budget(self.idle_timeout);
         if !self.started {
-            let _ = self.stream.set_write_timeout(Some(self.idle_timeout));
             self.stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             )?;
@@ -2436,6 +2447,7 @@ impl<'a> ChunkedImagesBody<'a> {
         if !self.started {
             return Ok(());
         }
+        self.stream.start_write();
         self.stream.write_all(b"0\r\n\r\n")?;
         self.stream.flush()?;
         let _ = self.stream.shutdown(Shutdown::Both);
@@ -2459,7 +2471,7 @@ fn images_failure(error: &UpstreamError) -> (u16, &'static str) {
 }
 
 /// Answer a refused images turn in the OpenAI error envelope its client parses.
-fn refuse_images(stream: &mut TcpStream, status: u16, message: &str) {
+fn refuse_images(stream: &mut BridgeSocket, status: u16, message: &str) {
     let envelope = crate::images_ingress::render_error(status, message);
     let _ = write_response(stream, status, "application/json", &envelope, false);
 }
@@ -2480,7 +2492,7 @@ fn refuse_images(stream: &mut TcpStream, status: u16, message: &str) {
 /// and OpenRouter have no such endpoint -- so a launch without `--codex`
 /// refuses by name instead of pretending to answer.
 fn route_alpha_search(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     connection: &ConnectionContext<'_>,
     parsed: &mut ParsedRequest,
     conversation_key: &ConversationKey,
@@ -2550,7 +2562,7 @@ fn search_failure(error: &UpstreamError) -> (u16, &'static str) {
 }
 
 /// Answer a refused search turn in the envelope the Codex search client parses.
-fn refuse_search(stream: &mut TcpStream, status: u16, message: &str) {
+fn refuse_search(stream: &mut BridgeSocket, status: u16, message: &str) {
     let envelope = crate::alpha_search_ingress::render_search_error(message);
     let _ = write_response(stream, status, "application/json", &envelope, false);
 }
@@ -2588,7 +2600,7 @@ struct ChatTranslation<'a> {
 /// refused connection still means "down" and a 401 still means "wrong token".
 /// It reads no provider, no route state and no credential, so it answers 200
 /// even while every route is cooling -- that is the point of a probe.
-fn serve_health(stream: &mut TcpStream, head_only: bool) {
+fn serve_health(stream: &mut BridgeSocket, head_only: bool) {
     let _ = write_response(
         stream,
         200,
@@ -2603,18 +2615,18 @@ fn serve_health(stream: &mut TcpStream, head_only: bool) {
 /// Sits beside `/_clud/context/*` and carries the same gateway-token
 /// requirement. Deliberately names only the public route, its cost owner, and a
 /// reset clock: never a credential, base URL, prompt, or response body.
-fn serve_route_status(stream: &mut TcpStream, unified: &UnifiedGatewayConfig) {
+fn serve_route_status(stream: &mut BridgeSocket, unified: &UnifiedGatewayConfig) {
+    let Ok(ledger) = lock_state(&unified.route_ledger) else {
+        let _ = write_bridge_error(stream, 503);
+        return;
+    };
     let now = Instant::now();
     let ladder: Vec<serde_json::Value> = unified
         .failover
         .rungs()
         .iter()
         .map(|rung| {
-            let state = unified
-                .route_ledger
-                .lock()
-                .map(|ledger| ledger.state(rung.route, now))
-                .unwrap_or(RouteState::Available);
+            let state = ledger.state(rung.route, now);
             serde_json::json!({
                 "spec": rung.spec,
                 "route": rung.route.as_str(),
@@ -2625,22 +2637,17 @@ fn serve_route_status(stream: &mut TcpStream, unified: &UnifiedGatewayConfig) {
             })
         })
         .collect();
-    let routes: Vec<serde_json::Value> = unified
-        .route_ledger
-        .lock()
-        .map(|ledger| {
-            ledger
-                .snapshot(now)
-                .into_iter()
-                .map(|(route, state)| {
-                    serde_json::json!({
-                        "route": route.as_str(),
-                        "state": route_state_json(state),
-                    })
-                })
-                .collect()
+    let routes: Vec<_> = ledger
+        .snapshot(now)
+        .into_iter()
+        .map(|(route, state)| {
+            serde_json::json!({
+                "route": route.as_str(),
+                "state": route_state_json(state),
+            })
         })
-        .unwrap_or_default();
+        .collect();
+    drop(ledger);
     let body = serde_json::json!({ "ladder": ladder, "routes": routes }).to_string();
     let _ = write_response(stream, 200, "application/json", body.as_bytes(), false);
 }
@@ -2665,7 +2672,7 @@ fn route_state_json(state: RouteState) -> serde_json::Value {
 /// The escape hatch for a wedged session: a route marked drained has no clock,
 /// so after the operator tops up a balance or replaces a key nothing else can
 /// bring it back.
-fn serve_route_clear(stream: &mut TcpStream, unified: &UnifiedGatewayConfig, body: &[u8]) {
+fn serve_route_clear(stream: &mut BridgeSocket, unified: &UnifiedGatewayConfig, body: &[u8]) {
     let requested = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
@@ -2692,9 +2699,12 @@ fn serve_route_clear(stream: &mut TcpStream, unified: &UnifiedGatewayConfig, bod
         );
         return;
     };
-    if let Ok(mut ledger) = unified.route_ledger.lock() {
-        ledger.clear(route);
-    }
+    let Ok(mut ledger) = lock_state(&unified.route_ledger) else {
+        let _ = write_bridge_error(stream, 503);
+        return;
+    };
+    ledger.clear(route);
+    drop(ledger);
     let body = serde_json::json!({"cleared": route.as_str()}).to_string();
     let _ = write_response(stream, 200, "application/json", body.as_bytes(), false);
 }
@@ -2757,12 +2767,12 @@ fn catalog_row(id: &str, display_name: &str) -> serde_json::Value {
 }
 
 fn serve_unified_catalog(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     log: Option<&SharedBridgeLog>,
 ) {
     let Ok((data, has_more)) = catalog_rows(config, log) else {
-        let _ = write_error(stream, 502);
+        let _ = write_bridge_error(stream, 502);
         return;
     };
     let body = if config.standalone_client_auth {
@@ -2785,14 +2795,14 @@ fn serve_unified_catalog(
 /// listing, so an OpenAI SDK client calling `models.retrieve()` saw a bare 404
 /// for a model the gateway serves.
 fn serve_model_detail(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     log: Option<&SharedBridgeLog>,
     model: &str,
 ) {
     let model = model.trim_end_matches('/');
     let Ok((rows, _)) = catalog_rows(config, log) else {
-        let _ = write_error(stream, 502);
+        let _ = write_bridge_error(stream, 502);
         return;
     };
     let selected = rows
@@ -2897,12 +2907,12 @@ fn fetch_standalone_claude_model_page(
 }
 
 fn serve_codex_catalog(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     log: Option<&SharedBridgeLog>,
 ) {
     let Ok((data, _)) = catalog_rows(config, log) else {
-        let _ = write_error(stream, 502);
+        let _ = write_bridge_error(stream, 502);
         return;
     };
     let body = serde_json::json!({"data": data, "has_more": false}).to_string();
@@ -2948,7 +2958,7 @@ enum ContextControl {
 }
 
 fn read_context_control_body(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     prefix: Vec<u8>,
     content_length: usize,
     deadline: Instant,
@@ -2956,7 +2966,7 @@ fn read_context_control_body(
     control: ContextControl,
     fallback_root: &str,
 ) -> Result<Option<ConversationKey>, u16> {
-    let body = read_body(stream, prefix, content_length, deadline, shutdown)?;
+    let body = read_bridge_body(stream, prefix, content_length, deadline, shutdown)?;
     if body.is_empty() {
         return Ok(None);
     }
@@ -3056,7 +3066,7 @@ fn sessionless_conversation_key(
 }
 
 fn serve_context_compact(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     shutdown: &AtomicBool,
     conversations: &ConversationStore,
@@ -3107,23 +3117,22 @@ fn serve_context_compact(
     });
     match operation {
         Ok(Ok(())) => {
-            lock_cache_health(cache_health).mark_boundary(&conversation_key.id);
+            if let Ok(mut health) = lock_state(cache_health) {
+                health.mark_boundary(&conversation_key.id);
+            }
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Ok(Err(error)) => {
             let _ = write_pipeline_error(stream, &error, log);
         }
         Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let _ = write_pipeline_error(stream, &failure, log);
+            write_history_error(stream, error, log);
         }
     }
 }
 
 fn serve_context_compact_finished(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     conversations: &ConversationStore,
     log: Option<&SharedBridgeLog>,
     conversation_key: ConversationKey,
@@ -3135,20 +3144,19 @@ fn serve_context_compact_finished(
         Ok(reset) => {
             if reset {
                 if let Some(log) = log {
-                    lock_log(log).record(serde_json::json!({
-                        "ts_ms": unix_ms(),
-                        "event": "context_compact_fallback_finished",
-                        "conversation_scope": conversation_key.scope(),
-                    }));
+                    with_log(log, |log| {
+                        log.record(serde_json::json!({
+                            "ts_ms": unix_ms(),
+                            "event": "context_compact_fallback_finished",
+                            "conversation_scope": conversation_key.scope(),
+                        }))
+                    });
                 }
             }
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let _ = write_pipeline_error(stream, &failure, log);
+            write_history_error(stream, error, log);
         }
     }
 }
@@ -3174,31 +3182,35 @@ fn log_context_compact_fallback(
     if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
         add_failure_fields(&mut event, failure);
     }
-    lock_log(log).record(event);
+    with_log(log, |log| log.record(event));
 }
 
 fn serve_context_clear(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     conversations: &ConversationStore,
     conversation_key: ConversationKey,
     cache_health: &SharedCacheHealth,
     status_usage: &SharedStatusUsage,
 ) {
-    conversations.clear_session(&conversation_key.session_prefix);
-    reset_status_usage(status_usage);
-    let result = Ok::<(), crate::codex_history::HistoryError>(());
-    match result {
-        Ok(()) => {
-            lock_cache_health(cache_health).clear_session(&conversation_key.session_prefix);
-            let _ = write_response(stream, 204, "application/json", b"", false);
-        }
-        Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let _ = write_pipeline_error(stream, &failure, None);
-        }
+    let state = (|| {
+        let mut health = lock_state(cache_health)
+            .map_err(crate::codex_history::HistoryError::Synchronization)?;
+        let mut status = lock_state(status_usage)
+            .map_err(crate::codex_history::HistoryError::Synchronization)?;
+        conversations.clear_session(&conversation_key.session_prefix)?;
+        health.clear_session(&conversation_key.session_prefix);
+        status.totals = UsageTotals::default();
+        status.generation = status.generation.saturating_add(1);
+        Ok::<_, crate::codex_history::HistoryError>((status.writer.clone(), status.generation))
+    })();
+    let Ok((writer, generation)) = state else {
+        let _ = write_bridge_error(stream, 503);
+        return;
+    };
+    if let Some(writer) = writer {
+        writer.reset_usage(generation);
     }
+    let _ = write_response(stream, 204, "application/json", b"", false);
 }
 
 /// Build the pipeline for one request.
@@ -3277,16 +3289,15 @@ fn recover_marked_credentials<C: CredentialSource>(
     credentials: &C,
     marker: &Mutex<Option<UpstreamTarget>>,
 ) -> Result<bool, UpstreamError> {
-    let Some(rejected) = marker
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .take()
-    else {
+    let rejected = lock_state(marker)
+        .map_err(|_| UpstreamError::Timeout)?
+        .take();
+    let Some(rejected) = rejected else {
         return Ok(false);
     };
     let result = credentials.recover_after_unauthorized(&rejected);
     if result.is_err() {
-        let mut pending = marker.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut pending = lock_state(marker).map_err(|_| UpstreamError::Timeout)?;
         if pending.is_none() {
             *pending = Some(rejected);
         }
@@ -3299,14 +3310,16 @@ fn mark_auth_recheck(
     pipeline: &Pipeline<ResolvedCredentials>,
 ) {
     if let Ok(target) = pipeline.credential_target() {
-        *marker.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(target);
+        if let Ok(mut pending) = lock_state(marker) {
+            *pending = Some(target);
+        }
     }
 }
 
 /// Route one unified request before the legacy Codex translator sees it.
 #[allow(clippy::too_many_arguments)]
 fn serve_unified_messages(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     shutdown: &AtomicBool,
     conversations: &ConversationStore,
@@ -3330,14 +3343,14 @@ fn serve_unified_messages(
     let mut request: serde_json::Value = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(_) => {
-            let _ = write_error(stream, 400);
+            let _ = write_bridge_error(stream, 400);
             return;
         }
     };
     let model = match request.get("model").and_then(serde_json::Value::as_str) {
         Some(model) => model,
         None => {
-            let _ = write_error(stream, 400);
+            let _ = write_bridge_error(stream, 400);
             return;
         }
     };
@@ -3381,7 +3394,7 @@ fn serve_unified_messages(
 }
 
 fn dispatch_unified_messages(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     turn: &mut UnifiedTurn<'_>,
     request: &mut serde_json::Value,
     original_model: &str,
@@ -3469,16 +3482,13 @@ fn redaction_launch_report(
 ) -> crate::secret_redaction::status::Report {
     crate::secret_redaction::status::Report::new(
         unified.redaction.as_ref(),
-        config
-            .status_usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writer
-            .clone(),
+        lock_state(&config.status_usage)
+            .ok()
+            .and_then(|status| status.writer.clone()),
     )
 }
 
-fn write_provider_fault(stream: &mut TcpStream, route: ConversationRoute) {
+fn write_provider_fault(stream: &mut BridgeSocket, route: ConversationRoute) {
     let body = serde_json::json!({
         "type": "error",
         "error": {
@@ -3534,7 +3544,7 @@ fn resolve_unified_catalog(model: &str) -> UnifiedCatalogMatch<'_> {
 /// Answer a `clud-claude-*` ID the catalog does not know with 400, quoting
 /// the offending ID and the IDs this gateway serves.
 fn refuse_unknown_gateway_model(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     log: Option<&SharedBridgeLog>,
     unified: &UnifiedGatewayConfig,
     model: &str,
@@ -3663,7 +3673,7 @@ impl UnifiedTurn<'_> {
 
 /// Send one descent step to its provider.
 fn dispatch_unified_attempt(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     turn: &UnifiedTurn<'_>,
     attempt: &UnifiedAttempt,
     payload: &[u8],
@@ -3803,7 +3813,7 @@ fn warn_route_exhausted(
 /// upstream response. Only reached once the ladder is spent.
 #[allow(clippy::too_many_arguments)]
 fn finish_without_failover(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     unified: &UnifiedGatewayConfig,
     conversations: &ConversationStore,
@@ -3892,7 +3902,7 @@ fn proxy_request_model(body: &[u8]) -> String {
 #[allow(clippy::too_many_arguments)]
 fn serve_unified_anthropic_proxy(
     config: &BridgeConfig,
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     conversations: &ConversationStore,
     conversation_key: &ConversationKey,
     route: ConversationRoute,
@@ -3925,7 +3935,7 @@ fn serve_unified_anthropic_proxy(
                     idle_timeout,
                 );
             }
-            let _ = write_error(stream, 503);
+            let _ = write_bridge_error(stream, 503);
             return ProxyOutcome::local(503);
         }
     };
@@ -3959,8 +3969,12 @@ fn serve_unified_anthropic_proxy(
     }
     let routed = conversations.with_history(&conversation_key.id, |history| {
         // Automatic descent and recovery retain the caller's route epoch.
-        if history.enter_route(selected_route) {
-            lock_cache_health(cache_health).mark_boundary(&conversation_key.id);
+        {
+            let mut health = lock_state(cache_health)
+                .map_err(crate::codex_history::HistoryError::Synchronization)?;
+            if history.enter_route(selected_route) {
+                health.mark_boundary(&conversation_key.id);
+            }
         }
         let mut usage = StreamingUsage::new(provider);
         outcome = serve_anthropic_proxy(
@@ -4003,11 +4017,7 @@ fn serve_unified_anthropic_proxy(
         beats.finish(&conversation_key.id, target, Instant::now());
     }
     if let Err(error) = routed {
-        let failure = PipelineError::Translate(crate::codex_translate::TranslateError::Invalid(
-            error.to_string(),
-        ));
-        let _ = write_pipeline_error(stream, &failure, None);
-        return ProxyOutcome::local(500);
+        return ProxyOutcome::local(write_history_error(stream, error, None));
     }
     outcome
 }
@@ -4138,7 +4148,7 @@ fn strip_advisor_capability(
 /// explicit 404 so Claude Code falls back to its documented local estimation.
 #[allow(clippy::too_many_arguments)]
 fn serve_unified_count_tokens(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     shutdown: &AtomicBool,
     conversations: &ConversationStore,
@@ -4153,18 +4163,18 @@ fn serve_unified_count_tokens(
     let request: serde_json::Value = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(_) => {
-            let _ = write_error(stream, 400);
+            let _ = write_bridge_error(stream, 400);
             return;
         }
     };
     let Some(model) = request.get("model").and_then(serde_json::Value::as_str) else {
-        let _ = write_error(stream, 400);
+        let _ = write_bridge_error(stream, 400);
         return;
     };
     let catalog = provider_catalog::model_by_discovery_id(model)
         .or_else(|| provider_catalog::non_claude_model_by_any_id(model));
     if model.starts_with("clud-claude-") && catalog.is_none() {
-        let _ = write_error(stream, 400);
+        let _ = write_bridge_error(stream, 400);
         return;
     }
     if catalog.is_some() {
@@ -4254,7 +4264,7 @@ struct AnthropicProxyTarget<'a> {
     /// upstream body is then buffered and translated before it is written.
     chat: Option<ChatTranslation<'a>>,
     sanitize_errors: bool,
-    sockets: Option<&'a Arc<crate::serve_transport::UpstreamSockets>>,
+    sockets: Option<&'a Arc<crate::serve_transport::SocketRegistry>>,
 }
 
 fn redact_request<'a>(
@@ -4264,9 +4274,7 @@ fn redact_request<'a>(
     let Some(session) = session else {
         return Ok(std::borrow::Cow::Borrowed(body));
     };
-    session
-        .lock()
-        .map_err(|_| io::Error::other("secret redaction state unavailable"))?
+    lock_session(session)?
         .redact_body(body)
         .map_err(|_| io::Error::other("invalid request for secret redaction"))
 }
@@ -4337,7 +4345,7 @@ fn transport_timed_out(error: &ureq::Error) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn serve_anthropic_proxy(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     target: AnthropicProxyTarget<'_>,
     body: &[u8],
     headers: &[(String, String)],
@@ -4349,7 +4357,7 @@ fn serve_anthropic_proxy(
     let redacted = match redact_request(body, target.redaction) {
         Ok(body) => body,
         Err(_) => {
-            let _ = write_error(stream, 500);
+            let _ = write_bridge_error(stream, 500);
             return ProxyOutcome::local(500);
         }
     };
@@ -4456,9 +4464,7 @@ fn serve_anthropic_proxy(
 }
 
 fn restore_response(body: &[u8], session: &SharedSession) -> io::Result<Vec<u8>> {
-    session
-        .lock()
-        .map_err(|_| io::Error::other("secret redaction state unavailable"))?
+    lock_session(session)?
         .restore_body(body)
         .map(|body| body.into_owned())
         .map_err(|_| io::Error::other("invalid response for secret restoration"))
@@ -4481,7 +4487,7 @@ const TRANSLATED_BODY_LIMIT: u64 = 64 * 1024 * 1024;
 /// that same status, so the client's own retry logic still keys on it.
 #[allow(clippy::too_many_arguments)]
 fn relay_translated_chat(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     chat: ChatTranslation<'_>,
     head: &ProxyResponseHead<'_>,
     prefix: Vec<u8>,
@@ -4663,7 +4669,7 @@ fn upstream_error_message(body: &[u8]) -> String {
 /// cannot parse the Anthropic shape, and translating the status but not the
 /// body would hand it a payload it cannot read.
 fn write_sanitized_failure(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     status: u16,
     dialect: Option<ClientDialect>,
     idle_timeout: Duration,
@@ -4677,7 +4683,7 @@ fn write_sanitized_failure(
             idle_timeout,
         );
     }
-    let _ = write_error(stream, status);
+    let _ = write_bridge_error(stream, status);
     ProxyOutcome::local(status)
 }
 
@@ -4686,7 +4692,7 @@ fn write_sanitized_failure(
 /// The status is preserved (the client's retry logic keys on it); only the
 /// envelope shape follows the dialect the caller asked for.
 fn write_client_error(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     dialect: ClientDialect,
     status: u16,
     message: &str,
@@ -4709,7 +4715,7 @@ fn write_client_error(
 
 /// Commit a pre-rendered error body and close the connection.
 fn write_translated_error(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     status: u16,
     payload: &[u8],
     idle_timeout: Duration,
@@ -4734,10 +4740,11 @@ fn write_translated_error(
     ProxyOutcome::Committed { status }
 }
 
-fn finish_proxy_body(stream: &mut TcpStream, relayed: ProxyRelay, content_type: &str) {
+fn finish_proxy_body(stream: &mut BridgeSocket, relayed: ProxyRelay, content_type: &str) {
     if let Some(error) = relayed.stalled {
         report_proxy_stall(stream, &error, relayed.forwarded, content_type);
     }
+    stream.start_write();
     let _ = stream.write_all(b"0\r\n\r\n");
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Both);
@@ -4902,7 +4909,7 @@ fn proxy_forwards_header(name: &str, injects_api_key: bool) -> bool {
 /// Send the request. A transport failure is answered here, while nothing has
 /// been written, and returned as the outcome.
 fn send_proxy_request(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     request: ureq::Request,
     body: &[u8],
 ) -> Result<ureq::Response, ProxyOutcome> {
@@ -4984,13 +4991,13 @@ struct ProxyResponseHead<'a> {
 /// Commit the response: status line, headers, and any probed prefix as the
 /// first chunk. `false` means the client went away.
 fn write_proxy_head(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     head: &ProxyResponseHead<'_>,
     prefix: &[u8],
     idle_timeout: Duration,
 ) -> bool {
     let (status, content_type) = (head.status, head.content_type);
-    let _ = stream.set_write_timeout(Some(idle_timeout));
+    stream.set_write_budget(idle_timeout);
     let _ = write!(
         stream,
         "HTTP/1.1 {status} Upstream\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n"
@@ -5023,7 +5030,7 @@ struct ProxyRelay {
 /// Relay the upstream body to the client as chunks until it ends, the client
 /// goes away, or the bridge shuts down.
 fn relay_proxy_body(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     reader: &mut dyn Read,
     shutdown: &AtomicBool,
     usage: &mut StreamingUsage,
@@ -5040,6 +5047,7 @@ fn relay_proxy_body(
             Ok(count) => {
                 usage.feed(&chunk[..count]);
                 forwarded += count;
+                stream.start_write();
                 if write!(stream, "{count:x}\r\n")
                     .and_then(|()| stream.write_all(&chunk[..count]))
                     .and_then(|()| stream.write_all(b"\r\n"))
@@ -5060,7 +5068,7 @@ fn relay_proxy_body(
 
 /// Report an upstream read failure after the response was committed.
 fn report_proxy_stall(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     error: &io::Error,
     forwarded: usize,
     content_type: &str,
@@ -5096,6 +5104,7 @@ fn report_proxy_stall(
                 }
             }),
         );
+        stream.start_write();
         let _ = write!(stream, "{:x}\r\n", frame.len())
             .and_then(|()| stream.write_all(frame.as_bytes()))
             .and_then(|()| stream.write_all(b"\r\n"))
@@ -5105,7 +5114,7 @@ fn report_proxy_stall(
 
 #[allow(clippy::too_many_arguments)]
 fn serve_codex_discovery_messages(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     shutdown: &AtomicBool,
     conversations: &ConversationStore,
@@ -5118,12 +5127,12 @@ fn serve_codex_discovery_messages(
     let mut request: serde_json::Value = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(_) => {
-            let _ = write_error(stream, 400);
+            let _ = write_bridge_error(stream, 400);
             return;
         }
     };
     let Some(model) = request.get("model").and_then(serde_json::Value::as_str) else {
-        let _ = write_error(stream, 400);
+        let _ = write_bridge_error(stream, 400);
         return;
     };
     let (base, effort) = provider_catalog::split_effort_suffix(model);
@@ -5285,7 +5294,7 @@ fn codex_discovery_wire_model(
 /// the pipeline) and the chunked body is simply terminated.
 #[allow(clippy::too_many_arguments)]
 fn serve_messages(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     config: &BridgeConfig,
     shutdown: &AtomicBool,
     conversations: &ConversationStore,
@@ -5301,7 +5310,7 @@ fn serve_messages(
     let redacted = match redact_request(body, redaction) {
         Ok(body) => body,
         Err(_) => {
-            let _ = write_error(stream, 500);
+            let _ = write_bridge_error(stream, 500);
             return ProxyOutcome::local(500);
         }
     };
@@ -5460,17 +5469,19 @@ fn codex_pre_commit_failover_verdict(error: &PipelineError) -> Option<RouteVerdi
 fn cache_fuse_tripped_on_entry(
     history: &mut crate::codex_history::ConversationHistory,
     turn: &MessagesTurn<'_>,
-) -> bool {
+) -> Result<bool, crate::codex_history::HistoryError> {
     let conversation_id = &turn.conversation_key.id;
+    let mut health = lock_state(turn.cache_health)
+        .map_err(crate::codex_history::HistoryError::Synchronization)?;
     if let Some(route) = turn.unified_route {
         if history.enter_route(route) {
-            lock_cache_health(turn.cache_health).mark_boundary(conversation_id);
+            health.mark_boundary(conversation_id);
         }
     }
     if std::env::var("CLUD_CACHE_HEALTH_FUSE").ok().as_deref() == Some("0") {
-        return false;
+        return Ok(false);
     }
-    lock_cache_health(turn.cache_health).health(conversation_id) == CacheHealth::FuseTripped
+    Ok(health.health(conversation_id) == CacheHealth::FuseTripped)
 }
 
 /// Restore translated frames and drain a partial token even on terminal errors.
@@ -5519,13 +5530,13 @@ fn stream_with_redaction(
 }
 
 /// The streaming (`"stream": true`) half of `serve_messages`.
-fn serve_messages_streaming(stream: &mut TcpStream, turn: &MessagesTurn<'_>) -> ProxyOutcome {
+fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -> ProxyOutcome {
     let (config, log, conversation_key) = (turn.config, turn.log, turn.conversation_key);
     let mut writer = EventStreamWriter::new(stream, config);
     let streamed = turn
         .conversations
         .with_history(&conversation_key.id, |history| {
-            if cache_fuse_tripped_on_entry(history, turn) {
+            if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
             let streamed = stream_with_redaction(turn, &mut writer, history);
@@ -5592,14 +5603,7 @@ fn serve_messages_streaming(stream: &mut TcpStream, turn: &MessagesTurn<'_>) -> 
                 ProxyOutcome::local(status)
             }
         }
-        Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let status = failure.http_status();
-            let _ = write_pipeline_error(stream, &failure, log);
-            ProxyOutcome::local(status)
-        }
+        Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
         Ok(None) => {
             write_cache_fuse_refusal(stream, log, conversation_key);
             ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)
@@ -5651,12 +5655,12 @@ fn report_stream_summary(turn: &MessagesTurn<'_>, summary: &crate::codex_pipelin
 }
 
 /// The non-streaming half of `serve_messages`: one complete JSON response.
-fn serve_messages_complete(stream: &mut TcpStream, turn: &MessagesTurn<'_>) -> ProxyOutcome {
+fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -> ProxyOutcome {
     let (config, log, conversation_key) = (turn.config, turn.log, turn.conversation_key);
     match turn
         .conversations
         .with_history(&conversation_key.id, |history| {
-            if cache_fuse_tripped_on_entry(history, turn) {
+            if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
             let completed = turn
@@ -5722,14 +5726,7 @@ fn serve_messages_complete(stream: &mut TcpStream, turn: &MessagesTurn<'_>) -> P
             let _ = write_pipeline_error(stream, &error, log);
             ProxyOutcome::local(status)
         }
-        Err(error) => {
-            let failure = PipelineError::Translate(
-                crate::codex_translate::TranslateError::Invalid(error.to_string()),
-            );
-            let status = failure.http_status();
-            let _ = write_pipeline_error(stream, &failure, log);
-            ProxyOutcome::local(status)
-        }
+        Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
         Ok(None) => {
             write_cache_fuse_refusal(stream, log, conversation_key);
             ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)
@@ -5819,12 +5816,14 @@ fn record_model_substitution(log: Option<&SharedBridgeLog>, requested: &str, ser
             .chars()
             .take(MAX_LOGGED_MODEL_CHARS)
             .collect::<String>();
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "model_substituted",
-            "requested": requested,
-            "served": served,
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "model_substituted",
+                "requested": requested,
+                "served": served,
+            }))
+        });
     }
 }
 
@@ -5843,7 +5842,7 @@ fn log_pipeline_error(error: &PipelineError, log: Option<&SharedBridgeLog>) {
         if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
             add_failure_fields(&mut event, failure);
         }
-        lock_log(log).record(event);
+        with_log(log, |log| log.record(event));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!(
@@ -5881,7 +5880,7 @@ fn log_continuation_invariant(
         "source": failure.source,
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {event}");
@@ -5902,7 +5901,7 @@ fn log_orphaned_outputs_repaired(log: Option<&SharedBridgeLog>, repaired: usize)
         "reason": "history_compaction_elided_the_originating_call",
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {event}");
@@ -5924,7 +5923,7 @@ fn log_pending_outputs_recovered(
         "recovered_count": recovered,
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {event}");
@@ -5948,7 +5947,7 @@ fn log_in_band_failure(
         "request_shape": request_shape,
     });
     if let Some(log) = log {
-        lock_log(log).record(event.clone());
+        with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
         crate::loop_console::diagnostic!("[clud] codex bridge: {}", event);
@@ -5974,8 +5973,28 @@ fn request_phase(body: &[u8]) -> &'static str {
     }
 }
 
+fn write_history_error(
+    stream: &mut BridgeSocket,
+    error: crate::codex_history::HistoryError,
+    log: Option<&SharedBridgeLog>,
+) -> u16 {
+    if matches!(
+        error,
+        crate::codex_history::HistoryError::Synchronization(_)
+    ) {
+        let _ = write_bridge_error(stream, 503);
+        return 503;
+    }
+    let failure = PipelineError::Translate(crate::codex_translate::TranslateError::Invalid(
+        error.to_string(),
+    ));
+    let status = failure.http_status();
+    let _ = write_pipeline_error(stream, &failure, log);
+    status
+}
+
 fn write_pipeline_error(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     error: &PipelineError,
     log: Option<&SharedBridgeLog>,
 ) -> io::Result<()> {
@@ -6025,14 +6044,16 @@ fn retry_after_header(error: &PipelineError) -> Vec<(String, String)> {
     }
 }
 
-fn lock_log(log: &SharedBridgeLog) -> std::sync::MutexGuard<'_, BridgeLog> {
-    log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+#[track_caller]
+fn lock_log(log: &SharedBridgeLog) -> Result<MutexGuard<'_, BridgeLog>, WaitError> {
+    log.lock_for(Deadline::after(LOG_LOCK_BUDGET), LOG_HOLD_BUDGET)
 }
 
-fn lock_cache_health(health: &SharedCacheHealth) -> std::sync::MutexGuard<'_, CacheHealthTracker> {
-    health
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+#[track_caller]
+fn with_log(log: &SharedBridgeLog, record: impl FnOnce(&mut BridgeLog)) {
+    if let Ok(mut log) = lock_log(log) {
+        record(&mut log);
+    }
 }
 
 /// Feed the request's `output_config.effort` to the status line (#1464).
@@ -6044,28 +6065,11 @@ fn record_request_effort(status_usage: &SharedStatusUsage, json: &serde_json::Va
     else {
         return;
     };
-    let writer = status_usage
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .writer
-        .clone();
+    let writer = lock_state(status_usage)
+        .ok()
+        .and_then(|status| status.writer.clone());
     if let Some(writer) = writer {
         writer.record_effort(effort, agent);
-    }
-}
-
-/// `/clear` starts a new conversation, so the status line drops the previous
-/// one's totals instead of carrying them for the rest of the launch (#2045).
-fn reset_status_usage(status_usage: &SharedStatusUsage) {
-    let reset = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
-        status.totals = UsageTotals::default();
-        status.generation = status.generation.saturating_add(1);
-        let generation = status.generation;
-        status.writer.clone().map(|writer| (writer, generation))
-    };
-    if let Some((writer, generation)) = reset {
-        writer.reset_usage(generation);
     }
 }
 
@@ -6087,7 +6091,9 @@ fn publish_status_usage(
         AnthropicUsageProvider::OpenRouter => "openrouter",
     };
     let published = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut status) = lock_state(status_usage) else {
+            return;
+        };
         status.totals.request_count = status.totals.request_count.saturating_add(1);
         status.totals.input_tokens = status
             .totals
@@ -6136,13 +6142,17 @@ fn record_cache_usage(
     let Some(usage) = usage else {
         return;
     };
-    let mut health = lock_cache_health(health);
+    let Ok(mut health) = lock_state(health) else {
+        return;
+    };
     let before = health.health(&conversation_key.id);
     let after = health.record(&conversation_key.id, usage);
     let totals = health.totals(&conversation_key.id);
     drop(health);
     let published = {
-        let mut status = status_usage.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut status) = lock_state(status_usage) else {
+            return;
+        };
         status.totals.request_count = status.totals.request_count.saturating_add(1);
         status.totals.input_tokens = status
             .totals
@@ -6182,20 +6192,22 @@ fn record_cache_usage(
         return;
     }
     if let Some(log) = log {
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "cache_health",
-            "conversation_scope": conversation_key.scope(),
-            "state": cache_health_name(after),
-            "input_tokens": usage.input_tokens,
-            "cached_input_tokens": usage.cached_input_tokens,
-            "uncached_input_tokens": usage.uncached_input_tokens(),
-            "output_tokens": usage.output_tokens,
-            "request_count": totals.request_count,
-            "total_input_tokens": totals.input_tokens,
-            "total_cached_input_tokens": totals.cached_input_tokens,
-            "total_output_tokens": totals.output_tokens,
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "cache_health",
+                "conversation_scope": conversation_key.scope(),
+                "state": cache_health_name(after),
+                "input_tokens": usage.input_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+                "uncached_input_tokens": usage.uncached_input_tokens(),
+                "output_tokens": usage.output_tokens,
+                "request_count": totals.request_count,
+                "total_input_tokens": totals.input_tokens,
+                "total_cached_input_tokens": totals.cached_input_tokens,
+                "total_output_tokens": totals.output_tokens,
+            }))
+        });
     }
     match after {
         CacheHealth::Degraded => crate::loop_console::diagnostic!(
@@ -6210,11 +6222,13 @@ fn record_cache_usage(
 
 fn record_cache_fuse_refusal(log: Option<&SharedBridgeLog>, conversation_key: &ConversationKey) {
     if let Some(log) = log {
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "cache_health_fuse_refused",
-            "conversation_scope": conversation_key.scope(),
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "cache_health_fuse_refused",
+                "conversation_scope": conversation_key.scope(),
+            }))
+        });
     }
 }
 
@@ -6223,7 +6237,7 @@ const CACHE_FUSE_REFUSAL_STATUS: u16 = 400;
 const CACHE_FUSE_REFUSAL_BODY: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"clud cache-health fuse: this conversation sent repeated large uncached requests and was stopped before another one. This is not retryable and is not a provider rate limit. The likely cause is a wrong or oversized diff range (for example a stale @{upstream} after a rebase): check the range, then run /clear or restart to resume, or switch to --harness codex"}}"#;
 
 fn write_cache_fuse_refusal(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     log: Option<&SharedBridgeLog>,
     conversation_key: &ConversationKey,
 ) {
@@ -6251,12 +6265,14 @@ fn cache_health_name(health: CacheHealth) -> &'static str {
 
 fn record_rejection(log: Option<&SharedBridgeLog>, status: u16, reason: &'static str) {
     if let Some(log) = log {
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "request_rejected",
-            "downstream_status": status,
-            "reason": reason,
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "request_rejected",
+                "downstream_status": status,
+                "reason": reason,
+            }))
+        });
     }
 }
 
@@ -6264,10 +6280,12 @@ fn record_rejection(log: Option<&SharedBridgeLog>, status: u16, reason: &'static
 /// listener backlog. No request-derived field enters this event.
 fn record_admission_queued(log: Option<&SharedBridgeLog>) {
     if let Some(log) = log {
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "admission_queued",
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "admission_queued",
+            }))
+        });
     }
 }
 
@@ -6277,11 +6295,13 @@ fn record_admission_queued(log: Option<&SharedBridgeLog>) {
 /// identity, header, token, or request content.
 fn record_admission_acquired(log: Option<&SharedBridgeLog>, wait: Duration) {
     if let Some(log) = log {
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "admission_acquired",
-            "wait_ms": wait.as_millis() as u64,
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "admission_acquired",
+                "wait_ms": wait.as_millis() as u64,
+            }))
+        });
     }
 }
 
@@ -6305,13 +6325,15 @@ fn record_model_rejection(
             .chars()
             .take(MAX_LOGGED_MODEL_CHARS)
             .collect::<String>();
-        lock_log(log).record(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "request_rejected",
-            "downstream_status": status,
-            "reason": reason,
-            "model": model,
-        }));
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "request_rejected",
+                "downstream_status": status,
+                "reason": reason,
+                "model": model,
+            }))
+        });
     }
 }
 
@@ -6347,7 +6369,7 @@ fn allowlist_refusal(allowed: &[String], model: &str) -> Option<String> {
 /// every other model rejection so a wedged session still leaves evidence.
 /// Returns `true` when a response was written and the caller must return.
 fn refuse_if_outside_allowlist(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     log: Option<&SharedBridgeLog>,
     allowed: &[String],
     model: &str,
@@ -6377,11 +6399,13 @@ fn refuse_if_outside_allowlist(
 /// through the shutdown hint.
 fn record_catalog_advertised(log: Option<&SharedBridgeLog>, model_ids: &[&str]) {
     if let Some(log) = log {
-        lock_log(log).record_ambient(serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "catalog_advertised",
-            "model_ids": model_ids,
-        }));
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "catalog_advertised",
+                "model_ids": model_ids,
+            }))
+        });
     }
 }
 
@@ -6404,7 +6428,7 @@ fn record_retry(
     if let UpstreamError::Status(failure) = error {
         add_failure_fields(&mut event, failure);
     }
-    lock_log(log).record(event);
+    with_log(log, |log| log.record(event));
 }
 
 fn add_failure_fields(event: &mut serde_json::Value, failure: &UpstreamFailure) {
@@ -6529,6 +6553,19 @@ pub(crate) fn read_headers(
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> Result<ParsedRequest, u16> {
+    let mut socket = BridgeSocket::new(
+        stream.try_clone().map_err(|_| 400_u16)?,
+        DEFAULT_HEADER_TIMEOUT,
+    );
+    read_bridge_headers(&mut socket, limit, deadline, shutdown)
+}
+
+fn read_bridge_headers(
+    stream: &mut BridgeSocket,
+    limit: usize,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Result<ParsedRequest, u16> {
     let mut buffer = Vec::with_capacity(limit.min(4096));
     let header_end = loop {
         if let Some(index) = find_header_end(&buffer) {
@@ -6610,6 +6647,20 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 
 pub(crate) fn read_body(
     stream: &mut TcpStream,
+    prefix: Vec<u8>,
+    content_length: usize,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Result<Vec<u8>, u16> {
+    let mut socket = BridgeSocket::new(
+        stream.try_clone().map_err(|_| 400_u16)?,
+        DEFAULT_HEADER_TIMEOUT,
+    );
+    read_bridge_body(&mut socket, prefix, content_length, deadline, shutdown)
+}
+
+fn read_bridge_body(
+    stream: &mut BridgeSocket,
     mut body: Vec<u8>,
     content_length: usize,
     deadline: Instant,
@@ -6644,7 +6695,7 @@ pub(crate) fn read_body(
 /// and [`READ_POLL`], so a caller that sees a timeout must consult the deadline
 /// itself before deciding the peer is late — see [`read_expired`].
 fn set_remaining_read_timeout(
-    stream: &TcpStream,
+    stream: &mut BridgeSocket,
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> Result<(), u16> {
@@ -6655,9 +6706,8 @@ fn set_remaining_read_timeout(
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
         .ok_or(408_u16)?;
-    stream
-        .set_read_timeout(Some(remaining.min(READ_POLL)))
-        .map_err(|_| 400)
+    stream.set_read_deadline(Deadline::after(remaining.min(READ_POLL)));
+    Ok(())
 }
 
 /// Classify a read timeout: a real deadline breach is 408, a poll-interval
@@ -6670,6 +6720,11 @@ fn read_expired(deadline: Instant, shutdown: &AtomicBool) -> Option<u16> {
 }
 
 pub(crate) fn write_error(stream: &mut TcpStream, status: u16) -> io::Result<()> {
+    let mut stream = BridgeSocket::new(stream.try_clone()?, DEFAULT_HEADER_TIMEOUT);
+    write_bridge_error(&mut stream, status)
+}
+
+fn write_bridge_error(stream: &mut BridgeSocket, status: u16) -> io::Result<()> {
     let (error_type, message) = match status {
         400 => ("invalid_request_error", "invalid request"),
         401 => ("authentication_error", "unauthorized"),
@@ -6677,6 +6732,7 @@ pub(crate) fn write_error(stream: &mut TcpStream, status: u16) -> io::Result<()>
         408 => ("timeout_error", "request timeout"),
         413 => ("invalid_request_error", "request body too large"),
         431 => ("invalid_request_error", "request headers too large"),
+        503 => ("api_error", "bridge state temporarily unavailable"),
         // No 502 arm: an upstream failure is written by `write_pipeline_error`,
         // which carries the classified message. This path only serves statuses
         // the connection layer itself chooses.
@@ -6701,7 +6757,7 @@ pub(crate) fn write_error(stream: &mut TcpStream, status: u16) -> io::Result<()>
 /// response duration is unbounded, but a peer that stops reading is still cut
 /// off.
 struct EventStreamWriter<'a> {
-    stream: &'a mut TcpStream,
+    stream: &'a mut BridgeSocket,
     idle_timeout: Duration,
     started: bool,
     #[cfg(test)]
@@ -6709,7 +6765,7 @@ struct EventStreamWriter<'a> {
 }
 
 impl<'a> EventStreamWriter<'a> {
-    fn new(stream: &'a mut TcpStream, config: &BridgeConfig) -> Self {
+    fn new(stream: &'a mut BridgeSocket, config: &BridgeConfig) -> Self {
         let idle_timeout = if config.stream_idle_timeout.is_zero() {
             DEFAULT_STREAM_IDLE_TIMEOUT
         } else {
@@ -6731,7 +6787,7 @@ impl<'a> EventStreamWriter<'a> {
     fn write_frame(&mut self, frame: &str) -> io::Result<()> {
         // Re-arm per frame so the budget is "silence between frames", not
         // "total time to produce the response".
-        self.stream.set_write_timeout(Some(self.idle_timeout))?;
+        self.stream.set_write_budget(self.idle_timeout);
         if !self.started {
             self.stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -6756,6 +6812,7 @@ impl<'a> EventStreamWriter<'a> {
         if !self.started {
             return Ok(());
         }
+        self.stream.start_write();
         self.stream.write_all(b"0\r\n\r\n")?;
         self.stream.flush()?;
         let _ = self.stream.shutdown(Shutdown::Both);
@@ -6764,7 +6821,7 @@ impl<'a> EventStreamWriter<'a> {
 }
 
 fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -6774,13 +6831,14 @@ fn write_response(
 }
 
 fn write_response_with(
-    stream: &mut TcpStream,
+    stream: &mut BridgeSocket,
     status: u16,
     content_type: &str,
     body: &[u8],
     head_only: bool,
     extra_headers: &[(String, String)],
 ) -> io::Result<()> {
+    stream.start_write();
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -6820,16 +6878,12 @@ fn write_response_with(
 /// the request body is read, and closing with bytes unread makes the OS send a
 /// reset that can discard the response in flight. Half-close, then drain what
 /// the client already sent, bounded so a silent client cannot hold the worker.
-fn close_after_response(stream: &mut TcpStream) {
+fn close_after_response(stream: &mut BridgeSocket) {
     let _ = stream.shutdown(Shutdown::Write);
-    let deadline = Instant::now() + RESPONSE_DRAIN_TIMEOUT;
+    stream.set_read_deadline(Deadline::after(RESPONSE_DRAIN_TIMEOUT));
     let mut remaining = RESPONSE_DRAIN_BYTES;
     let mut buffer = [0_u8; 16 * 1024];
     while remaining > 0 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            break;
-        }
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(read) => remaining = remaining.saturating_sub(read),
@@ -6960,8 +7014,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         server.write_all(b"response").unwrap();
         let started = Instant::now();
-        drain_before_close(&mut server);
-        drop(server);
+        drain_before_close(&mut BridgeSocket::new(server, DEFAULT_HEADER_TIMEOUT));
         assert!(started.elapsed() < Duration::from_secs(2));
         let mut received = Vec::new();
         client.read_to_end(&mut received).unwrap();
@@ -7021,7 +7074,7 @@ mod tests {
     #[test]
     fn heartbeat_replays_the_redacted_body_the_upstream_received() {
         let secret = "FAKE_HEARTBEAT_VAULT_KEY_FIXTURE_2552";
-        let session: SharedSession = std::sync::Arc::new(std::sync::Mutex::new(
+        let session: SharedSession = std::sync::Arc::new(Mutex::new(
             crate::secret_redaction::reversible::Session::new(vec![secret.into()]).unwrap(),
         ));
         let body =
@@ -7799,7 +7852,7 @@ mod tests {
     /// records what it was actually sent.
     struct FakeResponses {
         base_url: String,
-        requests: std::sync::Arc<Mutex<Vec<String>>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         shutdown: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
     }
@@ -7828,8 +7881,8 @@ mod tests {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
-            let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
-            let scripted = std::sync::Arc::new(Mutex::new(
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let scripted = std::sync::Arc::new(std::sync::Mutex::new(
                 scripted
                     .into_iter()
                     .collect::<std::collections::VecDeque<Option<Vec<u8>>>>(),
@@ -9668,7 +9721,7 @@ Connection: close
         // Ambient: the session kept working, so it must not end on a
         // "problems were recorded" hint the terminal line already covered.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(!lock_log(log).has_notable_records(), "{text}");
+        assert!(!lock_log(log).unwrap().has_notable_records(), "{text}");
     }
 
     /// The harness's own side-model calls share the `claude` prefix and must
@@ -9783,7 +9836,7 @@ Connection: close
         // Ambient context only: the shutdown hint stays a signal that this
         // launch left something worth reading, not a footer on every session.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(!lock_log(log).has_notable_records());
+        assert!(!lock_log(log).unwrap().has_notable_records());
     }
 
     /// Issue #1010 item 2: the unified route kept #1000's message after #1009
@@ -9940,7 +9993,7 @@ Connection: close
         // Ambient, exactly as on the direct route: this is context to read a
         // failure against, not a reason to look on its own.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(!lock_log(log).has_notable_records());
+        assert!(!lock_log(log).unwrap().has_notable_records());
     }
 
     /// Issue #1021: the direct route has recorded its refusals since #1000;
@@ -9983,7 +10036,7 @@ Connection: close
         );
         // A refusal *is* worth an operator's attention, unlike the catalog.
         let log = bridge.log.as_ref().expect("configured log");
-        assert!(lock_log(log).has_notable_records());
+        assert!(lock_log(log).unwrap().has_notable_records());
     }
 
     /// Issue #999: the refusal added by #1005 named the model to the user but
@@ -15113,7 +15166,7 @@ Connection: close
         assert_eq!(status(&response), 200, "{response}");
         assert!(response.contains("authentication_error"), "{response}");
         assert!(!response.contains("secret-token"), "{response}");
-        assert!(marker.lock().unwrap().is_some());
+        assert!(lock_state(&marker).unwrap().is_some());
         assert_eq!(
             upstream.requests().len(),
             1,
@@ -15138,7 +15191,7 @@ Connection: close
 
         assert_eq!(status(&response), 502, "{response}");
         assert!(!response.contains("secret-token"), "{response}");
-        assert!(marker.lock().unwrap().is_some());
+        assert!(lock_state(&marker).unwrap().is_some());
         assert_eq!(upstream.requests().len(), 1);
     }
 
@@ -15171,7 +15224,7 @@ Connection: close
             "Bearer rejected",
         )));
         assert!(recover_marked_credentials(&credentials, &marker).unwrap());
-        assert!(marker.lock().unwrap().is_none());
+        assert!(lock_state(&marker).unwrap().is_none());
         assert!(!recover_marked_credentials(&credentials, &marker).unwrap());
         assert_eq!(credentials.0.load(Ordering::SeqCst), 1);
     }

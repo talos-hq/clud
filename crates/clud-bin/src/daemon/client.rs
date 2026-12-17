@@ -15,7 +15,7 @@ use sysinfo::Signal;
 use crate::gc::InsertInput;
 use crate::sync::Deadline;
 
-mod tcp_rpc;
+pub(super) mod tcp_rpc;
 
 use super::io_helpers::read_json_file;
 use super::paths::{
@@ -671,6 +671,11 @@ pub(super) fn request_api_session_kill(state_dir: &Path, session_id: &str) -> io
         },
     )? {
         DaemonResponse::ApiSessionKilled { .. } => Ok(()),
+        DaemonResponse::Error { message }
+            if message == super::api_session_lifecycle::LIFECYCLE_TIMEOUT_CODE =>
+        {
+            Err(io::Error::new(io::ErrorKind::TimedOut, message))
+        }
         DaemonResponse::Error { message } => Err(io::Error::other(message)),
         response => Err(io::Error::other(format!(
             "unexpected API-session kill response: {response:?}"

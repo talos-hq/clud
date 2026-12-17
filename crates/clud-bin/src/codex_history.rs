@@ -9,7 +9,10 @@
 //! compaction replacement.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex, MutexGuard};
 
 use kernal_api::hash::Sha256Hasher as Sha256;
 use serde_json::Value;
@@ -146,6 +149,8 @@ impl Default for HistoryLimits {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryError {
+    #[error("bridge conversation synchronization failed: {0}")]
+    Synchronization(crate::sync::WaitError),
     #[error("invalid bridge conversation id")]
     InvalidConversationId,
     #[error("bridge conversation capacity reached")]
@@ -155,6 +160,13 @@ pub enum HistoryError {
     #[error("Responses history capacity reached")]
     HistoryLimit,
 }
+
+const INDEX_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const INDEX_HOLD_BUDGET: Duration = Duration::from_millis(250);
+// A holder deliberately spans upstream model I/O. Give a queued turn two
+// default five-minute stream phases to acquire its conversation.
+const TURN_LOCK_BUDGET: Duration = Duration::from_secs(600);
+const TURN_HOLD_BUDGET: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default)]
 struct StoreInner {
@@ -198,9 +210,22 @@ impl ConversationStore {
         conversation_id: &str,
         operation: impl FnOnce(&mut ConversationHistory) -> Result<T, HistoryError>,
     ) -> Result<T, HistoryError> {
+        self.with_history_until(
+            conversation_id,
+            Deadline::after(TURN_LOCK_BUDGET),
+            operation,
+        )
+    }
+
+    fn with_history_until<T>(
+        &self,
+        conversation_id: &str,
+        deadline: Deadline,
+        operation: impl FnOnce(&mut ConversationHistory) -> Result<T, HistoryError>,
+    ) -> Result<T, HistoryError> {
         validate_conversation_id(conversation_id)?;
         let conversation = {
-            let mut store = lock(&self.conversations);
+            let mut store = self.lock_index()?;
             if let Some(conversation) = store.map.get(conversation_id).cloned() {
                 touch_recency(&mut store.recency, conversation_id);
                 conversation
@@ -221,27 +246,38 @@ impl ConversationStore {
                 conversation
             }
         };
-        let mut history = lock(&conversation);
+        let mut history = conversation
+            .lock_for(deadline, TURN_HOLD_BUDGET)
+            .map_err(HistoryError::Synchronization)?;
         operation(&mut history)
     }
 
     /// Evict all history at the bridge session boundary.
-    pub fn clear(&self) {
-        let mut store = lock(&self.conversations);
+    pub fn clear(&self) -> Result<(), HistoryError> {
+        let mut store = self.lock_index()?;
         store.map.clear();
         store.recency.clear();
+        Ok(())
     }
 
     /// Evict every child key belonging to one Claude session.
-    pub fn clear_session(&self, session_prefix: &str) {
-        let mut store = lock(&self.conversations);
+    pub fn clear_session(&self, session_prefix: &str) -> Result<(), HistoryError> {
+        let mut store = self.lock_index()?;
         store.map.retain(|key, _| !key.starts_with(session_prefix));
         store.recency.retain(|key| !key.starts_with(session_prefix));
+        Ok(())
+    }
+
+    #[track_caller]
+    fn lock_index(&self) -> Result<MutexGuard<'_, StoreInner>, HistoryError> {
+        self.conversations
+            .lock_for(Deadline::after(INDEX_LOCK_BUDGET), INDEX_HOLD_BUDGET)
+            .map_err(HistoryError::Synchronization)
     }
 
     #[cfg(test)]
     fn conversation_count(&self) -> usize {
-        lock(&self.conversations).map.len()
+        self.lock_index().unwrap().map.len()
     }
 }
 
@@ -619,16 +655,32 @@ fn validate_conversation_id(conversation_id: &str) -> Result<(), HistoryError> {
     .ok_or(HistoryError::InvalidConversationId)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn busy_conversation_obeys_the_acquisition_deadline() {
+        let store = ConversationStore::default();
+        store
+            .with_history("busy", |_| {
+                let result = store.with_history_until(
+                    "busy",
+                    Deadline::after(Duration::from_millis(10)),
+                    |_| panic!("contending operation must not run"),
+                );
+                assert_eq!(
+                    result,
+                    Err::<(), _>(HistoryError::Synchronization(
+                        crate::sync::WaitError::TimedOut
+                    ))
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.with_history("busy", |_| Ok(42)).unwrap(), 42);
+    }
     use std::thread;
 
     fn item(kind: &str, fields: serde_json::Value) -> Value {
@@ -712,7 +764,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        store.clear_session(&session_a.session_prefix);
+        store.clear_session(&session_a.session_prefix).unwrap();
         assert_eq!(store.conversation_count(), 1);
         assert!(
             store
@@ -976,7 +1028,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.conversation_count(), 1);
-        store.clear();
+        store.clear().unwrap();
         assert_eq!(store.conversation_count(), 0);
     }
 
