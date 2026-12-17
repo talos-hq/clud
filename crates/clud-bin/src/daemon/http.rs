@@ -1,6 +1,6 @@
 //! Issue #183: in-process HTTP dashboard.
 //!
-//! Binds a second loopback `tiny_http::Server` alongside the IPC TCP
+//! Binds a second loopback HTTP listener alongside the IPC TCP
 //! listener (`daemon/server.rs`). Serves three routes:
 //!
 //! - `GET /` / `GET /index.html` — the embedded single-page dashboard.
@@ -18,13 +18,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tiny_http::{Method, Request, Server};
+use tiny_http::Method;
 
 use crate::dashboard_auth::{DashboardAccess, COOKIE_NAME};
 
@@ -42,6 +42,9 @@ use crate::launch_log::{self, LaunchRecord};
 use crate::session_registry::LiveSession;
 use crate::sync::{Deadline, DeadlineTcpStream, Mutex, WaitError};
 
+mod transport;
+use transport::DashboardServer;
+pub(super) use transport::Request;
 #[path = "http_response.rs"]
 pub(crate) mod http_response;
 use http_response::{
@@ -598,6 +601,7 @@ pub(super) fn spawn_dashboard_with_activity(
         test_activity,
         activity,
         api_lifecycle,
+        None,
     )
 }
 
@@ -625,18 +629,12 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
     test_activity: Option<TestRuntimeActivity>,
     activity: Option<DaemonActivity>,
     api_lifecycle: Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
+    shutdown: Option<Arc<AtomicBool>>,
 ) -> Option<u16> {
-    let server = match Server::http("127.0.0.1:0") {
-        Ok(s) => s,
+    let (server, port) = match DashboardServer::bind() {
+        Ok(bound) => bound,
         Err(err) => {
             eprintln!("[clud] note: dashboard listener failed to bind: {err}");
-            return None;
-        }
-    };
-    let port = match server.server_addr().to_ip() {
-        Some(addr) => addr.port(),
-        None => {
-            eprintln!("[clud] note: dashboard listener has no IPv4 address");
             return None;
         }
     };
@@ -665,6 +663,7 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
                 test_activity,
                 activity,
                 api_lifecycle,
+                shutdown,
             )
         });
     match res {
@@ -678,7 +677,7 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
 
 #[allow(clippy::too_many_arguments)]
 fn run_dashboard_loop(
-    server: Server,
+    server: DashboardServer,
     port: u16,
     access: DashboardAccess,
     api_token: String,
@@ -691,6 +690,7 @@ fn run_dashboard_loop(
     test_activity: Option<TestRuntimeActivity>,
     activity: Option<DaemonActivity>,
     api_lifecycle: Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
+    shutdown: Option<Arc<AtomicBool>>,
 ) {
     // #1743: the session `gh` read broker. Its store opens on first use.
     let gh_broker = Arc::new(crate::gh_broker::service::GhBroker::for_state_dir(
@@ -710,50 +710,11 @@ fn run_dashboard_loop(
         api_lifecycle,
         gh_broker,
     });
-    for request in server.incoming_requests() {
-        let connection_guard = activity.as_ref().map(DaemonActivity::start_connection);
-        let activity_guard = test_activity
-            .as_ref()
-            .map(TestRuntimeActivity::start_request);
-        // #3191: health is answered on the accept thread, so no handler,
-        // however stuck, can make the daemon look dead.
-        if request.method() == &Method::Get && request.url().split('?').next() == Some("/v1/health")
-        {
-            ctx.serve(request);
-            continue;
-        }
-        let Some(slot) = HandlerSlot::try_acquire(&ACTIVE_HANDLERS, MAX_IN_FLIGHT_HANDLERS) else {
-            respond_json(
-                request,
-                503,
-                br#"{"code":"busy","message":"too many requests in flight"}"#,
-            );
-            continue;
-        };
-        let worker_ctx = Arc::clone(&ctx);
-        let spawned = thread::Builder::new()
-            .name("clud-http-handler".to_string())
-            .stack_size(DASHBOARD_THREAD_STACK_BYTES)
-            .spawn(move || {
-                let _slot = slot;
-                let _connection_guard = connection_guard;
-                let _activity_guard = activity_guard;
-                worker_ctx.serve(request);
-            });
-        if let Err(err) = spawned {
-            // The request moved into the failed closure and is dropped,
-            // which closes its socket instead of leaving it in CLOSE-WAIT.
-            eprintln!("[clud] note: dashboard handler thread spawn failed: {err}");
-        }
-    }
+    server.serve(ctx, test_activity, activity, shutdown);
 }
 
-/// Most dashboard/API requests handled at once (#3191). The loop used to
-/// serve every request on one thread, so one handler blocked on a client that
-/// sent headers and then stalled its body wedged the whole API; every later
-/// connection was accepted and then sat in CLOSE-WAIT. Each request now runs
-/// on its own thread and a stuck one holds only its slot. Past the cap the
-/// loop answers 503 at once instead of queueing.
+/// Maximum concurrent application handlers. The HTTP transport reads complete
+/// requests separately and answers immediately when handler slots are full.
 const MAX_IN_FLIGHT_HANDLERS: usize = 64;
 
 static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
@@ -1230,11 +1191,12 @@ fn run_bounded<T: Send + 'static>(
 }
 
 #[cfg(test)]
-pub(crate) fn spawn_test_gh_read(
-    request: Request,
+pub(crate) fn spawn_test_gh_read_server(
     broker: Arc<crate::gh_broker::service::GhBroker>,
-) {
-    spawn_gh_route(request, broker, None, GhRoute::Read);
+) -> transport::TestHttpServer {
+    transport::TestHttpServer::start(move |request| {
+        spawn_gh_route(request, Arc::clone(&broker), None, GhRoute::Read);
+    })
 }
 
 /// #1743: answer one `/gh/read` or `/gh/watch` request on its own thread.
@@ -1476,11 +1438,7 @@ pub fn dashboard_url_from_info(port: u16, token: &str) -> String {
 
 /// Extract a request header without retaining a reference to `Request`.
 fn request_header(request: &Request, name: &'static str) -> Option<String> {
-    request
-        .headers()
-        .iter()
-        .find(|header| header.field.equiv(name))
-        .map(|header| header.value.as_str().to_string())
+    request.header(name).map(str::to_owned)
 }
 
 fn query_parameter(url: &str, name: &str) -> Option<String> {

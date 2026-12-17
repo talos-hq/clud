@@ -3,11 +3,15 @@ use crate::backend::{
     Backend, HarnessSelection, LaunchMode, ModelProvider, PreferenceSource, RoutingMode,
 };
 use crate::command::LaunchPlan;
+use crate::daemon::types::{CtrlCProfile, WorkerClientMessage, WorkerServerMessage};
 use crate::daemon::wire_prost::{
     decode_worker_server_line, encode_worker_client_line, DaemonWireFormat,
 };
+use crate::graphics::GraphicsConfig;
+use base64::Engine;
 use kernal_api::platform::fs::TemporaryDirectory;
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -197,6 +201,51 @@ fn read_server_message(reader: &mut BufReader<TcpStream>) -> (String, WorkerServ
 }
 
 #[test]
+fn stalled_worker_handshake_releases_connection() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let shared = test_shared(&tmp);
+    let (mut stream, handle) = spawn_worker_handler(shared.clone());
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(b"{").unwrap();
+
+    let mut line = String::new();
+    let result = BufReader::new(&mut stream).read_line(&mut line);
+    drop(stream);
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(
+        handle.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(!shared.has_client().unwrap());
+}
+
+#[test]
+fn attached_input_line_survives_a_read_poll_timeout() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let shared = test_shared(&tmp);
+    let (mut stream, handle) = spawn_worker_handler(shared);
+    write_client_message(&mut stream, &attach_message(), DaemonWireFormat::Json);
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    assert!(matches!(
+        read_server_message(&mut reader).1,
+        WorkerServerMessage::Attached { .. }
+    ));
+
+    // A second attach on the same socket tells the handler to close it.
+    let message = encode_worker_client_line(&attach_message(), DaemonWireFormat::Json).unwrap();
+    stream.write_all(&message[..message.len() / 2]).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    stream.write_all(&message[message.len() / 2..]).unwrap();
+    let result = reader.read_line(&mut String::new());
+    drop(reader);
+    drop(stream);
+    assert_eq!(result.unwrap(), 0);
+    assert!(handle.join().unwrap().is_ok());
+}
+
+#[test]
 fn worker_attach_live_path_preserves_json_wire() {
     let tmp = TemporaryDirectory::new().unwrap();
     let shared = test_shared(&tmp);
@@ -256,7 +305,7 @@ fn worker_attach_live_path_accepts_prost_messages() {
 
     let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(2));
     loop {
-        let snapshot = shared.snapshot();
+        let snapshot = shared.snapshot().unwrap();
         if snapshot
             .ctrl_c
             .as_ref()
@@ -365,22 +414,24 @@ fn the_first_attach_window_opens_at_exit_and_closes_on_attach_or_grace() {
     let tmp = TemporaryDirectory::new().unwrap();
     let shared = test_shared(&tmp);
     let grace = std::time::Duration::from_secs(30);
-    shared.broadcast_exit(0);
+    shared.broadcast_exit(0).unwrap();
     assert!(
-        shared.awaiting_first_client(grace),
+        shared.awaiting_first_client(grace).unwrap(),
         "the child exited before any client attached"
     );
     assert!(
-        !shared.awaiting_first_client(std::time::Duration::ZERO),
+        !shared
+            .awaiting_first_client(std::time::Duration::ZERO)
+            .unwrap(),
         "the wait is bounded, so a --detach session with no client still ends"
     );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (client_id, ..) = shared.attach_client(stream).unwrap();
-    shared.detach_client(client_id);
+    shared.detach_client(client_id).unwrap();
     assert!(
-        !shared.awaiting_first_client(grace),
+        !shared.awaiting_first_client(grace).unwrap(),
         "once a client has attached, the normal drain rule applies"
     );
 }
@@ -392,16 +443,22 @@ fn the_first_attach_window_opens_at_exit_and_closes_on_attach_or_grace() {
 fn a_background_launch_has_no_first_attach_grace() {
     let tmp = TemporaryDirectory::new().unwrap();
     let shared = test_shared(&tmp);
-    shared.broadcast_exit(17);
-    assert!(!shared.awaiting_first_client(first_attach_grace(true)));
+    shared.broadcast_exit(17).unwrap();
+    assert!(!shared
+        .awaiting_first_client(first_attach_grace(true))
+        .unwrap());
     assert!(should_stop_accepting(
         false,
         true,
         false,
-        shared.awaiting_first_client(first_attach_grace(true)),
+        shared
+            .awaiting_first_client(first_attach_grace(true))
+            .unwrap(),
     ));
     assert!(
-        shared.awaiting_first_client(first_attach_grace(false)),
+        shared
+            .awaiting_first_client(first_attach_grace(false))
+            .unwrap(),
         "a foreground launcher is still on its way to attach"
     );
 }

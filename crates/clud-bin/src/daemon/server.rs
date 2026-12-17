@@ -237,7 +237,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     phases.mark("gc_registry_worker");
 
     // Issue #183: in-process HTTP dashboard. Bind a second loopback port
-    // alongside the IPC listener and run a `tiny_http` server on a worker
+    // alongside the IPC listener and run the HTTP server on a worker
     // thread. The port is recorded in `daemon.json` so `clud ui` can
     // discover it. Bind failures are non-fatal — IPC keeps working;
     // `dashboard_port` is just `None` on this daemon instance.
@@ -249,6 +249,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     let tool_telemetry = ToolTelemetryStore::new();
     let dashboard_token = crate::dashboard_auth::generate_token();
     let api_token = crate::dashboard_auth::generate_token();
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
     let dashboard_port = spawn_dashboard_with_activity_and_lifecycle(
         state_dir.to_path_buf(),
         gc_tx.clone(),
@@ -262,6 +263,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
         test_activity.clone(),
         Some(activity.clone()),
         Arc::clone(&api_lifecycle),
+        Some(Arc::clone(&shutdown_requested)),
     );
     phases.mark("dashboard_bind");
 
@@ -289,7 +291,6 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     let session_flags = SessionFlagRegistry::default();
     let mut last_client_lease_prune = Instant::now();
     let mut last_stop_check = Instant::now();
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
     // #933: a daemon's base environment is the OS/login environment, not the
     // shell that won daemon auto-start. Refresh it on admissions and on this
     // timer; each worker receives an immutable admission snapshot.
@@ -1215,7 +1216,8 @@ fn reap_worker_when_done(
             "worker_reap_wait_started",
             [("session_id", json!(session_id))],
         );
-        let wait_result = worker.wait(None);
+        let wait_result =
+            crate::subprocess::wait_for_subprocess_exit(&worker, Duration::from_secs(15));
         let mut guard = workers.lock().expect("workers mutex poisoned");
         let removed = if guard
             .get(&session_id)

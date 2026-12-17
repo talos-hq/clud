@@ -1,11 +1,10 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 #[cfg(test)]
 use std::io::{BufRead, BufReader};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command; // running-process: command-builder
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::{cmp::Ordering, fmt};
@@ -25,11 +24,11 @@ use super::paths::{
 use super::process_utils::{identity_is_alive, signal_process_tree_as};
 use super::types::{
     CtrlCProfile, DaemonInfo, DaemonRequest, DaemonResponse, GcOp, GcReply, GcWatchRoot, ListRow,
-    ProcTreeSnapshot, RepoVisit, SessionSnapshot, WorkerClientMessage, ENV_ALLOW_DAEMON_SPAWN,
+    ProcTreeSnapshot, RepoVisit, SessionSnapshot, ENV_ALLOW_DAEMON_SPAWN,
 };
 use super::wire_prost::{
     daemon_wire_format_from_env, decode_daemon_response_line, encode_daemon_request_line,
-    encode_worker_client_line, DaemonWireFormat, WireError,
+    DaemonWireFormat, WireError,
 };
 use crate::process_identity::ProcessIdentity;
 
@@ -894,30 +893,6 @@ fn has_tcp_ack(
 
 fn wire_error_to_io(err: WireError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-pub(super) fn send_worker_message(
-    writer: &Arc<Mutex<TcpStream>>,
-    message: &WorkerClientMessage,
-    format: DaemonWireFormat,
-) -> io::Result<()> {
-    let mut guard = writer.lock().expect("writer mutex poisoned");
-    write_worker_message(&mut guard, message, format)
-}
-
-pub(super) fn write_worker_message(
-    stream: &mut TcpStream,
-    message: &WorkerClientMessage,
-    format: DaemonWireFormat,
-) -> io::Result<()> {
-    let bytes = encode_worker_client_line(message, format).map_err(wire_error_to_io)?;
-    stream.write_all(&bytes)?;
-    stream.flush()
-}
-
-pub(super) fn shutdown_worker_connection(writer: &Arc<Mutex<TcpStream>>) -> io::Result<()> {
-    let guard = writer.lock().expect("writer mutex poisoned");
-    guard.shutdown(Shutdown::Both)
 }
 
 pub(super) fn cleanup_stale_state(state_dir: &Path) {

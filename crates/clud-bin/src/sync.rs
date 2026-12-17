@@ -250,6 +250,16 @@ impl DeadlineTcpStream {
         }
     }
 
+    /// Clone the socket with the same deadline values. Each wrapper can
+    /// subsequently set its own read and write budgets.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self::from_stream(
+            self.stream.try_clone()?,
+            self.read,
+            self.write,
+        ))
+    }
+
     pub fn set_read_deadline(&mut self, deadline: Deadline) {
         self.read = deadline;
     }

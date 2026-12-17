@@ -1,39 +1,39 @@
 use std::fs;
-use std::io::{self, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use running_process::pty::NativePtyProcess;
 use running_process::{NativeProcess, ProcessConfig, ReadStatus, StderrMode, StdinMode};
 
 use crate::foreground_runtime::ForegroundRuntime;
-use crate::graphics::GraphicsConfig;
 use crate::launch_log;
 use crate::process_identity::{self, ProcessIdentity};
 use crate::subprocess;
-use crate::terminal_queries::TerminalQueryScanner;
 use crate::win_creation_flags::invisible_helper_creationflags;
 
 use super::board_client::{
-    apply_worker_board_env, resolve_worker_board_identity, WorkerBoardIdentity,
-    WorkerBoardLeaseHandle, WorkerBoardPresence,
+    apply_worker_board_env, resolve_worker_board_identity, WorkerBoardIdentity, WorkerBoardPresence,
 };
 use super::io_helpers::{child_env_from_login_base, read_json_file};
 use super::paths::spec_path;
 use super::process_utils::identity_is_alive;
 use super::types::{
-    CtrlCProfile, SessionKind, SessionRuntime, SessionSnapshot, WorkerClientMessage,
-    WorkerLaunchSpec, WorkerServerMessage, DEFAULT_BACKLOG_LIMIT_BYTES,
+    SessionKind, SessionRuntime, SessionSnapshot, WorkerLaunchSpec, DEFAULT_BACKLOG_LIMIT_BYTES,
 };
-use super::wire_prost::{
-    decode_worker_client_line, encode_worker_server_line, DaemonWireFormat, WireError,
-};
-use super::worker_shared::WorkerShared;
+
+use super::worker_shared::{report_worker_state, WorkerShared};
+
+mod lifecycle;
+#[cfg(test)]
+use lifecycle::{detached_query_replies, finish_pty_exit};
+use lifecycle::{start_pty_session, start_subprocess_session};
+
+mod tcp;
+use tcp::handle_worker_client;
 
 #[expect(
     clippy::too_many_lines,
@@ -66,7 +66,10 @@ pub(super) fn run_worker(
             return 1;
         }
     };
-    let _ = listener.set_nonblocking(true);
+    if let Err(err) = listener.set_nonblocking(true) {
+        eprintln!("[clud] failed to make worker listener nonblocking: {err}");
+        return 1;
+    }
     let worker_port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(err) => {
@@ -115,13 +118,14 @@ pub(super) fn run_worker(
         ctrl_c: None,
     };
     let backlog_limit = spec.backlog_bytes.unwrap_or(DEFAULT_BACKLOG_LIMIT_BYTES);
+    let daemon = snapshot.daemon_identity();
     let shared = Arc::new(WorkerShared::new_with_backlog(
         state_dir.to_path_buf(),
         session_id.to_string(),
         snapshot,
         backlog_limit,
     ));
-    shared.init_log_file();
+    report_worker_state(shared.init_log_file());
     if let Some(path) = &spec.transcript_path {
         if let Err(err) = shared.init_transcript_file(path) {
             eprintln!(
@@ -146,7 +150,7 @@ pub(super) fn run_worker(
         };
     let board_lease = board_presence.handle();
 
-    shared.set_root_pid(runtime.root_pid());
+    report_worker_state(shared.set_root_pid(runtime.root_pid()));
     if let Err(err) = persist_snapshot(state_dir, session_id, &shared) {
         eprintln!("[clud] failed to write session metadata: {}", err);
         return 1;
@@ -167,15 +171,17 @@ pub(super) fn run_worker(
         // Issue #558: watch the daemon *process*. Polling a bare PID would
         // keep this worker alive forever if an unrelated process inherited
         // the daemon's number after it died.
-        let daemon = shared.snapshot().daemon_identity();
         thread::spawn(move || loop {
-            if shared.snapshot().exit_code.is_some() {
+            if shared
+                .snapshot()
+                .is_ok_and(|snapshot| snapshot.exit_code.is_some())
+            {
                 break;
             }
             if !identity_is_alive(&daemon) {
                 runtime.cleanup_tree();
                 board_lease.release();
-                shared.broadcast_exit(137);
+                report_worker_state(shared.broadcast_exit(137));
                 let _ = persist_snapshot(&state_dir, &session_id, &shared);
                 let _ = fs::remove_file(spec_path(&state_dir, &session_id));
                 // Order matters: `broadcast_exit` above stops the eviction
@@ -212,12 +218,12 @@ pub(super) fn run_worker(
             if should_stop_accepting(
                 daemon_gone.load(Ordering::Acquire),
                 shared.stop_accepting.load(Ordering::Acquire),
-                shared.has_client(),
-                shared.awaiting_first_client(attach_grace),
+                report_worker_state(shared.has_client()).unwrap_or(true),
+                report_worker_state(shared.awaiting_first_client(attach_grace)).unwrap_or(true),
             ) {
                 break;
             }
-            shared.evict_dead_client();
+            report_worker_state(shared.evict_dead_client());
             thread::sleep(Duration::from_secs(2));
         });
     }
@@ -226,8 +232,8 @@ pub(super) fn run_worker(
         if should_stop_accepting(
             daemon_gone.load(Ordering::Acquire),
             shared.stop_accepting.load(Ordering::Acquire),
-            shared.has_client(),
-            shared.awaiting_first_client(attach_grace),
+            report_worker_state(shared.has_client()).unwrap_or(true),
+            report_worker_state(shared.awaiting_first_client(attach_grace)).unwrap_or(true),
         ) {
             break;
         }
@@ -257,7 +263,7 @@ pub(super) fn run_worker(
             Err(_) => break,
         }
     }
-    shared.close_transcript();
+    report_worker_state(shared.close_transcript());
     let _ = persist_snapshot(state_dir, session_id, &shared);
     let _ = fs::remove_file(spec_path(state_dir, session_id));
     0
@@ -378,13 +384,14 @@ fn run_repeat_worker(
         exited_at: None,
         ctrl_c: None,
     };
+    let daemon = snapshot.daemon_identity();
     let shared = Arc::new(WorkerShared::new_with_backlog(
         state_dir.to_path_buf(),
         session_id.to_string(),
         snapshot,
         spec.backlog_bytes.unwrap_or(DEFAULT_BACKLOG_LIMIT_BYTES),
     ));
-    shared.init_log_file();
+    report_worker_state(shared.init_log_file());
     if let Some(path) = &spec.transcript_path {
         if let Err(err) = shared.init_transcript_file(path) {
             eprintln!(
@@ -404,32 +411,31 @@ fn run_repeat_worker(
     // outlives its daemon must exit; one that keeps running because an
     // unrelated process inherited the daemon's number is an orphan the
     // reapers then have to clean up.
-    let daemon = shared.snapshot().daemon_identity();
 
     loop {
         if !identity_is_alive(&daemon) {
-            shared.set_exit_code(137);
-            shared.close_transcript();
+            report_worker_state(shared.set_exit_code(137));
+            report_worker_state(shared.close_transcript());
             let _ = persist_snapshot(state_dir, session_id, &shared);
             let _ = fs::remove_file(spec_path(state_dir, session_id));
             return 0;
         }
 
-        shared.set_repeat_state(true, None);
+        report_worker_state(shared.set_repeat_state(true, None));
         if !run_repeat_once(&repeat_run_command, spec, &daemon, &shared) {
-            shared.close_transcript();
+            report_worker_state(shared.close_transcript());
             let _ = persist_snapshot(state_dir, session_id, &shared);
             let _ = fs::remove_file(spec_path(state_dir, session_id));
             return 0;
         }
-        shared.set_root_pid(None);
+        report_worker_state(shared.set_root_pid(None));
 
         let next_run_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64
             + repeat_interval_secs.saturating_mul(1000);
-        shared.set_repeat_state(false, Some(next_run_at));
+        report_worker_state(shared.set_repeat_state(false, Some(next_run_at)));
 
         while (SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -438,8 +444,8 @@ fn run_repeat_worker(
             < next_run_at
         {
             if !identity_is_alive(&daemon) {
-                shared.set_exit_code(137);
-                shared.close_transcript();
+                report_worker_state(shared.set_exit_code(137));
+                report_worker_state(shared.close_transcript());
                 let _ = persist_snapshot(state_dir, session_id, &shared);
                 let _ = fs::remove_file(spec_path(state_dir, session_id));
                 return 0;
@@ -532,13 +538,13 @@ fn run_repeat_once(
             .push_output(format!("[clud repeat] failed to start child run: {err}\n").into_bytes());
         return true;
     }
-    shared.set_root_pid(process.pid());
+    report_worker_state(shared.set_root_pid(process.pid()));
 
     loop {
         if !identity_is_alive(daemon) {
             let _ = process.kill();
             let _ = process.wait(Some(Duration::from_secs(2)));
-            shared.set_exit_code(137);
+            report_worker_state(shared.set_exit_code(137));
             return false;
         }
         match process.read_combined(Some(Duration::from_millis(100))) {
@@ -571,493 +577,6 @@ fn run_repeat_once(
     true
 }
 
-fn start_subprocess_session(
-    spec: &WorkerLaunchSpec,
-    command: Vec<String>,
-    shared: &Arc<WorkerShared>,
-    env: Vec<(String, String)>,
-    board_lease: WorkerBoardLeaseHandle,
-) -> io::Result<SessionRuntime> {
-    let process = Arc::new(NativeProcess::new(ProcessConfig {
-        command: subprocess::command_spec_for_subprocess(command),
-        cwd: spec.plan.cwd.as_ref().map(PathBuf::from),
-        env: Some(env),
-        capture: true,
-        stderr_mode: StderrMode::Stdout,
-        // Issue #55: daemon-managed subprocess session — stdio is fully
-        // piped and routed via TCP to attaching clients. The child's
-        // console would never be the user's interaction surface, so
-        // suppress the conhost window on Windows. No-op elsewhere.
-        creationflags: invisible_helper_creationflags(),
-        create_process_group: true,
-        stdin_mode: StdinMode::Null,
-        nice: None,
-        address_space_limit_bytes: None,
-    }));
-    process
-        .start()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-
-    // Drain stdout in a dedicated thread. We must NOT broadcast the
-    // backend's exit until this drain has fully completed, otherwise
-    // a race lets the wait-thread enqueue `Exited` ahead of an
-    // unflushed final `Output` chunk on the worker→client channel —
-    // an attaching client then breaks on Exited and silently drops
-    // the backend's last line of output. macOS-ARM hit this most
-    // often in `test_attach_last` (PR #136); the equivalent flake on
-    // other platforms is harder to trigger but the bug is pre-existing.
-    let read_handle = {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        let board_lease = board_lease.clone();
-        thread::spawn(move || loop {
-            match process.read_combined(Some(Duration::from_millis(100))) {
-                ReadStatus::Line(event) => {
-                    let mut chunk = event.line;
-                    chunk.push(b'\n');
-                    shared.push_output(chunk);
-                    board_lease.touch_throttled();
-                }
-                ReadStatus::Timeout => {
-                    if process.returncode().is_some() {
-                        break;
-                    }
-                }
-                ReadStatus::Eof => break,
-            }
-        })
-    };
-
-    {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        thread::spawn(move || {
-            let code = match process.wait(None) {
-                Ok(code) => code,
-                Err(_) => {
-                    board_lease.release();
-                    return;
-                }
-            };
-            // Wait for the stdout drain to finish so every `push_output`
-            // call has landed before we enqueue `Exited`. `read_combined`
-            // polls with a 100ms timeout and rechecks `returncode()` on
-            // each Timeout, so this join terminates within ~100ms.
-            let _ = read_handle.join();
-            // The reader stops at exit, but lines can reach the queue after
-            // the exit code; `wait` ran the bounded capture drain, so they
-            // are all queued now (#2159).
-            for event in process.drain_combined() {
-                let mut chunk = event.line;
-                chunk.push(b'\n');
-                shared.push_output(chunk);
-            }
-            board_lease.release();
-            shared.broadcast_exit(code);
-        });
-    }
-
-    Ok(SessionRuntime::Subprocess(process))
-}
-
-fn start_pty_session(
-    spec: &WorkerLaunchSpec,
-    command: Vec<String>,
-    shared: &Arc<WorkerShared>,
-    env: Vec<(String, String)>,
-    board_lease: WorkerBoardLeaseHandle,
-) -> io::Result<SessionRuntime> {
-    let process = Arc::new(
-        NativePtyProcess::new(
-            command,
-            spec.plan.cwd.clone(),
-            Some(env),
-            spec.rows,
-            spec.cols,
-            None,
-        )
-        .map_err(|err| io::Error::other(err.to_string()))?,
-    );
-    process.set_echo(false);
-    // Start the terminal emulator at the same dims as the PTY so early output
-    // (launch banners, first frame of a TUI) lands in the grid from byte 0.
-    // Without this, a client that attaches before any resize happens would
-    // see a repaint of an empty 0x0 grid.
-    shared.init_capture(spec.rows, spec.cols);
-    process
-        .start_impl()
-        .map_err(|err| io::Error::other(err.to_string()))?;
-
-    // Same Output-vs-Exited race fix as `start_subprocess_session`:
-    // join the PTY-read thread before broadcasting exit so the
-    // final chunk can never be enqueued after `Exited`.
-    let read_handle = {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        let board_lease = board_lease.clone();
-        let mut queries = TerminalQueryScanner::default();
-        thread::spawn(move || loop {
-            match process.read_chunk_impl(Some(0.1)) {
-                Ok(Some(chunk)) => {
-                    // #1366 / #1702: ConPTY emits ESC[6n at startup and
-                    // blocks until it gets a cursor report, and a child TUI
-                    // may block on its own capability probes. A `--detach`
-                    // session has no client to answer, so the worker answers
-                    // while nobody is attached.
-                    let replies = detached_query_replies(&mut queries, &chunk, shared.has_client());
-                    shared.push_output(chunk);
-                    board_lease.touch_throttled();
-                    if !replies.is_empty() {
-                        let _ = process.write_impl(&replies, false);
-                    }
-                }
-                Ok(None) => {
-                    if process.wait_impl(Some(0.0)).is_ok() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        })
-    };
-
-    {
-        let process = Arc::clone(&process);
-        let shared = Arc::clone(shared);
-        thread::spawn(move || {
-            let code = match process.wait_impl(None) {
-                Ok(code) => code,
-                Err(_) => {
-                    board_lease.release();
-                    return;
-                }
-            };
-            // #1354: release the ConPTY after the reader drains, or conhost leaks.
-            let closer = Arc::clone(&process);
-            finish_pty_exit(
-                code,
-                || {
-                    let _ = read_handle.join();
-                },
-                || {
-                    let _ = closer.close_impl();
-                },
-                |code| {
-                    board_lease.release();
-                    shared.broadcast_exit(code);
-                },
-            );
-        });
-    }
-
-    Ok(SessionRuntime::Pty(process))
-}
-
-/// The stub replies a detached worker owes its child for `chunk` (#1366,
-/// #1702). The scanner sees every chunk, so a query split across reads stays
-/// tracked while a client is attached; only an unattended worker answers,
-/// since an attached client's terminal (or its pump) owns the reply.
-fn detached_query_replies(
-    scanner: &mut TerminalQueryScanner,
-    chunk: &[u8],
-    has_client: bool,
-) -> Vec<u8> {
-    let replies = scanner.replies(chunk);
-    if has_client {
-        Vec::new()
-    } else {
-        replies
-    }
-}
-
-/// Post-exit sequence for a PTY session: drain the reader, release the
-/// pseudo-console, then broadcast `Exited`. Close must follow the reader
-/// join so the final chunk is never lost (#1354).
-fn finish_pty_exit<C>(
-    code: C,
-    join_reader: impl FnOnce(),
-    close_pty: impl FnOnce(),
-    broadcast: impl FnOnce(C),
-) {
-    join_reader();
-    close_pty();
-    broadcast(code);
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-)]
-fn handle_worker_client(
-    mut stream: TcpStream,
-    shared: &Arc<WorkerShared>,
-    runtime: &SessionRuntime,
-    graphics: &GraphicsConfig,
-    kind: SessionKind,
-    (default_rows, default_cols): (u16, u16),
-    board_lease: Option<WorkerBoardLeaseHandle>,
-) -> io::Result<()> {
-    let reader_stream = stream.try_clone()?;
-    reader_stream.set_read_timeout(Some(Duration::from_millis(250)))?;
-    let mut reader = BufReader::new(reader_stream);
-    let mut line = String::new();
-    if read_worker_line(&mut reader, &mut line, None)? == 0 {
-        return Ok(());
-    }
-    let (message, format) = decode_worker_client_line(&line).map_err(worker_wire_error_to_io)?;
-    let (terminal, attach_rows, attach_cols) = match message {
-        WorkerClientMessage::Attach {
-            terminal,
-            rows,
-            cols,
-        } => (
-            terminal,
-            rows.unwrap_or(default_rows),
-            cols.unwrap_or(default_cols),
-        ),
-        WorkerClientMessage::Input { .. }
-        | WorkerClientMessage::Resize { .. }
-        | WorkerClientMessage::Interrupt { .. } => {
-            return write_worker_server_line(
-                &mut stream,
-                &WorkerServerMessage::Error {
-                    message: "expected attach handshake".to_string(),
-                },
-                format,
-            );
-        }
-    };
-    let is_pty = matches!(kind, SessionKind::Pty);
-
-    let shutdown_handle = stream.try_clone()?;
-    let (client_id, rx, snapshot, backlog) = match shared.attach_client(shutdown_handle) {
-        Ok(values) => values,
-        Err(message) => {
-            return write_worker_server_line(
-                &mut stream,
-                &WorkerServerMessage::Error { message },
-                format,
-            );
-        }
-    };
-    let mut writer = stream.try_clone()?;
-    write_worker_server_line(
-        &mut writer,
-        &WorkerServerMessage::Attached {
-            session: Box::new(snapshot.clone()),
-        },
-        format,
-    )?;
-    let mut header_restore = None;
-    if is_pty {
-        let decision = crate::graphics::decide_sixel(graphics, terminal.as_ref());
-        if decision.enabled {
-            match crate::graphics::render_header(graphics, attach_rows, attach_cols) {
-                Ok(Some(header)) => {
-                    runtime.resize(header.text_rows, attach_cols);
-                    shared.resize_capture(header.text_rows, attach_cols);
-                    write_worker_server_line(
-                        &mut writer,
-                        &WorkerServerMessage::Output {
-                            data_b64: base64::engine::general_purpose::STANDARD
-                                .encode(&header.bytes),
-                        },
-                        format,
-                    )?;
-                    header_restore = Some(header.restore_bytes);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("[clud] warning: failed to render daemon graphics header: {err}");
-                }
-            }
-        }
-    }
-    for chunk in backlog {
-        write_worker_server_line(
-            &mut writer,
-            &WorkerServerMessage::Output {
-                data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
-            },
-            format,
-        )?;
-    }
-    if let Some(exit_code) = snapshot.exit_code {
-        if let Some(bytes) = header_restore.as_deref() {
-            write_worker_server_line(
-                &mut writer,
-                &WorkerServerMessage::Output {
-                    data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-                },
-                format,
-            )?;
-        }
-        write_worker_server_line(
-            &mut writer,
-            &WorkerServerMessage::Exited { exit_code },
-            format,
-        )?;
-        shared.detach_client(client_id);
-        return Ok(());
-    }
-
-    let shared_for_writer = Arc::clone(shared);
-    let writer_thread = thread::spawn(move || {
-        let mut header_restore = header_restore;
-        while let Ok(message) = rx.recv() {
-            if let WorkerServerMessage::Exited { .. } = &message {
-                if let Some(bytes) = header_restore.take() {
-                    if write_worker_server_line(
-                        &mut writer,
-                        &WorkerServerMessage::Output {
-                            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-                        },
-                        format,
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            if write_worker_server_line(&mut writer, &message, format).is_err() {
-                break;
-            }
-        }
-        shared_for_writer.detach_client(client_id);
-    });
-
-    loop {
-        let mut line = String::new();
-        match read_worker_line(&mut reader, &mut line, Some((shared, client_id)))? {
-            0 => break,
-            _ => {
-                if !shared.owns_client(client_id) {
-                    break;
-                }
-                let Ok((message, _message_format)) = decode_worker_client_line(&line) else {
-                    continue;
-                };
-                match message {
-                    WorkerClientMessage::Attach { .. } => break,
-                    WorkerClientMessage::Input { data_b64, submit } => {
-                        if let Ok(data) =
-                            base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())
-                        {
-                            runtime.write(&data, submit);
-                        }
-                    }
-                    WorkerClientMessage::Resize { rows, cols } => {
-                        let effective_rows = if is_pty
-                            && crate::graphics::decide_sixel(graphics, terminal.as_ref()).enabled
-                        {
-                            match crate::graphics::render_header(graphics, rows, cols) {
-                                Ok(Some(header)) => {
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD
-                                            .encode(&header.bytes),
-                                    });
-                                    header.text_rows
-                                }
-                                Ok(None) => {
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(
-                                            crate::graphics::reset_layout_bytes(rows, true),
-                                        ),
-                                    });
-                                    rows
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[clud] warning: failed to redraw daemon graphics header: {err}"
-                                    );
-                                    shared.send_to_client(WorkerServerMessage::Output {
-                                        data_b64: base64::engine::general_purpose::STANDARD.encode(
-                                            crate::graphics::reset_layout_bytes(rows, true),
-                                        ),
-                                    });
-                                    rows
-                                }
-                            }
-                        } else {
-                            rows
-                        };
-                        runtime.resize(effective_rows, cols);
-                        shared.resize_capture(effective_rows, cols);
-                    }
-                    WorkerClientMessage::Interrupt { profile } => {
-                        start_interrupt_fast_path(shared, runtime, profile, board_lease.clone());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    shared.detach_client(client_id);
-    let _ = writer_thread.join();
-    Ok(())
-}
-
-fn write_worker_server_line(
-    writer: &mut TcpStream,
-    message: &WorkerServerMessage,
-    format: DaemonWireFormat,
-) -> io::Result<()> {
-    let bytes = encode_worker_server_line(message, format).map_err(worker_wire_error_to_io)?;
-    writer.write_all(&bytes)?;
-    writer.flush()
-}
-
-fn worker_wire_error_to_io(err: WireError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-fn start_interrupt_fast_path(
-    shared: &Arc<WorkerShared>,
-    runtime: &SessionRuntime,
-    profile: Option<CtrlCProfile>,
-    board_lease: Option<WorkerBoardLeaseHandle>,
-) {
-    shared.record_ctrl_c_handoff(profile.unwrap_or_default());
-    let shared = Arc::clone(shared);
-    let runtime = runtime.clone();
-    thread::spawn(move || {
-        let started_at_ms = shared.record_ctrl_c_kill_started();
-        runtime.cleanup_tree();
-        if let Some(lease) = board_lease {
-            lease.release();
-        }
-        shared.record_ctrl_c_kill_finished(started_at_ms);
-        shared.broadcast_exit(130);
-    });
-}
-
-fn read_worker_line(
-    reader: &mut BufReader<TcpStream>,
-    line: &mut String,
-    active_client: Option<(&Arc<WorkerShared>, u64)>,
-) -> io::Result<usize> {
-    use std::io::BufRead;
-    loop {
-        line.clear();
-        match reader.read_line(line) {
-            Ok(read) => return Ok(read),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                if active_client.is_some_and(|(shared, client_id)| !shared.owns_client(client_id)) {
-                    return Ok(0);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
 fn persist_snapshot(
     _state_dir: &Path,
     _session_id: &str,
@@ -1065,11 +584,6 @@ fn persist_snapshot(
 ) -> io::Result<()> {
     shared.persist_current_snapshot()
 }
-
-// Silence import warnings for items consumed only by the `Write` trait or
-// other macros above (none here currently).
-#[allow(unused_imports)]
-use Write as _;
 
 #[cfg(test)]
 #[path = "worker_tests.rs"]
