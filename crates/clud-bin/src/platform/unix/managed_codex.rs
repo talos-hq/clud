@@ -59,7 +59,11 @@ fn install_at(
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let lock = std::fs::File::create(directory.join(".clud-codex.lock"))
         .map_err(|error| error.to_string())?;
-    lock.lock_exclusive().map_err(|error| error.to_string())?;
+    FileExt::lock_exclusive_until(
+        &lock,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(10)),
+    )
+    .map_err(|error| error.to_string())?;
     write_unit(&directory.join(UNIT), &text)?;
     run(&["--user", "daemon-reload"])?;
     // enable --now is idempotent and does not restart an already running unit.

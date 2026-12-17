@@ -364,7 +364,8 @@ fn run_stdio_child(command: &str, args: &[String], env: Vec<(String, String)>) -
         eprintln!("[clud] mcp serve: cannot start `{command}`: {error}");
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    crate::subprocess::wait_for_subprocess_exit(&process, std::time::Duration::from_secs(5))
+        .unwrap_or(1)
 }
 
 fn env_json(env: &[(String, String)]) -> serde_json::Map<String, serde_json::Value> {
