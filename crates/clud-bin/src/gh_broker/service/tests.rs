@@ -477,8 +477,8 @@ fn assert_joiners_time_out(w: &Watchdog, endpoint: &str) {
     use std::net::TcpStream;
 
     const JOINERS: usize = 3;
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let addr = server.server_addr().to_ip().unwrap();
+    let server = crate::daemon::spawn_test_gh_read_server(Arc::clone(&w.broker));
+    let addr = server.addr();
     let body = serde_json::to_string(&ReadRequest {
         gh: w.gh.to_string_lossy().into_owned(),
         endpoint: endpoint.into(),
@@ -496,11 +496,6 @@ fn assert_joiners_time_out(w: &Watchdog, endpoint: &str) {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         write!(client, "POST /gh/read HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        let request = server
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
-        crate::daemon::spawn_test_gh_read(request, Arc::clone(&w.broker));
         clients.push(client);
     }
     for mut client in clients {

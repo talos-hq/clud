@@ -1191,11 +1191,12 @@ fn run_bounded<T: Send + 'static>(
 }
 
 #[cfg(test)]
-pub(crate) fn spawn_test_gh_read(
-    request: Request,
+pub(crate) fn spawn_test_gh_read_server(
     broker: Arc<crate::gh_broker::service::GhBroker>,
-) {
-    spawn_gh_route(request, broker, None, GhRoute::Read);
+) -> transport::TestHttpServer {
+    transport::TestHttpServer::start(move |request| {
+        spawn_gh_route(request, Arc::clone(&broker), None, GhRoute::Read);
+    })
 }
 
 /// #1743: answer one `/gh/read` or `/gh/watch` request on its own thread.

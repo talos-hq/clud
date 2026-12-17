@@ -28,7 +28,7 @@ mod handover_registry;
 mod headless_adapter;
 mod http;
 #[cfg(test)]
-pub(crate) use http::spawn_test_gh_read;
+pub(crate) use http::spawn_test_gh_read_server;
 pub mod inject_client;
 pub(crate) mod io_helpers;
 mod login_env;

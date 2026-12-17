@@ -187,3 +187,75 @@ fn error_response(status: u16, body: &str) -> Response {
         .and_then(|response| response.with_header("Cache-Control", "no-store"))
         .expect("valid static dashboard error response")
 }
+
+#[cfg(test)]
+pub(crate) struct TestHttpServer {
+    addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl TestHttpServer {
+    pub(super) fn start(handler: impl Fn(Request) + Send + Sync + 'static) -> Self {
+        let (server, port) = DashboardServer::bind().expect("bind test http server");
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+        let thread = thread::spawn(move || {
+            let mut serving = std::pin::pin!(server.server.serve(move |inner| {
+                let handler = Arc::clone(&handler);
+                async move {
+                    let (reply, mut receiver) = async_engine::oneshot_channel();
+                    let method = inner
+                        .method()
+                        .parse()
+                        .expect("HTTP parser validated the method token");
+                    handler(Request {
+                        inner,
+                        method,
+                        reply,
+                    });
+                    match receiver.recv_within(HANDLER_BUDGET).await {
+                        Ok(response) => response,
+                        Err(async_engine::RecvTimeoutError::TimedOut) => {
+                            error_response(504, r#"{"error":"request handler timed out"}"#)
+                        }
+                        Err(async_engine::RecvTimeoutError::Disconnected) => {
+                            error_response(500, r#"{"error":"request handler terminated"}"#)
+                        }
+                    }
+                }
+            }));
+            while !stop.load(Ordering::Acquire) {
+                match server
+                    .runtime
+                    .run_within(serving.as_mut(), Duration::from_millis(50))
+                {
+                    Ok(Ok(())) | Ok(Err(_)) => return,
+                    Err(_) => {}
+                }
+            }
+        });
+        Self {
+            addr,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = crate::sync::join(handle, crate::sync::Deadline::after(Duration::from_secs(2)));
+        }
+    }
+}
