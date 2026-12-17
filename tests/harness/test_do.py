@@ -277,8 +277,15 @@ def test_h14_explicit_cli_goal_delivers_live_do_contract(harness: Harness, targe
     assert "812" in text
     assert "RED" in text
     assert "GREEN" in text
+    if target == ISSUE:
+        # `_cli_launch` runs `clud --dry-run do`, which skips live issue
+        # readiness checks (#2975/#2976) while `clud do-prompt` runs them.
+        assert "Issue verdict: `unknown`" in text
+        assert "issue readiness was not checked in --dry-run" in text
     for line in direct.stdout.splitlines():
         if line.strip():
+            if target == ISSUE and line.startswith("Issue verdict: "):
+                continue
             assert json.dumps(line)[1:-1] in text, line
     assert not (harness.repo / "cli-target-executed").exists()
     assert not (harness.repo / "cli-backtick-executed").exists()
