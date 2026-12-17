@@ -145,6 +145,7 @@ LIBS = frozenset(
         "ban_dirs_home_dir",
         "ban_manual_slash_normalize",
         "ban_untimed_blocking",
+        "enforce_lokr_boundary",
         "enforce_platform_boundary",
     }
 )
