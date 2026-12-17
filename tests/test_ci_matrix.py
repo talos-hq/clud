@@ -945,17 +945,15 @@ def test_build_target_wires_webterm_companion_cache() -> None:
 
 
 def test_cancel_superseded_runs_on_forge_quick_with_allowlisted_actions() -> None:
-    """#3181: cancel-superseded uses forge-quick (RUN-006) with allowlisted actions (RUN-004)."""
+    """#3181/#3096/#3098: cancel-superseded uses fork-safe forge-quick with system Python."""
     text = CI_YML.read_text(encoding="utf-8")
     cancel = _job_block(text, "cancel-superseded")
-    assert (
-        "runs-on: ${{ vars.FORGE_QUICK_LABELS != '' "
-        "&& fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}"
-    ) in cancel
+    assert "vars.FORGE_QUICK_LABELS != ''" in cancel
+    assert "fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04'" in cancel
     assert "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in cancel
-    assert "uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d" in cancel
     assert "actions/setup-python" not in cancel
-    assert "uv run --no-project --python 3.13 python -m ci.cancel_superseded" in cancel
+    # python-name-lint: allow-next-line -- soldrix-quick ships system Python
+    assert "python3 -m ci.cancel_superseded" in cancel
 
 
 def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
