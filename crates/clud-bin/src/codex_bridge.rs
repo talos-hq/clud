@@ -5603,9 +5603,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                 ProxyOutcome::local(status)
             }
         }
-        Err(error) => {
-            ProxyOutcome::local(write_history_error(stream, error, log))
-        }
+        Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
         Ok(None) => {
             write_cache_fuse_refusal(stream, log, conversation_key);
             ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)
@@ -5728,9 +5726,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
             let _ = write_pipeline_error(stream, &error, log);
             ProxyOutcome::local(status)
         }
-        Err(error) => {
-            ProxyOutcome::local(write_history_error(stream, error, log))
-        }
+        Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
         Ok(None) => {
             write_cache_fuse_refusal(stream, log, conversation_key);
             ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)

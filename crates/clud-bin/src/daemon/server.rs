@@ -2238,7 +2238,7 @@ mod tests {
         use super::super::types::GcOp;
         let _guard = gc_event_test_lock();
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let workers = Arc::new(Mutex::new(HashMap::<String, Arc<NativeProcess>>::new()));
+        let workers = Arc::new(WorkerRegistry::default());
         let tx = test_gc_worker(tmp.path());
         let call = |op: GcOp| -> GcReply {
             let json = serde_json::to_string(&op).unwrap();
