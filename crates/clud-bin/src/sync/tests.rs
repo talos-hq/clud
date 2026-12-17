@@ -54,3 +54,27 @@ fn rwlock_uses_the_caller_deadline() {
     *lock.write_for(Deadline::after(budget), budget).unwrap() += 1;
     assert_eq!(*lock.read_for(Deadline::after(budget), budget).unwrap(), 4);
 }
+
+/// The Codex bridge reads its loopback capture after half-closing its own
+/// write side; once the server end closes too, Darwin rejects the per-read
+/// `SO_RCVTIMEO` with `EINVAL`. The buffered bytes and the EOF must still
+/// come through (#3213 follow-up).
+#[test]
+fn deadline_stream_reads_to_eof_after_both_sides_close() {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Shutdown, TcpListener};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let budget = Duration::from_secs(10);
+    let mut reader =
+        DeadlineTcpStream::connect(&listener.local_addr().unwrap(), Deadline::after(budget))
+            .unwrap();
+    let (mut writer, _) = listener.accept().unwrap();
+    reader.shutdown(Shutdown::Write).unwrap();
+    writer.write_all(b"answer").unwrap();
+    drop(writer);
+
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"answer");
+}
