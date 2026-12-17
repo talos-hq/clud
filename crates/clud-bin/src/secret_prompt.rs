@@ -11,7 +11,9 @@ mod gui;
 #[path = "secret_prompt/lokr.rs"]
 mod lokr;
 pub use lokr::run_embedded as run_embedded_lokr;
-pub(crate) use lokr::{catalog, preview as lokr_preview, vault_delete, vault_get, vault_set};
+pub(crate) use lokr::{catalog, preview as lokr_preview};
+#[cfg(unix)]
+pub(crate) use lokr::{vault_delete, vault_get, vault_set};
 #[path = "secret_prompt/doctor_prompt.rs"]
 mod doctor_prompt;
 #[path = "secret_prompt/session.rs"]
