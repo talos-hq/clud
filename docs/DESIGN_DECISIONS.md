@@ -9460,3 +9460,36 @@ store. Per-provider consent avoids installing a service for unrelated providers.
 supervisor must replace this machine's pre-existing transient unit separately.
 A future daemon login lifecycle can replace the Linux adapter. See the
 [managed gateway contract](architecture/standalone-gateway.md#managed-codex-gateway-for-hermes).
+
+## DD-253: remote desktop control rides the clud.bot session and the pinned cua-driver, not RustDesk
+
+**Context:** Operators helping users through installs need to press buttons,
+not only type in a shell. Video already reaches them over a call. The quick
+option was to download RustDesk and keep its ID and password in sync with the
+clud.bot session.
+
+**Decision:** Mouse and keyboard control is a capability of the existing
+clud.bot session (`desktop`), granted like Request sudo: an operator request
+honoured only under a shell grant, a local `[y/N]`, a closed state set, a
+one-hour cap and a drop. Input goes through the pinned `cua-driver` that clud
+already provisions for computer use, as a private child in cua's `standard`
+profile. The operator sends discrete, allowlisted actions (click, key, hotkey,
+type, scroll) and aims clicks on still screenshots it asks for. The operator
+console stays the clud.bot website.
+
+**Rationale:** RustDesk would duplicate what the session already has
+(rendezvous, consent, resume, end-to-end encryption, audit) and keep it in a
+second system that Disconnect and Revoke would have to reach. Its browser
+client is a paid self-hosting feature, its relay is more infrastructure, it
+always streams video, it is AGPL, and antivirus products flag it because
+scammers use it. cua-driver already injects input on Windows, macOS and Linux,
+holds the macOS grant under one stable identity, and needs no new download
+path. Its tools act on discrete actions, not raw input streams, which fits
+"press the buttons" and avoids replaying a stale pointer path under lag.
+
+**Consequences:** No continuous pointer motion or held keys yet; a drag or a
+held key needs a raw input mode in cua-driver. UAC and other secure prompts
+stay with the user (the `standard` profile refuses them), as do elevated
+Windows windows. Screenshots cross the operator leg under TLS only until that
+leg is end-to-end encrypted. Video, when it comes, can feed the same click
+coordinates. See [Desktop control](architecture/remote-assistance.md#desktop-control).

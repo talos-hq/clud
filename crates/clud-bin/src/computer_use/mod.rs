@@ -16,6 +16,7 @@
 //! rationale: DD-233.
 
 pub mod catalog;
+pub mod driver_client;
 pub mod launch;
 pub mod lazy_mcp;
 pub mod pin;
@@ -49,6 +50,16 @@ pub const DIRECTIVE: &str = "Computer use is available: the `cua` MCP server \
 — windows, screenshots, clicks, typing, real browsers. Use the `clud-computer-use` \
 skill before the first desktop action; it covers setup, platform limits and \
 safety rules.";
+
+/// Whether this machine has a desktop the driver can drive: a build is
+/// published for the host, and on Linux a display is exported. Used by
+/// remote desktop control to decide whether to offer it.
+pub fn desktop_available() -> bool {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    pin::for_host().is_some()
+        && session_env::display_kind(&env, crate::platform::host::LINUX)
+            != session_env::DisplayKind::Headless
+}
 
 /// `clud computer-use` actions.
 #[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]

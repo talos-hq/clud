@@ -232,6 +232,76 @@ It is reaped with `waitpid`; sudo itself runs through `NativeProcess`.
 [DD-216](../DESIGN_DECISIONS.md#dd-216-remote-sudo-is-validated-by-a-clud-session-leader-inside-the-operator-pty)
 records why.
 
+## Desktop control
+
+The operator can step a granted session up to this computer's mouse and
+keyboard from the admin console's **Request Desktop Control** button, without
+RustDesk or any second remote-desktop product
+([DD-253](../DESIGN_DECISIONS.md#dd-253-remote-desktop-control-rides-the-cludbot-session-and-the-pinned-cua-driver-not-rustdesk)).
+There is no video: the operator watches the screen over an existing call and
+asks for one still screenshot when a click needs aiming. Code:
+`remote_connect/desktop.rs` (flow and allowlist) and
+`computer_use/driver_client.rs` (the driver child).
+
+**Offer.** The client adds `desktop` to `caps` only when it answers on a
+terminal (the question is typed here) and `computer_use::desktop_available`
+holds: cua-driver publishes a build for the host and, on Linux, a display is
+exported. It needs nothing installed up front: the pinned driver downloads on
+the user's yes, verified as in [computer use](computer-use.md#provisioning).
+
+**Flow.** `desktop_request{request_id, by?}` is honoured only while shell
+control is granted; otherwise the answer is `desktop_state` `unavailable`
+with `reason:"not_granted"` (`no_desktop` on a host without a desktop) and
+nothing is asked. Mirrored output is held and the user sees:
+
+```text
+Zach Vorhies is asking to control your mouse and keyboard for up to 1 hour, and to see still screenshots of your screen to aim clicks.
+Press Ctrl+C in this window at any time to end the session and take back control.
+Allow mouse and keyboard control for Zach Vorhies? [y/N]:
+```
+
+Anything but yes reports `denied`. Yes starts the driver on a worker thread
+(the session loop never waits on a download or an action) and reports
+`active` with `until`, one hour later, or `unavailable` with
+`reason:"driver_failed"`. The cap reports `expired`; `desktop_drop` reports
+`dropped`. Revoking control, disconnect and Ctrl+C stop the driver at once.
+States are a closed set: `prompting`, `active`, `denied`, `unavailable`,
+`dropped`, `expired`. A resumed session restates where it stands, as sudo
+does, and reports `dropped` when the server still shows it on and nothing
+runs here.
+
+**Actions.** While active, the server relays the input owner's
+`desktop_action{action_id, action}`. The client maps each to one cua tool aimed
+at `{kind:"desktop", display_id:"primary"}`; the server never names a tool:
+
+| `action.kind` | fields | cua tool |
+|---|---|---|
+| `click` | `x`, `y`, `button?` (`left`/`right`/`middle`), `count?` (1-3), `modifiers?` | `click` |
+| `key` | `key` (named key, `f1`-`f12` or one printable ASCII char), `modifiers?` | `press_key` |
+| `hotkey` | `keys` (1-5 keys or modifiers) | `hotkey` |
+| `type` | `text` (1-1000 chars, no controls except newline and tab) | `type_text` |
+| `scroll` | `direction`, `amount?` (1-20), `x?`+`y?` | `scroll` |
+| `snapshot` | `max_dimension?` (320-1920, default 1280) | `get_desktop_state` |
+
+Modifiers are `ctrl`, `shift`, `alt`, `super`. `x`/`y` are pixels of the
+latest snapshot; the same driver process maps them back to the real screen,
+which is why one driver child lives for the whole grant. Each action is
+answered `desktop_result{action_id, ok, code?}` with `code` one of
+`not_active`, `invalid`, `busy` (16 actions unanswered) or `refused` (the
+driver declined; its own text stays on this machine). A snapshot is first
+sent as `desktop_snapshot{action_id, seq, last, mime:"image/jpeg", width,
+height, data}` frames of at most 64 KiB of base64 each: the driver's PNG is
+re-encoded as JPEG and its window list is never sent.
+
+**Limits.** The driver runs cua's `standard` profile whatever the launch's
+mode, so input into OS security prompts is refused: the user answers UAC,
+polkit and macOS authorization themselves. On Windows a non-elevated driver
+cannot reach elevated windows either. macOS needs the one-time Accessibility
+and Screen Recording grant (`clud computer-use grant`). Native Wayland apps
+refuse pixel input (see the [support table](computer-use.md#platform-support)). The
+operator leg is TLS only ([below](#end-to-end-encryption)), so snapshots are
+readable at clud.bot's edge until that leg is end-to-end encrypted.
+
 ## Session resume
 
 A clud.bot deploy restarts the server with downtime, and networks drop. Neither

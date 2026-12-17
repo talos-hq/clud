@@ -25,7 +25,7 @@ fn home_and_artifact() -> Result<(PathBuf, &'static Artifact), String> {
     Ok((home, artifact))
 }
 
-fn ensure_driver() -> Result<Driver, String> {
+pub(super) fn ensure_driver() -> Result<Driver, String> {
     let (home, artifact) = home_and_artifact()?;
     let inputs = provision::host_inputs(&home, artifact);
     if matches!(provision::resolve(&inputs), Resolution::Missing) {
@@ -38,7 +38,7 @@ fn ensure_driver() -> Result<Driver, String> {
     provision::ensure(&inputs)
 }
 
-fn driver_env(mode: PermissionMode) -> Vec<(String, String)> {
+pub(super) fn driver_env(mode: PermissionMode) -> Vec<(String, String)> {
     session_env::child_env(
         std::env::vars().collect(),
         mode,
@@ -140,6 +140,17 @@ fn serve_lazily(home: &Path, artifact: &'static Artifact, mode: PermissionMode) 
 
 /// Starts `cua-driver mcp` with piped stdio for the lazy front's proxy.
 fn spawn_driver(driver: &Path, env: Vec<(String, String)>) -> Result<lazy_mcp::DriverLink, String> {
+    spawn_driver_with(driver, env, true)
+}
+
+/// [`spawn_driver`], relaying the driver's stderr to clud's own only when
+/// `echo_stderr`. A remote session's terminal is the user's screen, so there
+/// the driver's diagnostics are read and dropped.
+pub(super) fn spawn_driver_with(
+    driver: &Path,
+    env: Vec<(String, String)>,
+    echo_stderr: bool,
+) -> Result<lazy_mcp::DriverLink, String> {
     let process = Arc::new(NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(vec![driver.to_string_lossy().into_owned(), "mcp".into()]),
         cwd: None,
@@ -156,7 +167,9 @@ fn spawn_driver(driver: &Path, env: Vec<(String, String)>) -> Result<lazy_mcp::D
     let stderr = Arc::clone(&process);
     std::thread::spawn(move || {
         while let Some(line) = next_line(&stderr, StreamKind::Stderr) {
-            eprintln!("{}", String::from_utf8_lossy(&line));
+            if echo_stderr {
+                eprintln!("{}", String::from_utf8_lossy(&line));
+            }
         }
     });
     let (writer, reader, finisher, exiter) = (
