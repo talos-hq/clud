@@ -74,16 +74,20 @@ fn stale_lines_before_a_tty_prompt_are_drained_while_piped_input_is_kept() {
 }
 
 /// `sudo` is offered only where a session leader can share the ticket (not
-/// Windows) and the password can be typed hidden (a terminal).
+/// Windows) and the password can be typed hidden (a terminal); `desktop` only
+/// on a terminal (its question is answered there) with a desktop to drive.
 #[test]
-fn sudo_is_advertised_only_on_a_terminal_off_windows() {
+fn sudo_and_desktop_are_advertised_only_on_a_terminal() {
     let caps = |inline| super::caps(inline)["caps"].clone();
     assert_eq!(caps(false), serde_json::json!(["pty", "resume"]));
-    if crate::platform::host::WINDOWS {
-        assert_eq!(caps(true), serde_json::json!(["pty", "resume"]));
-    } else {
-        assert_eq!(caps(true), serde_json::json!(["pty", "resume", "sudo"]));
+    let mut expected = vec!["pty", "resume"];
+    if !crate::platform::host::WINDOWS {
+        expected.push("sudo");
     }
+    if super::desktop::advertised() {
+        expected.push("desktop");
+    }
+    assert_eq!(caps(true), serde_json::json!(expected));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 mod bridge;
 pub mod connect;
 mod console;
+mod desktop;
 mod dns;
 mod e2e;
 // The leader half runs only where `platform::remote_shell` is supported; on
@@ -367,9 +368,11 @@ impl Link {
         state.drain_stale_input(&self.input);
         let resized = state.local_resize();
         let mut active = false;
+        let desktop = state.desktop.poll(&state.console);
         for event in local
             .into_iter()
             .chain(state.sudo.poll(&state.console))
+            .chain(desktop)
             .chain(resized)
         {
             active = true;
@@ -398,9 +401,11 @@ impl Link {
             state.drain_stale_input(&self.input);
             // The PTY follows the local window now; the server hears on resume.
             let resized = state.local_resize();
+            let desktop = state.desktop.poll(&state.console);
             for event in local
                 .into_iter()
                 .chain(state.sudo.poll(&state.console))
+                .chain(desktop)
                 .chain(resized)
             {
                 state.hold_event(event);
@@ -584,6 +589,10 @@ struct State {
     sudo: sudo::Sudo,
     /// The last `sudo_state` the server did not get, sent when it resumes.
     sudo_held: Option<Value>,
+    /// Mouse and keyboard control, a step up from the shell grant.
+    desktop: desktop::Desktop,
+    /// The last `desktop_state` the server did not get, sent when it resumes.
+    desktop_held: Option<Value>,
     terminal: terminal::Terminal,
     /// Whose terminal sets the PTY's size (`size.rs`).
     size: size::SessionSize,
@@ -623,6 +632,8 @@ impl State {
             console,
             sudo: sudo::Sudo::new(),
             sudo_held: None,
+            desktop: desktop::Desktop::new(),
+            desktop_held: None,
             terminal: terminal::Terminal::default(),
             size: size::SessionSize::default(),
             proxy: None,
@@ -670,6 +681,9 @@ impl State {
         if self.sudo.wants_line() {
             return self.sudo.on_line(line, &self.console);
         }
+        if self.desktop.wants_line() {
+            return self.desktop.on_line(&line, &self.console);
+        }
         let id = self.pending.take()?;
         let allow = crate::yes_no::answer(&line, crate::yes_no::Default::No);
         self.console.answered(self.inline);
@@ -684,7 +698,11 @@ impl State {
     /// Discard lines typed before any TTY prompt is open (#3039). Never drains
     /// piped stdin (`!self.inline`), where tests may pre-feed answers.
     fn drain_stale_input(&self, input: &mpsc::Receiver<String>) {
-        if self.inline && !self.sudo.wants_line() && self.pending.is_none() {
+        if self.inline
+            && !self.sudo.wants_line()
+            && !self.desktop.wants_line()
+            && self.pending.is_none()
+        {
             while input.try_recv().is_ok() {}
         }
     }
@@ -729,6 +747,7 @@ impl State {
     }
 
     fn revoke(&mut self) {
+        self.desktop.shutdown(&self.console);
         self.sudo.shutdown(&self.console);
         self.granted = false;
         self.grant_id = None;
@@ -745,6 +764,8 @@ impl State {
     fn hold_event(&mut self, event: Value) {
         if event["type"] == "sudo_state" {
             self.sudo_held = Some(event);
+        } else if event["type"] == "desktop_state" {
+            self.desktop_held = Some(event);
         }
     }
 
@@ -761,6 +782,54 @@ impl State {
             Some(event) => send(socket, event),
             None => Ok(()),
         }
+    }
+
+    /// Tell the server where desktop control stands after a resume, as
+    /// [`State::sync_sudo`] does for sudo.
+    fn sync_desktop(
+        &mut self,
+        record: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<(), String> {
+        let held = self.desktop_held.take();
+        let report = self.desktop.report().or(held).or_else(|| {
+            matches!(record["state"].as_str(), Some("prompting" | "active")).then(|| {
+                desktop::state_event(record["request_id"].as_str(), desktop::Wire::Dropped)
+            })
+        });
+        match report {
+            Some(event) => send(socket, event),
+            None => Ok(()),
+        }
+    }
+
+    /// `desktop_request` / `desktop_drop` / `desktop_action`; `false` for any
+    /// other event.
+    fn desktop_event(
+        &mut self,
+        event: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<bool, String> {
+        let reply = match event["type"].as_str() {
+            Some("desktop_request") => {
+                let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
+                self.note_operator(explicit);
+                let operator = self.consent_operator(explicit);
+                self.desktop.on_request(
+                    event["request_id"].as_str(),
+                    self.connected && self.granted,
+                    &operator,
+                    &self.console,
+                )
+            }
+            Some("desktop_drop") => self.desktop.on_drop(&self.console),
+            Some("desktop_action") => self.desktop.on_action(event),
+            _ => return Ok(false),
+        };
+        if let Some(reply) = reply {
+            send(socket, reply)?;
+        }
+        Ok(true)
     }
 
     /// Open the shell and hand its session leader, if any, to the sudo flow.
@@ -1016,6 +1085,7 @@ impl State {
         send(socket, json!({"type":"resume", "pty":pty}))?;
         self.announce_size(socket)?;
         self.sync_sudo(&record["sudo"], socket)?;
+        self.sync_desktop(&record["desktop"], socket)?;
         self.flush_outage(socket)?;
         if self.console.clear_banner(resume::RESUMED_NOTICE) {
             self.start_repaint();
@@ -1148,7 +1218,10 @@ impl State {
     }
 
     fn event(&mut self, event: &Value, socket: &mut transport::Socket) -> Result<bool, String> {
-        if self.sudo_event(event, socket)? || self.pty_event(event, socket)? {
+        if self.sudo_event(event, socket)?
+            || self.desktop_event(event, socket)?
+            || self.pty_event(event, socket)?
+        {
             return Ok(false);
         }
         match event["type"].as_str().unwrap_or("") {
@@ -1235,11 +1308,15 @@ impl State {
 
 /// The capabilities this client advertises: `resume` always, `sudo` only
 /// where the shell can run under the session leader and the password can be
-/// typed hidden.
+/// typed hidden, `desktop` only on a terminal with a desktop to drive.
 fn caps(inline: bool) -> Value {
     let mut caps = vec!["pty", "resume"];
     if sudo::advertised(inline) {
         caps.push("sudo");
+    }
+    // The answer to the consent question must be typed here.
+    if inline && desktop::advertised() {
+        caps.push("desktop");
     }
     json!({"type":"caps", "caps":caps, "client":concat!("clud/", env!("CARGO_PKG_VERSION"))})
 }

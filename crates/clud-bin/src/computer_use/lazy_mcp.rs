@@ -237,7 +237,7 @@ fn send_line(link: &mut DriverLink, line: &[u8]) -> Result<(), String> {
     (link.send)(&framed).map_err(|error| format!("write to the cua driver: {error}"))
 }
 
-fn send_value(link: &mut DriverLink, message: &Value) -> Result<(), String> {
+pub(super) fn send_value(link: &mut DriverLink, message: &Value) -> Result<(), String> {
     send_line(
         link,
         &serde_json::to_vec(message).map_err(|e| e.to_string())?,
@@ -358,7 +358,12 @@ pub fn proxy(mut input: impl BufRead, link: DriverLink, out: Out) -> i32 {
     code
 }
 
-fn ask(link: &mut DriverLink, id: &str, method: &str, params: Value) -> Result<Value, String> {
+pub(super) fn ask(
+    link: &mut DriverLink,
+    id: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let sink: Out = Arc::new(Mutex::new(Box::new(io::sink())));
     send_value(
         link,

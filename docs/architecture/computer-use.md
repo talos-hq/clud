@@ -14,6 +14,11 @@ For an existing Claude Code and Codex setup, run `clud install-assets` to
 install the bundled skills in both directories. Start a new harness session
 to load them.
 
+clud also drives the desktop itself, without an agent, for a remote
+operator's mouse and keyboard: a private driver child in the `standard`
+profile (`computer_use/driver_client.rs`); see
+[Desktop control](remote-assistance.md#desktop-control).
+
 ## Registration
 
 `command::builder::claude_mcp_servers` adds two tokens to a Claude launch:
