@@ -283,25 +283,40 @@ impl DeadlineTcpStream {
     }
 }
 
+/// Cap individual socket timeout syscalls well below BSD/macOS `tvtohz` limits.
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn io_budget(deadline: Deadline) -> io::Result<Duration> {
     let budget = deadline.remaining();
     if budget.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok(budget)
+    Ok(budget.min(MAX_SOCKET_TIMEOUT))
 }
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(io_budget(self.read)?))?;
+        match self.stream.set_read_timeout(Some(io_budget(self.read)?)) {
+            Ok(()) => {}
+            // XNU/BSD returns EINVAL from setsockopt(SO_RCVTIMEO) once the
+            // socket is already shut down or disconnected, even while buffered
+            // data or EOF remains readable without blocking.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
+        }
         self.stream.read(buf).map_err(normalize_socket_timeout)
     }
 }
 
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream
-            .set_write_timeout(Some(io_budget(self.write)?))?;
+        match self.stream.set_write_timeout(Some(io_budget(self.write)?)) {
+            Ok(()) => {}
+            // Same XNU/BSD shutdown behavior as read(): let write() report the
+            // real socket error (EPIPE / ECONNRESET) instead of EINVAL.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
+        }
         self.stream.write(buf).map_err(normalize_socket_timeout)
     }
 

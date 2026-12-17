@@ -503,8 +503,24 @@ impl Leader {
             .is_none_or(crate::platform::session_registry::os_probe_is_alive)
     }
 
+    /// Drop the ticket (when requested), unlink the socket and metadata files,
+    /// and close the listener exactly once. Called before replying to a
+    /// terminal request so the next `clud sudo` never connects to an exiting
+    /// leader or has its new socket unlinked by the old one.
+    fn teardown_listener(&self, listener: &mut Option<host::Listener>, drop_ticket: bool) {
+        if listener.is_none() {
+            return;
+        }
+        if drop_ticket {
+            sudo::drop_ticket();
+        }
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(metadata_path(&self.path));
+        let _ = listener.take();
+    }
+
     /// Wait for and serve requests until the leader should exit.
-    fn serve_until_end(&mut self, listener: &host::Listener) -> End {
+    fn serve_until_end(&mut self, listener: &mut Option<host::Listener>) -> End {
         loop {
             let now = host::suspend_aware_now();
             if !self.session_alive() {
@@ -522,13 +538,16 @@ impl Leader {
                 }
                 Next::Wait(wait) => wait,
             };
-            let Ok(Some(stream)) = host::accept(listener, wait) else {
+            let Some(active) = listener.as_ref() else {
+                return End::NoGrant;
+            };
+            let Ok(Some(stream)) = host::accept(active, wait) else {
                 continue;
             };
             if !host::same_user(&stream) {
                 continue;
             }
-            match self.serve(stream) {
+            match self.serve(stream, listener) {
                 Served::Forget => return End::Forgotten,
                 Served::Ran if self.info.is_none() => return End::NoGrant,
                 Served::Ran | Served::Other => {}
@@ -537,7 +556,7 @@ impl Leader {
     }
 
     /// Serve one connection.
-    fn serve(&mut self, mut stream: host::Stream) -> Served {
+    fn serve(&mut self, mut stream: host::Stream, listener: &mut Option<host::Listener>) -> Served {
         let fds = host::recv_stdio(&stream).ok();
         let mut line = String::new();
         if BufReader::new(&mut stream).read_line(&mut line).is_err() {
@@ -571,6 +590,13 @@ impl Leader {
                 (self.run(command, reason, cwd, env, &fds), Served::Ran)
             }
         };
+        if matches!(served, Served::Forget) {
+            self.teardown_listener(listener, true);
+        } else if matches!(served, Served::Ran) && self.info.is_none() {
+            // `self.run` already dropped the one-shot ticket; retire the socket
+            // before replying so the next command starts a fresh leader.
+            self.teardown_listener(listener, false);
+        }
         if let Ok(mut text) = serde_json::to_vec(&reply) {
             stream.set_write_deadline(Deadline::after(CONTROL_BUDGET));
             text.push(b'\n');
@@ -638,6 +664,7 @@ pub(crate) fn lead(path: &Path) -> i32 {
     let Ok(listener) = host::bind(path) else {
         return 1;
     };
+    let mut listener = Some(listener);
     let mut leader = Leader {
         path: path.to_path_buf(),
         clock: Clock::new(host::suspend_aware_now()),
@@ -645,10 +672,8 @@ pub(crate) fn lead(path: &Path) -> i32 {
         info: None,
         last_notice: None,
     };
-    let end = leader.serve_until_end(&listener);
-    sudo::drop_ticket();
-    let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(metadata_path(path));
+    let end = leader.serve_until_end(&mut listener);
+    leader.teardown_listener(&mut listener, true);
     if leader.info.is_some() && end != End::NoGrant {
         super::lokr::notify_user(
             "clud: administrator access ended",

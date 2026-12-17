@@ -54,3 +54,29 @@ fn rwlock_uses_the_caller_deadline() {
     *lock.write_for(Deadline::after(budget), budget).unwrap() += 1;
     assert_eq!(*lock.read_for(Deadline::after(budget), budget).unwrap(), 4);
 }
+
+#[test]
+fn deadline_tcp_stream_drains_after_write_shutdown_and_peer_close() {
+    use std::net::{Ipv4Addr, Shutdown, TcpListener};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let deadline = Deadline::after(Duration::from_secs(5));
+    let mut reader = DeadlineTcpStream::connect(&listener.local_addr().unwrap(), deadline).unwrap();
+    let (mut writer, _) = listener.accept().unwrap();
+    reader.shutdown(Shutdown::Write).unwrap();
+    writer
+        .write_all(b"hello over half-closed loopback")
+        .unwrap();
+    drop(writer);
+
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 8];
+    loop {
+        let count = reader.read(&mut chunk).unwrap();
+        if count == 0 {
+            break;
+        }
+        received.extend_from_slice(&chunk[..count]);
+    }
+    assert_eq!(received, b"hello over half-closed loopback");
+}

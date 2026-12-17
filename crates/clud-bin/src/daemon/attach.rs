@@ -325,10 +325,15 @@ pub(super) fn attach_to_session(
     };
     let deadline = Deadline::after(WORKER_HANDSHAKE_BUDGET);
     let address = SocketAddr::from(([127, 0, 0, 1], session.worker_port));
+    let mut already_attached = false;
     let (writer, mut reader) = loop {
         let stream = match DeadlineTcpStream::connect(&address, deadline) {
             Ok(stream) => stream,
             Err(err) => {
+                if already_attached && err.kind() == io::ErrorKind::TimedOut {
+                    eprintln!("[clud] session already has an attached client");
+                    return 1;
+                }
                 if !identity_is_alive(&session.worker_identity()) {
                     eprintln!(
                         "[clud] session {} worker has died (pid {})",
@@ -362,6 +367,10 @@ pub(super) fn attach_to_session(
             if is_transient_attach_error(&err) && !deadline.remaining().is_zero() {
                 thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
                 continue;
+            }
+            if already_attached && err.kind() == io::ErrorKind::TimedOut {
+                eprintln!("[clud] session already has an attached client");
+                return 1;
             }
             eprintln!("[clud] failed to attach to session {}: {err}", session.id);
             return 1;
@@ -401,6 +410,10 @@ pub(super) fn attach_to_session(
                 continue;
             }
             Err(err) => {
+                if already_attached && err.kind() == io::ErrorKind::TimedOut {
+                    eprintln!("[clud] session already has an attached client");
+                    return 1;
+                }
                 eprintln!("[clud] failed to attach to session {}: {}", session.id, err);
                 return 1;
             }
@@ -419,11 +432,16 @@ pub(super) fn attach_to_session(
         match message {
             WorkerServerMessage::Attached { .. } => break (writer, reader),
             WorkerServerMessage::Error { message }
-                if message == "session already has an attached client"
-                    && !deadline.remaining().is_zero() =>
+                if message == "session already has an attached client" =>
             {
-                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
-                continue;
+                let remaining = deadline.remaining();
+                if remaining > Duration::from_millis(100) {
+                    already_attached = true;
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                eprintln!("[clud] {}", message);
+                return 1;
             }
             WorkerServerMessage::Error { message } => {
                 eprintln!("[clud] {}", message);
