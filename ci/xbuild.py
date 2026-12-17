@@ -19,8 +19,8 @@ The link-producing `build` verb goes through `soldr build`; clippy, `cargo test
 --no-run` and doc tests go through `soldr cargo <verb> --target <triple>`, the
 target hooks setup-soldr advertises for every canonical triple (setup-soldr#443,
 #648). Neither path reconstructs compiler, SDK or linker state: `soldr prepare`
-exported it, and the only clud-specific addition is MSVC's `advapi32.lib` link
-argument (see `target_env`). Wheels still run maturin from the dev venv
+exported it, and `crates/clud-bin/build.rs` links `advapi32` on Windows without
+mutating global RUSTFLAGS. Wheels still run maturin from the dev venv
 (`ci.env.maturin_argv`); moving them onto the PEP 517 hook is #2139.
 
 Design: docs/architecture/ci.md
@@ -37,7 +37,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import TextIO
 
@@ -107,20 +107,21 @@ def _run_argv(argv: list[str]) -> list[str]:
 
 
 def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
-    """The prepared env plus clud's one addition: MSVC links `advapi32.lib`.
+    """Preserve `soldr prepare`'s target-scoped MSVC link config cleanly.
 
     Setting generic RUSTFLAGS would override the target-scoped /LIBPATH
     arguments `soldr prepare` exports, leaving lld-link unable to find even
-    kernel32.lib. Append to the existing target-specific value instead, and
-    migrate any pre-existing generic flags: leaving RUSTFLAGS set would make
-    Cargo ignore the target-specific value.
+    kernel32.lib. Migrate any pre-existing generic RUSTFLAGS into the active
+    target/encoded variable without mutating `soldr prepare`'s value when no
+    extra generic flags are present (so Cargo reuses 100% of `soldr cook`'s
+    dependency fingerprints, #3175; `advapi32` is linked in `clud-bin/build.rs`).
     """
     env = env.copy()
     if not _is_windows(target):
         return env
     rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
-    generic_rustflags = env.pop("RUSTFLAGS", "")
-    target_rustflags = env.get(rustflags_key, "")
+    generic_rustflags = env.pop("RUSTFLAGS", "").strip()
+    target_rustflags = env.get(rustflags_key, "").strip()
     if "CARGO_ENCODED_RUSTFLAGS" in env:
         # soldr >= 0.8.30 exports the prepared MSVC link configuration --
         # `-Clinker-flavor=lld-link` plus the SDK /LIBPATH arguments -- through
@@ -131,15 +132,35 @@ def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
         encoded = [part for part in env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if part]
         encoded += shlex.split(target_rustflags)
         encoded += shlex.split(generic_rustflags)
-        encoded.append("-Clink-arg=advapi32.lib")
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)
         # Drop the now-shadowed variable so nothing reads a stale value.
         env.pop(rustflags_key, None)
-    else:
-        env[rustflags_key] = " ".join(
-            filter(None, (target_rustflags, generic_rustflags, "-C link-arg=advapi32.lib"))
-        )
+    elif generic_rustflags:
+        env[rustflags_key] = " ".join(filter(None, (target_rustflags, generic_rustflags)))
     return env
+
+
+def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> dict[str, str]:
+    """Avoid doubling `soldr prepare`'s MSVC RUSTFLAGS under `soldr build`.
+
+    `setup-build` runs `soldr prepare --github-env` so plain `cargo` verbs
+    (`soldr cargo test --no-run`, `maturin`) inherit the xwin linker flags.
+    `soldr build --target <msvc>` injects that exact same xwin flag block
+    itself; leaving the prepared copy in env causes `soldr build` to emit two
+    copies of every flag, invalidating all cooked dependency fingerprints and
+    doubling `target/` on the shared 48 GiB Dell tmpfs (#3175).
+    """
+    if strategy != "soldr" or not _is_windows(target):
+        return env
+    cleaned = env.copy()
+    rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
+    prepared = cleaned.get(rustflags_key, "")
+    if "linker-flavor=lld-link" in prepared and "/LIBPATH:" in prepared:
+        cleaned.pop(rustflags_key, None)
+    encoded = cleaned.get("CARGO_ENCODED_RUSTFLAGS", "")
+    if "linker-flavor=lld-link" in encoded and "/LIBPATH:" in encoded:
+        cleaned.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    return cleaned
 
 
 def build_env(target: str, strategy: str) -> dict[str, str]:
@@ -247,7 +268,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
     build = cargo_argv(
         ["build", "--workspace", "--bins", *profile_args], args.target, args.strategy
     )
-    if run(build, env) != 0:
+    if run(build, _dedupe_soldr_build_env(args.target, args.strategy, env)) != 0:
         return 1
 
     if not args.with_tests:
@@ -343,7 +364,7 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         args.target,
         args.strategy,
     )
-    if run(command, env) != 0:
+    if run(command, _dedupe_soldr_build_env(args.target, args.strategy, env)) != 0:
         return 1
     os_name, arch, kind, suffix = TARGETS[args.target]
     source = cargo_target_dir(env, ROOT / "target") / args.target / "debug" / f"clud{suffix}"
@@ -378,19 +399,6 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     )
     print(f"staged candidate {filename}: source={source_sha} sha256={metadata['sha256']}")
     return 0
-
-
-def cmd_doctest(args: argparse.Namespace) -> int:
-    """Run doc-tests.
-
-    The old `cargo test --workspace` (ci/test.py:137) included these, but
-    doc-tests produce no harness binary, so they cannot ride along in the
-    bundle and be executed on an exec runner. They are architecture- and
-    OS-independent, so running them once on the native host triple is full
-    coverage rather than a reduction.
-    """
-    env = build_env(args.target, args.strategy)
-    return run(cargo_argv(["test", "--workspace", "--doc"], args.target, args.strategy), env)
 
 
 def _project_version() -> str:
@@ -449,29 +457,74 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     manylinux link must not reuse a host-default glibc artifact.
     """
     from ci.env import maturin_argv
-    from ci.webterm_wheel import add_companion, companion_name, desktop_target
+    from ci.webterm_wheel import (
+        add_companion,
+        companion_name,
+        desktop_target,
+        restore_cached_companion,
+        store_cached_companion,
+        webterm_input_digest,
+    )
 
     env = build_env(args.target, args.strategy)
     profile = "release" if args.profile == "release" else "debug"
-    companion = (
+    webterm_target_dir = (
         cargo_target_dir(env, ROOT / "clud-webterm" / "target")
-        / args.target
-        / profile
-        / companion_name(args.target)
+        if env.get("CARGO_TARGET_DIR")
+        else _webterm_target_dir(env)
     )
+    companion = webterm_target_dir / args.target / profile / companion_name(args.target)
     if desktop_target(args.target):
-        command = [
-            "soldr",
-            "build",
-            "--manifest-path",
-            str(ROOT / "clud-webterm" / "Cargo.toml"),
-            "--target",
-            args.target,
-        ]
-        if args.profile == "release":
-            command.append("--release")
-        if run(command, env) != 0:
-            return 1
+        webterm_cache_dir = _webterm_cache_dir(env)
+        webterm_digest: str | None = None
+        reused_companion = False
+        if webterm_cache_dir is not None and (ROOT / "clud-webterm").is_dir():
+            rustc_fp = _rustc_version_fingerprint(env)
+            if rustc_fp:
+                webterm_digest = webterm_input_digest(
+                    ROOT / "clud-webterm", args.target, profile, rustc_fp
+                )
+                reused_companion = restore_cached_companion(
+                    webterm_cache_dir,
+                    companion,
+                    target=args.target,
+                    profile=profile,
+                    digest=webterm_digest,
+                )
+                if reused_companion:
+                    print(
+                        f"reused cached clud-webterm companion ({webterm_digest}) -> {companion}",
+                        flush=True,
+                    )
+        if not reused_companion:
+            command = [
+                "soldr",
+                "build",
+                "--manifest-path",
+                str(ROOT / "clud-webterm" / "Cargo.toml"),
+                "--target",
+                args.target,
+            ]
+            if args.profile == "release":
+                command.append("--release")
+            webterm_env = _dedupe_soldr_build_env(args.target, "soldr", env)
+            if not env.get("CARGO_TARGET_DIR") and env.get("CLUD_WEBTERM_TARGET_DIR"):
+                webterm_env = webterm_env | {"CARGO_TARGET_DIR": str(webterm_target_dir)}
+            if run(command, webterm_env) != 0:
+                return 1
+            if webterm_cache_dir is not None and webterm_digest is not None:
+                stored = store_cached_companion(
+                    webterm_cache_dir,
+                    companion,
+                    target=args.target,
+                    profile=profile,
+                    digest=webterm_digest,
+                )
+                if stored is not None:
+                    print(
+                        f"stored clud-webterm companion ({webterm_digest}) -> {stored}",
+                        flush=True,
+                    )
     if _is_windows(args.target) and args.strategy == "soldr":
         target_dir = cargo_target_dir(env, ROOT / "target")
         from ci.build_wheel import build_windows_wheel_from_binaries, verify_wheel_scripts
@@ -572,6 +625,38 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
 
         record(args.target, wheels, DEBUGINFO_DIR)
     return 0
+
+
+def _webterm_target_dir(env: Mapping[str, str]) -> Path:
+    raw = env.get("CLUD_WEBTERM_TARGET_DIR", "").strip()
+    if not raw:
+        return ROOT / "clud-webterm" / "target"
+    path = Path(raw)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _webterm_cache_dir(env: Mapping[str, str]) -> Path | None:
+    raw = env.get("CLUD_WEBTERM_CACHE_DIR", "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _rustc_version_fingerprint(env: dict[str, str]) -> str | None:
+    """Return full `rustc -vV` output for content-hashed companion caching."""
+    try:
+        from ci.env import soldr_path
+
+        soldr = env.get("SOLDR_BINARY") or soldr_path(env)
+        argv = [soldr, "rustc", "-vV"] if soldr else ["rustc", "-vV"]
+        result = process.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    text = (result.stdout or "").strip()
+    return text or None
 
 
 def _host_triple() -> str | None:
@@ -755,10 +840,6 @@ def main(argv: list[str] | None = None) -> int:
     add_common(compile_parser)
     compile_parser.add_argument("--with-tests", action="store_true")
     compile_parser.set_defaults(func=cmd_compile)
-
-    doctest = sub.add_parser("doctest")
-    add_common(doctest)
-    doctest.set_defaults(func=cmd_doctest)
 
     wheel = sub.add_parser("wheel")
     add_common(wheel)

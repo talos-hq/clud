@@ -308,6 +308,99 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
     assert seen["companion"] == tmp_path / "build-output" / target / "debug" / "clud-webterm.exe"
 
 
+def test_cmd_wheel_skips_webterm_compile_on_verified_cache_hit(monkeypatch, tmp_path) -> None:
+    """#3179: exact content-hashed webterm hit skips the 16-minute soldr build."""
+    import struct
+
+    from ci import build_wheel, webterm_wheel
+
+    target = "x86_64-pc-windows-msvc"
+    (tmp_path / "clud-webterm" / "src").mkdir(parents=True)
+    (tmp_path / "clud-webterm" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+    (tmp_path / "clud-webterm" / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    cache_dir = tmp_path / "webterm-cache"
+    wheel = tmp_path / "dist" / "clud-2.0.0-py3-none-win_amd64.whl"
+    wheel.parent.mkdir()
+    wheel.write_bytes(b"")
+
+    pe = bytearray(0x86)
+    pe[0:2] = b"MZ"
+    struct.pack_into("<I", pe, 0x3C, 0x80)
+    pe[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", pe, 0x84, 0x8664)
+    seed = tmp_path / "seed.exe"
+    seed.write_bytes(bytes(pe))
+
+    digest = webterm_wheel.webterm_input_digest(
+        tmp_path / "clud-webterm", target, "debug", "rustc 1.98.1"
+    )
+    webterm_wheel.store_cached_companion(
+        cache_dir, seed, target=target, profile="debug", digest=digest
+    )
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        xbuild,
+        "build_env",
+        lambda *_args: {
+            "CARGO_TARGET_DIR": str(tmp_path / "build-output"),
+            "CLUD_WEBTERM_CACHE_DIR": str(cache_dir),
+        },
+    )
+    monkeypatch.setattr(xbuild, "_rustc_version_fingerprint", lambda _env: "rustc 1.98.1")
+    monkeypatch.setattr(xbuild, "run", lambda argv, _env: commands.append(argv) or 0)
+    monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
+    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
+    monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
+    monkeypatch.setattr(webterm_wheel, "add_companion", lambda *_args: None)
+
+    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    assert xbuild.cmd_wheel(args) == 0
+    assert commands == [], f"expected clud-webterm compile to be skipped, got {commands}"
+    expected = tmp_path / "build-output" / target / "debug" / "clud-webterm.exe"
+    assert expected.read_bytes() == bytes(pe)
+
+
+def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> None:
+    """Cold clud-webterm compiles can build outside the 40 GiB tmpfs workspace."""
+    from ci import build_wheel, webterm_wheel
+
+    target = "x86_64-pc-windows-msvc"
+    wheel = tmp_path / "dist" / "clud-2.0.0-py3-none-win_amd64.whl"
+    wheel.parent.mkdir()
+    wheel.write_bytes(b"")
+    seen: dict[str, object] = {}
+
+    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        xbuild,
+        "build_env",
+        lambda *_args: {"CLUD_WEBTERM_TARGET_DIR": str(tmp_path / "off-tmpfs")},
+    )
+
+    def fake_run(argv, env):
+        seen["webterm_cargo_target_dir"] = env.get("CARGO_TARGET_DIR")
+        return 0
+
+    monkeypatch.setattr(xbuild, "run", fake_run)
+    monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
+    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
+    monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
+    monkeypatch.setattr(
+        webterm_wheel,
+        "add_companion",
+        lambda _wheel, companion, _target: seen.update(companion=companion),
+    )
+
+    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    assert xbuild.cmd_wheel(args) == 0
+    assert seen["webterm_cargo_target_dir"] == str(tmp_path / "off-tmpfs")
+    assert seen["companion"] == tmp_path / "off-tmpfs" / target / "debug" / "clud-webterm.exe"
+
+
 def test_cargo_target_dir_preserves_absolute_and_default_paths(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(xbuild, "ROOT", tmp_path / "source")
     default = tmp_path / "source" / "clud-webterm" / "target"
@@ -337,13 +430,17 @@ def test_non_windows_targets_get_the_prepared_env_unchanged() -> None:
         assert xbuild.target_env(target, prepared) == prepared
 
 
-def test_windows_env_keeps_the_advapi_contract() -> None:
+def test_windows_env_preserves_prepared_rustflags_without_invalidating_cook() -> None:
     rustflags_key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+    prepared = "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64 -C opt-level=1"
+    unchanged = xbuild.target_env("x86_64-pc-windows-msvc", {rustflags_key: prepared})
+    assert unchanged[rustflags_key] == prepared
+
     env = xbuild.target_env(
         "x86_64-pc-windows-msvc",
         {
             "RUSTFLAGS": "-C debuginfo=0 -C opt-level=3",
-            rustflags_key: ("-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64 -C opt-level=1"),
+            rustflags_key: prepared,
         },
     )
     # No compiler or CMake state is reconstructed: soldr prepare owns it.
@@ -354,19 +451,35 @@ def test_windows_env_keeps_the_advapi_contract() -> None:
         "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64 "
         "-C opt-level=1 "
         "-C debuginfo=0 "
-        "-C opt-level=3 "
-        "-C link-arg=advapi32.lib"
+        "-C opt-level=3"
     )
 
 
-def test_windows_soldr_env_preserves_encoded_sdk_paths_from_soldr_0_8_30() -> None:
-    """soldr >= 0.8.30 exports the MSVC link config in the encoded variable.
+def test_soldr_build_env_dedupes_prepared_windows_xwin_rustflags() -> None:
+    rustflags_key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+    prepared = (
+        "-C linker-flavor=lld-link "
+        "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64"
+    )
+    cleaned = xbuild._dedupe_soldr_build_env(
+        "x86_64-pc-windows-msvc",
+        "soldr",
+        {rustflags_key: prepared, "KEEP": "1"},
+    )
+    assert rustflags_key not in cleaned
+    assert cleaned["KEEP"] == "1"
 
-    This previously raised, which was correct while the SDK paths lived only
-    in the target-scoped variable that CARGO_ENCODED_RUSTFLAGS shadows. Once
-    soldr moved them into the winning variable, refusing to proceed rejected
-    the correct configuration and reddened every Windows lane.
-    """
+    # Non-soldr builds keep the prepared variable untouched.
+    native = xbuild._dedupe_soldr_build_env(
+        "x86_64-pc-windows-msvc",
+        "native",
+        {rustflags_key: prepared},
+    )
+    assert native[rustflags_key] == prepared
+
+
+def test_windows_soldr_env_preserves_encoded_sdk_paths_from_soldr_0_8_30() -> None:
+    """soldr >= 0.8.30 exports the MSVC link config in the encoded variable."""
     encoded = "\x1f".join(
         [
             "-Clinker-flavor=lld-link",
@@ -379,10 +492,9 @@ def test_windows_soldr_env_preserves_encoded_sdk_paths_from_soldr_0_8_30() -> No
         {"CARGO_ENCODED_RUSTFLAGS": encoded},
     )
     parts = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
-    # The prepared link configuration survives, in order...
-    assert parts[:3] == encoded.split("\x1f")
-    # ...and our own library is appended rather than replacing it.
-    assert parts[-1] == "-Clink-arg=advapi32.lib"
+    # The prepared link configuration survives verbatim in order (no advapi32
+    # mutation that would invalidate cooked crates).
+    assert parts == encoded.split("\x1f")
 
 
 def test_windows_soldr_env_folds_shadowed_rustflags_into_encoded() -> None:
@@ -404,7 +516,6 @@ def test_windows_soldr_env_folds_shadowed_rustflags_into_encoded() -> None:
     parts = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
     assert "/LIBPATH:/opt/xwin/sdk/lib/um/x86_64" in " ".join(parts)
     assert "debuginfo=0" in " ".join(parts)
-    assert parts[-1] == "-Clink-arg=advapi32.lib"
     # Both shadowed sources are removed so nothing reads a stale value.
     assert "RUSTFLAGS" not in env
     assert rustflags_key not in env

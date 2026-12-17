@@ -4,6 +4,10 @@ set -euo pipefail
 # Attest the committed branch with prooft, push it, and open its PR
 # (ci/push.py; talos-hq/clud#2873). /grind workers use this as the whole
 # local gate. Same venv rule as ./lint: never build the wheel to push.
+# Single immutable prooft pin (consumed by gh-runner/scripts/remote_gate_worker.py).
+PROOFT="git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+export CLUD_PROOFT_PIN="$PROOFT"
+
 uv sync --frozen --group dev --no-install-project 2>/dev/null \
     || uv sync --group dev --no-install-project
 if [[ -x .venv/Scripts/python.exe ]]; then
