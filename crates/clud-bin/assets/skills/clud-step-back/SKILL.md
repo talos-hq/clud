@@ -56,7 +56,7 @@ Inspect **every** distinct failure across recent runs/attempts — not just the
 latest red job — and check local crash/diagnostic artifacts:
 
 - Recent PR/branch runs and failed job names/conclusions (use bounded failure
-  summaries such as `clud tool run github/ci_failure_report.py` when
+  summaries such as `"$CLUD_EXE" tool run github/ci_failure_report.py` when
   available; never dump raw multi-megabyte job logs into context).
 - Local crash or diagnostic artifacts that may have been produced or swept
   aside (`rustc-ice-*`, daemon/broker/hook logs, core dumps, test output
