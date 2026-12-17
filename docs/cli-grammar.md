@@ -54,7 +54,7 @@ positionals; an upper-case name is one argv token. Hidden internal
 commands are included because they parse.
 
 ```ebnf
-clud = "clud" , { OPTION } , [ clud-remote | clud-clud-bot | clud-connect | clud-gate | clud-serve | clud-mcp | clud-secret | clud-sudo | clud-secrets-mcp | clud-secrets-daemon | clud-computer-use | clud-run | clud-models | clud-codex-update | clud-dsh-update | clud-setup | clud-install | clud-pr-check | clud-doctor | clud-inject | clud-ci | clud-auth | clud-codex-auth | clud-deepseek-auth | clud-loop | clud-up | clud-rebase | clud-fix | clud-do | clud-grind | clud-video | clud-set-soul | clud-do-prompt | clud-grind-scripts | clud-safe-rm | clud-grind-facts | clud-install-assets | clud-workflow | clud-wasm | clud-attach | clud-kill | clud-slay | clud-list | clud-claim | clud-board | clud-top | clud-logs | clud-gc | clud-config | clud-extern | clud-ui | clud-trash | clud-tool | clud-log | clud-optimize | clud-daemon | clud-symbols | clud-resurrect | clud-test | clud-settings | clud-statusline | clud-session | clud-session-hook | clud-__start-cmd | clud-__openai-chat-translate | clud-__gemini-client-translate | clud-__claude-gemini-translate | clud-__apply-payload-rules | clud-__openai-completions-translate | clud-__openai-responses-translate | clud-__xai-device-login | clud-__kimi-device-login | clud-__meta-device-login | clud-__daemon | clud-__worker ] , [ "--" , { BACKEND-ARGS } ] ;
+clud = "clud" , { OPTION } , [ clud-remote | clud-clud-bot | clud-connect | clud-gate | clud-serve | clud-mcp | clud-secret | clud-sudo | clud-secrets-mcp | clud-secrets-daemon | clud-secrets-lokr | clud-computer-use | clud-run | clud-models | clud-codex-update | clud-dsh-update | clud-setup | clud-install | clud-pr-check | clud-doctor | clud-inject | clud-ci | clud-auth | clud-codex-auth | clud-deepseek-auth | clud-loop | clud-up | clud-rebase | clud-fix | clud-do | clud-grind | clud-video | clud-set-soul | clud-do-prompt | clud-grind-scripts | clud-safe-rm | clud-grind-facts | clud-install-assets | clud-workflow | clud-wasm | clud-attach | clud-kill | clud-slay | clud-list | clud-claim | clud-board | clud-top | clud-logs | clud-gc | clud-config | clud-extern | clud-ui | clud-trash | clud-tool | clud-log | clud-optimize | clud-daemon | clud-symbols | clud-resurrect | clud-test | clud-settings | clud-statusline | clud-session | clud-session-hook | clud-__start-cmd | clud-__openai-chat-translate | clud-__gemini-client-translate | clud-__claude-gemini-translate | clud-__apply-payload-rules | clud-__openai-completions-translate | clud-__openai-responses-translate | clud-__xai-device-login | clud-__kimi-device-login | clud-__meta-device-login | clud-__daemon | clud-__worker ] , [ "--" , { BACKEND-ARGS } ] ;
 clud-remote = "remote" , { OPTION } , ( clud-remote-connect ) ;
 clud-remote-connect = "connect" , { OPTION } , [ HOST ] ;
 clud-clud-bot = "clud.bot" , { OPTION } ;
@@ -67,6 +67,7 @@ clud-secret = "secret" , { OPTION } ;
 clud-sudo = "sudo" , { OPTION } , { COMMAND } ;
 clud-secrets-mcp = "secrets-mcp" , { OPTION } ;
 clud-secrets-daemon = "secrets-daemon" , { OPTION } ;
+clud-secrets-lokr = "secrets-lokr" , { OPTION } , { ARGS } ;
 clud-computer-use = "computer-use" , { OPTION } , ( clud-computer-use-status | clud-computer-use-install | clud-computer-use-doctor | clud-computer-use-grant | clud-computer-use-mcp | clud-computer-use-mcp-snapshot ) ;
 clud-computer-use-status = "status" , { OPTION } ;
 clud-computer-use-install = "install" , { OPTION } ;
@@ -390,7 +391,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `--explain-orphans` | switch |  | Issue #340: dump the relevant env vars for each detected orphan alongside the report, to help author allowlist rules. |
 | `--no-cpu-banner` | switch |  | Issue #466: suppress the foreground CPU-burn banner for this invocation. Banner is otherwise on by default; it polls the subtree CPU every 2 s and emits `[clud] cpu N % …` to stderr when subtree CPU crosses `max(50 %, 0.20 × num_cpus × 100 %)` for 3 sustained ticks. Permanent opt-out via `[foreground.cpu_banner] enabled = false` in `~/.clud/settings.json` |
 
-Subcommands (optional): `remote`, `clud.bot`, `connect`, `gate`, `serve`, `mcp`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `computer-use`, `run`, `models`, `codex-update`, `dsh-update`, `setup`, `install`, `pr-check`, `doctor`, `inject`, `ci`, `auth`, `codex-auth`, `deepseek-auth`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `do-prompt`, `grind-scripts`, `safe-rm`, `grind-facts`, `install-assets`, `workflow`, `wasm`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `log`, `optimize`, `daemon`, `symbols`, `resurrect`, `test`, `settings`, `statusline`, `session`, `session-hook`, `__start-cmd`, `__openai-chat-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-completions-translate`, `__openai-responses-translate`, `__xai-device-login`, `__kimi-device-login`, `__meta-device-login`, `__daemon`, `__worker`.
+Subcommands (optional): `remote`, `clud.bot`, `connect`, `gate`, `serve`, `mcp`, `secret`, `sudo`, `secrets-mcp`, `secrets-daemon`, `secrets-lokr`, `computer-use`, `run`, `models`, `codex-update`, `dsh-update`, `setup`, `install`, `pr-check`, `doctor`, `inject`, `ci`, `auth`, `codex-auth`, `deepseek-auth`, `loop`, `up`, `rebase`, `fix`, `do`, `grind`, `video`, `set-soul`, `do-prompt`, `grind-scripts`, `safe-rm`, `grind-facts`, `install-assets`, `workflow`, `wasm`, `attach`, `kill`, `slay`, `list`, `claim`, `board`, `top`, `logs`, `gc`, `config`, `extern`, `ui`, `trash`, `tool`, `log`, `optimize`, `daemon`, `symbols`, `resurrect`, `test`, `settings`, `statusline`, `session`, `session-hook`, `__start-cmd`, `__openai-chat-translate`, `__gemini-client-translate`, `__claude-gemini-translate`, `__apply-payload-rules`, `__openai-completions-translate`, `__openai-responses-translate`, `__xai-device-login`, `__kimi-device-login`, `__meta-device-login`, `__daemon`, `__worker`.
 
 ### `clud remote`
 
@@ -579,6 +580,24 @@ lokr's background credential scanner
 ```text
 clud secrets-daemon [OPTIONS]
 ```
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud secrets-lokr` (hidden)
+
+Internal in-process lokr entrypoint for linked session/request prompts (#3103)
+
+```text
+clud secrets-lokr [OPTIONS] [ARGS]...
+```
+
+No `--help`: every token after the verb goes to the command.
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `ARGS...` | `<ARGS>` (repeatable) |  |  |
 
 | Flag | Value | Default | Description |
 |---|---|---|---|

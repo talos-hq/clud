@@ -53,8 +53,7 @@ pub(crate) fn preview() -> String {
 }
 
 /// Read a secret from the OS keyring through the linked `lokr` library (#3103).
-#[cfg(unix)]
-pub(crate) fn vault_get(
+pub fn vault_get(
     service: &str,
     account: &str,
 ) -> Result<Option<zeroize::Zeroizing<String>>, ::lokr::vault::VaultError> {
@@ -62,8 +61,7 @@ pub(crate) fn vault_get(
 }
 
 /// Store a secret in the OS keyring through the linked `lokr` library (#3103).
-#[cfg(unix)]
-pub(crate) fn vault_set(
+pub fn vault_set(
     service: &str,
     account: &str,
     secret: &str,
@@ -72,8 +70,7 @@ pub(crate) fn vault_set(
 }
 
 /// Delete a secret from the OS keyring through the linked `lokr` library (#3103).
-#[cfg(unix)]
-pub(crate) fn vault_delete(service: &str, account: &str) -> Result<(), ::lokr::vault::VaultError> {
+pub fn vault_delete(service: &str, account: &str) -> Result<(), ::lokr::vault::VaultError> {
     ::lokr::vault::delete(service, account)
 }
 
