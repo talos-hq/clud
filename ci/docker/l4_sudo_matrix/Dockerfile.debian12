@@ -1,0 +1,13 @@
+FROM debian:12-slim
+ENV DEBIAN_FRONTEND=noninteractive
+# python-name-lint: allow-next-line
+RUN apt-get update && apt-get install -y --no-install-recommends sudo python3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -s /bin/bash alice \
+    && echo 'alice:l4-test-pass-4711' | chpasswd \
+    && echo 'root:l4-root-pass-9999' | chpasswd \
+    && usermod -aG sudo alice
+# python-name-lint: allow-next-line
+RUN ln -sf /usr/bin/python3 /usr/local/bin/python
+COPY guest_suite.py /opt/l4/guest_suite.py
+ENTRYPOINT ["python", "/opt/l4/guest_suite.py", "--distro", "debian12"]

@@ -282,7 +282,8 @@ fn client(options: &SudoOptions, command: &[String]) -> i32 {
         }
     };
     let stem = session_stem();
-    let facts = sudo_cache::facts(stem.is_some());
+    let mut facts = sudo_cache::facts(stem.is_some());
+    facts.over_the_shoulder = host::elevates_as_other_account();
     if let Some(stem) = &stem {
         if let Some(stream) = connect_trusted(&pipe_name(&sid, stem)) {
             // A grant is live: no window, no UAC.
@@ -632,28 +633,65 @@ enum Served {
     Other,
 }
 
+/// Whether the elevated broker runs under a different account SID than the
+/// requesting caller (over-the-shoulder UAC or Windows Administrator
+/// Protection shadow admin). Fails closed (`true`) when the broker cannot
+/// verify its own SID (#3307).
+pub(crate) fn is_cross_account_elevation(broker_sid: Option<&str>, client_sid: &str) -> bool {
+    match broker_sid {
+        Some(own) if !own.is_empty() => !own.eq_ignore_ascii_case(client_sid),
+        _ => true,
+    }
+}
+
+/// Build the broker's effective policy and record path after checking whether
+/// elevation crossed an account boundary (#3307).
+fn broker_policy(
+    spec: &BrokerSpec,
+    base_facts: Facts,
+    cross_account: bool,
+) -> (Facts, Option<Duration>, Option<PathBuf>) {
+    let facts = Facts {
+        session: spec.session.is_some(),
+        over_the_shoulder: base_facts.over_the_shoulder || cross_account,
+        ..base_facts
+    };
+    let choice = Choice::from_id(Some(&spec.grant));
+    let length = facts.grant_length(choice);
+    let record = if cross_account {
+        None
+    } else {
+        spec.record.clone()
+    };
+    (facts, length, record)
+}
+
 /// `clud sudo --internal-broker SPEC`: the elevated side.
 fn broker(spec: &BrokerSpec) -> i32 {
     let Ok(listener) = host::listen(&spec.pipe, &spec.client_sid) else {
         return 1;
     };
     // The broker reads the policy file itself: the caller's word is not enough.
-    let facts = Facts {
-        session: spec.session.is_some(),
-        ..sudo_cache::facts(spec.session.is_some())
-    };
-    let choice = Choice::from_id(Some(&spec.grant));
+    let cross_account =
+        is_cross_account_elevation(host::user_sid().ok().as_deref(), &spec.client_sid);
+    let (facts, length, effective_record) = broker_policy(
+        spec,
+        sudo_cache::facts(spec.session.is_some()),
+        cross_account,
+    );
+    let mut effective_spec = spec.clone();
+    effective_spec.record = effective_record.clone();
     let mut broker = Broker {
-        spec: spec.clone(),
+        spec: effective_spec,
         image: std::env::current_exe().ok(),
         clock: Clock::new(records::suspend_aware_now()),
-        length: facts.grant_length(choice),
+        length,
         facts,
         info: None,
         last_notice: None,
     };
     let end = broker.serve_until_end(&listener);
-    if let Some(record) = &spec.record {
+    if let Some(record) = &effective_record {
         let _ = std::fs::remove_file(record);
     }
     if broker.info.is_some() && end != End::NoGrant {
@@ -1082,5 +1120,77 @@ mod tests {
             ..Facts::default()
         };
         assert_eq!(facts.grant_length(Choice::Day), None);
+    }
+
+    #[test]
+    fn cross_account_elevation_forces_once_and_skips_record_write() {
+        assert!(!is_cross_account_elevation(
+            Some("S-1-5-21-1-2-3-1001"),
+            "S-1-5-21-1-2-3-1001"
+        ));
+        assert!(!is_cross_account_elevation(
+            Some("s-1-5-21-1-2-3-1001"),
+            "S-1-5-21-1-2-3-1001"
+        ));
+        assert!(is_cross_account_elevation(
+            Some("S-1-5-21-1-2-3-500"),
+            "S-1-5-21-1-2-3-1001"
+        ));
+        assert!(is_cross_account_elevation(None, "S-1-5-21-1-2-3-1001"));
+
+        let record_dir =
+            std::env::temp_dir().join(format!("clud-sudo-ots-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&record_dir);
+        let record_path = record_dir.join("cross-account.json");
+        let _ = std::fs::remove_file(&record_path);
+        let spec = BrokerSpec {
+            pipe: "clud-sudo-aa-bb".into(),
+            grant: "8h".into(),
+            client_sid: "S-1-5-21-1-2-3-1001".into(),
+            session: Some(4242),
+            record: Some(record_path.clone()),
+        };
+        let (facts, length, effective_record) = broker_policy(
+            &spec,
+            Facts {
+                session: true,
+                ..Facts::default()
+            },
+            true,
+        );
+        assert_eq!(
+            facts.why_disabled(Choice::Session),
+            Some(sudo_grant::WHY_OVER_THE_SHOULDER)
+        );
+        assert_eq!(facts.why_disabled(Choice::Once), None);
+        assert_eq!(length, None);
+        assert_eq!(effective_record, None);
+
+        let mut effective_spec = spec;
+        effective_spec.record = effective_record;
+        let mut broker = Broker {
+            spec: effective_spec,
+            image: None,
+            clock: Clock::new(records::suspend_aware_now()),
+            length,
+            facts,
+            info: None,
+            last_notice: None,
+        };
+        let mut stream = request(&Request::Run {
+            command: echo("OTS-ONCE"),
+            reason: None,
+            cwd: None,
+            env: std::env::vars().collect(),
+        });
+        assert!(matches!(broker.serve(&mut stream), Served::Ran));
+        assert!(
+            broker.info.is_none(),
+            "cross-account broker must downgrade to Just this once"
+        );
+        assert!(
+            !record_path.exists(),
+            "cross-account broker must not write caller %LOCALAPPDATA% record"
+        );
     }
 }

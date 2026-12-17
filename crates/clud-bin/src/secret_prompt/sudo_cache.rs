@@ -50,6 +50,7 @@ pub(crate) fn facts(session: bool) -> Facts {
         user_cap: sudo_grant::user_cap_from(
             std::env::var(sudo_grant::REMEMBER_ENV).ok().as_deref(),
         ),
+        over_the_shoulder: false,
     }
 }
 
