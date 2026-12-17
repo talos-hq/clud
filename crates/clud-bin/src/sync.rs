@@ -283,20 +283,33 @@ fn io_budget(deadline: Deadline) -> io::Result<Duration> {
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(io_budget(self.read)?))?;
+        tolerate_disconnected(self.stream.set_read_timeout(Some(io_budget(self.read)?)))?;
         self.stream.read(buf).map_err(normalize_socket_timeout)
     }
 }
 
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream
-            .set_write_timeout(Some(io_budget(self.write)?))?;
+        tolerate_disconnected(self.stream.set_write_timeout(Some(io_budget(self.write)?)))?;
         self.stream.write(buf).map_err(normalize_socket_timeout)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
+    }
+}
+
+/// Some kernels (Darwin) refuse `SO_RCVTIMEO`/`SO_SNDTIMEO` with `EINVAL` once
+/// both directions of a socket are shut down, e.g. a reader that already
+/// half-closed its write side after the peer sent FIN. Such a socket can no
+/// longer block, so the following read returns buffered bytes or EOF (and a
+/// write fails) at once; skipping the timeout cannot create an untimed wait.
+/// `io_budget` never passes a zero duration, so `InvalidInput` here can only
+/// mean the disconnected-socket case.
+fn tolerate_disconnected(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        other => other,
     }
 }
 

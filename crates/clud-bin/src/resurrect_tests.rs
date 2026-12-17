@@ -144,6 +144,12 @@ fn issue_3286_multi_restart_idempotency_preserves_token_and_conversation() {
     assert_eq!(final_row.created_unix, 2_000);
 }
 
+/// The storm serializes 72 lock-held redb opens behind one advisory lock. It
+/// proves exclusion (no `DatabaseAlreadyOpen`), not latency, so it uses a
+/// budget well past `DIRECT_LOCK_TIMEOUT`: slow Windows runners took longer
+/// than 15 s to drain the queue and the last waiters timed out.
+const STORM_LOCK_BUDGET: Duration = Duration::from_secs(120);
+
 #[test]
 fn issue_3286_twenty_way_concurrent_restore_storm_against_redb() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -162,9 +168,11 @@ fn issue_3286_twenty_way_concurrent_restore_storm_against_redb() {
                 let conv = format!("conv-storm-{i:02}");
                 barrier.wait();
                 let b = sample_binding(&token, "antigravity", &cwd, None, 3_000 + i as i64);
-                with_locked_registry(Some(db.as_path()), |reg| reg.upsert_terminal_session(&b))
-                    .expect("concurrent upsert must succeed without DatabaseAlreadyOpen");
-                with_locked_registry(Some(db.as_path()), |reg| {
+                with_locked_registry_timeout(Some(db.as_path()), STORM_LOCK_BUDGET, |reg| {
+                    reg.upsert_terminal_session(&b)
+                })
+                .expect("concurrent upsert must succeed without DatabaseAlreadyOpen");
+                with_locked_registry_timeout(Some(db.as_path()), STORM_LOCK_BUDGET, |reg| {
                     reg.update_terminal_session_conversation(
                         &token,
                         &conv,
@@ -175,11 +183,12 @@ fn issue_3286_twenty_way_concurrent_restore_storm_against_redb() {
                     )
                 })
                 .expect("concurrent conversation update must succeed");
-                let got = with_locked_registry(Some(db.as_path()), |reg| {
-                    reg.get_terminal_session(&token)
-                })
-                .expect("concurrent read must succeed")
-                .expect("inserted token must exist");
+                let got =
+                    with_locked_registry_timeout(Some(db.as_path()), STORM_LOCK_BUDGET, |reg| {
+                        reg.get_terminal_session(&token)
+                    })
+                    .expect("concurrent read must succeed")
+                    .expect("inserted token must exist");
                 assert_eq!(got.conversation_id.as_deref(), Some(conv.as_str()));
             })
         })

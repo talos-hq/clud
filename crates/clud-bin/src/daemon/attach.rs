@@ -323,10 +323,14 @@ pub(super) fn attach_to_session(
             return 1;
         }
     };
-    let deadline = Deadline::after(WORKER_HANDSHAKE_BUDGET);
+    // The retry window decides whether another attempt may start; each attempt
+    // gets its own I/O budget, so the final attempt after a rejected retry
+    // still reaches the worker and reports its real answer (#3213 follow-up).
+    let retry_window = Deadline::after(WORKER_HANDSHAKE_BUDGET);
     let address = SocketAddr::from(([127, 0, 0, 1], session.worker_port));
     let (writer, mut reader) = loop {
-        let stream = match DeadlineTcpStream::connect(&address, deadline) {
+        let attempt = Deadline::after(WORKER_HANDSHAKE_BUDGET);
+        let stream = match DeadlineTcpStream::connect(&address, attempt) {
             Ok(stream) => stream,
             Err(err) => {
                 if !identity_is_alive(&session.worker_identity()) {
@@ -358,9 +362,9 @@ pub(super) fn attach_to_session(
             rows: Some(rows),
             cols: Some(cols),
         };
-        if let Err(err) = writer.send_with_deadline(&message, format, deadline) {
-            if is_transient_attach_error(&err) && !deadline.remaining().is_zero() {
-                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
+        if let Err(err) = writer.send_with_deadline(&message, format, attempt) {
+            if is_transient_attach_error(&err) && !retry_window.remaining().is_zero() {
+                thread::sleep(Duration::from_millis(100).min(retry_window.remaining()));
                 continue;
             }
             eprintln!("[clud] failed to attach to session {}: {err}", session.id);
@@ -380,8 +384,8 @@ pub(super) fn attach_to_session(
                 // Within the retry window, give the worker another shot: the
                 // second attempt usually slots in cleanly. Outside the window,
                 // surface the EOF as a real failure.
-                if !deadline.remaining().is_zero() {
-                    thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
+                if !retry_window.remaining().is_zero() {
+                    thread::sleep(Duration::from_millis(100).min(retry_window.remaining()));
                     continue;
                 }
                 eprintln!(
@@ -396,8 +400,8 @@ pub(super) fn attach_to_session(
             // unread (a short-lived session, or the accept racing its own
             // shutdown), so the kernel answers with RST. Retry within the
             // window instead of failing the whole session.
-            Err(err) if is_transient_attach_error(&err) && !deadline.remaining().is_zero() => {
-                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
+            Err(err) if is_transient_attach_error(&err) && !retry_window.remaining().is_zero() => {
+                thread::sleep(Duration::from_millis(100).min(retry_window.remaining()));
                 continue;
             }
             Err(err) => {
@@ -420,9 +424,9 @@ pub(super) fn attach_to_session(
             WorkerServerMessage::Attached { .. } => break (writer, reader),
             WorkerServerMessage::Error { message }
                 if message == "session already has an attached client"
-                    && !deadline.remaining().is_zero() =>
+                    && !retry_window.remaining().is_zero() =>
             {
-                thread::sleep(Duration::from_millis(100).min(deadline.remaining()));
+                thread::sleep(Duration::from_millis(100).min(retry_window.remaining()));
                 continue;
             }
             WorkerServerMessage::Error { message } => {
