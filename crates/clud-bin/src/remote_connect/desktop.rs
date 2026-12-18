@@ -414,7 +414,17 @@ impl Worker {
                     return;
                 }
             };
-            while let Ok(job) = job_rx.recv() {
+            loop {
+                // Idle until the session sends a job; a bounded receive keeps
+                // the wait observable and ends when the session drops (#3213).
+                let job = match crate::sync::recv(
+                    &job_rx,
+                    crate::sync::Deadline::after(Duration::from_secs(2)),
+                ) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let result = caller(job.call.tool, &job.call.args);
                 let events = result_events(&job.action_id, job.call.snapshot, result);
                 if done_tx.send(Done::Answered(events)).is_err() {
