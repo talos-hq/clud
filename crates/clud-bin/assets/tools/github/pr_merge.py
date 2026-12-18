@@ -6,11 +6,14 @@
 # managed-by: clud
 """Submit an exact GitHub PR head for merge, including protected merge queues.
 
-Arguments: PR --repo OWNER/REPO --match-head-commit SHA
+Arguments: PR --repo OWNER/REPO --match-head-commit SHA [--ready]
 
 The repository and full head SHA are required. The base branch's merge queue
 selects GitHub's enqueuePullRequest mutation, or `gh pr merge
---squash` for an ordinary branch. The tool never uses admin bypass. A zero
+--squash` for an ordinary branch. A draft is refused unless `--ready` is
+given; then, once the open PR's head matches, it is marked ready first (a
+draft-opening `./push` leaves PRs as drafts, #3331). The tool never uses
+admin bypass. A zero
 exit reports submission or an existing queue entry, not a completed merge;
 follow it with the bundled github/pr_merge_watch.py tool.
 An API or timeout error can leave the mutation outcome unknown: check the PR
@@ -118,17 +121,30 @@ def _queue_entry(pr: dict) -> object:
     return entry
 
 
-def submit(repo: str, number: int, sha: str) -> str:
-    """Submit once; fail closed on a stale head or unreadable queue state."""
-    if (not _REPO.fullmatch(repo) or any(part in {".", ".."} for part in repo.split("/"))
-            or number <= 0 or not _SHA.fullmatch(sha)):
-        raise SubmitError("provide OWNER/REPO, a positive PR number, and a full 40-digit head SHA")
+def _open_pr_at_head(repo: str, number: int, sha: str, ready: bool) -> dict:
+    """The open PR at exactly `sha`; a draft is readied only when `ready` (#3331)."""
     pr = _pr(repo, number)
-    if pr.get("state") != "OPEN" or pr.get("isDraft") is not False:
+    draft = pr.get("isDraft")
+    if pr.get("state") != "OPEN" or draft not in (True, False):
         raise SubmitError("PR must be open and ready for review")
     head = pr.get("headRefOid")
     if not isinstance(head, str) or head.lower() != sha.lower():
         raise SubmitError("PR head changed; inspect it and use its full current SHA")
+    if draft:
+        if not ready:
+            raise SubmitError(
+                "PR is still a draft; pass --ready to mark it ready before submitting"
+            )
+        gh_command("pr", "ready", str(number), "--repo", f"github.com/{repo}")
+    return pr
+
+
+def submit(repo: str, number: int, sha: str, ready: bool = False) -> str:
+    """Submit once; fail closed on a stale head or unreadable queue state."""
+    if (not _REPO.fullmatch(repo) or any(part in {".", ".."} for part in repo.split("/"))
+            or number <= 0 or not _SHA.fullmatch(sha)):
+        raise SubmitError("provide OWNER/REPO, a positive PR number, and a full 40-digit head SHA")
+    pr = _open_pr_at_head(repo, number, sha, ready)
     entry = _queue_entry(pr)
     if entry is not None:
         return "already queued"
@@ -159,9 +175,12 @@ def main() -> int:
     parser.add_argument("pr", type=int)
     parser.add_argument("--repo", required=True, metavar="OWNER/REPO")
     parser.add_argument("--match-head-commit", required=True, metavar="SHA")
+    parser.add_argument(
+        "--ready", action="store_true", help="mark a draft PR ready before submitting it"
+    )
     args = parser.parse_args()
     try:
-        result = submit(args.repo, args.pr, args.match_head_commit)
+        result = submit(args.repo, args.pr, args.match_head_commit, ready=args.ready)
     except SubmitError as exc:
         print(f"pr_merge: {exc}", file=sys.stderr)
         return 1

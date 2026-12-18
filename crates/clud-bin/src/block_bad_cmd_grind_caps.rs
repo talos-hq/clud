@@ -653,13 +653,21 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
         (Some("run"), Some("rerun")) if words.iter().any(|w| w == "--failed") => None,
         (Some("pr"), Some("ready")) => {
             let target = single_pr_target(&words[3..]);
+            let undo = words[3..].iter().any(|w| w == "--undo");
             let allowed_target = target.as_deref().is_some_and(|t| {
-                run.stack_drafts.iter().any(|p| p == t) || run.stack_rollups.iter().any(|p| p == t)
+                run.stack_drafts.iter().any(|p| p == t)
+                    || run.stack_rollups.iter().any(|p| p == t)
+                    // #3331: in a feature stage the chaperone merges goal PRs
+                    // into the queue-less feature branch itself, so it readies
+                    // one a draft-opening `./push` left as a draft. The
+                    // feature PR stays the lander's.
+                    || run.feature_pr().is_some_and(|feature| feature != t)
             });
-            (!allowed_target).then(|| {
+            (undo || !allowed_target).then(|| {
                 format!(
                     "{CHAPERONE} may run `gh pr ready` only on a recorded stack draft or rollup \
-                     PR (#3163)"
+                     PR (#3163) or, in a feature stage, a goal PR (#3331); a goal PR into a \
+                     merge queue is readied by `github/pr_merge.py --ready`"
                 )
             })
         }
@@ -2552,6 +2560,40 @@ mod tests {
             "gh pr merge 5 --merge --delete-branch --repo o/r",
             "gh pr edit 5 --repo o/r --body x",
             "gh pr ready 77 --repo o/r",
+        ] {
+            assert!(!allowed(CHAPERONE, command, &facts), "{command}");
+        }
+    }
+
+    /// #3331: a draft-opening `./push` leaves goal PRs as drafts, and GitHub
+    /// refuses to merge a draft. In a feature stage the chaperone merges its
+    /// goal PR into the feature branch itself, so it readies it first; the
+    /// feature PR, an undo, and any PR outside a feature stage stay refused
+    /// (a queued goal PR is readied by `github/pr_merge.py --ready`).
+    #[test]
+    fn chaperone_readies_a_draft_goal_pr_in_a_feature_stage_only() {
+        let mut facts = run(false, false);
+        assert!(!allowed(CHAPERONE, "gh pr ready 5 --repo o/r", &facts));
+        assert!(allowed(
+            CHAPERONE,
+            "clud tool run github/pr_merge.py -- 5 --repo o/r --match-head-commit abc --ready",
+            &facts
+        ));
+        facts.feature = Some(FeatureFacts {
+            branch: "grind/meta-1-x".to_string(),
+            pr: Some("77".to_string()),
+            worktree: Some("/w".to_string()),
+        });
+        for command in [
+            "gh pr ready 5 --repo o/r",
+            "gh pr ready https://github.com/o/r/pull/5 --repo o/r",
+        ] {
+            assert!(allowed(CHAPERONE, command, &facts), "{command}");
+        }
+        for command in [
+            "gh pr ready 77 --repo o/r",
+            "gh pr ready 5 --undo --repo o/r",
+            "gh pr ready --repo o/r",
         ] {
             assert!(!allowed(CHAPERONE, command, &facts), "{command}");
         }

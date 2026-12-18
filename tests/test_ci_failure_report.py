@@ -138,8 +138,12 @@ def test_artifact_failure_is_not_silent(report, monkeypatch, tmp_path, capsys):
         lambda path: (b'error: failed\n' if path.endswith('/logs') else
                       b'{"run_id": 123, "status": "completed", "conclusion": "failure"}'),
     )
-    assert report.main(["--repo", "owner/repo", "--run", "123", "--job", "456"]) != 0
-    assert "artifact" in capsys.readouterr().err.lower()
+    # #3333: an unusable directory never leaves the caller without a report.
+    assert report.main(["--repo", "owner/repo", "--run", "123", "--job", "456"]) == 0
+    captured = capsys.readouterr()
+    assert "error: failed" in captured.out
+    assert "not saved" in captured.out
+    assert "artifact not saved" in captured.err.lower()
 
 
 @POSIX_ARTIFACTS
@@ -486,3 +490,74 @@ def test_macos_fails_closed_before_github_access(report, monkeypatch, tmp_path, 
     assert not calls
     assert "macOS" in capsys.readouterr().err
     assert not (tmp_path / "not-created").exists()
+
+
+FAILED_JOB = b'{"run_id": 123, "status": "completed", "conclusion": "failure"}'
+
+
+def _failing_job(report, monkeypatch, log: bytes) -> None:
+    def fetch(path):
+        return log if path.endswith("/logs") else FAILED_JOB
+
+    monkeypatch.setattr(report, "github_get", fetch)
+    mock_download(monkeypatch, report, fetch)
+
+
+@POSIX_ARTIFACTS
+def test_unsafe_session_tmp_falls_back_to_a_private_runtime_dir(
+    report, monkeypatch, tmp_path, capsys
+):
+    """#3333: a world-writable, non-sticky ~/.clud/tmp must not cost the report."""
+    home = tmp_path / "home"
+    shared = home / ".clud" / "tmp"
+    shared.mkdir(parents=True, mode=0o700)
+    shared.chmod(0o777)
+    runtime = tmp_path / "run"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.delenv("CLUD_TOOL_OUTPUT_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(report, "shared_tmp_roots", lambda: [])
+    _failing_job(report, monkeypatch, b"error[E0308]: mismatched types\n")
+    assert report.main(["--repo", "owner/repo", "--run", "123", "--job", "456"]) == 0
+    output = capsys.readouterr().out
+    assert "mismatched types" in output
+    private = runtime / "clud-tool-output" / "ci-failure-private"
+    saved = list(private.iterdir())
+    assert len(saved) == 1
+    assert private.stat().st_mode & 0o077 == 0
+    assert f"Full raw log: {saved[0]}" in output
+    # The continuation accepts an artifact in the fallback directory.
+    assert report.main(["--artifact", str(saved[0]), "--start-line", "1"]) == 0
+    assert "mismatched types" in capsys.readouterr().out
+
+
+@POSIX_ARTIFACTS
+def test_no_safe_directory_prints_the_report_on_stdout(report, monkeypatch, tmp_path, capsys):
+    """#3333: with no private directory usable, the report still reaches stdout."""
+    root = tmp_path / "shared"
+    root.mkdir(mode=0o700)
+    root.chmod(0o777)
+    monkeypatch.setenv("CLUD_TOOL_OUTPUT_DIR", str(root))
+    _failing_job(report, monkeypatch, b"error[E0308]: mismatched types\n --> src/lib.rs:9:5\n")
+    assert report.main(["--repo", "owner/repo", "--run", "123", "--job", "456"]) == 0
+    captured = capsys.readouterr()
+    assert "mismatched types" in captured.out
+    assert "src/lib.rs:9:5" in captured.out
+    assert "Full raw log: not saved" in captured.out
+    assert "writable non-sticky ancestor" in captured.out
+    assert "artifact not saved" in captured.err
+    assert not (root / "ci-failure-private").exists() or not any(
+        (root / "ci-failure-private").iterdir()
+    )
+
+
+@POSIX_ARTIFACTS
+def test_no_safe_directory_still_rejects_an_empty_log(report, monkeypatch, tmp_path, capsys):
+    root = tmp_path / "shared"
+    root.mkdir(mode=0o700)
+    root.chmod(0o777)
+    monkeypatch.setenv("CLUD_TOOL_OUTPUT_DIR", str(root))
+    _failing_job(report, monkeypatch, b"  \n")
+    assert report.main(["--repo", "owner/repo", "--run", "123", "--job", "456"]) == 1
+    assert "empty" in capsys.readouterr().err

@@ -86,6 +86,13 @@ if (!args.planOnly && args.mode !== 'parallel' && args.mode !== 'sequential') {
 // This is structural validation. A local checkout still requires a clean-tree
 // check, and worktree creation still requires the session's explicit consent.
 const nonempty = (s) => typeof s === 'string' && s.trim().length > 0
+// A full commit SHA (SHA-1 or SHA-256), lowercased, or null (#3334). A model
+// that retypes a short SHA as a full one invents a commit, so a SHA reaches a
+// prompt only from a structured result and only when it is a full one.
+const fullSha = (s) => {
+  const t = typeof s === 'string' ? s.trim().toLowerCase() : ''
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(t) ? t : null
+}
 // Errors name the fix, not only the fault (#2873): the router repairs the graph
 // from the message before asking for approval again.
 const HUMAN_GATE_HINT = 'mark a goal that waits on a person (a maintainer decision, hardware, a vote) with gate: "human" and a gate_reason instead; it is reported as waiting and never scheduled'
@@ -896,7 +903,7 @@ const stackBase = (g) => {
   const id = String(stack.parent.goal)
   const up = outcome[id]
   if (up && up.pushed && !up.merged && nonempty(up.branch)) {
-    return { stacked: { goal: id, edge: stack.parent.edge || 'file_overlap', pr: up.pr, branch: up.branch, head_sha: up.head_sha || null }, note: '' }
+    return { stacked: { goal: id, edge: stack.parent.edge || 'file_overlap', pr: up.pr, branch: up.branch, head_sha: fullSha(up.head_sha) }, note: '' }
   }
   const why = up && up.merged ? 'has already merged' : 'pushed no PR'
   return { stacked: null, note: `Its stack parent, goal ${id}, ${why}: branch from origin/${baseOf(g)} and say so in the PR body.\n` }
@@ -912,7 +919,7 @@ const workerBase = (g, stacked) => {
   if (!stacked) return `Base: origin/${base}. The PR targets ${base}.\n`
   return `Base: STACKED on goal ${stacked.goal}'s pushed PR ${stacked.pr}. Fetch origin ${stacked.branch} and branch from origin/${stacked.branch} (head ${stacked.head_sha || 'its current head'}), not origin/${base}; wherever the procedure says origin/<base>, use origin/${stacked.branch}. ` +
     `The PR still targets ${base} (gh pr create --repo ${GITHUB_REPO} --base ${base}); its body says "Stacked on ${stacked.pr}: merge after it." Until the parent merges this PR also shows the parent's commits; its chaperone rebases it with git rebase --onto origin/${base} <your base_sha> once the parent merges. ` +
-    `Return base_sha: the parent head you branched from.\n` +
+    `Return base_sha: the parent head you branched from, copied verbatim from the output of git rev-parse HEAD run right after you branch; never retype it or expand a short SHA.\n` +
     (stacked.edge === 'semantic' ? `This goal consumes the parent's change: read its diff first (gh pr diff ${stacked.pr} --repo ${GITHUB_REPO}).\n` : '')
 }
 const produce = (g, stacked, note) => producing(() => agent(
@@ -942,8 +949,21 @@ const produceAndHandOff = async (g, state) => {
   }
   const p = { checkout: r.checkout || REPO, branch: r.branch || '', depends_on: [], tasks: [],
     verify: nonempty(r.local_ci) ? `# the worker's local CI (rerun what the fix touches):\n${r.local_ci}` : "# the focused test the worker's handoff names" }
-  const stack = stacked ? { ...stacked, base_sha: r.base_sha || stacked.head_sha } : null
+  const stack = stacked ? { ...stacked, base_sha: stackCut(g, stacked, r.base_sha) } : null
   return handOff(p, g, { pr_url: r.pr_url, head_sha: r.head_sha, summary: r.summary, handoff: r.handoff, artifacts: r.artifacts }, null, stack)
+}
+// Where a stacked PR was cut from its parent (#3334): the parent's recorded
+// head, which the worker was told to branch from, else the worker's own full
+// base_sha. A worker's SHA that disagrees with the record or is not a full SHA
+// is journaled and ignored, never passed on; with neither, the fixer resolves
+// the parent's head itself.
+const stackCut = (g, stacked, reported) => {
+  const recorded = fullSha(stacked.head_sha)
+  const told = fullSha(reported)
+  if (nonempty(reported) && (!told || (recorded && told !== recorded))) {
+    log(`goal ${g.id}: worker base_sha ${String(reported).trim()} ignored; ${recorded ? `using the parent's recorded head ${recorded}` : 'not a full SHA'}`)
+  }
+  return recorded || told
 }
 
 // Parking (#1424): in sequential mode every goal shares one checkout, so a
@@ -1125,19 +1145,30 @@ const landSteps = (e) => {
       `1. Wait for the PR's required checks, once: ${watchChecks}\n` +
       `Return verdict green when they pass; map any other exit code as usual.`
   }
-  if (isFeatureGoal(e.g)) return `1. Wait for the PR's checks: ${watchChecks}\n2. The feature branch has no merge queue.${featureLandNote(e.g)}\nReturn merged only after you observe the merge.`
+  if (isFeatureGoal(e.g)) {
+    return `1. Wait for the PR's checks: ${watchChecks}\n2. The feature branch has no merge queue. ${readyDraft(e)}${featureLandNote(e.g)}\nReturn merged only after you observe the merge.`
+  }
   const follow = `clud tool run github/pr_merge_watch.py -- ${e.pr} --repo ${GITHUB_REPO} --until merged --timeout ${QUEUE_WATCH_S}`
   if (e.enqueued) return `The PR is already in the queue. Run once: ${follow}`
   return `1. Wait for the PR's required checks: ${watchChecks}\n` +
-    `2. Enqueue it pinned to the head: clud tool run github/pr_merge.py -- ${e.pr} --repo ${GITHUB_REPO} --match-head-commit <full-head-sha>\n` +
+    `2. Enqueue it pinned to the head: clud tool run github/pr_merge.py -- ${e.pr} --repo ${GITHUB_REPO} --match-head-commit <full-head-sha> --ready ` +
+    `(--ready marks a draft PR ready first: a draft-opening push leaves goal PRs as drafts, and a draft is never stuck)\n` +
     `3. Follow the queue, once: ${follow}`
 }
+// A goal PR the repository's push opened as a draft (#3331): GitHub refuses to
+// merge it ("Pull Request is still a draft"), so the chaperone readies it first.
+const readyDraft = (e) => `First, if gh pr view ${e.pr} --repo ${GITHUB_REPO} --json isDraft --jq .isDraft prints true, run gh pr ready ${e.pr} --repo ${GITHUB_REPO}: a draft is not stuck. `
+const DRAFT_ERROR = /still a draft|is a draft|isDraft/i
+const MAX_DRAFT_RETRIES = 2
 // The watcher only observes and does the mechanical enqueue; any problem goes
 // back to the chain, which hands it to a fixer (#2873).
 const WAITING_RULE = `If your waiter reaches its deadline with checks still pending or running, return waiting: never needs_fix for a check that has not failed. ` +
   `With needs_fix or needs_fixup, give head_sha and evidence_id (the failing run id, the queue ejection, or the review id). `
+const draftNote = (e) => e.draftRetry
+  ? `The last watch stopped because the PR is still a draft (${e.draftRetry}). That is not stuck: ${isFeatureGoal(e.g) ? readyDraft(e) : 'enqueue with --ready as below, which readies it first. '}\n`
+  : ''
 const watch = (e, tag) => agent(
-  `${e.handoff}\nFollow your WATCH procedure.\n${headLine(e)}${landSteps(e)}\n` +
+  `${e.handoff}\nFollow your WATCH procedure.\n${headLine(e)}${draftNote(e)}${landSteps(e)}\n` +
   (e.stack ? FOREGROUND_WAIT_STACKED : FOREGROUND_WAIT) + WAITING_RULE +
   `Fix rounds used: ${e.fixes} of ${MAX_FIX}. Queue fixups used: ${e.fixups} of ${MAX_QUEUE_FIXUPS}. Return your verdict by the exit codes.`,
   opts('watcher', `chaperone:${e.g.id}#${tag}`, 'Chaperone', CHAPERONE)).then(r => collect(r, 'chaperone', e.g.id))
@@ -1157,17 +1188,29 @@ const inSlot = (fn) => fixSlots(async () => {
 // Step 3 of a fixup, by event. A stacked PR rebases onto its parent's branch
 // until the parent merges; then the parent's commits are dropped with --onto.
 const fixStep = (e, kind, path, base) => {
-  const cut = e.stack ? e.stack.base_sha : null
+  const cut = e.stack ? fullSha(e.stack.base_sha) : null
   if (kind === 'PARENT MERGED') {
-    return `3. parent_merged_needs_rebase: the stack parent ${e.stack.pr} (goal ${e.stack.goal}) merged into ${base}. Drop its commits and keep only this PR's: git -C ${path} fetch origin ${base}, then git -C ${path} rebase --onto origin/${base} ${cut || '<the parent head this PR was cut from>'} (HEAD is this PR's head, detached). ` +
-      `If that commit is not an ancestor of HEAD, use the parent's final head (gh pr view ${e.stack.pr} --repo ${GITHUB_REPO} --json headRefOid) instead. Resolve conflicts by keeping both changes; never drop this PR's work.\n`
+    return `3. parent_merged_needs_rebase: the stack parent ${e.stack.pr} (goal ${e.stack.goal}) merged into ${base}. Drop its commits and keep only this PR's: git -C ${path} fetch origin ${base}, then ${cutCheck(e, path, cut)}git -C ${path} rebase --onto origin/${base} ${cut || '<the verified cut>'} (HEAD is this PR's head, detached). ` +
+      `Resolve conflicts by keeping both changes; never drop this PR's work.\n`
   }
   if (kind === 'PARENT FAILED') {
-    return `3. parent_failed: the stack parent ${e.stack.pr} (goal ${e.stack.goal}) will not merge. If this change stands alone, drop the parent's commits: git -C ${path} fetch origin ${base}, then git -C ${path} rebase --onto origin/${base} ${cut || '<the parent head this PR was cut from>'}. ` +
+    return `3. parent_failed: the stack parent ${e.stack.pr} (goal ${e.stack.goal}) will not merge. If this change stands alone, drop the parent's commits: git -C ${path} fetch origin ${base}, then ${cutCheck(e, path, cut)}git -C ${path} rebase --onto origin/${base} ${cut || '<the verified cut>'}. ` +
       `If it needs the parent's change, push nothing and return pushed=false with why.\n`
   }
   const onto = e.stack ? e.stack.branch : base
   return `3. Rebase onto origin/${onto} when the failure is a conflict or the queue dropped it. Fix what is reported, by name; never weaken a test or skip CI.\n`
+}
+// Fail closed on a cut that does not exist (#3334): every SHA is checked with
+// git before rebase --onto, and a replacement is copied from a command's
+// output, never retyped.
+const cutCheck = (e, path, cut) => {
+  const resolve = `gh pr view ${e.stack.pr} --repo ${GITHUB_REPO} --json headRefOid --jq .headRefOid`
+  const verify = (sha) => `git -C ${path} cat-file -e ${sha}^{commit} && git -C ${path} merge-base --is-ancestor ${sha} HEAD`
+  const fallback = `resolve the parent's final head with ${resolve} (or git -C ${path} rev-parse on a ref that names it), copy the SHA verbatim from that output (never retype or expand a short SHA), and verify it the same way`
+  const failClosed = `If no candidate passes, run no rebase, push nothing and return pushed=false with failure_log "stack cut <sha> does not exist or is not an ancestor of HEAD". `
+  return cut
+    ? `verify the cut exists and is an ancestor of HEAD: ${verify(cut)}. If that fails, ${fallback}. ${failClosed}Then `
+    : `no recorded cut is known: ${fallback} (${verify('<sha>')}). ${failClosed}Then `
 }
 const fixPrompt = (e, kind, n, slot) => {
   const path = slotPath(slot)
@@ -1193,7 +1236,7 @@ const fixInPool = async (e, kind) => {
     finish(e, 'stuck', false, `stuck: ${kind.toLowerCase()} ${n} not pushed: ${fixed ? fixed.failure_log || fixed.summary : 'chaperone died'}`)
     return false
   }
-  e.head = fixed.head_sha || null
+  e.head = fullSha(fixed.head_sha)
   e.result.head_sha = e.head
   e.enqueued = false
   log(`goal ${e.g.id}: fixer -> watcher: pushed ${e.head || 'a new head'}`)
@@ -1205,6 +1248,7 @@ const judge = (e, v) => {
   const verdict = (v && v.verdict) || 'stuck'
   const why = v ? v.failure_log || v.summary : 'chaperone died'
   e.why = why
+  e.draftRetry = ''
   if (v && v.artifacts) e.result.artifacts = { ...(e.result.artifacts || {}), ...v.artifacts }
   if (verdict === 'merged') { finish(e, 'merged', true, v.summary || 'merged'); return 'done' }
   if (verdict === 'base_red') {
@@ -1215,6 +1259,18 @@ const judge = (e, v) => {
   if (verdict === 'green') return e.stack ? 'green' : 'queued'
   if (verdict === 'queued') { e.enqueued = e.enqueued || v.enqueued === true; return 'queued' }
   if (verdict === 'waiting') return 'wait'
+  // A draft is fixable, not stuck (#3331): watch again with the ready step,
+  // bounded so a PR that never readies still ends.
+  if (!e.stack && DRAFT_ERROR.test(String(why || '')) && verdict !== 'needs_fix' && verdict !== 'needs_fixup') {
+    if (e.drafts < MAX_DRAFT_RETRIES) {
+      e.drafts++
+      e.draftRetry = String(why).trim().slice(0, 200)
+      log(`goal ${e.g.id}: ${e.pr} is still a draft; watching again to ready it (${e.drafts} of ${MAX_DRAFT_RETRIES})`)
+      return 'watch'
+    }
+    finish(e, 'stuck', false, `stuck: ${e.pr} is still a draft after ${MAX_DRAFT_RETRIES} attempts to ready it: ${why}`)
+    return 'done'
+  }
   // Dedupe escalations (talos-hq/clud#2878): the same problem on the same head
   // from the same run or review was already given to a fixer, so this is stale
   // state (a check or CHANGES_REQUESTED not yet refreshed); watch again.
@@ -1270,7 +1326,7 @@ const stackedPhase = async (e) => {
   const merged = await landed[parentId]
   const parent = CHAIN_OF[parentId]
   if (!merged && parent && parent.state === 'queued') {
-    finish(e, 'stacked', false, `stacked: parent ${e.stack.pr} is still in the merge queue; once it merges run git rebase --onto origin/${baseOf(e.g)} ${e.stack.base_sha || '<parent head>'} on ${e.p.branch}`)
+    finish(e, 'stacked', false, `stacked: parent ${e.stack.pr} is still in the merge queue; once it merges run git rebase --onto origin/${baseOf(e.g)} ${fullSha(e.stack.base_sha) || `<the parent head: ${e.stack.pr}'s headRefOid>`} on ${e.p.branch}`)
     return false
   }
   const event = merged ? 'parent_merged_needs_rebase' : 'parent_failed'
@@ -1313,8 +1369,8 @@ const handOff = (p, g, integ, rv, stack = null) => {
   const result = { merged: false, pushed: true, chaperoned: true, status: 'pushed', pr: integ.pr_url,
     branch: p.branch, head_sha: integ.head_sha || null,
     note: integ.summary, artifacts: { ...(integ.artifacts || {}) }, ...(stack ? { stacked_on: stack.goal } : {}) }
-  const e = { g, p, pr: integ.pr_url, head: integ.head_sha || null, handoff: handoffOf(p, g, integ, rv), result, stack,
-    enqueued: false, fixes: 0, fixups: 0, rebases: 0, agentErrors: 0, watches: 0, waits: 0, escalated: new Set(), why: '', state: 'watching', settled: false }
+  const e = { g, p, pr: integ.pr_url, head: fullSha(integ.head_sha), handoff: handoffOf(p, g, integ, rv), result, stack,
+    enqueued: false, fixes: 0, fixups: 0, rebases: 0, agentErrors: 0, watches: 0, waits: 0, drafts: 0, draftRetry: '', escalated: new Set(), why: '', state: 'watching', settled: false }
   CHAINS.push(e)
   CHAIN_OF[String(g.id)] = e
   startChain(e)
@@ -1716,17 +1772,38 @@ if (!FEATURE) {
 }
 
 // Feature landing (#1410): once every feature-stage goal has settled.
+// Under auto the feature PR is readied and enqueued only when every non-gated
+// feature goal landed on the feature branch and at least one did (#3332): a
+// feature PR queued early holds an empty branch, and GitHub then refuses every
+// goal-PR merge into it ("protected head branch of a queued pull request").
+const featureLanding = () => {
+  const ids = new Set(args.goals.filter(isFeatureGoal).map(g => idKey(g.id)))
+  const settled = new Set(['covered', 'no_change'])
+  const goals = summary.filter(s => ids.has(idKey(s.goal)) && !s.gate && s.status !== 'deferred')
+  return {
+    landed: goals.filter(s => s.merged).map(s => String(s.goal)),
+    open: goals.filter(s => !s.merged && !settled.has(s.status)).map(s => String(s.goal)),
+  }
+}
 const feature = { branch: FEATURE.branch, pr: FEATURE.pr || null, policy: FEATURE_MERGE, merged: false, note: '' }
+const landing = featureLanding()
 if (resume) {
   feature.note = 'waiting for deferred publication goals; feature PR stays draft'
 } else if (!FEATURE.pr) {
   feature.note = 'no feature PR'
+} else if (FEATURE_MERGE === 'auto' && landing.open.length) {
+  feature.note = `feature PR stays draft: goal(s) ${landing.open.join(', ')} did not land on ${FEATURE.branch}, so it is never readied or enqueued`
+} else if (FEATURE_MERGE === 'auto' && !landing.landed.length) {
+  feature.note = `feature PR stays draft: no goal landed on ${FEATURE.branch}, and an empty feature PR is never enqueued`
 } else if (FEATURE_MERGE === 'auto') {
   phase('Land')
   const l = collect(await agent(
     `Follow your built-in /grind-land procedure for the FEATURE PR (the last step of a feature stage; goal PRs have chaperones).\n\n${REPO_HEADER}` +
     (PLAN_URL ? `\nPlan comment: ${PLAN_URL} (read it before you start; it is the recorded plan and never changes).` : '') +
     `\nFeature PR: ${FEATURE.pr}\nFeature branch: ${FEATURE.branch}\n\n` +
+    `Goals landed on the feature branch: ${landing.landed.join(', ')}.\n` +
+    `Before anything else, confirm the branch holds goal commits: gh pr diff ${featurePrNum() || FEATURE.pr} --repo ${GITHUB_REPO} --name-only. ` +
+    `If it prints no file, stop and return status 'gave_up' with summary 'feature branch has no goal commits': never ready or merge an empty feature PR.\n` +
     `1. gh pr ready ${FEATURE.pr} --repo ${GITHUB_REPO}\n2. Wait for CI with github/pr_merge_watch.\n` +
     `3. gh pr merge ${FEATURE.pr} --merge --repo ${GITHUB_REPO} (no --admin, no --squash, no --delete-branch).\n` +
     `If a review is required and missing, return status 'gave_up' with summary 'waiting for review'; do not retry.`,

@@ -177,3 +177,25 @@ def test_missing_or_invalid_queue_field_never_falls_through(submitter, monkeypat
     with pytest.raises(submitter.SubmitError, match="invalid branch queue state"):
         submitter.submit("talos-hq/clud", 2226, SHA)
     assert len(calls) == 1
+
+
+def test_draft_is_readied_before_submit_only_when_asked(submitter, monkeypatch):
+    """#3331: a draft-opening `./push` leaves goal PRs drafts; `--ready` readies one."""
+    calls = fake_gh(monkeypatch, submitter, draft=True)
+    with pytest.raises(submitter.SubmitError, match="--ready"):
+        submitter.submit("talos-hq/clud", 2226, SHA)
+    assert len(calls) == 1
+    calls = fake_gh(monkeypatch, submitter, draft=True)
+    assert submitter.submit("talos-hq/clud", 2226, SHA, ready=True) == "enqueued"
+    ready = ("pr", "ready", "2226", "--repo", "github.com/talos-hq/clud")
+    assert ready in calls
+    enqueue = next(i for i, a in enumerate(calls) if "enqueuePullRequest" in " ".join(a))
+    assert calls.index(ready) < enqueue
+
+
+@pytest.mark.parametrize("kwargs", [{"head": "2" * 40}, {"state": "CLOSED"}])
+def test_ready_never_touches_a_stale_or_closed_draft(submitter, monkeypatch, kwargs):
+    calls = fake_gh(monkeypatch, submitter, draft=True, **kwargs)
+    with pytest.raises(submitter.SubmitError):
+        submitter.submit("talos-hq/clud", 2226, SHA, ready=True)
+    assert len(calls) == 1
