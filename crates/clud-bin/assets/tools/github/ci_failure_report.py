@@ -10,7 +10,8 @@
   "$CLUD_EXE" tool run github/ci_failure_report.py -- --artifact PATH --start-line 1 --line-count 40
 
 Exit 0 means the job log was retrieved, not that the job succeeded. Exit 1
-means the observation is incomplete or the artifact could not be saved.
+means the observation is incomplete. When no private directory is usable the
+report is still printed on stdout, with the reason the raw log was not saved.
 """
 
 from __future__ import annotations
@@ -255,12 +256,47 @@ def check_ancestor(info) -> None:
         raise ValueError("artifact directory has a writable non-sticky ancestor")
 
 
-def artifact_root() -> Path:
+def platform_check() -> None:
     if sys.platform == "darwin":
         raise ValueError("macOS artifact ACL verification is not available yet")
     if os.name == "nt":
         raise ValueError("Windows artifact privacy verification is not available yet")
-    root = Path(os.environ.get("CLUD_TOOL_OUTPUT_DIR") or Path.home() / ".clud/tmp/tool-output")
+
+
+def shared_tmp_roots() -> list[Path]:
+    """Sticky shared temp directories, as a last on-disk resort (#3333)."""
+    if not hasattr(os, "getuid"):
+        return []
+    name = f"clud-tool-output-{os.getuid()}"
+    return [Path(tempfile.gettempdir()) / name, Path("/tmp") / name]
+
+
+def candidate_roots() -> list[Path]:
+    """Where artifacts may go, in order of preference.
+
+    An explicit CLUD_TOOL_OUTPUT_DIR is the only candidate. Otherwise the
+    session tool-output directory comes first; when one of its ancestors is
+    unsafe (a world-writable, non-sticky ~/.clud/tmp, #3333), the per-user
+    runtime directory and then a private child of the sticky shared temp
+    directory are tried.
+    """
+    explicit = os.environ.get("CLUD_TOOL_OUTPUT_DIR")
+    if explicit:
+        return [Path(explicit)]
+    roots = [Path.home() / ".clud/tmp/tool-output"]
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isabs(runtime):
+        roots.append(Path(runtime) / "clud-tool-output")
+    roots.extend(shared_tmp_roots())
+    unique: list[Path] = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
+
+
+def private_root(root: Path) -> Path:
+    """The private 0700 `ci-failure-private` child of `root`, or raise why not."""
     safe_display_path(root)
     if len(os.fsencode(root)) > 200:
         raise ValueError("artifact directory path is too long")
@@ -280,6 +316,28 @@ def artifact_root() -> Path:
     return resolved
 
 
+def artifact_root() -> Path:
+    """The first candidate root that is private and safe; raise every reason if none is."""
+    platform_check()
+    reasons = []
+    for root in candidate_roots():
+        try:
+            return private_root(root)
+        except (ValueError, OSError) as exc:
+            reasons.append(f"{root}: {exc}")
+    raise ValueError("no safe artifact directory (" + "; ".join(reasons) + ")")
+
+
+def is_artifact_root(directory: Path) -> bool:
+    for root in candidate_roots():
+        try:
+            if private_root(root) == directory:
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def save_artifact(raw: bytes) -> Path:
     root = artifact_root()
     fd, name = tempfile.mkstemp(prefix="ci-failure-", suffix=".log", dir=root)
@@ -291,8 +349,8 @@ def save_artifact(raw: bytes) -> Path:
 def open_artifact(path: Path):
     """Open only an owned regular report inside the configured artifact root."""
     safe_display_path(path)
-    root = artifact_root()
-    if path.parent.resolve(strict=True) != root:
+    platform_check()
+    if not is_artifact_root(path.parent.resolve(strict=True)):
         raise ValueError("artifact is outside the tool output directory")
     if not re.fullmatch(r"ci-failure-[a-zA-Z0-9_-]{8}\.log", path.name):
         raise ValueError("artifact is not a CI failure report")
@@ -375,6 +433,23 @@ def nonempty_log(stream) -> bool:
 
 
 
+def print_unsaved(log_path: str, host: str | None, reason: str) -> int:
+    """No safe directory for the raw log: print the report on stdout (#3333).
+
+    A chaperone whose role caps refuse `gh api` has no other way to read a
+    failed job, so the bounded summary is printed without an artifact rather
+    than nothing at all.
+    """
+    raw = github_get(log_path, host) if host else github_get(log_path)
+    if not raw.strip():
+        raise ValueError("job log is empty or still uploading; retry later")
+    print(summarize_stream(io.BytesIO(raw)))
+    print(f"Full raw log: not saved ({reason}). The summary above is the whole report; "
+          "set CLUD_TOOL_OUTPUT_DIR to a private 0700 directory to save the raw log.")
+    print(f"ci_failure_report: artifact not saved: {reason}", file=sys.stderr)
+    return 0
+
+
 class BoundedParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise ValueError(clean(message)[:700])
@@ -402,8 +477,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not args.repo or args.run is None or args.job is None:
             raise ValueError("provide --repo, --run, and --job")
-        artifact_root()
+        platform_check()
+        try:
+            artifact_root()
+            unsaved = None
+        except (ValueError, OSError) as exc:
+            unsaved = clean(str(exc))[:500]
         log_path, host = read_job(args.repo, args.run, args.job)
+        if unsaved is not None:
+            return print_unsaved(log_path, host, unsaved)
         try:
             artifact = save_artifact(b"")
             github_download(log_path, artifact, host)

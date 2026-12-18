@@ -603,7 +603,13 @@ feature-stage children of a meta issue; issue safety is in
 - **Merge policy** (`feature_merge`, asked up front):
   - `auto`: once CI is green the lander marks the PR ready and runs
     `gh pr merge --merge`, never `--admin`, so branch protection and required
-    reviews still apply.
+    reviews still apply. The workflow starts the lander only when every
+    non-gated feature goal landed on the feature branch and at least one did
+    (#3332); the lander also confirms `gh pr diff <fpr> --name-only` is not
+    empty first. Otherwise the PR stays a draft and the note names the goals
+    that did not land: a feature PR queued early holds an empty branch, and
+    GitHub then refuses every goal-PR merge into it ("protected head branch
+    of a queued pull request").
   - `later`: at Finish, when every feature goal landed, the router marks
     the PR ready (`gh pr ready`) and leaves it open for the user; if a goal
     did not land it stays a draft. Nobody merges it: the hook refuses the
@@ -935,7 +941,8 @@ producer (critical-path order, one worker building at a time; `workers` in paral
   `merge` waits on `landed`, as before. Publication conditions (`released`,
   `tag`, `published`) are unchanged. The staged pipeline keeps the merge wait.
 - **Stacking.** A stacked worker branches from the parent's pushed branch,
-  records the parent head it was cut from as `base_sha`, and opens its PR
+  records the parent head it was cut from as `base_sha` (verbatim from
+  `git rev-parse HEAD`), and opens its PR
   against `<base>` saying "Stacked on #P: merge after it". A `semantic`
   dependent also reads the parent's diff. A goal stacks on one parent: a
   blocker already inside another blocker's branch is dropped (transitive
@@ -953,6 +960,22 @@ producer (critical-path order, one worker building at a time; `workers` in paral
   `parent_failed`: the fixer drops the parent's commits only when the change
   stands alone, else the goal is `stuck`. A parent still queued at Finish
   leaves the child `stacked`, with the exact rebase command in its note.
+- **SHAs come from structured results, verbatim (#3334).** A model that
+  retypes a short SHA as a full one invents a commit. The cut passed to the
+  fixer is the parent's recorded `head_sha` (a full SHA), else the worker's
+  own full `base_sha`; a worker SHA that disagrees with the record or is not
+  a full SHA is journaled and ignored. The fixer verifies the cut with
+  `git cat-file -e <sha>^{commit}` and `git merge-base --is-ancestor <sha>
+  HEAD` before `rebase --onto`, copies any replacement from `gh pr view
+  --json headRefOid` output, and fails closed (`pushed=false`) when nothing
+  verifies.
+- **A draft goal PR is not stuck (#3331).** A repository whose `./push` opens
+  drafts leaves goal PRs as drafts, and GitHub refuses to merge one. The
+  WATCH enqueues with `github/pr_merge.py --ready`, which readies the open
+  PR at the pinned head first; in a feature stage it runs `gh pr ready` on
+  its goal PR before `gh pr merge`. A watch that still stops on "still a
+  draft" is watched again with the ready step (at most twice) instead of
+  ending `stuck`, so stacked dependents are not failed with it.
 - **Critical-path order.** The approved graph is scheduled in a topological
   order that, among ready goals, puts one waiting for a merge or publication
   last, then the head of the longest remaining chain, then the listed order.
@@ -1091,7 +1114,7 @@ plan (up to maxAgents) → editor (1) → review (up to maxAgents) → integrato
 | `grind-integrator` | Read, Edit, Write, Grep, Glob, Bash, WebSearch, WebFetch, Skill | anything except non-`ci` bosn verbs, `bosn ci run` / `clud ci` when CI is off, `pkill`/`pgrep` on bosn, direct `act`/`docker`/`podman`, `git worktree add`, stash commands other than `git stash list`, and a shell loop around lint/test; `safe-rm` only inside its checkout |
 | `grind-lander` (final feature PR) | Read, Grep, Glob, Bash, Skill | `gh pr view\|checks\|diff\|list\|merge`, `gh pr ready` on the feature PR under `feature_merge: auto` only, `gh run view\|list\|rerun`, read-only git, plain `git push`, `pr_merge_watch`, `pr_merge.py` (enqueue) |
 | `grind-worker` | Read, Edit, Write, Grep, Glob, Bash, WebSearch, WebFetch, Skill | the integrator's shell, including its stash restriction, plus `git worktree add` in parallel mode only (its goal's worktree); `safe-rm` only inside its checkout |
-| `grind-chaperone` | Read, Edit, Write, Grep, Glob, Bash (opus; the workflow runs WATCH on haiku) | the integrator's build denylist (the stash restriction applies only to the integrator and worker), plus: `git worktree add --detach\|remove` only on `.clud/worktrees/<repo>-wt-grind-fixup-<n>`; no bare force push, branch delete, `reset --hard` or `clean -x`; `gh` limited to reads, `gh run rerun --failed`, `gh pr merge` pinned with `--match-head-commit` and no `--admin` (or a goal PR into a recorded feature branch) and that feature landing's records; `safe-rm` only inside its checkout. The hook cannot confirm cwd, so "build only in the slot" is prompt-enforced |
+| `grind-chaperone` | Read, Edit, Write, Grep, Glob, Bash (opus; the workflow runs WATCH on haiku) | the integrator's build denylist (the stash restriction applies only to the integrator and worker), plus: `git worktree add --detach\|remove` only on `.clud/worktrees/<repo>-wt-grind-fixup-<n>`; no bare force push, branch delete, `reset --hard` or `clean -x`; `gh` limited to reads, `gh run rerun --failed`, `gh pr merge` pinned with `--match-head-commit` and no `--admin` (or a goal PR into a recorded feature branch) and that feature landing's records; `gh pr ready` on a recorded stack draft or rollup, or in a feature stage on a goal PR (never the feature PR, never `--undo`, #3331); `safe-rm` only inside its checkout. The hook cannot confirm cwd, so "build only in the slot" is prompt-enforced |
 
 Claude Code enforces the tool lists. Shell commands are enforced by clud's
 native PreToolUse hook (`clud-block-bad-cmd`): the harness puts the calling

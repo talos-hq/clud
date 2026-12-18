@@ -164,7 +164,9 @@ fix what fails ([DD-205](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_
    when it merges into `<main>`, and clud's hook denies the command. The
    feature PR
    itself is merged only when the run's `feature_merge` is `auto`: once
-   every feature goal has landed and its checks are green, `gh pr ready --repo <github-repo>
+   every feature goal has landed and its checks are green, confirm
+   `gh pr diff --repo <github-repo> <feature-pr> --name-only` lists files (never ready or
+   enqueue an empty feature PR, #3332), then `gh pr ready --repo <github-repo>
    <feature-pr>` then `gh pr merge --repo <github-repo> <feature-pr> --merge`; never `--admin`,
    `--squash` or `--delete-branch` on it. If required review blocks the
    merge, stop and return "waiting for review". Under `later` or `comment`
