@@ -3420,8 +3420,18 @@ mod live_probe {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // Consume the whole request (headers and the `{}` body may
+            // arrive in separate segments). Closing with unread bytes makes
+            // macOS send RST, which discards the response the client has
+            // not read yet and fails the stream with "read failed".
+            let mut request = Vec::new();
             let mut buf = [0_u8; 1024];
-            let _ = stream.read(&mut buf);
+            while !request.ends_with(b"\r\n\r\n{}") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             );
