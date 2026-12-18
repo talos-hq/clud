@@ -27,12 +27,12 @@
 //! files. Existing per-session [`crate::daemon::types::CtrlCProfile`]
 //! handoff/kill telemetry is unchanged.
 
+use crate::sync::{Deadline, Mutex};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -377,6 +377,8 @@ pub struct HandoffOutcome {
 
 static HANDOFF_OUTCOME: Mutex<Option<HandoffOutcome>> = Mutex::new(None);
 static FORENSICS: Mutex<Option<CtrlCForensics>> = Mutex::new(None);
+const TELEMETRY_LOCK_BUDGET: Duration = Duration::from_millis(20);
+const TELEMETRY_HOLD_BUDGET: Duration = Duration::from_millis(50);
 
 /// Mark the process as having observed Ctrl+C. Safe to call from a signal
 /// handler — no allocations, no locks, just an atomic store.
@@ -534,10 +536,12 @@ fn env_var_is_truthy(raw: &str) -> bool {
 /// `runner::teardown_interrupted_child` / `session::interrupt_pty_process`
 /// right after they consult `try_handoff_kill_to_daemon`. The last
 /// outcome before exit wins, matching the observation-point semantics
-/// above. Best-effort: a poisoned mutex is silently ignored so this
-/// helper can never block exit.
+/// above. Best-effort: discard the update if the telemetry budget expires.
 pub fn record_handoff(handed_off: bool, reason: Option<&str>) {
-    if let Ok(mut guard) = HANDOFF_OUTCOME.lock() {
+    if let Ok(mut guard) = HANDOFF_OUTCOME.lock_for(
+        Deadline::after(TELEMETRY_LOCK_BUDGET),
+        TELEMETRY_HOLD_BUDGET,
+    ) {
         *guard = Some(HandoffOutcome {
             handed_off,
             reason: reason.map(|s| s.to_string()),
@@ -553,7 +557,10 @@ pub fn record_forensics(child_root_pid: Option<u32>) {
     let Some(snapshot) = platform_forensics(child_root_pid) else {
         return;
     };
-    if let Ok(mut guard) = FORENSICS.lock() {
+    if let Ok(mut guard) = FORENSICS.lock_for(
+        Deadline::after(TELEMETRY_LOCK_BUDGET),
+        TELEMETRY_HOLD_BUDGET,
+    ) {
         *guard = Some(snapshot);
     }
 }
@@ -578,14 +585,18 @@ fn build_event(kind: InvocationKind, exit_code: i32) -> Option<CtrlCEvent> {
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
+    let deadline = Deadline::after(TELEMETRY_LOCK_BUDGET);
     let (handed_off, handoff_reason) = HANDOFF_OUTCOME
-        .lock()
+        .lock_for(deadline, TELEMETRY_HOLD_BUDGET)
         .ok()
         .and_then(|g| g.clone())
         .map(|o| (Some(o.handed_off), o.reason))
         .unwrap_or((None, None));
     let ctrl_event_kind = observed_event_kind();
-    let forensics = FORENSICS.lock().ok().and_then(|g| g.clone());
+    let forensics = FORENSICS
+        .lock_for(deadline, TELEMETRY_HOLD_BUDGET)
+        .ok()
+        .and_then(|g| g.clone());
     let press_kind = observed_press_kind();
     let elapsed_since_prior_ms = observed_elapsed_since_prior_ms();
     Some(CtrlCEvent {
@@ -701,10 +712,16 @@ pub(crate) fn reset_for_test() {
     OBSERVED_SIGNAL_ORIGIN.store(ORIGIN_UNRECORDED, Ordering::SeqCst);
     OBSERVED_PRESS_KIND.store(PRESS_KIND_UNRECORDED, Ordering::SeqCst);
     OBSERVED_ELAPSED_SINCE_PRIOR_MS.store(0, Ordering::SeqCst);
-    if let Ok(mut g) = HANDOFF_OUTCOME.lock() {
+    if let Ok(mut g) = HANDOFF_OUTCOME.lock_for(
+        Deadline::after(TELEMETRY_LOCK_BUDGET),
+        TELEMETRY_HOLD_BUDGET,
+    ) {
         *g = None;
     }
-    if let Ok(mut g) = FORENSICS.lock() {
+    if let Ok(mut g) = FORENSICS.lock_for(
+        Deadline::after(TELEMETRY_LOCK_BUDGET),
+        TELEMETRY_HOLD_BUDGET,
+    ) {
         *g = None;
     }
 }

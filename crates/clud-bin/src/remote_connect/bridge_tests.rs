@@ -185,7 +185,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
         if !saw_frame && bridge.next_frame().is_some() {
             saw_frame = true;
         }
-        let registered = bridge.routes.lock().unwrap().len();
+        let registered = lock_routes(&bridge.routes).unwrap().len();
         if saw_frame && registered == clients.len() {
             break;
         }
@@ -193,7 +193,7 @@ fn reset_during_queued_upload_unblocks_with_502_and_emits_no_orphan_frames() {
     }
     assert!(saw_frame, "expected uploads to reach the bridge queue");
     assert_eq!(
-        bridge.routes.lock().unwrap().len(),
+        lock_routes(&bridge.routes).unwrap().len(),
         clients.len(),
         "expected all workers registered in epoch 0 before reset"
     );
@@ -333,4 +333,16 @@ fn chunked_edge_cases_reject_unsupported_duplicate_and_malformed_requests() {
     ));
     assert!(bad_crlf.starts_with("HTTP/1.1 400 "), "{bad_crlf:?}");
     assert_eq!(bridge.next_frame(), None);
+}
+
+#[test]
+fn reset_still_retires_in_flight_reply_when_routes_are_locked() {
+    let bridge = Bridge::start(TOKEN).unwrap();
+    let reply = call(&bridge, "/api/proxy/v1/messages", TOKEN, "{}");
+    let _ = upload(&bridge);
+    let routes = lock_routes(&bridge.routes).unwrap();
+    bridge.reset();
+    assert!(reply.join().unwrap().starts_with("HTTP/1.1 502"));
+    drop(routes);
+    assert!(bridge.next_frame().is_none());
 }

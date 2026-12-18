@@ -8343,7 +8343,7 @@ Connection: close
         );
         assert_eq!(status(&cleared), 204, "{cleared}");
         // `/clear` drops the previous conversation's totals at once (#2045).
-        assert_eq!(writer.usage_snapshot(), None);
+        assert_eq!(writer.usage_snapshot().unwrap(), None);
         let response = request(
             bridge.socket_addr(),
             &authorized_with_headers(

@@ -177,6 +177,16 @@ impl<T> RwLock<T> {
         Self(parking_lot::RwLock::new(value))
     }
 
+    /// Copy crash metadata when its lock is immediately available. A panic can
+    /// originate in the watchdog itself, so do not register another holder
+    /// from the panic hook.
+    pub(crate) fn try_snapshot_in_panic(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.0.try_read().map(|guard| guard.clone())
+    }
+
     #[track_caller]
     pub fn read_for(
         &self,
@@ -273,12 +283,15 @@ impl DeadlineTcpStream {
     }
 }
 
+/// Cap individual socket timeout syscalls well below BSD/macOS `tvtohz` limits.
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn io_budget(deadline: Deadline) -> io::Result<Duration> {
     let budget = deadline.remaining();
     if budget.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    Ok(budget)
+    Ok(budget.min(MAX_SOCKET_TIMEOUT))
 }
 
 impl Read for DeadlineTcpStream {

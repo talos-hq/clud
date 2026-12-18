@@ -27,10 +27,10 @@
 //! rather than carrying the library's message, because those messages embed
 //! the URL and would put the endpoint into logs.
 
+use crate::sync::{Deadline, Mutex, MutexGuard};
 use std::error::Error as _;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::codex_auth::{self, SubscriptionCredentials};
@@ -855,15 +855,21 @@ impl<C: CredentialSource> UpstreamClient<C> {
     }
 
     pub(crate) fn credential_target(&self) -> Result<UpstreamTarget, UpstreamError> {
-        if let Some(target) = self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
-        {
+        let target = self.lock_target()?.clone();
+        if let Some(target) = target {
             return Ok(target);
         }
         self.credentials.resolve()
+    }
+
+    #[track_caller]
+    fn lock_target(&self) -> Result<MutexGuard<'_, Option<UpstreamTarget>>, UpstreamError> {
+        self.last_target
+            .lock_for(
+                Deadline::after(Duration::from_millis(100)),
+                Duration::from_millis(250),
+            )
+            .map_err(|_| UpstreamError::Timeout)
     }
 
     pub fn with_retry_observer(
@@ -1056,10 +1062,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             if cancel.load(Ordering::Acquire) {
                 return Err(UpstreamError::Cancelled);
             }
-            *self
-                .last_target
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+            *self.lock_target()? = Some(target.clone());
             match self.attempt(&target, body, cancel, deadline, sink, delivered) {
                 Ok(bytes) => {
                     return Ok(StreamOutcome {
@@ -1235,10 +1238,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.lock_target()? = Some(target.clone());
         let request = self
             .identity_request(&target, &target.images_url(), "application/json")
             .timeout(self.config.overall_timeout);
@@ -1305,10 +1305,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.lock_target()? = Some(target.clone());
         let request = self
             .identity_request(&target, &target.compact_url(), "application/json")
             .timeout(self.config.overall_timeout);
@@ -1369,10 +1366,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.lock_target()? = Some(target.clone());
         let request = self
             .identity_request(&target, &target.alpha_search_url(), "application/json")
             .timeout(self.config.overall_timeout);
@@ -1441,10 +1435,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             return Err(UpstreamError::Cancelled);
         }
         let target = self.credentials.resolve()?;
-        *self
-            .last_target
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(target.clone());
+        *self.lock_target()? = Some(target.clone());
         let request = self
             .identity_request(&target, &target.images_url(), "text/event-stream")
             .timeout(self.config.overall_timeout);
@@ -3429,8 +3420,18 @@ mod live_probe {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // Consume the whole request (headers and the `{}` body may
+            // arrive in separate segments). Closing with unread bytes makes
+            // macOS send RST, which discards the response the client has
+            // not read yet and fails the stream with "read failed".
+            let mut request = Vec::new();
             let mut buf = [0_u8; 1024];
-            let _ = stream.read(&mut buf);
+            while !request.ends_with(b"\r\n\r\n{}") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             );

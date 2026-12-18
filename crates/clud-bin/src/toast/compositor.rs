@@ -18,7 +18,9 @@
 //! Tier behaviour is documented in [`super::tier`]; the design and its limits
 //! are in `docs/architecture/toasts.md`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
@@ -29,7 +31,7 @@ use super::statusline::{usage_title, StatusStateWriter, StatusUsage};
 use super::text_tier::{self, CellRect};
 use super::tier::ToastTier;
 use super::tracker::EscapeTracker;
-use super::{Toast, ToastEvent, ToastHub};
+use super::{lock_pty, Toast, ToastEvent, ToastHub};
 use crate::cpu_banner::CPU_TOAST_KEY;
 
 /// How long a synchronized-update block may hold a toast back before it is
@@ -104,44 +106,49 @@ struct InputState {
 
 impl ToastInput {
     pub fn gear_rect(&self) -> Option<CellRect> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).gear
+        lock_pty(&self.state).ok().and_then(|state| state.gear)
     }
 
     fn set_gear(&self, rect: Option<CellRect>) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).gear = rect;
+        if let Ok(mut state) = lock_pty(&self.state) {
+            state.gear = rect;
+        }
     }
 
     pub fn close_rect(&self) -> Option<CellRect> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).close
+        lock_pty(&self.state).ok().and_then(|state| state.close)
     }
 
     fn set(&self, rect: Option<CellRect>) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).close = rect;
+        if let Ok(mut state) = lock_pty(&self.state) {
+            state.close = rect;
+        }
     }
 
     pub fn cpu_rect(&self) -> Option<CellRect> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).cpu
+        lock_pty(&self.state).ok().and_then(|state| state.cpu)
     }
 
     pub fn cpu_hover_armed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .hover_armed
+        lock_pty(&self.state).is_ok_and(|state| state.hover_armed)
     }
 
     pub fn set_cpu_hover(&self, hovering: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = lock_pty(&self.state) else {
+            return;
+        };
         state.hovering_cpu = state.cpu.is_some() && state.hover_armed && hovering;
     }
 
     fn cpu_hovered(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.hovering_cpu && state.hover_armed && state.cpu.is_some()
+        lock_pty(&self.state)
+            .is_ok_and(|state| state.hovering_cpu && state.hover_armed && state.cpu.is_some())
     }
 
     fn set_cpu(&self, rect: Option<CellRect>, hover_armed: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = lock_pty(&self.state) else {
+            return;
+        };
         if state.cpu != rect {
             state.hovering_cpu = false;
         }
@@ -348,7 +355,9 @@ impl Compositor {
     }
 
     fn sync_hub(&mut self, now: Instant) {
-        let snapshot = self.hub.snapshot_with_key(now, CPU_TOAST_KEY);
+        let Ok(snapshot) = self.hub.snapshot_with_key(now, CPU_TOAST_KEY) else {
+            return;
+        };
         // With Claude's status line injected the CPU reading lives there: no
         // grid overlay, so nothing covers the header and nothing needs a
         // dismiss control (#2367).
@@ -405,10 +414,13 @@ impl Compositor {
     }
 
     fn sync_usage(&mut self) {
-        let usage = self
-            .usage_writer
-            .as_ref()
-            .and_then(|writer| writer.effective_usage_snapshot());
+        let usage = match &self.usage_writer {
+            Some(writer) => match writer.effective_usage_snapshot() {
+                Ok(usage) => usage,
+                Err(_) => return,
+            },
+            None => None,
+        };
         if usage != self.usage {
             self.usage = usage;
             self.pending = true;

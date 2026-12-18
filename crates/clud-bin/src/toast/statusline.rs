@@ -13,9 +13,9 @@
 //! Expiry is data, not a timer: the file carries `expires_ms`, and a toast
 //! whose writer died is ignored once `updated_ms` goes stale.
 
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -25,7 +25,7 @@ use running_process::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Severity, Toast, ToastBoard, ToastEvent};
+use super::{Severity, ToastBoard, ToastEvent};
 
 pub const SUBCOMMAND: &str = "statusline";
 
@@ -127,24 +127,35 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Keeps a session's state file in step with its toasts. Removes the file on
-/// drop so a finished session never leaves a toast behind.
 #[derive(Debug, Default)]
 struct UsageSlot {
     generation: u64,
     usage: Option<StatusUsage>,
 }
 
+/// See [`StatusStateWriter::lock_state`].
+const STATE_LOCK_BUDGET: Duration = Duration::from_secs(2);
+/// See [`StatusStateWriter::write`].
+const FILE_WRITE_BUDGET: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct StatusWriterState {
+    board: ToastBoard,
+    usage: UsageSlot,
+    redaction: Option<crate::secret_redaction::reversible::Counts>,
+    efforts: Vec<EffortEvent>,
+}
+
+/// Keeps a session's state file in step with its toasts. Removes the file on
+/// drop so a finished session never leaves a toast behind.
 #[derive(Debug)]
 pub struct StatusStateWriter {
     path: PathBuf,
     owner_identity: Option<crate::process_identity::ProcessIdentity>,
     launch_nonce: String,
     provider_label: String,
-    board: Mutex<ToastBoard>,
-    usage: Mutex<UsageSlot>,
-    redaction: Mutex<Option<crate::secret_redaction::reversible::Counts>>,
-    efforts: Mutex<Vec<EffortEvent>>,
+    state: Mutex<StatusWriterState>,
+    file_write: Mutex<()>,
 }
 
 impl StatusStateWriter {
@@ -171,12 +182,10 @@ impl StatusStateWriter {
             owner_identity: crate::process_identity::ProcessIdentity::observe(std::process::id()),
             launch_nonce: nonce,
             provider_label: provider.to_string(),
-            board: Mutex::new(ToastBoard::default()),
-            usage: Mutex::new(UsageSlot::default()),
-            redaction: Mutex::new(None),
-            efforts: Mutex::new(Vec::new()),
+            state: Mutex::new(StatusWriterState::default()),
+            file_write: Mutex::new(()),
         };
-        let _ = writer.write(None, Instant::now());
+        let _ = writer.write();
         writer
     }
 
@@ -187,30 +196,25 @@ impl StatusStateWriter {
     /// Return the newest bridge-owned snapshot without touching disk. The
     /// PTY compositor reads this shared value directly; only the Claude
     /// status-line callback needs the serialized state file.
-    pub fn usage_snapshot(&self) -> Option<StatusUsage> {
-        self.usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .usage
-            .clone()
+    pub fn usage_snapshot(&self) -> Result<Option<StatusUsage>, WaitError> {
+        Ok(self.lock_state()?.usage.usage.clone())
     }
 
-    pub fn effective_usage_snapshot(&self) -> Option<StatusUsage> {
-        self.usage_snapshot()
-            .or_else(|| read_live_usage(&self.path, now_ms()))
+    pub fn effective_usage_snapshot(&self) -> Result<Option<StatusUsage>, WaitError> {
+        Ok(self
+            .usage_snapshot()?
+            .or_else(|| read_live_usage(&self.path, now_ms())))
     }
 
     /// Apply `event` and rewrite the file. Every publish refreshes
     /// `updated_ms`, which is the heartbeat that keeps a live toast fresh.
     pub fn publish(&self, event: ToastEvent) {
-        let now = Instant::now();
-        let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
-            board.apply(event);
-            board.expire(now);
-            board.visible(now).cloned()
+        let Ok(mut state) = self.lock_state() else {
+            return;
         };
-        let _ = self.write(visible.as_ref(), now);
+        state.board.apply(event);
+        drop(state);
+        let _ = self.write();
     }
 
     /// Replace the bridge-owned token snapshot and atomically refresh the
@@ -218,7 +222,10 @@ impl StatusStateWriter {
     /// model/provider labels, never transcript, identity, or credential data.
     pub fn publish_usage(&self, usage: StatusUsage) {
         {
-            let mut slot = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut state) = self.lock_state() else {
+                return;
+            };
+            let slot = &mut state.usage;
             // Bridge completion workers can finish out of order. Within one
             // generation the ledger assigns a strictly increasing request
             // count, so never let a delayed snapshot make the visible totals
@@ -234,7 +241,7 @@ impl StatusStateWriter {
             slot.generation = usage.generation;
             slot.usage = Some(usage);
         }
-        self.rewrite();
+        let _ = self.write();
     }
 
     /// Drop the bridge-owned snapshot when `/clear` starts a new
@@ -242,7 +249,10 @@ impl StatusStateWriter {
     /// afterwards.
     pub fn reset_usage(&self, generation: u64) {
         {
-            let mut slot = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut state) = self.lock_state() else {
+                return;
+            };
+            let slot = &mut state.usage;
             if generation <= slot.generation {
                 return;
             }
@@ -251,37 +261,23 @@ impl StatusStateWriter {
                 usage: None,
             };
         }
-        self.rewrite();
-    }
-
-    fn rewrite(&self) {
-        let now = Instant::now();
-        let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
-            board.expire(now);
-            board.visible(now).cloned()
-        };
-        let _ = self.write(visible.as_ref(), now);
+        let _ = self.write();
     }
 
     /// Publish only monotonic session counters, including unknown placeholders.
     pub fn publish_redaction(&self, counts: crate::secret_redaction::reversible::Counts) {
         {
-            let mut current = self.redaction.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = current.get_or_insert_with(Default::default);
+            let Ok(mut state) = self.lock_state() else {
+                return;
+            };
+            let previous = state.redaction.get_or_insert_with(Default::default);
             for (kind, count) in counts.kinds {
                 let recorded = previous.kinds.entry(kind).or_default();
                 *recorded = (*recorded).max(count);
             }
             previous.unknown_tokens = previous.unknown_tokens.max(counts.unknown_tokens);
         }
-        let now = Instant::now();
-        let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
-            board.expire(now);
-            board.visible(now).cloned()
-        };
-        let _ = self.write(visible.as_ref(), now);
+        let _ = self.write();
     }
 
     /// Record one gateway request's effort (#1464) and refresh the file.
@@ -292,25 +288,48 @@ impl StatusStateWriter {
         }
         let wall = now_ms();
         {
-            let mut efforts = self.efforts.lock().unwrap_or_else(|e| e.into_inner());
-            efforts.push(EffortEvent {
+            let Ok(mut state) = self.lock_state() else {
+                return;
+            };
+            state.efforts.push(EffortEvent {
                 ms: wall,
                 level,
                 agent,
             });
-            prune_efforts(&mut efforts, wall);
+            prune_efforts(&mut state.efforts, wall);
         }
-        let now = Instant::now();
-        let visible = {
-            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
-            board.expire(now);
-            board.visible(now).cloned()
-        };
-        let _ = self.write(visible.as_ref(), now);
+        let _ = self.write();
     }
 
-    fn write(&self, visible: Option<&Toast>, now: Instant) -> io::Result<()> {
+    /// The state lock guards only in-memory bookkeeping (no I/O), so a
+    /// waiter is behind at most a few short critical sections. The budget
+    /// stays far above that: a timeout silently drops the update, and a
+    /// dropped usage snapshot undercounts the statusline (#3329).
+    #[track_caller]
+    fn lock_state(&self) -> Result<MutexGuard<'_, StatusWriterState>, WaitError> {
+        self.state.lock_for(
+            Deadline::after(STATE_LOCK_BUDGET),
+            Duration::from_millis(100),
+        )
+    }
+
+    fn write(&self) -> io::Result<()> {
+        let timeout = |error| io::Error::new(io::ErrorKind::TimedOut, error);
+        // Serialize the snapshot and rename together so an older publication
+        // cannot overwrite a newer one or race on the shared temporary file.
+        // The holder does filesystem I/O, which a loaded host can stall for
+        // well over 100 ms. Losing this lock would leave the newest snapshot
+        // unwritten, so the budget covers slow disks, not just contention.
+        let _write = self
+            .file_write
+            .lock_for(Deadline::after(FILE_WRITE_BUDGET), Duration::from_secs(1))
+            .map_err(timeout)?;
+        let mut current = self.lock_state().map_err(timeout)?;
+        let now = Instant::now();
         let wall = now_ms();
+        current.board.expire(now);
+        prune_efforts(&mut current.efforts, wall);
+        let visible = current.board.visible(now);
         let state = StatusState {
             updated_ms: wall,
             owner_identity: self.owner_identity,
@@ -326,23 +345,11 @@ impl StatusStateWriter {
                     )
                 }),
             }),
-            usage: self
-                .usage
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .usage
-                .clone(),
-            redaction: self
-                .redaction
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            efforts: {
-                let mut efforts = self.efforts.lock().unwrap_or_else(|e| e.into_inner());
-                prune_efforts(&mut efforts, wall);
-                efforts.clone()
-            },
+            usage: current.usage.usage.clone(),
+            redaction: current.redaction.clone(),
+            efforts: current.efforts.clone(),
         };
+        drop(current);
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }

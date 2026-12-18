@@ -66,7 +66,7 @@ pub(super) fn dry_run_purge_entries(
 /// to redb asynchronously. Bias: delete first, update index after —
 /// the redb writer never blocks on filesystem work.
 pub(super) fn dispatch_purge_entries(
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     candidates: Vec<TrackedEntry>,
     live_cwds: Vec<PathBuf>,

@@ -289,7 +289,7 @@ fn fixture_transcript_dedupes_main_and_subagents_into_one_cumulative_line() {
     );
     assert!(!text.contains("last call"), "{text}");
     assert!(!text.contains("cache "), "{text}");
-    let usage = writer.effective_usage_snapshot().unwrap();
+    let usage = writer.effective_usage_snapshot().unwrap().unwrap();
     assert_eq!(usage.request_count, 4);
     assert_eq!(usage.cached_input_tokens, 800);
     assert_eq!(usage.provider, "openrouter");
@@ -323,7 +323,14 @@ fn fixture_without_subagent_directory_and_repeated_callbacks_stays_exact() {
             .unwrap()
             .contains("read 700 cached / 60 uncached - write 15"));
     }
-    assert_eq!(writer.effective_usage_snapshot().unwrap().request_count, 3);
+    assert_eq!(
+        writer
+            .effective_usage_snapshot()
+            .unwrap()
+            .unwrap()
+            .request_count,
+        3
+    );
 }
 
 #[test]
@@ -343,7 +350,7 @@ fn malformed_transcript_suppresses_an_unprovable_total() {
     out.clear();
     render_into(&mut out, &args, &stdin, now_ms());
     assert!(!String::from_utf8(out).unwrap().contains("read "));
-    assert!(writer.effective_usage_snapshot().is_none());
+    assert!(writer.effective_usage_snapshot().unwrap().is_none());
 }
 
 #[test]
@@ -385,7 +392,14 @@ fn replacement_transcript_adds_only_new_message_ids() {
     out.clear();
     render_into(&mut out, &args, &stdin, now_ms());
     assert!(String::from_utf8_lossy(&out).contains("read 704 cached / 65 uncached - write 20"));
-    assert_eq!(writer.effective_usage_snapshot().unwrap().request_count, 4);
+    assert_eq!(
+        writer
+            .effective_usage_snapshot()
+            .unwrap()
+            .unwrap()
+            .request_count,
+        4
+    );
 }
 
 #[test]
@@ -409,7 +423,7 @@ fn clear_starts_a_fresh_direct_ledger_for_the_new_transcript() {
     let text = String::from_utf8(out.clone()).unwrap();
     assert!(!text.contains("read "), "{text}");
     assert!(text.contains("deepseek-flash-latest"), "{text}");
-    assert_eq!(writer.effective_usage_snapshot(), None);
+    assert_eq!(writer.effective_usage_snapshot().unwrap(), None);
     let next = json!({"message": {"id": "msg-after-clear", "model": "new-model", "usage": {
         "input_tokens": 2, "cache_creation_input_tokens": 3,
         "cache_read_input_tokens": 4, "output_tokens": 5
@@ -422,7 +436,7 @@ fn clear_starts_a_fresh_direct_ledger_for_the_new_transcript() {
         text.contains("read 4 cached / 5 uncached - write 5"),
         "{text}"
     );
-    let usage = writer.effective_usage_snapshot().unwrap();
+    let usage = writer.effective_usage_snapshot().unwrap().unwrap();
     assert_eq!(usage.request_count, 1);
     assert_eq!(usage.model, "new-model");
 }
@@ -443,11 +457,11 @@ fn a_usage_reset_drops_the_snapshot_and_retires_older_generations() {
     };
     writer.publish_usage(snapshot(0, 5));
     writer.reset_usage(1);
-    assert_eq!(writer.usage_snapshot(), None);
+    assert_eq!(writer.usage_snapshot().unwrap(), None);
     assert_eq!(read_live_usage(writer.path(), now_ms()), None);
     // A worker that finished before the clear cannot bring the old totals back.
     writer.publish_usage(snapshot(0, 6));
-    assert_eq!(writer.usage_snapshot(), None);
+    assert_eq!(writer.usage_snapshot().unwrap(), None);
     writer.publish_usage(snapshot(1, 1));
     assert_eq!(
         read_live_usage(writer.path(), now_ms()),
@@ -455,7 +469,7 @@ fn a_usage_reset_drops_the_snapshot_and_retires_older_generations() {
     );
     // A stale or repeated reset is ignored.
     writer.reset_usage(1);
-    assert_eq!(writer.usage_snapshot(), Some(snapshot(1, 1)));
+    assert_eq!(writer.usage_snapshot().unwrap(), Some(snapshot(1, 1)));
 }
 
 #[test]
@@ -503,7 +517,14 @@ fn overlapping_statusline_callbacks_commit_each_response_once() {
     assert!(String::from_utf8(out)
         .unwrap()
         .contains("read 800 cached / 62 uncached - write 16"));
-    assert_eq!(writer.effective_usage_snapshot().unwrap().request_count, 4);
+    assert_eq!(
+        writer
+            .effective_usage_snapshot()
+            .unwrap()
+            .unwrap()
+            .request_count,
+        4
+    );
 }
 
 // The callback runs on a two-second cadence, so it must not rescan the whole
@@ -580,6 +601,35 @@ fn a_delayed_older_usage_snapshot_cannot_replace_newer_totals() {
         Some(snapshot(2, 200)),
         "the visible ledger must remain monotonic"
     );
+}
+
+#[test]
+fn a_usage_snapshot_survives_a_briefly_held_state_lock() {
+    // Under load a completion worker can find the state lock held past the
+    // old 25 ms budget; the update was then silently dropped and the
+    // statusline undercounted requests (#3329).
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let writer = std::sync::Arc::new(writer_in(dir.path(), 17));
+    let usage = StatusUsage {
+        provider: "codex".into(),
+        model: "gpt-5.6-terra".into(),
+        request_count: 1,
+        cached_input_tokens: 0,
+        uncached_input_tokens: 10,
+        output_tokens: 1,
+        cache_health: "healthy".into(),
+        generation: 0,
+    };
+    let held = writer.lock_state().unwrap();
+    let publisher = {
+        let writer = std::sync::Arc::clone(&writer);
+        let usage = usage.clone();
+        std::thread::spawn(move || writer.publish_usage(usage))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    publisher.join().unwrap();
+    assert_eq!(read_live_usage(writer.path(), now_ms()), Some(usage));
 }
 
 #[test]
@@ -948,7 +998,14 @@ fn revised_response_counters_replace_instead_of_double_counting() {
     let mut out = Vec::new();
     render_into(&mut out, &args, &stdin, now_ms());
     assert!(String::from_utf8_lossy(&out).contains("read 4 cached / 5 uncached - write 7"));
-    assert_eq!(writer.effective_usage_snapshot().unwrap().request_count, 1);
+    assert_eq!(
+        writer
+            .effective_usage_snapshot()
+            .unwrap()
+            .unwrap()
+            .request_count,
+        1
+    );
     let changed_tuple = json!({"message": {"id": "same-response", "model": "fixture-model", "usage": {
         "input_tokens": 1, "cache_creation_input_tokens": 3,
         "cache_read_input_tokens": 10, "output_tokens": 9
@@ -985,7 +1042,7 @@ fn malformed_complete_line_is_checkpointed_before_later_usage() {
         .unwrap();
     writeln!(file, "{record}").unwrap();
     render_into(&mut Vec::new(), &args, &stdin, now_ms());
-    assert!(writer.effective_usage_snapshot().is_none());
+    assert!(writer.effective_usage_snapshot().unwrap().is_none());
 }
 
 #[test]
@@ -1010,7 +1067,7 @@ fn incomplete_usage_record_suppresses_an_otherwise_valid_total() {
     let mut out = Vec::new();
     render_into(&mut out, &args, &transcript_stdin(&transcript), now_ms());
     assert!(!String::from_utf8_lossy(&out).contains("read "));
-    assert!(writer.effective_usage_snapshot().is_none());
+    assert!(writer.effective_usage_snapshot().unwrap().is_none());
 }
 
 #[test]
@@ -1035,7 +1092,7 @@ fn empty_response_id_suppresses_an_otherwise_valid_total() {
     let mut out = Vec::new();
     render_into(&mut out, &args, &transcript_stdin(&transcript), now_ms());
     assert!(!String::from_utf8_lossy(&out).contains("read "));
-    assert!(writer.effective_usage_snapshot().is_none());
+    assert!(writer.effective_usage_snapshot().unwrap().is_none());
 }
 
 #[test]
@@ -1167,4 +1224,30 @@ fn delayed_redaction_snapshots_cannot_decrease_counters() {
         serde_json::from_slice(&std::fs::read(writer.path()).unwrap()).unwrap();
     assert_eq!(value["redaction"]["kinds"]["vault"], 3);
     assert_eq!(value["redaction"]["unknown_tokens"], 3);
+}
+
+#[test]
+fn contended_file_write_keeps_the_updated_toast_for_the_next_flush() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let writer = writer_in(dir.path(), 11);
+    let publication = writer
+        .file_write
+        .lock_for(
+            Deadline::after(Duration::from_millis(10)),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+    writer.publish(ToastEvent::Show(Toast::new(
+        "notice",
+        "pending",
+        Severity::Warn,
+        Instant::now(),
+    )));
+    assert!(read_live_toast(writer.path(), now_ms()).is_none());
+    drop(publication);
+    writer.write().unwrap();
+    assert_eq!(
+        read_live_toast(writer.path(), now_ms()).unwrap().text,
+        "pending"
+    );
 }

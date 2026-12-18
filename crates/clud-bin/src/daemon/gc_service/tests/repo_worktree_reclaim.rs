@@ -799,7 +799,7 @@ fn spared_and_failed_batches_refresh_before_the_next_reclaim() {
         assert!(!state.begin_repo_probe());
         apply_repo_worktree_reclaimed(&mut state, &path, &outcome);
         assert!(state.repo_snapshot_needs_refresh());
-        let (pool_tx, pool_rx) = mpsc::channel();
+        let (pool_tx, pool_rx) = crossbeam_channel::unbounded();
         let (completion_tx, completion_rx) = mpsc::channel();
         assert_eq!(
             run_repo_worktree_phase(
@@ -817,7 +817,10 @@ fn spared_and_failed_batches_refresh_before_the_next_reclaim() {
             ),
             0
         );
-        assert!(matches!(pool_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            pool_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
         apply_repo_snapshot(&completion_rx, &mut state);
         assert!(!state.repo_snapshot_needs_refresh());
         assert!(state.begin_repo_probe());

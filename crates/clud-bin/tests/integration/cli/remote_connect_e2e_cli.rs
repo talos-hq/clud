@@ -792,10 +792,16 @@ fn sudo_from_a_terminal_client_is_offered_consented_and_dropped() {
     let (mut operator, _) = Operator::accept_path(&listener);
     client.wait_for(KEYWORD);
     operator.send(json!({"type":"hello", "state":"pending"}));
-    assert_eq!(
-        operator.wait_event("caps")["caps"],
-        json!(["pty", "resume", "sudo"])
-    );
+    // A terminal client also offers `desktop` when this host has a display
+    // and an input-driver build (#3325, so macOS runners do); that is
+    // covered elsewhere, and this test is about `sudo`.
+    let mut caps = operator.wait_event("caps")["caps"].clone();
+    if let Some(list) = caps.as_array_mut() {
+        if list.last() == Some(&json!("desktop")) {
+            list.pop();
+        }
+    }
+    assert_eq!(caps, json!(["pty", "resume", "sudo"]));
     operator.send(json!({"type":"state", "state":"accepted"}));
     client.wait_for("Operator accepted the connection.");
     open_shell(&client, &mut operator);

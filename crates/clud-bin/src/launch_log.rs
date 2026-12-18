@@ -4,11 +4,11 @@
 //! These records are separate: one JSON file per launch under the daemon state
 //! directory, retained long enough for the dashboard to explain recent exits.
 
+use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -50,26 +50,22 @@ struct PendingFailure {
     reason: Option<String>,
 }
 
-fn failure_slot() -> std::sync::MutexGuard<'static, Option<PendingFailure>> {
-    // The payload is a `String` with no invariant to protect, and a poisoned
-    // lock would otherwise discard the reason in exactly the case -- another
-    // thread panicked -- where it is most worth having.
-    FAILURE_REASON
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 static METERED_WARNING: Mutex<Option<String>> = Mutex::new(None);
 
-fn metered_warning_slot() -> std::sync::MutexGuard<'static, Option<String>> {
-    METERED_WARNING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+#[track_caller]
+fn lock_launch_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>, WaitError> {
+    state.lock_for(
+        Deadline::after(Duration::from_millis(25)),
+        Duration::from_millis(100),
+    )
 }
 
 /// Remember the metered-route warning so [`start_launch`] records it.
 pub fn set_metered_warning(warning: impl Into<String>) {
-    *metered_warning_slot() = Some(warning.into());
+    let warning = warning.into();
+    if let Ok(mut slot) = lock_launch_state(&METERED_WARNING) {
+        *slot = Some(warning);
+    }
 }
 
 /// Record why the current launch is about to fail.
@@ -81,8 +77,11 @@ pub fn set_metered_warning(warning: impl Into<String>) {
 /// can be bypassed by a future caller. A no-op when no launch is being
 /// recorded: clud still runs when the state directory is unavailable.
 pub fn record_failure_reason(reason: impl std::fmt::Display) {
-    if let Some(pending) = failure_slot().as_mut() {
-        pending.reason = Some(reason.to_string());
+    let reason = reason.to_string();
+    if let Ok(mut slot) = lock_launch_state(&FAILURE_REASON) {
+        if let Some(pending) = slot.as_mut() {
+            pending.reason = Some(reason);
+        }
     }
 }
 
@@ -241,14 +240,18 @@ pub fn start_direct_launch(
         exited_at_ms: None,
         exit_code: None,
         failure_reason: None,
-        metered_warning: metered_warning_slot().clone(),
+        metered_warning: lock_launch_state(&METERED_WARNING)
+            .ok()
+            .and_then(|slot| slot.clone()),
         soul: input.soul,
     };
     write_record(state_dir, &record)?;
-    *failure_slot() = Some(PendingFailure {
-        launch_id: id.clone(),
-        reason: None,
-    });
+    if let Ok(mut slot) = lock_launch_state(&FAILURE_REASON) {
+        *slot = Some(PendingFailure {
+            launch_id: id.clone(),
+            reason: None,
+        });
+    }
     prune_old_records(state_dir);
     Ok(LaunchLogHandle {
         state_dir: state_dir.to_path_buf(),
@@ -276,7 +279,7 @@ pub fn finish_launch(state_dir: &Path, id: &str, exit_code: i32) -> io::Result<(
 
 /// Consume the pending reason, but only if it was raised for `id`.
 fn take_failure_reason(id: &str) -> Option<String> {
-    let mut slot = failure_slot();
+    let mut slot = lock_launch_state(&FAILURE_REASON).ok()?;
     if slot.as_ref().is_some_and(|pending| pending.launch_id == id) {
         slot.take().and_then(|pending| pending.reason)
     } else {
@@ -626,7 +629,7 @@ mod tests {
             soul: None,
         };
         write_record(dir.path(), &record).unwrap();
-        *failure_slot() = Some(PendingFailure {
+        *lock_launch_state(&FAILURE_REASON).unwrap() = Some(PendingFailure {
             launch_id: record.id.clone(),
             reason: None,
         });

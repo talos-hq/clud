@@ -10,7 +10,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+
+use crate::sync::{self, Deadline};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -180,15 +182,16 @@ fn default_purge_concurrency() -> usize {
     cpus.clamp(1, DEFAULT_GC_PURGE_CONCURRENCY_CAP)
 }
 
+const REGISTRY_RECEIVE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Spawn N long-lived pool threads, each pulling `PurgeJob` items off
-/// a shared mpsc and running `remove_entry_filesystem` in parallel.
+/// a shared channel and running `remove_entry_filesystem` in parallel.
 /// Returns the sender every dispatch site uses to enqueue jobs.
 /// Dropping the sender signals the pool threads to exit.
-fn spawn_purge_pool(concurrency: usize) -> mpsc::Sender<PurgeJob> {
-    let (tx, rx) = mpsc::channel::<PurgeJob>();
-    let shared_rx = Arc::new(Mutex::new(rx));
+fn spawn_purge_pool(concurrency: usize) -> crossbeam_channel::Sender<PurgeJob> {
+    let (tx, rx) = crossbeam_channel::unbounded();
     for i in 0..concurrency {
-        let rx = Arc::clone(&shared_rx);
+        let rx = rx.clone();
         let _ = thread::Builder::new()
             .name(format!("clud-gc-purge-{i}"))
             .spawn(move || purge_pool_worker(rx));
@@ -196,16 +199,13 @@ fn spawn_purge_pool(concurrency: usize) -> mpsc::Sender<PurgeJob> {
     tx
 }
 
-fn purge_pool_worker(rx: Arc<Mutex<mpsc::Receiver<PurgeJob>>>) {
+fn purge_pool_worker(rx: crossbeam_channel::Receiver<PurgeJob>) {
     loop {
-        let job = {
-            let guard = match rx.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.recv()
+        let job = match rx.recv_timeout(REGISTRY_RECEIVE_INTERVAL) {
+            Ok(job) => job,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         };
-        let Ok(job) = job else { return };
         let entry = match job.work {
             PurgeWork::Tracked(entry) => entry,
             PurgeWork::RepoWorktree(reclaim) => {
@@ -528,7 +528,7 @@ fn run_worker_loop(
     registry: Registry,
     rx: mpsc::Receiver<RegistryMsg>,
     completion_tx: mpsc::Sender<RegistryMsg>,
-    pool_tx: mpsc::Sender<PurgeJob>,
+    pool_tx: crossbeam_channel::Sender<PurgeJob>,
     config: RegistryWorkerConfig,
 ) {
     let session_state_dir = config.session_state_dir.as_deref();
@@ -548,7 +548,12 @@ fn run_worker_loop(
             &mut spare_reasons,
             &config.live_cwds_provider,
         );
-        while let Ok(msg) = rx.recv() {
+        loop {
+            let msg = match sync::recv(&rx, Deadline::after(REGISTRY_RECEIVE_INTERVAL)) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             handle_registry_msg(
                 &registry,
                 &pool_tx,
@@ -625,7 +630,7 @@ fn run_worker_loop(
 
 fn handle_registry_msg(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     watch_service: &mut Option<gc_watch_service::WatchService>,
     msg: RegistryMsg,
@@ -799,7 +804,7 @@ fn apply_purge_completion(
 
 fn run_periodic_purge_tick(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     live_cwds_provider: &LiveCwdsProvider,
     session_state_dir: Option<&Path>,
@@ -846,7 +851,7 @@ struct PeriodicPurgeContext<'a> {
 
 fn run_periodic_purge_tick_with_free_space<F>(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     live_cwds_provider: &LiveCwdsProvider,
     disk_config: &GcDiskWatchdogConfig,
@@ -1107,7 +1112,7 @@ impl RepoWorktreeGcConfig {
 /// cache and does path arithmetic — no git.
 fn run_repo_worktree_phase(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     activity: Option<&DaemonActivity>,
     spare_reasons: &mut SpareReasons,
@@ -1137,7 +1142,7 @@ fn run_repo_worktree_phase(
 }
 
 fn dispatch_repo_worktree_reclaims(
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     spare_reasons: &mut SpareReasons,
     live_cwds: Vec<PathBuf>,
@@ -1648,7 +1653,7 @@ fn disk_watchdog_decision(config: &GcDiskWatchdogConfig, free_bytes: u64) -> Dis
 
 fn run_disk_watchdog_tick<F>(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     live_cwds_provider: &LiveCwdsProvider,
     config: &GcDiskWatchdogConfig,
@@ -1720,7 +1725,7 @@ use gc_service_disk_watchdog::{
 )]
 fn process_op(
     registry: &Registry,
-    pool_tx: &mpsc::Sender<PurgeJob>,
+    pool_tx: &crossbeam_channel::Sender<PurgeJob>,
     completion_tx: &mpsc::Sender<RegistryMsg>,
     op: GcOp,
     live_cwds: Vec<PathBuf>,

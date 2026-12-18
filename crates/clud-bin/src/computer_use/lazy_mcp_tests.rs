@@ -1,10 +1,10 @@
 use std::io::Cursor;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex as TestMutex};
 
 use super::*;
 
 #[derive(Clone, Default)]
-struct Buf(Arc<Mutex<Vec<u8>>>);
+struct Buf(Arc<TestMutex<Vec<u8>>>);
 
 impl Write for Buf {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -41,7 +41,7 @@ fn snapshot() -> Snapshot {
 
 /// A fake `cua-driver mcp`: answers initialize, tools/call and tools/list,
 /// and records every line it received.
-fn fake_driver(seen: Arc<Mutex<Vec<Value>>>) -> DriverLink {
+fn fake_driver(seen: Arc<TestMutex<Vec<Value>>>) -> DriverLink {
     let (to_driver, driver_in) = mpsc::channel::<Vec<u8>>();
     let (driver_out, from_driver) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -67,20 +67,24 @@ fn fake_driver(seen: Arc<Mutex<Vec<Value>>>) -> DriverLink {
                 .send(line.to_vec())
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
         }),
-        recv: Box::new(move || from_driver.recv().ok()),
+        recv: Box::new(move |budget| match from_driver.recv_timeout(budget) {
+            Ok(line) => ReadStatus::Line(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => ReadStatus::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ReadStatus::Eof,
+        }),
         finish: Box::new(|| 7),
         on_exit: Box::new(|| {}),
     }
 }
 
 struct Calls {
-    provisions: Arc<Mutex<u32>>,
-    seen: Arc<Mutex<Vec<Value>>>,
+    provisions: Arc<TestMutex<u32>>,
+    seen: Arc<TestMutex<Vec<Value>>>,
 }
 
 fn hooks(results: Vec<Result<(), String>>) -> (Hooks, Calls) {
-    let provisions = Arc::new(Mutex::new(0));
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provisions = Arc::new(TestMutex::new(0));
+    let seen = Arc::new(TestMutex::new(Vec::new()));
     let calls = Calls {
         provisions: Arc::clone(&provisions),
         seen: Arc::clone(&seen),
@@ -220,7 +224,7 @@ fn a_failed_install_on_a_non_tool_request_is_a_json_rpc_error() {
 
 #[test]
 fn capture_snapshot_reads_the_drivers_answers() {
-    let mut link = fake_driver(Arc::new(Mutex::new(Vec::new())));
+    let mut link = fake_driver(Arc::new(TestMutex::new(Vec::new())));
     let captured = capture_snapshot(&mut link).unwrap();
     assert_eq!(captured.driver_version, "1.2.3");
     assert_eq!(
@@ -248,4 +252,49 @@ fn snapshot_matches_the_pin() {
         Snapshot::bundled().unwrap().driver_version,
         crate::computer_use::pin::VERSION
     );
+}
+
+#[test]
+fn timed_out_driver_initialization_finishes_the_child_and_answers_the_client() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&finished);
+    let output = Buf::default();
+    let hooks = Hooks {
+        provision: Box::new(|_| Ok(PathBuf::from("/fake/cua-driver"))),
+        spawn: Box::new(move |_| {
+            let flag = Arc::clone(&flag);
+            Ok(DriverLink {
+                send: Box::new(|_| Ok(())),
+                recv: Box::new(|budget| {
+                    assert!(!budget.is_zero());
+                    assert!(budget <= DRIVER_REPLY_BUDGET);
+                    ReadStatus::Timeout
+                }),
+                finish: Box::new(move || {
+                    flag.store(true, Ordering::Release);
+                    1
+                }),
+                on_exit: Box::new(|| panic!("failed initialization must not start the pump")),
+            })
+        }),
+    };
+    assert_eq!(
+        serve(
+            input(&[initialize(), call(2, None)]),
+            output.out(),
+            &snapshot(),
+            hooks
+        ),
+        0
+    );
+    assert!(finished.load(Ordering::Acquire));
+    let messages = output.messages();
+    let reply = messages.iter().find(|message| message["id"] == 2).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("the cua driver reply timed out"));
 }

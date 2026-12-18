@@ -296,6 +296,20 @@ pub(crate) fn wait_for_subprocess_exit(
     }
 }
 
+/// Wait for a finite child operation. Timeouts trigger a bounded kill/reap
+/// attempt, while the original timeout remains visible to the caller.
+pub(crate) fn wait_or_terminate(
+    process: &running_process::NativeProcess,
+    budget: std::time::Duration,
+) -> Result<i32, running_process::ProcessError> {
+    let result = process.wait(Some(budget));
+    if matches!(result, Err(running_process::ProcessError::Timeout)) {
+        let _ = process.kill();
+        let _ = process.wait(Some(std::time::Duration::from_secs(2)));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::{argv_is_batch_wrapped, command_spec_for_subprocess, use_suspended_spawn};
