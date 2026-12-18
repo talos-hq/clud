@@ -81,6 +81,20 @@ fn a_copied_alias_is_a_complete_executable() {
 }
 
 #[test]
+fn the_directory_hash_is_the_blake3_of_the_image_bytes() {
+    // SHA-256 here cost seconds per fresh-home launch (#3336).
+    let tmp = TemporaryDirectory::new().unwrap();
+    let home = tmp.path().join("home");
+    let clud = build(tmp.path(), "a", b"image bytes");
+    let dir = locate(&home, &clud).unwrap();
+    let expected = kernal_api::hash::blake3_bytes(b"image bytes").to_hex();
+    assert_eq!(
+        dir.root.file_name().unwrap().to_string_lossy(),
+        dir_name(env!("CARGO_PKG_VERSION"), &expected)
+    );
+}
+
+#[test]
 fn a_rebuilt_binary_is_hashed_again_despite_the_memo() {
     let tmp = TemporaryDirectory::new().unwrap();
     let home = tmp.path().join("home");
