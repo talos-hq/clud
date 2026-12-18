@@ -77,10 +77,8 @@ fn describe(backends: &Backends) -> Vec<String> {
 }
 
 fn lokr_version(path: &Path, source: Source) -> String {
-    if source == Source::Pinned {
-        if let Some(version) = crate::managed_lokr::pinned_version() {
-            return version;
-        }
+    if source == Source::Embedded {
+        return lokr::embedded_version();
     }
     crate::loop_spec::run_capture(
         vec![path.to_string_lossy().into_owned(), "--version".into()],
@@ -116,7 +114,6 @@ fn verdict(result: Result<(), Failure>, backends: &Backends) -> (bool, String) {
             false,
             "nobody answered within the time limit; the window may have opened behind other windows or not at all".into(),
         ),
-        Err(Failure::NoLokr) => (false, super::NO_LOKR_MESSAGE.into()),
         Err(_) => {
             let mut reason = String::from("lokr started but could not show a window");
             if backends.wayland.is_some() && backends.x11.is_some() {
@@ -228,14 +225,9 @@ pub fn run(open_window: bool) -> i32 {
             lokr_version(path, *source),
             source.label()
         ),
-        Err(Failure::NoLokr) => {
-            println!("lokr: not found (no pinned lokr, none next to clud or on PATH)");
-            eprintln!("clud doctor --prompt: FAIL: {}", super::NO_LOKR_MESSAGE);
-            return 1;
-        }
         Err(_) => {
-            println!("lokr: {}", crate::managed_lokr::preview());
-            eprintln!("clud doctor --prompt: FAIL: the pinned lokr could not be installed or started; reinstall clud from a published installer.");
+            println!("lokr: {}", lokr::preview());
+            eprintln!("clud doctor --prompt: FAIL: lokr is unavailable in this environment.");
             return 1;
         }
     }
@@ -377,6 +369,6 @@ mod tests {
         };
         let (passed, reason) = verdict(Err(Failure::Sink), &both);
         assert!(!passed && reason.contains("WAYLAND_DISPLAY"), "{reason}");
-        assert!(!verdict(Err(Failure::NoLokr), &none).0);
+        assert!(!verdict(Err(Failure::Unavailable), &none).0);
     }
 }

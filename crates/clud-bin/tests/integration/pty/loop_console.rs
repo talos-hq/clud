@@ -142,7 +142,7 @@ fn isolated_env(root: &Path) -> Vec<(String, String)> {
 
 fn exercise(shell: &str) {
     let temp = kernal_api::platform::fs::TemporaryDirectory::in_directory(
-        &std::env::temp_dir(),
+        std::env::temp_dir(),
         "loop console spaces ",
     )
     .unwrap();

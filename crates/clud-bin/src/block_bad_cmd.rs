@@ -737,6 +737,9 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         crate::loop_plan_mode::observe(event, &stdin.text);
         crate::board_hooks::observe(event, &stdin.text);
         crate::resurrect::observe_hook(event, &stdin.text);
+        if event == crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT {
+            block_bad_cmd_stall_hint::reset_from_raw(&stdin.text);
+        }
         if serves_declared_hooks(invocation) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if let Some(payload) = parse_payload(&stdin.text, &cwd) {
@@ -776,6 +779,9 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     crate::board_hooks::observe(event, &stdin.text);
     // #3286: keep per-terminal resurrect token bindings aligned with live conversation IDs.
     crate::resurrect::observe_hook(event, &stdin.text);
+    if event == "SessionEnd" {
+        block_bad_cmd_stall_hint::cleanup_from_raw(&stdin.text);
+    }
     for message in &stdin.log_messages {
         append_log(message);
     }
@@ -839,7 +845,14 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // command policy, rewrites, or denies — handle them in one dedicated path.
     if matches!(event, "PostToolUse" | "PostToolUseFailure") {
         block_bad_cmd_verify_ratio::record_finish(raw_payload, payload.session_id.as_deref());
-        return run_post_tool_use(invocation, event, &payload, &stdin.text, owner_bypass);
+        return run_post_tool_use(
+            invocation,
+            event,
+            &payload,
+            raw_payload,
+            &stdin.text,
+            owner_bypass,
+        );
     }
     append_log(&format!(
         "tool_name={:?} cwd={:?} command={:?}",
@@ -1468,7 +1481,13 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     let stomp_note = (event == PRE_TOOL_USE_EVENT)
         .then(|| block_bad_cmd_stomp::advisory_note(raw_payload, &payload))
         .flatten();
-    if let Some(note) = merge_notes(merge_notes(hygiene_note, poll_note), stomp_note) {
+    let stall_note = (event == PRE_TOOL_USE_EVENT)
+        .then(|| block_bad_cmd_stall_hint::advisory_note(&payload, raw_payload))
+        .flatten();
+    if let Some(note) = merge_notes(
+        merge_notes(merge_notes(hygiene_note, poll_note), stomp_note),
+        stall_note,
+    ) {
         append_log("allowed with an advisory note");
         let output = block_bad_cmd_verify_ratio::context_json(&note);
         emit_hook_stdout(with_hook_notice(output, event, &payload));
@@ -4645,6 +4664,8 @@ mod block_bad_cmd_sudo;
 #[path = "block_bad_cmd_cilog.rs"]
 mod block_bad_cmd_cilog;
 
+#[path = "block_bad_cmd_stall_hint.rs"]
+mod block_bad_cmd_stall_hint;
 #[path = "block_bad_cmd_stomp.rs"]
 mod block_bad_cmd_stomp;
 #[path = "block_bad_cmd_verify_ratio.rs"]
@@ -4664,6 +4685,7 @@ fn run_post_tool_use(
     invocation: &HookInvocation,
     event: &str,
     payload: &HookPayloadView,
+    raw_payload: &Value,
     stdin_text: &str,
     owner_bypass: bool,
 ) -> i32 {
@@ -4679,12 +4701,22 @@ fn run_post_tool_use(
                 .agent_type
                 .as_deref()
                 .is_some_and(block_bad_cmd_grind_caps::is_grind_role));
+    let stall_note = if !opted_out && !crate::runner::unsafe_mode_enabled() {
+        if event == "PostToolUseFailure" {
+            block_bad_cmd_stall_hint::record_post_tool_failure(payload, raw_payload)
+        } else {
+            block_bad_cmd_stall_hint::record_post_tool_use(payload, raw_payload);
+            None
+        }
+    } else {
+        None
+    };
     if !opted_out && serves_declared_hooks(invocation) {
         if let Some(code) = run_declared_hook_checks(event, payload, stdin_text) {
             return code;
         }
     }
-    let _ = print_hook_notice(event, payload);
+    let _ = print_hook_notice_with(event, payload, stall_note);
     0
 }
 
@@ -4697,6 +4729,14 @@ mod block_bad_cmd_hook_notice;
 /// Print this call's pending project-hook failure notice and/or opt-in
 /// `PostToolUse` direct board mail as the call's only output (#1739, #2955).
 fn print_hook_notice(event: &str, payload: &HookPayloadView) -> bool {
+    print_hook_notice_with(event, payload, None)
+}
+
+fn print_hook_notice_with(
+    event: &str,
+    payload: &HookPayloadView,
+    extra_note: Option<String>,
+) -> bool {
     let project_notice = block_bad_cmd_hook_notice::take(payload.session_id.as_deref());
     let board_mail = block_bad_cmd_board_deliver::check_and_claim(event, payload);
     let mut output = Value::Null;
@@ -4705,6 +4745,9 @@ fn print_hook_notice(event: &str, payload: &HookPayloadView) -> bool {
     }
     if let Some(mail) = board_mail {
         output = block_bad_cmd_hook_notice::merge(output, event, &mail);
+    }
+    if let Some(note) = extra_note {
+        output = block_bad_cmd_hook_notice::merge(output, event, &note);
     }
     if output.is_null() {
         return false;
@@ -8397,5 +8440,189 @@ mod tests {
             Some(CapturedHookStdout::Raw(text)) => assert_eq!(text, "plain text denial\n"),
             other => panic!("expected CapturedHookStdout::Raw, got {other:?}"),
         }
+    }
+
+    fn run_stall_event(event: &str, payload: &Value) -> (Option<Value>, i32) {
+        let inv = HookInvocation {
+            event: event.to_string(),
+            explicit: true,
+            format: HookFormat::Claude,
+        };
+        run_with_captured_stdout(
+            &inv,
+            Some(StdinRead {
+                text: payload.to_string(),
+                log_messages: Vec::new(),
+                incomplete: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn stall_hint_pre_tool_use_merges_and_never_denies() {
+        let dir = TemporaryDirectory::new().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let sid = format!("test-stall-hint-claude-{}", std::process::id());
+        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+
+        // 1st gh run rerun -> silent allow (exit 0, no stdout).
+        let (out1, code1) = run_stall_event(
+            PRE_TOOL_USE_EVENT,
+            &json!({
+                "session_id": sid,
+                "tool_use_id": "tu-1",
+                "tool_name": "Bash",
+                "tool_input": { "command": "gh run rerun 101 --failed" },
+                "cwd": cwd,
+            }),
+        );
+        assert_eq!(code1, 0);
+        assert!(
+            out1.is_none(),
+            "below threshold must emit 0 stdout: {out1:?}"
+        );
+
+        // 2nd gh run rerun -> soft additionalContext hint, exit 0, NO permissionDecision.
+        let (out2, code2) = run_stall_event(
+            PRE_TOOL_USE_EVENT,
+            &json!({
+                "session_id": sid,
+                "tool_use_id": "tu-2",
+                "tool_name": "Bash",
+                "tool_input": { "command": "gh run rerun 102 --failed" },
+                "cwd": cwd,
+            }),
+        );
+        assert_eq!(code2, 0);
+        let out2 = out2.expect("2nd rerun must emit soft hint");
+        assert!(
+            out2["hookSpecificOutput"]
+                .get("permissionDecision")
+                .is_none(),
+            "stall hint must never emit permissionDecision: {out2}"
+        );
+        let ctx2 = out2["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(ctx2.contains("[clud stall-hint]"), "{out2}");
+        assert!(ctx2.contains("/clud-step-back"), "{out2}");
+
+        // Existing hard deny guards stay completely untouched.
+        let (deny_out, deny_code) = run_stall_event(
+            PRE_TOOL_USE_EVENT,
+            &json!({
+                "session_id": sid,
+                "tool_use_id": "tu-deny",
+                "tool_name": "Bash",
+                "tool_input": { "command": "find / -name needle" },
+                "cwd": cwd,
+            }),
+        );
+        assert_eq!(deny_code, 2);
+        assert_eq!(
+            deny_out.as_ref().unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+
+        // UserPromptSubmit resets active streak, and SessionEnd cleans up state.
+        let _ = run_stall_event(
+            crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT,
+            &json!({ "session_id": sid, "prompt": "try new plan" }),
+        );
+        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+
+        // merge_notes joins stall_hint alongside verify_ratio / poll_guard notes.
+        let merged = merge_notes(
+            Some("[clud verify-ratio] note".to_string()),
+            Some("[clud stall-hint] note".to_string()),
+        )
+        .unwrap();
+        assert!(merged.contains("[clud verify-ratio]"));
+        assert!(merged.contains("[clud stall-hint]"));
+    }
+
+    #[test]
+    fn stall_hint_post_tool_use_failure_streak_and_verify_reset() {
+        let dir = TemporaryDirectory::new().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let sid = format!("test-stall-hint-fail-{}", std::process::id());
+        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+
+        let fail_payload = |id: &str| {
+            json!({
+                "session_id": sid,
+                "tool_use_id": id,
+                "tool_name": "Bash",
+                "tool_input": { "command": "soldr cargo test" },
+                "cwd": cwd,
+            })
+        };
+        for i in 1..=3 {
+            let (out, code) =
+                run_stall_event("PostToolUseFailure", &fail_payload(&format!("pf-{i}")));
+            assert_eq!(code, 0);
+            assert!(out.is_none(), "failure #{i} below threshold: {out:?}");
+        }
+        // Passing verify resets the failure streak.
+        let (pass_out, pass_code) = run_stall_event("PostToolUse", &fail_payload("pt-ok"));
+        assert_eq!(pass_code, 0);
+        assert!(pass_out.is_none());
+        for i in 4..=6 {
+            let (out, code) =
+                run_stall_event("PostToolUseFailure", &fail_payload(&format!("pf-{i}")));
+            assert_eq!(code, 0);
+            assert!(
+                out.is_none(),
+                "post-reset failure #{i} below threshold: {out:?}"
+            );
+        }
+        let (out7, code7) = run_stall_event("PostToolUseFailure", &fail_payload("pf-7"));
+        assert_eq!(code7, 0);
+        let out7 = out7.expect("4th consecutive PostToolUseFailure must emit soft hint");
+        assert!(
+            out7["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("[clud stall-hint]"),
+            "{out7}"
+        );
+        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+    }
+
+    #[test]
+    fn stall_hint_antigravity_pre_tool_use_translates_reason() {
+        let dir = TemporaryDirectory::new().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let agy_sid = format!("test-stall-hint-agy-{}", std::process::id());
+        let _ = run_stall_event("SessionEnd", &json!({ "conversationId": agy_sid }));
+
+        let agy_call = |id: &str, cmd: &str| {
+            evaluate_antigravity_hook_payload(
+                "PreToolUse",
+                &json!({
+                    "toolCall": {
+                        "id": id,
+                        "name": "run_command",
+                        "args": { "CommandLine": cmd }
+                    },
+                    "conversationId": agy_sid,
+                    "cwd": cwd,
+                })
+                .to_string(),
+            )
+        };
+        let agy1 = agy_call("a1", "gh run rerun 501 --failed");
+        assert_eq!(agy1["decision"], "allow", "{agy1}");
+        assert!(agy1.get("reason").is_none(), "{agy1}");
+        let agy2 = agy_call("a2", "gh run rerun 502 --failed");
+        assert_eq!(agy2["decision"], "allow", "{agy2}");
+        assert!(
+            agy2["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("[clud stall-hint]"),
+            "{agy2}"
+        );
+        let _ = run_stall_event("SessionEnd", &json!({ "conversationId": agy_sid }));
     }
 }

@@ -23,43 +23,135 @@ pub(super) fn prompt_timeout() -> Duration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
     Fixture,
-    Pinned,
-    Sibling,
-    Path,
+    Embedded,
 }
 
 impl Source {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Fixture => "test fixture",
-            Self::Pinned => "pinned",
-            Self::Sibling => "next to clud",
-            Self::Path => "PATH",
+            Self::Embedded => "linked in-process",
         }
     }
 }
 
-/// Pick a development lokr: a SHA-256-verified cached pinned copy, then a
-/// sibling next to clud, then PATH. Nothing found is `Failure::NoLokr`.
-fn resolve_dev_binary(
-    cached: Option<PathBuf>,
-    sibling: Option<PathBuf>,
-    on_path: Option<PathBuf>,
-) -> Result<(PathBuf, Source), Failure> {
-    if let Some(path) = cached {
-        return Ok((path, Source::Pinned));
+/// The version string reported by the linked `lokr` crate (#3103).
+pub(crate) fn embedded_version() -> String {
+    if let kernal_api::json::Value::Object(map) = ::lokr::protocol::Outgoing::Hello.to_json() {
+        if let Some(kernal_api::json::Value::String(version)) = map.get("version") {
+            if !version.is_empty() {
+                return version.clone();
+            }
+        }
     }
-    if let Some(path) = sibling.filter(|path| path.is_file()) {
-        return Ok((path, Source::Sibling));
-    }
-    on_path
-        .map(|path| (path, Source::Path))
-        .ok_or(Failure::NoLokr)
+    "embedded".into()
 }
 
-/// Find the lokr executable. `Failure::NoLokr` means nothing is pinned and
-/// nothing is on PATH (#3118); `Failure::Unavailable` means one exists but
-/// could not be used (e.g. the pinned copy failed to install).
+/// One-line description of the linked prompt engine for dry-run and install summaries.
+pub(crate) fn preview() -> String {
+    format!("linked lokr {} (in-process)", embedded_version())
+}
+
+/// Read a secret from the OS keyring through the linked `lokr` library (#3103).
+// Consumed by `platform/unix/provider_auth.rs`; Windows uses Credential Manager directly.
+#[allow(dead_code)]
+pub(crate) fn vault_get(
+    service: &str,
+    account: &str,
+) -> Result<Option<zeroize::Zeroizing<String>>, ::lokr::vault::VaultError> {
+    ::lokr::vault::get(service, account)
+}
+
+/// Store a secret in the OS keyring through the linked `lokr` library (#3103).
+#[allow(dead_code)]
+pub(crate) fn vault_set(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), ::lokr::vault::VaultError> {
+    ::lokr::vault::set(service, account, secret)
+}
+
+/// Delete a secret from the OS keyring through the linked `lokr` library (#3103).
+#[allow(dead_code)]
+pub(crate) fn vault_delete(service: &str, account: &str) -> Result<(), ::lokr::vault::VaultError> {
+    ::lokr::vault::delete(service, account)
+}
+
+/// Execute the linked `lokr` library for internal `clud secrets-lokr ...` invocations (#3103).
+pub fn run_embedded(args: &[String]) -> i32 {
+    let command = args.first().map(String::as_str).unwrap_or("");
+    if matches!(command, "--version" | "-V") {
+        println!("lokr {}", embedded_version());
+        return 0;
+    }
+    if command == "--dry-run" {
+        println!(
+            "{{\"status\":\"ok\",\"version\":\"{}\",\"interactive\":false}}",
+            embedded_version()
+        );
+        return 0;
+    }
+    if command == "request" && args.get(1).map(String::as_str) == Some("--session") {
+        let rest = &args[1..];
+        return if ::lokr::session::wants_stdio(rest) {
+            match ::lokr::session::Channel::adopt_stdio() {
+                Some(channel) => ::lokr::session::run(channel),
+                None => ::lokr::session::UNAVAILABLE,
+            }
+        } else {
+            match ::lokr::session::parse_args(rest) {
+                Ok((read, write)) => match ::lokr::session::Channel::adopt(read, write) {
+                    Some(channel) => ::lokr::session::run(channel),
+                    None => {
+                        eprintln!("lokr: --session needs an open descriptor (default fd 3)");
+                        ::lokr::session::UNAVAILABLE
+                    }
+                },
+                Err(_) => {
+                    eprintln!(
+                        "usage: lokr request --session [--fd N | --fd READ,WRITE | --fd stdio]"
+                    );
+                    2
+                }
+            }
+        };
+    }
+    if command == "request" {
+        let status = match ::lokr::request::Request::parse(args.iter().skip(1).cloned().collect()) {
+            Ok(request) => {
+                ::lokr::request::execute(&request, &mut ::lokr::request_ui::SystemPrompt)
+            }
+            Err(_) => ::lokr::request::Status::Failed,
+        };
+        println!("{}", status.as_str());
+        return status.code();
+    }
+    match command {
+        "scan" => {
+            let catalog = ::lokr::scan();
+            println!("{}", ::lokr::to_json(&::lokr::catalog_json(&catalog)));
+            0
+        }
+        "list" => {
+            let catalog = ::lokr::scan();
+            let query = args.get(1).map(String::as_str);
+            for entry in ::lokr::filter(&catalog, query) {
+                println!("{}\t{}", entry.name, entry.location);
+            }
+            0
+        }
+        "mcp" => crate::secrets_catalog::serve(),
+        "daemon" => crate::secrets_catalog::daemon(),
+        _ => {
+            eprintln!("usage: clud secrets-lokr <request|scan|list|mcp|daemon|--version>");
+            2
+        }
+    }
+}
+
+/// Resolve the prompt engine: a test fixture under `CLUD_TEST_LOKR_BINARY`,
+/// or `clud` itself via the linked `lokr` library (#3103).
 pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
     if super::test_mode() {
         return std::env::var_os("CLUD_TEST_LOKR_BINARY")
@@ -69,44 +161,29 @@ pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
     if super::real_ui_disabled() {
         return Err(Failure::Unavailable);
     }
-    // Native builds embed lokr; wheels fetch the same checksum-pinned release.
-    // Prefer it over unrelated or obsolete PATH installations (including 0.0.1).
-    if crate::managed_lokr::has_distribution() {
-        return crate::managed_lokr::ensure_installed()
-            .map(|path| (path, Source::Pinned))
-            .map_err(|_| Failure::Unavailable);
+    let exe = std::env::current_exe().map_err(|_| Failure::Unavailable)?;
+    Ok((exe, Source::Embedded))
+}
+
+/// Command prefix that runs the linked `lokr` (or test fixture) with subcommand arguments.
+pub(super) fn command_prefix() -> Result<Vec<String>, Failure> {
+    let (binary, source) = locate()?;
+    let mut prefix = vec![binary.to_string_lossy().into_owned()];
+    if source == Source::Embedded {
+        prefix.push("secrets-lokr".into());
     }
-    // Prefer an already-installed, SHA-256-verified pinned lokr in ~/.clud/libexec/lokr/,
-    // then a co-distributed sibling executable, then the user's installed tool on PATH.
-    let sibling = std::env::current_exe().ok().and_then(|exe| {
-        exe.parent().map(|dir| {
-            dir.join(if crate::platform::host::WINDOWS {
-                "lokr.exe"
-            } else {
-                "lokr"
-            })
-        })
-    });
-    resolve_dev_binary(
-        crate::managed_lokr::find_verified_cached(),
-        sibling,
-        which::which("lokr").ok(),
-    )
+    Ok(prefix)
 }
 
-fn resolve() -> Result<PathBuf, Failure> {
-    locate().map(|(path, _)| path)
-}
-
-fn argv(options: &Options, binary: PathBuf) -> Result<Vec<String>, Failure> {
-    let mut args = vec![
-        binary.to_string_lossy().into_owned(),
+fn argv(options: &Options, mut prefix: Vec<String>) -> Result<Vec<String>, Failure> {
+    prefix.extend([
         "request".into(),
         "--title".into(),
         options.title.clone(),
         "--message".into(),
         options.label.clone(),
-    ];
+    ]);
+    let mut args = prefix;
     if let Some(hint) = &options.hint {
         args.extend(["--hint".into(), hint.clone()]);
     }
@@ -157,9 +234,9 @@ fn argv(options: &Options, binary: PathBuf) -> Result<Vec<String>, Failure> {
     Ok(args)
 }
 
-/// A test lokr accepts every flag; otherwise only a pinned lokr new enough.
+/// The linked `lokr` library always supports `--elevation`.
 fn elevation_supported() -> bool {
-    super::test_mode() || crate::managed_lokr::supports_elevation()
+    true
 }
 
 /// Draw the user's eye when a prompt is about to open: ring the bell and
@@ -256,7 +333,7 @@ pub(super) fn request(options: &Options) -> Result<(), Failure> {
 /// [`request`] with an explicit deadline and no terminal announcement.
 pub(super) fn request_within(options: &Options, timeout: Duration) -> Result<(), Failure> {
     let process = NativeProcess::new(ProcessConfig {
-        command: CommandSpec::Argv(argv(options, resolve()?)?),
+        command: CommandSpec::Argv(argv(options, command_prefix()?)?),
         cwd: None,
         env: None,
         capture: true,
@@ -283,14 +360,16 @@ pub(super) fn request_within(options: &Options, timeout: Duration) -> Result<(),
     }
 }
 
-/// Delegate the catalog too: one installed lokr owns its current MCP schema and UI.
+/// Delegate the catalog to a test fixture when `CLUD_TEST_LOKR_BINARY` is set,
+/// or run via the linked `lokr` library (#3103).
 pub(crate) fn catalog(command: &str) -> i32 {
-    let Ok(binary) = resolve() else {
-        eprintln!("lokr is required: install forge-ci/lokr and put lokr on PATH");
+    let Ok(mut cmd) = command_prefix() else {
+        eprintln!("lokr is unavailable in this environment");
         return 1;
     };
+    cmd.push(command.into());
     let process = NativeProcess::new(ProcessConfig {
-        command: CommandSpec::Argv(vec![binary.to_string_lossy().into_owned(), command.into()]),
+        command: CommandSpec::Argv(cmd),
         cwd: None,
         env: None,
         capture: false,
@@ -324,7 +403,7 @@ mod tests {
             "openrouter",
         ])
         .unwrap();
-        let args = argv(&options, PathBuf::from("lokr")).unwrap();
+        let args = argv(&options, vec!["clud".into(), "secrets-lokr".into()]).unwrap();
         let sink = args.iter().position(|arg| arg == "--to-command").unwrap();
         assert_eq!(args[sink + 2], "secret");
         assert_eq!(args[sink + 3], "--internal-vault-stdin");
@@ -332,14 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn elevation_flag_needs_lokr_0_1_1() {
-        use crate::managed_lokr::version_supports_elevation as supports;
-        assert!(!supports("0.1.0"));
-        assert!(supports("0.1.1"));
-        assert!(supports("0.2.0"));
-        assert!(supports("1.0.0"));
-        assert!(!supports("dev"));
-        assert!(!supports(""));
+    fn linked_lokr_reports_semantic_version_and_supports_elevation() {
+        let version = embedded_version();
+        assert!(
+            version.split('.').count() >= 3,
+            "expected linked lokr semver, got {version:?}"
+        );
+        assert!(elevation_supported());
+        assert!(preview().contains(&version));
     }
 
     #[test]
@@ -353,41 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn dev_resolution_prefers_cached_then_sibling_then_path_and_reports_missing_lokr() {
-        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let cached = dir.path().join("cached-lokr");
-        let sibling = dir.path().join("sibling-lokr");
-        let on_path = dir.path().join("path-lokr");
-        std::fs::write(&sibling, b"sibling").unwrap();
-
-        assert_eq!(
-            resolve_dev_binary(
-                Some(cached.clone()),
-                Some(sibling.clone()),
-                Some(on_path.clone())
-            ),
-            Ok((cached, Source::Pinned))
-        );
-        assert_eq!(
-            resolve_dev_binary(None, Some(sibling.clone()), Some(on_path.clone())),
-            Ok((sibling, Source::Sibling))
-        );
-        assert_eq!(
-            resolve_dev_binary(
-                None,
-                Some(dir.path().join("absent-sibling")),
-                Some(on_path.clone())
-            ),
-            Ok((on_path, Source::Path))
-        );
-        assert_eq!(
-            resolve_dev_binary(None, Some(dir.path().join("absent-sibling")), None),
-            Err(Failure::NoLokr)
-        );
-    }
-
-    #[test]
-    fn unit_test_resolve_fails_closed_as_unavailable_without_opening_ui() {
-        assert_eq!(resolve(), Err(Failure::Unavailable));
+    fn unit_test_locate_fails_closed_as_unavailable_without_opening_ui() {
+        assert_eq!(locate(), Err(Failure::Unavailable));
     }
 }

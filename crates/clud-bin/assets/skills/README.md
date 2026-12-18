@@ -55,6 +55,11 @@ every backend's skills dir on launch. `clud-loop` was retired once
 - [clud-improve/](clud-improve/SKILL.md) - File concrete clud improvement
   reports directly as GitHub issues against `zackees/clud`; ask for details
   only on a bare manual `/clud-improve` invocation.
+- [clud-step-back/](clud-step-back/SKILL.md) - Conservative root-cause sweep
+  for stalled sessions, repeated CI retries, flake loops, or narrow edit-fail
+  cycles: stops serial retry roulette, inventories all failing runs and crash
+  artifacts, fans out parallel read-only root-cause investigators, and either
+  fixes root causes (RED -> GREEN) or files a meta-issue via `/clud-issue`.
 - [clud-omarchy/](clud-omarchy/SKILL.md) - Route Omarchy and Hyprland desktop
   configuration tasks to current official documentation and maintained agent
   skills without bundling a stale copy of their configuration syntax.

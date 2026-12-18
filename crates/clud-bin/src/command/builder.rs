@@ -1636,6 +1636,7 @@ fn build_launch_plan_for_target_at(
         | Some(Command::Sudo(_))
         | Some(Command::SecretsMcp)
         | Some(Command::SecretsDaemon)
+        | Some(Command::SecretsLokr { .. })
         | Some(Command::ComputerUse { .. })
         | Some(Command::Auth { .. })
         | Some(Command::Models { .. })
