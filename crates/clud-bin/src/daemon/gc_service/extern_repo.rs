@@ -989,7 +989,10 @@ mod tests {
 
     /// Exit is not end of output. The background `sleep` keeps the pipe open
     /// after `sh` exits, so the unterminated `tail` reaches the queue only at
-    /// pipe EOF, a second after the exit code. That is the loaded-machine
+    /// pipe EOF, after the exit code. The sleep stays well inside
+    /// `probe_cmd`'s 1 s post-exit drain budget: a full second raced that
+    /// budget and returned `None` on a loaded runner (merge-group run
+    /// 50177313570). That is the loaded-machine
     /// race made deterministic: the old fixed 5 ms drain after exit returned
     /// an empty stdout here, which is how `git rev-list --count` read as
     /// nothing and a landed worktree was pinned as `unverifiable`.
@@ -1002,7 +1005,7 @@ mod tests {
         let (code, out) = probe_cmd(
             "sh",
             tmp.path(),
-            &["-c", "printf 'head\\ntail'; sleep 1 &"],
+            &["-c", "printf 'head\\ntail'; sleep 0.3 &"],
             Duration::from_secs(10),
         )
         .expect("sh must run");

@@ -648,7 +648,10 @@ def test_gh_api_finishes_fast_with_stdin_closed(
         if fake is not None:
             fake.close()
     assert result.returncode == 0, result
-    assert time.monotonic() - started < 2.0, result
+    # A shim blocked on stdin would hang until the 20 s run timeout; this
+    # bound catches that with margin. 2 s flaked on loaded runners while the
+    # call itself succeeded (merge-group run 50183794856).
+    assert time.monotonic() - started < 10.0, result
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX stdin semantics")

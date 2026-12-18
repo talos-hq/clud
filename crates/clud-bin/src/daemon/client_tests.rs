@@ -636,7 +636,10 @@ fn a_dripping_tcp_response_cannot_extend_the_round_trip_budget() {
     )
     .expect_err("an incomplete response must expire even while bytes arrive");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
-    crate::sync::join(peer, Deadline::after(Duration::from_secs(2))).unwrap();
+    // Cleanup only: the peer drips for ~1 s (100 x 10 ms sleeps), which
+    // overshoots 2 s on a loaded runner. The client budget above is the
+    // assertion under test.
+    crate::sync::join(peer, Deadline::after(Duration::from_secs(10))).unwrap();
 }
 
 #[test]
