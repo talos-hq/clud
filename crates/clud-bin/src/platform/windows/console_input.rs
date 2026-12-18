@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use running_process::pty::terminal_input::{
     append_native_terminal_input_trace_line, native_terminal_input_mode,
@@ -41,6 +42,9 @@ use running_process::pty::terminal_input::{
 use winapi::um::wincontypes::KEY_EVENT_RECORD;
 
 use crate::console_surrogates::{KeyUnit, SurrogatePairer};
+use crate::sync::{self, Deadline};
+
+const INPUT_STATE_BUDGET: Duration = Duration::from_millis(100);
 
 /// Windows virtual-key code for Enter / Return.
 const VK_RETURN: u16 = 0x0D;
@@ -69,7 +73,7 @@ impl Drop for ConsoleInputHandle {
     fn drop(&mut self) {
         let _ = self.core.stop_impl();
         if let Some(bridge) = self.bridge.take() {
-            let _ = bridge.join();
+            let _ = sync::join(bridge, Deadline::after(Duration::from_secs(1)));
         }
     }
 }
@@ -104,10 +108,10 @@ fn start_native_reader(core: &TerminalInputCore) -> io::Result<()> {
     use winapi::um::processenv::GetStdHandle;
     use winapi::um::winbase::STD_INPUT_HANDLE;
 
-    let mut worker = core
-        .worker
-        .lock()
-        .expect("terminal input worker mutex poisoned");
+    let deadline = Deadline::after(INPUT_STATE_BUDGET);
+    let lock_error = |error| io::Error::new(io::ErrorKind::TimedOut, error);
+    let mut worker = sync::lock_external_mutex(&core.worker, deadline, INPUT_STATE_BUDGET)
+        .map_err(lock_error)?;
     if worker.is_some() {
         return Ok(());
     }
@@ -126,6 +130,10 @@ fn start_native_reader(core: &TerminalInputCore) -> io::Result<()> {
         ));
     }
     let active_mode = native_terminal_input_mode(original_mode);
+    let mut state =
+        sync::lock_external_mutex(&core.state, deadline, INPUT_STATE_BUDGET).map_err(lock_error)?;
+    let mut console = sync::lock_external_mutex(&core.console, deadline, INPUT_STATE_BUDGET)
+        .map_err(lock_error)?;
     // SAFETY: `input_handle` is a console input handle (GetConsoleMode succeeded).
     if unsafe { SetConsoleMode(input_handle, active_mode) } == 0 {
         return Err(io::Error::last_os_error());
@@ -138,19 +146,15 @@ fn start_native_reader(core: &TerminalInputCore) -> io::Result<()> {
 
     core.stop.store(false, Ordering::Release);
     core.capturing.store(true, Ordering::Release);
-    {
-        let mut state = core.state.lock().expect("terminal input mutex poisoned");
-        state.events.clear();
-        state.closed = false;
-    }
-    *core
-        .console
-        .lock()
-        .expect("terminal input console mutex poisoned") = Some(ActiveTerminalInputCapture {
+    state.events.clear();
+    state.closed = false;
+    *console = Some(ActiveTerminalInputCapture {
         input_handle: input_handle as usize,
         original_mode,
         active_mode,
     });
+    drop(console);
+    drop(state);
 
     let state = Arc::clone(&core.state);
     let condvar = Arc::clone(&core.condvar);
@@ -233,10 +237,15 @@ fn read_console_input(
                     .collect();
                 let batch = translate_key_records(&mut pairer, &keys);
                 if !batch.is_empty() {
-                    let mut guard = state.lock().expect("terminal input mutex poisoned");
-                    guard.events.extend(batch);
-                    drop(guard);
-                    condvar.notify_all();
+                    if let Ok(mut guard) = sync::lock_external_mutex(
+                        &state,
+                        Deadline::after(INPUT_STATE_BUDGET),
+                        INPUT_STATE_BUDGET,
+                    ) {
+                        guard.events.extend(batch);
+                        drop(guard);
+                        condvar.notify_all();
+                    }
                 }
             }
             WAIT_TIMEOUT => continue,
@@ -251,10 +260,14 @@ fn read_console_input(
     }
 
     capturing.store(false, Ordering::Release);
-    let mut guard = state.lock().expect("terminal input mutex poisoned");
-    guard.closed = true;
+    if let Ok(mut guard) = sync::lock_external_mutex(
+        &state,
+        Deadline::after(INPUT_STATE_BUDGET),
+        INPUT_STATE_BUDGET,
+    ) {
+        guard.closed = true;
+    }
     condvar.notify_all();
-    drop(guard);
     append_native_terminal_input_trace_line(&format!(
         "[{:.6}] native_terminal_input worker_stop handle={input_handle}",
         unix_now_seconds(),
@@ -324,6 +337,9 @@ pub fn spawn_terminal_input_adapter_with_paste_format(
                     if !bytes.is_empty() && tx.send(bytes).is_err() {
                         break;
                     }
+                }
+                Err(TerminalInputError::Timeout) if bridge_core.stop.load(Ordering::Acquire) => {
+                    break
                 }
                 Err(TerminalInputError::Timeout) => continue,
                 Err(TerminalInputError::Closed) => break,

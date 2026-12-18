@@ -381,70 +381,13 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
     {
         return false;
     }
-    // First rollout (#3212): the broker and the daemon HTTP front end.
-    let Some(source) = filename
-        .split("crates/clud-bin/src/")
-        .last()
-        .filter(|source| *source != filename)
-    else {
+    // The Unix socket adapter implements the same boundary with OS-specific I/O.
+    let Some((_, source)) = filename.rsplit_once("crates/") else {
         return false;
     };
-    source.starts_with("gh_broker/")
-        || source == "serve_transport.rs"
-        || source == "codex_bridge.rs"
-        || source == "codex_history.rs"
-        || source.starts_with("toast/")
-        || source == "remote_connect/bridge.rs"
-        || source == "codex_upstream.rs"
-        || source == "backend_bootstrap.rs"
-        || source == "crash_report.rs"
-        || source == "launch_log.rs"
-        || source == "verbose_log.rs"
-        || source == "ctrl_c_track.rs"
-        || source == "computer_use/serve.rs"
-        || source == "computer_use/lazy_mcp.rs"
-        || source == "platform/unix/remote_shell.rs"
-        || source == "platform/unix/sudo_cache.rs"
-        || source == "secret_prompt/sudo_cache.rs"
-        || source == "secret_redaction/status.rs"
-        || source == "secret_redaction/stream.rs"
-        || source == "codex_bridge/socket.rs"
-        || source == "codex_bridge/codex_chat.rs"
-        || source == "gh_broker.rs"
-        || source.starts_with("daemon/http/")
-        || matches!(
-            source,
-            "daemon/board.rs"
-                | "daemon/board_client.rs"
-                | "daemon/gc_service.rs"
-                | "daemon/client_leases.rs"
-                | "daemon/client.rs"
-                | "daemon/checkout_claims.rs"
-                | "daemon/session_flags.rs"
-                | "daemon/client/tcp_rpc.rs"
-                | "daemon/rp_broker/client.rs"
-                | "daemon/server/tcp.rs"
-                | "daemon/server.rs"
-                | "daemon/worker_registry.rs"
-                | "daemon/worker/lifecycle.rs"
-                | "daemon/worker/tcp.rs"
-                | "daemon/worker_shared.rs"
-                | "daemon/attach.rs"
-                | "daemon/worker_wire_io.rs"
-                | "subprocess.rs"
-                | "config.rs"
-                | "daemon/api_turn_controller.rs"
-                | "pr_checks.rs"
-                | "test_runtime/cli.rs"
-                | "daemon/http.rs"
-                | "daemon/http_dashboard_state.rs"
-                | "daemon/http_info.rs"
-                | "daemon/http_proc_reap.rs"
-                | "daemon/http_response.rs"
-                | "daemon/api_http_client.rs"
-                | "daemon/api_http_types.rs"
-                | "daemon/api_session_http.rs"
-                | "daemon/api_session_lifecycle.rs"
-                | "daemon/souls_http.rs"
-        )
+    source.contains("/src/")
+        && source != "clud-bin/src/sync.rs"
+        && !source.starts_with("clud-bin/src/sync/")
+        && !source.starts_with("clud-bin/src/platform/unix/sync/")
+        && !source.starts_with("clud-bin/src/platform/windows/sync/")
 }

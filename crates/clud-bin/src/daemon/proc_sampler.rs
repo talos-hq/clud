@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::{Deadline, Mutex, WaitError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,9 @@ pub(super) const PARKED_SAMPLE_INTERVAL_MS: u64 = 30_000;
 /// refreshes, and covers the gap between a session registering and its first
 /// snapshot request.
 pub(super) const CONSUMER_IDLE_GRACE_MS: u64 = 30_000;
+
+const SNAPSHOT_LOCK_BUDGET: Duration = Duration::from_millis(50);
+const SNAPSHOT_HOLD_BUDGET: Duration = Duration::from_millis(100);
 
 const ORIGINATOR_SCAN_INTERVAL_MS: u64 = 30_000;
 pub(super) const DEAD_ROW_RETENTION_MS: u64 = 60_000;
@@ -128,7 +133,7 @@ pub(super) fn originator_scan_due(cadence: SampleCadence, interval_elapsed: bool
 
 #[derive(Clone)]
 pub(super) struct ProcSamplerHandle {
-    snapshot: Arc<Mutex<ProcTreeSnapshot>>,
+    snapshot: Arc<Mutex<Arc<ProcTreeSnapshot>>>,
     /// Wall-clock ms of the most recent [`Self::snapshot`] call. Read by the
     /// sampler thread to decide whether anyone is still watching.
     last_request_ms: Arc<AtomicU64>,
@@ -137,7 +142,7 @@ pub(super) struct ProcSamplerHandle {
 impl ProcSamplerHandle {
     pub(super) fn empty(interval_ms: u64) -> Self {
         Self {
-            snapshot: Arc::new(Mutex::new(ProcTreeSnapshot::empty(interval_ms))),
+            snapshot: Arc::new(Mutex::new(Arc::new(ProcTreeSnapshot::empty(interval_ms)))),
             // Start "just requested" so a daemon that comes up because someone
             // ran `clud top` samples fast immediately rather than parking
             // through the first grace window.
@@ -145,17 +150,21 @@ impl ProcSamplerHandle {
         }
     }
 
-    pub(super) fn snapshot(&self, include_dead_since_ms: u64) -> ProcTreeSnapshot {
+    pub(super) fn snapshot(
+        &self,
+        include_dead_since_ms: u64,
+    ) -> Result<ProcTreeSnapshot, WaitError> {
         // Recording before the read matters: it is what lets a parked sampler
         // notice the consumer on its next 100 ms wake instead of finishing a
         // 30 s sleep first.
         self.last_request_ms
             .store(unix_millis_now(), Ordering::Relaxed);
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .expect("proc sampler snapshot mutex poisoned")
-            .clone();
+        let current = Arc::clone(
+            &*self
+                .snapshot
+                .lock_for(Deadline::after(SNAPSHOT_LOCK_BUDGET), SNAPSHOT_HOLD_BUDGET)?,
+        );
+        let mut snapshot = current.as_ref().clone();
         snapshot.refresh_age();
         if include_dead_since_ms == 0 {
             // Unreaped zombies are still in the OS process table.
@@ -168,7 +177,7 @@ impl ProcSamplerHandle {
             });
         }
         snapshot.recompute_summary();
-        snapshot
+        Ok(snapshot)
     }
 }
 
@@ -201,10 +210,14 @@ pub(super) fn spawn_proc_sampler(
                     sampler.last_live_sessions,
                     CONSUMER_IDLE_GRACE_MS,
                 );
-                let next = sampler.sample(cadence_for_scan);
-                *snapshot
-                    .lock()
-                    .expect("proc sampler snapshot mutex poisoned") = next;
+                let next = Arc::new(sampler.sample(cadence_for_scan));
+                if let Ok(mut current) =
+                    snapshot.lock_for(Deadline::after(SNAPSHOT_LOCK_BUDGET), SNAPSHOT_HOLD_BUDGET)
+                {
+                    let previous = std::mem::replace(&mut *current, next);
+                    drop(current);
+                    drop(previous);
+                }
 
                 let requested_at = last_request_ms.load(Ordering::Relaxed);
                 let cadence = decide_cadence(
@@ -429,9 +442,13 @@ impl ProcSampler {
         // older than our own interval means we refresh only when the sweep has
         // not already done it for us, and vice versa — one host pass per
         // whichever cadence is tighter, instead of one each.
-        self.originator_cache = self
+        let Ok(scan) = self
             .env_scans
             .get("CLUD", Duration::from_millis(ORIGINATOR_SCAN_INTERVAL_MS))
+        else {
+            return;
+        };
+        self.originator_cache = scan
             .tagged
             .iter()
             .cloned()

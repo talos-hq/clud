@@ -364,7 +364,10 @@ fn run_stdio_child(command: &str, args: &[String], env: Vec<(String, String)>) -
         eprintln!("[clud] mcp serve: cannot start `{command}`: {error}");
         return 1;
     }
-    process.wait(None).unwrap_or(1)
+    // The proxied MCP server lives as long as its client; observe its exit
+    // in bounded intervals rather than an untimed wait (#3213).
+    crate::subprocess::wait_for_subprocess_exit(&process, std::time::Duration::from_secs(1))
+        .unwrap_or(1)
 }
 
 fn env_json(env: &[(String, String)]) -> serde_json::Map<String, serde_json::Value> {

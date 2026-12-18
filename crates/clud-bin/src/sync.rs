@@ -30,6 +30,11 @@ impl Deadline {
         )
     }
 
+    /// Reuse an absolute deadline already established by the caller.
+    pub(crate) const fn at(instant: Instant) -> Self {
+        Self(instant)
+    }
+
     /// Time left in this budget. Zero means it has elapsed.
     pub fn remaining(self) -> Duration {
         self.0.saturating_duration_since(Instant::now())
@@ -115,6 +120,10 @@ pub struct Mutex<T>(parking_lot::Mutex<T>);
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         Self(parking_lot::Mutex::new(value))
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
     }
 
     #[track_caller]
@@ -220,6 +229,36 @@ impl<T> RwLock<T> {
     }
 }
 
+/// Acquire a mutex exposed by a dependency whose type clud cannot replace.
+#[track_caller]
+pub(crate) fn lock_external_mutex<T>(
+    mutex: &std::sync::Mutex<T>,
+    deadline: Deadline,
+    hold_for: Duration,
+) -> Result<impl DerefMut<Target = T> + '_, WaitError> {
+    use std::sync::TryLockError;
+
+    let site = Location::caller();
+    loop {
+        let guard = match mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.remaining();
+                if remaining.is_zero() {
+                    return Err(WaitError::TimedOut);
+                }
+                thread::park_timeout(Duration::from_millis(1).min(remaining));
+                continue;
+            }
+        };
+        return Ok(WatchedGuard(
+            guard,
+            watchdog::Ticket::holding(site, hold_for),
+        ));
+    }
+}
+
 struct WatchedGuard<G>(
     G,
     #[expect(dead_code, reason = "tracks the guard through drop")] watchdog::Ticket,
@@ -244,6 +283,7 @@ pub struct DeadlineTcpStream {
     stream: TcpStream,
     read: Deadline,
     write: Deadline,
+    nonblocking: bool,
 }
 
 impl DeadlineTcpStream {
@@ -257,17 +297,28 @@ impl DeadlineTcpStream {
             stream,
             read,
             write,
+            nonblocking: false,
         }
     }
 
     /// Clone the socket with the same deadline values. Each wrapper can
     /// subsequently set its own read and write budgets.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self::from_stream(
-            self.stream.try_clone()?,
-            self.read,
-            self.write,
-        ))
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+            read: self.read,
+            write: self.write,
+            nonblocking: self.nonblocking,
+        })
+    }
+
+    /// Hand off to a readiness-driven caller after establishing the stream.
+    /// Do this before sharing or cloning the underlying socket.
+    pub(crate) fn make_nonblocking(&mut self) -> io::Result<()> {
+        self.stream.set_nonblocking(true)?;
+        self.nonblocking = true;
+        let _ = self.stream.set_nodelay(true);
+        Ok(())
     }
 
     pub fn set_read_deadline(&mut self, deadline: Deadline) {
@@ -296,6 +347,9 @@ fn io_budget(deadline: Deadline) -> io::Result<Duration> {
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.nonblocking {
+            return self.stream.read(buf);
+        }
         tolerate_disconnected(self.stream.set_read_timeout(Some(io_budget(self.read)?)))?;
         self.stream.read(buf).map_err(normalize_socket_timeout)
     }
@@ -303,6 +357,9 @@ impl Read for DeadlineTcpStream {
 
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.nonblocking {
+            return self.stream.write(buf);
+        }
         tolerate_disconnected(self.stream.set_write_timeout(Some(io_budget(self.write)?)))?;
         self.stream.write(buf).map_err(normalize_socket_timeout)
     }

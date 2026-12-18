@@ -6,7 +6,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,9 +16,14 @@ use running_process::{
 };
 
 use crate::platform::host;
+use crate::sync::{Deadline, RwLock};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const POSIX_LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(3);
+const SNAPSHOT_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const SNAPSHOT_HOLD_BUDGET: Duration = Duration::from_millis(250);
+
+type EnvironmentValues = Vec<(String, String)>;
 
 static LOGIN_ENV: OnceLock<LoginEnvironment> = OnceLock::new();
 
@@ -29,32 +34,35 @@ static LOGIN_ENV: OnceLock<LoginEnvironment> = OnceLock::new();
 /// created with. A refresh therefore cannot alter a live session's child env.
 #[derive(Clone)]
 pub(super) struct LoginEnvironment {
-    values: Arc<RwLock<Vec<(String, String)>>>,
+    values: Arc<RwLock<Arc<EnvironmentValues>>>,
 }
 
 impl LoginEnvironment {
     fn new() -> Self {
         let initial = materialize().unwrap_or_else(|_| std::env::vars().collect());
         Self {
-            values: Arc::new(RwLock::new(initial)),
+            values: Arc::new(RwLock::new(Arc::new(initial))),
         }
     }
 
-    fn refresh_and_snapshot(&self) -> Vec<(String, String)> {
+    fn refresh_and_snapshot(&self) -> io::Result<Arc<EnvironmentValues>> {
         if let Ok(fresh) = materialize() {
-            *self
+            let fresh = Arc::new(fresh);
+            if let Ok(mut current) = self
                 .values
-                .write()
-                .expect("login environment lock poisoned") = fresh;
+                .write_for(Deadline::after(SNAPSHOT_LOCK_BUDGET), SNAPSHOT_HOLD_BUDGET)
+            {
+                let previous = std::mem::replace(&mut *current, Arc::clone(&fresh));
+                drop(current);
+                drop(previous);
+            }
+            return Ok(fresh);
         }
-        self.snapshot()
-    }
 
-    fn snapshot(&self) -> Vec<(String, String)> {
         self.values
-            .read()
-            .expect("login environment lock poisoned")
-            .clone()
+            .read_for(Deadline::after(SNAPSHOT_LOCK_BUDGET), SNAPSHOT_HOLD_BUDGET)
+            .map(|current| Arc::clone(&current))
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))
     }
 }
 
@@ -81,11 +89,11 @@ pub(super) fn start_refreshing(shutdown_requested: Arc<AtomicBool>) {
 /// Refresh immediately at session admission, then return the immutable base to
 /// persist in that worker's spec. The fallback is intentionally the daemon's
 /// inherited env only for direct unit dispatches that do not run `run_daemon`.
-pub(super) fn snapshot_for_new_session() -> Vec<(String, String)> {
-    let mut base = LOGIN_ENV
-        .get()
-        .map(LoginEnvironment::refresh_and_snapshot)
-        .unwrap_or_else(|| std::env::vars().collect());
+pub(super) fn snapshot_for_new_session() -> io::Result<EnvironmentValues> {
+    let mut base = match LOGIN_ENV.get() {
+        Some(environment) => environment.refresh_and_snapshot()?.as_ref().clone(),
+        None => std::env::vars().collect(),
+    };
 
     // These values describe the daemon's own protocol and lifecycle rather
     // than the client shell. Keep them above the login floor, but do not carry
@@ -95,7 +103,7 @@ pub(super) fn snapshot_for_new_session() -> Vec<(String, String)> {
             replace(&mut base, key, value);
         }
     }
-    base
+    Ok(base)
 }
 
 fn materialize() -> io::Result<Vec<(String, String)>> {

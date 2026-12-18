@@ -620,7 +620,15 @@ impl SessionLock {
             .write(true)
             .open(&lock)
             .ok()
-            .filter(|file| FileExt::lock_exclusive(file).is_ok());
+            .filter(|file| {
+                // A hook must never stall the agent: on contention past this
+                // budget the hint is skipped for this call (#3213).
+                FileExt::lock_exclusive_until(
+                    file,
+                    crate::sync::Deadline::after(std::time::Duration::from_secs(2)),
+                )
+                .is_ok()
+            });
         Self(file)
     }
 }

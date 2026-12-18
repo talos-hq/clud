@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 /// sibling clones.
 pub fn probe_socket_dead(stream: &TcpStream, attached_at: Instant) -> bool {
     let mut buf = [0u8; 1];
-    stream.set_nonblocking(true).ok();
+    if stream.set_nonblocking(true).is_err() {
+        return attached_at.elapsed() > Duration::from_secs(10);
+    }
     let dead = match stream.peek(&mut buf) {
         Ok(0) => true,
         Ok(_) => false,

@@ -64,18 +64,12 @@ impl Channel {
 impl Read for Channel {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.offset >= self.pending.len() {
-            let next = match self.timeout.get() {
-                Some(timeout) => match self.incoming.recv_timeout(timeout) {
-                    Ok(chunk) => chunk,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        return Err(io::ErrorKind::TimedOut.into())
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
-                },
-                None => match self.incoming.recv() {
-                    Ok(chunk) => chunk,
-                    Err(_) => return Ok(0),
-                },
+            let timeout = self.timeout.get().unwrap_or(Duration::from_secs(15));
+            let deadline = crate::sync::Deadline::after(timeout);
+            let next = match crate::sync::recv(&self.incoming, deadline) {
+                Ok(chunk) => chunk,
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
             };
             self.pending = next;
             self.offset = 0;

@@ -19,10 +19,11 @@ pub use linux::{play_cue, MicCapture};
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{self, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::linux_capture::LinuxCapture;
+    use crate::sync::Mutex;
     use crate::voice::audio::TARGET_SAMPLE_RATE;
 
     /// The terminal bell; Linux plays no tone in-process.

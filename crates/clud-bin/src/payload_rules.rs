@@ -55,8 +55,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
+
+use crate::sync::{Deadline, Mutex};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -762,7 +764,12 @@ pub fn active() -> Option<Arc<PayloadRules>> {
     let source = resolve_source()?;
     let (modified, len) = fingerprint(source.path());
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().ok()?;
+    let mut guard = cache
+        .lock_for(
+            Deadline::after(std::time::Duration::from_millis(100)),
+            std::time::Duration::from_secs(1),
+        )
+        .ok()?;
     if let Some(cached) = guard.as_ref() {
         if cached.source == source && cached.modified == modified && cached.len == len {
             return Some(Arc::clone(&cached.rules));

@@ -859,7 +859,10 @@ fn lock_file(path: &Path) -> Result<File, ApiSessionStoreError> {
         .read(true)
         .write(true)
         .open(path)?;
-    FileExt::lock_exclusive(&file)?;
+    FileExt::lock_exclusive_until(
+        &file,
+        crate::sync::Deadline::after(std::time::Duration::from_secs(2)),
+    )?;
     Ok(file)
 }
 

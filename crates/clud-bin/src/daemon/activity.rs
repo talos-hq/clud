@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A point-in-time view of daemon work that can prevent idle shutdown.
@@ -10,12 +10,41 @@ pub(super) struct ActivitySnapshot {
     pub active_jobs: usize,
 }
 
+/// Measures activity against a monotonic, launch-local origin. Concurrent
+/// callers cannot overwrite newer activity with an older observation.
+pub(super) struct ActivityClock {
+    origin: Instant,
+    latest_ns: AtomicU64,
+}
+
+impl ActivityClock {
+    pub(super) fn new(origin: Instant) -> Self {
+        Self {
+            origin,
+            latest_ns: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn note_activity(&self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.origin).as_nanos();
+        self.latest_ns.fetch_max(
+            u64::try_from(elapsed).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+
+    pub(super) fn idle_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.origin)
+            .saturating_sub(Duration::from_nanos(self.latest_ns.load(Ordering::Acquire)))
+    }
+}
+
 /// Shared daemon liveness activity. Workers and foreground client leases stay
 /// owned by their established registries; their counts are supplied to the
 /// predicate so this tracker cannot accidentally duplicate either lifecycle.
 #[derive(Clone)]
 pub(super) struct DaemonActivity {
-    last_activity: Arc<Mutex<Instant>>,
+    last_activity: Arc<ActivityClock>,
     active_connections: Arc<AtomicUsize>,
     active_jobs: Arc<AtomicUsize>,
 }
@@ -23,17 +52,14 @@ pub(super) struct DaemonActivity {
 impl DaemonActivity {
     pub(super) fn new(now: Instant) -> Self {
         Self {
-            last_activity: Arc::new(Mutex::new(now)),
+            last_activity: Arc::new(ActivityClock::new(now)),
             active_connections: Arc::new(AtomicUsize::new(0)),
             active_jobs: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub(super) fn note_activity(&self, now: Instant) {
-        *self
-            .last_activity
-            .lock()
-            .expect("daemon activity mutex poisoned") = now;
+        self.last_activity.note_activity(now);
     }
 
     pub(super) fn start_connection(&self) -> ActiveWorkGuard {
@@ -45,11 +71,11 @@ impl DaemonActivity {
     }
 
     fn start(&self, kind: WorkKind) -> ActiveWorkGuard {
-        self.note_activity(Instant::now());
         match kind {
             WorkKind::Connection => self.active_connections.fetch_add(1, Ordering::AcqRel),
             WorkKind::Job => self.active_jobs.fetch_add(1, Ordering::AcqRel),
         };
+        self.note_activity(Instant::now());
         ActiveWorkGuard {
             activity: self.clone(),
             kind,
@@ -57,14 +83,12 @@ impl DaemonActivity {
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> ActivitySnapshot {
-        let last_activity = *self
-            .last_activity
-            .lock()
-            .expect("daemon activity mutex poisoned");
+        let active_connections = self.active_connections.load(Ordering::Acquire);
+        let active_jobs = self.active_jobs.load(Ordering::Acquire);
         ActivitySnapshot {
-            idle_for: now.saturating_duration_since(last_activity),
-            active_connections: self.active_connections.load(Ordering::Acquire),
-            active_jobs: self.active_jobs.load(Ordering::Acquire),
+            idle_for: self.last_activity.idle_for(now),
+            active_connections,
+            active_jobs,
         }
     }
 }
@@ -82,6 +106,7 @@ pub(super) struct ActiveWorkGuard {
 
 impl Drop for ActiveWorkGuard {
     fn drop(&mut self) {
+        self.activity.note_activity(Instant::now());
         match self.kind {
             WorkKind::Connection => self
                 .activity
@@ -89,7 +114,6 @@ impl Drop for ActiveWorkGuard {
                 .fetch_sub(1, Ordering::AcqRel),
             WorkKind::Job => self.activity.active_jobs.fetch_sub(1, Ordering::AcqRel),
         };
-        self.activity.note_activity(Instant::now());
     }
 }
 
@@ -120,6 +144,18 @@ mod tests {
             active_connections: 0,
             active_jobs: 0,
         }
+    }
+
+    #[test]
+    fn an_older_activity_observation_cannot_make_the_daemon_idle() {
+        let start = Instant::now();
+        let clock = ActivityClock::new(start);
+        clock.note_activity(start + Duration::from_secs(5));
+        clock.note_activity(start + Duration::from_secs(1));
+        assert_eq!(
+            clock.idle_for(start + Duration::from_secs(6)),
+            Duration::from_secs(1)
+        );
     }
 
     #[test]

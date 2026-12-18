@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use super::activity::ActivityClock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -28,42 +30,33 @@ pub(super) enum TestExpiryReason {
 
 #[derive(Clone)]
 pub(super) struct TestRuntimeActivity {
-    last_activity: Arc<Mutex<Instant>>,
+    last_activity: Arc<ActivityClock>,
     active_requests: Arc<AtomicUsize>,
 }
 
 impl TestRuntimeActivity {
     pub(super) fn new(now: Instant) -> Self {
         Self {
-            last_activity: Arc::new(Mutex::new(now)),
+            last_activity: Arc::new(ActivityClock::new(now)),
             active_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub(super) fn note_activity(&self, now: Instant) {
-        *self
-            .last_activity
-            .lock()
-            .expect("test runtime activity mutex poisoned") = now;
+        self.last_activity.note_activity(now);
     }
 
     pub(super) fn start_request(&self) -> TestRuntimeRequestGuard {
-        self.note_activity(Instant::now());
         self.active_requests.fetch_add(1, Ordering::AcqRel);
+        self.note_activity(Instant::now());
         TestRuntimeRequestGuard {
             activity: self.clone(),
         }
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> (Duration, usize) {
-        let last = *self
-            .last_activity
-            .lock()
-            .expect("test runtime activity mutex poisoned");
-        (
-            now.saturating_duration_since(last),
-            self.active_requests.load(Ordering::Acquire),
-        )
+        let active_requests = self.active_requests.load(Ordering::Acquire);
+        (self.last_activity.idle_for(now), active_requests)
     }
 }
 

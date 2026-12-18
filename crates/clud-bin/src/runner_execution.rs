@@ -198,7 +198,7 @@ pub fn run_plan_pty(
         dnd_enabled,
         plan.backend == Backend::Antigravity,
     );
-    let dnd_shared = dnd_rx.map(|rx| std::sync::Arc::new(std::sync::Mutex::new(rx)));
+    let dnd_shared = dnd_rx.map(shared_receiver);
 
     let statusline = toast_cfg
         .claude_statusline
@@ -412,7 +412,7 @@ pub fn run_plan_pty(
             }
             None => (None, None),
         };
-        let extra_rx = merge_extra_rx(dnd_for_iteration, console_input_rx);
+        let (extra_rx, _input_forwarders) = merge_extra_rx(dnd_for_iteration, console_input_rx);
         // #1181: only Codex gets the bare-LF -> CRLF output filter; see
         // `codex_lf.rs` for why it must stay off for every other backend.
         let normalize_bare_lf = matches!(plan.backend, crate::backend::Backend::Codex);

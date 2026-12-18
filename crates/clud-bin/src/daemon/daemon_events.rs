@@ -1,9 +1,9 @@
+use crate::sync::{Deadline, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
@@ -47,9 +47,32 @@ fn base_event(op: &str) -> Map<String, Value> {
 }
 
 fn append_event_line(path: &Path, event: &Value) -> io::Result<()> {
+    // Buffer the entire JSON object + trailing newline into one allocation
+    // so we issue a single `write_all` (#378). Without this,
+    // `serde_json::to_writer` emits many small `write_all` calls and a
+    // concurrent reader doing `read_to_string` can hit EOF mid-object,
+    // producing the `EOF while parsing an object` failure the rp_broker /
+    // reap-orphans tests saw on Linux ARM and macOS ARM.
+    let mut event = event.clone();
+    crate::secret_redaction::redact_record_fields(
+        &mut event,
+        &["error", "write_error", "wait_error"],
+    );
+    if matches!(
+        event.get("op").and_then(Value::as_str),
+        Some("adopt_kill_accepted" | "adopt_kill_started" | "adopt_kill_finished")
+    ) {
+        crate::secret_redaction::redact_record_fields(&mut event, &["reason"]);
+    }
+    let mut buf = serde_json::to_vec(&event)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    buf.push(b'\n');
     let mut writer = WRITER
-        .lock()
-        .map_err(|_| io::Error::other("daemon event log writer lock poisoned"))?;
+        .lock_for(
+            Deadline::after(Duration::from_millis(100)),
+            Duration::from_secs(1),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     if writer.as_ref().is_some_and(|cached| cached.path != path) {
         *writer = None;
     }
@@ -71,26 +94,6 @@ fn append_event_line(path: &Path, event: &Value) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("missing daemon event log parent"))?;
     fs::create_dir_all(parent)?;
-    // Buffer the entire JSON object + trailing newline into one allocation
-    // so we issue a single `write_all` (#378). Without this,
-    // `serde_json::to_writer` emits many small `write_all` calls and a
-    // concurrent reader doing `read_to_string` can hit EOF mid-object,
-    // producing the `EOF while parsing an object` failure the rp_broker /
-    // reap-orphans tests saw on Linux ARM and macOS ARM.
-    let mut event = event.clone();
-    crate::secret_redaction::redact_record_fields(
-        &mut event,
-        &["error", "write_error", "wait_error"],
-    );
-    if matches!(
-        event.get("op").and_then(Value::as_str),
-        Some("adopt_kill_accepted" | "adopt_kill_started" | "adopt_kill_finished")
-    ) {
-        crate::secret_redaction::redact_record_fields(&mut event, &["reason"]);
-    }
-    let mut buf = serde_json::to_vec(&event)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    buf.push(b'\n');
     if writer.is_none() {
         *writer = Some(CachedWriter {
             path: path.to_path_buf(),
