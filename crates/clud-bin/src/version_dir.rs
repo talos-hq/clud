@@ -31,7 +31,7 @@ use crate::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
-use kernal_api::hash::Sha256Hasher as Sha256;
+use kernal_api::hash::{Blake3Hasher, Sha256Hasher as Sha256};
 
 use crate::alias_link::{self, Method};
 
@@ -46,7 +46,9 @@ pub const SERVICE_PREFIX: &str = "clud-";
 
 const LOCK_FILE: &str = ".lock";
 const GC_MARKER: &str = ".last-gc";
-const HASH_MEMO_DIR: &str = ".image-hash";
+/// Renamed with the move to BLAKE3 (#3336) so a SHA-256 memo is never
+/// read back as this build's hash.
+const HASH_MEMO_DIR: &str = ".image-blake3";
 const LEASE_FILE: &str = ".lease";
 const LAST_USED: &str = "last-used";
 const GC_PREFIX: &str = ".gc-";
@@ -87,9 +89,13 @@ fn root_of(home: &Path) -> PathBuf {
     home.join(ROOT_SUBDIR)
 }
 
+/// BLAKE3, not SHA-256: this reads the whole executable (hundreds of MB for a
+/// debug build) on the first launch under each home, and kernal-api's
+/// SHA-256 is a portable scalar loop while its BLAKE3 uses SIMD. The scalar
+/// path added seconds to every fresh-home launch (#3336).
 fn hash_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Blake3Hasher::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
