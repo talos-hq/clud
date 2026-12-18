@@ -133,6 +133,11 @@ struct UsageSlot {
     usage: Option<StatusUsage>,
 }
 
+/// See [`StatusStateWriter::lock_state`].
+const STATE_LOCK_BUDGET: Duration = Duration::from_secs(2);
+/// See [`StatusStateWriter::write`].
+const FILE_WRITE_BUDGET: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Default)]
 struct StatusWriterState {
     board: ToastBoard,
@@ -296,10 +301,14 @@ impl StatusStateWriter {
         let _ = self.write();
     }
 
+    /// The state lock guards only in-memory bookkeeping (no I/O), so a
+    /// waiter is behind at most a few short critical sections. The budget
+    /// stays far above that: a timeout silently drops the update, and a
+    /// dropped usage snapshot undercounts the statusline (#3329).
     #[track_caller]
     fn lock_state(&self) -> Result<MutexGuard<'_, StatusWriterState>, WaitError> {
         self.state.lock_for(
-            Deadline::after(Duration::from_millis(25)),
+            Deadline::after(STATE_LOCK_BUDGET),
             Duration::from_millis(100),
         )
     }
@@ -308,12 +317,12 @@ impl StatusStateWriter {
         let timeout = |error| io::Error::new(io::ErrorKind::TimedOut, error);
         // Serialize the snapshot and rename together so an older publication
         // cannot overwrite a newer one or race on the shared temporary file.
+        // The holder does filesystem I/O, which a loaded host can stall for
+        // well over 100 ms. Losing this lock would leave the newest snapshot
+        // unwritten, so the budget covers slow disks, not just contention.
         let _write = self
             .file_write
-            .lock_for(
-                Deadline::after(Duration::from_millis(100)),
-                Duration::from_secs(1),
-            )
+            .lock_for(Deadline::after(FILE_WRITE_BUDGET), Duration::from_secs(1))
             .map_err(timeout)?;
         let mut current = self.lock_state().map_err(timeout)?;
         let now = Instant::now();

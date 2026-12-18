@@ -604,6 +604,35 @@ fn a_delayed_older_usage_snapshot_cannot_replace_newer_totals() {
 }
 
 #[test]
+fn a_usage_snapshot_survives_a_briefly_held_state_lock() {
+    // Under load a completion worker can find the state lock held past the
+    // old 25 ms budget; the update was then silently dropped and the
+    // statusline undercounted requests (#3329).
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let writer = std::sync::Arc::new(writer_in(dir.path(), 17));
+    let usage = StatusUsage {
+        provider: "codex".into(),
+        model: "gpt-5.6-terra".into(),
+        request_count: 1,
+        cached_input_tokens: 0,
+        uncached_input_tokens: 10,
+        output_tokens: 1,
+        cache_health: "healthy".into(),
+        generation: 0,
+    };
+    let held = writer.lock_state().unwrap();
+    let publisher = {
+        let writer = std::sync::Arc::clone(&writer);
+        let usage = usage.clone();
+        std::thread::spawn(move || writer.publish_usage(usage))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    publisher.join().unwrap();
+    assert_eq!(read_live_usage(writer.path(), now_ms()), Some(usage));
+}
+
+#[test]
 fn the_command_quotes_paths_and_carries_the_chain_losslessly() {
     let chain = "bash ~/.claude/statusline.sh | tr 'a' \"b\"";
     let cmd = statusline_command(
