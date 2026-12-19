@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-18T10:45:48Z",
+  "generated_at": "2026-12-19T10:16:17Z",
   "source": "https://openrouter.ai/api/v1/models",
   "pricing_estimate": {
     "label": "lowest-priced eligible models by weighted token-mix estimate; not a quality ranking",
@@ -177,6 +177,29 @@
       "input_price_per_token": 7.8e-07,
       "output_price_per_token": 2.34e-06,
       "cached_input_price_per_token": 2.574e-08,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": false,
+      "reasoning": {
+        "supported_efforts": null,
+        "default_effort": null,
+        "default_enabled": true,
+        "mandatory": true
+      },
+      "supports_vision": false,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
+      "id": "amazon/ergo-1.0:batch",
+      "name": "Amazon Ergo (batch)",
+      "provider": "amazon",
+      "context_length": 1048576,
+      "input_price_per_token": 5e-07,
+      "output_price_per_token": 1.5e-06,
+      "cached_input_price_per_token": 1.5e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -1574,9 +1597,9 @@
       "name": "DeepSeek: DeepSeek V3",
       "provider": "deepseek",
       "context_length": 163840,
-      "input_price_per_token": 3.2e-07,
-      "output_price_per_token": 8.9e-07,
-      "cached_input_price_per_token": 3.2e-07,
+      "input_price_per_token": 2.574e-07,
+      "output_price_per_token": 1.0287e-06,
+      "cached_input_price_per_token": 2.574e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -1846,7 +1869,7 @@
       "name": "DeepSeek: DeepSeek V4 Pro 0423",
       "provider": "deepseek",
       "context_length": 1048576,
-      "input_price_per_token": 8.88188e-07,
+      "input_price_per_token": 8.81228e-07,
       "output_price_per_token": 1.5082e-06,
       "cached_input_price_per_token": 2e-07,
       "supports_tools": true,
@@ -2014,8 +2037,8 @@
       "provider": "deepseek",
       "context_length": 1048576,
       "input_price_per_token": 3.4e-08,
-      "output_price_per_token": 4.6e-07,
-      "cached_input_price_per_token": 9e-09,
+      "output_price_per_token": 7.5e-07,
+      "cached_input_price_per_token": 1.65e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -2041,10 +2064,10 @@
       "name": "DeepSeek: DeepSeek V4.1 Flash 1214 (batch)",
       "provider": "deepseek",
       "context_length": 1048576,
-      "input_price_per_token": 5e-08,
-      "output_price_per_token": 1.5e-07,
-      "cached_input_price_per_token": 0.0,
-      "supports_tools": false,
+      "input_price_per_token": 4.8e-08,
+      "output_price_per_token": 1.9e-07,
+      "cached_input_price_per_token": 2e-09,
+      "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
       "supports_reasoning": true,
@@ -2061,19 +2084,17 @@
         "mandatory": false
       },
       "supports_vision": true,
-      "eligible_for_coding": false,
-      "ineligibility_reasons": [
-        "requires tools and tool_choice support"
-      ]
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1214:tee",
       "name": "DeepSeek: DeepSeek V4.1 Flash 1214 (TEE)",
       "provider": "deepseek",
       "context_length": 1048576,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 1.45e-06,
-      "cached_input_price_per_token": 1e-08,
+      "input_price_per_token": 5.5e-07,
+      "output_price_per_token": 1.4e-06,
+      "cached_input_price_per_token": 7.7e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -3131,6 +3152,64 @@
       "ineligibility_reasons": []
     },
     {
+      "id": "google/gemini-helium",
+      "name": "Google: Gemini Helium",
+      "provider": "google",
+      "context_length": 1048576,
+      "input_price_per_token": 1.5e-06,
+      "output_price_per_token": 7.5e-06,
+      "cached_input_price_per_token": 7.5e-08,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "minimal"
+        ],
+        "default_effort": "medium",
+        "default_enabled": null,
+        "mandatory": true
+      },
+      "supports_vision": true,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
+      "id": "google/gemini-helium:batch",
+      "name": "Google: Gemini Helium (batch)",
+      "provider": "google",
+      "context_length": 1048576,
+      "input_price_per_token": 7.5e-07,
+      "output_price_per_token": 3.75e-06,
+      "cached_input_price_per_token": 3.75e-08,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "minimal"
+        ],
+        "default_effort": "medium",
+        "default_enabled": null,
+        "mandatory": true
+      },
+      "supports_vision": true,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
       "id": "google/gemini-nano-banana-2.1",
       "name": "Google: Nano Banana 2.1",
       "provider": "google",
@@ -3369,9 +3448,9 @@
       "name": "Google: Gemma 4 26B A4B",
       "provider": "google",
       "context_length": 262144,
-      "input_price_per_token": 3.2878e-08,
-      "output_price_per_token": 1.20553e-07,
-      "cached_input_price_per_token": 9.225e-09,
+      "input_price_per_token": 5.625e-08,
+      "output_price_per_token": 1.6875e-07,
+      "cached_input_price_per_token": 2.8125e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -3415,9 +3494,9 @@
       "name": "Google: Gemma 4 26B A4B  (TEE)",
       "provider": "google",
       "context_length": 262144,
-      "input_price_per_token": 4e-08,
-      "output_price_per_token": 1.46e-07,
-      "cached_input_price_per_token": 1.08e-08,
+      "input_price_per_token": 3.2e-08,
+      "output_price_per_token": 1.17e-07,
+      "cached_input_price_per_token": 8.64e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -3483,10 +3562,10 @@
       "id": "google/gemma-4-31b-it:tee",
       "name": "Google: Gemma 4 31B (TEE)",
       "provider": "google",
-      "context_length": 131072,
-      "input_price_per_token": 1.2e-07,
-      "output_price_per_token": 3.7e-07,
-      "cached_input_price_per_token": 7.08e-08,
+      "context_length": 262144,
+      "input_price_per_token": 9.6e-08,
+      "output_price_per_token": 2.96e-07,
+      "cached_input_price_per_token": 5.664e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4138,13 +4217,43 @@
       "ineligibility_reasons": []
     },
     {
+      "id": "meta/muse-glimmer-1.5",
+      "name": "Meta: Muse Glimmer 1.5",
+      "provider": "meta",
+      "context_length": 1048576,
+      "input_price_per_token": 3e-07,
+      "output_price_per_token": 1.2e-06,
+      "cached_input_price_per_token": 4e-08,
+      "supports_tools": false,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "default_effort": "medium",
+        "default_enabled": null,
+        "mandatory": true
+      },
+      "supports_vision": true,
+      "eligible_for_coding": false,
+      "ineligibility_reasons": [
+        "requires tools and tool_choice support"
+      ]
+    },
+    {
       "id": "meta/muse-glimmer-30b",
       "name": "Meta: Muse Glimmer 30B",
       "provider": "meta",
       "context_length": 131072,
-      "input_price_per_token": 1.3e-07,
-      "output_price_per_token": 9e-07,
-      "cached_input_price_per_token": 2e-08,
+      "input_price_per_token": 3e-07,
+      "output_price_per_token": 1.2e-06,
+      "cached_input_price_per_token": 4e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -5206,6 +5315,36 @@
       "ineligibility_reasons": []
     },
     {
+      "id": "moonshotai/kimi-k3:tee",
+      "name": "MoonshotAI: Kimi K3 (TEE)",
+      "provider": "moonshotai",
+      "context_length": 1048576,
+      "input_price_per_token": 1.85e-06,
+      "output_price_per_token": 9.5e-06,
+      "cached_input_price_per_token": 1.40045e-07,
+      "supports_tools": false,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "max",
+          "high",
+          "low",
+          "none"
+        ],
+        "default_effort": "max",
+        "default_enabled": true,
+        "mandatory": false
+      },
+      "supports_vision": true,
+      "eligible_for_coding": false,
+      "ineligibility_reasons": [
+        "requires tools and tool_choice support"
+      ]
+    },
+    {
       "id": "morph/morph-v3-fast",
       "name": "Morph: Morph V3 Fast",
       "provider": "morph",
@@ -5300,6 +5439,29 @@
         "mandatory": false
       },
       "supports_vision": false,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
+      "id": "nex-agi/nex-ic",
+      "name": "Nex AGI: Nex-IC",
+      "provider": "nex-agi",
+      "context_length": 262144,
+      "input_price_per_token": 6e-07,
+      "output_price_per_token": 2.4e-06,
+      "cached_input_price_per_token": 1.2e-08,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": false,
+      "reasoning": {
+        "supported_efforts": null,
+        "default_effort": null,
+        "default_enabled": null,
+        "mandatory": false
+      },
+      "supports_vision": true,
       "eligible_for_coding": true,
       "ineligibility_reasons": []
     },
@@ -5459,10 +5621,10 @@
       "id": "nvidia/nemotron-3.5-lightning",
       "name": "NVIDIA: Nemotron 3.5 Lightning",
       "provider": "nvidia",
-      "context_length": 1048576,
-      "input_price_per_token": 3e-08,
-      "output_price_per_token": 1.5e-07,
-      "cached_input_price_per_token": 6e-09,
+      "context_length": 262144,
+      "input_price_per_token": 2e-08,
+      "output_price_per_token": 9.6e-08,
+      "cached_input_price_per_token": 1e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -8001,9 +8163,9 @@
       "name": "OpenAI: gpt-oss-120b",
       "provider": "openai",
       "context_length": 131072,
-      "input_price_per_token": 9e-08,
-      "output_price_per_token": 3.6e-07,
-      "cached_input_price_per_token": 9e-08,
+      "input_price_per_token": 3.7e-08,
+      "output_price_per_token": 1.7e-07,
+      "cached_input_price_per_token": 1.85e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -8511,6 +8673,60 @@
       "ineligibility_reasons": [
         "requires tools and tool_choice support"
       ]
+    },
+    {
+      "id": "prime-intellect/intellect-4",
+      "name": "Prime Intellect: INTELLECT-4",
+      "provider": "prime-intellect",
+      "context_length": 1048576,
+      "input_price_per_token": 1e-07,
+      "output_price_per_token": 4e-07,
+      "cached_input_price_per_token": 1e-08,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "max",
+          "high",
+          "low"
+        ],
+        "default_effort": "max",
+        "default_enabled": null,
+        "mandatory": true
+      },
+      "supports_vision": false,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
+      "id": "prime-intellect/intellect-4:free",
+      "name": "Prime Intellect: INTELLECT-4 (free)",
+      "provider": "prime-intellect",
+      "context_length": 1048576,
+      "input_price_per_token": 0.0,
+      "output_price_per_token": 0.0,
+      "cached_input_price_per_token": 0.0,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "max",
+          "high",
+          "low"
+        ],
+        "default_effort": "max",
+        "default_enabled": null,
+        "mandatory": true
+      },
+      "supports_vision": false,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
     },
     {
       "id": "prism-ml/ternary-bonsai-2-27b",
@@ -9077,9 +9293,9 @@
       "name": "Qwen: Qwen3.5-9B",
       "provider": "qwen",
       "context_length": 262144,
-      "input_price_per_token": 8.5e-08,
-      "output_price_per_token": 1.25e-07,
-      "cached_input_price_per_token": 7.65e-08,
+      "input_price_per_token": 4.2e-08,
+      "output_price_per_token": 6.1e-08,
+      "cached_input_price_per_token": 3.7e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -9403,9 +9619,9 @@
       "name": "Qwen: Qwen3.8 27B",
       "provider": "qwen",
       "context_length": 1024000,
-      "input_price_per_token": 4e-08,
-      "output_price_per_token": 1.35e-06,
-      "cached_input_price_per_token": 1.8e-08,
+      "input_price_per_token": 6e-08,
+      "output_price_per_token": 1.96e-06,
+      "cached_input_price_per_token": 5.9e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -9620,9 +9836,37 @@
       "name": "Qwen: Qwen4 35B A3B",
       "provider": "qwen",
       "context_length": 1048576,
-      "input_price_per_token": 6e-08,
-      "output_price_per_token": 3.6e-07,
-      "cached_input_price_per_token": 3e-09,
+      "input_price_per_token": 2e-08,
+      "output_price_per_token": 1.5e-07,
+      "cached_input_price_per_token": 2e-08,
+      "supports_tools": true,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "xhigh",
+          "high",
+          "low",
+          "none"
+        ],
+        "default_effort": "high",
+        "default_enabled": true,
+        "mandatory": false
+      },
+      "supports_vision": true,
+      "eligible_for_coding": true,
+      "ineligibility_reasons": []
+    },
+    {
+      "id": "qwen/qwen4-35b-a3b:batch",
+      "name": "Qwen: Qwen4 35B A3B (batch)",
+      "provider": "qwen",
+      "context_length": 1048576,
+      "input_price_per_token": 3e-08,
+      "output_price_per_token": 1.8e-07,
+      "cached_input_price_per_token": 2e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -9648,9 +9892,9 @@
       "name": "Qwen: Qwen4 35B A3B (TEE)",
       "provider": "qwen",
       "context_length": 1048576,
-      "input_price_per_token": 3.6e-08,
-      "output_price_per_token": 2.2e-07,
-      "cached_input_price_per_token": 1.8e-09,
+      "input_price_per_token": 2.9e-08,
+      "output_price_per_token": 1.75e-07,
+      "cached_input_price_per_token": 1.45e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11078,29 +11322,6 @@
       "ineligibility_reasons": []
     },
     {
-      "id": "z-ai/glm-4.5",
-      "name": "Z.ai: GLM 4.5",
-      "provider": "z-ai",
-      "context_length": 131072,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 2.2e-06,
-      "cached_input_price_per_token": 1.1e-07,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": false,
-      "reasoning": {
-        "supported_efforts": null,
-        "default_effort": null,
-        "default_enabled": null,
-        "mandatory": false
-      },
-      "supports_vision": false,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
       "id": "z-ai/glm-4.5-air",
       "name": "Z.ai: GLM 4.5 Air",
       "provider": "z-ai",
@@ -11120,29 +11341,6 @@
         "mandatory": false
       },
       "supports_vision": false,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
-      "id": "z-ai/glm-4.5v",
-      "name": "Z.ai: GLM 4.5V",
-      "provider": "z-ai",
-      "context_length": 65536,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 1.8e-06,
-      "cached_input_price_per_token": 1.1e-07,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": false,
-      "reasoning": {
-        "supported_efforts": null,
-        "default_effort": null,
-        "default_enabled": null,
-        "mandatory": false
-      },
-      "supports_vision": true,
       "eligible_for_coding": true,
       "ineligibility_reasons": []
     },
@@ -11197,9 +11395,9 @@
       "name": "Z.ai: GLM 4.7",
       "provider": "z-ai",
       "context_length": 202752,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 2.2e-06,
-      "cached_input_price_per_token": 1.1e-07,
+      "input_price_per_token": 4e-07,
+      "output_price_per_token": 1.75e-06,
+      "cached_input_price_per_token": 8e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11243,32 +11441,9 @@
       "name": "Z.ai: GLM 5",
       "provider": "z-ai",
       "context_length": 204800,
-      "input_price_per_token": 1e-06,
-      "output_price_per_token": 3.2e-06,
-      "cached_input_price_per_token": 2e-07,
-      "supports_tools": true,
-      "supports_text_input": true,
-      "supports_text_output": true,
-      "supports_reasoning": true,
-      "supports_reasoning_effort": false,
-      "reasoning": {
-        "supported_efforts": null,
-        "default_effort": null,
-        "default_enabled": true,
-        "mandatory": false
-      },
-      "supports_vision": false,
-      "eligible_for_coding": true,
-      "ineligibility_reasons": []
-    },
-    {
-      "id": "z-ai/glm-5-turbo",
-      "name": "Z.ai: GLM 5 Turbo",
-      "provider": "z-ai",
-      "context_length": 202752,
-      "input_price_per_token": 1.2e-06,
-      "output_price_per_token": 4e-06,
-      "cached_input_price_per_token": 2.4e-07,
+      "input_price_per_token": 6e-07,
+      "output_price_per_token": 1.92e-06,
+      "cached_input_price_per_token": 1.2e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11289,9 +11464,9 @@
       "name": "Z.ai: GLM 5.1",
       "provider": "z-ai",
       "context_length": 204800,
-      "input_price_per_token": 1.4e-06,
-      "output_price_per_token": 4.4e-06,
-      "cached_input_price_per_token": 2.6e-07,
+      "input_price_per_token": 9.4e-07,
+      "output_price_per_token": 2.95e-06,
+      "cached_input_price_per_token": 1.7014e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11773,8 +11948,8 @@
       "provider": "deepseek",
       "context_length": 1048576,
       "input_price_per_token": 3.4e-08,
-      "output_price_per_token": 4.6e-07,
-      "cached_input_price_per_token": 9e-09,
+      "output_price_per_token": 7.5e-07,
+      "cached_input_price_per_token": 1.65e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11800,9 +11975,9 @@
       "name": "DeepSeek: DeepSeek Flash Latest (TEE)",
       "provider": "deepseek",
       "context_length": 1048576,
-      "input_price_per_token": 6e-07,
-      "output_price_per_token": 1.45e-06,
-      "cached_input_price_per_token": 1e-08,
+      "input_price_per_token": 5.5e-07,
+      "output_price_per_token": 1.4e-06,
+      "cached_input_price_per_token": 7.7e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -11924,7 +12099,8 @@
           "xhigh",
           "high",
           "medium",
-          "low"
+          "low",
+          "minimal"
         ],
         "default_effort": "medium",
         "default_enabled": null,
@@ -11935,8 +12111,8 @@
       "ineligibility_reasons": []
     },
     {
-      "id": "~google/gemini-hydrogen-latest",
-      "name": "Google: Gemini Hydrogen Latest",
+      "id": "~google/gemini-helium-latest",
+      "name": "Google: Gemini Helium Latest",
       "provider": "google",
       "context_length": 1048576,
       "input_price_per_token": 1.5e-06,
@@ -11952,7 +12128,8 @@
           "xhigh",
           "high",
           "medium",
-          "low"
+          "low",
+          "minimal"
         ],
         "default_effort": "medium",
         "default_enabled": null,
@@ -12044,6 +12221,36 @@
       "supports_vision": true,
       "eligible_for_coding": true,
       "ineligibility_reasons": []
+    },
+    {
+      "id": "~moonshotai/kimi-latest:tee",
+      "name": "MoonshotAI: Kimi Latest (TEE)",
+      "provider": "moonshotai",
+      "context_length": 1048576,
+      "input_price_per_token": 1.85e-06,
+      "output_price_per_token": 9.5e-06,
+      "cached_input_price_per_token": 1.40045e-07,
+      "supports_tools": false,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "max",
+          "high",
+          "low",
+          "none"
+        ],
+        "default_effort": "max",
+        "default_enabled": true,
+        "mandatory": false
+      },
+      "supports_vision": true,
+      "eligible_for_coding": false,
+      "ineligibility_reasons": [
+        "requires tools and tool_choice support"
+      ]
     },
     {
       "id": "~moonshotai/kimi-pro-latest",
@@ -12442,6 +12649,10 @@
       "weighted_usd_per_million_tokens": 0.0
     },
     {
+      "id": "prime-intellect/intellect-4:free",
+      "weighted_usd_per_million_tokens": 0.0
+    },
+    {
       "id": "scaledown/toolcall-fast:free",
       "weighted_usd_per_million_tokens": 0.0
     },
@@ -12470,6 +12681,10 @@
       "weighted_usd_per_million_tokens": 0.0306
     },
     {
+      "id": "nvidia/nemotron-3.5-lightning",
+      "weighted_usd_per_million_tokens": 0.0342
+    },
+    {
       "id": "thinkingmachines/inkling-2-mini",
       "weighted_usd_per_million_tokens": 0.038301
     },
@@ -12480,14 +12695,6 @@
     {
       "id": "upstage/solar-mini-4-5",
       "weighted_usd_per_million_tokens": 0.0453
-    },
-    {
-      "id": "qwen/qwen3.7-flash",
-      "weighted_usd_per_million_tokens": 0.0476
-    },
-    {
-      "id": "google/gemma-4-26b-a4b-it",
-      "weighted_usd_per_million_tokens": 0.0480477
     }
   ]
 }
