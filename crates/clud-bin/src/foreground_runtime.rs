@@ -2707,7 +2707,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lookup(env, "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"),
-            Some("Codex Astra (OpenAI)")
+            Some("Codex · gpt-6.3-astra")
         );
         assert_eq!(
             lookup(env, "ANTHROPIC_DEFAULT_SONNET_MODEL"),
@@ -2715,7 +2715,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             lookup(env, "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"),
-            Some("Codex Terra (OpenAI)")
+            Some("Codex · gpt-5.6-terra")
         );
         let route: serde_json::Value = serde_json::from_str(
             lookup(env, ROUTE_CONTEXT_ENV).expect("all child launches carry route context"),

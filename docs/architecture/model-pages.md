@@ -41,7 +41,7 @@ strictly, and checks each advertised ID against the installed Codex App
 Server's paginated `model/list` result for local, visible low-effort
 availability. A row without valid low-effort metadata is ineligible without
 invalidating other rows. The raw published document is cached at
-`~/.clud/cache/models/manifest.json`; independently validated last-good Sol, Luna,
+`~/.clud/cache/models/manifest.json`; independently validated last-good Astra, Sol, Luna,
 and Terra IDs live at `~/.clud/cache/models/last-good.json`. An older manifest
 cache seeds that per-family state during migration. The effective choice is
 immutable for a process. Each family independently selects an account-available published ID or
@@ -56,7 +56,35 @@ The direct Claude bridge preserves the launch's resolved wire ID when Claude
 sends that selection's discovery ID, so `--model` does not get replaced by a
 later dynamic family lookup.
 `--dry-run` includes the selected family's actual `codex_model_source` for a
-dynamic Sol, Luna, or Terra selection.
+dynamic Astra, Sol, Luna, or Terra selection.
+
+## Verify a Claude launch and promote a release
+
+Run this before opening a session to distinguish a server default from a
+saved model or an explicit override.
+
+```sh
+clud --codex --harness claude --dry-run | jq '{codex_model, codex_model_source, model_selection}'
+```
+
+Claude keeps the synthetic ID in its banner. The model picker and initial
+status line show the resolved wire ID. After a request returns usage, the
+status line shows the last main request as `last gpt-6.3-astra@medium`
+and counts tokens from recognized side calls and agents without replacing
+the main label. The separate effort control can
+change before the next turn. These labels describe the request sent by the
+bridge and do not attest to the provider's internal deployment.
+
+For a rolling default, set `default_codex_family` to `astra` and
+`default_codex_effort` to `medium` in `models/selection-policy.json`, without
+a fixed `default_codex_model`. This follows stable releases within that family.
+For a promotion or rollback, use the
+[server settings refresh](server-settings.md#the-codex-section) and review
+the resulting policy, snapshot and `sections.codex` together. A valid remote
+server setting takes precedence over the Pages manifest on normal launches.
+Changing Pages alone may leave that setting in effect. Verify a fresh launch
+after cache refresh and check a real turn. Adding a new family requires
+client catalog and validator support.
 
 For local verification, run `bosn run --task model-manifest-test`,
 `bosn run --task codex-all-lib-test`, and
