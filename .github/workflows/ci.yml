@@ -564,9 +564,9 @@ jobs:
           toolchain: 1.98.1
           dylint: true
           dylint-cache: true
-          dylint-toolchain: nightly-2026-08-15
-          cargo-dylint-version: 6.2.0
-          dylint-link-version: 6.2.0
+          dylint-toolchain: nightly-2026-11-13
+          cargo-dylint-version: 6.6.0
+          dylint-link-version: 6.6.0
           cache-key-suffix: lint
           build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}
           cache-payload-max-bytes: ${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}
@@ -627,23 +627,23 @@ jobs:
           done
       - name: Check dylint formatting
         run: |
-          soldr rustup component add --toolchain nightly-2026-08-15 rustfmt
+          soldr rustup component add --toolchain nightly-2026-11-13 rustfmt
           for manifest in dylints/*/Cargo.toml; do
             (cd "$(dirname "$manifest")" && soldr cargo fmt --all -- --check)
           done
       - name: Test dylint crates
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-08-15
+          RUSTUP_TOOLCHAIN: nightly-2026-11-13
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/dylint-tests
         run: |
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
           : "${DYLINT_DRIVER_PATH:?}"
-          host="$(RUSTUP_TOOLCHAIN=nightly-2026-08-15 soldr rustc -vV | sed -n 's/^host: //p')"
-          qualified="nightly-2026-08-15-${host}"
+          host="$(RUSTUP_TOOLCHAIN=nightly-2026-11-13 soldr rustc -vV | sed -n 's/^host: //p')"
+          qualified="nightly-2026-11-13-${host}"
           test -f "$DYLINT_DRIVER_PATH/$qualified/dylint-driver"
           test -d "${RUSTUP_HOME:?}/toolchains/$qualified"
-          test -f "$DYLINT_DRIVER_PATH/nightly-2026-08-15/dylint-driver"
-          ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-08-15"
+          test -f "$DYLINT_DRIVER_PATH/nightly-2026-11-13/dylint-driver"
+          ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-11-13"
           for manifest in dylints/*/Cargo.toml; do
             (cd "$(dirname "$manifest")" && soldr cargo test)
           done

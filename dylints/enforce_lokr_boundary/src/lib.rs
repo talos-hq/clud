@@ -1,4 +1,4 @@
-#![feature(rustc_private)]
+#![feature(default_field_values, rustc_private)]
 
 extern crate rustc_ast;
 extern crate rustc_errors;
@@ -159,8 +159,8 @@ fn check_use_tree(context: &EarlyContext<'_>, tree: &UseTree) {
                 return;
             }
         }
-        for (child, _) in items {
-            check_use_tree(context, child);
+        for child in items {
+            check_use_tree(context, &child.inner);
         }
     }
 }
