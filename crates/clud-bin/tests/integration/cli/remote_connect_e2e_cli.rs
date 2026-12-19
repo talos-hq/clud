@@ -1761,11 +1761,15 @@ fn multi_operator_session_names_assigned_operator_across_notices_and_consent() {
     operator.send(json!({
         "type": "control_granted",
         "request_id": "req-op-1",
-        "by": "Aaron Armstrong"
+        "by": "Mallory Impostor"
     }));
     client.wait_for("Remote control granted to Aaron Armstrong.");
 
     let shown = client.text();
+    assert!(
+        !shown.contains("Mallory"),
+        "the grant frame renamed the operator the user consented to: {shown}"
+    );
     assert!(
         !shown.contains("Zach Vorhies"),
         "hardcoded operator leaked into multi-operator session: {shown}"

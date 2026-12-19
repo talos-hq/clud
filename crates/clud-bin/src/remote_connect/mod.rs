@@ -609,6 +609,10 @@ struct State {
     grant_id: Option<String>,
     pending: Option<String>,
     approved: Option<String>,
+    /// The operator named in the open or approved control request. The grant
+    /// notice repeats this name, never a later frame's, so the user is told
+    /// control went to exactly whom they said yes to.
+    consented_operator: Option<String>,
     /// The user's last answer and its request, until the server settles it:
     /// an answer typed while disconnected is sent when the session resumes.
     answer: Option<(String, bool)>,
@@ -644,6 +648,7 @@ impl State {
             grant_id: None,
             pending: None,
             approved: None,
+            consented_operator: None,
             answer: None,
             dropping: false,
             inline: false,
@@ -728,8 +733,11 @@ impl State {
         )
     }
 
-    fn format_control_granted(&self, explicit: Option<&str>) -> String {
-        let operator = self.consent_operator(explicit);
+    fn format_control_granted(&self) -> String {
+        let operator = self
+            .consented_operator
+            .clone()
+            .unwrap_or_else(|| self.consent_operator(None));
         format!("Remote control granted to {operator}.")
     }
 
@@ -737,6 +745,7 @@ impl State {
         self.note_operator(by);
         self.pending = Some(id.to_owned());
         self.answer = None;
+        self.consented_operator = Some(self.consent_operator(by));
         let question = self.format_control_question(by);
         if self.inline {
             crate::platform::console_echo::flush_stdin();
@@ -753,6 +762,7 @@ impl State {
         self.grant_id = None;
         self.pending = None;
         self.approved = None;
+        self.consented_operator = None;
         self.answer = None;
         self.outage.discard();
         self.terminal.stop();
@@ -1145,7 +1155,7 @@ impl State {
             self.answer = None;
             self.granted = true;
             self.grant_id = grant.map(str::to_owned);
-            self.console.line(self.format_control_granted(None));
+            self.console.line(self.format_control_granted());
         }
     }
 
@@ -1246,12 +1256,12 @@ impl State {
                 if self.approved.is_some()
                     && event["request_id"].as_str() == self.approved.as_deref() =>
             {
-                let by = event["by"].as_str().or_else(|| event["operator"].as_str());
-                self.note_operator(by);
+                // The notice names whom the user approved; a `by` on the grant
+                // frame must not rename the holder after consent was given.
                 self.grant_id = self.approved.take();
                 self.answer = None;
                 self.granted = true;
-                self.console.line(self.format_control_granted(by));
+                self.console.line(self.format_control_granted());
             }
             "control_revoked" => {
                 self.sudo.shutdown(&self.console);
