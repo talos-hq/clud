@@ -255,7 +255,7 @@ fn control_consent_formats_dynamic_sanitized_operator_and_legacy_fallback() {
         "Allow Remote Control by Zach Vorhies? [y/N]: "
     );
     assert_eq!(
-        state.format_control_granted(None),
+        state.format_control_granted(),
         "Remote control granted to Zach Vorhies."
     );
 
@@ -266,7 +266,7 @@ fn control_consent_formats_dynamic_sanitized_operator_and_legacy_fallback() {
         "Allow Remote Control by Alice Contractor? [y/N]: "
     );
     assert_eq!(
-        state.format_control_granted(None),
+        state.format_control_granted(),
         "Remote control granted to Alice Contractor."
     );
 
@@ -275,14 +275,35 @@ fn control_consent_formats_dynamic_sanitized_operator_and_legacy_fallback() {
         state.format_control_question(Some("\x1b[2K\rAaron Armstrong\x1b[0m")),
         "Allow Remote Control by Aaron Armstrong? [y/N]: "
     );
-    assert_eq!(
-        state.format_control_granted(Some("\x1b[31mAaron Armstrong\x1b[0m")),
-        "Remote control granted to Aaron Armstrong."
-    );
 
     // Blank/escape-only `by` falls back to remembered assigned operator.
     assert_eq!(
         state.format_control_question(Some("\x1b[2K   ")),
         "Allow Remote Control by Alice Contractor? [y/N]: "
+    );
+}
+
+#[test]
+fn the_grant_notice_names_the_operator_the_user_consented_to() {
+    let mut state = super::State::new(super::console::Console::with_sink(std::io::sink()));
+    state.note_operator(Some("Alice Contractor"));
+    state.ask("req-1", Some("\x1b[31mAaron Armstrong\x1b[0m"));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    tx.send("y\n".into()).unwrap();
+    let reply = state.read_consent(&rx).expect("control_response");
+    assert_eq!(reply["allow"], true);
+
+    // A later frame naming someone else must not rename whom control went to.
+    state.note_operator(Some("Mallory Impostor"));
+    assert_eq!(
+        state.format_control_granted(),
+        "Remote control granted to Aaron Armstrong."
+    );
+
+    // Revoking forgets the consented name; the assigned operator is used again.
+    state.revoke();
+    assert_eq!(
+        state.format_control_granted(),
+        "Remote control granted to Mallory Impostor."
     );
 }
