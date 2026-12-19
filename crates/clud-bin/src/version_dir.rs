@@ -156,6 +156,41 @@ fn dir_name(version: &str, hash: &str) -> String {
     format!("v{version}-{}", &hash[..HASH_CHARS.min(hash.len())])
 }
 
+/// Verify the exact live image, without trusting a memo or selecting a sibling
+/// build by release number. Pinned images may have many hard-linked aliases.
+pub(crate) fn verified_image(home: &Path, image: &Path, version: &str) -> bool {
+    use crate::platform::self_install as host;
+
+    let root = root_of(home);
+    if !image.starts_with(&root)
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+    {
+        return false;
+    }
+    for path in image.ancestors().take_while(|p| p.starts_with(home)) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.is_symlink() || host::is_reparse_point(&meta) || !host::user_controlled_dir(&meta) {
+            return false;
+        }
+        if path == image
+            && (!meta.is_file() || !crate::platform::grind_scripts::is_executable(&meta))
+        {
+            return false;
+        }
+    }
+    let Ok(hash) = hash_file(image) else {
+        return false;
+    };
+    let expected = VersionDir {
+        root: root.join(dir_name(version, &hash)),
+    };
+    expected.image() == image
+}
+
 /// The directory `source` belongs in. Creates nothing beyond the hash memo,
 /// so `clud doctor` and a dry run can ask without installing.
 pub fn locate(home: &Path, source: &Path) -> io::Result<VersionDir> {

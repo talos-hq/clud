@@ -23,6 +23,7 @@ mod cpu_alert_publish;
 mod daemon_events;
 mod entry;
 mod fd_watch;
+mod foreground_handoff;
 mod gc_service;
 mod handover_registry;
 mod headless_adapter;
@@ -92,6 +93,7 @@ pub(crate) use client_compat::compare_versions as compare_daemon_versions;
 pub use entry::{
     experimental_enabled, handle_special_command, is_special_command, run_centralized_session,
 };
+pub use foreground_handoff::{handoff_foreground, FOREGROUND_HANDOFF_ENV};
 /// Issue #1606: `--clean-worktrees` shares the daemon's repo-worktree
 /// verdict, probe and reclaim executor through this one bridge.
 pub(crate) use gc_service::repo_worktree_cli;

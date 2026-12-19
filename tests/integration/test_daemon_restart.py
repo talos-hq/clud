@@ -90,6 +90,36 @@ def _mark_daemon_newer(state_dir: Path) -> None:
     info_path.write_text(json.dumps(info), encoding="utf-8")
 
 
+def test_foreground_rejects_an_unverified_newer_daemon_image(
+    clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+) -> None:
+    state_dir = tmp_path / "daemon-state"
+    env = managed_env(mock_env, state_dir)
+    try:
+        started = _run_restart(clud_binary, env)
+        assert started.returncode == 0, started.stderr
+        info = _read_daemon_info(state_dir)
+        pid = int(info["pid"])
+        info["version"] = "999.0.0"
+        for image in (None, str(clud_binary), info.get("executable")):
+            info["executable"] = image
+            (state_dir / "daemon.json").write_text(json.dumps(info), encoding="utf-8")
+            result = process.run(
+                [str(clud_binary), "--codex", "--harness", "claude", "-p", "hello"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+            )
+            assert result.returncode == 1, result.stderr
+            assert "Cannot safely hand off" in result.stderr
+            assert str(pid) in result.stderr
+            assert pid_is_alive(pid)
+            assert int(_read_daemon_info(state_dir)["pid"]) == pid
+    finally:
+        _cleanup_daemon(state_dir)
+
+
 def test_daemon_stop_and_restart_recover_from_newer_version(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
