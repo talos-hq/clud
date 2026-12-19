@@ -102,6 +102,18 @@ impl ConversationKey {
         }
     }
 
+    /// Unlike the diagnostic scope, the HUD needs to distinguish auxiliary
+    /// requests even when the client omitted its session header.
+    pub(crate) fn auxiliary_role(&self) -> Option<&'static str> {
+        if self.id.contains("-side-") {
+            Some("side")
+        } else if self.id.contains("-agent-") {
+            Some("agent")
+        } else {
+            None
+        }
+    }
+
     /// Fixed, non-sensitive scope label for forensic diagnostics.
     pub fn scope(&self) -> &'static str {
         if self.id == BRIDGE_SESSION_CONVERSATION || self.id.starts_with("bridge-") {
