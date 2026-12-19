@@ -18,6 +18,24 @@ fn old_build(root: &Path, name: &str, used: u64) -> PathBuf {
 }
 
 #[test]
+fn handoff_checks_the_exact_pinned_build_without_reusing_a_hash_memo() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let home = tmp.path().join("home");
+    let version = env!("CARGO_PKG_VERSION");
+    let source = build(tmp.path(), "a", b"build one");
+    crate::platform::self_install::make_executable(&source).unwrap();
+    let image = place(&home, &source).unwrap().image();
+    let other = place(&home, &build(tmp.path(), "b", b"build two")).unwrap();
+    assert_ne!(image, other.image());
+    assert!(verified_image(&home, &image, version));
+    assert!(!verified_image(&home, &source, version));
+    assert!(!verified_image(&home, &image, "999.0.0"));
+    assert!(!verified_image(&home, &image, "999.0.0+../../other"));
+    fs::write(&image, b"new bytes").unwrap();
+    assert!(!verified_image(&home, &image, version));
+}
+
+#[test]
 fn two_builds_of_one_version_get_separate_directories() {
     let tmp = TemporaryDirectory::new().unwrap();
     let home = tmp.path().join("home");

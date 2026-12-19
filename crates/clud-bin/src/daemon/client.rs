@@ -444,6 +444,10 @@ pub fn compare_versions_pair(left: &str, right: &str) -> Option<Ordering> {
 }
 pub(super) fn probe_existing(state_dir: &Path) -> Option<DaemonInfo> {
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)).ok()?;
+    probe_record(info)
+}
+
+pub(super) fn probe_record(info: DaemonInfo) -> Option<DaemonInfo> {
     if !identity_is_alive(&info.identity()) {
         return None;
     }

@@ -68,6 +68,16 @@ fn run(mut args: args::Args) {
     if let Some(code) = dispatch_before_startup(&args) {
         std::process::exit(code);
     }
+    // #3346: hand off before reading a prompt, choosing a provider or starting
+    // foreground threads. The newer client must see the original OS arguments.
+    let delegated = std::env::var_os(daemon::FOREGROUND_HANDOFF_ENV).is_some();
+    if delegated {
+        // SAFETY: startup is still single threaded. A nested launch is independent.
+        unsafe { std::env::remove_var(daemon::FOREGROUND_HANDOFF_ENV) };
+    }
+    if let Some(code) = daemon::handoff_foreground(&args, delegated) {
+        std::process::exit(code);
+    }
     // A nested launch makes a fresh policy choice. Never inherit an unsafe
     // marker from the parent session when this invocation omitted the flag.
     unsafe {
