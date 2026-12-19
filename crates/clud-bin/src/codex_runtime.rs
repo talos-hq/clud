@@ -1006,6 +1006,29 @@ pub fn wire_id(cli_id: &str, built_in: &str) -> String {
     }
 }
 
+/// Resolve Claude discovery rows and role aliases exactly like a turn.
+/// A launch pin wins even if the family has moved to a newer release.
+pub(crate) fn discovery_wire_model(
+    entry: crate::provider_catalog::CatalogModel,
+    requested: &str,
+    selected_cli_id: Option<&str>,
+    selected_wire: Option<&str>,
+) -> String {
+    if selected_cli_id == Some(entry.cli_id) {
+        if let Some(model) = selected_wire {
+            return model.to_string();
+        }
+    }
+    if requested.eq_ignore_ascii_case(entry.wire_id) || requested.starts_with("gpt-") {
+        return requested.to_string();
+    }
+    wire_id(entry.cli_id, entry.wire_id)
+}
+
+pub(crate) fn discovery_label(wire: &str) -> String {
+    format!("Codex · {wire}")
+}
+
 pub(crate) fn wire_id_for_choice(cli_id: &str, built_in: &str, choice: &Choice) -> String {
     match cli_id {
         "codex-astra" => choice.astra.clone(),

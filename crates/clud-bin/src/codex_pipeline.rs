@@ -50,6 +50,8 @@ pub struct StreamSummary {
     /// Effective Responses model sent to the provider. It is public catalog
     /// metadata and lets the session HUD avoid displaying the Claude alias.
     pub model: String,
+    /// Reasoning effort on the translated Responses request, after overrides.
+    pub effort: Option<&'static str>,
     /// Terminal provider usage, if the Responses stream supplied a complete
     /// input count. This contains aggregates only and is safe for health
     /// accounting at the bridge boundary.
@@ -100,6 +102,8 @@ impl StreamSummary {
 pub struct Completion {
     pub message: serde_json::Value,
     pub model: String,
+    /// Reasoning effort on the translated Responses request, after overrides.
+    pub effort: Option<&'static str>,
     pub usage: Option<TokenUsage>,
     pub history_append_rejected: bool,
     pub pending_outputs_recovered: usize,
@@ -1393,6 +1397,7 @@ impl<C: CredentialSource> Pipeline<C> {
             pending_outputs_recovered,
         } = self.prepare_turn(request_body, history.as_deref_mut())?;
         let model = request.model.clone();
+        let effort = request.reasoning.as_ref().map(|r| r.effort);
 
         let first = self.stream_attempt(
             &request,
@@ -1436,6 +1441,7 @@ impl<C: CredentialSource> Pipeline<C> {
             if first.in_band_provider_failure {
                 return Ok(StreamSummary {
                     model,
+                    effort,
                     usage: first.usage,
                     orphaned_outputs_repaired: 0,
                     pending_outputs_recovered,
@@ -1459,6 +1465,7 @@ impl<C: CredentialSource> Pipeline<C> {
             };
             return Ok(StreamSummary {
                 model,
+                effort,
                 usage: first.usage,
                 orphaned_outputs_repaired: 0,
                 pending_outputs_recovered,
@@ -1524,6 +1531,7 @@ impl<C: CredentialSource> Pipeline<C> {
         if retry.in_band_provider_failure {
             return Ok(StreamSummary {
                 model,
+                effort,
                 usage: retry.usage,
                 orphaned_outputs_repaired: repaired,
                 pending_outputs_recovered,
@@ -1542,6 +1550,7 @@ impl<C: CredentialSource> Pipeline<C> {
         };
         Ok(StreamSummary {
             model,
+            effort,
             usage: retry.usage,
             orphaned_outputs_repaired: repaired,
             pending_outputs_recovered,
@@ -1620,6 +1629,7 @@ impl<C: CredentialSource> Pipeline<C> {
         Ok(Completion {
             message: aggregator.finish(),
             model: summary.model,
+            effort: summary.effort,
             usage: summary.usage,
             history_append_rejected: summary.history_append_rejected,
             pending_outputs_recovered: summary.pending_outputs_recovered,

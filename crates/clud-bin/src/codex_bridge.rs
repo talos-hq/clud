@@ -120,6 +120,9 @@ type SharedCacheHealth = Arc<Mutex<CacheHealthTracker>>;
 struct StatusUsageState {
     writer: Option<Arc<crate::toast::statusline::StatusStateWriter>>,
     totals: UsageTotals,
+    // Background requests contribute tokens but must not replace the last
+    // main turn's model when they finish after it.
+    main_codex_label: Option<String>,
     /// Bumped by `/clear`; the status line shows one conversation (#2045).
     generation: u64,
 }
@@ -2725,7 +2728,7 @@ fn catalog_rows(
             GatewayMode::Codex => entry.provider == ModelProvider::Codex,
             GatewayMode::Unified(unified) => unified.provider_available(entry.provider),
         })
-        .filter_map(|entry| entry.discovery_id.map(|id| (id, entry.display_name)))
+        .filter_map(|entry| entry.discovery_id.map(|id| (id, *entry)))
         // #1257: a pinned launch may only be *advertised* rows it would also
         // serve. Discovery adds rows and cannot subtract them from the
         // harness's built-in catalog (DD-054), but the gateway's own listing
@@ -2744,7 +2747,17 @@ fn catalog_rows(
     );
     let mut data = advertised
         .iter()
-        .map(|(id, display_name)| catalog_row(id, display_name))
+        .map(|(id, entry)| {
+            // Claude uses discovery names in /model and in its status line
+            // before the first usage event. Keep the stable routing id, but
+            // resolve its label exactly as a messages request would.
+            if entry.provider == ModelProvider::Codex {
+                let wire = codex_discovery_wire_model(config, *entry, id);
+                catalog_row(id, &crate::codex_runtime::discovery_label(&wire))
+            } else {
+                catalog_row(id, entry.display_name)
+            }
+        })
         .collect::<Vec<_>>();
     let mut has_more = false;
     if let GatewayMode::Unified(unified) = &config.gateway_mode {
@@ -3200,6 +3213,7 @@ fn serve_context_clear(
         conversations.clear_session(&conversation_key.session_prefix)?;
         health.clear_session(&conversation_key.session_prefix);
         status.totals = UsageTotals::default();
+        status.main_codex_label = None;
         status.generation = status.generation.saturating_add(1);
         Ok::<_, crate::codex_history::HistoryError>((status.writer.clone(), status.generation))
     })();
@@ -5273,15 +5287,15 @@ fn codex_discovery_wire_model(
     entry: provider_catalog::CatalogModel,
     requested: &str,
 ) -> String {
-    if config.selected_model_cli_id.as_deref() == Some(entry.cli_id) {
-        if let Some(model) = &config.default_model {
-            return model.model.clone();
-        }
-    }
-    if requested.eq_ignore_ascii_case(entry.wire_id) || requested.starts_with("gpt-") {
-        return requested.to_string();
-    }
-    crate::codex_runtime::wire_id(entry.cli_id, entry.wire_id)
+    crate::codex_runtime::discovery_wire_model(
+        entry,
+        requested,
+        config.selected_model_cli_id.as_deref(),
+        config
+            .default_model
+            .as_ref()
+            .map(|spec| spec.model.as_str()),
+    )
 }
 
 /// Serve one `POST /v1/messages`.
@@ -5550,6 +5564,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                     &config.status_usage,
                     conversation_key,
                     &summary.model,
+                    summary.effort,
                     summary.usage,
                     log,
                 );
@@ -5692,6 +5707,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
                         &config.status_usage,
                         conversation_key,
                         &completion.model,
+                        completion.effort,
                         completion.usage,
                         log,
                     );
@@ -6134,6 +6150,7 @@ fn record_cache_usage(
     status_usage: &SharedStatusUsage,
     conversation_key: &ConversationKey,
     model: &str,
+    effort: Option<&str>,
     usage: Option<TokenUsage>,
     log: Option<&SharedBridgeLog>,
 ) {
@@ -6164,13 +6181,28 @@ fn record_cache_usage(
             .totals
             .output_tokens
             .saturating_add(usage.output_tokens);
+        let selection = match effort {
+            Some(level) => format!("{model}@{level}"),
+            None => model.to_string(),
+        };
+        let label = match conversation_key.auxiliary_role() {
+            Some(role) => status
+                .main_codex_label
+                .clone()
+                .unwrap_or_else(|| format!("{role} {selection}")),
+            None => {
+                let main = format!("last {selection}");
+                status.main_codex_label = Some(main.clone());
+                main
+            }
+        };
         let totals = status.totals;
         status.writer.clone().map(|writer| {
             (
                 writer,
                 crate::toast::statusline::StatusUsage {
                     provider: "codex".to_string(),
-                    model: model.to_string(),
+                    model: label,
                     request_count: totals.request_count,
                     cached_input_tokens: totals.cached_input_tokens,
                     uncached_input_tokens: totals
@@ -8330,6 +8362,24 @@ Connection: close
         let usage = wait_for_status_usage(&writer, 3);
         assert_eq!(usage.request_count, 3);
         assert_eq!(usage.uncached_input_tokens, 300_000);
+        // A title request can finish after the user's turn with a
+        // different effort. Count it without changing the main label.
+        let side = r#"{"model":"clud-claude-codex-astra@high","tools":[],"messages":[{"role":"user","content":"title"}],"stream":false}"#;
+        let response = request(
+            bridge.socket_addr(),
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                bridge.bearer_token(),
+                side,
+                &[("X-Claude-Code-Session-Id", "status-session")],
+            ),
+        );
+        assert_eq!(status(&response), 200, "{response}");
+        assert_eq!(
+            wait_for_status_usage(&writer, 4).model,
+            "last gpt-6.3-astra@medium"
+        );
         let cleared = request(
             bridge.socket_addr(),
             &authorized(
@@ -8355,7 +8405,7 @@ Connection: close
         assert_eq!(status(&response), 200, "{response}");
         let usage = wait_for_status_usage(&writer, 1);
         assert_eq!(usage.provider, "codex");
-        assert_eq!(usage.model, "gpt-6.3-astra");
+        assert_eq!(usage.model, "last gpt-6.3-astra@medium");
         assert_eq!(usage.generation, 1);
         assert_eq!(usage.request_count, 1);
         assert_eq!(usage.cached_input_tokens, 0);
@@ -10324,12 +10374,12 @@ Connection: close
                 .map(|row| row["display_name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             vec![
-                "Codex Astra (OpenAI)",
-                "Codex Sol (OpenAI)",
-                "Codex Terra (OpenAI)",
-                "Codex Luna (OpenAI)",
-                "Codex Sol 6.1 (OpenAI)",
-                "Codex Terra 6.1 (OpenAI)",
+                "Codex · gpt-6.3-astra",
+                "Codex · gpt-6-sol",
+                "Codex · gpt-5.6-terra",
+                "Codex · gpt-6-luna",
+                "Codex · gpt-6.1-sol",
+                "Codex · gpt-6.1-terra",
                 "DeepSeek V4 Pro 0813",
                 "DeepSeek V4.1 Flash",
             ]
@@ -14167,6 +14217,11 @@ Connection: close
                 .with_selected_model_cli_id(Some("codex-sol".to_string())),
         )
         .unwrap();
+        let catalog = request(
+            bridge.socket_addr(),
+            &authorized("GET", "/v1/models", bridge.bearer_token(), ""),
+        );
+        assert!(catalog.contains("Codex · gpt-5.6-sol"), "{catalog}");
         let body = PROBE_BODY.replace("claude-x", "clud-claude-codex-sol");
         let response = request(
             bridge.socket_addr(),

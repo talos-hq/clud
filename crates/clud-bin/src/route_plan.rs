@@ -1026,10 +1026,22 @@ fn codex_bridge_plan(plan: &LaunchPlan) -> BackendPlan {
     )
     .ok()
     .map(|spec| spec.model);
+    let role = |id: &str| {
+        let mut slot = SlotModel::of(id)?;
+        let entry = crate::provider_catalog::model_by_any_id(id)?;
+        let wire = crate::codex_runtime::discovery_wire_model(
+            entry,
+            id,
+            selection.and_then(|s| s.model.as_deref()),
+            main.as_deref(),
+        );
+        slot.display_name = Some(crate::codex_runtime::discovery_label(&wire));
+        Some(slot)
+    };
     let slots = SlotModels {
         main: main.as_deref().and_then(SlotModel::of),
-        opus: SlotModel::of(CODEX_BRIDGE_OPUS_MODEL),
-        sonnet: SlotModel::of(CODEX_BRIDGE_SONNET_MODEL),
+        opus: role(CODEX_BRIDGE_OPUS_MODEL),
+        sonnet: role(CODEX_BRIDGE_SONNET_MODEL),
         ..SlotModels::default()
     };
     BackendPlan {
