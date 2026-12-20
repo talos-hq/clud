@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::file_lock::FileExt;
 use kernal_api::hash::Sha256Hasher as Sha256;
-use running_process::ReadStatus;
+use running_process::{run_command_bounded, ProcessConfig, StderrMode, StdinMode};
 
 use super::activation::{self, ActivationPlan};
 use super::catalog::{Arch, Flavor, MediaType, Os, ResolvedAsset};
@@ -491,34 +491,37 @@ pub(crate) fn validate_native_header(
 
 fn run_version(path: &Path) -> Result<String, String> {
     let command = vec![path.to_string_lossy().to_string(), "--version".to_owned()];
-    let process =
-        crate::subprocess::ManagedSubprocess::start_inheriting_env(command, None, true, None)
-            .map_err(|error| format!("execute {}: {error}", path.display()))?;
-    let mut output = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if Instant::now() >= deadline {
-            let _ = process.kill();
-            return Err("executable version probe timed out".into());
-        }
-        match process.read_stdout(Some(Duration::from_millis(100))) {
-            ReadStatus::Line(line) => output.extend_from_slice(&line),
-            ReadStatus::Timeout => {
-                let _ = process.poll();
-            }
-            ReadStatus::Eof => break,
-        }
-        if output.len() > 4096 {
-            return Err("version output too long".into());
-        }
+    // Loader and launcher diagnostics are not part of the version protocol.
+    // Drain both pipes concurrently with a separate bound on total capture.
+    let config = ProcessConfig {
+        command: crate::subprocess::command_spec_for_subprocess(command),
+        cwd: None,
+        env: None,
+        capture: true,
+        stderr_mode: StderrMode::Pipe,
+        creationflags: crate::win_creation_flags::invisible_helper_creationflags(),
+        create_process_group: true,
+        stdin_mode: StdinMode::Null,
+        nice: None,
+        address_space_limit_bytes: None,
+    };
+    let output = run_command_bounded(config, Some(Duration::from_secs(10)), 1024 * 1024)
+        .map_err(|error| format!("{} --version: {error}", path.display()))?;
+    if output.exit_code != 0 {
+        return Err(format!(
+            "{} --version failed with {} ({} bytes on stderr)",
+            path.display(),
+            output.exit_code,
+            output.stderr.len()
+        ));
     }
-    let code = process
-        .wait(Some(Duration::from_secs(10)))
-        .map_err(|error| error.to_string())?;
-    if code != 0 {
-        return Err(format!("{} --version failed with {code}", path.display()));
+    if output.stdout.len() > 4096 {
+        return Err(format!(
+            "{} --version stdout exceeds 4096 bytes",
+            path.display()
+        ));
     }
-    Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn verify_version(path: &Path, expected: &str) -> Result<(), String> {

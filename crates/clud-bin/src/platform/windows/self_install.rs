@@ -16,6 +16,12 @@ pub fn is_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & 0x400 != 0
 }
 
+/// Windows has no execute bit. The caller checks the exact clud.exe path
+/// and content, and Windows enforces access rights when launching it.
+pub fn image_mode_allows_execution(_meta: &fs::Metadata) -> bool {
+    true
+}
+
 /// Always true: Windows has no uid/link-count check here.
 pub fn owned_exclusively(_meta: &fs::Metadata) -> bool {
     true
