@@ -199,9 +199,13 @@ const GRIND_HANDOFF: &str = "\
 Use this handoff only for a meta issue or independent children discovered \
 while doing the target below. Otherwise continue with What to do.
 
-Grind requires Claude Code's Workflow tool and the bundled grind-* agent \
-types. If either is missing, stop and say: \"/grind requires the Claude \
-harness; relaunch with `--harness claude`.\" Do not emulate the workflow.
+Grind requires Claude Code's native `Agent` (or legacy `Task`) tool, the \
+Workflow tool, and the bundled `grind-*` agent types. If any is missing, do \
+not emulate the workflow: on a non-Claude harness, stop and say: \"/grind \
+requires the Claude harness; relaunch with `--harness claude`.\" If this \
+session is already on the Claude harness (e.g. `CLUD_ROUTE_CONTEXT` reports \
+`\"harness\":\"claude\"`), do not tell the user to repeat `--harness claude`; \
+stop and name the specific missing capability and active route instead.
 
 Once the starting point is settled, use Read to read the complete grind router \
 at the absolute path listed above (or `../grind/SKILL.md` relative to /do's \
@@ -643,9 +647,33 @@ mod tests {
         );
         assert!(out.contains("Follow the grind handoff above"));
         assert!(out.contains("use Read to read the complete grind router"));
-        assert!(out.contains("Workflow tool"));
+        assert!(out.contains("Workflow"));
         assert!(out.contains("Do not call the Skill tool"));
         assert!(!out.contains("Read the issue and implement it"));
+    }
+
+    /// #2765: `/do` meta-issue handoff must not tell an already-Claude-harness
+    /// session to repeat `--harness claude` when a required tool is disabled.
+    #[test]
+    fn grind_handoff_distinguishes_non_claude_harness_from_disabled_claude_capabilities() {
+        let out = render(
+            "https://github.com/o/r/issues/9",
+            &Ok(DoKind::Meta),
+            &Ok(facts("main")),
+        );
+        assert!(
+            out.contains("/grind requires the Claude harness; relaunch with `--harness claude`."),
+            "{out}"
+        );
+        assert!(
+            out.contains("Agent") && out.contains("Task") && out.contains("Workflow"),
+            "{out}"
+        );
+        assert!(
+            out.contains("CLUD_ROUTE_CONTEXT")
+                && out.contains("do not tell the user to repeat `--harness claude`"),
+            "{out}"
+        );
     }
 
     #[test]

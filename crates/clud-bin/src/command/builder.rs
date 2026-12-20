@@ -287,8 +287,6 @@ fn is_non_claude_claude_harness_bridge(target: ResolvedLaunchTarget) -> bool {
 }
 
 /// True when this is the Codex-provider / Claude-harness bridge specifically.
-/// Codex allows exactly one Claude process, so the `Task` tool (which creates
-/// subagents) is stripped for Codex only — DeepSeek doesn't share that limit.
 fn is_codex_claude_bridge(target: ResolvedLaunchTarget) -> bool {
     target.routing_mode == crate::backend::RoutingMode::Direct
         && matches!(target.model_provider, ModelProvider::Codex)
@@ -296,8 +294,7 @@ fn is_codex_claude_bridge(target: ResolvedLaunchTarget) -> bool {
 }
 
 /// Claude launches get clud's MCP bridge so the agent can spawn Codex
-/// sub-agents. The Codex->Claude bridge is excluded: it already runs on Codex
-/// and allows exactly one Claude process.
+/// sub-agents. The Codex->Claude bridge is excluded: it already runs on Codex.
 fn claude_mcp_bridge_arg(
     backend: Backend,
     target: ResolvedLaunchTarget,
@@ -1462,11 +1459,9 @@ fn build_launch_plan_for_target_at(
     // 2. Every Claude launch drops the client's product surface: the
     //    artifact family (48% of the tool payload on every request) and the
     //    feedback/design/push/remote tools, none of which the fleet calls.
-    // 3. The Codex->Claude bridge allows exactly one Claude process. It strips
-    //    the `Task` tool on every bridge launch, because Task creates Claude
-    //    subagents whose requests all consume the same provider budget. Plan
-    //    mode is also stripped unless explicitly restored; `AskUserQuestion`
-    //    survives the bridge rules, so the token is composed rather than fixed.
+    // 3. Limit Codex subscription spend on unattended and headless runs.
+    //    Interactive sessions need Task (now Agent) for /grind, even when the
+    //    user types it after launch. Plan suppression is independent.
     //
     // Emitted as one `=`-bound, comma-separated token on purpose. `claude`
     // declares `--disallowedTools <tools...>` as variadic, so the
@@ -1475,6 +1470,14 @@ fn build_launch_plan_for_target_at(
     // diagnostic. A single token cannot swallow anything, so this stays correct
     // wherever it lands relative to the prompt and to unknown-flag passthrough.
     let is_unattended = args.unattended || matches!(args.command, Some(Command::Loop(_)));
+    let has_claude_passthrough_print = matches!(backend, Backend::Claude)
+        && passthrough
+            .iter()
+            .any(|arg| arg == "-p" || arg == "--print");
+    let block_subagents = is_codex_claude_bridge(target)
+        && (is_unattended
+            || has_noninteractive_prompt(args, backend)
+            || has_claude_passthrough_print);
     let mut disallowed: Vec<&str> = Vec::new();
     if matches!(backend, Backend::Claude) {
         // Order matters only for stability of the emitted token, which the
@@ -1482,8 +1485,9 @@ fn build_launch_plan_for_target_at(
         if is_unattended || bridge_suppresses_plan_mode(args, target) {
             disallowed.push("EnterPlanMode");
         }
-        if is_codex_claude_bridge(target) {
+        if block_subagents {
             disallowed.push("Task");
+            disallowed.push("Agent");
         }
         if is_unattended {
             disallowed.push("AskUserQuestion");
@@ -1525,12 +1529,7 @@ fn build_launch_plan_for_target_at(
     // even while its parent's `Artifact` was stripped above (27.9 KiB once
     // #2660 reached the installed build). Declaring the definition ourselves is
     // the only lever clud has over that payload (see `CLAUDE_WORKER_AGENT`).
-    // Skipped on the Codex->Claude bridge, which already strips `Task`, so no
-    // subagent can exist there.
-    if matches!(backend, Backend::Claude)
-        && !args.builtin_subagents
-        && !is_codex_claude_bridge(target)
-    {
+    if matches!(backend, Backend::Claude) && !args.builtin_subagents && !block_subagents {
         cmd.push(format!("--agents={}", CLAUDE_WORKER_AGENT));
     }
     cmd.extend(mcp_servers);

@@ -288,3 +288,68 @@ fn grind_on_openrouter_boots_one_plain_interactive_session() {
     assert!(plan.loop_markers.is_none());
     assert_eq!(plan.iterations, 1);
 }
+
+/// #2765: `clud --codex --harness claude grind <url>` exposes Agent/Task and
+/// Workflow, keeps the bounded general-purpose subagent definition, and binds
+/// the child environment to the Codex bridge while scrubbing Anthropic keys so
+/// child agents stay on the Codex route.
+#[test]
+fn codex_claude_bridge_grind_exposes_agent_workflow_and_preserves_codex_route() {
+    let url = "https://github.com/talos-hq/clud/issues/2765";
+    for argv in [
+        vec!["clud", "--codex", "--harness", "claude", "grind", url],
+        vec!["clud", "--codex", "--harness", "claude", "do", url],
+        vec!["clud", "--codex", "--harness", "claude"],
+    ] {
+        let args = parse(&argv);
+        assert_eq!(grind_launch_error(&args, bridge_target()), None, "{argv:?}");
+        let p = build_launch_plan_for_target(&args, bridge_target(), "claude");
+        let dropped = dropped_tools(&p);
+        assert!(
+            dropped.iter().any(|t| t == "EnterPlanMode"),
+            "{argv:?}: bridge plan-mode suppression must stay independent; dropped={dropped:?}"
+        );
+        for required in ["Task", "Agent", "Workflow", "AskUserQuestion"] {
+            assert!(
+                !dropped.iter().any(|t| t == required),
+                "{argv:?}: interactive Codex->Claude launch must keep {required}; dropped={dropped:?}"
+            );
+        }
+        assert!(
+            p.command.iter().any(|a| a.starts_with("--agents=")),
+            "{argv:?}: interactive Codex->Claude launch must ship bounded worker --agents"
+        );
+    }
+
+    // Child agents inherit the Codex bridge overlay built from the grind
+    // launch plan itself: loopback URL + token, Codex role slot mappings, and
+    // scrubbed ambient Anthropic credentials.
+    let grind_args = parse(&["clud", "--codex", "--harness", "claude", "grind", url]);
+    let grind_plan = build_launch_plan_for_target(&grind_args, bridge_target(), "claude");
+    let route = crate::route_plan::resolve(&grind_plan, &crate::route_plan::Ambient::default());
+    let overlay =
+        crate::route_plan::render_codex_bridge_env(&route, "http://127.0.0.1:43210", "bridge-tok");
+    let mut env = vec![
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-ambient".to_string(),
+        ),
+        (
+            "ANTHROPIC_BASE_URL".to_string(),
+            "https://api.anthropic.com".to_string(),
+        ),
+    ];
+    overlay.apply(&mut env);
+    let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://127.0.0.1:43210"));
+    assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some("bridge-tok"));
+    assert_eq!(get("ANTHROPIC_API_KEY"), None);
+    assert!(
+        get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_some_and(|v| v.starts_with("clud-claude-codex-")),
+        "opus alias must resolve to Codex bridge model: {env:?}"
+    );
+    assert!(
+        get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_some_and(|v| v.starts_with("clud-claude-codex-")),
+        "sonnet alias must resolve to Codex bridge model: {env:?}"
+    );
+}

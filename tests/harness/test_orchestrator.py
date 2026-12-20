@@ -335,3 +335,80 @@ def test_orchestrator_cannot_execute_configured_git_filters(harness: Harness, fl
     assert "FILTER_REFUSED" in str(result.requests)
     assert not canary.exists()
     assert h.git("status", "--porcelain") == before
+
+
+def test_codex_bridge_grind_orchestration_smoke(harness: Harness) -> None:
+    """#2765: `clud --codex --harness claude grind` keeps native Agent and
+    Workflow available so grind-orchestrator and grind-run classification run
+    end-to-end on the real Claude harness."""
+    import json
+
+    from tests import process
+
+    launch = process.run(
+        [
+            str(harness.clud),
+            "--dry-run",
+            "--codex",
+            "--harness",
+            "claude",
+            "grind",
+            "https://github.com/o/r/issues/9",
+        ],
+        cwd=str(harness.repo),
+        capture_output=True,
+        text=True,
+        env=harness.env({"CLUD_SERVER_SETTINGS": "0", "CLUD_NO_UNLOCK": "1"}),
+        timeout=60,
+    )
+    assert launch.returncode == 0, launch.stderr
+    plan = json.loads(launch.stdout)
+    assert plan["model_provider"] == "codex"
+    assert plan["effective_harness"] == "claude"
+    bridge_flags = [
+        arg
+        for arg in plan["command"]
+        if arg.startswith("--disallowedTools=") or arg.startswith("--agents=")
+    ]
+    assert any(arg.startswith("--disallowedTools=") for arg in bridge_flags), plan["command"]
+    assert any(arg.startswith("--agents=") for arg in bridge_flags), plan["command"]
+
+    _seed(harness, [101])
+    _plan_phase(harness)
+    script = _script(harness, [101], [_structured(_classify({101: ("bug", None)}, {}))])
+    workflow_step = script["roles"][-1]["steps"][0]
+    script["roles"].insert(
+        0,
+        {
+            "name": "orchestrator",
+            "match": "You are the /grind orchestrator.",
+            "steps": [{"text": "ORCHESTRATOR_READY"}],
+        },
+    )
+    script["roles"][-1]["steps"] = [
+        {
+            "tool_use": {
+                "name": "Agent",
+                "input": {
+                    "subagent_type": "grind-orchestrator",
+                    "description": "Inspect the run graph",
+                    "prompt": "Inspect goal 101 without changing files.",
+                    "run_in_background": False,
+                },
+            }
+        },
+        workflow_step,
+        {"text": "SMOKE_DONE"},
+    ]
+    result = harness.run(
+        "Run grind-orchestrator and then classify goal 101 via grind-run.",
+        script,
+        extra_args=bridge_flags,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout[-3000:]
+    assert {"main", "orchestrator", "planner"}.issubset({row["role"] for row in result.requests}), [
+        row["role"] for row in result.requests
+    ]
+    _no_notes(result)
+    assert _path(result) == "simple", _told(result)[-3000:]

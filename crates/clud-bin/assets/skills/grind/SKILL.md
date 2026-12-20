@@ -58,10 +58,23 @@ routine checks and full nightly/release validation.
 
 ## 0. Harness
 
-`/grind` needs Claude Code's Workflow tool and the bundled `grind-*` agent
-types. If either is missing (a Codex or other native harness), stop and say:
-"/grind requires the Claude harness; relaunch with `--harness claude`." Do
-not emulate the workflow by hand.
+`/grind` needs Claude Code's native `Agent` (or legacy `Task`) tool, the
+`Workflow` tool, and the bundled `grind-*` agent types. Never emulate the
+workflow by hand if any of them is missing:
+
+- If this session is **not** running the Claude harness (check
+  `CLUD_ROUTE_CONTEXT` when present, e.g. a native Codex or other harness),
+  stop and say:
+  "/grind requires the Claude harness; relaunch with `--harness claude`."
+- If this session is **already** running the Claude harness (e.g.
+  `CLUD_ROUTE_CONTEXT` reports `"harness":"claude"`),
+  do **not** tell the user to relaunch with `--harness claude`. Stop and name
+  the exact missing capability (`Agent`/`Task`, `Workflow`, or bundled
+  `grind-*` agents) and the active route (`model_provider`, `harness`,
+  `routing_mode` from `CLUD_ROUTE_CONTEXT` when available), and note the
+  likely cause (for example, a non-interactive/unattended launch whose
+  `--disallowedTools` disabled subagents or workflows, or missing
+  `~/.claude/agents/grind-*.md` files).
 
 ## 0b. Reconcile
 
