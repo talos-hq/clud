@@ -276,6 +276,34 @@ def test_no_tty_refusal_preserves_windows_user_path() -> None:
         assert after == before
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX launcher")
+@pytest.mark.parametrize(("probe", "error"), [
+    ("echo 'clud 2.8.77'", None),
+    ("echo 'clud 2.8.77'; exit 37", b"--version failed with 37"),
+    ("printf '%6000s' invalid", b"--version stdout exceeds 4096 bytes"),
+    ("echo 'clud 2.8.77' >&2", b"not a clud executable"),
+])
+def test_upgrade_version_probe(tmp_path: Path, probe: str, error: bytes | None) -> None:
+    home = tmp_path / "home"
+    destination = home / ".local/bin/clud"
+    destination.parent.mkdir(parents=True, mode=0o700)
+    launcher = f"#!/bin/sh\nprintf '%6000s\\n' diagnostic >&2\n{probe}\n"
+    destination.write_text(launcher)
+    destination.chmod(0o700)
+    result = run_process(
+        [str(clud_binary()), "--installer", "--install-current", "--yes",
+         "--installer-json", "--no-modify-path"],
+        env=isolated_env(home), capture_output=True, timeout=30, check=False,
+    )
+    if error is None:
+        installer_json(result, "activation_required", 0, True)
+        assert destination.stat().st_size == clud_binary().stat().st_size
+    else:
+        installer_json(result, "failed", 1, False)
+        assert error in result.stderr
+        assert destination.read_text() == launcher
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX launcher symlinks")
 def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Path) -> None:
     home = tmp_path / "home"
