@@ -10,6 +10,11 @@ use crate::self_install::catalog::{Arch, GnuEligibility};
 
 mod private_group;
 
+/// Pinned native images must have an execute bit on Unix.
+pub fn image_mode_allows_execution(meta: &fs::Metadata) -> bool {
+    meta.mode() & 0o111 != 0
+}
+
 fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }

@@ -176,9 +176,7 @@ pub(crate) fn verified_image(home: &Path, image: &Path, version: &str) -> bool {
         if meta.is_symlink() || host::is_reparse_point(&meta) || !host::user_controlled_dir(&meta) {
             return false;
         }
-        if path == image
-            && (!meta.is_file() || !crate::platform::grind_scripts::is_executable(&meta))
-        {
+        if path == image && (!meta.is_file() || !host::image_mode_allows_execution(&meta)) {
             return false;
         }
     }
