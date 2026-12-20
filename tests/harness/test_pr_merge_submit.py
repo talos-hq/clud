@@ -16,7 +16,7 @@ HEAD = "a" * 40
         (False, False, False, HEAD, False, False, "submitted", True, False),
         (True, False, True, HEAD, False, False, "already queued", False, True),
         (True, False, False, "b" * 40, False, False, "head changed", False, False),
-        (True, True, False, HEAD, False, False, "open and ready", False, False),
+        (True, True, False, HEAD, False, False, "still a draft; pass --ready", False, False),
         (False, False, False, HEAD, True, False, "review required", False, False),
         (True, False, False, HEAD, True, False, "GitHub returned errors", False, False),
         (True, False, False, HEAD, False, True, "simulated failure", False, False),
