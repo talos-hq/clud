@@ -1063,7 +1063,8 @@ fn the_codex_bridge_renders_its_slots_and_boundary_from_the_route() {
         Some(sonnet.wire_id.as_str())
     );
     // The process-wide ceiling the catalog proves across every Codex row.
-    assert_eq!(value("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some("1050000"));
+    assert_eq!(value("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), Some("180000"));
+    assert_eq!(value("CLAUDE_CODE_MAX_CONTEXT_TOKENS"), Some("872000"));
     assert_eq!(
         value("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"),
         Some("1")

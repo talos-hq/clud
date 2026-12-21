@@ -132,7 +132,7 @@ Ordinary effort travels through Claude Code's session effort field and reaches
 the translator as `output_config.effort`. The provider-native `none` value,
 which Claude Code's CLI does not accept, remains a suffix on the synthetic ID.
 The child overlay enables gateway discovery, removes the retired scalar custom
-picker row, and derives `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1050000` from the
+picker row, and derives `CLAUDE_CODE_MAX_CONTEXT_TOKENS=872000` from the
 common context metadata on every advertised Codex catalog row so Claude Code
 does not apply its unknown-model 200K compaction fallback. A future Codex row
 with missing or different context metadata fails the catalog invariant rather
@@ -140,16 +140,17 @@ than silently inheriting this value. Setting
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` is incompatible with this route
 and fails before child launch.
 
-The route intentionally has no `CLAUDE_CODE_AUTO_COMPACT_WINDOW` today. The
-1.05M value is the advertised provider capability, whereas the approximately
-258K window observed in a native Codex client is that client's operating
-policy, not evidence that the bridge must impose the same cap; successful
-bridge requests have exceeded it. An arbitrary lower cap would hide cache
-identity regressions while reducing usable context. The stable identity and
-bounded context-error recovery are therefore the current protection. Any
-future proactive threshold needs a bounded live cache canary with recorded
-token counts before catalog metadata changes; it must not change the
-Anthropic-shaped DeepSeek route.
+The native Codex catalog lists an 872K maximum across the six picker rows,
+not the 1.05M advertised by other endpoints. The bridge separately sets
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW=180000` for the whole picker. This is a
+window, not the trigger: Claude reserves space for output and compaction.
+In #3351 input usage dropped from 167,425 to 10,653 while history grew
+without a Claude compact boundary. Waiting for 258K (95% of Astra's 272K
+native default) would also miss that transition. Replaying cached and
+uncached usage through Claude Code 2.1.353 triggered a summary at the 150K
+sample with this window, versus none through 167,425 with the old settings.
+Recheck the trigger with a local replay and record the bounded live cache
+canary counts before changing this policy. Do not change the DeepSeek route.
 
 The canary is intentionally ignored and requires explicit opt-in:
 `CLUD_LIVE_CODEX_CACHE_TESTS=1 soldr cargo test -p clud --lib

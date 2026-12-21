@@ -1055,7 +1055,7 @@ fn codex_bridge_plan(plan: &LaunchPlan) -> BackendPlan {
         discovery: DiscoveryPolicy::On,
         context: Some(ContextPolicy {
             max_tokens: crate::provider_catalog::common_claude_context_tokens(ModelProvider::Codex),
-            auto_compact_window: None,
+            auto_compact_window: Some(crate::provider_catalog::CODEX_COMPACT_WINDOW),
         }),
     }
 }
@@ -1441,6 +1441,9 @@ pub fn render_codex_bridge_env(
         DiscoveryPolicy::On | DiscoveryPolicy::Filtered(_)
     ) {
         overlay.set("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1");
+    }
+    if let Some(window) = route.context.auto_compact_window {
+        overlay.set("CLAUDE_CODE_AUTO_COMPACT_WINDOW", &window.to_string());
     }
     if let Some(tokens) = route.context.max_tokens {
         overlay.set("CLAUDE_CODE_MAX_CONTEXT_TOKENS", &tokens.to_string());

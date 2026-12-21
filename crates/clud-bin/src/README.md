@@ -314,7 +314,7 @@ Entry and orchestration:
   warning (#2502). If both fail, the error names the directories and recommends
   setting `TMPDIR` to an existing writable directory. Unified mode enables
   discovery while preserving Claude credentials and ambient session effort; the direct Codex route enables the
-  same protocol with a Codex-only catalog and child-local 1.05M context
+  same protocol with a Codex-only catalog and child-local [context and compaction](../../../docs/architecture/codex-via-claude.md)
   metadata. Direct Anthropic-compat providers (DeepSeek, Kimi, OpenRouter)
   carry the catalog's `low` effort default on the harness's `--effort` session
   flag and never pin or scrub `CLAUDE_CODE_EFFORT_LEVEL` (DD-059). The direct
