@@ -553,19 +553,22 @@ The real OpenRouter credential remains on clud.bot.
 
 Claude and Codex configuration paths point into a session-owned temporary
 configuration directory; no credential is written there. It holds a seeded
-Claude `.claude.json` marking onboarding complete plus a session-scoped
-`plugin/` directory (`--plugin-dir`) carrying core bundled skills
-(`clud-hermes-install`, `clud-computer-use`, `clud-secret`) so they remain
-available even with `--setting-sources ""`, and appends the remote session
-safety directive forbidding deletion or overwrite of existing user settings
-without an explicit user request. clud's launch-scope picker stays out of the
+Claude `.claude.json` marking onboarding complete, an explicit empty
+`settings.json` (`{}`), and core bundled skills (`clud-hermes-install`,
+`clud-computer-use`, `clud-secret`) directly under `$CLAUDE_CONFIG_DIR/skills/`
+so `--setting-sources user` loads them under their canonical unqualified names
+(without `--plugin-dir` `<plugin>:<skill>` namespacing and without reading
+`$HOME/.claude` or project/local settings; #3378), and appends the remote
+session safety directive forbidding deletion or overwrite of existing user
+settings without an explicit user request. clud's launch-scope picker stays out of the
 way. Claude's per-folder trust check still appears: it is a safety decision, not
 a credential. A missing Claude Code still prompts to install it. A nested `clud -p`
 launch recognizes the private `CLUD_REMOTE_PROXY_ORIGIN`,
 `CLUD_REMOTE_PROXY_TOKEN` and `CLUD_REMOTE_PROXY_MODEL` environment context before
 credential-based provider selection. It uses the direct Claude wire protocol,
-bypasses local credential-store construction, disables user/project setting
-sources and status-line settings discovery, and refuses alternate providers,
+bypasses local credential-store construction, restricts setting sources to the
+isolated `CLAUDE_CONFIG_DIR` (`--setting-sources user`), disables status-line
+settings discovery, and refuses alternate providers,
 background launches and explicit settings overrides. All normal launches still
 use the canonical LaunchPlan and runner. The remote route never falls back to a
 local provider if the proxy refuses a request.
