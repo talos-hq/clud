@@ -442,4 +442,121 @@ mod tests {
         assert_eq!(outage.held_bytes(), 5);
         assert!(matches!(outage.front(), Some(Message::Binary(b)) if b.len() == 6));
     }
+
+    fn spawn_refusal_stub(
+        status_http_code: u16,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ws_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&ws_hits);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0_u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.starts_with("GET /ws/client") {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            let reason = match status_http_code {
+                                404 => "Not Found",
+                                503 => "Service Unavailable",
+                                _ => "OK",
+                            };
+                            format!(
+                                "HTTP/1.1 {status_http_code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), ws_hits, handle)
+    }
+
+    #[test]
+    fn ws_403_followed_by_status_404_ends_immediately_without_retry_storm() {
+        let (origin, ws_hits, _server) = spawn_refusal_stub(404);
+        let base = url::Url::parse(&origin).unwrap();
+        let ws_url = format!(
+            "{}/ws/client?token=ct_gone",
+            origin.replace("http://", "ws://")
+        );
+        let session: transport::Session = serde_json::from_value(json!({
+            "keyword": "MT5JB-4RQ8R",
+            "ws_url": ws_url,
+            "client_token": "ct_gone",
+        }))
+        .unwrap();
+        let mut reconnect = Reconnector::new(&base, &session, false);
+        reconnect.next = Instant::now();
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        let mut ended_msg = None;
+        while Instant::now() < wait_until {
+            match reconnect.poll() {
+                Poll::Ended(msg) => {
+                    ended_msg = Some(msg);
+                    break;
+                }
+                Poll::Waiting => std::thread::sleep(Duration::from_millis(10)),
+                other => panic!("unexpected poll outcome: {}", matches!(other, Poll::GaveUp)),
+            }
+        }
+        assert!(
+            ended_msg.is_some(),
+            "403 + 404 must terminate reconnect immediately instead of looping"
+        );
+        assert_eq!(ws_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ws_403_followed_by_status_503_remains_retryable() {
+        let (origin, ws_hits, _server) = spawn_refusal_stub(503);
+        let base = url::Url::parse(&origin).unwrap();
+        let ws_url = format!(
+            "{}/ws/client?token=ct_503",
+            origin.replace("http://", "ws://")
+        );
+        let session: transport::Session = serde_json::from_value(json!({
+            "keyword": "MT5JB-4RQ8R",
+            "ws_url": ws_url,
+            "client_token": "ct_503",
+        }))
+        .unwrap();
+        let mut reconnect = Reconnector::new(&base, &session, false);
+        reconnect.next = Instant::now();
+        let wait_until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < wait_until {
+            match reconnect.poll() {
+                Poll::Ended(msg) => panic!("503 status check must not end session: {msg}"),
+                Poll::Waiting => std::thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        assert!(
+            ws_hits.load(Ordering::Relaxed) >= 1,
+            "expected at least one WS reconnect attempt"
+        );
+    }
 }

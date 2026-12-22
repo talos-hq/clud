@@ -341,17 +341,29 @@ impl Terminal {
     pub fn set_startup_alias(&mut self, alias: super::startup_alias::StartupCludAlias) {
         self.clud_bin = Some(alias);
     }
-    pub fn configure_proxy(&mut self, proxy: super::proxy::SessionProxy) -> Result<(), String> {
-        let config = kernal_api::platform::fs::TemporaryDirectory::in_directory(
-            std::env::temp_dir(),
-            "clud-remote-auth-",
-        )
-        .map_err(|_| "cannot isolate remote agent credentials")?;
-        super::proxy::SessionProxy::seed_agent_config(config.path())
-            .map_err(|_| "cannot prepare remote agent configuration")?;
-        self.environment = Some(proxy.environment(std::env::vars().collect(), config.path()));
-        self.config = Some(config);
+    pub fn configure_proxy(&mut self, proxy: &super::proxy::SessionProxy) -> Result<(), String> {
+        let config_path = match self.config.as_ref() {
+            Some(existing) => existing.path().to_path_buf(),
+            None => {
+                let config = kernal_api::platform::fs::TemporaryDirectory::in_directory(
+                    std::env::temp_dir(),
+                    "clud-remote-auth-",
+                )
+                .map_err(|_| "cannot isolate remote agent credentials")?;
+                super::proxy::SessionProxy::seed_agent_config(config.path())
+                    .map_err(|_| "cannot prepare remote agent configuration")?;
+                let path = config.path().to_path_buf();
+                self.config = Some(config);
+                path
+            }
+        };
+        self.environment = Some(proxy.environment(std::env::vars().collect(), &config_path));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn environment(&self) -> Option<&[(String, String)]> {
+        self.environment.as_deref()
     }
 
     fn opened(&self) -> Result<Value, String> {

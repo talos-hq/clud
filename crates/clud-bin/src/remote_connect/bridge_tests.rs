@@ -346,3 +346,67 @@ fn reset_still_retires_in_flight_reply_when_routes_are_locked() {
     drop(routes);
     assert!(bridge.next_frame().is_none());
 }
+
+#[test]
+fn issue_3353_rejects_non_get_post_methods_with_405_and_caps_concurrent_requests_at_8() {
+    let bridge = Bridge::start(TOKEN).unwrap();
+    let addr = bridge.addr;
+    let send_raw = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(5))))
+            .unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    for method in ["HEAD", "OPTIONS", "DELETE", "PUT"] {
+        let resp = send_raw(&format!(
+            "{method} /api/proxy/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        ));
+        assert!(
+            resp.starts_with("HTTP/1.1 405 "),
+            "{method} expected 405, got: {resp:?}"
+        );
+    }
+    assert_eq!(
+        bridge.next_frame(),
+        None,
+        "405 rejections must never queue frames onto channel 2"
+    );
+
+    // Hold 8 concurrent requests open on channel 2, then send a 9th -> must get 429 locally.
+    let mut in_flight = Vec::new();
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        in_flight.push(call(&bridge, "/api/proxy/v1/messages", TOKEN, "{}"));
+        let (id, _, _) = upload(&bridge);
+        ids.push(id);
+    }
+    let ninth = call(&bridge, "/api/proxy/v1/messages", TOKEN, "{}")
+        .join()
+        .unwrap();
+    assert!(
+        ninth.starts_with("HTTP/1.1 429 "),
+        "9th concurrent request expected 429, got: {ninth:?}"
+    );
+    assert_eq!(
+        bridge.next_frame(),
+        None,
+        "9th rejected request must not queue frames onto channel 2"
+    );
+
+    // Complete all 8 legitimate requests cleanly.
+    let resp_head = json!({"status":200, "content_type":"application/json"}).to_string();
+    for id in ids {
+        bridge
+            .deliver(&frame(id, RESPONSE_HEAD, resp_head.as_bytes()))
+            .unwrap();
+        bridge.deliver(&frame(id, RESPONSE_BODY, b"{}")).unwrap();
+        bridge.deliver(&frame(id, RESPONSE_END, b"")).unwrap();
+    }
+    for handle in in_flight {
+        assert!(handle.join().unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+}

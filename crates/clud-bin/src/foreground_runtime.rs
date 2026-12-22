@@ -1909,10 +1909,6 @@ fn spill_system_prompt_for_batch_wrapper(
     command: &mut [String],
     dir: impl FnOnce() -> Option<PathBuf>,
 ) {
-    let length: usize = command.iter().map(|argument| argument.len() + 3).sum();
-    if length <= BATCH_COMMAND_LINE_BUDGET {
-        return;
-    }
     let Some(index) = command
         .iter()
         .take_while(|argument| argument.as_str() != "--")
@@ -1923,6 +1919,12 @@ fn spill_system_prompt_for_batch_wrapper(
     let Some(prompt) = command.get(index + 1) else {
         return;
     };
+    let length: usize = command.iter().map(|argument| argument.len() + 3).sum();
+    // cmd.exe cannot escape literal newlines in argv (BatBadBat), so any
+    // multiline system prompt must spill to a file regardless of total length.
+    if length <= BATCH_COMMAND_LINE_BUDGET && !prompt.contains(['\n', '\r']) {
+        return;
+    }
     let Some(dir) = dir() else {
         return;
     };
@@ -2190,6 +2192,7 @@ impl SpawnAdapter<NativePtyProcess> for NativePtyAdapter {
         env: Vec<(String, String)>,
     ) -> Result<NativePtyProcess, Self::Error> {
         debug_assert_eq!(mode, SpawnMode::Pty);
+        let command = crate::subprocess::prepare_pty_command(command);
         NativePtyProcess::new(command, cwd, Some(env), self.rows, self.cols, None)
     }
 }
@@ -2230,6 +2233,26 @@ pub(crate) mod tests {
         let before = command.clone();
         spill_system_prompt_for_batch_wrapper(&mut command, || panic!("no file for a short line"));
         assert_eq!(command, before);
+    }
+
+    #[test]
+    fn short_multiline_batch_launch_spills_system_prompt_to_a_file() {
+        let fixture = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let prompt = "line one\n\nline two with (cd DIR && CMD) and <cmd>".to_string();
+        let mut command: Vec<String> = vec![
+            "claude.cmd".into(),
+            "--append-system-prompt".into(),
+            prompt.clone(),
+            "--model".into(),
+            "deepseek/deepseek-v4.1-flash-1017".into(),
+        ];
+        spill_system_prompt_for_batch_wrapper(&mut command, || Some(fixture.path().to_owned()));
+        assert_eq!(command[1], "--append-system-prompt-file");
+        assert_eq!(std::fs::read_to_string(&command[2]).unwrap(), prompt);
+        assert_eq!(
+            &command[3..],
+            ["--model", "deepseek/deepseek-v4.1-flash-1017"]
+        );
     }
 
     #[test]

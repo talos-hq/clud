@@ -63,6 +63,27 @@ fn queued(result: tungstenite::Result<()>) -> tungstenite::Result<bool> {
 }
 
 impl Socket {
+    #[cfg(test)]
+    pub(super) fn loopback_pair() -> (Self, tungstenite::WebSocket<TcpStream>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tungstenite::accept(stream).unwrap()
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let deadline = crate::sync::Deadline::after(Duration::from_secs(5));
+        let deadline_stream =
+            crate::sync::DeadlineTcpStream::from_stream(stream, deadline, deadline);
+        let (ws, _) = tungstenite::client(
+            format!("ws://{addr}/ws/client"),
+            tls::Stream::Plain(deadline_stream),
+        )
+        .unwrap();
+        let server = server_thread.join().unwrap();
+        (Self::plain(ws, None), server)
+    }
+
     fn plain(ws: Raw, early: Option<Message>) -> Self {
         Self {
             ws,
@@ -398,6 +419,26 @@ pub(super) fn create(base: &Url, mode: Option<&str>) -> Result<Session, String> 
     })
 }
 
+fn build_create_body(expected: bool, mode: Option<&str>, private: &Value) -> Value {
+    let mut client = serde_json::json!({
+        "os": std::env::consts::OS,
+        "clud_version": env!("CARGO_PKG_VERSION"),
+    });
+    // Sent as `client_info` inside the encrypted socket when it will be one.
+    if !expected {
+        for (key, value) in private.as_object().into_iter().flatten() {
+            if !value.is_null() {
+                client[key] = value.clone();
+            }
+        }
+    }
+    let mut body = serde_json::json!({ "client": client });
+    if let Some(mode) = mode {
+        body["mode"] = mode.into();
+    }
+    body
+}
+
 fn create_once(
     base: &Url,
     mode: Option<&str>,
@@ -407,20 +448,7 @@ fn create_once(
     let fatal = |reason: &str| Failure::Fatal(reason.into());
     let expected = expects_e2e(base, std::env::var(REQUIRE_E2E).ok().as_deref());
     let private = private_description();
-    let mut client = serde_json::json!({
-        "os": std::env::consts::OS,
-        "clud_version": env!("CARGO_PKG_VERSION"),
-    });
-    // Sent as `client_info` inside the encrypted socket when it will be one.
-    if !expected {
-        for (key, value) in private.as_object().into_iter().flatten() {
-            client[key] = value.clone();
-        }
-    }
-    let mut body = serde_json::json!({ "client": client });
-    if let Some(mode) = mode {
-        body["mode"] = mode.into();
-    }
+    let body = build_create_body(expected, mode, &private);
     let response = relay_agent(base, Arc::clone(&resolver), peer)
         .map_err(Failure::Fatal)?
         .post(base.join("api/remote/sessions").unwrap().as_str())
@@ -895,12 +923,19 @@ pub(super) fn relay_agent_with(
 }
 
 pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
-    let response = relay_agent(base, Arc::clone(&session.resolver), last_peer(session))
+    let response = match relay_agent(base, Arc::clone(&session.resolver), last_peer(session))
         .ok()?
         .get(base.join("api/remote/status").ok()?.as_str())
         .query("keyword", &session.keyword)
         .call()
-        .ok()?;
+    {
+        Ok(response) => response,
+        // A 404 after a non-retryable WS refusal means the session was already
+        // expired or pruned on the server; stop reconnecting instead of looping
+        // for the full resume window (#3355).
+        Err(ureq::Error::Status(404, _)) => return Some("expired".to_owned()),
+        Err(_) => return None,
+    };
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -1158,6 +1193,29 @@ mod tests {
         assert!(
             private.get("user").is_some() && private.get("cwd").is_some(),
             "{private}"
+        );
+    }
+
+    #[test]
+    fn issue_3353_create_body_omits_null_private_client_fields() {
+        let private = serde_json::json!({
+            "host": "minimal-container",
+            "user": null,
+            "cwd": null,
+        });
+        let body = build_create_body(false, None, &private);
+        let client = body["client"].as_object().unwrap();
+        assert_eq!(
+            client.get("host").and_then(Value::as_str),
+            Some("minimal-container")
+        );
+        assert!(
+            !client.contains_key("user"),
+            "null user must be omitted: {body}"
+        );
+        assert!(
+            !client.contains_key("cwd"),
+            "null cwd must be omitted: {body}"
         );
     }
 }
