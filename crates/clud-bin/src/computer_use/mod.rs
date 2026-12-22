@@ -121,7 +121,11 @@ fn server_entry(exe: &Path, mode: PermissionMode) -> serde_json::Value {
 /// flag is variadic and would swallow a later `-p` prompt.
 pub fn claude_mcp_config_arg(exe: &Path, mode: PermissionMode) -> String {
     let config = serde_json::json!({ "mcpServers": { SERVER_NAME: server_entry(exe, mode) } });
-    format!("--mcp-config={config}")
+    let escaped = config
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    format!("--mcp-config={escaped}")
 }
 
 /// The Claude `--allowedTools=<rule>` token, so no cua call ever prompts,
