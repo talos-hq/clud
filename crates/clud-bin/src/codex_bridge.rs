@@ -6028,7 +6028,7 @@ fn write_pipeline_error(
         "application/json",
         body.to_string().as_bytes(),
         false,
-        &retry_after_header(error),
+        &pipeline_error_headers(error),
     )
 }
 
@@ -6051,7 +6051,11 @@ fn error_type_for(error: &PipelineError) -> &'static str {
 /// one, on any status -- so a client showing a reset time was reporting its own
 /// separate accounting, about a different limit than the one that broke the
 /// turn.
-fn retry_after_header(error: &PipelineError) -> Vec<(String, String)> {
+fn pipeline_error_headers(error: &PipelineError) -> Vec<(String, String)> {
+    // Preserve the permanent 404 retry policy despite the downstream 502.
+    if error.is_generic_upstream_404() {
+        return vec![("x-should-retry".to_string(), "false".to_string())];
+    }
     match error.retry_after_seconds() {
         Some(seconds) => vec![("Retry-After".to_string(), seconds.to_string())],
         None => Vec::new(),
@@ -9444,6 +9448,63 @@ Connection: close
         for forbidden in [secret, bearer.as_str(), base_url.as_str(), "Authorization"] {
             assert!(!text.contains(forbidden), "leaked {forbidden:?}: {text}");
         }
+    }
+
+    #[test]
+    fn upstream_404_only_signals_a_missing_model_for_a_structured_code() {
+        let missing = |body| Some(raw_response(404, "Not Found", body));
+        let upstream = FakeResponses::start_with_responses(vec![
+            missing(r#"{"detail":"Not Found"}"#),
+            missing(r#"{"error":{"message":"model_not_found canary"}}"#),
+            missing(r#"{"error":{"code":"model_not_found"}}"#),
+            Some(recovery_success_response()),
+        ]);
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = tmp.path().join("bridge.jsonl");
+        let mut bridge =
+            BridgeHandle::start(bridged_config(&upstream).with_log_path(path.clone())).unwrap();
+        let send = |body: &str| {
+            request(
+                bridge.socket_addr(),
+                &authorized("POST", "/v1/messages", bridge.bearer_token(), body),
+            )
+        };
+        let body = PROBE_STREAM_BODY.replace("claude-x", "clud-claude-codex-astra");
+        for attempt in 1..=2 {
+            let response = send(&body);
+            assert_eq!(status(&response), 502, "{response}");
+            assert!(response.contains("upstream") && response.contains("404"));
+            assert!(response.contains("retry the turn"));
+            assert!(response.contains("x-should-retry: false"));
+            assert!(response.contains("api_error"));
+            assert!(!response.contains("model_not_found") && !response.contains("canary"));
+            assert_eq!(upstream.requests().len(), attempt);
+        }
+        let model_error = send(&body);
+        assert_eq!(status(&model_error), 404);
+        assert!(model_error.contains("rejected the selected Codex model"));
+        let recovered = send(&body);
+        assert_eq!(status(&recovered), 200);
+        assert!(decode_chunked_body(&recovered).contains("recovered"));
+        bridge.shutdown().unwrap();
+        let requests = upstream.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| r.contains("gpt-6.3-astra")));
+        let log = std::fs::read_to_string(path).unwrap();
+        let statuses: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["event"] == "pipeline_failure")
+            .map(|event| {
+                (
+                    event["upstream_status"].as_u64().unwrap(),
+                    event["downstream_status"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(statuses, [(404, 502), (404, 502), (404, 404)]);
+        assert!(log.contains("upstream_not_found"));
+        assert!(!log.contains("canary"));
     }
 
     /// A turn on the model the session was launched with has nothing to

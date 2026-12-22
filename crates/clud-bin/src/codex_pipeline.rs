@@ -192,12 +192,22 @@ impl PipelineError {
         }
     }
 
+    /// Claude Code treats every Messages 404 as a model selection error.
+    /// Only a structured model_not_found code warrants that advice (#3370).
+    pub(crate) fn is_generic_upstream_404(&self) -> bool {
+        matches!(self, Self::Upstream(UpstreamError::Status(failure))
+            if failure.status() == 404 && !failure.is_model_not_found())
+    }
+
     /// Downstream HTTP status for a failure that happens *before* any output.
     ///
     /// Once a frame has been flushed there is no status left to choose, which
     /// is why the streaming path reports late failures as an SSE `error` event
     /// instead (see [`StreamTranslator::fail`]).
     pub fn http_status(&self) -> u16 {
+        if self.is_generic_upstream_404() {
+            return 502;
+        }
         match self {
             // Translation is total (#750 A1), so the only translate failure
             // left is a request that is not a valid Messages request at all.
@@ -291,6 +301,9 @@ impl PipelineError {
     /// A message safe to hand to the harness. Upstream bodies never appear:
     /// they carry account identifiers and key fragments.
     pub fn client_message(&self) -> String {
+        if self.is_generic_upstream_404() {
+            return "Codex upstream returned HTTP 404 without identifying a missing model. Please retry the turn later.".to_string();
+        }
         match self {
             // Translation messages are ours and name only the offending
             // feature, so they are worth surfacing -- that is the difference

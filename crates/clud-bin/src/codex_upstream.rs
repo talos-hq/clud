@@ -243,7 +243,6 @@ impl UpstreamFailure {
             .map(Duration::from_secs)
             .map(|value| value.min(max_retry_delay));
         let resets_in = parse_resets_in(body_prefix);
-        let detail = error_detail(body_prefix);
         let class = classify(status, body_prefix);
         let parsed = serde_json::from_str::<serde_json::Value>(body_prefix).ok();
         let has_code = |code| {
@@ -253,11 +252,19 @@ impl UpstreamFailure {
                 })
             })
         };
+        let model_not_found = matches!(status, 400 | 404) && has_code("model_not_found");
+        // Keep attempt and final diagnostics consistent. Free prose can name
+        // model_not_found even when no model was rejected (#3370).
+        let detail = match status {
+            404 if model_not_found => Some("model_not_found".to_string()),
+            404 => Some("upstream_not_found".to_string()),
+            _ => error_detail(body_prefix),
+        };
         Self {
             status,
             class,
             context_length_exceeded: has_code("context_length_exceeded"),
-            model_not_found: matches!(status, 400 | 404) && has_code("model_not_found"),
+            model_not_found,
             request_id,
             cf_ray,
             retry_after,
