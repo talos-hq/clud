@@ -484,6 +484,12 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
+        name: "clud-mcp",
+        skill_md: include_str!("../assets/skills/clud-mcp/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
+    },
+    BundledSkill {
         name: "video-use",
         skill_md: include_str!("../assets/skills/video-use/SKILL.md"),
         required_capabilities: &[],
@@ -950,6 +956,18 @@ pub fn purge_retired_bundled_skills(home: &Path, retired: &[&'static str]) -> Le
         }
     }
     report
+}
+
+/// Directory where `clud install hermes` writes the bundled `clud-mcp` skill.
+pub fn hermes_mcp_skill_dir(hermes_home: &Path) -> PathBuf {
+    hermes_home.join("skills").join("clud-mcp")
+}
+
+/// Install the bundled `clud-mcp` integration skill into a Hermes home directory
+/// (`<hermes_home>/skills/clud-mcp/SKILL.md`) without modifying user config,
+/// credentials, or user-owned skill files.
+pub fn install_hermes_mcp_skill(hermes_home: &Path) -> Result<InstallReport, InstallError> {
+    install_selected_under(hermes_home, &["clud-mcp"])
 }
 
 #[cfg(test)]
