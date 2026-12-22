@@ -118,6 +118,7 @@ pub(super) fn start_pty_session(
     env: Vec<(String, String)>,
     board_lease: WorkerBoardLeaseHandle,
 ) -> io::Result<SessionRuntime> {
+    let command = crate::subprocess::prepare_pty_command(command);
     let process = Arc::new(
         NativePtyProcess::new(
             command,

@@ -230,6 +230,156 @@ pub fn argv_is_batch_wrapped(argv: &[String]) -> bool {
     imp::is_batch_wrapper(argv.first().map(String::as_str))
 }
 
+/// Prepare an argv list for `NativePtyProcess::new` on Windows.
+///
+/// `ConPtySlave::spawn` formats argv with Windows CRT `\"` quoting, which
+/// `cmd.exe` misparses when `CreateProcessW` implicitly runs `.cmd` / `.bat`
+/// targets (causing JSON quotes and `>=3.11` in `--mcp-config` to become
+/// redirections and fail with `The system cannot find the path specified.`,
+/// #3356). For `.cmd` / `.bat` targets on Windows this:
+/// 1. Unwraps standard npm/Node `.cmd` shims directly to `[node, script.js, ...]`
+///    so `cmd.exe` is bypassed completely.
+/// 2. Falls back to a zero-argument session-temp `.cmd` trampoline using
+///    `cmd.exe`-safe quoting (`"` -> `""`, `%` -> `%%`) for non-Node batch
+///    wrappers.
+pub fn prepare_pty_command(argv: Vec<String>) -> Vec<String> {
+    if !argv_is_batch_wrapped(&argv) {
+        return argv;
+    }
+    prepare_batch_pty_command_with(argv, crate::gc::session_tmp::ensure_dir, || {
+        which::which("node").ok()
+    })
+}
+
+fn prepare_batch_pty_command_with(
+    argv: Vec<String>,
+    dir: impl FnOnce() -> Option<PathBuf>,
+    find_node: impl FnOnce() -> Option<PathBuf>,
+) -> Vec<String> {
+    let Some(program) = argv.first() else {
+        return argv;
+    };
+    let cmd_path = std::path::Path::new(program);
+    if let Some((node, script)) = unwrap_npm_cmd_shim(cmd_path, find_node) {
+        let mut rewritten = Vec::with_capacity(argv.len() + 1);
+        rewritten.push(node.to_string_lossy().into_owned());
+        rewritten.push(script.to_string_lossy().into_owned());
+        rewritten.extend(argv.into_iter().skip(1));
+        return rewritten;
+    }
+    if let Some(trampoline) = write_batch_trampoline(&argv, dir) {
+        return vec![trampoline.to_string_lossy().into_owned()];
+    }
+    argv
+}
+
+/// Inspect a Windows npm/pnpm/yarn `.cmd` shim and resolve `(node_exe, script)`
+/// when it delegates directly to a local `.js`/`.mjs`/`.cjs` entrypoint with `%*`.
+fn unwrap_npm_cmd_shim(
+    cmd_path: &std::path::Path,
+    find_node: impl FnOnce() -> Option<PathBuf>,
+) -> Option<(PathBuf, PathBuf)> {
+    let meta = std::fs::metadata(cmd_path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    let body = std::fs::read_to_string(cmd_path).ok()?;
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains("%*") || !lower.contains("node") {
+        return None;
+    }
+    let cmd_dir = cmd_path.parent()?;
+    let script = extract_dp0_js_target(&body, cmd_dir)?;
+    let bundled_node = cmd_dir.join("node.exe");
+    let node = if bundled_node.is_file() {
+        bundled_node
+    } else {
+        find_node()?
+    };
+    Some((node, script))
+}
+
+fn extract_dp0_js_target(body: &str, cmd_dir: &std::path::Path) -> Option<PathBuf> {
+    for line in body.lines() {
+        let mut rest = line;
+        while let Some(open) = rest.find('"') {
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find('"') else {
+                break;
+            };
+            let token = &rest[..close];
+            rest = &rest[close + 1..];
+            let lower = token.to_ascii_lowercase();
+            let rel = if let Some(stripped) = lower.strip_prefix("%dp0%\\") {
+                &token[token.len() - stripped.len()..]
+            } else if let Some(stripped) = lower.strip_prefix("%dp0%/") {
+                &token[token.len() - stripped.len()..]
+            } else if let Some(stripped) = lower.strip_prefix("%~dp0\\") {
+                &token[token.len() - stripped.len()..]
+            } else if let Some(stripped) = lower.strip_prefix("%~dp0/") {
+                &token[token.len() - stripped.len()..]
+            } else if let Some(stripped) = lower.strip_prefix("%~dp0") {
+                &token[token.len() - stripped.len()..]
+            } else {
+                continue;
+            };
+            let rel_lower = rel.to_ascii_lowercase();
+            if !(rel_lower.ends_with(".js")
+                || rel_lower.ends_with(".mjs")
+                || rel_lower.ends_with(".cjs"))
+            {
+                continue;
+            }
+            let mut candidate = cmd_dir.to_path_buf();
+            for component in rel.split(['\\', '/']).filter(|part| !part.is_empty()) {
+                candidate.push(component);
+            }
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn quote_cmd_token(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '%' => out.push_str("%%"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_batch_trampoline(
+    argv: &[String],
+    dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    use std::io::Write;
+    let dir = dir()?;
+    let call_line = argv
+        .iter()
+        .map(|arg| quote_cmd_token(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!("@echo off\r\nchcp 65001 > nul\r\ncall {call_line}\r\n");
+    kernal_api::platform::fs::TemporaryFile::builder()
+        .prefix("clud-pty-launch-")
+        .suffix(".cmd")
+        .in_directory(&dir)
+        .and_then(|mut file| {
+            file.write_all(script.as_bytes())?;
+            Ok(file.keep()?)
+        })
+        .ok()
+}
+
 /// Capture independent raw streams using the shared command, environment and
 /// invisible-helper policy. Readers run concurrently inside running-process.
 /// A deadline failure kills and reaps the child and is never a successful exit.
@@ -344,5 +494,91 @@ mod tests {
             }
             other => panic!("expected Argv for native executable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn prepare_batch_pty_unwraps_npm_claude_cmd_shim_to_node_and_cli_js() {
+        let fixture = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cli_js = fixture
+            .path()
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("cli.js");
+        std::fs::create_dir_all(cli_js.parent().unwrap()).unwrap();
+        std::fs::write(&cli_js, "// cli").unwrap();
+        let cmd_path = fixture.path().join("claude.cmd");
+        std::fs::write(
+            &cmd_path,
+            concat!(
+                "@ECHO off\r\n",
+                "GOTO start\r\n",
+                ":find_dp0\r\n",
+                "SET dp0=%~dp0\r\n",
+                "EXIT /b\r\n",
+                ":start\r\n",
+                "SETLOCAL\r\n",
+                "CALL :find_dp0\r\n",
+                "IF EXIST \"%dp0%\\node.exe\" (SET \"_prog=%dp0%\\node.exe\") ELSE (SET \"_prog=node\")\r\n",
+                "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+            ),
+        )
+        .unwrap();
+        let node_path = fixture.path().join("node.exe");
+        std::fs::write(&node_path, b"mz").unwrap();
+
+        let argv = vec![
+            cmd_path.to_string_lossy().into_owned(),
+            "--mcp-config={\"mcpServers\":{}}".into(),
+            "--model".into(),
+            "deepseek/deepseek-v4.1-flash-1017".into(),
+        ];
+        let prepared = super::prepare_batch_pty_command_with(
+            argv,
+            || panic!("trampoline not needed for npm shim"),
+            || panic!("bundled node.exe should be used first"),
+        );
+        assert_eq!(prepared[0], node_path.to_string_lossy());
+        assert_eq!(prepared[1], cli_js.to_string_lossy());
+        assert_eq!(
+            &prepared[2..],
+            [
+                "--mcp-config={\"mcpServers\":{}}",
+                "--model",
+                "deepseek/deepseek-v4.1-flash-1017"
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_batch_pty_uses_zero_arg_trampoline_for_generic_cmd_wrapper() {
+        let fixture = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cmd_path = fixture.path().join("custom.cmd");
+        std::fs::write(&cmd_path, "@echo off\r\necho %*\r\n").unwrap();
+
+        let argv = vec![
+            cmd_path.to_string_lossy().into_owned(),
+            "--mcp-config={\"args\":[\">=3.11\",\"%PATH%\"]}".into(),
+        ];
+        let prepared = super::prepare_batch_pty_command_with(
+            argv,
+            || Some(fixture.path().to_owned()),
+            || None,
+        );
+        assert_eq!(
+            prepared.len(),
+            1,
+            "trampoline must take zero args so ConPTY CRT quoting never mangles JSON"
+        );
+        let body = std::fs::read_to_string(&prepared[0]).unwrap();
+        assert!(body.contains("chcp 65001 > nul"), "{body}");
+        assert!(
+            body.contains(
+                r#""--mcp-config={""args"":[""">=3.11"",""%%PATH%%""]}""#
+                    .replace(r#"""""#, r#""""#)
+                    .as_str()
+            ),
+            "{body}"
+        );
     }
 }

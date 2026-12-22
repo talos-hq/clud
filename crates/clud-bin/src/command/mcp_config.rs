@@ -219,6 +219,17 @@ const BRIDGE_FORWARDED_ENV_VARS: &[&str] = &[
     "CLUD_SESSION_ID",
 ];
 
+fn format_mcp_config_arg(server: &serde_json::Value) -> String {
+    let config = serde_json::json!({ "mcpServers": { SERVER_NAME: server } });
+    // Escape `<` and `>` as Unicode JSON escapes so Windows `.cmd` wrappers
+    // cannot misparse `>=3.11` / `mcp>=2.1` as cmd.exe redirections (#3356).
+    let escaped = config
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    format!("--mcp-config={escaped}")
+}
+
 fn config_arg_for(
     exe_dir: &Path,
     path_env: &str,
@@ -226,8 +237,7 @@ fn config_arg_for(
     dry_run: bool,
 ) -> Option<String> {
     let server = server_for_mode(exe_dir, path_env, state_root, dry_run)?;
-    let config = serde_json::json!({ "mcpServers": { SERVER_NAME: server } });
-    Some(format!("--mcp-config={config}"))
+    Some(format_mcp_config_arg(&server))
 }
 
 /// The server entry for a native install: the embedded sources are unpacked
@@ -474,6 +484,36 @@ pub(crate) fn bridge_python(exe_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_arg_escapes_angle_brackets_for_windows_cmd_wrappers() {
+        let server = serde_json::json!({
+            "type": "stdio",
+            "command": r"C:\Users\Administrator\.local\bin\uv.exe",
+            "args": [
+                "run",
+                "--no-project",
+                "--python",
+                ">=3.11",
+                "--with",
+                "mcp>=2.1",
+                "python",
+                "-P",
+                "-m",
+                "clud.mcp_server",
+            ],
+            "env": {"PYTHONPATH": r"C:\Users\Administrator\.clud\mcp-bridge", "CLUD_BIN": r"C:\Users\Administrator\Downloads\clud.exe"},
+        });
+        let arg = format_mcp_config_arg(&server);
+        assert!(
+            !arg.contains('>') && !arg.contains('<'),
+            "raw angle brackets in --mcp-config break Windows .cmd wrappers: {arg}"
+        );
+        let json_str = arg.strip_prefix("--mcp-config=").expect("prefix");
+        let parsed: serde_json::Value = serde_json::from_str(json_str).expect("valid JSON");
+        assert_eq!(parsed["mcpServers"]["clud"]["args"][3], ">=3.11");
+        assert_eq!(parsed["mcpServers"]["clud"]["args"][5], "mcp>=2.1");
+    }
 
     #[test]
     fn codex_overrides_spell_the_same_server_as_toml() {
