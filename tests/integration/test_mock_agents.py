@@ -1007,6 +1007,7 @@ class TestCodexBridgeForeground:
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
             "WEZTERM_UNIX_SOCKET",
             "UV_CACHE_DIR",
         }
@@ -1018,7 +1019,8 @@ class TestCodexBridgeForeground:
         assert report["env"]["API_TIMEOUT_MS"] == "3000000"
         assert report["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] is None
         assert report["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"
-        assert report["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1050000"
+        assert report["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "872000"
+        assert report["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "180000"
         probe = json.loads(probe_path.read_text(encoding="utf-8"))
         assert probe == report["codex_bridge_probe"]
         assert set(probe) == {

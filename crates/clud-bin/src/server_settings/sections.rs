@@ -482,16 +482,16 @@ mod tests {
         };
         assert_eq!(
             dynamic_codex_context_window("gpt-7-astra", &choice),
-            Some(1_050_000)
+            Some(872_000)
         );
         assert_eq!(
             dynamic_codex_context_window("gpt-7-sol", &choice),
-            Some(1_050_000)
+            Some(872_000)
         );
         assert_eq!(dynamic_codex_context_window("gpt-7-sol-pro", &choice), None);
         assert_eq!(
             dynamic_codex_context_window("gpt-7-terra", &choice),
-            Some(1_050_000)
+            Some(872_000)
         );
     }
 
@@ -805,7 +805,7 @@ mod tests {
     fn effective_context_window_prefers_the_catalog_then_the_served_map() {
         // Catalog wins: the Codex row carries a reviewed
         // `claude_max_context_tokens`, and the served map has no such key.
-        assert_eq!(effective_context_window("gpt-6-sol"), Some(1_050_000));
+        assert_eq!(effective_context_window("gpt-6-sol"), Some(872_000));
         assert!(!model_contexts().windows.contains_key("gpt-6-sol"));
         // Served map: uncataloged OpenRouter IDs resolve from the datasheet.
         // Compared against the seed itself: the scheduled refresh rewrites it.
@@ -829,7 +829,7 @@ mod tests {
     fn built_in_effective_context_window_reads_catalog_and_embedded_datasheet() {
         assert_eq!(
             built_in_effective_context_window_with_source("gpt-6-sol"),
-            Some((1_050_000, ContextWindowSource::Catalog))
+            Some((872_000, ContextWindowSource::Catalog))
         );
         let embedded = built_in::<ModelContexts>()
             .windows

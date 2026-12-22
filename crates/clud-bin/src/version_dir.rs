@@ -176,8 +176,11 @@ pub(crate) fn verified_image(home: &Path, image: &Path, version: &str) -> bool {
         if meta.is_symlink() || host::is_reparse_point(&meta) || !host::user_controlled_dir(&meta) {
             return false;
         }
+        // Windows has no execute bit. The exact image path below requires clud.exe.
         if path == image
-            && (!meta.is_file() || !crate::platform::grind_scripts::is_executable(&meta))
+            && (!meta.is_file()
+                || (!crate::platform::host::WINDOWS
+                    && !crate::platform::grind_scripts::is_executable(&meta)))
         {
             return false;
         }

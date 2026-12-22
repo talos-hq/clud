@@ -572,6 +572,7 @@ fn main() {
         "API_TIMEOUT_MS": api_timeout_ms,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": disable_nonessential_traffic,
         "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": enable_gateway_model_discovery,
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok(),
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": max_context_tokens,
         "WEZTERM_UNIX_SOCKET": wezterm_unix_socket,
     });

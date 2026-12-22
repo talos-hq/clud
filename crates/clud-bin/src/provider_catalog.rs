@@ -161,6 +161,10 @@ pub struct CatalogModel {
     pub supports_images: bool,
 }
 
+/// Process-wide across picker switches. Keep Claude's compaction trigger
+/// below the usage discontinuity measured in #3351 (codex-via-claude.md).
+pub const CODEX_COMPACT_WINDOW: u32 = 180_000;
+
 pub const MODELS: &[CatalogModel] = &[
     CatalogModel {
         cli_id: "codex-astra",
@@ -174,8 +178,8 @@ pub const MODELS: &[CatalogModel] = &[
         default_effort: Some(EffortLevel::Medium),
         default_context_window: None,
         provider_default: true,
-        claude_max_context_tokens: Some(1_050_000),
-        claude_compact_window: None,
+        claude_max_context_tokens: Some(872_000),
+        claude_compact_window: Some(CODEX_COMPACT_WINDOW),
         supports_images: true,
     },
     CatalogModel {
@@ -190,8 +194,8 @@ pub const MODELS: &[CatalogModel] = &[
         default_effort: Some(EffortLevel::Low),
         default_context_window: None,
         provider_default: false,
-        claude_max_context_tokens: Some(1_050_000),
-        claude_compact_window: None,
+        claude_max_context_tokens: Some(872_000),
+        claude_compact_window: Some(CODEX_COMPACT_WINDOW),
         supports_images: true,
     },
     CatalogModel {
@@ -206,8 +210,8 @@ pub const MODELS: &[CatalogModel] = &[
         default_effort: Some(EffortLevel::Medium),
         default_context_window: None,
         provider_default: false,
-        claude_max_context_tokens: Some(1_050_000),
-        claude_compact_window: None,
+        claude_max_context_tokens: Some(872_000),
+        claude_compact_window: Some(CODEX_COMPACT_WINDOW),
         supports_images: true,
     },
     CatalogModel {
@@ -222,8 +226,8 @@ pub const MODELS: &[CatalogModel] = &[
         default_effort: Some(EffortLevel::Medium),
         default_context_window: None,
         provider_default: false,
-        claude_max_context_tokens: Some(1_050_000),
-        claude_compact_window: None,
+        claude_max_context_tokens: Some(872_000),
+        claude_compact_window: Some(CODEX_COMPACT_WINDOW),
         supports_images: true,
     },
     CatalogModel {
@@ -238,8 +242,8 @@ pub const MODELS: &[CatalogModel] = &[
         default_effort: Some(EffortLevel::Low),
         default_context_window: None,
         provider_default: false,
-        claude_max_context_tokens: Some(1_050_000),
-        claude_compact_window: None,
+        claude_max_context_tokens: Some(872_000),
+        claude_compact_window: Some(CODEX_COMPACT_WINDOW),
         supports_images: true,
     },
     CatalogModel {
@@ -254,8 +258,8 @@ pub const MODELS: &[CatalogModel] = &[
         default_effort: Some(EffortLevel::Medium),
         default_context_window: None,
         provider_default: false,
-        claude_max_context_tokens: Some(1_050_000),
-        claude_compact_window: None,
+        claude_max_context_tokens: Some(872_000),
+        claude_compact_window: Some(CODEX_COMPACT_WINDOW),
         supports_images: true,
     },
     CatalogModel {
@@ -1483,7 +1487,7 @@ mod tests {
         let model = model_by_any_id("gpt-6.1-sol").expect("registered Sol 6.1");
         assert_eq!(model.cli_id, "codex-sol-6.1");
         assert_eq!(model.default_effort, Some(EffortLevel::Low));
-        assert_eq!(model.claude_max_context_tokens, Some(1_050_000));
+        assert_eq!(model.claude_max_context_tokens, Some(872_000));
         for effort in ["low", "medium", "high", "xhigh", "max"] {
             let selection = resolve(
                 Some(ModelProvider::Codex),
@@ -1530,10 +1534,11 @@ mod tests {
 
         assert_eq!(
             common_claude_context_tokens(ModelProvider::Codex),
-            Some(1_050_000)
+            Some(872_000)
         );
         assert!(models_for_provider(ModelProvider::Codex)
-            .all(|entry| entry.claude_max_context_tokens == Some(1_050_000)));
+            .all(|entry| entry.claude_max_context_tokens == Some(872_000)
+                && entry.claude_compact_window == Some(CODEX_COMPACT_WINDOW)));
     }
 
     /// #1200: the only row whose endpoint silently drops images, pinned so a

@@ -133,7 +133,7 @@ fn compact_window_decision_table() {
             Route::CodexBridge,
             Some(Some(5)),
             Some(1),
-            s(Some(5), Source::Ambient),
+            s(Some(180_000), Source::Catalog),
         ),
         (Route::UnifiedGateway, None, Some(1), s(None, Source::Unset)),
         (

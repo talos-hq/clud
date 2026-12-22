@@ -138,13 +138,17 @@ pub fn decide_max_context(facts: &Facts) -> Setting {
 }
 
 /// The `CLAUDE_CODE_AUTO_COMPACT_WINDOW` override. The direct overlay scrubs
-/// an ambient value and pushes the catalog's; every other route passes the
-/// ambient value through.
+/// an ambient value and pushes the catalog's; the Codex bridge sets its
+/// common window. Other routes pass the ambient value through.
 pub fn decide_compact_window(facts: &Facts) -> Setting {
     let ambient = facts
         .ambient_compact_window
         .map(|value| Setting::new(value, Source::Ambient));
     match facts.route {
+        Route::CodexBridge => Setting::new(
+            Some(u64::from(crate::provider_catalog::CODEX_COMPACT_WINDOW)),
+            Source::Catalog,
+        ),
         Route::Direct => facts
             .catalog_compact_window
             .map_or(Setting::new(None, Source::Unset), |tokens| {

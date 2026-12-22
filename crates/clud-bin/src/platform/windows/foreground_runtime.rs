@@ -36,7 +36,7 @@ mod tests {
         );
         assert_eq!(
             lookup(env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
-            Some("1050000")
+            Some("872000")
         );
         assert_eq!(
             env.iter()
