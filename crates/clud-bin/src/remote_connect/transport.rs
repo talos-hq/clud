@@ -923,12 +923,19 @@ pub(super) fn relay_agent_with(
 }
 
 pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
-    let response = relay_agent(base, Arc::clone(&session.resolver), last_peer(session))
+    let response = match relay_agent(base, Arc::clone(&session.resolver), last_peer(session))
         .ok()?
         .get(base.join("api/remote/status").ok()?.as_str())
         .query("keyword", &session.keyword)
         .call()
-        .ok()?;
+    {
+        Ok(response) => response,
+        // A 404 after a non-retryable WS refusal means the session was already
+        // expired or pruned on the server; stop reconnecting instead of looping
+        // for the full resume window (#3355).
+        Err(ureq::Error::Status(404, _)) => return Some("expired".to_owned()),
+        Err(_) => return None,
+    };
     let mut bytes = Vec::new();
     response
         .into_reader()
