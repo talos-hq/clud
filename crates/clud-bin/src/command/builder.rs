@@ -1830,10 +1830,6 @@ fn apply_claude_soul_and_instructions(
         cmd.push("--append-system-prompt".into());
         cmd.push(std::mem::take(instructions));
     }
-    if let Some(plugin_dir) = crate::remote_connect::proxy::session_plugin_dir() {
-        cmd.push("--plugin-dir".into());
-        cmd.push(plugin_dir.to_string_lossy().into_owned());
-    }
     if let Some(plugin_dir) = active_soul.and_then(|s| s.claude_plugin_dir.as_deref()) {
         cmd.push("--plugin-dir".into());
         cmd.push(plugin_dir.to_string_lossy().into_owned());

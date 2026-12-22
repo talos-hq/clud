@@ -140,7 +140,7 @@ fn remote_proxy_dry_run_reports_deepseek_context_window() {
 }
 
 #[test]
-fn remote_proxy_dry_run_wires_seeded_session_plugin_and_safety_directive() {
+fn remote_proxy_dry_run_wires_seeded_session_skills_and_safety_directive() {
     let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let home = root.path().join("empty-home");
     let bin = root.path().join("bin");
@@ -157,7 +157,11 @@ fn remote_proxy_dry_run_wires_seeded_session_plugin_and_safety_directive() {
     std::fs::copy(common::mock_agent_path(), bin.join(name)).unwrap();
     let env = deepseek_proxy_env(root.path(), &home, &bin);
 
-    let dry_run = run_stdout(&env, root.path(), &["--dry-run", "-p", "hello"]);
+    // Interactive remote launch (no -p): computer-use is active and its directive
+    // names unqualified `clud-computer-use`, which must be seeded under
+    // `$CLAUDE_CONFIG_DIR/skills/` and loaded via `--setting-sources user` (not a
+    // namespaced `--plugin-dir` that Claude registers as `clud-remote-skills:*`).
+    let dry_run = run_stdout(&env, root.path(), &["--dry-run"]);
     let value: serde_json::Value = serde_json::from_str(&dry_run).unwrap();
     let command: Vec<&str> = value["command"]
         .as_array()
@@ -165,19 +169,37 @@ fn remote_proxy_dry_run_wires_seeded_session_plugin_and_safety_directive() {
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
-    let plugin_idx = command
+    let ss_idx = command
         .iter()
-        .position(|arg| *arg == "--plugin-dir")
-        .expect("seeded remote session must pass --plugin-dir");
-    assert_eq!(
-        std::path::Path::new(command[plugin_idx + 1]),
-        isolated.join("plugin")
+        .position(|arg| *arg == "--setting-sources")
+        .expect("remote session must pass --setting-sources");
+    assert_eq!(command.get(ss_idx + 1).copied(), Some("user"));
+    assert!(
+        !command.contains(&"--plugin-dir"),
+        "remote session must not wrap bundled skills in a namespaced --plugin-dir: {command:?}"
+    );
+    assert!(
+        isolated
+            .join("claude")
+            .join("skills") // skill-source-lint: allow (asserts seeded remote skill layout, not a writer)
+            .join("clud-computer-use")
+            .join("SKILL.md")
+            .is_file(),
+        "seeded CLAUDE_CONFIG_DIR must contain clud-computer-use/SKILL.md"
+    );
+    assert!(
+        isolated.join("claude").join("settings.json").is_file(),
+        "seeded CLAUDE_CONFIG_DIR must contain an explicit empty settings.json"
     );
     let prompt_idx = command
         .iter()
         .position(|arg| *arg == "--append-system-prompt")
-        .expect("remote session must append safety directive");
+        .expect("remote session must append directives");
     let prompt = command[prompt_idx + 1];
+    assert!(
+        prompt.contains("clud-computer-use"),
+        "interactive remote session prompt must reference clud-computer-use: {prompt}"
+    );
     assert!(
         prompt.contains("clud-hermes-install"),
         "remote session prompt must reference clud-hermes-install: {prompt}"

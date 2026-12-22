@@ -1,6 +1,6 @@
 //! Session-scoped inference routing. Never consult or persist provider credentials.
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::args::Args;
 use crate::backend::{Backend, HarnessSelection, ModelProvider};
@@ -13,21 +13,14 @@ pub(crate) const MODEL: &str = "CLUD_REMOTE_PROXY_MODEL";
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
 
-/// Bundled skills seeded into every `clud remote` session's isolated Claude
-/// plugin directory so the remote agent sees them even with `--setting-sources ""`.
+/// Bundled skills seeded into every `clud remote` session's isolated
+/// `$CLAUDE_CONFIG_DIR/skills/` directory so the remote agent resolves them
+/// under their canonical unqualified names via `--setting-sources user` (#3378).
 pub(crate) const REMOTE_SESSION_SKILLS: &[&str] =
     &["clud-hermes-install", "clud-computer-use", "clud-secret"];
 
 /// System-prompt guidance appended inside a `clud remote` Claude launch.
 pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
-
-const REMOTE_PLUGIN_MANIFEST: &str = concat!(
-    "{\n",
-    "  \"name\": \"clud-remote-skills\",\n",
-    "  \"version\": \"0.0.0\",\n",
-    "  \"description\": \"Session-scoped bundled skills for clud remote\"\n",
-    "}\n"
-);
 
 pub struct SessionProxy {
     origin: String,
@@ -180,10 +173,14 @@ impl SessionProxy {
         env.into_iter().collect()
     }
 
-    /// Mark the session's own Claude configuration as onboarded and seed the
-    /// session-scoped plugin holding core bundled skills (including
-    /// `clud-hermes-install`). The first-run wizard is not needed: the session
-    /// bearer is the only credential, and these files hold none.
+    /// Mark the session's own Claude configuration as onboarded, write an
+    /// explicit empty `settings.json`, and seed core bundled skills directly
+    /// under `$CLAUDE_CONFIG_DIR/skills/` so Claude Code registers them under
+    /// their canonical unqualified names (`clud-computer-use`,
+    /// `clud-hermes-install`, `clud-secret`) under `--setting-sources user`
+    /// without consulting `$HOME/.claude` or `$CWD/.claude` (#3378).
+    /// The first-run wizard is not needed: the session bearer is the only
+    /// credential, and these files hold none.
     pub fn seed_agent_config(config: &Path) -> std::io::Result<()> {
         let claude = config.join("claude");
         std::fs::create_dir_all(&claude)?;
@@ -191,7 +188,16 @@ impl SessionProxy {
             claude.join(".claude.json"),
             r#"{"hasCompletedOnboarding":true}"#,
         )?;
-        seed_remote_plugin(config)
+        std::fs::write(claude.join("settings.json"), "{}\n")?;
+        crate::skills::install_selected_under(&claude, REMOTE_SESSION_SKILLS).map_err(|err| {
+            match err {
+                crate::skills::InstallError::Io(io) => io,
+                crate::skills::InstallError::NoHomeDir => {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, err.to_string())
+                }
+            }
+        })?;
+        Ok(())
     }
 
     pub fn runtime_environment(
@@ -220,41 +226,6 @@ pub fn active_model() -> Option<String> {
         .flatten()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-}
-
-/// Session-scoped plugin directory seeded by [`SessionProxy::seed_agent_config`],
-/// resolved from `$CLAUDE_CONFIG_DIR`'s parent when running inside a remote proxy session.
-pub(crate) fn session_plugin_dir() -> Option<PathBuf> {
-    if !active() {
-        return None;
-    }
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR")?;
-    session_plugin_dir_for_claude_config(Path::new(&config))
-}
-
-fn session_plugin_dir_for_claude_config(claude_config: &Path) -> Option<PathBuf> {
-    let plugin = claude_config.parent()?.join("plugin");
-    plugin
-        .join(".claude-plugin")
-        .join("plugin.json")
-        .is_file()
-        .then_some(plugin)
-}
-
-fn seed_remote_plugin(config: &Path) -> std::io::Result<()> {
-    let plugin = config.join("plugin");
-    let manifest_dir = plugin.join(".claude-plugin");
-    std::fs::create_dir_all(&manifest_dir)?;
-    std::fs::write(manifest_dir.join("plugin.json"), REMOTE_PLUGIN_MANIFEST)?;
-    crate::skills::install_selected_under(&plugin, REMOTE_SESSION_SKILLS).map_err(
-        |err| match err {
-            crate::skills::InstallError::Io(io) => io,
-            crate::skills::InstallError::NoHomeDir => {
-                std::io::Error::new(std::io::ErrorKind::NotFound, err.to_string())
-            }
-        },
-    )?;
-    Ok(())
 }
 
 fn scrub(key: &str) -> bool {
@@ -346,9 +317,11 @@ fn configure_for(args: &mut Args, proxy: SessionProxy) -> Result<(), String> {
     args.provider = Some(ModelProvider::Claude);
     args.harness = Some(HarnessSelection::Claude);
     args.no_daemon = true;
-    // No apiKeyHelper or stored provider configuration from user/project settings.
+    // Load only the session's isolated `$CLAUDE_CONFIG_DIR` (`user` source):
+    // skips project/local settings and never reads `$HOME/.claude`, while
+    // exposing the seeded bundled skills under their canonical unqualified names (#3378).
     args.passthrough
-        .extend(["--setting-sources".into(), String::new()]);
+        .extend(["--setting-sources".into(), "user".into()]);
     args.model = Some(proxy.model);
     Ok(())
 }
@@ -446,21 +419,22 @@ mod tests {
     fn seeded_config_skips_onboarding_and_holds_no_credential() {
         let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         SessionProxy::seed_agent_config(config.path()).unwrap();
-        let text = std::fs::read_to_string(config.path().join("claude/.claude.json")).unwrap();
+        let claude = config.path().join("claude");
+        let text = std::fs::read_to_string(claude.join(".claude.json")).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value, serde_json::json!({"hasCompletedOnboarding": true}));
 
-        let plugin = session_plugin_dir_for_claude_config(&config.path().join("claude"))
-            .expect("seeded remote config must include a plugin dir");
-        assert_eq!(plugin, config.path().join("plugin"));
-        let manifest: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(manifest["name"], "clud-remote-skills");
+        let settings_text = std::fs::read_to_string(claude.join("settings.json"))
+            .expect("seeded remote config must include an explicit empty settings.json");
+        let settings: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+        assert_eq!(settings, serde_json::json!({}));
+        assert!(
+            !config.path().join("plugin").exists(),
+            "remote skills must be seeded under CLAUDE_CONFIG_DIR/skills, not a namespaced --plugin-dir"
+        );
         for skill in REMOTE_SESSION_SKILLS {
-            let skill_path = plugin
-                .join("skills") // skill-source-lint: allow (asserts seeded remote plugin layout, not a writer)
+            let skill_path = claude
+                .join("skills") // skill-source-lint: allow (asserts seeded remote skill layout, not a writer)
                 .join(skill)
                 .join("SKILL.md");
             let body = std::fs::read_to_string(&skill_path)
@@ -502,6 +476,16 @@ mod tests {
         assert!(args.no_daemon);
         assert!(args.safe);
         assert_eq!(args.model.as_deref(), Some("openrouter/auto"));
+        let ss_idx = args
+            .passthrough
+            .iter()
+            .position(|arg| arg == "--setting-sources")
+            .expect("remote launch must pass --setting-sources");
+        assert_eq!(
+            args.passthrough.get(ss_idx + 1).map(String::as_str),
+            Some("user"),
+            "remote launch must load only the isolated CLAUDE_CONFIG_DIR user setting source"
+        );
         for flag in [
             "--codex",
             "--openrouter",
