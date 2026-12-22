@@ -1,0 +1,753 @@
+{
+  "schema": "3361-fixtures-v1",
+  "c3_provider_compact_200": {
+    "scenario": "real_clud_bridge_c3_compact_http_200",
+    "exit_code": 0,
+    "compact_calls": 0,
+    "responses_calls": 5,
+    "upstream_records": [
+      {
+        "seq": 1,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 2,
+        "input_kinds": {
+          "message": 2
+        },
+        "body_bytes": 32171,
+        "prompt_cache_key": "session-23510cae6ee211e9-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 2,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 5,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 1,
+          "function_call": 1,
+          "function_call_output": 1
+        },
+        "body_bytes": 32740,
+        "prompt_cache_key": "session-23510cae6ee211e9-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 3,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 8,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 2,
+          "function_call": 2,
+          "function_call_output": 2
+        },
+        "body_bytes": 33309,
+        "prompt_cache_key": "session-23510cae6ee211e9-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 4,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 7,
+        "input_kinds": {
+          "message": 3,
+          "function_call": 2,
+          "function_call_output": 2
+        },
+        "body_bytes": 38443,
+        "prompt_cache_key": "session-23510cae6ee211e9-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 5,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 8,
+        "input_kinds": {
+          "message": 2,
+          "function_call": 3,
+          "function_call_output": 3
+        },
+        "body_bytes": 33035,
+        "prompt_cache_key": "session-23510cae6ee211e9-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      }
+    ],
+    "bridge_events": [
+      {
+        "ts_ms": 1797925747780,
+        "event": "request_rejected",
+        "downstream_status": 401,
+        "reason": "bearer_mismatch"
+      },
+      {
+        "ts_ms": 1797925747851,
+        "event": "catalog_advertised",
+        "model_ids": [
+          "clud-claude-codex-astra",
+          "clud-claude-codex-terra",
+          "clud-claude-codex-terra-6-1"
+        ]
+      },
+      {
+        "ts_ms": 1797925748088,
+        "event": "cache_health",
+        "conversation_scope": "main",
+        "state": "healthy",
+        "input_tokens": 152000,
+        "cached_input_tokens": 130000,
+        "uncached_input_tokens": 22000,
+        "output_tokens": 350,
+        "request_count": 3,
+        "total_input_tokens": 302000,
+        "total_cached_input_tokens": 255000,
+        "total_output_tokens": 1050
+      },
+      {
+        "ts_ms": 1797925748120,
+        "event": "request_rejected",
+        "downstream_status": 401,
+        "reason": "bearer_mismatch"
+      }
+    ]
+  },
+  "c3_provider_compact_503_fallback": {
+    "scenario": "real_clud_bridge_c3_compact_http_503",
+    "exit_code": 0,
+    "compact_calls": 0,
+    "responses_calls": 5,
+    "upstream_records": [
+      {
+        "seq": 1,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 2,
+        "input_kinds": {
+          "message": 2
+        },
+        "body_bytes": 32171,
+        "prompt_cache_key": "session-310302de3a11daa4-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 2,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 5,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 1,
+          "function_call": 1,
+          "function_call_output": 1
+        },
+        "body_bytes": 32740,
+        "prompt_cache_key": "session-310302de3a11daa4-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 3,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 8,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 2,
+          "function_call": 2,
+          "function_call_output": 2
+        },
+        "body_bytes": 33309,
+        "prompt_cache_key": "session-310302de3a11daa4-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 4,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 7,
+        "input_kinds": {
+          "message": 3,
+          "function_call": 2,
+          "function_call_output": 2
+        },
+        "body_bytes": 38443,
+        "prompt_cache_key": "session-310302de3a11daa4-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 5,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 8,
+        "input_kinds": {
+          "message": 2,
+          "function_call": 3,
+          "function_call_output": 3
+        },
+        "body_bytes": 33035,
+        "prompt_cache_key": "session-310302de3a11daa4-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      }
+    ],
+    "bridge_events": [
+      {
+        "ts_ms": 1797925751773,
+        "event": "request_rejected",
+        "downstream_status": 401,
+        "reason": "bearer_mismatch"
+      },
+      {
+        "ts_ms": 1797925751870,
+        "event": "catalog_advertised",
+        "model_ids": [
+          "clud-claude-codex-astra",
+          "clud-claude-codex-terra",
+          "clud-claude-codex-terra-6-1"
+        ]
+      },
+      {
+        "ts_ms": 1797925752116,
+        "event": "cache_health",
+        "conversation_scope": "main",
+        "state": "healthy",
+        "input_tokens": 152000,
+        "cached_input_tokens": 130000,
+        "uncached_input_tokens": 22000,
+        "output_tokens": 350,
+        "request_count": 3,
+        "total_input_tokens": 302000,
+        "total_cached_input_tokens": 255000,
+        "total_output_tokens": 1050
+      },
+      {
+        "ts_ms": 1797925752149,
+        "event": "request_rejected",
+        "downstream_status": 401,
+        "reason": "bearer_mismatch"
+      }
+    ]
+  },
+  "protocol_driver": {
+    "scenario": "real_clud_bridge_protocol_driver",
+    "exit_code": 0,
+    "driver_results": {
+      "child_env": {
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "872000",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "180000",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": null,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "clud-claude-codex-astra",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "clud-claude-codex-terra"
+      },
+      "registered_hooks": [
+        "CwdChanged",
+        "PostCompact",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PreCompact",
+        "PreToolUse",
+        "SessionEnd",
+        "SessionStart",
+        "Stop",
+        "SubagentStart",
+        "SubagentStop",
+        "UserPromptSubmit",
+        "WorktreeCreate",
+        "WorktreeRemove"
+      ],
+      "models_status": 200,
+      "models_advertised": [
+        {
+          "id": "clud-claude-codex-astra",
+          "display_name": "Codex \u00b7 gpt-6.3-astra",
+          "type": "model"
+        },
+        {
+          "id": "clud-claude-codex-terra",
+          "display_name": "Codex \u00b7 gpt-6.1-terra",
+          "type": "model"
+        },
+        {
+          "id": "clud-claude-codex-terra-6-1",
+          "display_name": "Codex \u00b7 gpt-6.1-terra",
+          "type": "model"
+        }
+      ],
+      "a5_turn1_astra": 200,
+      "a5_turn2_sol": 400,
+      "a5_precompact_on_sol": 204,
+      "a5_unknown_model_status": 400,
+      "a5_claude_sub_status": 200,
+      "c5_postcompact_hook_status": 400,
+      "c5_late_finish_status": 204,
+      "b3_statuses": {
+        "main": 200,
+        "side": 200,
+        "agent": 200
+      },
+      "c5_clear_status": 204
+    },
+    "upstream_records": [
+      {
+        "seq": 1,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 469,
+        "prompt_cache_key": "session-c65a060ac4369a09-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 2,
+        "path": "/v1/responses/compact",
+        "model": "gpt-6.3-astra",
+        "input_count": 3,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 1
+        },
+        "body_bytes": 649,
+        "prompt_cache_key": "session-c65a060ac4369a09-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 3,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 2,
+        "input_kinds": {
+          "compaction": 1,
+          "message": 1
+        },
+        "body_bytes": 516,
+        "prompt_cache_key": "session-c65a060ac4369a09-main",
+        "sentinels_present": [
+          "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 4,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 464,
+        "prompt_cache_key": "session-a2ebb837c0b55990-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 5,
+        "path": "/v1/responses/compact",
+        "model": "gpt-6.3-astra",
+        "input_count": 3,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 1
+        },
+        "body_bytes": 644,
+        "prompt_cache_key": "session-a2ebb837c0b55990-main",
+        "sentinels_present": [
+          "SENTINEL_ORIGIN_PRE_COMPACT_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 6,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 2,
+        "input_kinds": {
+          "compaction": 1,
+          "message": 1
+        },
+        "body_bytes": 557,
+        "prompt_cache_key": "session-a2ebb837c0b55990-main",
+        "sentinels_present": [
+          "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361",
+          "SENTINEL_POST_COMPACT_TURN_1_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 7,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 2,
+        "input_kinds": {
+          "compaction": 1,
+          "message": 1
+        },
+        "body_bytes": 562,
+        "prompt_cache_key": "session-a2ebb837c0b55990-main",
+        "sentinels_present": [
+          "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361",
+          "SENTINEL_POST_COMPACT_TURN_2_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 8,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 436,
+        "prompt_cache_key": "session-c46416b8ec07aacf-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 9,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 376,
+        "prompt_cache_key": "session-c46416b8ec07aacf-main-side-0fb7a03ca57c658a",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 10,
+        "path": "/v1/responses",
+        "model": "gpt-6.1-terra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 458,
+        "prompt_cache_key": "session-c46416b8ec07aacf-agent-6927d20d897317b3",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 11,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 443,
+        "prompt_cache_key": "session-c46416b8ec07aacf-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 12,
+        "path": "/v1/responses",
+        "model": "gpt-6.1-terra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 462,
+        "prompt_cache_key": "session-c46416b8ec07aacf-agent-6927d20d897317b3",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      }
+    ],
+    "bridge_events": [
+      {
+        "ts_ms": 1797925756262,
+        "event": "catalog_advertised",
+        "model_ids": [
+          "clud-claude-codex-astra",
+          "clud-claude-codex-terra",
+          "clud-claude-codex-terra-6-1"
+        ]
+      },
+      {
+        "ts_ms": 1797925756273,
+        "event": "request_rejected",
+        "downstream_status": 400,
+        "reason": "model_not_allowed",
+        "model": "clud-claude-codex-sol"
+      },
+      {
+        "ts_ms": 1797925756283,
+        "event": "request_rejected",
+        "downstream_status": 400,
+        "reason": "unknown_model",
+        "model": "gpt-99-unknown"
+      },
+      {
+        "ts_ms": 1797925756288,
+        "event": "model_substituted",
+        "requested": "claude-opus-4-6",
+        "served": "gpt-6.3-astra@medium"
+      },
+      {
+        "ts_ms": 1797925756309,
+        "event": "request_rejected",
+        "downstream_status": 400,
+        "reason": "context_control_body"
+      },
+      {
+        "ts_ms": 1797925756314,
+        "event": "context_compact_fallback_finished",
+        "conversation_scope": "main"
+      },
+      {
+        "ts_ms": 1797925756322,
+        "event": "cache_health",
+        "conversation_scope": "main",
+        "state": "healthy",
+        "input_tokens": 100000,
+        "cached_input_tokens": 20000,
+        "uncached_input_tokens": 80000,
+        "output_tokens": 300,
+        "request_count": 2,
+        "total_input_tokens": 190000,
+        "total_cached_input_tokens": 40000,
+        "total_output_tokens": 600
+      },
+      {
+        "ts_ms": 1797925756334,
+        "event": "admission_queued"
+      },
+      {
+        "ts_ms": 1797925756334,
+        "event": "admission_acquired",
+        "wait_ms": 5
+      }
+    ]
+  },
+  "a5_switch_and_reactive": {
+    "scenario": "a5_mid_session_switch_and_reactive_recovery",
+    "exit_code": 0,
+    "driver_results": {
+      "r1_astra": 200,
+      "r2_sol_after_reactive_400": 200,
+      "precompact_on_sol": 204
+    },
+    "upstream_records": [
+      {
+        "seq": 1,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 1,
+        "input_kinds": {
+          "message": 1
+        },
+        "body_bytes": 430,
+        "prompt_cache_key": "session-07f1d5ff666ee919-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 2,
+        "path": "/v1/responses",
+        "model": "gpt-6.2-sol",
+        "input_count": 4,
+        "input_kinds": {
+          "message": 3,
+          "reasoning": 1
+        },
+        "body_bytes": 915,
+        "prompt_cache_key": "session-07f1d5ff666ee919-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 3,
+        "path": "/v1/responses/compact",
+        "model": "gpt-6.2-sol",
+        "input_count": 3,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 1
+        },
+        "body_bytes": 769,
+        "prompt_cache_key": "session-07f1d5ff666ee919-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": false
+      },
+      {
+        "seq": 4,
+        "path": "/v1/responses",
+        "model": "gpt-6.2-sol",
+        "input_count": 2,
+        "input_kinds": {
+          "compaction": 1,
+          "message": 1
+        },
+        "body_bytes": 513,
+        "prompt_cache_key": "session-07f1d5ff666ee919-main",
+        "sentinels_present": [
+          "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361"
+        ],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 5,
+        "path": "/v1/responses/compact",
+        "model": "gpt-6.3-astra",
+        "input_count": 4,
+        "input_kinds": {
+          "compaction": 1,
+          "message": 2,
+          "reasoning": 1
+        },
+        "body_bytes": 701,
+        "prompt_cache_key": "session-07f1d5ff666ee919-main",
+        "sentinels_present": [
+          "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361"
+        ],
+        "has_compact_prompt_hint": true
+      }
+    ]
+  },
+  "c6_idle_ticks": {
+    "scenario": "c6_idle_ticks_no_progress",
+    "exit_code": 0,
+    "compact_calls": 0,
+    "responses_calls": 6,
+    "upstream_records": [
+      {
+        "seq": 1,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 2,
+        "input_kinds": {
+          "message": 2
+        },
+        "body_bytes": 32135,
+        "prompt_cache_key": "session-197e74c2ce8d2d2d-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 2,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 5,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 1,
+          "function_call": 1,
+          "function_call_output": 1
+        },
+        "body_bytes": 32666,
+        "prompt_cache_key": "session-197e74c2ce8d2d2d-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 3,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 8,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 2,
+          "function_call": 2,
+          "function_call_output": 2
+        },
+        "body_bytes": 33197,
+        "prompt_cache_key": "session-197e74c2ce8d2d2d-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 4,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 11,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 3,
+          "function_call": 3,
+          "function_call_output": 3
+        },
+        "body_bytes": 33728,
+        "prompt_cache_key": "session-197e74c2ce8d2d2d-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 5,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 14,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 4,
+          "function_call": 4,
+          "function_call_output": 4
+        },
+        "body_bytes": 34259,
+        "prompt_cache_key": "session-197e74c2ce8d2d2d-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": true
+      },
+      {
+        "seq": 6,
+        "path": "/v1/responses",
+        "model": "gpt-6.3-astra",
+        "input_count": 17,
+        "input_kinds": {
+          "message": 2,
+          "reasoning": 5,
+          "function_call": 5,
+          "function_call_output": 5
+        },
+        "body_bytes": 34790,
+        "prompt_cache_key": "session-197e74c2ce8d2d2d-main",
+        "sentinels_present": [],
+        "has_compact_prompt_hint": true
+      }
+    ]
+  }
+}
