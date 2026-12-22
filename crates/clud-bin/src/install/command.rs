@@ -220,6 +220,21 @@ fn configure(
         out,
     );
     if code == 0 {
+        if product.target == "hermes" {
+            match crate::skills::install_hermes_mcp_skill(product_home) {
+                Ok(report) if !report.installed.is_empty() || !report.refreshed.is_empty() => {
+                    let _ = writeln!(
+                        out,
+                        "install: synced clud-mcp skill into {}",
+                        crate::skills::hermes_mcp_skill_dir(product_home).display()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("clud install: note: could not sync clud-mcp skill: {error}");
+                }
+            }
+        }
         let _ = writeln!(
             out,
             "install: reconfigure later with {}",

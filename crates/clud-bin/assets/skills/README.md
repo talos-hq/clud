@@ -82,6 +82,11 @@ every backend's skills dir on launch. `clud-loop` was retired once
   proxy env vars and strictly forbids deleting, wiping, resetting, or
   overwriting existing user settings or credentials without an explicit user
   request. Also loaded into `clud remote` sessions via a session-scoped plugin.
+- [clud-mcp/](clud-mcp/SKILL.md) - Automatically invocable Chief-of-Staff MCP
+  playbook for Hermes and other orchestrator agents delegating coding sessions,
+  bulletin-board coordination, and local gateways through `clud mcp serve --stdio`.
+  Synced into `$HERMES_HOME/skills/clud-mcp/` by `clud install hermes`. Guide:
+  [mcp-chief-of-staff.md](../../../../docs/mcp-chief-of-staff.md).
 - [video-use/](video-use/SKILL.md) - Explicit-only `/video-use` bridge to the
   pinned browser-use/video-use checkout via `clud video --path`; no context
   cost until invoked. Contract:

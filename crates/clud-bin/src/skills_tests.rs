@@ -1479,7 +1479,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 26);
+    assert_eq!(first.installed.len(), 27);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1493,6 +1493,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         "clud-step-back",
         "clud-secret",
         "clud-hermes-install",
+        "clud-mcp",
         "video-use",
     ] {
         assert!(
@@ -1522,7 +1523,65 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 26);
+    assert_eq!(second.skipped_existing.len(), 27);
+}
+
+#[test]
+fn clud_mcp_skill_is_bundled_and_installs_into_hermes_without_touching_user_config() {
+    let hermes_home = TemporaryDirectory::new().unwrap();
+    let env_file = hermes_home.path().join(".env");
+    let config_file = hermes_home.path().join("config.yaml");
+    std::fs::write(&env_file, "OPENROUTER_API_KEY=sk-user-owned\n").unwrap();
+    std::fs::write(&config_file, "model:\n  default: deepseek-chat\n").unwrap();
+
+    let first = install_hermes_mcp_skill(hermes_home.path()).unwrap();
+    assert_eq!(first.installed, vec!["clud-mcp".to_string()]);
+    assert!(first.refreshed.is_empty());
+
+    let skill_path = hermes_home.path().join("skills/clud-mcp/SKILL.md");
+    let body = std::fs::read_to_string(&skill_path).unwrap();
+    assert!(body.contains(MANAGED_BY_CLUD_MARKER));
+    assert!(!body.contains("disable-model-invocation"));
+    for needle in [
+        "clud mcp serve --stdio",
+        "session_start",
+        "session_wait_any",
+        "session_inject",
+        "session_result",
+        "board_status",
+        "board_read",
+        "RED -> GREEN",
+    ] {
+        assert!(
+            body.contains(needle),
+            "clud-mcp skill missing required guidance: {needle:?}"
+        );
+    }
+
+    // Existing Hermes credentials and config remain untouched.
+    assert_eq!(
+        std::fs::read_to_string(&env_file).unwrap(),
+        "OPENROUTER_API_KEY=sk-user-owned\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_file).unwrap(),
+        "model:\n  default: deepseek-chat\n"
+    );
+
+    // Second pass is idempotent, and user-owned copies (marker removed) are never overwritten.
+    let second = install_hermes_mcp_skill(hermes_home.path()).unwrap();
+    assert!(second.installed.is_empty());
+    assert!(second.refreshed.is_empty());
+    assert_eq!(second.skipped_existing, vec!["clud-mcp".to_string()]);
+
+    std::fs::write(&skill_path, "# custom user skill\n").unwrap();
+    let third = install_hermes_mcp_skill(hermes_home.path()).unwrap();
+    assert!(third.installed.is_empty());
+    assert!(third.refreshed.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&skill_path).unwrap(),
+        "# custom user skill\n"
+    );
 }
 
 #[test]
@@ -1568,7 +1627,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 25);
+    assert_eq!(report.installed.len(), 26);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1601,9 +1660,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 37);
-    assert_eq!(count_for(SkillTarget::Codex), 28);
-    assert_eq!(count_for(SkillTarget::Antigravity), 26);
+    assert_eq!(count_for(SkillTarget::Claude), 38);
+    assert_eq!(count_for(SkillTarget::Codex), 29);
+    assert_eq!(count_for(SkillTarget::Antigravity), 27);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
