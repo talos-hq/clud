@@ -75,6 +75,26 @@ impl SessionProxy {
         &self.token
     }
 
+    /// The currently configured proxy model slug.
+    #[cfg(test)]
+    pub(super) fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Update the session proxy model when the server announces an operator's
+    /// preferred model on `hello` or `state: "accepted"`.
+    pub fn set_model(&mut self, model: &str) -> Result<bool, String> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+            return Err("invalid remote proxy model".into());
+        }
+        if self.model == trimmed {
+            return Ok(false);
+        }
+        self.model = trimmed.into();
+        Ok(true)
+    }
+
     pub fn from_process() -> Result<Option<Self>, String> {
         let origin = std::env::var(ORIGIN).ok();
         let token = std::env::var(TOKEN).ok();

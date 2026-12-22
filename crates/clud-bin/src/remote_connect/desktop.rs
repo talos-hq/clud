@@ -456,6 +456,8 @@ pub(super) struct Desktop {
     in_flight: usize,
     starter: Box<dyn Fn() -> Starter + Send>,
     available: bool,
+    /// Whether this flow currently holds `Console::hold(true)`.
+    holding: bool,
 }
 
 fn unix_now() -> u64 {
@@ -478,6 +480,7 @@ impl Desktop {
             in_flight: 0,
             starter,
             available,
+            holding: false,
         }
     }
 
@@ -493,6 +496,11 @@ impl Desktop {
 
     pub fn wants_line(&self) -> bool {
         self.phase == Phase::Confirm
+    }
+
+    /// Whether this flow currently holds the interactive prompt / console hold.
+    pub fn is_prompting(&self) -> bool {
+        matches!(self.phase, Phase::Confirm | Phase::Starting)
     }
 
     pub fn is_active(&self) -> bool {
@@ -531,6 +539,7 @@ impl Desktop {
         operator.clone_into(&mut self.operator);
         self.request = request_id.map(str::to_owned);
         crate::platform::console_echo::flush_stdin();
+        self.holding = true;
         console.hold(true);
         let [first, second, question] = consent_lines(&self.operator);
         console.line(first);
@@ -641,7 +650,9 @@ impl Desktop {
             until,
             ends: Instant::now() + CAP,
         };
-        console.hold(false);
+        if std::mem::take(&mut self.holding) {
+            console.hold(false);
+        }
         console.line(format!(
             "{} now controls your mouse and keyboard for up to 1 hour. \
              Press Ctrl+C to end the session and take back control.",
@@ -657,7 +668,9 @@ impl Desktop {
     fn finish(&mut self, state: Wire, message: &str, console: &Console) -> Value {
         self.worker = None;
         self.in_flight = 0;
-        console.hold(false);
+        if std::mem::take(&mut self.holding) {
+            console.hold(false);
+        }
         console.line(message);
         self.phase = Phase::Idle;
         let event = self.event(state);
@@ -673,7 +686,9 @@ impl Desktop {
         self.in_flight = 0;
         self.phase = Phase::Idle;
         self.request = None;
-        console.hold(false);
+        if std::mem::take(&mut self.holding) {
+            console.hold(false);
+        }
         if asked {
             console.answered(false);
             console.line("Mouse and keyboard control request cancelled.");

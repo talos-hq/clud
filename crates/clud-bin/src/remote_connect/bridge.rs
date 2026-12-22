@@ -35,6 +35,8 @@ const ROUTES_HOLD_BUDGET: Duration = Duration::from_millis(250);
 const PREFIX: &str = "/api/proxy/v1/";
 /// Frames waiting for the socket loop; a full queue holds request uploads back.
 const QUEUE: usize = 64;
+/// Matches the server's per-session channel-2 concurrency cap.
+const MAX_REQUESTS: usize = 8;
 
 const REQUEST_HEAD: u8 = 0;
 const REQUEST_BODY: u8 = 1;
@@ -473,6 +475,9 @@ fn admit(stream: &mut TcpStream, shared: &Shared) -> Result<(String, Value, Vec<
         return Err(401);
     }
     let endpoint = endpoint(&request.path).ok_or(404_u16)?.to_owned();
+    if !matches!(request.method.as_str(), "GET" | "POST") {
+        return Err(405);
+    }
     let chunked = transfer_encoding_chunked(&request)?;
     if !chunked && request.content_length > MAX_BODY {
         return Err(413);
@@ -543,6 +548,9 @@ fn register(shared: &Shared) -> Result<(u32, u64, mpsc::Receiver<Reply>), u16> {
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     let epoch = shared.epoch.load(Ordering::Acquire);
     routes.retain(|_, route| route.epoch == epoch);
+    if routes.len() >= MAX_REQUESTS {
+        return Err(429);
+    }
     let (replies, receiver) = mpsc::channel();
     routes.insert(id, Route { epoch, replies });
     Ok((id, epoch, receiver))

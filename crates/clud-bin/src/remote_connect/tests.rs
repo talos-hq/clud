@@ -307,3 +307,164 @@ fn the_grant_notice_names_the_operator_the_user_consented_to() {
         "Remote control granted to Mallory Impostor."
     );
 }
+
+#[test]
+fn issue_3353_revoke_clears_held_sudo_and_desktop_events() {
+    let mut state = super::State::new(super::console::Console::with_sink(std::io::sink()));
+    state.hold_event(serde_json::json!({"type": "sudo_state", "state": "active"}));
+    state.hold_event(serde_json::json!({"type": "desktop_state", "state": "active"}));
+    assert!(state.sudo_held.is_some());
+    assert!(state.desktop_held.is_some());
+
+    state.revoke();
+    assert!(state.sudo_held.is_none(), "revoke() must clear sudo_held");
+    assert!(
+        state.desktop_held.is_none(),
+        "revoke() must clear desktop_held"
+    );
+}
+
+#[test]
+fn issue_3353_proxy_model_updates_from_hello_and_state_accepted() {
+    let (mut sock, mut server) = super::transport::Socket::loopback_pair();
+    let mut state = super::State::new(super::console::Console::with_sink(std::io::sink()));
+    state.proxy = Some(
+        super::proxy::SessionProxy::new(
+            "https://clud.bot",
+            "ct_ephemeral_session_bearer_only_123456",
+            "default/server-model",
+        )
+        .unwrap(),
+    );
+
+    // 1. Initial hello updates proxy_model before PTY spawn.
+    let hello = serde_json::json!({
+        "type": "hello",
+        "state": "pending",
+        "proxy_model": "hello/override-model",
+        "resume": {},
+    });
+    assert!(!state.event(&hello, &mut sock).unwrap());
+    let _ = server.read(); // drain caps frame
+    assert_eq!(
+        state.proxy.as_ref().map(|p| p.model()),
+        Some("hello/override-model")
+    );
+    let env_val = |st: &super::State, key: &str| -> Option<String> {
+        st.terminal
+            .environment()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        env_val(&state, "ANTHROPIC_MODEL").as_deref(),
+        Some("hello/override-model")
+    );
+    assert_eq!(
+        env_val(&state, "CLUD_REMOTE_PROXY_MODEL").as_deref(),
+        Some("hello/override-model")
+    );
+
+    // 2. Operator claims session -> state: "accepted" with operator's preferred_model refreshes terminal env!
+    let accepted = serde_json::json!({
+        "type": "state",
+        "state": "accepted",
+        "operator": "Aaron Armstrong",
+        "proxy_model": "anthropic/claude-sonnet-4",
+    });
+    assert!(!state.event(&accepted, &mut sock).unwrap());
+    assert_eq!(
+        state.proxy.as_ref().map(|p| p.model()),
+        Some("anthropic/claude-sonnet-4")
+    );
+    assert_eq!(
+        env_val(&state, "ANTHROPIC_MODEL").as_deref(),
+        Some("anthropic/claude-sonnet-4")
+    );
+    assert_eq!(
+        env_val(&state, "CLUD_REMOTE_PROXY_MODEL").as_deref(),
+        Some("anthropic/claude-sonnet-4")
+    );
+}
+
+#[test]
+fn issue_3353_state_pending_and_control_revoked_and_prompt_mutex() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (mut sock, mut _server) = super::transport::Socket::loopback_pair();
+    let buf = SharedBuf::default();
+    let mut state = super::State::new(super::console::Console::with_sink(buf.clone()));
+    state.connected = true;
+    state.operator_name = Some("Aaron Armstrong".into());
+
+    // 1. control_request opens pending prompt; control_revoked must print withdrawal notice.
+    let cr = serde_json::json!({"type": "control_request", "request_id": "cr-1", "by": "Aaron Armstrong"});
+    assert!(!state.event(&cr, &mut sock).unwrap());
+    assert_eq!(state.pending.as_deref(), Some("cr-1"));
+
+    // While pending control consent is open, desktop_request must be rejected by the prompt mutex!
+    state.granted = true;
+    state.desktop =
+        super::desktop::Desktop::with(Box::new(|| Box::new(|| Err("unused".into()))), true);
+    let dr = serde_json::json!({"type": "desktop_request", "request_id": "dr-1", "by": "Aaron Armstrong"});
+    assert!(!state.event(&dr, &mut sock).unwrap());
+    assert!(
+        !state.desktop.is_prompting(),
+        "desktop_request must not steal stdin while pending control consent is open"
+    );
+
+    let revoked = serde_json::json!({"type": "control_revoked"});
+    assert!(!state.event(&revoked, &mut sock).unwrap());
+    assert!(state.pending.is_none());
+    state.console.settle();
+    let out = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    assert!(
+        out.contains("withdrew the control request"),
+        "expected withdrawal notice, got: {out:?}"
+    );
+
+    // 2. While desktop is prompting, control_request and sudo_request must not overwrite or steal stdin.
+    state.connected = true;
+    state.granted = true;
+    assert!(!state.event(&dr, &mut sock).unwrap());
+    assert!(state.desktop.is_prompting());
+    assert!(!state.event(&cr, &mut sock).unwrap());
+    assert!(
+        state.pending.is_none(),
+        "control_request must not open while desktop prompt is active"
+    );
+    let sr =
+        serde_json::json!({"type": "sudo_request", "request_id": "sr-1", "by": "Aaron Armstrong"});
+    assert!(!state.event(&sr, &mut sock).unwrap());
+    assert!(
+        !state.sudo.is_prompting(),
+        "sudo_request must not open while desktop prompt is active"
+    );
+
+    // 3. state: "pending" resets connected & operator_name and prints return-to-queue notice.
+    let back_to_queue = serde_json::json!({"type": "state", "state": "pending"});
+    assert!(!state.event(&back_to_queue, &mut sock).unwrap());
+    assert!(!state.connected);
+    assert!(state.operator_name.is_none());
+    assert!(!state.desktop.is_prompting());
+    state.console.settle();
+    let out2 = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    assert!(
+        out2.contains("returned to the operator queue"),
+        "expected return-to-queue notice, got: {out2:?}"
+    );
+}
