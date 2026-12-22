@@ -758,6 +758,8 @@ impl State {
     fn revoke(&mut self) {
         self.desktop.shutdown(&self.console);
         self.sudo.shutdown(&self.console);
+        self.sudo_held = None;
+        self.desktop_held = None;
         self.granted = false;
         self.grant_id = None;
         self.pending = None;
@@ -822,15 +824,20 @@ impl State {
     ) -> Result<bool, String> {
         let reply = match event["type"].as_str() {
             Some("desktop_request") => {
-                let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
-                self.note_operator(explicit);
-                let operator = self.consent_operator(explicit);
-                self.desktop.on_request(
-                    event["request_id"].as_str(),
-                    self.connected && self.granted,
-                    &operator,
-                    &self.console,
-                )
+                if !self.desktop.is_active() && (self.pending.is_some() || self.sudo.is_prompting())
+                {
+                    None
+                } else {
+                    let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
+                    self.note_operator(explicit);
+                    let operator = self.consent_operator(explicit);
+                    self.desktop.on_request(
+                        event["request_id"].as_str(),
+                        self.connected && self.granted,
+                        &operator,
+                        &self.console,
+                    )
+                }
             }
             Some("desktop_drop") => self.desktop.on_drop(&self.console),
             Some("desktop_action") => self.desktop.on_action(event),
@@ -916,16 +923,21 @@ impl State {
     ) -> Result<bool, String> {
         let reply = match event["type"].as_str() {
             Some("sudo_request") => {
-                let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
-                self.note_operator(explicit);
-                let operator = self.consent_operator(explicit);
-                let ready = self.granted && self.terminal.id().is_some();
-                self.sudo.on_request(
-                    event["request_id"].as_str(),
-                    ready,
-                    Some(&operator),
-                    &self.console,
-                )
+                if !self.sudo.is_active() && (self.pending.is_some() || self.desktop.is_prompting())
+                {
+                    None
+                } else {
+                    let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
+                    self.note_operator(explicit);
+                    let operator = self.consent_operator(explicit);
+                    let ready = self.granted && self.terminal.id().is_some();
+                    self.sudo.on_request(
+                        event["request_id"].as_str(),
+                        ready,
+                        Some(&operator),
+                        &self.console,
+                    )
+                }
             }
             Some("sudo_drop") => self.sudo.on_drop(&self.console),
             _ => return Ok(false),
@@ -1198,6 +1210,16 @@ impl State {
         }
     }
 
+    fn apply_proxy_model(&mut self, event: &Value) {
+        if let Some(model) = event["proxy_model"].as_str() {
+            if let Some(proxy) = self.proxy.as_mut() {
+                if proxy.set_model(model).unwrap_or(false) {
+                    let _ = self.terminal.configure_proxy(proxy);
+                }
+            }
+        }
+    }
+
     fn handle_hello(
         &mut self,
         event: &Value,
@@ -1212,8 +1234,13 @@ impl State {
         self.connected = matches!(event["state"].as_str(), Some("accepted" | "connected"));
         self.resumes = event["resume"].is_object();
         send(socket, caps(self.inline))?;
-        if let Some(mut proxy) = self.proxy.take() {
-            self.bridge = bridge::offer(event, &mut proxy)?;
+        if let Some(proxy) = self.proxy.as_mut() {
+            if let Some(model) = event["proxy_model"].as_str() {
+                let _ = proxy.set_model(model);
+            }
+            if self.bridge.is_none() {
+                self.bridge = bridge::offer(event, proxy)?;
+            }
             self.terminal.configure_proxy(proxy)?;
         }
         if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
@@ -1227,6 +1254,43 @@ impl State {
         Ok(false)
     }
 
+    fn handle_state_event(&mut self, event: &Value) -> bool {
+        match event["state"].as_str().unwrap_or("") {
+            "accepted" => {
+                self.connected = true;
+                self.note_operator(event["operator"].as_str());
+                self.apply_proxy_model(event);
+                match &self.operator_name {
+                    Some(name) => self
+                        .console
+                        .line(format!("{name} accepted the connection.")),
+                    None => self.console.line("Operator accepted the connection."),
+                }
+                false
+            }
+            "pending" => {
+                let was_connected = self.connected;
+                self.revoke();
+                self.connected = false;
+                self.operator_name = None;
+                if was_connected {
+                    self.console
+                        .line("Session returned to the operator queue. Waiting for an operator...");
+                }
+                false
+            }
+            other => {
+                if let Some(message) = end_message(other) {
+                    self.revoke();
+                    self.console.line(message);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     fn event(&mut self, event: &Value, socket: &mut transport::Socket) -> Result<bool, String> {
         if self.sudo_event(event, socket)?
             || self.desktop_event(event, socket)?
@@ -1236,17 +1300,13 @@ impl State {
         }
         match event["type"].as_str().unwrap_or("") {
             "hello" => return self.handle_hello(event, socket),
-            "state" if event["state"] == "accepted" => {
-                self.connected = true;
-                self.note_operator(event["operator"].as_str());
-                match &self.operator_name {
-                    Some(name) => self
-                        .console
-                        .line(format!("{name} accepted the connection.")),
-                    None => self.console.line("Operator accepted the connection."),
-                }
-            }
-            "control_request" if self.connected && self.pending.is_none() => {
+            "state" => return Ok(self.handle_state_event(event)),
+            "control_request"
+                if self.connected
+                    && self.pending.is_none()
+                    && !self.sudo.is_prompting()
+                    && !self.desktop.is_prompting() =>
+            {
                 if let Some(id) = event["request_id"].as_str() {
                     let by = event["by"].as_str().or_else(|| event["operator"].as_str());
                     self.ask(id, by);
@@ -1264,11 +1324,17 @@ impl State {
                 self.console.line(self.format_control_granted());
             }
             "control_revoked" => {
+                let had_pending = self.pending.is_some();
                 self.sudo.shutdown(&self.console);
                 if let Some(exit) = self.terminal.close_event() {
                     send(socket, exit)?;
                 }
                 self.revoke();
+                if had_pending {
+                    self.console.answered(false);
+                    self.console
+                        .line("The operator withdrew the control request.");
+                }
             }
             "message" => {
                 if let Some(body) = event["body"].as_str() {
@@ -1302,13 +1368,6 @@ impl State {
                 self.console
                     .line(end_message(event["type"].as_str().unwrap()).unwrap());
                 return Ok(true);
-            }
-            "state" => {
-                if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
-                    self.revoke();
-                    self.console.line(message);
-                    return Ok(true);
-                }
             }
             _ => {}
         }

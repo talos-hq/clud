@@ -151,6 +151,8 @@ pub(super) struct Sudo {
     user: String,
     /// Sanitized friendly name of the operator requesting/holding sudo.
     operator: String,
+    /// Whether this flow currently holds `Console::hold(true)`.
+    holding: bool,
 }
 
 impl Sudo {
@@ -165,6 +167,7 @@ impl Sudo {
             echo: None,
             user,
             operator: super::DEFAULT_OPERATOR.to_owned(),
+            holding: false,
         }
     }
 
@@ -193,6 +196,18 @@ impl Sudo {
         matches!(self.phase, Phase::Confirm | Phase::Password(_))
     }
 
+    /// Whether this flow currently holds the interactive prompt / console hold.
+    pub fn is_prompting(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Probing | Phase::Confirm | Phase::Password(_) | Phase::Validating(_)
+        )
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase, Phase::Active(_))
+    }
+
     /// The operator clicked Request sudo. `ready` is control granted with a
     /// shell running.
     pub fn on_request(
@@ -219,6 +234,7 @@ impl Sudo {
             .unwrap_or_else(|| super::DEFAULT_OPERATOR.to_owned());
         self.request = request_id.map(str::to_owned);
         self.phase = Phase::Probing;
+        self.holding = true;
         console.hold(true);
         Some(self.event(Wire::Prompting))
     }
@@ -338,7 +354,9 @@ impl Sudo {
                 None
             }
             (Reply::NoPassword, Phase::Probing) => {
-                console.hold(false);
+                if std::mem::take(&mut self.holding) {
+                    console.hold(false);
+                }
                 console.line(format!(
                     "[clud] {} can already use sudo on this computer without a password.",
                     self.operator
@@ -360,7 +378,9 @@ impl Sudo {
                 console,
             )),
             (Reply::Active { until }, Phase::Validating(_)) => {
-                console.hold(false);
+                if std::mem::take(&mut self.holding) {
+                    console.hold(false);
+                }
                 console.line(format!(
                     "Sudo is on for {} for up to 4 hours. \
                      Press Ctrl+C to end the session and sudo.",
@@ -392,7 +412,9 @@ impl Sudo {
 
     fn finish(&mut self, state: Wire, message: &str, console: &Console) -> Value {
         self.echo = None;
-        console.hold(false);
+        if std::mem::take(&mut self.holding) {
+            console.hold(false);
+        }
         console.line(message);
         self.phase = Phase::Idle;
         let event = self.event(state);
@@ -407,7 +429,9 @@ impl Sudo {
     pub fn shutdown(&mut self, console: &Console) {
         let asked = self.wants_line() || self.phase == Phase::Probing;
         self.release();
-        console.hold(false);
+        if std::mem::take(&mut self.holding) {
+            console.hold(false);
+        }
         if asked {
             console.answered(false);
             console.line("Sudo request cancelled.");
