@@ -16,6 +16,10 @@ idle-session CPU harness used by #542.
 The [Codex-via-Claude bridge benchmark](codex_bridge/README.md) measures the
 bounded loopback request path and reports RSS growth for #630.
 
+The [Codex context & compaction study](codex_context_3361/README.md) holds the
+offline paired sweeps, real-bridge lifecycle fault-injection suite, policy
+simulator, D1–D5 retention rubric, and redacted report for #3361.
+
 The [connector log inventory](connector_logs/README.md) is a read-only,
 content-safe diagnostic that identifies which Claude transcripts and clud
 bridge logs can be attributed to Codex, DeepSeek, or Kimi.

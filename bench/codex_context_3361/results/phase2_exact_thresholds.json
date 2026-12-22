@@ -1,0 +1,106 @@
+{
+  "w180k_o0": {
+    "exact_trigger": 146978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "w180k_o800": {
+    "exact_trigger": 146178,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "w180k_o10000": {
+    "exact_trigger": 136978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "w180k_o0_maxout8k": {
+    "exact_trigger": 158978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      8000
+    ]
+  },
+  "w180k_o0_maxout64k": {
+    "exact_trigger": 146978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      64000
+    ]
+  },
+  "w160k_o0": {
+    "exact_trigger": 126978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "w200k_o0": {
+    "exact_trigger": 166978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "w220k_o0": {
+    "exact_trigger": 186978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "ceil258400_unset_o0": {
+    "exact_trigger": 225378,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "ceil872000_unset_o0": {
+    "exact_trigger": 838978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "pct50_872k_w180k_o0": {
+    "exact_trigger": 79978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "pct50_872k_unset_o0": {
+    "exact_trigger": 425978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  },
+  "sol_w180k_o0": {
+    "exact_trigger": 146978,
+    "at_trigger": true,
+    "at_trigger_minus_1": false,
+    "max_tokens_sent": [
+      32000
+    ]
+  }
+}
