@@ -70,12 +70,15 @@ targets = [
 [workspace.metadata.soldr.lint]
 # Unified lint manifest (RUST-034, forge-ci/ci.yml#623): both optional client
 # `./push` attestation and the single hosted `lint` job execute
-# `soldr lint --check --cross-dylint`, which runs independent host and cross
+# `soldr lint rust --check --cross-dylint`, which runs independent host and cross
 # Clippy/Dylint passes concurrently through one shared soldr daemon + zccache.
 # Its Dylint step builds every `[workspace.metadata.dylint]` library with the
 # nightly each one pins in dylints/*/rust-toolchain.toml, including
 # ban_untimed_blocking.
 steps = ["fmt", "clippy", "dylint"]
+# Cargo target scope for Dylint passes across all 6 `[workspace.metadata.soldr].targets`
+# triples (`lib`, `bins`, `tests`, `examples`, `benches`, or `all-targets`).
+dylint_targets = ["all-targets"]
 # The Static checks job's ruff, repo guards and fmt (`ci/lint.py
 # --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` already ran them and its soldr child skips this (ci/lint.py

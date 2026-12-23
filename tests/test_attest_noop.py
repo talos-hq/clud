@@ -118,8 +118,15 @@ def test_lint_job_runs_single_soldr_lint_pass_and_retired_dylint_workflow_is_gon
     assert "dylint" not in ci["jobs"]
     assert "lint-linux-x64" not in ci["jobs"]
     steps = ci["jobs"]["lint"]["steps"]
-    assert any("soldr lint --check --cross-dylint" in str(step.get("run", "")) for step in steps)
-    assert any(step.get("name") == "Test dylint crates" for step in steps)
+    assert any(
+        "soldr lint rust --check --cross-dylint" in str(step.get("run", "")) for step in steps
+    )
+    assert not any(step.get("name") == "Test dylint crates" for step in steps)
+    dylint_test_steps = ci["jobs"]["dylint-crates"]["steps"]
+    assert any(step.get("name") == "Test dylint crates" for step in dylint_test_steps)
+    assert any(
+        "soldr cargo test --locked" in str(step.get("run", "")) for step in dylint_test_steps
+    )
 
 
 def test_the_attested_decision_matches_the_lint_only_definition() -> None:

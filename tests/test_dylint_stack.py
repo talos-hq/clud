@@ -27,7 +27,12 @@ def _toml(path: Path) -> dict:
 
 def _lint_job_text() -> str:
     text = CI_WORKFLOW.read_text(encoding="utf-8")
-    return text.split("\n  lint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
+    return text.split("\n  lint:\n", 1)[1].split("\n  dylint-crates:\n", 1)[0]
+
+
+def _dylint_crates_job_text() -> str:
+    text = CI_WORKFLOW.read_text(encoding="utf-8")
+    return text.split("\n  dylint-crates:\n", 1)[1].split("\n  pool-builds:\n", 1)[0]
 
 
 def test_dylint_stack_versions_stay_in_lockstep() -> None:
@@ -47,18 +52,31 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
         assert lint_manifest["dependencies"]["dylint_linting"] == f"={DYLINT_VERSION}", lint_dir
         assert toolchain["toolchain"]["channel"] == DYLINT_NIGHTLY, lint_dir
     lint_job = _lint_job_text()
+    dylint_crates_job = _dylint_crates_job_text()
 
-    assert "soldr lint --check --cross-dylint" in lint_job
+    assert "soldr lint rust --check --cross-dylint" in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
     assert f"dylint-toolchain: {DYLINT_NIGHTLY}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'dylint: "true"' in lint_job
-    assert f"cargo-dylint-version: {DYLINT_VERSION}" in lint_job
-    assert f"dylint-link-version: {DYLINT_VERSION}" in lint_job
+    assert f'cargo-dylint-version: "{DYLINT_VERSION}"' in lint_job
+    assert f'dylint-link-version: "{DYLINT_VERSION}"' in lint_job
+    for triple in (
+        "aarch64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ):
+        assert triple in lint_job, triple
     assert "soldr rustup component add --toolchain nightly-2026-11-13 rustfmt" in lint_job
     assert "for manifest in dylints/*/Cargo.toml; do" in lint_job
+    assert "soldr cargo test" not in lint_job
+    assert "soldr cargo test --locked" in dylint_crates_job
+    assert f"dylint-toolchain: {DYLINT_NIGHTLY}" in dylint_crates_job
     assert "--no-cache" not in lint_job
     assert set(re.findall(r"nightly-\d{4}-\d{2}-\d{2}", lint_job)) == {DYLINT_NIGHTLY}
+    assert set(re.findall(r"nightly-\d{4}-\d{2}-\d{2}", dylint_crates_job)) == {DYLINT_NIGHTLY}
 
     readme = (ROOT / "dylints" / "README.md").read_text(encoding="utf-8")
     assert f"Soldr's verified {DYLINT_VERSION}" in readme
@@ -82,10 +100,12 @@ def test_dylint_lockfile_matches_the_pinned_version() -> None:
 
 
 def test_unified_lint_job_runs_soldr_lint_without_scaffolding() -> None:
-    """Single unified `soldr lint --check --cross-dylint` pass; no sharded `_dylint.yml`."""
+    """Single unified `soldr lint rust --check --cross-dylint` pass; no sharded `_dylint.yml`."""
     assert not (ROOT / ".github" / "workflows" / "_dylint.yml").exists()
     lint_job = _lint_job_text()
-    assert "soldr lint --check --cross-dylint" in lint_job
+    assert "soldr lint rust --check --cross-dylint" in lint_job
+    assert "soldr dylint prepare" not in lint_job
+    assert "soldr prepare --target" not in lint_job
     assert "cargo install cargo-dylint" not in lint_job
     assert "build-std" not in lint_job
     assert "rustup target add" not in lint_job

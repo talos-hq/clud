@@ -43,9 +43,8 @@ LOG_DIR = ROOT / "target" / "attest"
 # Per-lane cargo target directories for the cross Dylint lanes (see below).
 CROSS_TARGET_ROOT = ROOT / "target" / "attest-cross"
 LINUX = "x86_64-unknown-linux-gnu"
-# Must equal `SOLDR_DYLINT_TOOLCHAIN` in .github/workflows/_dylint.yml.
+# Must equal `dylint-toolchain` in .github/workflows/ci.yml.
 DYLINT_TOOLCHAIN = "nightly-2026-11-13"
-DYLINT_CROSS_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-apple-darwin")
 # Never inherited by a lane: hosted jobs do not set them, and they change what
 # a nested tool sees. SOLDR_PORCELAIN replaces the stdout of the `cargo
 # metadata` cargo-dylint runs through soldr's shim, so Dylint finds "No
@@ -190,18 +189,11 @@ def _dylint_cross_lane(target: str) -> tuple[Step, ...]:
     )
 
 
-LINT_CROSS_TARGETS: tuple[str, ...] = (
-    "x86_64-pc-windows-msvc",
-    "aarch64-apple-darwin",
-)
-
-
 def _rust_lane() -> tuple[Step, ...]:
-    """Unified `soldr lint` pass across all 3 OS families (`ci.yml:lint`, RUST-034)."""
-    target_args = tuple(arg for target in LINT_CROSS_TARGETS for arg in ("--target", target))
+    """Unified `soldr lint` pass across all 6 declared targets (`ci.yml:lint`, RUST-034)."""
     return (
         Step(
-            ("soldr", "lint", "--check", "--cross-dylint", *target_args),
+            ("soldr", "lint", "rust", "--check", "--cross-dylint"),
             env=_DYLINT_ENV,
             dylint_guard=True,
         ),
@@ -311,7 +303,7 @@ def run_remote_soldr_host_lint(
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "remote-soldr.log"
     started = time.monotonic()
-    argv = ["soldr", "lint", "--check", "--cross-dylint"]
+    argv = ["soldr", "lint", "rust", "--check", "--cross-dylint"]
     print(
         f"attest: paired soldr remote lint for {', '.join(covered)}: {' '.join(argv)}",
         flush=True,

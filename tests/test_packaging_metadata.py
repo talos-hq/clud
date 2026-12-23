@@ -235,21 +235,23 @@ def _install_script_soldr() -> str:
 def test_soldr_release_policy_moves_in_lockstep() -> None:
     """The build-backend pin, every CI toolchain pin, and `./install` agree.
 
-    The PEP 517 backend, CI toolchain, and developer installer resolve Soldr
-    independently. Their defaults must all remain rolling so one path cannot
-    fossilize on an older protocol while the others advance.
+    Under RUST-013, `setup-soldr` omits the literal `version:` input so it
+    follows the pinned `setup-soldr` release without a stale version override,
+    while the PEP 517 backend and `./install` stay rolling (`latest`).
     """
     steps = _setup_soldr_steps()
     assert steps, "no forge-ci/setup-soldr steps found in .github"
+    assert [name for name, _, _ in steps] == [".github/actions/setup-build/action.yml"]
 
     expected = _backend_soldr_policy()
-    drift = [(name, version) for name, _, version in steps if version != expected]
+    drift = [(name, version) for name, _, version in steps if version != "action default"]
     installed = _install_script_soldr()
     if installed != expected:
         drift.append(("install", installed))
 
     assert not drift, (
-        f"soldr release-policy drift: pyproject.toml uses {expected}, but "
+        "soldr release-policy drift: expected setup-soldr to omit literal `version:` "
+        f"(action default) and pyproject/install to use {expected}, but "
         + ", ".join(f"{name} uses {version}" for name, version in drift)
     )
 
@@ -444,9 +446,13 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
 
 
 def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> None:
-    """#3176/#3208/#3251/#3418: setup-soldr pin (shared cook-store) and 50 GiB caps."""
+    """#3176/#3208/#3251/#3415/#3418: setup-soldr pin (wrapped in setup-build) and 50 GiB caps."""
     expected_sha = "4e36f66d57768af8bb8ad83add80fd092fee4ef3"
-    for path in _setup_soldr_sources():
+    sources = _setup_soldr_sources()
+    assert [p.relative_to(ROOT).as_posix() for p in sources] == [
+        ".github/actions/setup-build/action.yml"
+    ]
+    for path in sources:
         text = path.read_text(encoding="utf-8")
         pins = re.findall(r"forge-ci/setup-soldr@([0-9a-f]{40})", text)
         assert pins, f"{path}: expected forge-ci/setup-soldr SHA pin"
@@ -456,7 +462,7 @@ def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> Non
         encoding="utf-8"
     )
     ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    lint_job = ci_yml.split("\n  lint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
+    lint_job = ci_yml.split("\n  lint:\n", 1)[1].split("\n  dylint-crates:\n", 1)[0]
 
     assert "ZCCACHE_CACHE_SIZE_BYTES=53687091200" in setup_build
     expected_max = (
@@ -468,5 +474,6 @@ def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> Non
         "build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}"
         in setup_build
     )
+    assert "save-cache-remote: ${{ inputs.save-cache-remote }}" in setup_build
     assert "uses: ./.github/actions/setup-build" in lint_job
     assert 'dylint-cache: "true"' in lint_job

@@ -155,8 +155,8 @@ def test_pr_and_dispatch_source_ref_is_pinned_in_every_job():
         assert "ref: ${{ inputs.source_ref || github.sha }}" in reusable, name
     # 13 build/test jobs + the #1323 real-harness job.
     assert text.count("source_ref: ${{ needs.static.outputs.source_ref }}") == 14
-    # The static-checks and unified lint jobs check out the same pinned SHA.
-    for direct in ("static-checks", "lint"):
+    # The static-checks, unified lint, and dylint crate test jobs check out the same pinned SHA.
+    for direct in ("static-checks", "lint", "dylint-crates"):
         block = _job_block(text, direct)
         assert "ref: ${{ needs.static.outputs.source_ref }}" in block, direct
 
@@ -241,9 +241,13 @@ def test_every_build_waits_for_mode_and_full_is_complete():
     text = CI_YML.read_text(encoding="utf-8")
     lint = _job_block(text, "lint")
     assert "mode == 'full'" not in lint
-    assert "soldr lint --check --cross-dylint" in lint
-    assert "Test dylint crates" in lint
+    assert "soldr lint rust --check --cross-dylint" in lint
+    assert "Test dylint crates" not in lint
+    dylint_crates = _job_block(text, "dylint-crates")
+    assert "Test dylint crates" in dylint_crates
+    assert "soldr cargo test --locked" in dylint_crates
     assert "- lint" in text.split("\n  ci-ok:\n", 1)[1]
+    assert "- dylint-crates" in text.split("\n  ci-ok:\n", 1)[1]
     assert not (CI_YML.parent / "_dylint.yml").exists()
     for name in ("linux-x64", "windows-x64", "macos-arm", "linux-arm", "windows-arm", "macos-x64"):
         block = text.split(f"\n  build-{name}:\n", 1)[1].split("\n  test-", 1)[0]
@@ -564,7 +568,7 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
     assert "\n  lint-linux-x64:\n" not in text
     assert "\n  dylint:\n" not in text
     lint = _job_block(text, "lint")
-    assert "soldr lint --check --cross-dylint" in lint
+    assert "soldr lint rust --check --cross-dylint" in lint
     assert "needs.static.outputs.mode != ''" in lint
     for build_job in (
         "build-linux-x64",
@@ -918,19 +922,19 @@ def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
 
 
 def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
-    """#3177/#3420: lint and builds route through setup-build (probe -> setup-soldr -> select)."""
+    """#3177/#3415/#3420: lint delegates setup-soldr + probe/select to setup-build."""
     ci_text = CI_YML.read_text(encoding="utf-8")
     lint_job = _job_block(ci_text, "lint")
-    assert "actions/setup-python" not in lint_job
     assert "uses: ./.github/actions/setup-build" in lint_job
+    assert "uses: forge-ci/setup-soldr@" not in lint_job
+    assert "actions/setup-python" not in lint_job
     assert 'sync-python: "false"' in lint_job
     assert "uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint" in lint_job
     assert "uv run --no-project --python 3.13 python -m ci.forge_env release" in lint_job
     assert (
         lint_job.index("uses: ./.github/actions/setup-build")
-        < lint_job.index("soldr lint --check")
-        < lint_job.index("Reclaim check target trees before dylint crate tests")
-        < lint_job.index("Test dylint crates")
+        < lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint")
+        < lint_job.index("soldr lint rust --check --cross-dylint")
         < lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env release")
     )
     assert 'CARGO_INCREMENTAL: "0"' in lint_job
