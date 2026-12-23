@@ -49,6 +49,10 @@ pub enum CacheHealth {
 const MAX_CONVERSATIONS: usize = 256;
 const LARGE_INPUT_TOKENS: u64 = 50_000;
 const MAX_LOW_CACHE_PERCENT: u64 = 10;
+/// Two consecutive large low-cache turns are required before reporting
+/// `Degraded` so a single transient cache eviction does not claim "repeated
+/// large requests" (#3384).
+const DEGRADED_LOW_CACHE_TURNS: u8 = 2;
 const CONSECUTIVE_LOW_CACHE_TURNS: u8 = 3;
 /// Provider prompt-cache entries expire after ~5 minutes of inactivity. A turn
 /// arriving past this idle window starts a fresh cold window instead of
@@ -120,15 +124,6 @@ impl CacheHealthTracker {
         }
         self.touch(conversation);
         let window = self.windows.entry(conversation.to_string()).or_default();
-        if window
-            .last_recorded
-            .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_WINDOW)
-        {
-            window.cold_turn_pending = true;
-            window.low_cache_turns = 0;
-            window.health = CacheHealth::Cold;
-        }
-        window.last_recorded = Some(now);
         window.totals.request_count = window.totals.request_count.saturating_add(1);
         window.totals.input_tokens = window
             .totals
@@ -145,6 +140,18 @@ impl CacheHealthTracker {
         if usage.input_tokens < LARGE_INPUT_TOKENS {
             return window.health;
         }
+        // Only large turns warm the large prompt prefix; updating
+        // `last_recorded` after the size guard ensures small turns during an
+        // idle loop cannot defeat `IDLE_RESET_WINDOW` (#3384).
+        if window
+            .last_recorded
+            .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_WINDOW)
+        {
+            window.cold_turn_pending = true;
+            window.low_cache_turns = 0;
+            window.health = CacheHealth::Cold;
+        }
+        window.last_recorded = Some(now);
         if window.cold_turn_pending {
             window.cold_turn_pending = false;
             window.low_cache_turns = 0;
@@ -155,11 +162,11 @@ impl CacheHealthTracker {
             < usage.input_tokens.saturating_mul(MAX_LOW_CACHE_PERCENT);
         if low_cache {
             window.low_cache_turns = window.low_cache_turns.saturating_add(1);
-            window.health = if window.low_cache_turns >= CONSECUTIVE_LOW_CACHE_TURNS {
-                CacheHealth::FuseTripped
-            } else {
-                CacheHealth::Degraded
-            };
+            if window.low_cache_turns >= CONSECUTIVE_LOW_CACHE_TURNS {
+                window.health = CacheHealth::FuseTripped;
+            } else if window.low_cache_turns >= DEGRADED_LOW_CACHE_TURNS {
+                window.health = CacheHealth::Degraded;
+            }
         } else {
             window.low_cache_turns = 0;
             window.health = CacheHealth::Healthy;
@@ -219,7 +226,7 @@ mod tests {
         );
         assert_eq!(
             tracker.record("session-safe-main", LARGE),
-            CacheHealth::Degraded
+            CacheHealth::Cold
         );
         assert_eq!(
             tracker.record("session-safe-main", LARGE),
@@ -339,7 +346,7 @@ mod tests {
         assert_eq!(tracker.record_at("sess-idle", LARGE, t0), CacheHealth::Cold);
         assert_eq!(
             tracker.record_at("sess-idle", LARGE, t0 + Duration::from_secs(10)),
-            CacheHealth::Degraded
+            CacheHealth::Cold
         );
         assert_eq!(
             tracker.record_at("sess-idle", LARGE, t0 + Duration::from_secs(20)),
@@ -354,6 +361,79 @@ mod tests {
                 t0 + Duration::from_secs(20) + IDLE_RESET_WINDOW
             ),
             CacheHealth::Cold
+        );
+    }
+
+    #[test]
+    fn single_low_cache_turn_after_healthy_does_not_mark_degraded_3384() {
+        let mut tracker = CacheHealthTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            tracker.record_at("sess-single", LARGE, t0),
+            CacheHealth::Cold
+        );
+        assert_eq!(
+            tracker.record_at("sess-single", HEALTHY, t0 + Duration::from_secs(10)),
+            CacheHealth::Healthy
+        );
+        // One transient low-cache eviction must not immediately claim
+        // "repeated large requests" (#3384).
+        assert_eq!(
+            tracker.record_at("sess-single", LARGE, t0 + Duration::from_secs(20)),
+            CacheHealth::Healthy
+        );
+        // A second consecutive miss is genuinely repeated -> Degraded.
+        assert_eq!(
+            tracker.record_at("sess-single", LARGE, t0 + Duration::from_secs(30)),
+            CacheHealth::Degraded
+        );
+        // A third consecutive miss arms the safety fuse unchanged.
+        assert_eq!(
+            tracker.record_at("sess-single", LARGE, t0 + Duration::from_secs(40)),
+            CacheHealth::FuseTripped
+        );
+    }
+
+    #[test]
+    fn small_turns_during_idle_gap_do_not_defeat_idle_reset_window_3384() {
+        let mut tracker = CacheHealthTracker::default();
+        let t0 = Instant::now();
+        let small = TokenUsage {
+            input_tokens: 4_000,
+            cached_input_tokens: 0,
+            output_tokens: 20,
+        };
+        assert_eq!(tracker.record_at("sess-loop", LARGE, t0), CacheHealth::Cold);
+        assert_eq!(
+            tracker.record_at("sess-loop", HEALTHY, t0 + Duration::from_secs(10)),
+            CacheHealth::Healthy
+        );
+        // Small turns arrive every 2 minutes during a 10-minute loop without
+        // warming the large prompt cache.
+        assert_eq!(
+            tracker.record_at("sess-loop", small, t0 + Duration::from_secs(130)),
+            CacheHealth::Healthy
+        );
+        assert_eq!(
+            tracker.record_at("sess-loop", small, t0 + Duration::from_secs(250)),
+            CacheHealth::Healthy
+        );
+        // 6 minutes after the last large turn (> IDLE_RESET_WINDOW), the large
+        // uncached turn starts a fresh Cold window instead of counting as a
+        // miss streak (#3384).
+        assert_eq!(
+            tracker.record_at("sess-loop", LARGE, t0 + Duration::from_secs(370)),
+            CacheHealth::Cold
+        );
+        // Even one follow-up miss after that fresh Cold window does not trip
+        // Degraded until a 2nd consecutive miss arrives.
+        assert_eq!(
+            tracker.record_at("sess-loop", LARGE, t0 + Duration::from_secs(380)),
+            CacheHealth::Cold
+        );
+        assert_eq!(
+            tracker.record_at("sess-loop", LARGE, t0 + Duration::from_secs(390)),
+            CacheHealth::Degraded
         );
     }
 }

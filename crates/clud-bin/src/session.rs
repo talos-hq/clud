@@ -286,6 +286,7 @@ pub trait InteractiveHooks {
 #[derive(Debug)]
 pub struct RawTerminalGuard {
     keyboard: KeyboardEnhancementGuard,
+    stderr_guard: Option<crate::loop_console::StderrGuard>,
 }
 
 /// Owns clud's own kitty keyboard-enhancement stack frame for one terminal
@@ -555,8 +556,10 @@ impl Drop for KeyboardEnhancementGuard {
 impl RawTerminalGuard {
     pub fn enter() -> io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
+        let stderr_guard = Some(crate::loop_console::StderrGuard::acquire());
         Ok(Self {
             keyboard: KeyboardEnhancementGuard::push(),
+            stderr_guard,
         })
     }
 
@@ -591,6 +594,9 @@ impl Drop for RawTerminalGuard {
         self.write_exit_reset(&mut stdout);
         let _ = stdout.flush();
         let _ = crossterm::terminal::disable_raw_mode();
+        // Flush deferred background diagnostics only after cooked mode is
+        // restored (#3384).
+        drop(self.stderr_guard.take());
     }
 }
 
