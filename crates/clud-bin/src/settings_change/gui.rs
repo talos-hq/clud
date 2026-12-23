@@ -1,10 +1,12 @@
 //! Native approval: no stdin, environment, hook metadata, or reusable token.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui;
+use kernal_api::gfx::{
+    self, App, Event, Frame, Key, Placement, TextRole, TextStyle, Theme, ThemeMode, WindowOptions,
+};
 
 use super::{Failure, Preview, APPROVAL_LIFETIME};
 
@@ -12,90 +14,173 @@ pub(super) fn approve(preview: &Preview) -> Result<(), Failure> {
     if !crate::platform::secret_prompt::graphics_available() {
         return Err(Failure::Unavailable);
     }
-    let outcome = Rc::new(RefCell::new(false));
-    let returned = Rc::clone(&outcome);
-    let preview = preview.clone();
-    let mut first_frame = true;
-    let mut native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([680.0, 520.0]),
-        ..Default::default()
+    let accepted = Arc::new(AtomicBool::new(false));
+    let options = WindowOptions::new("clud settings approval")
+        .size(680.0, 520.0)
+        .placement(Placement::Centered)
+        .theme(Theme::with_mode(ThemeMode::FollowSystem));
+    let app = ApprovalApp {
+        preview: preview.clone(),
+        accepted: Arc::clone(&accepted),
+        first_frame: true,
+        focus_approve: false,
     };
-    crate::platform::secret_prompt::configure(&mut native);
-    eframe::run_ui_native("clud settings approval", native, move |context, _frame| {
-        if preview.created.elapsed() > APPROVAL_LIFETIME {
-            context.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        egui::CentralPanel::default().show(context, |ui| {
-            if let Some(accepted) = draw(ui, &preview, &mut first_frame) {
-                *returned.borrow_mut() = accepted;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-        context.request_repaint_after(Duration::from_secs(1));
-    })
-    .map_err(|_| Failure::Unavailable)?;
-    let accepted = *outcome.borrow();
-    if accepted {
+    gfx::run(options, app).map_err(|_| Failure::Unavailable)?;
+    if accepted.load(Ordering::Acquire) {
         Ok(())
     } else {
         Err(Failure::Cancelled)
     }
 }
 
-fn draw(ui: &mut egui::Ui, preview: &Preview, first_frame: &mut bool) -> Option<bool> {
-    ui.heading(if preview.roots {
+struct ApprovalApp {
+    preview: Preview,
+    accepted: Arc<AtomicBool>,
+    first_frame: bool,
+    /// Keyboard focus starts on Cancel so an accidental Enter never approves.
+    /// Tab toggles focus between Cancel and Approve; Enter activates the
+    /// focused action; Escape always cancels.
+    focus_approve: bool,
+}
+
+impl App for ApprovalApp {
+    fn frame(&mut self, frame: &mut Frame<'_>) {
+        if self.first_frame {
+            self.first_frame = false;
+            frame.request_focus();
+        }
+        if self.preview.created.elapsed() > APPROVAL_LIFETIME {
+            frame.close();
+            return;
+        }
+        for event in frame.events() {
+            if let Event::Key {
+                key, pressed: true, ..
+            } = event
+            {
+                match key {
+                    Key::Escape => {
+                        frame.close();
+                        return;
+                    }
+                    Key::Tab => {
+                        self.focus_approve = !self.focus_approve;
+                    }
+                    Key::Enter => {
+                        self.accepted.store(self.focus_approve, Ordering::Release);
+                        frame.close();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(decision) = draw(frame, &self.preview) {
+            self.accepted.store(decision, Ordering::Release);
+            frame.close();
+            return;
+        }
+        frame.request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+fn draw(frame: &mut Frame<'_>, preview: &Preview) -> Option<bool> {
+    frame.heading(if preview.roots {
         "Approve deletion roots change"
     } else {
         "Approve settings change"
     });
-    ui.label(format!("File: {}", preview.target.display()));
-    ui.label(format!("Reason: {}", preview.reason));
+    frame.label(&format!("File: {}", preview.target.display()));
+    frame.label(&format!("Reason: {}", preview.reason));
     if preview.roots {
-        ui.colored_label(
-            egui::Color32::YELLOW,
+        frame.styled_label(
             "This changes where safe-rm can delete. Review every path and reason.",
+            TextStyle {
+                role: TextRole::Warning,
+                strong: true,
+                ..TextStyle::default()
+            },
         );
     }
-    let decision = ui
-        .horizontal(|ui| {
-            let cancel = ui.button("Cancel");
-            if *first_frame {
-                cancel.request_focus();
-                *first_frame = false;
-            }
-            let accept = ui.button(if preview.roots {
-                "Approve deletion roots"
-            } else {
-                "Approve change"
-            });
-            let cancelled =
-                cancel.clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape));
-            if cancelled || accept.clicked() {
-                Some(accept.clicked() && !cancelled)
-            } else {
-                None
-            }
-        })
-        .inner;
-    ui.separator();
-    egui::ScrollArea::vertical().show(ui, |ui| draw_changes(ui, preview));
+    frame.space(6.0);
+    let decision = frame.horizontal(|frame| {
+        let cancel = frame.secondary_button("Cancel");
+        let accept = frame.primary_button(if preview.roots {
+            "Approve deletion roots"
+        } else {
+            "Approve change"
+        });
+        if cancel {
+            Some(false)
+        } else if accept {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    frame.separator();
+    let scroll_height = frame.available_height().max(120.0);
+    frame.scroll(scroll_height, |frame| draw_changes(frame, preview));
     decision
 }
 
-fn draw_changes(ui: &mut egui::Ui, preview: &Preview) {
+fn draw_changes(frame: &mut Frame<'_>, preview: &Preview) {
     for change in &preview.changes {
-        ui.strong(&change.pointer);
-        ui.label("Before");
-        ui.monospace(change.before.as_ref().map_or_else(
+        frame.styled_label(
+            &change.pointer,
+            TextStyle {
+                strong: true,
+                ..TextStyle::default()
+            },
+        );
+        frame.label("Before");
+        let before = change.before.as_ref().map_or_else(
             || "<missing>".into(),
             |value| serde_json::to_string_pretty(value).unwrap_or_default(),
-        ));
-        ui.label("After");
-        ui.monospace(change.after.as_ref().map_or_else(
+        );
+        frame.code_box(&before);
+        frame.label("After");
+        let after = change.after.as_ref().map_or_else(
             || "<missing>".into(),
             |value| serde_json::to_string_pretty(value).unwrap_or_default(),
-        ));
-        ui.separator();
+        );
+        frame.code_box(&after);
+        frame.separator();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Change;
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    #[test]
+    fn settings_approval_renders_offscreen_via_kernal_api_gfx() {
+        let preview = Preview {
+            target: PathBuf::from("/tmp/settings.json"),
+            reason: "User requested it".into(),
+            changes: vec![Change {
+                pointer: "/web_term/enabled".into(),
+                before: Some(json!(true)),
+                after: Some(json!(false)),
+            }],
+            roots: false,
+            created: Instant::now(),
+        };
+        let accepted = Arc::new(AtomicBool::new(false));
+        let mut app = ApprovalApp {
+            preview,
+            accepted: Arc::clone(&accepted),
+            first_frame: true,
+            focus_approve: false,
+        };
+        let options = WindowOptions::new("clud settings approval").size(680.0, 520.0);
+        let image = gfx::snapshot(&options, &mut app).expect("offscreen settings approval render");
+        assert_eq!(image.width(), 680);
+        assert_eq!(image.height(), 520);
+        assert!(!accepted.load(Ordering::Acquire));
     }
 }
