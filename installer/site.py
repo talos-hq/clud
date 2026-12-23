@@ -410,6 +410,18 @@ def build_site(
     return catalog
 
 
+def filter_excluded_tag(releases: list[dict], exclude_tag: str) -> list[dict]:
+    """Omit a release tag (with or without a leading 'v') when building rollback Pages."""
+    needle = exclude_tag.strip().removeprefix("v")
+    if not needle:
+        return releases
+    return [
+        item
+        for item in releases
+        if item.get("tag_name", "").removeprefix("v") != needle
+    ]
+
+
 def main() -> None:
     import argparse
 
@@ -422,8 +434,13 @@ def main() -> None:
         action="store_true",
         help="PR smoke check using the currently published latest release",
     )
+    parser.add_argument(
+        "--exclude-tag",
+        default="",
+        help="Exclude this tag so rollback Pages can stage before demoting GitHub Releases",
+    )
     args = parser.parse_args()
-    releases = published_releases()
+    releases = filter_excluded_tag(published_releases(), args.exclude_tag)
     if args.latest_only:
         releases = [
             next(item for item in releases if not item.get("draft") and not item.get("prerelease"))

@@ -6,16 +6,29 @@ import argparse
 import hashlib
 import json
 import os
+import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
-from installer.catalog import ONLINE_URL, version_key
+from installer.catalog import (
+    ONLINE_URL,
+    is_github_rate_limit_error,
+    retry_backoff_seconds,
+    version_key,
+)
+from installer.releases_manifest import RELEASES_MANIFEST_URL
 from installer.verify_native_assets import verify as verify_native_assets
 
 # The repository moved to talos-hq (#2126). One owner for every release URL.
 REPO = "talos-hq/clud"
 API = f"https://api.github.com/repos/{REPO}"
+PYPI_JSON_URL = "https://pypi.org/pypi/clud/json"
+PYPI_MANAGE_URL = "https://pypi.org/manage/project/clud/release"
+_RETRYABLE_API_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 def capture_prior(latest: dict, catalog: dict, new_tag: str) -> dict:
@@ -87,55 +100,194 @@ def require_promoted(release: dict, snapshot: dict) -> None:
         raise ValueError("release assets changed during promotion")
 
 
-def require_rollback(bad: dict, latest: dict, catalog: dict, prior: dict) -> None:
-    if (
-        bad.get("prerelease") is not True
-        or bad.get("draft")
-        or latest.get("id") != prior["prior_id"]
-        or latest.get("tag_name") != prior["prior_tag"]
-        or catalog.get("channels", {}).get("latest-stable")
-        != prior["prior_tag"].removeprefix("v")
-    ):
-        raise ValueError("rollback did not restore the prior stable pointer")
+def _format_http_meta(meta: dict[str, str] | None) -> str:
+    if not meta:
+        return ""
+    keys = ("url", "age", "x-cache", "cache-control", "etag")
+    parts = [f"{key}={meta[key]}" for key in keys if meta.get(key)]
+    return f" ({', '.join(parts)})" if parts else ""
 
 
-def api(path: str, *, method: str = "GET", body: dict | None = None) -> dict:
+def _github_rollback_failures(bad: dict, latest: dict, prior: dict) -> list[str]:
+    failures: list[str] = []
+    bad_label = f"candidate release {bad.get('tag_name')!r} (id={bad.get('id')!r})"
+    if bad.get("prerelease") is not True:
+        failures.append(
+            f"{bad_label} prerelease expected True, observed {bad.get('prerelease')!r}"
+        )
+    if bad.get("draft"):
+        failures.append(f"{bad_label} draft expected False, observed {bad.get('draft')!r}")
+    if latest.get("id") != prior["prior_id"]:
+        failures.append(
+            f"GitHub releases/latest id expected {prior['prior_id']!r}, "
+            f"observed {latest.get('id')!r}"
+        )
+    if latest.get("tag_name") != prior["prior_tag"]:
+        failures.append(
+            f"GitHub releases/latest tag_name expected {prior['prior_tag']!r}, "
+            f"observed {latest.get('tag_name')!r}"
+        )
+    return failures
+
+
+def _catalog_rollback_failure(
+    label: str,
+    catalog: dict,
+    expected_version: str,
+    meta: dict[str, str] | None = None,
+) -> str | None:
+    observed = catalog.get("channels", {}).get("latest-stable")
+    if observed == expected_version:
+        return None
+    return (
+        f"Pages {label} channels.latest-stable expected {expected_version!r}, "
+        f"observed {observed!r}{_format_http_meta(meta)}"
+    )
+
+
+def require_rollback(
+    bad: dict,
+    latest: dict,
+    catalog: dict,
+    prior: dict,
+    *,
+    catalog_meta: dict[str, str] | None = None,
+    releases_manifest: dict | None = None,
+    releases_meta: dict[str, str] | None = None,
+) -> None:
+    """Verify every rollback invariant with explicit expected/observed diagnostics (#3390)."""
+    expected_version = prior["prior_tag"].removeprefix("v")
+    failures = _github_rollback_failures(bad, latest, prior)
+    install_err = _catalog_rollback_failure(
+        "install/manifest.json", catalog, expected_version, catalog_meta
+    )
+    if install_err is not None:
+        failures.append(install_err)
+    if releases_manifest is not None:
+        releases_err = _catalog_rollback_failure(
+            "releases/manifest.json", releases_manifest, expected_version, releases_meta
+        )
+        if releases_err is not None:
+            failures.append(releases_err)
+    if failures:
+        raise ValueError("rollback verification failed: " + "; ".join(failures))
+
+
+def _read_http_error_body(error: HTTPError) -> str:
+    try:
+        raw = error.read()
+    except Exception:
+        return ""
+    return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+
+def _should_retry_api_error(error: HTTPError, body: str) -> bool:
+    return error.code in _RETRYABLE_API_STATUSES or is_github_rate_limit_error(error, body)
+
+
+def api(
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict | None = None,
+    max_attempts: int = 5,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.time,
+) -> dict:
     token = os.environ.get("GH_TOKEN")
     if not token:
         raise ValueError("GH_TOKEN is required for release state changes")
     data = json.dumps(body).encode() if body is not None else None
-    request = Request(
-        f"{API}/{path}",
-        data=data,
-        method=method,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-            "User-Agent": "clud-public-release-gate",
-        },
-    )
-    with urlopen(request, timeout=60) as response:
-        return json.load(response)
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        request = Request(
+            f"{API}/{path}",
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "clud-public-release-gate",
+            },
+        )
+        try:
+            with urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except HTTPError as error:
+            err_body = _read_http_error_body(error)
+            if attempt + 1 >= attempts or not _should_retry_api_error(error, err_body):
+                raise
+            delay = retry_backoff_seconds(
+                error, attempt, base_delay=base_delay, max_delay=max_delay, now_fn=now_fn
+            )
+            print(
+                f"GitHub API {method} {path} returned HTTP {error.code} "
+                f"(attempt {attempt + 1}/{attempts}); retrying in {delay:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep_fn(delay)
+    raise AssertionError("unreachable")
 
 
-def public_bytes(url: str, limit: int = 200 * 1024 * 1024) -> bytes:
+def _with_cache_buster(url: str, cache_bust: str) -> str:
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "_cb"]
+    query.append(("_cb", cache_bust))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def public_bytes_with_meta(
+    url: str,
+    limit: int = 200 * 1024 * 1024,
+    *,
+    cache_bust: str | None = None,
+) -> tuple[bytes, dict[str, str]]:
     if not url.startswith("https://"):
         raise ValueError("public release URL must use HTTPS")
-    request = Request(url, headers={"User-Agent": "clud-public-release-gate"})
+    target = _with_cache_buster(url, cache_bust) if cache_bust is not None else url
+    headers = {"User-Agent": "clud-public-release-gate"}
+    if cache_bust is not None:
+        headers["Cache-Control"] = "no-cache"
+        headers["Pragma"] = "no-cache"
+    request = Request(target, headers=headers)
     with urlopen(request, timeout=120) as response:
         if not response.geturl().startswith("https://"):
             raise ValueError("public release redirected away from HTTPS")
         data = response.read(limit + 1)
+        resp_headers = getattr(response, "headers", None)
+        meta: dict[str, str] = {"url": target}
+        if resp_headers is not None:
+            for key in ("age", "x-cache", "cache-control", "etag"):
+                val = resp_headers.get(key)
+                if val:
+                    meta[key] = str(val)
     if len(data) > limit:
         raise ValueError("public release response exceeds size limit")
+    return data, meta
+
+
+def public_bytes(url: str, limit: int = 200 * 1024 * 1024) -> bytes:
+    data, _meta = public_bytes_with_meta(url, limit)
     return data
 
 
+def public_catalog_with_meta(
+    *,
+    url: str = ONLINE_URL,
+    cache_bust: str | None = None,
+) -> tuple[dict, str, dict[str, str]]:
+    data, meta = public_bytes_with_meta(url, 8 * 1024 * 1024, cache_bust=cache_bust)
+    return json.loads(data), hashlib.sha256(data).hexdigest(), meta
+
+
 def public_catalog() -> tuple[dict, str]:
-    data = public_bytes(ONLINE_URL, 8 * 1024 * 1024)
-    return json.loads(data), hashlib.sha256(data).hexdigest()
+    catalog, digest, _meta = public_catalog_with_meta()
+    return catalog, digest
 
 
 def release_by_tag(tag: str) -> dict:
@@ -211,10 +363,12 @@ def verify_prerelease_command(tag: str, native_dir: Path, prior_path: Path, outp
     ):
         raise ValueError("candidate catalog moved the stable pointer")
     save(output, snapshot)
-    print(json.dumps(
-        {"tag": tag, "release_id": snapshot["release_id"], "assets": snapshot["assets"]},
-        sort_keys=True,
-    ))
+    print(
+        json.dumps(
+            {"tag": tag, "release_id": snapshot["release_id"], "assets": snapshot["assets"]},
+            sort_keys=True,
+        )
+    )
 
 
 def promote_command(snapshot: dict) -> None:
@@ -247,7 +401,37 @@ def verify_promoted_command(snapshot: dict) -> None:
         raise ValueError("public stable pointer has not reached the promoted release")
 
 
-def rollback_command(snapshot: dict) -> None:
+def _pages_origin_latest(url: str, nonce: str) -> tuple[str | None, dict[str, str]]:
+    catalog, _digest, meta = public_catalog_with_meta(url=url, cache_bust=nonce)
+    return catalog.get("channels", {}).get("latest-stable"), meta
+
+
+def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> None:
+    """Prevent GitHub/Pages split-brain when deploy-pages fails (#3116)."""
+    if pages_deploy_outcome == "success":
+        return
+    prior_version = snapshot["prior_tag"].removeprefix("v")
+    nonce = f"pre-demote-{int(time.time())}"
+    install_ver, install_meta = _pages_origin_latest(ONLINE_URL, nonce)
+    releases_ver, releases_meta = _pages_origin_latest(RELEASES_MANIFEST_URL, nonce)
+    if install_ver == prior_version and releases_ver == prior_version:
+        print(
+            f"::warning::deploy-pages outcome was {pages_deploy_outcome!r}, but live Pages "
+            f"already serves prior stable {prior_version!r}; proceeding to demote GitHub Release.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    raise ValueError(
+        f"refusing to demote GitHub Release {snapshot['tag']!r} after deploy-pages "
+        f"outcome={pages_deploy_outcome!r} to avoid split-brain: Pages install/manifest.json="
+        f"{install_ver!r}{_format_http_meta(install_meta)}, Pages releases/manifest.json="
+        f"{releases_ver!r}{_format_http_meta(releases_meta)}, expected prior {prior_version!r}"
+    )
+
+
+def rollback_command(snapshot: dict, *, pages_deploy_outcome: str = "success") -> None:
+    _check_pages_before_demote(snapshot, pages_deploy_outcome)
     release = release_by_tag(snapshot["tag"])
     if release.get("id") != snapshot["release_id"]:
         raise ValueError("rollback candidate release ID changed")
@@ -267,14 +451,259 @@ def rollback_command(snapshot: dict) -> None:
         raise ValueError("rollback failed to restore previous latest release")
 
 
-def verify_rollback_command(snapshot: dict) -> None:
-    bad = release_by_tag(snapshot["tag"])
+def _wait_github_rollback(
+    snapshot: dict,
+    *,
+    deadline: float,
+    poll_interval_secs: float,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+) -> tuple[dict, dict]:
+    while True:
+        bad = release_by_tag(snapshot["tag"])
+        latest = api("releases/latest")
+        failures = _github_rollback_failures(bad, latest, snapshot)
+        if not failures:
+            return bad, latest
+        now = monotonic_fn()
+        if now >= deadline:
+            raise ValueError("rollback verification failed: " + "; ".join(failures))
+        wait = min(poll_interval_secs, max(0.0, deadline - now))
+        print(
+            f"Waiting for GitHub Releases rollback: {'; '.join(failures)} (retry in {wait:.0f}s)",
+            flush=True,
+        )
+        sleep_fn(wait)
+
+
+def _fetch_pages_pair(
+    *, cache_bust: str | None = None
+) -> tuple[dict, dict[str, str], dict, dict[str, str]]:
+    install_cat, _d1, install_meta = public_catalog_with_meta(
+        url=ONLINE_URL, cache_bust=cache_bust
+    )
+    releases_cat, _d2, releases_meta = public_catalog_with_meta(
+        url=RELEASES_MANIFEST_URL, cache_bust=cache_bust
+    )
+    return install_cat, install_meta, releases_cat, releases_meta
+
+
+def _wait_pages_rollback(
+    bad: dict,
+    latest: dict,
+    snapshot: dict,
+    *,
+    label: str,
+    cache_bust_prefix: str | None,
+    deadline: float,
+    poll_interval_secs: float,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+) -> None:
+    attempt = 0
+    while True:
+        attempt += 1
+        nonce = f"{cache_bust_prefix}-{attempt}" if cache_bust_prefix else None
+        install_cat, install_meta, releases_cat, releases_meta = _fetch_pages_pair(cache_bust=nonce)
+        try:
+            require_rollback(
+                bad,
+                latest,
+                install_cat,
+                snapshot,
+                catalog_meta=install_meta,
+                releases_manifest=releases_cat,
+                releases_meta=releases_meta,
+            )
+            return
+        except ValueError as err:
+            now = monotonic_fn()
+            if now >= deadline:
+                raise
+            wait = min(poll_interval_secs, max(0.0, deadline - now))
+            print(
+                f"Waiting for {label} convergence ({err}); retrying in {wait:.0f}s",
+                flush=True,
+            )
+            sleep_fn(wait)
+
+
+def verify_rollback_command(
+    snapshot: dict,
+    *,
+    timeout_secs: float = 0.0,
+    poll_interval_secs: float = 15.0,
+    origin_timeout_secs: float = 90.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> None:
+    """Verify GitHub Releases, Pages origin (cache-busted), and canonical Fastly CDN (#3390)."""
+    start = monotonic_fn()
+    if timeout_secs <= 0:
+        bad = release_by_tag(snapshot["tag"])
+        latest = api("releases/latest")
+        install_cat, install_meta, releases_cat, releases_meta = _fetch_pages_pair()
+        require_rollback(
+            bad,
+            latest,
+            install_cat,
+            snapshot,
+            catalog_meta=install_meta,
+            releases_manifest=releases_cat,
+            releases_meta=releases_meta,
+        )
+        return
+
+    gh_deadline = start + min(60.0, timeout_secs)
+    bad, latest = _wait_github_rollback(
+        snapshot,
+        deadline=gh_deadline,
+        poll_interval_secs=poll_interval_secs,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    origin_deadline = monotonic_fn() + min(origin_timeout_secs, timeout_secs)
+    _wait_pages_rollback(
+        bad,
+        latest,
+        snapshot,
+        label="Pages origin (cache-busted)",
+        cache_bust_prefix="rollback-origin",
+        deadline=origin_deadline,
+        poll_interval_secs=poll_interval_secs,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+    print(
+        f"Pages origin restored to {snapshot['prior_tag'].removeprefix('v')}; "
+        "verifying canonical Fastly CDN URLs...",
+        flush=True,
+    )
+    cdn_deadline = start + timeout_secs
+    _wait_pages_rollback(
+        bad,
+        latest,
+        snapshot,
+        label="Pages Fastly CDN",
+        cache_bust_prefix=None,
+        deadline=cdn_deadline,
+        poll_interval_secs=poll_interval_secs,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
+
+
+def pypi_release_state(version: str) -> dict:
+    """Inspect PyPI release visibility and yanked status for ``version`` (best-effort)."""
+    try:
+        data = public_bytes(PYPI_JSON_URL, 16 * 1024 * 1024)
+        payload = json.loads(data)
+    except Exception as exc:
+        return {"error": str(exc), "latest": None, "candidate_present": None}
+    files = payload.get("releases", {}).get(version)
+    present = isinstance(files, list) and bool(files)
+    all_yanked = present and all(bool(item.get("yanked")) for item in files)
+    return {
+        "latest": payload.get("info", {}).get("version"),
+        "candidate_present": present,
+        "candidate_yanked": all_yanked,
+    }
+
+
+def _safe_pages_latest(url: str) -> str:
+    try:
+        catalog, _digest, _meta = public_catalog_with_meta(url=url, cache_bust="channel-report")
+        return str(catalog.get("channels", {}).get("latest-stable") or "unknown")
+    except Exception as exc:
+        return f"error: {exc}"
+
+
+def collect_channel_status(snapshot: dict) -> dict:
+    """Collect live GitHub Releases, Pages, and PyPI states and highlight divergence (#3116)."""
+    candidate_ver = snapshot["tag"].removeprefix("v")
     latest = api("releases/latest")
-    catalog, _digest = public_catalog()
-    require_rollback(bad, latest, catalog, snapshot)
+    candidate = release_by_tag(snapshot["tag"])
+    gh_latest = str(latest.get("tag_name") or "").removeprefix("v")
+    pages_install = _safe_pages_latest(ONLINE_URL)
+    pages_releases = _safe_pages_latest(RELEASES_MANIFEST_URL)
+    pypi = pypi_release_state(candidate_ver)
+
+    disagreements: list[str] = []
+    if pages_install != gh_latest:
+        disagreements.append(
+            f"Pages install/manifest.json ({pages_install}) != GitHub latest ({gh_latest})"
+        )
+    if pages_releases != gh_latest:
+        disagreements.append(
+            f"Pages releases/manifest.json ({pages_releases}) != GitHub latest ({gh_latest})"
+        )
+    pypi_warning = ""
+    if pypi.get("candidate_present") and not pypi.get("candidate_yanked"):
+        pypi_warning = (
+            f"PyPI still serves unyanked {candidate_ver} (PyPI latest={pypi.get('latest')}); "
+            f"GITHUB_TOKEN cannot yank PyPI releases — yank manually at "
+            f"{PYPI_MANAGE_URL}/{candidate_ver}/ or ship a superseding patch release."
+        )
+    return {
+        "prior_version": snapshot["prior_tag"].removeprefix("v"),
+        "candidate_version": candidate_ver,
+        "github_latest": gh_latest,
+        "github_candidate_prerelease": candidate.get("prerelease"),
+        "pages_install_latest": pages_install,
+        "pages_releases_latest": pages_releases,
+        "pypi": pypi,
+        "in_sync": not disagreements,
+        "disagreements": disagreements,
+        "pypi_warning": pypi_warning,
+    }
 
 
-def main() -> None:
+def _format_channel_summary_markdown(report: dict) -> str:
+    pypi = report["pypi"]
+    pypi_desc = (
+        f"latest={pypi.get('latest')}, candidate_present={pypi.get('candidate_present')}, "
+        f"candidate_yanked={pypi.get('candidate_yanked')}"
+    )
+    lines = [
+        "### Release Channel Sync Status",
+        "",
+        "| Channel | Observed |",
+        "| --- | --- |",
+        f"| GitHub Releases (`latest`) | `{report['github_latest']}` |",
+        f"| GitHub candidate (`{report['candidate_version']}` prerelease) | "
+        f"`{report['github_candidate_prerelease']}` |",
+        f"| Pages `install/manifest.json` | `{report['pages_install_latest']}` |",
+        f"| Pages `releases/manifest.json` | `{report['pages_releases_latest']}` |",
+        f"| PyPI (`clud`) | `{pypi_desc}` |",
+        "",
+    ]
+    if report["disagreements"]:
+        lines.append("**Channel disagreements detected:**")
+        lines.extend(f"- {item}" for item in report["disagreements"])
+        lines.append("")
+    if report["pypi_warning"]:
+        lines.append(f"**PyPI note:** {report['pypi_warning']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def report_channels_command(snapshot: dict, *, summary_path: Path | None = None) -> dict:
+    report = collect_channel_status(snapshot)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    for item in report["disagreements"]:
+        print(f"::warning::Release channel disagreement: {item}", file=sys.stderr)
+    if report["pypi_warning"]:
+        print(f"::warning::{report['pypi_warning']}", file=sys.stderr)
+    target = summary_path
+    if target is None and (env_path := os.environ.get("GITHUB_STEP_SUMMARY")):
+        target = Path(env_path)
+    if target is not None:
+        with target.open("a", encoding="utf-8") as stream:
+            stream.write(_format_channel_summary_markdown(report))
+    return report
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("snapshot")
@@ -285,24 +714,42 @@ def main() -> None:
     verify.add_argument("native_dir", type=Path)
     verify.add_argument("prior", type=Path)
     verify.add_argument("output", type=Path)
-    for name in ("verify-prior", "promote", "verify-promoted", "rollback", "verify-rollback"):
+    for name in ("verify-prior", "promote", "verify-promoted", "report-channels"):
         command = sub.add_parser(name)
         command.add_argument("snapshot", type=Path)
-    args = parser.parse_args()
-    if args.command == "snapshot":
-        snapshot_command(args.tag, args.output)
-    elif args.command == "verify-prerelease":
-        verify_prerelease_command(args.tag, args.native_dir, args.prior, args.output)
-    elif args.command == "verify-prior":
-        require_prior_public(load(args.snapshot))
-    elif args.command == "promote":
-        promote_command(load(args.snapshot))
-    elif args.command == "verify-promoted":
-        verify_promoted_command(load(args.snapshot))
-    elif args.command == "rollback":
-        rollback_command(load(args.snapshot))
-    elif args.command == "verify-rollback":
-        verify_rollback_command(load(args.snapshot))
+    rollback = sub.add_parser("rollback")
+    rollback.add_argument("snapshot", type=Path)
+    rollback.add_argument("--pages-deploy-outcome", default="success")
+    verify_rb = sub.add_parser("verify-rollback")
+    verify_rb.add_argument("snapshot", type=Path)
+    verify_rb.add_argument("--timeout-secs", type=float, default=0.0)
+    verify_rb.add_argument("--poll-interval-secs", type=float, default=15.0)
+    verify_rb.add_argument("--origin-timeout-secs", type=float, default=90.0)
+    return parser
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    handlers: dict[str, Callable[[], object]] = {
+        "snapshot": lambda: snapshot_command(args.tag, args.output),
+        "verify-prerelease": lambda: verify_prerelease_command(
+            args.tag, args.native_dir, args.prior, args.output
+        ),
+        "verify-prior": lambda: require_prior_public(load(args.snapshot)),
+        "promote": lambda: promote_command(load(args.snapshot)),
+        "verify-promoted": lambda: verify_promoted_command(load(args.snapshot)),
+        "rollback": lambda: rollback_command(
+            load(args.snapshot), pages_deploy_outcome=args.pages_deploy_outcome
+        ),
+        "verify-rollback": lambda: verify_rollback_command(
+            load(args.snapshot),
+            timeout_secs=args.timeout_secs,
+            poll_interval_secs=args.poll_interval_secs,
+            origin_timeout_secs=args.origin_timeout_secs,
+        ),
+        "report-channels": lambda: report_channels_command(load(args.snapshot)),
+    }
+    handlers[args.command]()
 
 
 if __name__ == "__main__":
