@@ -883,7 +883,13 @@ jobs:
     name: Build windows-x64
     needs: [static, pool-builds]
     # `windows` is the ci-windows iteration mode (#1310).
-    if: needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows'
+    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
+    if: >-
+      ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && (needs.static.outputs.mode == 'extended'
+              || needs.static.outputs.mode == 'full'
+              || needs.static.outputs.mode == 'windows') }}
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
     with:
@@ -920,7 +926,12 @@ jobs:
     name: Build macos-arm
     needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
-    if: needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos'
+    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
+    if: >-
+      ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && (needs.static.outputs.mode == 'full'
+              || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
     with:
@@ -953,7 +964,11 @@ jobs:
   build-linux-arm:
     name: Build linux-arm
     needs: [static, pool-builds]
-    if: needs.static.outputs.mode == 'full'
+    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
+    if: >-
+      ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
     with:
@@ -981,7 +996,11 @@ jobs:
   build-windows-arm:
     name: Build windows-arm
     needs: [static, pool-builds]
-    if: needs.static.outputs.mode == 'full'
+    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
+    if: >-
+      ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
     with:
@@ -1015,7 +1034,12 @@ jobs:
     name: Build macos-x64
     needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
-    if: needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos'
+    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
+    if: >-
+      ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && (needs.static.outputs.mode == 'full'
+              || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml
     secrets: inherit
     with:
@@ -1082,28 +1106,74 @@ jobs:
       actions: read
     steps:
       # Inspect the entire current attempt, including jobs absent from needs.
-      # This guard also runs before the superseded-run shortcut below.
+      # Hard failures always fail even on a superseded run; cancelled jobs are
+      # treated as no-evidence when a newer run of this workflow exists on the
+      # same SHA (#3305), and reported as `uncovered` citing the attempt otherwise.
       - name: Reject failed jobs in this run attempt
         if: always()
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           retries: 3
           script: |
+            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
             const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
               ...context.repo,
               run_id: context.runId,
-              attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT),
+              attempt_number: attempt,
               per_page: 100,
             });
             if (jobs.length === 0) {
-              core.setFailed('No jobs returned for the current run attempt');
+              core.setFailed(`No jobs returned for run ${context.runId} attempt ${attempt}`);
             }
-            const rejected = new Set([
-              'failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required',
+            const hardFailures = new Set([
+              'failure', 'timed_out', 'startup_failure', 'action_required',
             ]);
+            const cancelledJobs = [];
             for (const job of jobs) {
-              if (rejected.has(job.conclusion)) {
-                core.setFailed(`${job.name}: ${job.conclusion} (${job.html_url})`);
+              if (hardFailures.has(job.conclusion)) {
+                core.setFailed(
+                  `${job.name}: ${job.conclusion} (run ${context.runId} attempt ${attempt}; ${job.html_url})`
+                );
+              } else if (job.conclusion === 'cancelled') {
+                cancelledJobs.push(job);
+              }
+            }
+            if (cancelledJobs.length > 0) {
+              let newerRuns = [];
+              const headSha = process.env.HEAD_SHA || '';
+              if (
+                headSha &&
+                github.rest.actions.getWorkflowRun &&
+                github.rest.actions.listWorkflowRuns
+              ) {
+                const {data: currentRun} = await github.rest.actions.getWorkflowRun({
+                  ...context.repo,
+                  run_id: context.runId,
+                });
+                const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                  ...context.repo,
+                  workflow_id: currentRun.workflow_id,
+                  head_sha: headSha,
+                  per_page: 100,
+                });
+                newerRuns = runs.filter(run => run.id > context.runId);
+              }
+              if (newerRuns.length > 0) {
+                const newerIds = newerRuns.map(run => run.id).join(', ');
+                for (const job of cancelledJobs) {
+                  core.notice(
+                    `${job.name}: cancelled in run ${context.runId} attempt ${attempt}, ` +
+                    `superseded by newer run(s) [${newerIds}] on ${headSha}`
+                  );
+                }
+              } else {
+                for (const job of cancelledJobs) {
+                  core.setFailed(
+                    `${job.name}: uncovered (cancelled in run ${context.runId} attempt ${attempt}; ${job.html_url})`
+                  );
+                }
               }
             }
       # cache-maint is NOT listed in this job's `needs:`. It is not a gate: it
@@ -1111,12 +1181,12 @@ jobs:
       # a lockfile changed. Listing it would put a `skipped` result into the
       # `RESULTS` blob the Check results step inspects, which is exactly the
       # malformed-condition class the explicit lists below exist to prevent.
-      # #2273: a run that concurrency cancelled because a newer run of this
-      # workflow started on the same head SHA is superseded; it skips the
-      # shared verifier, but cannot bypass the attempt-wide API guard above.
+      # #2273/#3305: a run cancelled while a newer run of this workflow exists on
+      # the same head SHA is superseded; it skips the shared verifier, while
+      # hard failures in the attempt guard above still fail.
       - name: Detect superseded run
         id: superseded
-        if: contains(toJSON(needs.*.result), 'cancelled')
+        if: always() && contains(toJSON(needs.*.result), 'cancelled')
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -1271,6 +1341,34 @@ jobs:
             gh label create "$label" --color B60205 --description "Nightly full CI on main failed" 2>/dev/null || true
             gh issue create --title "Nightly full CI failed on main" --label "$label" --body "$body"
           fi
+
+  # --------------------------------------------------- release-drift-alarm --
+  # forge-ci/ci.yml#632 (#3400): compare `[workspace.package].version` on main
+  # against the latest published non-prerelease GitHub Release and open/update
+  # one pinned `release-drift` issue when drift persists past the grace window.
+  # Never blocks PR merges on main.
+  release-drift-alarm:
+    name: Release drift alarm
+    if: >-
+      !cancelled() && !inputs.candidate_sha &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check Cargo.toml version against latest published stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m ci.release_drift
 
   # GEN-022 (forge-ci/ci.yml#405): every merge-queue run and main push ends
   # with the ci-lint cache janitor. It needs every other job and runs on

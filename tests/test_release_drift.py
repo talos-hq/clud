@@ -1,0 +1,151 @@
+"""Unit tests for the version-on-main release-drift alarm (#3400, forge-ci/ci.yml#632)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+
+import pytest
+import yaml
+
+from ci import release_drift
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = datetime(2026, 12, 23, 20, 0, 0, tzinfo=timezone.utc)
+
+
+def test_evaluate_drift_passes_on_matching_versions() -> None:
+    report = release_drift.evaluate_drift(
+        main_version="2.8.86",
+        latest_release_tag="v2.8.86",
+        bump_timestamp=NOW - timedelta(hours=12),
+        now=NOW,
+        grace_hours=4.0,
+    )
+    assert not report.drifted
+    assert not report.alarm_due
+    assert "2.8.86" in report.summary
+
+
+def test_evaluate_drift_reports_both_versions_on_mismatch() -> None:
+    report = release_drift.evaluate_drift(
+        main_version="2.8.86",
+        latest_release_tag="2.8.78",
+        bump_timestamp=NOW - timedelta(hours=48),
+        now=NOW,
+        grace_hours=4.0,
+    )
+    assert report.drifted
+    assert report.alarm_due
+    assert "2.8.86" in report.summary
+    assert "2.8.78" in report.summary
+    assert report.age_hours == pytest.approx(48.0)
+
+
+def test_evaluate_drift_respects_grace_window() -> None:
+    report = release_drift.evaluate_drift(
+        main_version="2.8.86",
+        latest_release_tag="v2.8.85",
+        bump_timestamp=NOW - timedelta(hours=1),
+        now=NOW,
+        grace_hours=4.0,
+    )
+    assert report.drifted
+    assert not report.alarm_due
+    assert "2.8.86" in report.summary
+    assert "2.8.85" in report.summary
+
+
+class FakeGitHub:
+    def __init__(self, *, latest_tag: str, open_issues: list[dict] | None = None) -> None:
+        self.latest_tag = latest_tag
+        self.open_issues = list(open_issues or [])
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    def __call__(self, path: str, *, method: str = "GET", body: dict | None = None):
+        self.calls.append((method, path, body))
+        if path == "releases/latest":
+            if not self.latest_tag:
+                raise HTTPError(path, 404, "Not Found", {}, None)
+            return {
+                "tag_name": self.latest_tag,
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-08T00:00:00Z",
+                "html_url": f"https://github.com/talos-hq/clud/releases/tag/{self.latest_tag}",
+            }
+        if path.startswith("issues?"):
+            return list(self.open_issues)
+        if method == "POST" and path == "labels":
+            return {"name": body["name"]}
+        if method == "POST" and path == "issues":
+            created = {"number": 9999, "title": body["title"], "body": body["body"]}
+            self.open_issues.append(created)
+            return created
+        if method == "POST" and path.endswith("/comments"):
+            return {"id": 1, "body": body["body"]}
+        if method == "PATCH" and path.startswith("issues/"):
+            self.open_issues.clear()
+            return {"state": body["state"]}
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+
+def test_reconcile_opens_updates_and_closes_single_pinned_issue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = FakeGitHub(latest_tag="2.8.78")
+    monkeypatch.setattr(release_drift, "api", gh)
+
+    # First drifted run past grace window opens one pinned issue mentioning both versions.
+    report = release_drift.reconcile(
+        main_version="2.8.86",
+        bump_timestamp=NOW - timedelta(hours=24),
+        now=NOW,
+        grace_hours=4.0,
+        repo="talos-hq/clud",
+        sha="a" * 40,
+    )
+    assert report.alarm_due
+    created = [c for c in gh.calls if c[0] == "POST" and c[1] == "issues"]
+    assert len(created) == 1
+    assert "2.8.86" in created[0][2]["body"]
+    assert "2.8.78" in created[0][2]["body"]
+
+    # Second drifted run comments on the existing issue instead of creating a duplicate.
+    release_drift.reconcile(
+        main_version="2.8.86",
+        bump_timestamp=NOW - timedelta(hours=36),
+        now=NOW,
+        grace_hours=4.0,
+        repo="talos-hq/clud",
+        sha="b" * 40,
+    )
+    assert len([c for c in gh.calls if c[0] == "POST" and c[1] == "issues"]) == 1
+    assert len([c for c in gh.calls if c[0] == "POST" and c[1] == "issues/9999/comments"]) == 1
+
+    # Once release catches up, the alarm closes the open issue cleanly.
+    gh.latest_tag = "2.8.86"
+    resolved = release_drift.reconcile(
+        main_version="2.8.86",
+        bump_timestamp=NOW - timedelta(hours=36),
+        now=NOW,
+        grace_hours=4.0,
+        repo="talos-hq/clud",
+        sha="c" * 40,
+    )
+    assert not resolved.drifted
+    assert any(
+        c[0] == "PATCH" and c[1] == "issues/9999" and c[2]["state"] == "closed" for c in gh.calls
+    )
+
+
+def test_ci_yml_wires_release_drift_alarm_without_blocking_prs() -> None:
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    alarm = ci["jobs"]["release-drift-alarm"]
+    assert "schedule" in alarm["if"]
+    assert "refs/heads/main" in alarm["if"]
+    assert "!inputs.candidate_sha" in alarm["if"]
+    assert alarm["permissions"] == {"contents": "read", "issues": "write"}
+    assert "release-drift-alarm" not in ci["jobs"]["ci-ok"]["needs"]
+    assert any("ci.release_drift" in step.get("run", "") for step in alarm["steps"])

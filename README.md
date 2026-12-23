@@ -6,7 +6,7 @@
 
 <a href="https://talosbot.ai"><img src="https://img.shields.io/badge/talosbot.ai-C89B63?style=for-the-badge&labelColor=0B0D10" alt="talosbot.ai"></a>
 [![CI](https://github.com/talos-hq/clud/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/talos-hq/clud/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
-[![Auto Release](https://github.com/talos-hq/clud/actions/workflows/auto-release.yml/badge.svg?event=push)](https://github.com/talos-hq/clud/actions/workflows/auto-release.yml?query=event%3Apush)
+[![Auto Release](https://github.com/talos-hq/clud/actions/workflows/auto-release.yml/badge.svg?branch=main&event=push)](https://github.com/talos-hq/clud/actions/workflows/auto-release.yml?query=branch%3Amain+event%3Apush)
 
 </div>
 
