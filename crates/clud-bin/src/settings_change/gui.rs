@@ -23,6 +23,7 @@ pub(super) fn approve(preview: &Preview) -> Result<(), Failure> {
         preview: preview.clone(),
         accepted: Arc::clone(&accepted),
         first_frame: true,
+        focus_approve: false,
     };
     gfx::run(options, app).map_err(|_| Failure::Unavailable)?;
     if accepted.load(Ordering::Acquire) {
@@ -36,6 +37,10 @@ struct ApprovalApp {
     preview: Preview,
     accepted: Arc<AtomicBool>,
     first_frame: bool,
+    /// Keyboard focus starts on Cancel so an accidental Enter never approves.
+    /// Tab toggles focus between Cancel and Approve; Enter activates the
+    /// focused action; Escape always cancels.
+    focus_approve: bool,
 }
 
 impl App for ApprovalApp {
@@ -48,19 +53,27 @@ impl App for ApprovalApp {
             frame.close();
             return;
         }
-        let escape = frame.events().iter().any(|event| {
-            matches!(
-                event,
-                Event::Key {
-                    key: Key::Escape,
-                    pressed: true,
-                    ..
+        for event in frame.events() {
+            if let Event::Key {
+                key, pressed: true, ..
+            } = event
+            {
+                match key {
+                    Key::Escape => {
+                        frame.close();
+                        return;
+                    }
+                    Key::Tab => {
+                        self.focus_approve = !self.focus_approve;
+                    }
+                    Key::Enter => {
+                        self.accepted.store(self.focus_approve, Ordering::Release);
+                        frame.close();
+                        return;
+                    }
+                    _ => {}
                 }
-            )
-        });
-        if escape {
-            frame.close();
-            return;
+            }
         }
         if let Some(decision) = draw(frame, &self.preview) {
             self.accepted.store(decision, Ordering::Release);
@@ -162,6 +175,7 @@ mod tests {
             preview,
             accepted: Arc::clone(&accepted),
             first_frame: true,
+            focus_approve: false,
         };
         let options = WindowOptions::new("clud settings approval").size(680.0, 520.0);
         let image = gfx::snapshot(&options, &mut app).expect("offscreen settings approval render");
