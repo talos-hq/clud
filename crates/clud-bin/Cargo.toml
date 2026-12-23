@@ -16,8 +16,6 @@ arboard = "3"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
-# #1708: masked native credential window; no persistence or browser surface.
-eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "clipboard", "wayland", "x11"] }
 # Issue #13: voice-mode stack. Linux capture shells out to `arecord` on
 # F3 press so libasound is loaded only by that on-demand helper process,
 # not by every `clud --help` / `clud --version` startup. Windows and macOS
@@ -65,6 +63,7 @@ kernal-api = { workspace = true, features = [
     "process-signal",
     "http-client-rustls",
     "http-server",
+    "gfx-egui",
 ] }
 # #3103: Link lokr directly as a Rust library dependency instead of bundling or
 # extracting an external executable. All sudo/secrets UI, catalog, MCP, and
@@ -213,7 +212,6 @@ cpal = "0.16"
 rodio = { version = "0.21", default-features = false, features = ["playback"] }
 
 [target.'cfg(unix)'.dependencies]
-eframe = { version = "=0.37.0", default-features = false, features = ["glow"] }
 libc = "0.2"
 socket2 = "0.6"
 # Ctrl-C / console events, SIGWINCH and the shim's forwarding use kernal-api
@@ -231,7 +229,6 @@ socket2 = "0.6"
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-eframe = { version = "=0.37.0", default-features = false, features = ["wgpu"] }
 # #933: materialize the standard machine + user login environment from the
 # registry rather than preserving the shell that happened to start the daemon.
 winreg = "0.10"
