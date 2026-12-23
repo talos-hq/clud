@@ -11,6 +11,8 @@ use super::paths::daemon_events_path;
 
 const MAX_EVENT_LOG_BYTES: u64 = 1024 * 1024;
 const EVENT_LOG_BACKUP_SUFFIX: &str = "1";
+/// File-write lock budget matching [`crate::toast::statusline::StatusStateWriter`].
+const WRITER_LOCK_BUDGET: Duration = Duration::from_secs(5);
 
 struct CachedWriter {
     path: PathBuf,
@@ -68,10 +70,7 @@ fn append_event_line(path: &Path, event: &Value) -> io::Result<()> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     buf.push(b'\n');
     let mut writer = WRITER
-        .lock_for(
-            Deadline::after(Duration::from_millis(100)),
-            Duration::from_secs(1),
-        )
+        .lock_for(Deadline::after(WRITER_LOCK_BUDGET), Duration::from_secs(1))
         .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     if writer.as_ref().is_some_and(|cached| cached.path != path) {
         *writer = None;
@@ -90,11 +89,11 @@ fn append_event_line(path: &Path, event: &Value) -> io::Result<()> {
         // its unlinked handle.
         *writer = None;
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing daemon event log parent"))?;
-    fs::create_dir_all(parent)?;
     if writer.is_none() {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing daemon event log parent"))?;
+        fs::create_dir_all(parent)?;
         *writer = Some(CachedWriter {
             path: path.to_path_buf(),
             file: OpenOptions::new().create(true).append(true).open(path)?,
@@ -278,5 +277,30 @@ mod tests {
             assert!(value["worker"].is_u64());
             assert!(value["seq"].is_u64());
         }
+    }
+
+    #[test]
+    fn log_event_waits_through_brief_writer_contention_without_dropping() {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = WRITER
+                .lock_for(
+                    Deadline::after(Duration::from_secs(5)),
+                    Duration::from_secs(1),
+                )
+                .expect("acquire WRITER for contention test");
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(180));
+        });
+        locked_rx.recv().unwrap();
+
+        log_event(tmp.path(), "contended", [("seq", json!(1))]);
+        holder.join().unwrap();
+
+        let lines = read_lines(&daemon_events_path(tmp.path()));
+        assert_eq!(lines.len(), 1, "contended log_event must not drop lines");
+        assert_eq!(lines[0]["op"], "contended");
+        assert_eq!(lines[0]["seq"], 1);
     }
 }
