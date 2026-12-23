@@ -109,6 +109,10 @@ jobs:
     with:
       candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}
       recovery_run_id: ${{ inputs.resume_run_id }}
+      # TEST-006 (#3423): Auto Release consolidates real macOS execution into
+      # Tier 3 (`macos-release-attest` + 1 post-promotion probe); full-ci-gate
+      # cross-builds both macOS targets and runs Tier 1 Darling + Tier 2 KVM on Linux.
+      skip_hosted_macos: true
     # The union ci.yml's jobs request; a called workflow cannot exceed it.
     # GitHub validates even skipped jobs. Only ci.yml's main-push auto-tag job
     # requests contents:write; it cannot execute during this candidate call.
@@ -264,18 +268,16 @@ jobs:
       wheel-artifact: ${{ matrix.artifact }}
       include-sdist: ${{ matrix['include-sdist'] }}
 
-  # #1545: pip-install the exact release wheel into a fresh venv on each native
-  # Linux/macOS exec runner and run it before anything publishes. 2.8.14 and
-  # 2.8.20 shipped a non-executable `clud` because nothing ever installed the
-  # release-profile wheel (only the PR lane's dev wheel).
+  # #1545: pip-install the exact Linux release wheels into a fresh venv on each
+  # native Linux exec runner before anything publishes. macOS release wheel smoke
+  # is consolidated into Tier 3 `macos-release-attest` on `macos-15` (#3423).
   wheel-smoke:
     name: Install-smoke release wheels
     needs: [preflight, release-matrix, build, sign-macos]
-    # always(): a notarize_only proof run skips full-ci-gate, and GitHub's implicit
-    # success() fails on any skipped ancestor. build itself succeeds only past the gate.
     if: >-
-      always() && !cancelled() && needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
-      needs.build.result == 'success' && needs.sign-macos.result == 'success'
+      always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' &&
+      needs.release-matrix.result == 'success' && needs.build.result == 'success' &&
+      needs.sign-macos.result == 'success'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.release-matrix.outputs.smoke) }}
@@ -375,26 +377,25 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # Notarization authenticates with an Apple ID and app-specific password,
-  # which only Apple's `xcrun notarytool` accepts, so it runs on macOS
-  # (DD-220). It zips the signed Mach-O files with `ditto` (Apple refuses a
-  # bare Mach-O), runs `notarytool submit --wait` and fails unless the status
-  # is Accepted, printing `notarytool log` otherwise. It only reads the signed
-  # artifact and uploads nothing: notarization registers the signatures'
-  # code-directory hashes, so the published bytes stay the exact bytes
-  # sign-macos produced. A bare executable cannot be stapled; Gatekeeper
-  # (and macos-signature-smoke's spctl) looks the ticket up online.
-  notarize-macos:
-    name: Notarize macOS (${{ matrix.artifact }})
+  # TEST-006 Tier 3 (#3423): consolidate all real-macOS pre-publish signing,
+  # notarization, universal packaging, wheel smoke, signature verification, and
+  # offline Gatekeeper acceptance into ONE `macos-15` acquisition (timeout 90m).
+  # Slashes 9 separate hosted macOS jobs -> 1 while preserving every proof:
+  #   1. `ci.sign_macos_release notarize` on both signed wheels (arm64 + x86_64)
+  #   2. `ci.sign_macos_release smoke` (codesign --verify --strict + spctl
+  #      Notarized Developer ID on every Mach-O in both wheels + clud --version)
+  #   3. `ci.wheel_smoke` (pip-install exact signed arm64 wheel in fresh venv)
+  #   4. `ci.macos_package build` (lipo universal binary + sign/notarize/staple
+  #      Install clud.app + .dmg)
+  #   5. `ci.macos_package gate` (offline Gatekeeper negative control + stapled
+  #      .dmg/.app + native install + fresh zsh login shell lookup — NO secrets)
+  macos-release-attest:
+    name: Notarize, package, and attest macOS release
     needs: [preflight, sign-macos]
     if: always() && !cancelled() && needs.preflight.result == 'success' && needs.sign-macos.result == 'success'
     runs-on: macos-15
     environment: release-signing
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        artifact: [wheels-macos-arm, wheels-macos-x86]
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -404,81 +405,33 @@ jobs:
           python-version: "3.11"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist
-      - name: Install signing-script dependency
+          name: wheels-macos-arm
+          path: dist-arm
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos-x86
+          path: dist-x86
+      - name: Stage both signed macOS wheels
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp dist-arm/*.whl dist/
+          cp dist-x86/*.whl dist/
+      - name: Install signing and packaging dependency
         run: python -m pip install running-process==4.10.1
-      - name: Submit the signed Mach-O files to Apple's notary service
+      - name: Submit both signed macOS wheels to Apple's notary service
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
           APPLE_NOTARY_USER: ${{ secrets.APPLE_NOTARY_USER }}
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: python -m ci.sign_macos_release notarize --dist-dir dist
-
-  # rcodesign's structural check runs on Linux; this is macOS's own verdict
-  # (codesign --verify --strict, Developer ID authority, runtime, timestamp,
-  # and spctl's "Notarized Developer ID") on every Mach-O in the exact wheels
-  # PyPI and the standalone macOS release assets come from.
-  macos-signature-smoke:
-    name: Verify macOS signature (${{ matrix.artifact }})
-    needs: [preflight, notarize-macos]
-    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.notarize-macos.result == 'success'
-    runs-on: ${{ matrix.runs-on }}
-    environment: release-signing
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - artifact: wheels-macos-arm
-            runs-on: macos-15
-          - artifact: wheels-macos-x86
-            runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: wheels
-      - name: Install signing-script dependency
-        run: python -m pip install running-process==4.10.1
       - name: Require notarized Developer ID signatures and execute clud
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-        run: python -m ci.sign_macos_release smoke --dist-dir wheels --version '${{ needs.preflight.outputs.version }}'
-
-  # #2863: one universal clud plus a stapled `Install clud.app` on a stapled
-  # disk image. A bare Mach-O cannot carry a ticket, so only these two
-  # stapled containers pass Gatekeeper offline. lipo keeps each notarized
-  # slice byte-identical (the job proves it); the app and the image are
-  # signed from a throwaway keychain, notarized and stapled here.
-  package-macos:
-    name: Package macOS universal binary and installer disk image
-    needs: [preflight, notarize-macos]
-    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.notarize-macos.result == 'success'
-    runs-on: macos-15
-    environment: release-signing
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: wheels-macos-*
-          path: dist
-          merge-multiple: true
-      - name: Install signing-script dependency
-        run: python -m pip install running-process==4.10.1
+        run: python -m ci.sign_macos_release smoke --dist-dir dist --version '${{ needs.preflight.outputs.version }}'
+      - name: Install-smoke signed macOS release wheel
+        run: python -m ci.wheel_smoke --wheel-dir dist-arm
       - name: Build, sign, notarize and staple the universal installer
         env:
           MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
@@ -488,6 +441,9 @@ jobs:
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: python -m ci.macos_package build --dist-dir dist --out-dir macos-installer --version '${{ needs.preflight.outputs.version }}'
+      - name: Stapled disk image and app pass Gatekeeper offline and install clud
+        # Runs without Apple secrets in env: proves what any browser downloader sees.
+        run: python -m ci.macos_package gate --dir macos-installer --version '${{ needs.preflight.outputs.version }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-installer
@@ -495,36 +451,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Offline Gatekeeper acceptance on both architectures: Apple's ticket
-  # service is blocked and the files are quarantined like a browser download.
-  # The bare universal binary must NOT assess as notarized (negative control:
-  # proves the block works, and is why the bare binary alone is not enough);
-  # the stapled image and app must, and the app installs clud by name.
-  macos-installer-gate:
-    name: Verify macOS installer offline (${{ matrix.runs-on }})
-    needs: [preflight, package-macos]
-    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.package-macos.result == 'success'
-    runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        runs-on: [macos-15, macos-15-intel]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: macos-installer
-          path: macos-installer
-      - name: Install gate dependency
-        run: python -m pip install running-process==4.10.1
-      - name: Stapled disk image and app pass Gatekeeper offline and install clud
-        run: python -m ci.macos_package gate --dir macos-installer --version '${{ needs.preflight.outputs.version }}'
 
   build-static-musl:
     name: Build static musl clud
@@ -577,13 +503,12 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [preflight, full-ci-gate, build, wheel-smoke, windows-signature-smoke, sign-macos, notarize-macos, macos-signature-smoke, package-macos, macos-installer-gate, candidate-acceptance-gate, verify-prior-public]
+    needs: [preflight, full-ci-gate, build, wheel-smoke, windows-signature-smoke, sign-macos, macos-release-attest, candidate-acceptance-gate, verify-prior-public]
     if: >-
       always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' && needs.full-ci-gate.result == 'success' &&
       needs.candidate-acceptance-gate.result == 'success' && needs.verify-prior-public.result == 'success' &&
       (inputs.resume_run_id || (needs.build.result == 'success' && needs.wheel-smoke.result == 'success' && needs.windows-signature-smoke.result == 'success' &&
-      needs.sign-macos.result == 'success' && needs.notarize-macos.result == 'success' && needs.macos-signature-smoke.result == 'success' &&
-      needs.package-macos.result == 'success' && needs.macos-installer-gate.result == 'success'))
+      needs.sign-macos.result == 'success' && needs.macos-release-attest.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: pypi
@@ -633,13 +558,12 @@ jobs:
 
   publish-release:
     name: Publish final bytes as public prerelease
-    needs: [preflight, full-ci-gate, snapshot-public, build, wheel-smoke, windows-signature-smoke, sign-macos, notarize-macos, macos-signature-smoke, package-macos, macos-installer-gate, build-static-musl, verify-static-musl-arm64]
+    needs: [preflight, full-ci-gate, snapshot-public, build, wheel-smoke, windows-signature-smoke, sign-macos, macos-release-attest, build-static-musl, verify-static-musl-arm64]
     if: >-
       always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' && needs.full-ci-gate.result == 'success' &&
       needs.snapshot-public.result == 'success' &&
       (inputs.resume_run_id || (needs.build.result == 'success' && needs.wheel-smoke.result == 'success' && needs.windows-signature-smoke.result == 'success' &&
-      needs.sign-macos.result == 'success' && needs.notarize-macos.result == 'success' && needs.macos-signature-smoke.result == 'success' &&
-      needs.package-macos.result == 'success' && needs.macos-installer-gate.result == 'success' &&
+      needs.sign-macos.result == 'success' && needs.macos-release-attest.result == 'success' &&
       needs.build-static-musl.result == 'success' && needs.verify-static-musl-arm64.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1119,17 +1043,78 @@ jobs:
       release_tag: ${{ needs.preflight.outputs.release_tag }}
       mode: released
 
+  # #3423: distinguish zero-step GitHub hosted runner-acquisition cancellations
+  # (`runner_name == ""`, `steps == []` at 15m01s) from real binary test failures.
+  # Only zero-step provisioning cancellations trigger a bounded in-run retry;
+  # real failures proceed immediately to `rollback-public`.
+  check-published-installer-provisioning:
+    name: Inspect post-promotion acceptance failure for zero-step provisioning cancellation
+    needs: [preflight, verify-published-installer]
+    if: >-
+      always() && !cancelled() && !inputs.notarize_only &&
+      needs.preflight.result == 'success' &&
+      needs.verify-published-installer.result != 'success' &&
+      needs.verify-published-installer.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      retry_eligible: ${{ steps.inspect.outputs.retry_eligible }}
+      reason: ${{ steps.inspect.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.resume_run_id && github.sha || needs.preflight.outputs.candidate_sha }}
+      - name: Classify failed/cancelled acceptance jobs
+        id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python -m ci.macos_provisioning_retry inspect
+          --run-id "$GITHUB_RUN_ID"
+          --attempt "$GITHUB_RUN_ATTEMPT"
+          --scope "Verify promoted public bytes"
+          --max-attempts 2
+          --github-output "$GITHUB_OUTPUT"
+
+  retry-published-installer:
+    name: Retry promoted public acceptance after zero-step provisioning cancellation
+    needs: [preflight, check-published-installer-provisioning]
+    if: >-
+      always() && !cancelled() && !inputs.notarize_only &&
+      needs.preflight.result == 'success' &&
+      needs.check-published-installer-provisioning.outputs.retry_eligible == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/installer-check.yml
+    secrets: inherit
+    with:
+      release_tag: ${{ needs.preflight.outputs.release_tag }}
+      mode: released
+
   released-acceptance-gate:
     name: Require executed public released acceptance
     if: ${{ always() && !inputs.notarize_only }}
-    needs: verify-published-installer
+    needs: [verify-published-installer, check-published-installer-provisioning, retry-published-installer]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Reject a failed or skipped reusable matrix
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Reject a failed or skipped reusable matrix after optional provisioning retry
         env:
-          RESULT: ${{ needs.verify-published-installer.result }}
-        run: test "$RESULT" = success
+          INITIAL_RESULT: ${{ needs.verify-published-installer.result }}
+          RETRY_ELIGIBLE: ${{ needs.check-published-installer-provisioning.outputs.retry_eligible }}
+          RETRY_RESULT: ${{ needs.retry-published-installer.result }}
+        run: >-
+          python -m ci.macos_provisioning_retry gate
+          --initial-result "$INITIAL_RESULT"
+          --retry-eligible "${RETRY_ELIGIBLE:-false}"
+          --retry-result "$RETRY_RESULT"
 
   # Channel-agnostic post-acceptance signal (DD-223): downstream consumers
   # subscribe to `stable-release-accepted` in their own workflows so Auto

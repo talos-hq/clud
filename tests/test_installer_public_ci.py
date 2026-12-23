@@ -403,14 +403,16 @@ def assert_older_installer_discovery(
 
 
 def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
+    from ci.installer_public_evidence import REQUIRED_PUBLIC_HOST_TARGETS
+
     tag = "2.10.0"
     expected = {}
-    rows = []
+    all_rows = {}
     for target, (os_name, arch, _kind, _suffix) in TARGETS.items():
         url = f"https://github.com/talos-hq/clud/releases/download/{tag}/clud-{tag}-{target}"
         digest = "c" * 64 if target == "aarch64-unknown-linux-musl" else "a" * 64
         expected[target] = {"version": tag, "sha256": digest, "size_bytes": 100, "url": url}
-        rows.append({
+        all_rows[target] = {
             "mode": "candidate",
             "tag": tag,
             "version": tag,
@@ -420,12 +422,17 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
             "size_bytes": 100,
             "asset_url": url,
             "resolved_path": "/user/bin/clud",
-        })
-    require_evidence(rows, expected, "candidate", tag)
-    with pytest.raises(ValueError, match="missing"):
-        require_evidence(rows[:-1], expected, "candidate", tag)
-    with pytest.raises(ValueError, match="differs"):
-        require_evidence([*rows[:-1], {**rows[-1], "sha256": "b" * 64}], expected, "candidate", tag)
+        }
+
+    for mode in ("candidate", "released"):
+        rows = [{**all_rows[t], "mode": mode} for t in REQUIRED_PUBLIC_HOST_TARGETS[mode]]
+        require_evidence(rows, expected, mode, tag)
+        with pytest.raises(ValueError, match="missing"):
+            require_evidence(rows[:-1], expected, mode, tag)
+        with pytest.raises(ValueError, match="differs"):
+            require_evidence(
+                [*rows[:-1], {**rows[-1], "sha256": "b" * 64}], expected, mode, tag
+            )
 
     nixos = [
         {

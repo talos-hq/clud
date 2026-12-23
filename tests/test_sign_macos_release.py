@@ -318,39 +318,27 @@ def test_release_workflow_signs_and_notarizes_macos_wheels_before_publish() -> N
     assert "overwrite: true" in signer
     for name in sign.CERT_SECRETS:
         assert f"{name}: ${{{{ secrets.{name} }}}}" in signer
-    notary = _job(release, "notarize-macos")
-    assert "environment: release-signing" in notary
-    assert "runs-on: macos-15" in notary
-    assert "needs: [preflight, sign-macos]" in notary
-    assert f"artifact: [{', '.join(darwin)}]" in notary
-    assert "python -m ci.sign_macos_release notarize --dist-dir dist" in notary
-    # It reads the signed artifact and never replaces it: published bytes are
-    # exactly what sign-macos produced.
-    assert "upload-artifact" not in notary
-    for name in ("MACOS_SIGNING_IDENTITY", *sign.NOTARY_SECRETS):
-        assert f"{name}: ${{{{ secrets.{name} }}}}" in notary
-    assert "MACOS_SIGNING_CERT" not in notary
     for name in sign.NOTARY_SECRETS:
         assert name not in signer
-    smoke = _job(release, "macos-signature-smoke")
-    assert "needs: [preflight, notarize-macos]" in smoke
-    assert sorted(re.findall(r"- artifact: (\S+)", smoke)) == darwin
-    assert "python -m ci.sign_macos_release smoke" in smoke
-    for name in (*sign.NOTARY_SECRETS, "MACOS_SIGNING_CERT"):
-        assert name not in smoke
+    attest = _job(release, "macos-release-attest")
+    assert "environment: release-signing" in attest
+    assert "runs-on: macos-15" in attest
+    assert "timeout-minutes: 90" in attest
+    assert "needs: [preflight, sign-macos]" in attest
+    for artifact in darwin:
+        assert f"name: {artifact}" in attest
+    assert "python -m ci.sign_macos_release notarize --dist-dir dist" in attest
+    assert "python -m ci.sign_macos_release smoke --dist-dir dist" in attest
+    assert "python -m ci.wheel_smoke --wheel-dir dist-arm" in attest
+    for name in (*sign.CERT_SECRETS, *sign.NOTARY_SECRETS):
+        assert f"{name}: ${{{{ secrets.{name} }}}}" in attest
     assert "APPLE_API" not in release
     assert "needs: [preflight, release-matrix, build, sign-macos]" in release
     for job in ("publish-pypi", "publish-release"):
         body = release[release.index(f"  {job}:") :]
         needs = body.split("needs:", 1)[1].split("\n", 1)[0]
         condition = body.split("    if: >-", 1)[1].split("    runs-on:", 1)[0]
-        for proof in (
-            "sign-macos",
-            "notarize-macos",
-            "macos-signature-smoke",
-            "package-macos",
-            "macos-installer-gate",
-        ):
+        for proof in ("sign-macos", "macos-release-attest"):
             assert proof in needs, job
             assert f"needs.{proof}.result == 'success'" in condition, job
     # Only the signing chain declares the secrets environment.
@@ -359,7 +347,7 @@ def test_release_workflow_signs_and_notarizes_macos_wheels_before_publish() -> N
         for name in re.findall(r"^  ([a-z0-9-]+):$", release.split("\njobs:\n", 1)[1], re.MULTILINE)
         if "environment: release-signing" in _job(release, name)
     ]
-    assert holders == ["sign-macos", "notarize-macos", "macos-signature-smoke", "package-macos"]
+    assert holders == ["sign-macos", "macos-release-attest"]
     # The Rust build job runs third-party build scripts; it never sees Apple secrets.
     build = (WORKFLOWS / "_build-target.yml").read_text(encoding="utf-8")
     for name in (*sign.CERT_SECRETS, *sign.NOTARY_SECRETS):
@@ -372,11 +360,7 @@ PROOF_JOBS = {
     "release-matrix",
     "build",
     "sign-macos",
-    "notarize-macos",
-    "macos-signature-smoke",
-    "package-macos",
-    "macos-installer-gate",
-    "wheel-smoke",
+    "macos-release-attest",
 }
 
 
@@ -413,30 +397,25 @@ def test_notarize_only_proof_run_publishes_nothing() -> None:
 
 def test_resume_requires_the_original_macos_signing_proof() -> None:
     assert release_resume.REQUIRED["Sign macOS ("] == 2
-    assert release_resume.REQUIRED["Notarize macOS ("] == 2
-    assert release_resume.REQUIRED["Verify macOS signature ("] == 2
-    assert release_resume.REQUIRED["Package macOS universal binary and installer disk image"] == 1
-    assert release_resume.REQUIRED["Verify macOS installer offline ("] == 2
+    assert release_resume.REQUIRED["Notarize, package, and attest macOS release"] == 1
 
 
 def test_release_packages_and_gates_the_stapled_macos_installer() -> None:
-    """#2863: universal binary + stapled disk image, gated offline on both CPUs."""
+    """#2863 + #3423: universal binary + stapled dmg gated offline in consolidated macos-15 job."""
     release = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
-    package = _job(release, "package-macos")
-    assert "needs: [preflight, notarize-macos]" in package
-    assert "runs-on: macos-15" in package
-    assert "environment: release-signing" in package
-    assert "pattern: wheels-macos-*" in package
-    assert "python -m ci.macos_package build --dist-dir dist --out-dir macos-installer" in package
+    attest = _job(release, "macos-release-attest")
+    assert "needs: [preflight, sign-macos]" in attest
+    assert "runs-on: macos-15" in attest
+    assert "environment: release-signing" in attest
+    assert "python -m ci.macos_package build --dist-dir dist --out-dir macos-installer" in attest
+    assert "python -m ci.macos_package gate --dir macos-installer" in attest
+    # The offline gate step itself receives no Apple secrets in env.
+    gate_step = attest.split(
+        "- name: Stapled disk image and app pass Gatekeeper offline and install clud\n", 1
+    )[1].split("\n      - uses:", 1)[0]
+    assert "secrets." not in gate_step
     for name in (*sign.CERT_SECRETS, *sign.NOTARY_SECRETS):
-        assert f"{name}: ${{{{ secrets.{name} }}}}" in package
-    gate = _job(release, "macos-installer-gate")
-    assert "needs: [preflight, package-macos]" in gate
-    assert "runs-on: [macos-15, macos-15-intel]" in gate
-    assert "python -m ci.macos_package gate --dir macos-installer" in gate
-    # The gate holds no secrets: it proves what any downloader sees.
-    assert "environment:" not in gate
-    assert "secrets." not in gate
+        assert f"{name}: ${{{{ secrets.{name} }}}}" in attest
     # Every job that publishes or re-verifies native files reads the image.
     for job in ("publish-release", "verify-candidate-public"):
         assert "name: macos-installer" in _job(release, job), job

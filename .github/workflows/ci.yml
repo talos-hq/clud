@@ -55,6 +55,14 @@ on:
         description: Original immutable release run (Auto Release recovery on main only)
         required: false
         type: string
+      skip_hosted_macos:
+        description: >-
+          TEST-006 (#3423): Auto Release passes true so full-ci-gate acquires
+          zero hosted macOS VMs; macOS x64 runs Tier 1 Darling + Tier 2 KVM on
+          Linux, and Auto Release owns the consolidated Tier 3 macos-15 job.
+        required: false
+        type: boolean
+        default: false
     secrets:
       SOLDR_S3_CACHE_ACCESS_KEY:
         required: false
@@ -152,6 +160,9 @@ jobs:
       # merge groups only run dylint crate tests when `dylints/**` changed;
       # pushes, nightlies, and releases always run them.
       dylints_changed: ${{ steps.dylints_filter.outputs.changed }}
+      # TEST-006 (#3423): Auto Release handles real macos-15 verification in its
+      # consolidated Tier 3 job; ci-macos PRs and nightlies keep test-macos-arm.
+      run_hosted_macos_arm: ${{ inputs.skip_hosted_macos && 'false' || 'true' }}
     steps:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1079,6 +1090,7 @@ jobs:
   test-macos-arm:
     name: Test macos-arm
     needs: [static, build-macos-arm]
+    if: (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') && needs.static.outputs.run_hosted_macos_arm == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1210,17 +1222,20 @@ jobs:
       strategy: soldr
       clippy: false
 
+  # TEST-006 (#3423): 2-tier Linux execution for x86_64-apple-darwin (zero hosted
+  # macos-15-intel VMs):
+  #   - Tier 1 (`darling-unit`): pure Rust unit tests under Darling on Linux (NO Docker/VM)
+  #   - Tier 2 (`kvm-kernel`): strictly partitioned Darwin kernel-surface tests & binary smoke in KVM
   test-macos-x64:
     name: Test macos-x64
     needs: [static, pool-builds, build-macos-x64]
     strategy:
       fail-fast: false
       matrix:
-        # MACOS_X64_INTEGRATION_SHARDS in ci/ci_matrix.py owns the shard names.
+        # MACOS_X64_TIERS in ci/ci_matrix.py owns the tier suite names.
         include:
-          - { suite: unit, shard: all }
-          - { suite: integration, shard: py1of2 }
-          - { suite: integration, shard: py2of2 }
+          - { suite: darling-unit, shard: rust }
+          - { suite: kvm-kernel, shard: rust }
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
@@ -1228,7 +1243,8 @@ jobs:
     with:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-apple-darwin
-      runs-on: macos-15-intel
+      runs-on: ubuntu-24.04
+      runner-labels: ${{ matrix.suite == 'darling-unit' && needs.pool-builds.outputs.macos_darling || needs.pool-builds.outputs.macos_kvm }}
       suite: ${{ matrix.suite }}
       shard: ${{ matrix.shard }}
 

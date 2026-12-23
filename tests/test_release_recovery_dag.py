@@ -68,6 +68,11 @@ def holds(
     if not re.search(r"\b(?:always|success|failure|cancelled)\s*\(", condition):
         condition = "success() && (" + condition + ")"
     condition = re.sub(r"needs\.([a-z][a-z0-9-]*)\.result", lambda m: repr(states[m[1]]), condition)
+    condition = re.sub(
+        r"needs\.([a-z][a-z0-9-]*)\.outputs\.([a-z0-9_-]+)",
+        lambda _m: repr("true"),
+        condition,
+    )
     condition = condition.replace("inputs.release_tag", repr(tag)).replace(
         "inputs.resume_run_id", repr(resume)
     )
@@ -151,10 +156,13 @@ def test_publishers_honor_cancellation_even_when_all_proofs_pass(name):
 # Auto Release's notarize_only proof run: every job that writes public state.
 PUBLISHERS = (
     "snapshot-public",
+    "wheel-smoke",
     "publish-pypi",
     "publish-release",
     *PUBLICATION,
     "candidate-acceptance-gate",
+    "check-published-installer-provisioning",
+    "retry-published-installer",
     "released-acceptance-gate",
     "rollback-public",
 )
@@ -189,7 +197,7 @@ def test_only_a_proof_run_builds_after_a_skipped_ci_gate(name):
 
 # The proof run's chain must survive the skipped full-ci-gate ancestor, yet
 # still require every direct predecessor to have succeeded.
-PROOF_CHAIN = ("wheel-smoke", "sign-macos", "notarize-macos", "macos-signature-smoke")
+PROOF_CHAIN = ("sign-macos", "macos-release-attest")
 
 
 @pytest.mark.parametrize("name", PROOF_CHAIN)
@@ -224,3 +232,41 @@ def test_ci_cross_builds_survive_skipped_pool_builds(name):
     assert dependencies == ["static", "pool-builds"]
     assert "!cancelled()" in condition, (name, condition)
     assert "needs.static.result == 'success'" in condition, (name, condition)
+
+
+def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollback():
+    """#3423 / TEST-006: <= 2 hosted macOS jobs, >= 45m timeouts, retry before rollback."""
+    release = (ROOT / ".github/workflows/auto-release.yml").read_text(encoding="utf-8")
+    installer = (ROOT / ".github/workflows/installer-check.yml").read_text(encoding="utf-8")
+    # Single consolidated Tier 3 job replaces the 7 split pre-publish macOS jobs.
+    assert "\n  macos-release-attest:\n" in release
+    for retired in (
+        "notarize-macos",
+        "macos-signature-smoke",
+        "package-macos",
+        "macos-installer-gate",
+    ):
+        assert f"\n  {retired}:\n" not in release
+    assert "skip_hosted_macos: true" in release
+    assert "macos-15-intel" not in release
+    # Consolidated job timeout is 90m; post-promotion macOS probe is 45m and released-only.
+    attest = release.split("\n  macos-release-attest:\n", 1)[1].split(
+        "\n  build-static-musl:\n", 1
+    )[0]
+    assert "runs-on: macos-15" in attest
+    assert "timeout-minutes: 90" in attest
+    macos_probe = installer.split("\n  public-host-macos:\n", 1)[1].split(
+        "\n  public-nixos:\n", 1
+    )[0]
+    assert "runs-on: macos-15" in macos_probe
+    assert "timeout-minutes: 45" in macos_probe
+    assert "inputs.mode == 'released'" in macos_probe
+    # Zero-step provisioning cancellation triggers in-run retry before rollback-public.
+    assert "check-published-installer-provisioning" in release
+    assert "retry-published-installer" in release
+    deps, _cond = job("auto-release.yml", "released-acceptance-gate")
+    assert deps == [
+        "verify-published-installer",
+        "check-published-installer-provisioning",
+        "retry-published-installer",
+    ]

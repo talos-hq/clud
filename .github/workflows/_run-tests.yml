@@ -25,7 +25,7 @@ on:
         type: string
         required: false
       suite:
-        description: 'unit | integration | harness | wheel-smoke'
+        description: 'unit | integration | harness | wheel-smoke | darling-unit | kvm-kernel'
         required: true
         type: string
       shard:
@@ -82,7 +82,10 @@ jobs:
     # 50066720359 (16:26). Two green attempts of run 50236175877 were
     # cancelled at the 20-minute ceiling, at 100% and 97% (#3319), so
     # it joins the 35-minute tier.
-    timeout-minutes: ${{ (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || (((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'x86_64-apple-darwin') && (inputs.suite == 'unit' || inputs.suite == 'integration')) || (inputs.target == 'aarch64-unknown-linux-gnu' && inputs.suite == 'integration')) && 35 || 20 }}
+    # TEST-006 (#3423): every remaining macOS / Darwin job gets generous
+    # execution headroom (45-60m: Tier 1 Darling = 45m, Tier 2 KVM = 60m,
+    # native macOS = 60m), replacing the old 20/35m ceilings.
+    timeout-minutes: ${{ inputs.suite == 'kvm-kernel' && 60 || inputs.suite == 'darling-unit' && 45 || contains(inputs.target, 'apple-darwin') && 60 || (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || (((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc') && (inputs.suite == 'unit' || inputs.suite == 'integration')) || (inputs.target == 'aarch64-unknown-linux-gnu' && inputs.suite == 'integration')) && 35 || 20 }}
     env:
       RUST_BACKTRACE: "1"
       PYTHONUTF8: "1"
@@ -195,7 +198,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Kitty GUI smoke failed with exit $LASTEXITCODE" }
 
       - name: Run ${{ inputs.suite }} suite
-        if: inputs.suite != 'wheel-smoke'
+        if: inputs.suite != 'wheel-smoke' && inputs.suite != 'darling-unit' && inputs.suite != 'kvm-kernel'
         shell: bash
         env:
           SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
@@ -212,12 +215,77 @@ jobs:
           "$VENV_PY" -m ci.run_bundle --bundle bundle --suite "$SUITE" --shard "$SHARD"
 
       - name: Verify suite executed tests (TEST-001 / TEST-002)
-        if: inputs.suite != 'wheel-smoke'
+        if: inputs.suite != 'wheel-smoke' && inputs.suite != 'darling-unit' && inputs.suite != 'kvm-kernel'
         shell: bash
         env:
           SUITE: ${{ inputs.suite }}
           SHARD: ${{ inputs.shard }}
         run: '"$VENV_PY" -m ci.suite_check --suite "$SUITE" --shard "$SHARD" --logs-dir logs'
+
+      # TEST-006 Tier 1 (#3423): pure x86_64-apple-darwin Rust unit tests under
+      # Darling on Linux — NO Docker/VM boot. Preinstalled on forge-darling Dell
+      # runners (#3424); falls back to pinned Darling v0.1.20260608 .deb install
+      # on ubuntu-24.04. Runs single-threaded (--test-threads=1) with HOME on tmpfs.
+      - name: Ensure pinned Darling runtime (Tier 1 macOS unit lane)
+        if: inputs.suite == 'darling-unit'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v darling >/dev/null 2>&1; then
+            echo "Using preinstalled Darling: $(command -v darling)"
+            exit 0
+          fi
+          darling_tag="v0.1.20260608"
+          deb_dir="$RUNNER_TEMP/darling-debs"
+          mkdir -p "$deb_dir"
+          url="https://github.com/darlinghq/darling/releases/download/${darling_tag}/darling_0.1.20260608.noble_amd64.deb"
+          echo "Installing pinned Darling ${darling_tag} from ${url}"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$deb_dir/darling.deb" "$url"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends "$deb_dir/darling.deb"
+          command -v darling
+
+      - name: Run Tier 1 macOS unit tests under Darling
+        if: inputs.suite == 'darling-unit'
+        shell: bash
+        run: '"$VENV_PY" -m ci.macos_test_tiers run-darling --bundle bundle'
+
+      # TEST-006 Tier 2 (#3423): KVM zackees/docker-mac-x64 reserved strictly for
+      # partitioned Darwin kernel-surface tests (PTY/daemon/fork/signals) and
+      # x86_64-apple-darwin binary smoke that Darling cannot emulate.
+      - name: Prepare Tier 2 KVM macOS guest share and script
+        id: kvm_prep
+        if: inputs.suite == 'kvm-kernel'
+        shell: bash
+        run: >-
+          "$VENV_PY" -m ci.macos_test_tiers prepare-kvm
+          --bundle bundle
+          --share-dir "$RUNNER_TEMP/macos-kvm-share"
+          --script-out "$RUNNER_TEMP/macos-kvm-guest.sh"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Run Tier 2 Darwin kernel-surface tests in KVM macOS guest
+        id: macos_kvm
+        if: inputs.suite == 'kvm-kernel'
+        uses: zackees/docker-mac-x64@0769c0bcc9367c6516da39c0a3aa4cb55988ec79 # main
+        with:
+          share-dir: ${{ runner.temp }}/macos-kvm-share
+          collect: /tmp/results
+          ram: "8"
+          cores: "2"
+          threads: "4"
+          boot-timeout: "1200"
+          run-timeout: "2700"
+          no-progress-timeout: "900"
+          run: ${{ steps.kvm_prep.outputs.script }}
+
+      - name: Verify Tier 2 KVM macOS results
+        if: inputs.suite == 'kvm-kernel'
+        shell: bash
+        run: >-
+          "$VENV_PY" -m ci.macos_test_tiers verify-kvm
+          --collected '${{ steps.macos_kvm.outputs.workdir }}/collected'
+          --guest-exit-code '${{ steps.macos_kvm.outputs.exit-code }}'
 
       - name: Diagnose Linux failure
         if: ${{ failure() && runner.os == 'Linux' }}

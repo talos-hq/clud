@@ -70,7 +70,10 @@ TARGETS: tuple[Target, ...] = (
     # whisper-rs is cfg-excluded on this triple (crates/clud-bin/Cargo.toml:149),
     # so there is no C++/CMake to cross at all -- the cheapest cross in the set.
     Target("aarch64-pc-windows-msvc", "windows-11-arm", "soldr", "full", "wheels-windows-arm"),
-    Target("x86_64-apple-darwin", "macos-15-intel", "soldr", "full", "wheels-macos-x86"),
+    # TEST-006 (#3423): x86_64-apple-darwin executes on Linux via Tier 1 Darling
+    # (pure Rust unit tests, no Docker/VM) and Tier 2 KVM (docker-mac-x64 strictly
+    # for Darwin kernel-surface tests / binary smoke), never on hosted macos-15-intel.
+    Target("x86_64-apple-darwin", "ubuntu-24.04", "soldr", "full", "wheels-macos-x86"),
 )
 
 #: The sdist is source-only, so exactly one target must produce it.
@@ -85,11 +88,12 @@ SUITES: tuple[str, ...] = ("unit", "integration")
 #: matrix values in `ci.yml`.
 LINUX_X64_UNIT_SHARDS: tuple[str, ...] = ("rust", "py1of3", "py2of3", "py3of3")
 
-#: The macOS x64 integration suite outgrew `timeout-minutes: 20` on the slow
-#: Intel runner: run 42235151834 spent 3.5 min on setup and reached only 66 % of
-#: the suite in the next 16.6 min (~25 min of pytest). Two jobs keep the estimated
-#: worst case near 16 min. A third measured 7-8 min per job on a fast day but
-#: starved macos-arm of a runner (PR #2661). Names are matrix values in `ci.yml`.
+#: TEST-006 (#3423): `x86_64-apple-darwin` runs on Linux in two partitioned tiers:
+#: Tier 1 (`darling-unit`: pure Rust unit tests under Darling, no Docker/VM) and
+#: Tier 2 (`kvm-kernel`: Darwin kernel-surface tests & binary smoke in KVM).
+MACOS_X64_TIERS: tuple[str, ...] = ("darling-unit", "kvm-kernel")
+
+#: Retained for shard-weight tests; macOS x64 integration moved to Tier 2 KVM.
 MACOS_X64_INTEGRATION_SHARDS: tuple[str, ...] = ("py1of2", "py2of2")
 
 
@@ -285,11 +289,11 @@ def release_matrix() -> dict[str, list[dict[str, object]]]:
 
 
 def wheel_smoke_matrix() -> dict[str, list[dict[str, str]]]:
-    """Release-wheel install smoke (#1545): each native Linux/macOS exec runner.
+    """Release-wheel install smoke (#1545): Linux native exec runners.
 
-    Pairs every non-Windows release artifact with the runner that executes its
-    triple, so the bytes PyPI receives are pip-installed and run before
-    publish. Windows wheels skip the exec-bit contract (no Unix modes).
+    Windows wheels skip the exec-bit contract (no Unix modes). macOS wheel
+    install-smoke is consolidated into Tier 3 `macos-release-attest` on `macos-15`
+    (TEST-006 / #3423) so a release does not acquire two extra hosted macOS VMs.
     """
     return {
         "include": [
@@ -299,7 +303,7 @@ def wheel_smoke_matrix() -> dict[str, list[dict[str, str]]]:
                 "artifact": target.artifact,
             }
             for target in TARGETS
-            if "windows" not in target.triple
+            if "windows" not in target.triple and "apple-darwin" not in target.triple
         ]
     }
 

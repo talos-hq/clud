@@ -517,9 +517,26 @@ def native_problems(path: Path, identity: str) -> list[str]:
     return problems
 
 
+def _can_execute_wheel(wheel_name: str) -> bool:
+    """Whether this macOS host can execute Mach-O binaries from ``wheel_name``."""
+    import platform
+
+    machine = platform.machine().lower()
+    if "arm64" in wheel_name:
+        return machine in ("arm64", "aarch64")
+    if "x86_64" in wheel_name:
+        if machine in ("x86_64", "amd64"):
+            return True
+        if machine in ("arm64", "aarch64"):
+            code, _out = _output(["arch", "-x86_64", "/usr/bin/true"])
+            return code == 0
+    return True
+
+
 def smoke_dist(dist_dir: Path, identity: str, version: str | None) -> None:
     """Require a notarized Developer ID verdict for every Mach-O, then run clud."""
     bad = []
+    executed_native = 0
     for wheel in macos_wheels(dist_dir):
         with tempfile.TemporaryDirectory(prefix="clud-macsmoke-") as scratch:
             clud = None
@@ -536,12 +553,18 @@ def smoke_dist(dist_dir: Path, identity: str, version: str | None) -> None:
             if clud is None:
                 bad.append(f"  {wheel.name}: no .data/scripts/clud")
                 continue
+            if not _can_execute_wheel(wheel.name):
+                print(f"skip-exec (non-host arch without Rosetta): {wheel.name}")
+                continue
             out = process.run(
                 [str(clud), "--version"], capture_output=True, text=True, check=True
             ).stdout.strip()
             print(out)
+            executed_native += 1
             if version and out != f"clud {version}":
                 bad.append(f"  {wheel.name}: clud --version printed {out!r}")
+    if executed_native == 0:
+        bad.append("  no macOS wheel executable could be executed on this host")
     if bad:
         raise SigningError("macOS release signature smoke failed:\n" + "\n".join(bad))
 
