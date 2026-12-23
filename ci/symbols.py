@@ -52,12 +52,17 @@ BINARY = "clud"
 #: the debuglink name up beside the binary.
 ELF_DEBUG_NAME = f"{BINARY}.debug"
 
-#: Targets whose release must carry a sidecar. Every one is built with
-#: `soldr` on Linux by the release matrix; ELF is split here, so a missing
-#: `.debug` is always a bug.
+#: Targets whose release must carry a sidecar (REL-009): all 6 PyPI wheel
+#: targets plus both static musl binaries.
 REQUIRED_TARGETS: tuple[str, ...] = (
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
 )
 
 #: Staged-file suffixes, in the order `pack` looks for them.
@@ -170,6 +175,39 @@ def split_wheel(wheel: Path, target: str, out_dir: Path, tools: ElfTools | None 
     rewrite_wheel(wheel, transform)
     print(f"debug info: {staged} ({staged.stat().st_size:,} bytes)", flush=True)
     return staged
+
+
+def split_binary(
+    binary: Path, target: str, out_dir: Path, tools: ElfTools | None = None
+) -> Path:
+    """Split a standalone ELF binary in place and stage `clud-<triple>.debug`.
+
+    Used for static musl release binaries (`ci/xbuild.py::cmd_standalone`) so
+    DWARF is preserved as a REL-009 sidecar rather than discarded.
+    """
+    if binary.read_bytes()[:4] != b"\x7fELF":
+        raise RuntimeError(f"{binary.name} is not an ELF binary")
+    tools = tools or elf_tools(target)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged = out_dir / f"{BINARY}-{target}.debug"
+    with tempfile.TemporaryDirectory(prefix="clud-symbols-") as temp_dir:
+        work = Path(temp_dir) / BINARY
+        shutil.copyfile(binary, work)
+        debug = split_elf_debug(work, tools)
+        _run([tools.objcopy, "--remove-section=.debug_gdb_scripts", str(work)])
+        shutil.copyfile(debug, staged)
+        shutil.copyfile(work, binary)
+    print(f"debug info: {staged} ({staged.stat().st_size:,} bytes)", flush=True)
+    return staged
+
+
+def expected_staged_path(target: str, out_dir: Path) -> Path:
+    """Return the staged debug-symbol path expected for `target`."""
+    if "-windows-msvc" in target:
+        return out_dir / f"{BINARY}-{target}.pdb"
+    if target.endswith("-apple-darwin"):
+        return out_dir / f"{BINARY}-{target}.dSYM"
+    return out_dir / f"{BINARY}-{target}.debug"
 
 
 def collect_native(target: str, target_dir: Path, profile: str, out_dir: Path) -> Path | None:

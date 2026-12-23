@@ -263,6 +263,7 @@ jobs:
           name: prior-public-state
           path: prior-public-state.json
           if-no-files-found: error
+          retention-days: 7
 
   # The release matrix comes from ci/ci_matrix.py, the same table CI uses, so
   # release wheels are produced by the same cross-compile strategy CI exercised.
@@ -437,6 +438,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
           overwrite: true
+          retention-days: 7
 
   # Notarization authenticates with an Apple ID and app-specific password,
   # which only Apple's `xcrun notarytool` accepts, so it runs on macOS
@@ -556,6 +558,7 @@ jobs:
           name: macos-installer
           path: macos-installer/*
           if-no-files-found: error
+          retention-days: 7
 
   # Offline Gatekeeper acceptance on both architectures: Apple's ticket
   # service is blocked and the files are quarantined like a browser download.
@@ -642,9 +645,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
       id-token: write
       actions: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.candidate_sha }}
+
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
@@ -653,9 +661,26 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifest
+          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          github-token: ${{ github.token }}
+          path: release-manifest
+
       - name: List artifacts
         shell: bash
         run: ls -la dist/
+
+      - name: Verify wheels and sdist contain no debug symbols (REL-009)
+        run: python -m ci.check_dist_symbols --dist-dir dist/
+
+      - name: Verify frozen release manifest matches PyPI dist bytes (REL-004)
+        run: >-
+          python -m ci.release_manifest verify
+          --dist-dir dist
+          --manifest release-manifest/release-manifest.json
+          --sha "${{ needs.preflight.outputs.candidate_sha }}"
 
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -754,6 +779,23 @@ jobs:
       - name: Pack debug-symbol sidecars
         shell: bash
         run: python -m ci.symbols pack debuginfo --version '${{ needs.preflight.outputs.version }}'
+
+      - name: Write schema-1 frozen release manifest (REL-004)
+        if: ${{ !inputs.resume_run_id }}
+        run: >-
+          python -m ci.release_manifest write
+          --dist-dir dist
+          --sha "${{ needs.preflight.outputs.candidate_sha }}"
+          --output release-manifest/release-manifest.json
+
+      - name: Upload frozen release manifest
+        if: ${{ !inputs.resume_run_id }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: release-manifest/release-manifest.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Generate checksums
         shell: bash
@@ -931,6 +973,7 @@ jobs:
           name: candidate-public-state
           path: release-state/candidate-public-state.json
           if-no-files-found: error
+          retention-days: 7
 
   verify-candidate-installer:
     name: Verify public prerelease on every native host and guest

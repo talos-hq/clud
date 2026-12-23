@@ -126,6 +126,23 @@ def fragment_line(build_id: str, target: str) -> str:
     return f"{build_id.lower()}  {target}\n"
 
 
+def record_binary(target: str, data: bytes, debuginfo_dir: Path) -> Path | None:
+    """Stage `clud-<target>.build-id` for a standalone ELF binary's bytes."""
+    build_id = read_gnu_build_id(data)
+    if not build_id:
+        print(
+            f"::warning::no GNU build-id in the shipped clud for {target}; "
+            f"its sidecar will be published without a {BUILD_IDS_ASSET} entry",
+            flush=True,
+        )
+        return None
+    debuginfo_dir.mkdir(parents=True, exist_ok=True)
+    fragment = debuginfo_dir / f"clud-{target}{FRAGMENT_SUFFIX}"
+    fragment.write_text(fragment_line(build_id, target), encoding="utf-8")
+    print(f"build-id: {build_id}  {target} ({fragment})", flush=True)
+    return fragment
+
+
 def record(target: str, wheels: list[Path], debuginfo_dir: Path) -> Path | None:
     """Stage `clud-<target>.build-id` for the shipped binary in `wheels`.
 

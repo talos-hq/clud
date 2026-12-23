@@ -304,7 +304,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
 def cmd_standalone(args: argparse.Namespace) -> int:
     """Build one static Linux clud binary without creating a Python wheel."""
-    from ci.build_wheel import strip_elf_debug
+    from ci import build_ids, symbols
     from installer.catalog import verify_static_musl_elf
 
     targets = {"x86_64-unknown-linux-musl": "x86_64", "aarch64-unknown-linux-musl": "aarch64"}
@@ -328,12 +328,14 @@ def cmd_standalone(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="clud-standalone-", dir=destination.parent) as scratch:
         staged = Path(scratch) / destination.name
         shutil.copyfile(source, staged)
-        # Release Cargo output retains DWARF for post-link packaging. Strip
-        # the standalone copy before the installer sees its size or digest.
+        # Release Cargo output retains DWARF for post-link packaging (REL-009).
+        # Split into dist-debuginfo/clud-<target>.debug before hashing/staging.
         if profile == "release":
-            strip_elf_debug(staged, args.target)
+            symbols.split_binary(staged, args.target, DEBUGINFO_DIR)
         payload = staged.read_bytes()
         verify_static_musl_elf(payload, targets[args.target])
+        if profile == "release":
+            build_ids.record_binary(args.target, payload, DEBUGINFO_DIR)
         staged.chmod(0o755)
         if not defer_native_check:
             result = process.run(
@@ -419,7 +421,12 @@ DEBUGINFO_DIR = ROOT / "dist-debuginfo"
 DEV_WHEEL_COMPRESSLEVEL = 1
 
 
-def collect_debuginfo(target: str, profile: str, wheels: list[Path] | None = None) -> list[Path]:
+def collect_debuginfo(
+    target: str,
+    profile: str,
+    wheels: list[Path] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
     """Stage this triple's debug-symbol sidecar for the release job (REL-009).
 
     ELF: `ci.symbols.split_wheel` splits the final wheel's `clud` post-link
@@ -432,7 +439,8 @@ def collect_debuginfo(target: str, profile: str, wheels: list[Path] | None = Non
 
     if target.endswith("-linux-gnu"):
         return [symbols.split_wheel(wheel, target, DEBUGINFO_DIR) for wheel in wheels or []]
-    target_dir = cargo_target_dir(dict(os.environ), ROOT / "target")
+    env_map = dict(env) if env is not None else dict(os.environ)
+    target_dir = cargo_target_dir(env_map, ROOT / "target")
     staged = symbols.collect_native(target, target_dir, profile, DEBUGINFO_DIR)
     return [staged] if staged else []
 
@@ -545,7 +553,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
             return 1
         print(f"packaged soldr-built Windows wheel: {wheel}")
         if args.profile == "release":
-            collect_debuginfo(args.target, profile)
+            collect_debuginfo(args.target, profile, env=env)
         return 0
     subcommand = [
         "build",
@@ -604,7 +612,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         prune_nonproduction_scripts(
             wheel, compresslevel=DEV_WHEEL_COMPRESSLEVEL if args.profile == "dev" else None
         )
-        if args.profile == "release":
+        if args.profile == "release" and args.target.endswith("-linux-gnu"):
             # REL-009: split the DWARF into the symbols sidecar post-link
             # (ci/symbols.py), then assert the shipped ELF kept none of it.
             staged.extend(collect_debuginfo(args.target, profile, [wheel]))
@@ -616,7 +624,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         if verify_wheel_scripts(wheel) != 0 or verify_wheel_modes(wheel) != 0:
             return 1
     if args.profile == "release" and not args.target.endswith("-linux-gnu"):
-        staged.extend(collect_debuginfo(args.target, profile))
+        staged.extend(collect_debuginfo(args.target, profile, env=env))
     if staged and args.target.endswith("-linux-gnu"):
         # #1016: publish which binary this sidecar belongs to. Read from the
         # final wheel -- the shipped bytes -- in the same job that staged the
