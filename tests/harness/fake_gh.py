@@ -134,7 +134,17 @@ def _load() -> tuple[Path, dict]:
 
 def _save(path: Path, state: dict) -> None:
     root = state.root if isinstance(state, _RepositoryState) else state
-    path.write_text(json.dumps(root, indent=1), encoding="utf-8")
+    payload = json.dumps(root, indent=1)
+    # Write via a sibling temp file + atomic rename so a SIGKILL from a tight
+    # caller timeout (e.g. pr_merge_watch --until merged --timeout 2) can never
+    # leave gh-state.json truncated to 0 bytes (#2795).
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager
