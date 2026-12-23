@@ -669,3 +669,46 @@ def test_release_rechecks_lease_owner_after_sealing_warm(
 
     assert (slot / forge_env.LEASE).is_dir(), "must not remove lease taken over during warm seal"
     assert lease_owner.read_text(encoding="utf-8").strip() == "9999/lint/mid-seal-takeover"
+
+
+def test_scrub_registry_cli_and_quarantine_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3291: scrub-registry purges stale half-extracted crates and quarantines stuck dirs."""
+    cargo_home = tmp_path / "forge-cargo"
+    index_dir = cargo_home / "registry" / "src" / "index.crates.io-def456"
+    stale = index_dir / "broken-crate-0.2.0"
+    fresh = index_dir / "fresh-crate-0.1.0"
+    ok_crate = index_dir / "healthy-crate-1.0.0"
+    for d in (stale, fresh, ok_crate):
+        d.mkdir(parents=True)
+        (d / "Cargo.toml").write_text("[package]\nname='c'\n", encoding="utf-8")
+    (ok_crate / ".cargo-ok").write_text("{}", encoding="utf-8")
+
+    old_ts = os.path.getmtime(stale) - 600
+    os.utime(stale, (old_ts, old_ts))
+    os.utime(ok_crate, (old_ts, old_ts))
+
+    rc = forge_env.main(
+        ["scrub-registry", "--cargo-home", str(cargo_home), "--min-age-secs", "300"]
+    )
+    assert rc == 0
+    assert not stale.exists()
+    assert fresh.is_dir()
+    assert ok_crate.is_dir()
+
+    # If rmtree fails on a stale crate dir, quarantine it by renaming aside.
+    stuck = index_dir / "stuck-crate-0.3.0"
+    stuck.mkdir()
+    os.utime(stuck, (old_ts, old_ts))
+
+    def fail_rmtree(_path: Path) -> None:
+        raise PermissionError("owned by another uid")
+
+    monkeypatch.setattr(forge_env, "_rmtree_read_only_tolerant", fail_rmtree)
+    assert forge_env.scrub_cargo_registry(cargo_home, min_age_secs=300) is True
+    assert not stuck.exists()
+    quarantined = [
+        p for p in index_dir.iterdir() if p.name.startswith(".stuck-crate-0.3.0.corrupt-")
+    ]
+    assert len(quarantined) == 1

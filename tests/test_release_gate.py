@@ -60,8 +60,8 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
     # dispatch for provenance and mode resolution, which selects full.
     mapping = "EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}"
     assert text.count(mapping) == 2
-    routing = text.split("linux_x64_runner_labels: >-", 1)[1].split("reuse:", 1)[0]
-    # #3178: trusted releases route onto Forge-CI Dell runners with caching;
+    routing = text.split("pool_eligible: >-", 1)[1].split("reuse:", 1)[0]
+    # #3178/#3006: trusted releases route onto Forge-CI Dell runners via pool-select;
     # attestation/reuse bypasses remain forbidden via !inputs.candidate_sha below.
     assert "!inputs.candidate_sha" not in routing
     assert "!github.event.repository.fork" in routing
@@ -69,27 +69,29 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
 
 
 def test_trusted_releases_route_onto_forge_ci_with_caching() -> None:
-    """#3178: trusted Auto Release builds run on Forge-CI Dell runners with save-cache=true."""
+    """#3178/#3006: trusted Auto Release builds route via pool-select with caching."""
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
-    matrix = text.split("  release-matrix:\n", 1)[1].split("\n  build:\n", 1)[0]
-    assert "linux_x64_runner_labels:" in matrix
-    assert "vars.CLUD_LINUX_X64_BUILD_RUNNER != ''" in matrix
-    assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in matrix
-    assert "!github.event.repository.fork" in matrix
-    assert '["self-hosted","clud-linux-x64"]' in matrix
+    pool = text.split("  pool-release:\n", 1)[1].split("\n  build:\n", 1)[0]
+    assert "forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612" in pool
+    assert "vars.FORGE_POOL_LABELS != ''" in pool
+    assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in pool
+    assert "!github.event.repository.fork" in pool
+    assert "fallback: ubuntu-24.04" in pool
 
     build = text.split("  build:\n", 1)[1].split("\n  wheel-smoke:\n", 1)[0]
     musl = text.split("  build-static-musl:\n", 1)[1].split("\n  verify-static-musl-arm64:\n", 1)[
         0
     ]
-    expected_runner = "runner-labels: ${{ needs.release-matrix.outputs.linux_x64_runner_labels }}"
-    expected_save = (
-        "save-cache: ${{ needs.release-matrix.outputs.linux_x64_runner_labels != '' "
-        "&& 'true' || 'auto' }}"
+    assert "runner-labels: ${{ needs.pool-release.outputs.build }}" in build
+    assert (
+        "save-cache: ${{ needs.pool-release.outputs.build_pool == 'true' && 'true' || 'auto' }}"
+        in build
     )
-    for label, block in (("build", build), ("build-static-musl", musl)):
-        assert expected_runner in block, label
-        assert expected_save in block, label
+    assert "runner-labels: ${{ needs.pool-release.outputs.static_musl }}" in musl
+    assert (
+        "save-cache: ${{ needs.pool-release.outputs.static_musl_pool == 'true' "
+        "&& 'true' || 'auto' }}" in musl
+    )
 
 
 def test_a_release_run_consults_no_attestation_or_reuse() -> None:

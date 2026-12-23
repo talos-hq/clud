@@ -1,6 +1,6 @@
 schema = 3
 profile = "library"
-linter  = "forge-ci/ci.yml@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7"   # the exact ci-lint commit precheck runs
+linter  = "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"   # the exact ci-lint commit precheck runs
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # Derived from .github/workflows/ci.yml's own `runs-on:` labels and the

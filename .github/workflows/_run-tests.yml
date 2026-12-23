@@ -21,7 +21,7 @@ on:
         required: true
         type: string
       runner-labels:
-        description: Optional JSON array of Linux x64 runner labels selected by CI.
+        description: Optional JSON runner value from pool-select (Dell pool, forge-darling, forge-kvm, or ubuntu-24.04 fallback).
         type: string
         required: false
       suite:
@@ -70,7 +70,7 @@ jobs:
     # 50066720359 (16:26). Two green attempts of run 50236175877 were
     # cancelled at the 20-minute ceiling, at 100% and 97% (#3319), so
     # it joins the 35-minute tier.
-    timeout-minutes: ${{ (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || (((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'x86_64-apple-darwin') && (inputs.suite == 'unit' || inputs.suite == 'integration')) || (inputs.target == 'aarch64-unknown-linux-gnu' && inputs.suite == 'integration')) && 35 || 20 }}
+    timeout-minutes: ${{ (inputs.runner-labels != '' && !contains(inputs.runner-labels, 'ubuntu-24.04') && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || (((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'x86_64-apple-darwin') && (inputs.suite == 'unit' || inputs.suite == 'integration')) || (inputs.target == 'aarch64-unknown-linux-gnu' && inputs.suite == 'integration')) && 35 || 20 }}
     env:
       RUST_BACKTRACE: "1"
       PYTHONUTF8: "1"
