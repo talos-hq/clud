@@ -32,18 +32,15 @@ pub(super) fn build_cpu_banner_cfg(
     cfg
 }
 
-/// #1189: toasts ride on a producer. With the CPU banner off there is
-/// nothing to show, so the compositor and the Claude status-line injection
-/// stay off too. `[foreground.toasts]` can turn either off independently.
-pub(super) fn build_toast_launch_cfg(banner: &cpu_banner::CpuBannerCfg) -> toast::ToastLaunchCfg {
-    if !banner.enabled {
-        return toast::ToastLaunchCfg::disabled();
-    }
+/// #1189 & #3395: resolve `[foreground.toasts]` independently of the CPU
+/// banner kill switch so `--no-cpu-banner` and `[foreground.cpu_banner]
+/// enabled = false` do not silence bridge or watchdog toasts.
+pub(super) fn build_toast_launch_cfg(
+    args: &args::Args,
+    plan: &command::LaunchPlan,
+) -> toast::ToastLaunchCfg {
     let settings = clud_settings::load_toast_settings().unwrap_or_default();
-    toast::ToastLaunchCfg {
-        enabled: settings.enabled,
-        claude_statusline: settings.enabled && settings.claude_statusline,
-    }
+    toast::launch::resolve_toast_launch_cfg(args, plan, settings)
 }
 
 /// Write the cross-path Ctrl+C exit-timing event (issue: `clud ui` ctrl-c
@@ -79,5 +76,28 @@ pub(super) fn record_repo_visit_best_effort(state_dir: &std::path::Path, verbose
         if verbose {
             verbose_log::log(format_args!("[clud] repo_visit: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_cpu_banner_keeps_toasts_enabled_3395() {
+        let args =
+            args::Args::parse_from_raw(vec!["clud".to_string(), "--no-cpu-banner".to_string()]);
+        let plan = command::build_launch_plan(&args, backend::Backend::Claude, "claude");
+        let banner = build_cpu_banner_cfg(&args, &plan);
+        assert!(!banner.enabled);
+        let toast_cfg = toast::launch::resolve_toast_launch_cfg(
+            &args,
+            &plan,
+            clud_settings::ToastSettings::default(),
+        );
+        assert!(
+            toast_cfg.enabled,
+            "--no-cpu-banner must not disable bridge/watchdog toasts"
+        );
     }
 }

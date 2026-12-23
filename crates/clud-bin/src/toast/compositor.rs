@@ -573,6 +573,14 @@ impl Compositor {
         }
     }
 
+    /// Test-only mirror of [`Self::target`] used by `toast::launch` matrix
+    /// tests to prove `resolve_toast_surfaces` agrees with the compositor on
+    /// every combination (#3395).
+    #[cfg(test)]
+    pub(crate) fn active_target_is_visible(&self) -> bool {
+        self.target() != Target::Nothing
+    }
+
     fn remove_drawn(&mut self) -> Vec<u8> {
         let drawn = std::mem::replace(&mut self.drawn, Drawn::None);
         match drawn {
