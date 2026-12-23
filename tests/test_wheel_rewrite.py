@@ -206,11 +206,15 @@ def test_wheel_smoke_requires_exactly_one_wheel(tmp_path) -> None:
 
 
 def test_wheel_smoke_matrix_covers_every_native_linux_and_macos_release_wheel() -> None:
+    # TEST-006 (#3423): Linux release wheels smoke via `wheel_smoke_matrix()`;
+    # macOS release wheel smoke is consolidated into `macos-release-attest` on `macos-15`.
     include = wheel_smoke_matrix()["include"]
     assert {entry["target"] for entry in include} == {
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
     }
     assert all(entry["artifact"].startswith("wheels-") for entry in include)
+    release = (
+        Path(__file__).resolve().parents[1] / ".github" / "workflows" / "auto-release.yml"
+    ).read_text(encoding="utf-8")
+    assert "python -m ci.wheel_smoke --wheel-dir dist-arm" in release
