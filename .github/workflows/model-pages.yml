@@ -97,6 +97,7 @@ jobs:
     needs: build-site
     if: needs.build-site.outputs.result == 'publish'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
@@ -108,39 +109,10 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
       - name: Smoke public model and installer manifests
-        run: |
-          mkdir -p public-site/install public-site/releases
-          expected='${{ needs.build-site.outputs.public_digest }}'
-          for attempt in $(seq 1 12); do
-            actual=fetch-failed
-            if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/models/manifest.json -o models.json &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/index.html -o public-site/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/index.html -o public-site/install/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/manifest.json -o public-site/install/manifest.json &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/releases/index.html -o public-site/releases/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/releases/manifest.json -o public-site/releases/manifest.json; then
-              actual=$(sha256sum public-site/index.html public-site/install/index.html public-site/install/manifest.json public-site/releases/index.html public-site/releases/manifest.json models.json | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)
-              if [ "$actual" = "$expected" ]; then
-                break
-              fi
-            fi
-            echo "Waiting for Pages propagation ($attempt/12): $actual"
-            sleep 5
-          done
-          if [ "$actual" != "$expected" ]; then
-            echo '::error::Public model Pages never matched the staged artifact' >&2
-            exit 1
-          fi
-          python - <<'PY'
-          import json
-          import re
-          from pathlib import Path
-          models = json.loads(Path('models.json').read_text(encoding='utf-8'))
-          assert models['schema_version'] == 1
-          assert re.fullmatch(r'gpt-[1-9][0-9]*(?:\.[0-9]+)?-(?:astra|sol|luna|terra)', models['defaults']['codex']['model'])
-          assert models['defaults']['codex']['effort'] in {'low', 'medium', 'high', 'xhigh', 'max'}
-          PY
-          python -m installer.verify_site public-site
+        run: >-
+          python -m ci.verify_pages_propagation
+          --mode model-pages
+          --expected-digest '${{ needs.build-site.outputs.public_digest }}'
 
   # #2449: a GitHub-owned copy, so clud still finds the model document when the
   # custom domain is lost (releases/latest/download/models-manifest.json).
@@ -149,6 +121,7 @@ jobs:
     needs: [build-site, deploy-site]
     if: needs.build-site.outputs.result == 'publish'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

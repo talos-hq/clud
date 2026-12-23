@@ -846,7 +846,10 @@ def windows_disk_plan(action: str, path: str) -> list[str]:
     if action == "compact":
         steps.append(f"Compact: `Optimize-VHD -Path '{path}' -Mode Full` (admin).")
     elif action == "prune":
-        steps.append("Prune from a HEALTHY daemon: `docker system prune` (opt-in).")
+        # ci-lint: allow GEN-030 human opt-in recovery instruction text, never executed
+        steps.append(
+            "Prune from a HEALTHY daemon: `docker system prune` (opt-in)."  # ci-lint: allow GEN-030 text only
+        )
     elif action == "delete":
         steps.append(f"Delete only after backup: remove {path}; Docker recreates it.")
     elif action == "reset":

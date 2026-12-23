@@ -44,6 +44,10 @@ on:
         type: string
         default: ""
 
+concurrency:
+  group: run-tests-${{ inputs.target }}-${{ inputs.suite }}-${{ inputs.shard }}-${{ github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: ${{ inputs.target }} ${{ inputs.suite }}

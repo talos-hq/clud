@@ -3445,7 +3445,7 @@ def watch(  # noqa: C901
     if log:
         log.emit("subscription", outcome="available" if subscription else "polling")
 
-    while True:
+    while True:  # ci-lint: allow GHAPI-001 bounded deadline + broker wait + terminal stop
         if time.monotonic() >= deadline:
             if waiting_green is not None:
                 # CI is green and CodeRabbit is still reviewing: exit 4 so the
@@ -4971,7 +4971,7 @@ EXPLICIT_MERGE_WAIT = False
 def follow_merge(pr: int, repo: str | None, log: WatchLog | None) -> int:
     interval, deadline = FOLLOW
     seen = MergeFollow(started=_utc_now())
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline:  # ci-lint: allow GHAPI-001 bounded deadline + terminal stop
         started = time.monotonic()
         verdict = _poll_queue(str(repo), pr, seen, log)
         if verdict is not None:

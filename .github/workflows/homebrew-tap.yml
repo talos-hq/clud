@@ -153,7 +153,6 @@ jobs:
       - name: Mint tap App token
         id: tap-app
         if: steps.diff.outputs.changed == 'true'
-        continue-on-error: true
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
         with:
           app-id: ${{ vars.CLUD_REFRESH_APP_ID }}
@@ -161,7 +160,7 @@ jobs:
           owner: talos-hq
           repositories: homebrew-tap
       - name: Explain a missing tap credential
-        if: steps.diff.outputs.changed == 'true' && steps.tap-app.outcome != 'success'
+        if: failure() && steps.diff.outputs.changed == 'true' && steps.tap-app.outcome != 'success'
         run: |
           echo "::error title=Homebrew tap credential::Could not mint a token for talos-hq/homebrew-tap. Install the clud-refresh GitHub App on talos-hq/homebrew-tap (org settings > GitHub Apps > clud-refresh > Repository access), and check that vars.CLUD_REFRESH_APP_ID and secrets.CLUD_REFRESH_APP_PRIVATE_KEY are set on talos-hq/clud. Then re-run this workflow or dispatch it with the tag. The release itself is unaffected."
           exit 1
