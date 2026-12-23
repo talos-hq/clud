@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
 use crate::sync::{Deadline, DeadlineTcpStream, Mutex};
@@ -349,6 +349,10 @@ pub(super) struct Session {
     /// Set once WebSocket failed and HTTPS chunked streaming succeeded.
     #[serde(skip)]
     http_fallback: Arc<AtomicBool>,
+    /// Consecutive non-HTTP WebSocket reachability failures; a single transient
+    /// TCP drop retries WebSocket once before switching to HTTPS chunked streaming.
+    #[serde(skip)]
+    ws_unreachable_streak: Arc<AtomicUsize>,
 }
 
 impl Session {
@@ -778,6 +782,7 @@ fn create_once(
     session.last_peer = Arc::new(Mutex::new(peer));
     session.proxy_bypassed = Arc::new(AtomicBool::new(bypassed_proxy));
     session.http_fallback = Arc::new(AtomicBool::new(false));
+    session.ws_unreachable_streak = Arc::new(AtomicUsize::new(0));
     Ok(session)
 }
 
@@ -1009,13 +1014,23 @@ fn transport_mode(value: Option<&str>) -> TransportMode {
 }
 
 /// Whether a failed WebSocket connection should trigger an HTTPS chunked
-/// streaming fallback attempt. Corporate firewalls, WAFs, and transparent
-/// proxies frequently reject `Upgrade: websocket` with HTTP 400/403/405/426/451
-/// or drop the socket, while allowing normal HTTPS GET/POST traffic.
-fn should_try_http_fallback(error: &ConnectError) -> bool {
+/// streaming fallback attempt now. Explicit HTTP upgrade refusals (400/403/
+/// 405/426/451 or 5xx gateway errors) fall back immediately; a single transient
+/// TCP drop retries WebSocket once first so a flaky link does not downgrade on
+/// one lost packet.
+fn should_try_http_fallback(session: &Session, error: &ConnectError) -> bool {
     match error {
-        ConnectError::Unreachable(_) => true,
         ConnectError::Refused(code) => matches!(code, 400 | 403 | 405 | 426 | 451),
+        ConnectError::Unreachable(reason) => {
+            if reason.contains("(HTTP 5") {
+                return true;
+            }
+            session
+                .ws_unreachable_streak
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+                >= 2
+        }
         ConnectError::Insecure(_) | ConnectError::Fatal(_) => false,
     }
 }
@@ -1098,8 +1113,11 @@ fn dial_with_transport_fallback(
                 };
             }
             match dial_ws_with_proxy(session, proxy, control) {
-                Ok(socket) => Ok(socket),
-                Err(ws_err) if should_try_http_fallback(&ws_err) => {
+                Ok(socket) => {
+                    session.ws_unreachable_streak.store(0, Ordering::Relaxed);
+                    Ok(socket)
+                }
+                Err(ws_err) if should_try_http_fallback(session, &ws_err) => {
                     let ws_reason = sanitize_diagnostic(&String::from(&ws_err));
                     match connect_http_stream_with_proxy(session, proxy, control) {
                         Ok(socket) => {
@@ -2279,6 +2297,29 @@ mod tests {
         assert!(matches!(
             http_stream::classify_stream_open_error(status_401),
             ConnectError::Refused(401)
+        ));
+
+        // First transient TCP drop retries WebSocket once before falling back to HTTPS;
+        // second consecutive drop triggers HTTPS chunked streaming fallback.
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": "ws://127.0.0.1:1/ws/client?token=ct_tok",
+            "client_token": "ct_tok",
+        }))
+        .unwrap();
+        let tcp_drop = ConnectError::Unreachable("connection reset".into());
+        assert!(!should_try_http_fallback(&session, &tcp_drop));
+        assert!(should_try_http_fallback(&session, &tcp_drop));
+        let gateway_502 =
+            ConnectError::Unreachable("could not connect remote session (HTTP 502)".into());
+        assert!(should_try_http_fallback(&session, &gateway_502));
+        assert!(should_try_http_fallback(
+            &session,
+            &ConnectError::Refused(403)
+        ));
+        assert!(!should_try_http_fallback(
+            &session,
+            &ConnectError::Fatal("HTTP 407".into())
         ));
     }
 
