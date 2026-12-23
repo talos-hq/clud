@@ -73,8 +73,8 @@ pub(super) fn ensure_downloaded_in_background(done_flag: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let result = download_to_cache();
         if let Err(err) = &result {
-            eprintln!("[clud] voice: model auto-download failed: {err}");
-            eprintln!(
+            crate::loop_console::diagnostic!("[clud] voice: model auto-download failed: {err}");
+            crate::loop_console::diagnostic!(
                 "[clud] voice: drop ggml-small.en.bin at {:?} or set CLUD_WHISPER_MODEL",
                 default_cache_path()
             );
@@ -101,7 +101,7 @@ fn download_to_cache() -> Result<PathBuf, String> {
     // Best-effort clean of a stale partial from a previous run.
     let _ = fs::remove_file(&partial_path);
 
-    eprintln!(
+    crate::loop_console::diagnostic!(
         "[clud] voice: downloading Whisper model (~466 MB) to {:?} — first F3 use will block until this finishes",
         final_path
     );
@@ -138,7 +138,7 @@ fn download_to_cache() -> Result<PathBuf, String> {
         if let Some(total) = total_bytes {
             let pct = downloaded * 100 / total.max(1);
             if pct >= next_progress_pct {
-                eprintln!(
+                crate::loop_console::diagnostic!(
                     "[clud] voice: download {pct}% ({downloaded}/{total} bytes)",
                     pct = pct,
                 );
@@ -161,7 +161,7 @@ fn download_to_cache() -> Result<PathBuf, String> {
 
     fs::rename(&partial_path, &final_path)
         .map_err(|err| format!("could not rename {partial_path:?} -> {final_path:?}: {err}"))?;
-    eprintln!("[clud] voice: model ready at {final_path:?}");
+    crate::loop_console::diagnostic!("[clud] voice: model ready at {final_path:?}");
     Ok(final_path)
 }
 

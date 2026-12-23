@@ -286,7 +286,7 @@ pub trait InteractiveHooks {
 #[derive(Debug)]
 pub struct RawTerminalGuard {
     keyboard: KeyboardEnhancementGuard,
-    stderr_guard: Option<crate::loop_console::StderrGuard>,
+    raw_mode: Option<crate::loop_console::RawModeGuard>,
 }
 
 /// Owns clud's own kitty keyboard-enhancement stack frame for one terminal
@@ -555,11 +555,10 @@ impl Drop for KeyboardEnhancementGuard {
 
 impl RawTerminalGuard {
     pub fn enter() -> io::Result<Self> {
-        crossterm::terminal::enable_raw_mode()?;
-        let stderr_guard = Some(crate::loop_console::StderrGuard::acquire());
+        let raw_mode = Some(crate::loop_console::RawModeGuard::enter()?);
         Ok(Self {
             keyboard: KeyboardEnhancementGuard::push(),
-            stderr_guard,
+            raw_mode,
         })
     }
 
@@ -593,10 +592,9 @@ impl Drop for RawTerminalGuard {
         let mut stdout = io::stdout();
         self.write_exit_reset(&mut stdout);
         let _ = stdout.flush();
-        let _ = crossterm::terminal::disable_raw_mode();
-        // Flush deferred background diagnostics only after cooked mode is
-        // restored (#3384).
-        drop(self.stderr_guard.take());
+        // Restores cooked mode and only then flushes deferred background
+        // diagnostics (#3384, #3394).
+        drop(self.raw_mode.take());
     }
 }
 
@@ -646,7 +644,7 @@ pub fn warn_if_mintty_without_console() {
         if std::env::var_os("CLUD_NO_MINTTY_WARNING").is_some() || !mintty_without_console() {
             return;
         }
-        eprintln!(
+        crate::loop_console::diagnostic!(
             "clud: Git Bash/mintty detected without a Windows console; clud cannot run an \
              interactive session here and will use subprocess mode. Run clud from Windows \
              Terminal, or use `winpty clud ...`. (Set CLUD_NO_MINTTY_WARNING=1 to silence.)"
@@ -1127,7 +1125,9 @@ fn spawn_pump_forwarder<T, F>(
             }
         });
     if let Err(err) = spawned {
-        eprintln!("[clud] warning: failed to start pty pump forwarder {name}: {err}");
+        crate::loop_console::diagnostic!(
+            "[clud] warning: failed to start pty pump forwarder {name}: {err}"
+        );
     }
 }
 
@@ -1331,7 +1331,9 @@ fn forward_user_input<H: InteractiveHooks>(
         process.write_impl(&result.bytes, false)
     };
     if let Err(err) = write_result {
-        eprintln!("[clud] warning: failed to forward {source} to pty: {}", err);
+        crate::loop_console::diagnostic!(
+            "[clud] warning: failed to forward {source} to pty: {err}"
+        );
     } else if hooks.intercept_f3() {
         // F3 detection runs over the user input (after Ctrl+V image
         // expansion on the stdin path) but before any backend write side
@@ -1341,12 +1343,16 @@ fn forward_user_input<H: InteractiveHooks>(
         let mut sink = NativePtyProcessSink::new(process);
         for _ in 0..events.presses {
             if let Err(err) = hooks.on_f3_press(&mut sink) {
-                eprintln!("[clud] warning: voice F3 press hook failed: {}", err);
+                crate::loop_console::diagnostic!(
+                    "[clud] warning: voice F3 press hook failed: {err}"
+                );
             }
         }
         for _ in 0..events.releases {
             if let Err(err) = hooks.on_f3_release(&mut sink) {
-                eprintln!("[clud] warning: voice F3 release hook failed: {}", err);
+                crate::loop_console::diagnostic!(
+                    "[clud] warning: voice F3 release hook failed: {err}"
+                );
             }
         }
     }
@@ -1844,7 +1850,7 @@ impl PumpInputState {
             .map(|config| redraw_graphics_header_for_resize(config, rows, cols, options.verbose))
             .unwrap_or(rows);
         if let Err(err) = resize_pty(process, pty_rows, cols) {
-            eprintln!("[clud] warning: failed to resize pty: {}", err);
+            crate::loop_console::diagnostic!("[clud] warning: failed to resize pty: {err}");
         }
         if self.toast_input.is_some() {
             let _ = self.resize_out.send(OutputMsg::Resize {
@@ -1993,7 +1999,7 @@ fn tick_and_check_pump_exit<H: InteractiveHooks>(
     {
         let mut sink = NativePtyProcessSink::new(process);
         if let Err(err) = hooks.on_tick(&mut sink) {
-            eprintln!("[clud] warning: interactive hook tick failed: {}", err);
+            crate::loop_console::diagnostic!("[clud] warning: interactive hook tick failed: {err}");
         }
     }
 

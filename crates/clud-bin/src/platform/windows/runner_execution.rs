@@ -61,7 +61,9 @@ pub fn spawn_console_input_for_iteration_with_paste_format(
                 (rx, Some(handle))
             }
             Err(e) => {
-                eprintln!("[clud] note: console-input reader unavailable: {e}");
+                crate::loop_console::diagnostic!(
+                    "[clud] note: console-input reader unavailable: {e}"
+                );
                 (None, None)
             }
         }

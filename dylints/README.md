@@ -3,6 +3,11 @@
 Custom Dylint lints for clud. Dylint crates are excluded from the stable
 workspace build because they use rustc internals and pin their own nightly.
 
+- `ban_live_tui_stderr` denies raw `eprint!`/`eprintln!`/`io::stderr()` inside
+  live-TUI, PTY pump, provider bridge, toast, voice, and background worker
+  modules, and confines `enable_raw_mode` to `crates/clud-bin/src/loop_console.rs`
+  (`loop_console::RawModeGuard`) so every raw-mode entry pairs with `StderrGuard`
+  (#3394).
 - `ban_manual_slash_normalize` bans hand-rolled `.replace('\\', "/")` path
   separator rewrites and directs callers to `clud::path_norm`.
 - `ban_dirs_home_dir` bans `dirs::home_dir`, `std::env::home_dir` and their

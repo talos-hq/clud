@@ -24,7 +24,9 @@ impl RawInputSource {
                 }
             }
             Err(err) => {
-                eprintln!("[clud] note: console-input reader unavailable: {err}");
+                crate::loop_console::diagnostic!(
+                    "[clud] note: console-input reader unavailable: {err}"
+                );
             }
         }
         // Same fallback as the local pump: a detached byte-stream

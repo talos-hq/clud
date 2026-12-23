@@ -107,7 +107,11 @@ fn build_input_stream_f32(
                     buffer.extend_from_slice(data);
                 }
             },
-            move |err| eprintln!("[clud] voice: microphone stream error ({label}): {err}"),
+            move |err| {
+                crate::loop_console::diagnostic!(
+                    "[clud] voice: microphone stream error ({label}): {err}"
+                );
+            },
             None,
         )
         .map_err(|err| format!("failed to build microphone stream: {err}"))
@@ -129,7 +133,11 @@ fn build_input_stream_i16(
                     buffer.extend(data.iter().map(|sample| *sample as f32 / i16::MAX as f32));
                 }
             },
-            move |err| eprintln!("[clud] voice: microphone stream error ({label}): {err}"),
+            move |err| {
+                crate::loop_console::diagnostic!(
+                    "[clud] voice: microphone stream error ({label}): {err}"
+                );
+            },
             None,
         )
         .map_err(|err| format!("failed to build microphone stream: {err}"))
@@ -154,7 +162,11 @@ fn build_input_stream_u16(
                     );
                 }
             },
-            move |err| eprintln!("[clud] voice: microphone stream error ({label}): {err}"),
+            move |err| {
+                crate::loop_console::diagnostic!(
+                    "[clud] voice: microphone stream error ({label}): {err}"
+                );
+            },
             None,
         )
         .map_err(|err| format!("failed to build microphone stream: {err}"))

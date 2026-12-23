@@ -493,17 +493,20 @@ fn render_top_snapshot(
 }
 
 fn run_top_live(state_dir: &Path, since_ms: u64, opts: &TopRunOptions<'_>, flat: bool) -> i32 {
-    let raw_mode = if opts.json {
-        false
+    let raw_guard = if opts.json {
+        None
     } else {
-        crossterm::terminal::enable_raw_mode().is_ok()
+        crate::loop_console::RawModeGuard::enter().ok()
     };
+    let raw_mode = raw_guard.is_some();
     let mut exit_code = 0;
     loop {
         let snapshot = match daemon_client_proc_snapshot(state_dir, since_ms) {
             Ok(snapshot) => snapshot,
             Err(err) => {
-                eprintln!("error: daemon process snapshot unavailable: {err}");
+                crate::loop_console::diagnostic!(
+                    "error: daemon process snapshot unavailable: {err}"
+                );
                 exit_code = 1;
                 break;
             }
@@ -520,7 +523,7 @@ fn run_top_live(state_dir: &Path, since_ms: u64, opts: &TopRunOptions<'_>, flat:
             match serde_json::to_string(&prepared) {
                 Ok(text) => println!("{text}"),
                 Err(err) => {
-                    eprintln!("error: failed to render top JSON: {err}");
+                    crate::loop_console::diagnostic!("error: failed to render top JSON: {err}");
                     exit_code = 1;
                     break;
                 }
@@ -544,9 +547,7 @@ fn run_top_live(state_dir: &Path, since_ms: u64, opts: &TopRunOptions<'_>, flat:
             break;
         }
     }
-    if raw_mode {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
+    drop(raw_guard);
     exit_code
 }
 

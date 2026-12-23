@@ -33,6 +33,7 @@ def _lint_job_text() -> str:
 def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert [p.name for p in LINT_DIRS] == [
         "ban_dirs_home_dir",
+        "ban_live_tui_stderr",
         "ban_manual_slash_normalize",
         "ban_untimed_blocking",
         "enforce_lokr_boundary",

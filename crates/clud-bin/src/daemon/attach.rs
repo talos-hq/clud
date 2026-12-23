@@ -474,7 +474,7 @@ pub(super) fn attach_to_session(
             match read_attached_line(&mut reader, &mut line, || Ok(true)) {
                 Ok(0) => break 1,
                 Err(error) => {
-                    eprintln!("[clud] worker output: {error}");
+                    crate::loop_console::diagnostic!("[clud] worker output: {error}");
                     break 1;
                 }
                 Ok(_) => {}
@@ -502,7 +502,7 @@ pub(super) fn attach_to_session(
                 }
                 WorkerServerMessage::Exited { exit_code } => break exit_code,
                 WorkerServerMessage::Error { message } => {
-                    let _ = writeln!(io::stderr(), "[clud] {message}");
+                    crate::loop_console::diagnostic!("[clud] {message}");
                     break 1;
                 }
             }
@@ -726,12 +726,16 @@ impl RemoteAttachIo for TerminalAttachIo<'_> {
         }
         for _ in 0..events.presses {
             if let Err(err) = self.voice.on_f3_press(&mut self.sink) {
-                eprintln!("[clud] warning: voice F3 press hook failed: {}", err);
+                crate::loop_console::diagnostic!(
+                    "[clud] warning: voice F3 press hook failed: {err}"
+                );
             }
         }
         for _ in 0..events.releases {
             if let Err(err) = self.voice.on_f3_release(&mut self.sink) {
-                eprintln!("[clud] warning: voice F3 release hook failed: {}", err);
+                crate::loop_console::diagnostic!(
+                    "[clud] warning: voice F3 release hook failed: {err}"
+                );
             }
         }
     }
@@ -751,7 +755,7 @@ impl RemoteAttachIo for TerminalAttachIo<'_> {
         // runs the VAD auto-stop for terminals that don't emit F3
         // release events.
         if let Err(err) = self.voice.on_tick(&mut self.sink) {
-            eprintln!("[clud] warning: voice tick hook failed: {}", err);
+            crate::loop_console::diagnostic!("[clud] warning: voice tick hook failed: {err}");
         }
 
         // Drain any drop-target bytes the OLE worker pushed since the

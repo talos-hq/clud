@@ -1,0 +1,50 @@
+error: direct `io::stderr` import in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/session.rs:1:15
+   |
+LL | use std::io::{stderr, Write};
+   |               ^^^^^^
+   |
+   = note: `#[deny(ban_live_tui_stderr)]` on by default
+
+error: raw `eprintln!` in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/session.rs:4:5
+   |
+LL |     eprintln!("raw stderr leak");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `eprint!` in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/session.rs:5:5
+   |
+LL |     eprint!("raw stderr leak 2");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct `io::stderr` access in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/session.rs:6:13
+   |
+LL |     let _ = writeln!(std::io::stderr(), "raw stderr handle");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `eprintln!` in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/session.rs:7:13
+   |
+LL |       let _ = format!("{}", {
+   |  _____________^
+LL | |         eprintln!("nested macro leak");
+LL | |         ""
+LL | |     });
+   | |______^
+
+error: direct `enable_raw_mode` call outside `loop_console.rs`; use `crate::loop_console::RawModeGuard::enter()` (#3394)
+  --> $DIR/crates/clud-bin/src/session.rs:12:5
+   |
+LL |     crate::terminal::enable_raw_mode();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct `enable_raw_mode` call outside `loop_console.rs`; use `crate::loop_console::RawModeGuard::enter()` (#3394)
+  --> $DIR/crates/clud-bin/src/outside.rs:3:5
+   |
+LL |     crate::terminal::enable_raw_mode();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 7 previous errors
+

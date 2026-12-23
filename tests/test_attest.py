@@ -143,6 +143,7 @@ HOLLOW_DYLINT = [
 LIBS = frozenset(
     {
         "ban_dirs_home_dir",
+        "ban_live_tui_stderr",
         "ban_manual_slash_normalize",
         "ban_untimed_blocking",
         "enforce_lokr_boundary",

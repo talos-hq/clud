@@ -4078,6 +4078,7 @@ fn serve_unified_anthropic_proxy(
                 sockets: config
                     .standalone_client_auth
                     .then_some(&config.standalone_upstreams),
+                status_usage,
             },
             body,
             headers,
@@ -4354,6 +4355,7 @@ struct AnthropicProxyTarget<'a> {
     chat: Option<ChatTranslation<'a>>,
     sanitize_errors: bool,
     sockets: Option<&'a Arc<crate::serve_transport::SocketRegistry>>,
+    status_usage: &'a SharedStatusUsage,
 }
 
 fn redact_request<'a>(
@@ -4533,7 +4535,7 @@ fn serve_anthropic_proxy(
             let mut restoring =
                 crate::secret_redaction::stream::RestoringReader::new(source, Arc::clone(session));
             let relayed = relay_proxy_body(stream, &mut restoring, shutdown, usage);
-            finish_proxy_body(stream, relayed, &content_type);
+            finish_proxy_body(stream, relayed, &content_type, Some(target.status_usage));
             return ProxyOutcome::Committed { status };
         }
         if status == 200 && target.path == "/v1/messages" {
@@ -4548,7 +4550,7 @@ fn serve_anthropic_proxy(
     }
     usage.feed(&prefix);
     let relayed = relay_proxy_body(stream, reader.as_mut(), shutdown, usage);
-    finish_proxy_body(stream, relayed, &content_type);
+    finish_proxy_body(stream, relayed, &content_type, Some(target.status_usage));
     ProxyOutcome::Committed { status }
 }
 
@@ -4644,6 +4646,7 @@ fn relay_translated_chat(
             stalled: None,
         },
         out_type,
+        None,
     );
     ProxyOutcome::Committed { status: out_status }
 }
@@ -4825,13 +4828,25 @@ fn write_translated_error(
             stalled: None,
         },
         "application/json",
+        None,
     );
     ProxyOutcome::Committed { status }
 }
 
-fn finish_proxy_body(stream: &mut BridgeSocket, relayed: ProxyRelay, content_type: &str) {
+fn finish_proxy_body(
+    stream: &mut BridgeSocket,
+    relayed: ProxyRelay,
+    content_type: &str,
+    status_usage: Option<&SharedStatusUsage>,
+) {
     if let Some(error) = relayed.stalled {
-        report_proxy_stall(stream, &error, relayed.forwarded, content_type);
+        report_proxy_stall(
+            stream,
+            &error,
+            relayed.forwarded,
+            content_type,
+            status_usage,
+        );
     }
     stream.start_write();
     let _ = stream.write_all(b"0\r\n\r\n");
@@ -5161,6 +5176,7 @@ fn report_proxy_stall(
     error: &io::Error,
     forwarded: usize,
     content_type: &str,
+    status_usage: Option<&SharedStatusUsage>,
 ) {
     // #1263, DD-029: the status line went out with the first frame, so the
     // only channel left for a mid-stream failure is in-band. This arm used
@@ -5174,9 +5190,14 @@ fn report_proxy_stall(
         error.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     );
-    crate::loop_console::diagnostic!(
-        "[clud] codex bridge: upstream stream {} after {forwarded} bytes: {error}",
-        if timed_out { "stalled" } else { "failed" }
+    let verb = if timed_out { "stalled" } else { "failed" };
+    emit_bridge_notice(
+        status_usage,
+        "codex_proxy_stall",
+        &format!("codex bridge: upstream stream {verb} after {forwarded} bytes"),
+        crate::toast::Severity::Warn,
+        Some(Duration::from_secs(15)),
+        &format!("[clud] codex bridge: upstream stream {verb} after {forwarded} bytes: {error}"),
     );
     if content_type.starts_with("text/event-stream") {
         let frame = crate::codex_sse::anthropic_frame(
