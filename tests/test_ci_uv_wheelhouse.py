@@ -128,3 +128,109 @@ def test_hosted_sync_uses_no_dell_mirror(runner, tmp_path: Path) -> None:
     )
     commands = log.read_text(encoding="utf-8").splitlines()
     assert commands == ["uv sync --frozen --group dev --no-install-project --python 3.11"]
+
+
+def test_vcs_requirement_splits_out_of_require_hashes_wheelhouse(tmp_path: Path) -> None:
+    """#3401: VCS deps (prooft @ git+...) must not break pip download --require-hashes."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "uv.lock").write_text("lock-with-vcs\n", encoding="utf-8")
+    log = tmp_path / "commands"
+    prooft_line = (
+        "prooft @ git+https://github.com/forge-ci/prooft"
+        "@a129070b29dfc05fddd4efe39fb151e584c03451"
+    )
+    exported = (
+        "cmake==4.3.2 \\\n"
+        "    --hash=sha256:" + "a" * 64 + "\n"
+        "    # via dev\n"
+        f"{prooft_line}\n"
+        "    # via dev\n"
+        "pytest==8.3.5 \\\n"
+        "    --hash=sha256:" + "b" * 64 + "\n"
+    )
+    (tmp_path / "exported.txt").write_text(exported, encoding="utf-8")
+    uv = tools / "uv"
+    uv.write_text(
+        '#!/usr/bin/env bash\n'
+        'printf "uv %s\\n" "$*" >> "$LOG"\n'
+        'case "$1" in\n'
+        '  sync) [[ " $* " != *" --offline "* ]] ;;\n'
+        '  export) cat "$EXPORTED" ;;\n'
+        '  pip)\n'
+        '    if [[ "$2" == "sync" ]]; then\n'
+        '      req="${!#}"\n'
+        '      if grep -q "git+" "$req"; then\n'
+        '        echo "ERROR: VCS line leaked into hashed sync" >&2\n'
+        '        exit 1\n'
+        '      fi\n'
+        '    elif [[ "$2" == "install" ]]; then\n'
+        '      req="${!#}"\n'
+        '      grep -q "prooft @ git+" "$req" || exit 1\n'
+        '      if [[ "${FAIL_DIRECT:-0}" != 0 ]]; then exit 1; fi\n'
+        '    fi\n'
+        '    ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    python = tools / "python"
+    python.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$1" != -m ]]; then exec "$REAL_PYTHON" "$@"; fi\n'
+        'printf "pip %s\\n" "$*" >> "$LOG"\n'
+        'req="${@: -3:1}"\n'
+        'if grep -q "git+" "$req"; then\n'
+        '  echo "ERROR: Cannot verify hashes for VCS requirements" >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'grep -q "cmake==4.3.2" "$req" || exit 1\n'
+        'grep -q "pytest==8.3.5" "$req" || exit 1\n'
+        'touch "${!#}/cmake-4.3.2-py3-none-manylinux.whl"\n',
+        encoding="utf-8",
+    )
+    for tool in (uv, python):
+        tool.chmod(0o755)
+    env = os.environ | {
+        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+        "REAL_PYTHON": sys.executable,
+        "LOG": str(log),
+        "EXPORTED": str(tmp_path / "exported.txt"),
+        "CLUD_LOCAL_UV_CACHE": "true",
+        "OBS_RUNNER_CACHE": str(tmp_path),
+        "GITHUB_REPOSITORY_ID": "123",
+        "RUNNER_TEMP": str(tmp_path),
+    }
+
+    for slot in ("slot-one", "slot-two"):
+        res = process.run(
+            ["bash", str(SCRIPT)],
+            cwd=tmp_path,
+            env=env | {"UV_CACHE_DIR": slot},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "Installed locked packages from the shared local wheelhouse" in res.stdout
+        assert "using regular uv sync" not in res.stdout
+
+    commands = log.read_text(encoding="utf-8").splitlines()
+    assert sum(cmd.startswith("pip -m pip download ") for cmd in commands) == 1
+    assert sum(cmd.startswith("uv pip sync ") for cmd in commands) == 2
+    assert sum(cmd.startswith("uv pip install --no-deps ") for cmd in commands) == 2
+    assert len(list((tmp_path / "assets").glob("*.tar"))) == 1
+
+    # A direct-install failure on a warm wheelhouse hit falls back to uv sync
+    # without invalidating or re-downloading the verified PyPI wheelhouse.
+    res_fail = process.run(
+        ["bash", str(SCRIPT)],
+        cwd=tmp_path,
+        env=env | {"UV_CACHE_DIR": "slot-three", "FAIL_DIRECT": "1"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Rebuilding invalid local Python wheelhouse" not in res_fail.stdout
+    commands_after = log.read_text(encoding="utf-8").splitlines()
+    assert sum(cmd.startswith("pip -m pip download ") for cmd in commands_after) == 1
+    assert commands_after[-1].startswith("uv sync --frozen")

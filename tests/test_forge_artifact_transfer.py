@@ -1688,3 +1688,137 @@ def test_acquire_lease_polls_409_direct_r2_until_ready() -> None:
         assert len(calls) == 1
     finally:
         MOD._http_json_request = orig_req  # type: ignore[assignment]
+
+
+def test_setup_exec_rerun_attempt_walk_skips_30s_wait_on_attempt_gt_1() -> None:
+    """#3401: rerun attempts (GITHUB_RUN_ATTEMPT > 1) must probe with wait=0."""
+    setup_exec = (
+        Path(__file__).resolve().parent.parent / ".github" / "actions" / "setup-exec" / "action.yml"
+    ).read_text(encoding="utf-8")
+    fetch_section = setup_exec.split("- name: Download bundle from Forge artifact cache\n", 1)[
+        1
+    ].split("- name: Unpack bundle\n", 1)[0]
+    assert '[ "$GITHUB_RUN_ATTEMPT" = "1" ]' in fetch_section
+    assert '[ "$attempt" = "$GITHUB_RUN_ATTEMPT" ] || wait=0' not in fetch_section
+
+
+def test_fetch_rerun_attempt_404_falls_back_cleanly_without_traceback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3401: attempt-2 404 exits cleanly without traceback or 30 s wait, attempt-1 hits."""
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        payload = b"bundle-from-attempt-1"
+        info = tarfile.TarInfo(name="bundle.txt")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    tar_bytes = tar_buf.getvalue()
+    tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+
+    seen_keys: list[str] = []
+
+    class AttemptHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            if self.path.startswith("/v1/lease/"):
+                key = self.path.removeprefix("/v1/lease/")
+                seen_keys.append(key)
+                if "/2/" in key:
+                    body = json.dumps({"error": key, "code": "not_found"}).encode("utf-8")
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if "/1/" in key:
+                    base = f"http://127.0.0.1:{self.server.server_port}"
+                    body = json.dumps(
+                        {"mode": "redirect_r2", "url": f"{base}/blob", "sha256": tar_sha}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path == "/blob":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(tar_bytes)))
+                self.end_headers()
+                self.wfile.write(tar_bytes)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AttemptHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(MOD.shutil, "which", lambda _name: None)
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        out_dir = tmp_path / "bundle-archive"
+
+        t0 = time.monotonic()
+        rc_attempt2 = MOD.main(
+            [
+                "fetch",
+                "--cache-url",
+                base_url,
+                "--daemon-url",
+                "",
+                "--token",
+                "tok",
+                "--key",
+                "clud/49939901522/2/bundle-x86_64-unknown-linux-gnu.tar",
+                "--out",
+                str(out_dir),
+                "--wait-secs",
+                "0",
+                "--extract",
+                "--force-python",
+            ]
+        )
+        elapsed = time.monotonic() - t0
+        captured = capsys.readouterr()
+        assert rc_attempt2 != 0
+        assert elapsed < 5.0
+        assert "status=not_found" in captured.err
+        assert "Traceback" not in captured.err
+
+        rc_attempt1 = MOD.main(
+            [
+                "fetch",
+                "--cache-url",
+                base_url,
+                "--daemon-url",
+                "",
+                "--token",
+                "tok",
+                "--key",
+                "clud/49939901522/1/bundle-x86_64-unknown-linux-gnu.tar",
+                "--out",
+                str(out_dir),
+                "--wait-secs",
+                "0",
+                "--extract",
+                "--force-python",
+            ]
+        )
+        assert rc_attempt1 == 0
+        assert (out_dir / "bundle.txt").read_bytes() == b"bundle-from-attempt-1"
+        assert seen_keys == [
+            "clud/49939901522/2/bundle-x86_64-unknown-linux-gnu.tar",
+            "clud/49939901522/1/bundle-x86_64-unknown-linux-gnu.tar",
+        ]
+    finally:
+        srv.shutdown()
+        srv.server_close()
