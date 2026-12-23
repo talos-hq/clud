@@ -125,7 +125,11 @@ pub fn plan(intent: InstallIntent, modify_path: bool) -> Result<InstallPlan, Str
             if asset.os != current_os() || asset.arch != current_arch() {
                 return Err("selected asset does not match this host".into());
             }
-            if asset.size_bytes > MAX_WHEEL_BYTES {
+            let max_size = match asset.media_type {
+                MediaType::Direct => MAX_BINARY_BYTES,
+                MediaType::Wheel => MAX_WHEEL_BYTES,
+            };
+            if asset.size_bytes > max_size {
                 return Err("selected asset is too large".into());
             }
             Ok(InstallPlan {
@@ -538,8 +542,34 @@ fn validate_asset_url(asset: &ResolvedAsset) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+fn stage_test_loopback(base: &str, asset: &ResolvedAsset, target: &mut File) -> Result<(), String> {
+    let url = format!(
+        "{base}/releases/download/{}/{}",
+        asset.version, asset.filename
+    );
+    let agent = crate::install_stall::agent(0);
+    let response = match agent.get(&url).call() {
+        Ok(value) | Err(crate::http_client::Error::Status(_, value)) => value,
+        Err(error) => return Err(format!("test release download failed: {error}")),
+    };
+    if response.status() != 200 {
+        return Err(format!(
+            "test release download returned HTTP {}",
+            response.status()
+        ));
+    }
+    let mut reader = crate::install_stall::StallReader::new(response.into_reader(), &url)
+        .show_progress("clud installer: download", Some(asset.size_bytes));
+    consume_published_reader(&mut reader, target, asset)
+}
+
 fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), String> {
     validate_asset_url(asset)?;
+    #[cfg(debug_assertions)]
+    if let Some(base) = super::entry::test_installer_base_url()? {
+        return stage_test_loopback(&base, asset, target);
+    }
     if asset.media_type == MediaType::Direct {
         let current = std::env::current_exe().map_err(|error| error.to_string())?;
         #[cfg(feature = "installer-ci-fixture")]

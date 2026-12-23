@@ -411,6 +411,8 @@ class TestDaemonManagedSessionFlags:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
+        started = tmp_path / "detachable-started.json"
+        release = tmp_path / "release-detachable-worker"
         kwargs: dict[str, object] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
@@ -423,8 +425,10 @@ class TestDaemonManagedSessionFlags:
                 "-p",
                 "hello-detachable",
                 "--",
-                "--mock-sleep-ms",
-                "5000",
+                "--mock-started-file",
+                str(started),
+                "--mock-wait-for-file",
+                str(release),
             ],
             stdout=process.PIPE,
             stderr=process.PIPE,
@@ -435,7 +439,38 @@ class TestDaemonManagedSessionFlags:
         )
 
         try:
-            session_id = read_session_id(proc)
+            try:
+                session_id = read_session_id(proc)
+                wait_for_file(started, timeout=30.0)
+                listed = process.run(
+                    [str(clud_binary), "list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+                assert listed.returncode == 0
+                assert session_id not in listed.stdout
+
+                if sys.platform == "win32":
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    proc.send_signal(signal.SIGINT)
+                assert proc.stdin is not None
+                proc.stdin.write("y\n")
+                proc.stdin.flush()
+                wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+            assert proc.returncode == 0
+
+            metadata = session_metadata(state_dir, session_id)
+            assert metadata["exit_code"] is None
+            assert metadata["root_pid"] is not None
+            assert pid_is_alive(metadata["root_pid"])
             listed = process.run(
                 [str(clud_binary), "list"],
                 capture_output=True,
@@ -444,45 +479,18 @@ class TestDaemonManagedSessionFlags:
                 env=env,
             )
             assert listed.returncode == 0
-            assert session_id not in listed.stdout
+            assert session_id in listed.stdout
 
-            time.sleep(0.5)
-            if sys.platform == "win32":
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
-                proc.send_signal(signal.SIGINT)
-            assert proc.stdin is not None
-            proc.stdin.write("y\n")
-            proc.stdin.flush()
-            wait_for_exit(proc, timeout=10)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
-
-        assert proc.returncode == 0
-
-        metadata = session_metadata(state_dir, session_id)
-        assert metadata["exit_code"] is None
-        assert metadata["root_pid"] is not None
-        assert pid_is_alive(metadata["root_pid"])
-        listed = process.run(
-            [str(clud_binary), "list"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=env,
-        )
-        assert listed.returncode == 0
-        assert session_id in listed.stdout
-
-        try:
+            release.write_text("release", encoding="utf-8")
             report = attach_for_report(
                 clud_binary, env, state_dir, session_id, "hello-detachable"
             )
             assert "hello-detachable" in report["args"]
         finally:
-            kill_daemon_for_session(state_dir, session_id)
+            if not release.exists():
+                release.write_text("release", encoding="utf-8")
+            if "session_id" in locals():
+                kill_daemon_for_session(state_dir, session_id)
 
     def test_detachable_noninteractive_ctrl_c_backgrounds_session(
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path

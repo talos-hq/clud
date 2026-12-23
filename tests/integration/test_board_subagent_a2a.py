@@ -251,7 +251,13 @@ def test_idle_lease_expires_without_renewal_from_board_read_or_post(
 
         expired = _wait_card_state(bridge, "worker-a", "idle", timeout=5.0)
         assert expired["lease_remaining_ms"] == 0
-        assert expired["idle_ms"] > 0
+        # Expiry occurs at `now_ms >= lease_expires_ms`; observing on the exact
+        # boundary millisecond reports `idle_ms == 0` (#3411).
+        assert expired["idle_ms"] >= 0
+        if expired["idle_ms"] == 0:
+            time.sleep(0.05)
+            later = _wait_card_state(bridge, "worker-a", "idle", timeout=5.0)
+            assert later["idle_ms"] > 0
 
         # Repo occupancy now shows idle, NOT occupied.
         rows = json.loads(asyncio.run(bridge.board_repos(cwd=str(repo))))["repos"]

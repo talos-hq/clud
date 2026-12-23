@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import http.server
 import json
 import os
+import platform
 import re
 import select
 import shutil
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -602,17 +606,217 @@ def test_zsh_custom_zdotdir_activation(tmp_path: Path) -> None:
     assert_fresh_shell_lookup(shell, env, home / ".local" / "bin" / "clud")
 
 
+def _host_os_arch() -> tuple[str, str]:
+    os_name = (
+        "windows" if sys.platform == "win32" else "darwin" if sys.platform == "darwin" else "linux"
+    )
+    arch_raw = platform.machine().lower()
+    arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(
+        arch_raw, arch_raw
+    )
+    return os_name, arch
+
+
+def _hash_file_sha256(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(256 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _catalog_row(
+    os_name: str,
+    arch: str,
+    version: str,
+    size_bytes: int,
+    sha256: str,
+) -> tuple[str, dict]:
+    if os_name == "windows":
+        filename = f"clud-{version}-{arch}-pc-windows-msvc.exe"
+        row: dict = {"platform": {"os": "windows", "arch": arch}}
+    elif os_name == "darwin":
+        filename = f"clud-{version}-{arch}-apple-darwin"
+        row = {"platform": {"os": "darwin", "arch": arch}}
+    else:
+        filename = f"clud-{version}-{arch}-unknown-linux-gnu"
+        row = {
+            "platform": {"os": "linux", "arch": arch, "libc": "glibc"},
+            "variant": {"flavor": "gnu"},
+        }
+    row["asset"] = {
+        "filename": filename,
+        "media_type": "application/octet-stream",
+        "size_bytes": size_bytes,
+        "sha256": sha256,
+        "urls": [f"https://github.com/talos-hq/clud/releases/download/{version}/{filename}"],
+        "provides": ["clud"],
+    }
+    return filename, row
+
+
+def _build_loopback_catalog(
+    older_version: str,
+    newer_version: str,
+    host_os: str,
+    host_arch: str,
+    size_bytes: int,
+    sha256: str,
+) -> tuple[bytes, str]:
+    targets = [
+        ("windows", "x86_64"),
+        ("windows", "aarch64"),
+        ("darwin", "x86_64"),
+        ("darwin", "aarch64"),
+        ("linux", "x86_64"),
+        ("linux", "aarch64"),
+    ]
+    selected_filename = ""
+    older_rows = []
+    newer_rows = []
+    for os_name, arch in targets:
+        is_host = (os_name, arch) == (host_os, host_arch)
+        row_size = size_bytes if is_host else 64
+        row_sha = sha256 if is_host else "0" * 64
+        fname, row = _catalog_row(os_name, arch, older_version, row_size, row_sha)
+        if is_host:
+            selected_filename = fname
+        older_rows.append(row)
+        _, newer_row = _catalog_row(os_name, arch, newer_version, 64, "0" * 64)
+        newer_rows.append(newer_row)
+    document = {
+        "$schema": "https://zackees.github.io/manifest.json/v1/manifest.schema.json",
+        "kind": "Catalog",
+        "schema_version": 1,
+        "tool": "clud",
+        "online_url": "https://talos-hq.github.io/clud/install/manifest.json",
+        "channels": {"latest-stable": newer_version},
+        "releases": [
+            {
+                "version": newer_version,
+                "published_at": "2026-12-01T00:00:00Z",
+                "platforms": newer_rows,
+            },
+            {
+                "version": older_version,
+                "published_at": "2026-11-01T00:00:00Z",
+                "platforms": older_rows,
+            },
+        ],
+    }
+    return json.dumps(document).encode("utf-8"), selected_filename
+
+
+@contextmanager
+def _loopback_installer_fixture(
+    binary: Path, older_version: str
+):
+    host_os, host_arch = _host_os_arch()
+    sha256, size_bytes = _hash_file_sha256(binary)
+    major = int(older_version.split(".", 1)[0])
+    newer_version = f"{major + 1}.0.0"
+    manifest_bytes, filename = _build_loopback_catalog(
+        older_version, newer_version, host_os, host_arch, size_bytes, sha256
+    )
+    asset_path = f"/releases/download/{older_version}/{filename}"
+    requested_paths: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested_paths.append(self.path)
+            if self.path == "/install/manifest.json":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(manifest_bytes)))
+                self.end_headers()
+                self.wfile.write(manifest_bytes)
+            elif self.path == asset_path:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size_bytes))
+                self.end_headers()
+                with binary.open("rb") as handle:
+                    shutil.copyfileobj(handle, self.wfile, length=256 * 1024)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        yield f"http://127.0.0.1:{port}", asset_path, requested_paths
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_exact_older_release_downloads_selected_executable(installer_target) -> None:
     env, destination = installer_target
-    prior_version = os.environ.get("CLUD_TEST_PRIOR_VERSION", "2.8.13")
-    result = run_process(
-        [str(clud_binary()), "--installer", "--install-version", prior_version, "--yes"],
+    if os.environ.get("CLUD_INSTALLER_CI_FIXTURE_DIR"):
+        prior_version = os.environ.get("CLUD_TEST_PRIOR_VERSION", "2.8.13")
+        result = run_process(
+            [str(clud_binary()), "--installer", "--install-version", prior_version, "--yes"],
+            env=env,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert destination.is_file(), result.stderr.decode(errors="replace")
+        selected = run_process(
+            [str(destination), "--version"],
+            env=env,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert selected.returncode == 0, selected.stderr.decode(errors="replace")
+        assert selected.stdout.strip() == f"clud {prior_version}".encode()
+        return
+
+    # Unit lane: exercise the exact-older-release HTTP download path against a
+    # local loopback manifest + executable fixture so unit tests make zero live
+    # external requests to talos-hq.github.io or github.com (#3411).
+    binary = clud_binary()
+    version_out = run_process(
+        [str(binary), "--version"],
         env=env,
         capture_output=True,
-        timeout=120,
-        check=False,
-    )
+        timeout=15,
+        check=True,
+    ).stdout.decode("utf-8").strip()
+    assert version_out.startswith("clud "), version_out
+    prior_version = version_out.removeprefix("clud ")
+
+    with _loopback_installer_fixture(binary, prior_version) as (
+        base_url,
+        asset_path,
+        requested_paths,
+    ):
+        offline_env = {
+            **env,
+            "CLUD_TEST_INSTALLER_BASE_URL": base_url,
+            "NO_PROXY": "127.0.0.1,localhost",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+        }
+        result = run_process(
+            [str(binary), "--installer", "--install-version", prior_version, "--yes"],
+            env=offline_env,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert "/install/manifest.json" in requested_paths, requested_paths
+    assert asset_path in requested_paths, requested_paths
     assert destination.is_file(), result.stderr.decode(errors="replace")
     selected = run_process(
         [str(destination), "--version"],

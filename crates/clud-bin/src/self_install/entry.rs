@@ -537,6 +537,68 @@ fn terminal_available() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
+/// Debug-only loopback base URL for offline installer unit tests (#3411).
+/// Compiled out of release binaries and restricted to `http://127.0.0.1:<port>`
+/// or `http://[::1]:<port>` so production builds never accept an HTTP override.
+#[cfg(debug_assertions)]
+pub(super) fn test_installer_base_url() -> Result<Option<String>, String> {
+    let Some(raw) = std::env::var_os("CLUD_TEST_INSTALLER_BASE_URL") else {
+        return Ok(None);
+    };
+    let raw = raw
+        .into_string()
+        .map_err(|_| "CLUD_TEST_INSTALLER_BASE_URL is not valid UTF-8")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_test_loopback_base_url(trimmed).map(Some)
+}
+
+#[cfg(debug_assertions)]
+fn parse_test_loopback_base_url(raw: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|error| format!("invalid CLUD_TEST_INSTALLER_BASE_URL: {error}"))?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if parsed.scheme() != "http"
+        || !loopback
+        || parsed.port().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "CLUD_TEST_INSTALLER_BASE_URL must be an explicit http:// loopback origin with port"
+                .into(),
+        );
+    }
+    Ok(raw.trim_end_matches('/').to_owned())
+}
+
+#[cfg(debug_assertions)]
+fn fetch_test_loopback_catalog(base: &str) -> Result<Catalog, String> {
+    let url = format!("{base}/install/manifest.json");
+    let response = crate::http_client::AgentBuilder::new()
+        .timeout(Duration::from_secs(12))
+        .redirects(0)
+        .build()
+        .get(&url)
+        .call()
+        .map_err(|error| format!("test catalog fetch failed: {error}"))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_CATALOG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("test catalog read failed: {error}"))?;
+    Catalog::parse(&bytes)
+}
+
 fn fetch_catalog() -> Result<Catalog, String> {
     #[cfg(feature = "installer-ci-fixture")]
     if let Some(directory) = std::env::var_os("CLUD_INSTALLER_CI_FIXTURE_DIR") {
@@ -547,6 +609,10 @@ fn fetch_catalog() -> Result<Catalog, String> {
             return Err("candidate catalog exceeds size limit".into());
         }
         return Catalog::parse(&bytes);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(base) = test_installer_base_url()? {
+        return fetch_test_loopback_catalog(&base);
     }
     if let Some(tag) = std::env::var_os("CLUD_INSTALLER_CANDIDATE_TAG") {
         let tag = tag
@@ -663,11 +729,19 @@ fn host() -> Result<Host, String> {
         "aarch64" => Arch::Aarch64,
         value => return Err(format!("unsupported host architecture: {value}")),
     };
-    Ok(Host {
-        os,
-        arch,
-        gnu: gnu_eligibility(arch),
-    })
+    let gnu = {
+        #[cfg(debug_assertions)]
+        if os == Os::Linux && test_installer_base_url().ok().flatten().is_some() {
+            GnuEligibility::VerifiedGlibc217
+        } else {
+            gnu_eligibility(arch)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            gnu_eligibility(arch)
+        }
+    };
+    Ok(Host { os, arch, gnu })
 }
 
 fn gnu_eligibility(arch: Arch) -> GnuEligibility {
@@ -930,5 +1004,31 @@ mod tests {
             1
         );
         assert!(called);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_loopback_base_url_accepts_only_explicit_loopback_http() {
+        assert_eq!(
+            parse_test_loopback_base_url("http://127.0.0.1:43210/").unwrap(),
+            "http://127.0.0.1:43210"
+        );
+        assert_eq!(
+            parse_test_loopback_base_url("http://[::1]:43210").unwrap(),
+            "http://[::1]:43210"
+        );
+        for rejected in [
+            "https://127.0.0.1:43210",
+            "http://127.0.0.1",
+            "http://localhost:43210",
+            "http://example.com:43210",
+            "http://user@127.0.0.1:43210",
+            "http://127.0.0.1:43210?x=1",
+        ] {
+            assert!(
+                parse_test_loopback_base_url(rejected).is_err(),
+                "must reject {rejected}"
+            );
+        }
     }
 }
