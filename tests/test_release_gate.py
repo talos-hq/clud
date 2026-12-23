@@ -19,8 +19,10 @@ def test_pages_deployment_selects_one_artifact_after_a_rerun(
 ) -> None:
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
     jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)", text))
-    upload = jobs[upload_job].split("uses: actions/upload-pages-artifact@v3\n", 1)[1]
-    deploy = jobs[deploy_job].split("uses: actions/deploy-pages@v4\n", 1)[1]
+    upload = re.split(
+        r"uses: actions/upload-pages-artifact@[^\n]+\n", jobs[upload_job], maxsplit=1
+    )[1]
+    deploy = re.split(r"uses: actions/deploy-pages@[^\n]+\n", jobs[deploy_job], maxsplit=1)[1]
     upload_inputs = upload.split("\n      - ", 1)[0]
     deploy_inputs = deploy.split("\n      - ", 1)[0]
     upload_name = re.search(r"(?m)^          name: (.+)$", upload_inputs)

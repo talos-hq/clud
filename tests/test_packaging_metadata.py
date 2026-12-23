@@ -325,15 +325,24 @@ def test_ci_setup_soldr_cooks_only_with_the_build_target() -> None:
 
 
 def test_soldr_workflows_can_quarantine_yanked_dependency_caches() -> None:
-    """Every entrypoint that reaches setup-soldr grants exact-cache deletion."""
+    """Top-level workflows stay least-privilege; jobs reaching setup-soldr grant actions: write."""
     for relative in (
         ".github/workflows/ci.yml",
         ".github/workflows/auto-release.yml",
     ):
         text = (ROOT / relative).read_text(encoding="utf-8")
-        permissions = text.split("permissions:", 1)[1].split("\njobs:", 1)[0]
-        assert "contents: read" in permissions, relative
-        assert "actions: write" in permissions, relative
+        top_permissions = text.split("permissions:", 1)[1].split("\njobs:", 1)[0]
+        assert "contents: read" in top_permissions, relative
+        assert "actions: write" not in top_permissions, relative
+        assert "id-token: write" not in top_permissions, relative
+
+    build_target = (ROOT / ".github" / "workflows" / "_build-target.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "actions: write" in build_target.split("\njobs:\n", 1)[1]
+    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    lint_job = ci_yml.split("\n  lint:\n", 1)[1].split("\n  pool-builds:\n", 1)[0]
+    assert "actions: write" in lint_job
 
 
 def test_ci_setup_soldr_cook_profile_matches_the_real_build() -> None:
@@ -404,17 +413,24 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
                 assert f"{key}: ${{{{" in block, f"{name}: {key} not exported"
 
     # Reusable workflows that (transitively) reach a cache step.
+    # SEC-001: callers must forward explicit S3 secrets rather than `secrets: inherit`.
     reaching = {"_build-target.yml", "ci.yml", "installer-check.yml"}
     for path in workflows.glob("*.yml"):
         text = path.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*secrets:\s*inherit\s*$", text, re.M), (
+            f"{path.name}: must forward explicit secrets instead of `secrets: inherit` (SEC-001)"
+        )
         for match in re.finditer(
             r"^    uses: \./\.github/workflows/(\S+)\n((?:    #.*\n)*)(    \S.*)?$", text, re.M
         ):
             if match.group(1) not in reaching:
                 continue
             job = text[match.start() :].split("\n\n  ")[0]
-            assert re.search(r"^    secrets: inherit$", job, re.M), (
-                f"{path.name}: caller of {match.group(1)} lacks `secrets: inherit`"
+            assert "SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}" in job, (
+                f"{path.name}: caller of {match.group(1)} lacks explicit SOLDR_S3_CACHE_ACCESS_KEY"
+            )
+            assert "SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}" in job, (
+                f"{path.name}: caller of {match.group(1)} lacks explicit SOLDR_S3_CACHE_SECRET_KEY"
             )
         for match in re.finditer(
             r"uses: \./\.github/actions/setup-build\n((?:\s+.*\n){1,12})", text
@@ -428,8 +444,8 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
 
 
 def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> None:
-    """#3176/#3208/#3251: setup-soldr pin (shared cook-store + Dell override) and 50 GiB caps."""
-    expected_sha = "8c656d965ab303ec48d99d1c57bc00c9e7ad453a"
+    """#3176/#3208/#3251/#3418: setup-soldr pin (shared cook-store) and 50 GiB caps."""
+    expected_sha = "4e36f66d57768af8bb8ad83add80fd092fee4ef3"
     for path in _setup_soldr_sources():
         text = path.read_text(encoding="utf-8")
         pins = re.findall(r"forge-ci/setup-soldr@([0-9a-f]{40})", text)

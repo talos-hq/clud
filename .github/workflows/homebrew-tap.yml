@@ -5,17 +5,8 @@ name: Homebrew tap
 # retryable on its own. This workflow only reads the release; it never gates,
 # re-runs or changes it.
 on:
-  # Auto Release promotes with GITHUB_TOKEN, and GitHub starts no workflow for
-  # a release event made by that token. Completion of the release run is the
-  # automatic trigger; the job takes the tag from that run (its head_branch),
-  # never from releases/latest, which can lag the promotion. A failed or
-  # rolled-back run, or a proof run without a stable release, is a no-op.
-  workflow_run:
-    workflows: [Auto Release]
-    types: [completed]
   # Channel-agnostic signal emitted by Auto Release after released acceptance
-  # passes using the clud-refresh App token. Covers tag-ref workflow_dispatch
-  # runs where GitHub does not reliably fire workflow_run on the default branch.
+  # passes using the clud-refresh App token.
   repository_dispatch:
     types: [stable-release-accepted]
   # A promotion to stable made by a person or a non-GITHUB_TOKEN credential.
@@ -51,10 +42,6 @@ jobs:
           DISPATCH_TAG: ${{ inputs.tag }}
           REPO_DISPATCH_TAG: ${{ github.event.client_payload.tag }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
-          # Auto Release is dispatched on (or pushed as) the tag, so the run's
-          # head_branch is the tag it released, e.g. 2.8.69.
-          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
-          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           skip() { echo "$1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
           # Never read the latest-release endpoint: right after promotion it can
@@ -64,23 +51,15 @@ jobs:
             workflow_dispatch) tag="$DISPATCH_TAG" ;;
             repository_dispatch) tag="$REPO_DISPATCH_TAG" ;;
             release) tag="$EVENT_TAG" ;;
-            workflow_run)
-              # A failed run, including one whose rollback-public demoted the
-              # release, leaves the tap alone.
-              [ "$RUN_CONCLUSION" = success ] || skip "Auto Release concluded '$RUN_CONCLUSION'; the tap is left alone"
-              tag="$RUN_TAG" ;;
             *) echo "::error::unexpected event $EVENT"; exit 1 ;;
           esac
           test -n "$tag" || { echo "::error::no release tag to publish"; exit 1; }
           if ! state=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '"\(.draft) \(.prerelease)"'); then
-            # A proof run on a branch has no release; dispatch with the tag to repair.
-            [ "$EVENT" = workflow_run ] && skip "::warning::$tag has no GitHub Release; nothing to publish (dispatch this workflow with the tag to repair)"
             echo "::error::$tag has no GitHub Release"
             exit 1
           fi
           if [ "$state" != "false false" ]; then
             msg="$tag is not a published stable release (draft prerelease = $state); the tap only carries stable releases"
-            [ "$EVENT" = workflow_run ] && skip "$msg"
             echo "::error::$msg"
             exit 1
           fi
@@ -88,11 +67,11 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
       # The formula generator is read at the release tag, not at main.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.tag.outputs.skip == 'false'
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.tag.outputs.skip == 'false'
         with:
           python-version: "3.13"

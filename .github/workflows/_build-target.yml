@@ -103,6 +103,26 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      SOLDR_S3_CACHE_ACCESS_KEY:
+        required: false
+      SOLDR_S3_CACHE_SECRET_KEY:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_SIGNING_ENDPOINT:
+        required: false
+      AZURE_SIGNING_ACCOUNT:
+        required: false
+      AZURE_SIGNING_PROFILE:
+        required: false
+      AZURE_SIGN_PUBLISHER:
+        required: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: build-target-${{ inputs.target }}-${{ inputs.profile }}-${{ github.run_id }}
@@ -113,6 +133,10 @@ jobs:
     name: ${{ inputs.target }}
     runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}
     timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
     env:
       RUST_BACKTRACE: "1"
       # Incremental buys nothing on a fresh-checkout CI job -- there is no prior
@@ -185,7 +209,7 @@ jobs:
 
       - name: Checkout source
         if: ${{ steps.attested.outputs.proven != 'true' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_ref || github.sha }}
@@ -327,7 +351,7 @@ jobs:
 
       - name: Upload static musl clud
         if: ${{ inputs.standalone-artifact != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.standalone-artifact }}
           path: standalone/clud-*
@@ -345,7 +369,7 @@ jobs:
 
       - name: Upload native PR candidate
         if: ${{ github.event_name == 'pull_request' && inputs.candidate-artifact != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.candidate-artifact }}
           overwrite: true
@@ -645,7 +669,7 @@ jobs:
 
       - name: Upload bundle (GitHub Artifacts fallback)
         if: ${{ inputs.bundle && inputs.publish-bundle && steps.forge-bundle-upload.outputs.uploaded != 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bundle-${{ inputs.target }}
           path: bundle-archive/*
@@ -655,7 +679,7 @@ jobs:
 
       - name: Upload dist artifacts
         if: ${{ inputs.wheel-artifact != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.wheel-artifact }}
           path: dist/*
@@ -669,7 +693,7 @@ jobs:
       # artifact, and `wheels-*` is the only pattern publish-pypi downloads.
       - name: Upload debug info
         if: ${{ inputs.profile == 'release' && (inputs.wheel-artifact != '' || inputs.standalone-artifact != '') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: debuginfo-${{ inputs.target }}
           path: |
@@ -696,7 +720,7 @@ jobs:
 
       - name: Upload failure logs
         if: ${{ always() && (failure() || cancelled()) }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: failure-logs-build-${{ inputs.target }}
           path: |
