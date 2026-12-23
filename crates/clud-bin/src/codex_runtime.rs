@@ -6,6 +6,9 @@ pub const FALLBACK_LUNA: &str = "gpt-6-luna";
 pub const FALLBACK_TERRA: &str = "gpt-5.6-terra";
 pub const FALLBACK_DEFAULT_EFFORT: crate::provider_catalog::EffortLevel =
     crate::provider_catalog::EffortLevel::Medium;
+/// `0`, `false`, `off` or `no` disables remote model-manifest network fetches
+/// when `CLUD_MODEL_MANIFEST_URL` is not explicitly set (#3406).
+pub const DISABLE_MANIFEST_ENV: &str = "CLUD_MODEL_MANIFEST";
 const BUNDLED_MODELS: &str = include_str!("../assets/codex-models.json");
 const CACHE_PATH: &str = ".clud/cache/models/manifest.json";
 const LAST_GOOD_PATH: &str = ".clud/cache/models/last-good.json";
@@ -1054,6 +1057,15 @@ fn manifest_or_cached(
     }
 }
 
+fn manifest_fetch_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
 fn load_choice() -> Choice {
     if cfg!(test) {
         return choose(None, None, &[]);
@@ -1061,6 +1073,8 @@ fn load_choice() -> Choice {
     let url_override = std::env::var("CLUD_MODEL_MANIFEST_URL")
         .ok()
         .filter(|value| !value.trim().is_empty());
+    let fetch_disabled = url_override.is_none()
+        && manifest_fetch_disabled(std::env::var(DISABLE_MANIFEST_ENV).ok().as_deref());
     let path = url_override.is_none().then(cache_path).flatten();
     let cached = path.as_deref().and_then(read_cached);
     let good_path = url_override.is_none().then(last_good_path).flatten();
@@ -1073,7 +1087,7 @@ fn load_choice() -> Choice {
         Some(candidate) => cache_fresh(&attempt_path(candidate)),
         None => false,
     };
-    let served = if fresh || recently_attempted {
+    let served = if fresh || recently_attempted || fetch_disabled {
         cached.clone()
     } else {
         if let Some(path) = path.as_deref() {
@@ -1156,6 +1170,16 @@ mod tests {
             "defaults": {"codex": {"model": sol, "effort": "low"}}
         });
         Manifest::parse(document.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn manifest_fetch_disabled_recognizes_offline_values() {
+        for disabled in ["0", "false", "FALSE", " off ", "no"] {
+            assert!(manifest_fetch_disabled(Some(disabled)), "{disabled:?}");
+        }
+        for enabled in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+            assert!(!manifest_fetch_disabled(enabled), "{enabled:?}");
+        }
     }
 
     #[test]

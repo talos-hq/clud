@@ -14,7 +14,16 @@
 //! could never run on a busy machine (#3170). `uv run` remains only as the
 //! fallback when the venv cannot be built.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use crate::sync::{Deadline, Mutex};
+
+/// Explicit Python interpreter for the MCP bridge (e.g. a pre-synced test
+/// `.venv` Python when `clud` is copied into a throwaway directory, #3406).
+pub(crate) const BRIDGE_PYTHON_ENV: &str = "CLUD_MCP_BRIDGE_PYTHON";
 
 /// MCP server name the agent sees its tools under (`mcp__clud__*`).
 pub(crate) const SERVER_NAME: &str = "clud";
@@ -73,70 +82,132 @@ const BRIDGE_SOURCES: [(&str, &str); 5] = [
 /// One `=`-bound token on purpose: Claude declares `--mcp-config <configs...>`
 /// as variadic, so the space-separated form would swallow a later `-p` prompt.
 pub(super) fn claude_mcp_config_arg(exe_dir: &Path, dry_run: bool) -> Option<String> {
-    let (path_env, state_root) = bridge_host()?;
-    config_arg_for(exe_dir, &path_env, &state_root, dry_run)
+    let host = bridge_host()?;
+    config_arg_for_host(exe_dir, &host, dry_run)
 }
 
 /// Why the agent will not see `mcp__clud__*` tools, with the fix, or `None`
 /// when the bridge can run (#2521).
 pub(crate) fn bridge_missing_notice(exe_dir: &Path) -> Option<String> {
-    let (path_env, state_root) = bridge_host().unwrap_or_default();
-    notice_for(exe_dir, &path_env, &state_root)
+    let host = bridge_host().unwrap_or_default();
+    notice_for_host(exe_dir, &host)
 }
 
-fn bridge_host() -> Option<(String, PathBuf)> {
+#[derive(Default)]
+struct BridgeHost {
+    path_env: String,
+    state_root: PathBuf,
+    override_python: Option<PathBuf>,
+}
+
+fn env_override_python() -> Option<PathBuf> {
+    std::env::var(BRIDGE_PYTHON_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+fn bridge_host() -> Option<BridgeHost> {
     // Unit tests pin exact argv and pass their own host to `config_arg_for`;
     // a `uv` on the machine running them must not join every launch plan.
     if cfg!(test) {
         return None;
     }
     let state_root = crate::home::user_home()?.join(".clud").join("state");
-    Some((std::env::var("PATH").unwrap_or_default(), state_root))
+    Some(BridgeHost {
+        path_env: std::env::var("PATH").unwrap_or_default(),
+        state_root,
+        override_python: env_override_python(),
+    })
 }
 
 /// The bridge's stdio server entry for the running host, or `None` under unit
 /// tests or when neither sibling python nor `uv` is available.
 pub(crate) fn bridge_server() -> Option<(PathBuf, serde_json::Value)> {
-    let (path_env, state_root) = bridge_host()?;
+    let host = bridge_host()?;
     let exe_dir = current_exe_dir()?;
-    let server = server_for(&exe_dir, &path_env, &state_root)?;
+    let server = server_for_host(&exe_dir, &host, false)?;
     Some((exe_dir, server))
 }
 
-/// The bridge's stdio server entry, as Claude's `--mcp-config` spells it.
-pub(crate) fn server_for(
-    exe_dir: &Path,
-    path_env: &str,
-    state_root: &Path,
-) -> Option<serde_json::Value> {
-    server_for_mode(exe_dir, path_env, state_root, false)
+fn server_for_host(exe_dir: &Path, host: &BridgeHost, dry_run: bool) -> Option<serde_json::Value> {
+    server_for_mode_with_override(
+        exe_dir,
+        &host.path_env,
+        &host.state_root,
+        host.override_python.as_deref(),
+        dry_run,
+    )
 }
 
+#[cfg(test)]
 fn server_for_mode(
     exe_dir: &Path,
     path_env: &str,
     state_root: &Path,
     dry_run: bool,
 ) -> Option<serde_json::Value> {
-    match bridge_python(exe_dir) {
-        Some(python) => Some(serde_json::json!({
+    server_for_mode_with_override(exe_dir, path_env, state_root, None, dry_run)
+}
+
+fn server_for_mode_with_override(
+    exe_dir: &Path,
+    path_env: &str,
+    state_root: &Path,
+    override_python: Option<&Path>,
+    dry_run: bool,
+) -> Option<serde_json::Value> {
+    if let Some(python) = bridge_python(exe_dir) {
+        return Some(serde_json::json!({
             "type": "stdio",
             "command": python.to_string_lossy(),
             "args": ["-m", "clud.mcp_server"],
-        })),
-        None => native_server(exe_dir, path_env, state_root, dry_run),
+        }));
     }
+    if let Some(python) = override_python.filter(|path| path.is_file()) {
+        return embedded_python_server(exe_dir, python, state_root, dry_run);
+    }
+    native_server(exe_dir, path_env, state_root, dry_run)
+}
+
+fn embedded_python_server(
+    exe_dir: &Path,
+    python: &Path,
+    state_root: &Path,
+    dry_run: bool,
+) -> Option<serde_json::Value> {
+    let package_root = if dry_run {
+        bridge_package_root(state_root)
+    } else {
+        unpack_bridge(state_root).ok()?
+    };
+    let clud = if crate::platform::host::WINDOWS {
+        "clud.exe"
+    } else {
+        "clud"
+    };
+    Some(serde_json::json!({
+        "type": "stdio",
+        "command": python.to_string_lossy(),
+        "args": ["-P", "-m", "clud.mcp_server"],
+        "env": {
+            "PYTHONPATH": package_root.to_string_lossy(),
+            "CLUD_BIN": exe_dir.join(clud).to_string_lossy(),
+        },
+    }))
 }
 
 /// `-c mcp_servers.clud.*` overrides registering the bridge with Codex, so a
 /// codex agent (e.g. a `session_start` sub-agent) gets the board tools too.
 /// Empty when the bridge cannot run.
 pub(super) fn codex_bridge_overrides(dry_run: bool) -> Vec<String> {
-    let Some((path_env, state_root)) = bridge_host() else {
+    let Some(host) = bridge_host() else {
         return Vec::new();
     };
     current_exe_dir()
-        .and_then(|exe_dir| server_for_mode(&exe_dir, &path_env, &state_root, dry_run))
+        .and_then(|exe_dir| server_for_host(&exe_dir, &host, dry_run))
         .map(|server| codex_overrides_for(&server))
         .unwrap_or_default()
 }
@@ -230,6 +301,12 @@ fn format_mcp_config_arg(server: &serde_json::Value) -> String {
     format!("--mcp-config={escaped}")
 }
 
+fn config_arg_for_host(exe_dir: &Path, host: &BridgeHost, dry_run: bool) -> Option<String> {
+    let server = server_for_host(exe_dir, host, dry_run)?;
+    Some(format_mcp_config_arg(&server))
+}
+
+#[cfg(test)]
 fn config_arg_for(
     exe_dir: &Path,
     path_env: &str,
@@ -353,6 +430,42 @@ fn venv_ready(venv: &Path) -> bool {
         .is_some_and(|(_, home)| Path::new(home.trim()).is_dir())
 }
 
+static FAILED_VENVS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+const FAILED_VENV_LOCK_BUDGET: Duration = Duration::from_secs(1);
+
+fn failed_venvs() -> &'static Mutex<HashSet<PathBuf>> {
+    FAILED_VENVS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Process-level negative cache: a launch calls `build_launch_plan_for_target`
+/// more than once (preflight admission + final launch), so a failing `uv venv`
+/// / `uv pip install` must not be retried twice in the same process (#3406).
+fn materialize_venv_cached(
+    uv: &Path,
+    venv: &Path,
+    failed: &Mutex<HashSet<PathBuf>>,
+    build: impl FnOnce(&Path, &Path) -> bool,
+) -> bool {
+    if let Ok(guard) = failed.lock_for(
+        Deadline::after(FAILED_VENV_LOCK_BUDGET),
+        FAILED_VENV_LOCK_BUDGET,
+    ) {
+        if guard.contains(venv) {
+            return false;
+        }
+    }
+    if build(uv, venv) {
+        return true;
+    }
+    if let Ok(mut guard) = failed.lock_for(
+        Deadline::after(FAILED_VENV_LOCK_BUDGET),
+        FAILED_VENV_LOCK_BUDGET,
+    ) {
+        guard.insert(venv.to_path_buf());
+    }
+    false
+}
+
 /// Builds the bridge venv with two short-lived `uv` calls (`uv venv`, then
 /// `uv pip install`), serialized across concurrent launches by a file lock.
 /// Returns whether the venv is ready. No total deadline: like other installs
@@ -362,6 +475,10 @@ fn materialize_venv(uv: &Path, venv: &Path) -> bool {
     if cfg!(test) {
         return false;
     }
+    materialize_venv_cached(uv, venv, failed_venvs(), materialize_venv_uncached)
+}
+
+fn materialize_venv_uncached(uv: &Path, venv: &Path) -> bool {
     let Some(parent) = venv.parent() else {
         return false;
     };
@@ -448,6 +565,13 @@ fn bridge_available(exe_dir: &Path, path_env: &str, state_root: &Path) -> bool {
     bridge_python(exe_dir).is_some()
         || venv_ready(&bridge_venv_dir(state_root))
         || crate::shim_uv::discover_uv(path_env, state_root).is_some()
+}
+
+fn notice_for_host(exe_dir: &Path, host: &BridgeHost) -> Option<String> {
+    if host.override_python.as_deref().is_some_and(Path::is_file) {
+        return None;
+    }
+    notice_for(exe_dir, &host.path_env, &host.state_root)
 }
 
 fn notice_for(exe_dir: &Path, path_env: &str, state_root: &Path) -> Option<String> {
@@ -878,5 +1002,74 @@ mod tests {
             server["command"].as_str().unwrap(),
             dir.path().join(name).to_string_lossy()
         );
+    }
+
+    #[test]
+    fn failed_venv_materialization_is_negatively_cached_per_process() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let uv_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = path_with_fake_uv(uv_dir.path());
+        let failed = Mutex::new(HashSet::new());
+        let attempts = std::cell::Cell::new(0usize);
+
+        for _ in 0..2 {
+            let server =
+                native_server_with(exe_dir.path(), &path, state.path(), false, |uv, venv| {
+                    materialize_venv_cached(uv, venv, &failed, |_, _| {
+                        attempts.set(attempts.get() + 1);
+                        false
+                    })
+                })
+                .unwrap();
+            assert!(server["command"].as_str().unwrap().contains("uv"));
+        }
+        assert_eq!(
+            attempts.get(),
+            1,
+            "failed venv materialization must be attempted at most once per process"
+        );
+    }
+
+    #[test]
+    fn override_bridge_python_skips_uv_and_venv_materialization() {
+        let exe_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let py_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let python = py_dir.path().join("python");
+        std::fs::write(&python, b"").unwrap();
+
+        let server =
+            server_for_mode_with_override(exe_dir.path(), "", state.path(), Some(&python), false)
+                .expect("override bridge python");
+        assert_eq!(
+            server["command"].as_str().unwrap(),
+            python.to_string_lossy()
+        );
+        assert_eq!(args_of(&server), ["-P", "-m", "clud.mcp_server"]);
+        let root = PathBuf::from(server["env"]["PYTHONPATH"].as_str().unwrap());
+        assert!(root.join("clud").join("mcp_server.py").is_file());
+
+        let host = BridgeHost {
+            path_env: String::new(),
+            state_root: state.path().to_path_buf(),
+            override_python: Some(python.clone()),
+        };
+        assert_eq!(notice_for_host(exe_dir.path(), &host), None);
+
+        let dry_state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let dry_server = server_for_mode_with_override(
+            exe_dir.path(),
+            "",
+            dry_state.path(),
+            Some(&python),
+            true,
+        )
+        .expect("dry-run override bridge python");
+        assert_eq!(
+            dry_server["command"].as_str().unwrap(),
+            python.to_string_lossy()
+        );
+        assert!(!dry_state.path().join("mcp-bridge").exists());
     }
 }

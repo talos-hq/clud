@@ -28,10 +28,17 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled
 
 from ._daemon_helpers import copy_launcher, wait_for_file
 
 pytestmark = pytest.mark.integration
+
+
+def _scaled_timeout(timeout: float) -> float:
+    value = scaled(timeout)
+    assert value is not None
+    return value
 
 
 _WARNING_FRAGMENT = "Database already open"
@@ -43,7 +50,7 @@ def _launch_clud(
     env: dict[str, str],
     extra_args: list[str] | None = None,
     agent_args: list[str] | None = None,
-    sleep_ms: int = 300,
+    sleep_ms: int | None = 300,
     timeout: float = 30,
 ) -> process.CompletedProcess[str]:
     """Run clud once with the mock backend; default workload is a short sleep
@@ -62,7 +69,8 @@ def _launch_clud(
         args.append("--")
         if agent_args:
             args.extend(agent_args)
-        args.extend(["--mock-sleep-ms", str(sleep_ms)])
+        if sleep_ms is not None:
+            args.extend(["--mock-sleep-ms", str(sleep_ms)])
         return process.run(
             args,
             capture_output=True,
@@ -122,7 +130,7 @@ class TestConcurrentLaunchesNoWarning:
         for t in threads:
             t.start()
         for t in threads:
-            t.join(timeout=45)
+            t.join(timeout=_scaled_timeout(45))
 
         assert not errors, f"thread errors: {errors}"
         assert len(results) == 3, f"expected 3 results, got {len(results)}"
@@ -162,7 +170,7 @@ class TestConcurrentLaunchesNoWarning:
         # Give the first launch time to register itself.
         time.sleep(0.6)
         second = _launch_clud(clud_binary, env, sleep_ms=100)
-        t.join(timeout=30)
+        t.join(timeout=_scaled_timeout(30))
 
         assert first_result_box, "first launch never produced a result"
         assert _WARNING_FRAGMENT not in second.stderr
@@ -180,6 +188,7 @@ class TestCapActuallyRefuses:
         env = _registry_env(mock_env, tmp_path, max_instances=1)
 
         first_ready = tmp_path / "first-ready"
+        first_release = tmp_path / "first-release"
         first_result_box: list[process.CompletedProcess[str]] = []
         first_error_box: list[BaseException] = []
 
@@ -189,12 +198,12 @@ class TestCapActuallyRefuses:
                     clud_binary,
                     env,
                     agent_args=[
-                        "--mock-write-done",
+                        "--mock-started-file",
                         str(first_ready),
-                        "--mock-write-marker-on-iter",
-                        "1",
+                        "--mock-wait-for-file",
+                        str(first_release),
                     ],
-                    sleep_ms=20_000,
+                    sleep_ms=None,
                     timeout=45,
                 )
                 first_result_box.append(r)
@@ -203,15 +212,16 @@ class TestCapActuallyRefuses:
 
         t = threading.Thread(target=first_target)
         t.start()
-        # The mock writes this marker immediately before its long sleep. By
-        # then clud has completed registry registration and launched the
-        # backend, so this synchronizes on the actual live session rather than
-        # a fixed startup delay (which raced on loaded Linux/Windows runners).
-        wait_for_file(first_ready, timeout=30.0)
-
-        second = _launch_clud(clud_binary, env, sleep_ms=100)
-        # Allow the child its full 45-second timeout before judging the thread.
-        t.join(timeout=50)
+        try:
+            # The mock writes this marker once launched and holds until
+            # `first_release` is created, so `first` cannot expire before
+            # `second` reaches registry admission on a loaded runner (#3406).
+            wait_for_file(first_ready, timeout=30.0)
+            second = _launch_clud(clud_binary, env, sleep_ms=100)
+        finally:
+            first_release.write_text("release", encoding="utf-8")
+        # Allow the child its full scaled timeout before judging the thread.
+        t.join(timeout=_scaled_timeout(50))
 
         # The second launch must be refused (issue #73 fork-bomb guardrail)
         # rather than slipping through with the redb warning (issue #138).
