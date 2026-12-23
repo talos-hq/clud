@@ -1136,7 +1136,15 @@ fn a_server_without_encryption_is_refused_when_encryption_is_required() {
     assert!(!client.text().contains("Keyword:"), "{}", client.text());
 }
 
+const FLOOD_START: &str = "FLOOD_START";
+const FLOOD_END: &str = "FLOOD_END";
+
 /// Numbered lines in a file, and the shell command that prints it.
+///
+/// On POSIX, bracket `cat` with explicit newline-delimited sentinels whose
+/// runtime output differs from the echoed command text so any asynchronous
+/// interactive shell prompt or bracketed-paste toggle (`\x1b[?2004l` / `h`)
+/// cannot glue onto line `1` or the final line (#3411).
 fn numbered_file(lines: usize) -> (kernal_api::platform::fs::TemporaryDirectory, String) {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let path = dir.path().join("numbers.txt");
@@ -1150,18 +1158,40 @@ fn numbered_file(lines: usize) -> (kernal_api::platform::fs::TemporaryDirectory,
     let command = if clud::platform::host::WINDOWS {
         format!("type \"{shown}\"")
     } else {
-        format!("cat '{shown}'")
+        format!("printf '\\nFLOOD_%s\\n' START && cat '{shown}' && printf '\\nFLOOD_%s\\n' END")
     };
     (dir, command)
 }
 
-/// The numbered lines the operator received, in arrival order.
+/// The numbered lines strictly between `FLOOD_START` and `FLOOD_END`, in arrival order.
 fn numbers_received(output: &[u8]) -> Vec<usize> {
-    String::from_utf8_lossy(output)
-        .split(['\r', '\n'])
-        .filter(|line| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
-        .map(|line| line.parse().unwrap())
-        .collect()
+    let text = String::from_utf8_lossy(output);
+    let mut lines = text.split(['\r', '\n']);
+    let mut started = false;
+    let mut numbers = Vec::new();
+    for line in &mut lines {
+        if !started {
+            if line == FLOOD_START {
+                started = true;
+            }
+            continue;
+        }
+        if line == FLOOD_END {
+            return numbers;
+        }
+        if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) {
+            numbers.push(line.parse().unwrap());
+        }
+    }
+    assert!(started, "missing {FLOOD_START} sentinel in shell output");
+    panic!("missing {FLOOD_END} sentinel in shell output");
+}
+
+#[test]
+fn numbers_received_ignores_shell_escapes_outside_flood_sentinels() {
+    let output = b"user@host:~$ printf '\\nFLOOD_%s\\n' START && cat 'numbers.txt' && printf '\\nFLOOD_%s\\n' END\r\n\
+\x1b[?2004l\r\nFLOOD_START\r\n1\r\n2\r\n3\r\n\r\nFLOOD_END\r\n\x1b[?2004huser@host:~$ 999\r\n";
+    assert_eq!(numbers_received(output), vec![1, 2, 3]);
 }
 
 /// A congested link: the server stops reading while the shell floods the
@@ -1178,19 +1208,23 @@ fn a_stalled_link_paces_the_shell_and_loses_nothing() {
     operator.wait_shell_bytes(b"\n1000\r\n", &client, &listener);
     // Stop reading: the server's receive buffer and the client's send buffer fill.
     std::thread::sleep(Duration::from_secs(12));
-    // The bare number, not a framed line: ConPTY renders the screen, and after
-    // a stall it may repaint the last lines with escapes around them (#2887).
-    // No smaller line contains it, so it still marks the end of the flood.
-    operator.wait_shell_bytes(LINES.to_string().as_bytes(), &client, &listener);
+    if clud::platform::host::WINDOWS {
+        // The bare number, not a framed line: ConPTY renders the screen, and after
+        // a stall it may repaint the last lines with escapes around them (#2887).
+        // No smaller line contains it, so it still marks the end of the flood.
+        operator.wait_shell_bytes(LINES.to_string().as_bytes(), &client, &listener);
+    } else {
+        operator.wait_shell_bytes(b"\nFLOOD_END\r\n", &client, &listener);
+    }
     listener.set_nonblocking(true).unwrap();
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
         "the client reconnected instead of waiting out the stall"
     );
     assert!(!client.text().contains(LOST), "{}", client.text());
-    let numbers = numbers_received(&operator.shell_output);
     if !clud::platform::host::WINDOWS {
         // ConPTY renders the screen and may coalesce a flood; POSIX relays every byte.
+        let numbers = numbers_received(&operator.shell_output);
         assert_eq!(numbers.len(), LINES, "lines were lost or repeated");
         assert!(numbers.iter().enumerate().all(|(i, n)| *n == i + 1));
     }

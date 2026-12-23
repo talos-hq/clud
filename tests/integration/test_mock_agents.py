@@ -19,6 +19,7 @@ import pytest
 
 from tests import process
 from tests._subprocess_helpers import is_ctrl_c_exit
+from tests._timeouts import scaled
 from tests.metered_consent import consent_for
 
 from ._daemon_helpers import (
@@ -28,6 +29,7 @@ from ._daemon_helpers import (
     run_clud,
     tail_file,
     tail_text,
+    wait_for_file,
     wait_for_pids_to_exit,
     wait_for_tree_pids,
 )
@@ -1670,8 +1672,9 @@ class TestInterruptReporting:
         assert "Terminate batch job" not in combined
 
     def test_ctrl_c_reports_pty_mode_when_forced(
-        self, clud_binary: Path, mock_env: dict[str, str]
+        self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
+        started = tmp_path / "pty-ctrl-c-started.json"
         kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
@@ -1692,9 +1695,12 @@ class TestInterruptReporting:
                 "-p",
                 "hello",
                 "--",
+                "--mock-started-file",
+                str(started),
                 "--mock-sleep-ms",
-                "5000",
+                "30000",
             ],
+            cwd=str(tmp_path),
             stdout=process.PIPE,
             stderr=process.PIPE,
             text=True,
@@ -1703,12 +1709,12 @@ class TestInterruptReporting:
         )
 
         try:
-            time.sleep(0.5)
+            wait_for_file(started, timeout=scaled(30))
             if sys.platform == "win32":
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 proc.send_signal(signal.SIGINT)
-            _stdout, stderr = proc.communicate(timeout=10)
+            _stdout, stderr = proc.communicate(timeout=scaled(15))
         finally:
             if proc.poll() is None:
                 proc.kill()
