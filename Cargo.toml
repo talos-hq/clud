@@ -82,14 +82,32 @@ homepage = "https://github.com/talos-hq/clud"
 [profile.dev]
 debug = "line-tables-only"
 
-# Optimize third-party crates at opt-level=1 in dev. Our own crates stay
-# at the cargo-default opt-level=0 for fast incremental rebuilds; deps
-# (regex / running-process / tokio) are paid for once on cold compile and
-# then cached, so the per-iteration cost is negligible while runtime
-# performance in dev tests is meaningfully better (at opt-level=0 Windows unit
-# tests exceed the 20-minute ceiling).
+# RUST-035 (forge-ci/ci.yml#585, #3413): canonical third-party dependency
+# profile so non-workspace crates share identical rustc cache keys across
+# sister repositories on zccache and soldrix read-only bases. Workspace
+# crates keep `[profile.dev] debug = "line-tables-only"`. Narrow per-crate
+# RUST-031 overrides may be added below only when backed by measurement.
 [profile.dev.package."*"]
-opt-level = 1
+debug = false
+opt-level = 0
+codegen-units = 256
+
+[profile.test.package."*"]
+debug = false
+opt-level = 0
+codegen-units = 256
+
+# RUST-031 (#3413): narrow per-crate optimization for `kernal-api`, which
+# implements pure-Rust `Sha256Hasher::compress_block`. At opt-level = 0,
+# `test_upgrade_replaces_uv_launcher_and_preserves_package_target` (hashing a
+# 256 MiB debug binary) burns >30 s of pure user CPU and times out; at
+# opt-level = 3 it passes in 10.26 s while every other third-party crate stays
+# on the canonical RUST-035 profile for cross-repo zccache sharing.
+[profile.dev.package.kernal-api]
+opt-level = 3
+
+[profile.test.package.kernal-api]
+opt-level = 3
 
 [profile.release]
 # REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as
