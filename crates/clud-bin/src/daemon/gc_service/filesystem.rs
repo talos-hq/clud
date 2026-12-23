@@ -222,7 +222,7 @@ mod tests {
     fn git_refusal_never_falls_back_to_recursive_source_deletion() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let source = tmp.path().join("source");
-        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("new-work"), "changed after probe").unwrap();
         let entry = TrackedEntry {
             id: 1,
@@ -252,7 +252,7 @@ mod tests {
         std::fs::create_dir_all(state.join(AUDIT_LOG_FILE)).unwrap();
         let _guard = StateDirGuard::set(&state);
         let source = tmp.path().join("source");
-        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("work"), "unpushed").unwrap();
         let registry = Registry::open_at(&tmp.path().join("registry.redb")).unwrap();
         registry

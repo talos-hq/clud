@@ -34,6 +34,21 @@ kernal-api = { version = "=0.1.50", default-features = false }
 [workspace.lints.clippy]
 cognitive_complexity = "warn"
 too_many_lines = "warn"
+# RUST-019 (forge-ci/ci.yml#413, #3414): prevent holding sync locks / RefCell
+# borrows / custom blocking guards across `.await`.
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+await_holding_invalid_type = "deny"
+# RUST-036 (#3414): default to `create_dir_all` so concurrent callers never
+# race on AlreadyExists; mark intentional atomic-create sites with
+# `#[expect(clippy::create_dir, reason = "...")]`.
+create_dir = "deny"
+# RUST-037 (forge-ci/ci.yml#641, #3414): ban cyclic rendezvous barriers via
+# root `clippy.toml` `disallowed-types`. Discarded bounded-wait results are
+# enforced by `BAN_DISCARDED_WAIT_RESULT` in `dylints/ban_untimed_blocking`
+# (matching `forge-ci/soldr`), avoiding false positives on best-effort
+# `let _ = fs::remove_file(...)` / `let _ = writeln!(...)` cleanup sites.
+disallowed_types = "deny"
 
 [workspace.metadata.soldr]
 # Cross targets `soldr lint` and `bash lint` clippy on top of the host, so

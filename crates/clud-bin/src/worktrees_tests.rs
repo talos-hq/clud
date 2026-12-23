@@ -680,7 +680,7 @@ fn fmt_age_picks_largest_unit() {
 fn ancestry_cleanup_checks_container_binds_before_attempting_git() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let source = tmp.path().join("source");
-    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("work"), "active").unwrap();
     let result = remove_worktree_path_if_unused(tmp.path(), &source, true, &|_| {
         Some("pinned: container bind references source tree")
@@ -696,7 +696,7 @@ fn ancestry_cleanup_checks_container_binds_before_attempting_git() {
 fn unforced_worktree_removal_preserves_source_after_git_refusal() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let source = tmp.path().join("source");
-    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("uncommitted"), "new work").unwrap();
     let error = remove_worktree_path_with_git(tmp.path(), &source, false, |_, args| {
         assert!(!args.contains(&"--force"));

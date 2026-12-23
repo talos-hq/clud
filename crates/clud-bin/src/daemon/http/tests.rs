@@ -642,7 +642,7 @@ fn wait_for_no_activity(activity: &super::super::activity::DaemonActivity) {
 fn tier1_authenticated_http_claude_turn_captures_identity_resumes_and_holds_activity() {
     let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let cwd = temp.path().join("cwd");
-    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
     let script = temp.path().join("claude.jsonl");
     std::fs::write(&script, "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"provider-http\"}\n{\"type\":\"future.event\"}\nnot json\n").unwrap();
     let _mock_guard = super::super::api_session_http::set_test_headless_executable(
@@ -759,7 +759,7 @@ fn tier1_authenticated_http_claude_turn_captures_identity_resumes_and_holds_acti
 fn tier1_authenticated_http_codex_turn_captures_thread_identity_and_resumes() {
     let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let cwd = temp.path().join("cwd");
-    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
     let script = temp.path().join("codex.jsonl");
     std::fs::write(
         &script,
@@ -857,7 +857,7 @@ fn tier1_authenticated_http_codex_turn_captures_thread_identity_and_resumes() {
 fn tier1_authenticated_http_turn_idempotency_replay_conflict_replace_and_interrupt() {
     let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let cwd = temp.path().join("cwd");
-    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
     // A controlled test-only slow child keeps the turn live long enough to
     // exercise request serialization; production still resolves installed
     // Claude/Codex executables through the typed launcher.
@@ -1871,7 +1871,7 @@ fn create_session_with_running_turn(port: u16, cwd: &std::path::Path) -> String 
 fn tier1_injection_mid_turn_is_delivered_once_as_the_next_user_turn() {
     let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let cwd = temp.path().join("cwd");
-    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
     let script = temp.path().join("claude.jsonl");
     let mut stream = String::from(
         "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"provider-inj\"}\n",

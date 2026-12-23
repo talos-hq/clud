@@ -124,6 +124,10 @@ pub fn alloc_wt_path_in(root: &Path, slug: &str, suffix: &str) -> std::io::Resul
     fs::create_dir_all(root)?;
     for ordinal in 1..=MAX_ORDINAL {
         let candidate = worktree_path_in(root, slug, suffix, ordinal);
+        #[expect(
+            clippy::create_dir,
+            reason = "atomic worktree ordinal reservation relies on AlreadyExists retry"
+        )]
         match fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,

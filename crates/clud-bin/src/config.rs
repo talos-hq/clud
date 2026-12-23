@@ -351,9 +351,9 @@ mod tests {
     #[test]
     fn repo_settings_path_requires_git_root() {
         let repo = TemporaryDirectory::new().unwrap();
-        fs::create_dir(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
         let child = repo.path().join("child");
-        fs::create_dir(&child).unwrap();
+        fs::create_dir_all(&child).unwrap();
 
         assert_eq!(
             repo_settings_path_for_cwd(&child).unwrap(),
@@ -368,7 +368,7 @@ mod tests {
     fn show_json_seeds_global_defaults_and_merges_local_settings() {
         let home = TemporaryDirectory::new().unwrap();
         let repo = TemporaryDirectory::new().unwrap();
-        fs::create_dir(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
         let local_path = repo.path().join(".clud").join("settings.json");
         fs::create_dir_all(local_path.parent().unwrap()).unwrap();
         fs::write(
@@ -400,7 +400,7 @@ mod tests {
     fn ensure_edit_target_local_seeds_repo_settings() {
         let home = TemporaryDirectory::new().unwrap();
         let repo = TemporaryDirectory::new().unwrap();
-        fs::create_dir(repo.path().join(".git")).unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
 
         let path = ensure_edit_target(home.path(), repo.path(), true).unwrap();
         let document = clud_settings::read_settings_json_file(&path).unwrap();

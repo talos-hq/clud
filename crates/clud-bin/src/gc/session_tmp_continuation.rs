@@ -1672,7 +1672,7 @@ mod tests {
     fn scan_cursor_survives_reload_and_finishes_after_multiple_quanta() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("candidate");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let old = SystemTime::now() - STALE_THRESHOLD - Duration::from_secs(3_600);
         for index in 0..6 {
             let path = root.join(format!("{index}.txt"));
@@ -1719,7 +1719,7 @@ mod tests {
     fn partial_scan_never_proves_idle_and_later_recent_file_keeps_tree() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("candidate");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let now = SystemTime::now();
         let old = now - STALE_THRESHOLD - Duration::from_secs(3_600);
         for name in ["a-old", "b-old"] {
@@ -1739,7 +1739,7 @@ mod tests {
     fn insertion_before_saved_scan_offset_cannot_prove_idle() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("candidate");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let now = SystemTime::now();
         let old = now - STALE_THRESHOLD - Duration::from_secs(3_600);
         for name in ["a-old", "b-old", "c-old"] {
@@ -1759,7 +1759,7 @@ mod tests {
     fn changed_file_before_saved_scan_offset_cannot_prove_idle() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("candidate");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let now = SystemTime::now();
         let old = now - STALE_THRESHOLD - Duration::from_secs(3_600);
         for name in ["a-old", "b-old", "c-old"] {
@@ -1808,7 +1808,7 @@ mod tests {
     fn work_queue_survives_reload_including_candidate_phases() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let now = SystemTime::now();
         let mut state = WorkState::new(&root, now);
         state.queue.push_back(WorkItem::Scan {
@@ -2045,8 +2045,8 @@ mod tests {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
         let outside = temp.path().join("outside");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
         let outside_file = outside.join("old.txt");
         fs::write(&outside_file, b"keep").unwrap();
         let now = SystemTime::now();
@@ -2075,7 +2075,7 @@ mod tests {
     fn altered_work_queue_cannot_delete_outside_sweep_root() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let outside = temp.path().join("outside.txt");
         fs::write(&outside, b"keep").unwrap();
         let now = SystemTime::now();
@@ -2103,7 +2103,7 @@ mod tests {
     fn deferred_work_does_not_spin_continuous_worker() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let now = SystemTime::now();
         let mut state = WorkState::new(&root, now);
         state.queue = VecDeque::from([WorkItem::Explore {
@@ -2127,11 +2127,11 @@ mod tests {
     fn failed_candidate_retries_while_other_candidate_finishes() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let failing = root.join("failing");
         let succeeding = root.join("succeeding");
         fs::write(&failing, b"not a directory yet").unwrap();
-        fs::create_dir(&succeeding).unwrap();
+        fs::create_dir_all(&succeeding).unwrap();
         let now = SystemTime::now();
         let old = now - STALE_THRESHOLD - Duration::from_secs(3_600);
         for path in [&failing, &succeeding] {
@@ -2158,7 +2158,7 @@ mod tests {
         assert_eq!(first.pending, 1);
 
         fs::remove_file(&failing).unwrap();
-        fs::create_dir(&failing).unwrap();
+        fs::create_dir_all(&failing).unwrap();
         filetime::set_file_mtime(&failing, filetime::FileTime::from_system_time(old)).unwrap();
         let second =
             sweep_tick_at(&root, &work_path, now + Duration::from_secs(61), false, 10).unwrap();
@@ -2173,7 +2173,7 @@ mod tests {
     fn flat_file_deletion_does_not_shift_explore_cursor_past_siblings() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let now = SystemTime::now();
         let old = now - STALE_THRESHOLD - Duration::from_secs(3_600);
         for index in 0..6 {
@@ -2198,7 +2198,7 @@ mod tests {
     fn flat_file_is_queued_then_rechecked_before_deletion() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let file = root.join("old.txt");
         fs::write(&file, b"old").unwrap();
         let now = SystemTime::now();
@@ -2229,7 +2229,7 @@ mod tests {
     fn malformed_work_state_is_preserved_and_does_not_block_future_ticks() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let work_path = temp.path().join("state/work.json");
         fs::create_dir_all(work_path.parent().unwrap()).unwrap();
         fs::write(&work_path, b"not-json").unwrap();
@@ -2284,7 +2284,7 @@ mod tests {
     fn persistent_failure_is_reported_without_abandoning_retryable_work() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let failing = root.join("failing");
         fs::write(&failing, b"not a directory").unwrap();
         let now = SystemTime::now();
@@ -2322,7 +2322,7 @@ mod tests {
 
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let file = root.join("old.txt");
         fs::write(&file, b"old").unwrap();
         let now = SystemTime::now();
@@ -2399,7 +2399,7 @@ mod tests {
     fn failed_exploration_backs_off_and_recovers() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let candidate = root.join("candidate");
         fs::write(&candidate, b"temporarily a file").unwrap();
         let now = SystemTime::now();
@@ -2419,7 +2419,7 @@ mod tests {
         assert_eq!(immediate.failures, 0);
         assert_eq!(immediate.retry_count, 1);
         fs::remove_file(&candidate).unwrap();
-        fs::create_dir(&candidate).unwrap();
+        fs::create_dir_all(&candidate).unwrap();
         let recovered =
             sweep_tick_at(&root, &work_path, now + Duration::from_secs(61), false, 4).unwrap();
         assert_eq!(recovered.pending, 0);

@@ -7,7 +7,7 @@ LL |     signal.wait(guard);
 note: the lint level is defined here
   --> $DIR/disallowed.rs:1:24
    |
-LL | #![deny(unknown_lints, ban_untimed_blocking)]
+LL | #![deny(unknown_lints, ban_untimed_blocking, ban_discarded_wait_result)]
    |                        ^^^^^^^^^^^^^^^^^^^^
 
 error: raw `std::..::Condvar::wait_while` requires a bounded clud::sync operation
@@ -118,5 +118,17 @@ error: raw socket I/O requires a deadline through clud::sync
 LL |     Write::write_all(stream, buf);
    |     ^^^^^^^^^^^^^^^^
 
-error: aborting due to 19 previous errors
+error: bounded wait result discarded with `let _ =`; handle or log timeouts explicitly (RUST-037)
+  --> $DIR/disallowed.rs:55:5
+   |
+LL |     let _ = sync::join();
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the lint level is defined here
+  --> $DIR/disallowed.rs:1:46
+   |
+LL | #![deny(unknown_lints, ban_untimed_blocking, ban_discarded_wait_result)]
+   |                                              ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 20 previous errors
 

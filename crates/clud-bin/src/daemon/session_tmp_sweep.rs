@@ -449,7 +449,7 @@ mod tests {
     fn second_daemon_does_not_overwrite_an_active_sweep() {
         let temp = TemporaryDirectory::new().unwrap();
         let root = temp.path().join("tmp");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let sentinel = temp.path().join("state").join(SENTINEL_FILE);
         let held_lock = try_sweep_lock(&sentinel).unwrap().unwrap();
         assert!(

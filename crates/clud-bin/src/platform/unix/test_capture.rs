@@ -274,7 +274,7 @@ mod tests {
     fn reporter_alias_has_no_outer_deadline() {
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let directory = root.path().join("diagnostics");
-        fs::create_dir(&directory).unwrap();
+        fs::create_dir_all(&directory).unwrap();
         let reporter = directory.join("test_report.py");
         fs::write(&reporter, "fixture").unwrap();
         let alias = root.path().join("report.py");

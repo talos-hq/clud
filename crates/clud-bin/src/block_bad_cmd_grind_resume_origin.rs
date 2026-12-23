@@ -42,6 +42,10 @@ pub(super) fn record(payload: &HookPayloadView, raw: &Value, version: [u64; 3]) 
     // only the session directory beneath the verified transcript parent; never
     // create ancestors or accept an existing symlink/non-directory.
     let directory = payload.transcript_path.as_ref()?.with_extension("");
+    #[expect(
+        clippy::create_dir,
+        reason = "create only the immediate session dir beneath verified transcript parent without creating ancestors"
+    )]
     match std::fs::create_dir(&directory) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

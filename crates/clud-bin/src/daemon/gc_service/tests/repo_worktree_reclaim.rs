@@ -86,7 +86,7 @@ fn published_idle_worktree_is_removed_and_recent_edit_is_spared() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let _mounts = NoContainerMounts::under(tmp.path());
     let origin = tmp.path().join("origin");
-    fs::create_dir(&origin).unwrap();
+    fs::create_dir_all(&origin).unwrap();
     run_git(&origin, &["init", "--initial-branch=main"]);
     identity(&origin);
     commit_file(&origin, "base.txt", "base\n", "base");
@@ -119,7 +119,7 @@ fn published_idle_worktree_is_removed_and_recent_edit_is_spared() {
     commit_file(&unpushed, "new.txt", "only local\n", "only local");
     run_git(&published, &["push", "origin", "HEAD:refs/heads/published"]);
     let target = published.join("target");
-    fs::create_dir(&target).unwrap();
+    fs::create_dir_all(&target).unwrap();
     fs::write(
         target.join("CACHEDIR.TAG"),
         "Signature: 8a477f597d28d172789f06886806bc55\n",
@@ -187,7 +187,7 @@ fn janitor_quarantines_verified_partial_removal_and_keeps_unknown_files() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let _mounts = NoContainerMounts::under(tmp.path());
     let repo = tmp.path().join("repo");
-    fs::create_dir(&repo).unwrap();
+    fs::create_dir_all(&repo).unwrap();
     run_git(&repo, &["init", "--initial-branch=main"]);
     identity(&repo);
     commit_file(&repo, "base.txt", "base\n", "base");
@@ -207,7 +207,7 @@ fn janitor_quarantines_verified_partial_removal_and_keeps_unknown_files() {
         );
         if path == &remnant {
             let target = path.join("target");
-            fs::create_dir(&target).unwrap();
+            fs::create_dir_all(&target).unwrap();
             fs::write(
                 target.join("CACHEDIR.TAG"),
                 "Signature: 8a477f597d28d172789f06886806bc55\n",

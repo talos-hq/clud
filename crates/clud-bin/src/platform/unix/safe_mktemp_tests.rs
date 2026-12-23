@@ -31,7 +31,7 @@ fn creates_the_directory_and_records_its_identity() {
 fn an_existing_path_fails_and_records_nothing() {
     let (_tmp, base) = base();
     let dir = base.join("dir");
-    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("keep.txt"), "keep").unwrap();
     let file = base.join("file");
     std::fs::write(&file, "keep").unwrap();
@@ -150,7 +150,7 @@ fn a_recorded_directory_is_removable_from_a_process_sharing_the_session_env() {
     let (_tmp, base) = base();
     let db = base.join("state").join("data.redb");
     let root = base.join("root");
-    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
     let created = {
         let registry = crate::gc::Registry::open_at(&db).unwrap();
         let created = create(
@@ -159,7 +159,7 @@ fn a_recorded_directory_is_removable_from_a_process_sharing_the_session_env() {
             &RegistryWriter(&registry),
         )
         .unwrap();
-        std::fs::create_dir(created.join("a")).unwrap();
+        std::fs::create_dir_all(created.join("a")).unwrap();
         std::fs::write(created.join("a").join("b.txt"), "x").unwrap();
         created
     };

@@ -272,6 +272,10 @@ fn create_unique_quarantine_dir(trash_root: &Path) -> Result<PathBuf, TrashError
             randomish_hex(now)
         );
         let dir = trash_root.join(name);
+        #[expect(
+            clippy::create_dir,
+            reason = "atomic unique quarantine dir allocation relies on AlreadyExists retry"
+        )]
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,

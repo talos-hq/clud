@@ -742,7 +742,7 @@ mod tests {
     fn a_future_mtime_is_age_zero_not_recently_active_forever() {
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let repo = dir.path().join("extern");
-        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
         let future = SystemTime::now() + Duration::from_secs(2);
         filetime::set_file_mtime(&repo, filetime::FileTime::from_system_time(future)).unwrap();
         let entry = TrackedEntry {
@@ -1023,7 +1023,7 @@ mod tests {
     fn linked_worktree_is_not_pinned_by_another_branch_or_shared_stash() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let repo = tmp.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
         git(&repo, &["commit", "--allow-empty", "-m", "base"]);
         let base = git(&repo, &["rev-parse", "HEAD"]);
@@ -1062,7 +1062,7 @@ mod tests {
     fn linked_worktree_preserves_unpublished_private_refs() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let repo = tmp.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
         git(&repo, &["commit", "--allow-empty", "-m", "base"]);
         let base = git(&repo, &["rev-parse", "HEAD"]);

@@ -153,7 +153,7 @@ mod tests {
         write_aged(&root.join("live.log"), 10, 60, now);
         write_aged(&root.join("notes.txt"), 10, 2 * 3_600, now);
         write_aged(&worktree.join("inner.log"), 10, 2 * 3_600, now);
-        fs::create_dir(root.join("dir.log")).unwrap();
+        fs::create_dir_all(root.join("dir.log")).unwrap();
         let logs = logs_dir_for(&root);
         assert_eq!(logs, home.path().join(".clud/logs/worktrees"));
 

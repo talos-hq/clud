@@ -27,9 +27,9 @@ fn calls_are_classified_by_tool_and_command() {
 #[test]
 fn python_source_writes_count_as_edits_without_counting_reads_or_text() {
     let repository = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    std::fs::create_dir(repository.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repository.path().join(".git")).unwrap();
     std::fs::create_dir_all(repository.path().join("crates/clud-bin/src")).unwrap();
-    std::fs::create_dir(repository.path().join("src")).unwrap();
+    std::fs::create_dir_all(repository.path().join("src")).unwrap();
     std::fs::write(
         repository.path().join("crates/clud-bin/src/example.rs"),
         "old",
@@ -119,8 +119,8 @@ fn python_source_writes_count_as_edits_without_counting_reads_or_text() {
 #[test]
 fn python_attempt_recognition_uses_the_payload_shell_dialect() {
     let repository = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    std::fs::create_dir(repository.path().join(".git")).unwrap();
-    std::fs::create_dir(repository.path().join("src")).unwrap();
+    std::fs::create_dir_all(repository.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repository.path().join("src")).unwrap();
     let command = "python -c \"open('src/a.rs','w')\"";
     let payload = |tool: &str| {
         super::super::parse_payload_value(
@@ -137,8 +137,8 @@ fn python_attempt_recognition_uses_the_payload_shell_dialect() {
 fn python_edit_attempt_rejects_paths_through_external_or_dangling_symlinks() {
     let repository = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let outside = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    std::fs::create_dir(repository.path().join(".git")).unwrap();
-    std::fs::create_dir(repository.path().join("src")).unwrap();
+    std::fs::create_dir_all(repository.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repository.path().join("src")).unwrap();
     match crate::platform::gc_test_fs::symlink(
         outside.path(),
         repository.path().join("src/external"),
@@ -268,8 +268,8 @@ fn call(kind: Kind, now_ms: u64) -> Call {
 #[test]
 fn python_write_in_a_mixed_sequence_counts_as_an_edit() {
     let repository = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    std::fs::create_dir(repository.path().join(".git")).unwrap();
-    std::fs::create_dir(repository.path().join("src")).unwrap();
+    std::fs::create_dir_all(repository.path().join(".git")).unwrap();
+    std::fs::create_dir_all(repository.path().join("src")).unwrap();
     let cwd = Some(repository.path());
     let mut ledger = Ledger::default();
     let steps = [

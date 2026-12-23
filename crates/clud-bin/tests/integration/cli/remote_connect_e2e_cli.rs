@@ -538,7 +538,7 @@ fn private_clud_copy() -> (kernal_api::platform::fs::TemporaryDirectory, PathBuf
     };
     let work = kernal_api::platform::fs::TemporaryDirectory::in_directory(&parent, prefix).unwrap();
     let bin = work.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
     let copy = bin.join(source.file_name().unwrap());
     std::fs::copy(&source, &copy).unwrap();
     (work, copy)
@@ -1398,7 +1398,7 @@ fn isolated_remote_alias(name: &str) -> (kernal_api::platform::fs::TemporaryDire
     let source = exe::bin_path("clud", option_env!("CARGO_BIN_EXE_clud"));
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let downloads = dir.path().join("Downloads");
-    std::fs::create_dir(&downloads).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
     let target = downloads.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(&source, &target).unwrap();
     (dir, target)

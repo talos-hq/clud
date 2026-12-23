@@ -129,6 +129,10 @@ fn create_arecord_output_path() -> Result<(PathBuf, PathBuf), String> {
 
     for attempt in 0..32_u8 {
         let dir = base.join(format!("clud-arecord-{pid}-{nonce}-{attempt}"));
+        #[expect(
+            clippy::create_dir,
+            reason = "atomic unique temp capture dir allocation relies on AlreadyExists retry"
+        )]
         match fs::create_dir(&dir) {
             Ok(()) => {
                 let sample_path = dir.join("capture.raw");

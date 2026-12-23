@@ -189,7 +189,7 @@ mod tests {
     fn a_pin_matches_the_canonical_filesystem_spelling() {
         let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let root = temp.path().join("worktree");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let stored = root.to_string_lossy().into_owned();
         let canonical = fs::canonicalize(&root).unwrap();
         let pins = KeepList::Paths(BTreeSet::from([stored]));

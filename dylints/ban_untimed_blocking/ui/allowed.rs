@@ -1,5 +1,17 @@
-#![deny(unknown_lints, ban_untimed_blocking)]
+#![deny(unknown_lints, ban_untimed_blocking, ban_discarded_wait_result)]
 #![allow(dead_code, unused_must_use)]
+
+mod sync {
+    pub fn join() -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+fn handled_wait() {
+    match sync::join() {
+        Ok(()) | Err(()) => {}
+    }
+}
 
 use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpStream};

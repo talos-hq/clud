@@ -202,7 +202,7 @@ mod tests {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let source = tmp.path().join("source");
         let alias = tmp.path().join("alias");
-        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
         let result = crate::alias_link::install_alias_with(
             &source,
             &alias,

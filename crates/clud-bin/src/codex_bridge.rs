@@ -837,7 +837,9 @@ impl BridgeHandle {
             shutdown.store(true, Ordering::Release);
             let _ = connections.cancel();
             let _ = upstream_sockets.cancel();
-            let _ = sync::join(join, Deadline::after(BRIDGE_SHUTDOWN_BUDGET));
+            match sync::join(join, Deadline::after(BRIDGE_SHUTDOWN_BUDGET)) {
+                Ok(_) | Err(JoinError::TimedOut(_) | JoinError::Panicked(_)) => {}
+            }
             return Err(match error {
                 std::sync::mpsc::RecvTimeoutError::Timeout => BridgeError::Timeout("startup"),
                 std::sync::mpsc::RecvTimeoutError::Disconnected => BridgeError::Join,
@@ -9342,6 +9344,10 @@ Connection: close
         let session = [("X-Claude-Code-Session-Id", "concurrent-cache-health")];
         let address = bridge.socket_addr();
         let token = bridge.bearer_token().to_owned();
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test-only rendezvous barrier synchronizing parallel worker threads"
+        )]
         let barrier = Arc::new(std::sync::Barrier::new(5));
         let mut statuses = thread::scope(|scope| {
             let mut turns = Vec::new();

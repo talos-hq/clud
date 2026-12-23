@@ -9,7 +9,7 @@ mod tests {
     fn generated_startup_file_restores_deletion_shim_after_shell_path_reset() {
         let tmp = TemporaryDirectory::new().unwrap();
         let shims = tmp.path().join("shims");
-        std::fs::create_dir(&shims).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
         let mut env = stock_env();
         env.extend(env_overrides_at(tmp.path(), false, None));
         env.push((
@@ -34,7 +34,7 @@ mod tests {
     fn rm_path_only_startup_keeps_nounset_off_after_login_path_reset() {
         let tmp = TemporaryDirectory::new().unwrap();
         let shims = tmp.path().join("shims");
-        std::fs::create_dir(&shims).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
         let mut env = stock_env();
         env.extend(rm_path_overrides_at(tmp.path(), None));
         env.push((

@@ -1519,6 +1519,10 @@ mod tests {
             Some(&old),
             &["gpt-6-sol", "gpt-7-luna"].map(str::to_string),
         );
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test-only rendezvous barrier synchronizing parallel worker threads"
+        )]
         let barrier = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {
             for choice in [&sol, &luna] {

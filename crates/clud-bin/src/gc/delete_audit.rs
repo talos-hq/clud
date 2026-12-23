@@ -202,7 +202,7 @@ mod tests {
         let log = tmp.path().join("audit.jsonl");
         let secret = format!("ghp_{}", "A".repeat(36));
         let target = tmp.path().join(&secret);
-        fs::create_dir(&target).unwrap();
+        fs::create_dir_all(&target).unwrap();
         let rule = format!("override explanation: command --token {secret}");
         let write = |rule: &str| {
             if required {

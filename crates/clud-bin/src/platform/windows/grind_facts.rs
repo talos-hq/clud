@@ -21,7 +21,7 @@ mod tests {
 
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let dir = root.path().join("grind");
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let path = write(&dir, A, r#"{"mode":"parallel"}"#);
         let lock = path.with_extension("lock");
         // Keep a handle open while deleting the name. Windows marks the file
@@ -95,10 +95,10 @@ mod tests {
     fn permanently_inaccessible_lock_fails_promptly() {
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let dir = root.path().join("grind");
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let path = write(&dir, A, "{}");
         let lock = path.with_extension("lock");
-        std::fs::create_dir(&lock).unwrap();
+        std::fs::create_dir_all(&lock).unwrap();
         let started = std::time::Instant::now();
         let error = record_task(&path, root.path(), &["src/a.rs".into()]).unwrap_err();
         assert!(error.contains("lock "), "{error}");

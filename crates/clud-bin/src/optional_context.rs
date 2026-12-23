@@ -50,7 +50,7 @@ mod tests {
         let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let cwd = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         assert!(!enabled_at(home.path(), cwd.path()).unwrap());
-        std::fs::create_dir(home.path().join(".clud")).unwrap();
+        std::fs::create_dir_all(home.path().join(".clud")).unwrap();
         let path = clud_settings::settings_path_at(home.path());
         std::fs::write(&path, r#"{"context":{"hermes":{"enabled":true}}}"#).unwrap();
         assert!(enabled_at(home.path(), cwd.path()).unwrap());
@@ -62,14 +62,14 @@ mod tests {
     fn repository_setting_can_disable_the_global_reference() {
         let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let repo = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        std::fs::create_dir(home.path().join(".clud")).unwrap();
+        std::fs::create_dir_all(home.path().join(".clud")).unwrap();
         std::fs::write(
             clud_settings::settings_path_at(home.path()),
             r#"{"context":{"hermes":{"enabled":true}}}"#,
         )
         .unwrap();
-        std::fs::create_dir(repo.path().join(".git")).unwrap();
-        std::fs::create_dir(repo.path().join(".clud")).unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        std::fs::create_dir_all(repo.path().join(".clud")).unwrap();
         std::fs::write(
             repo.path().join(".clud/settings.json"),
             r#"{"context":{"hermes":{"enabled":false}}}"#,
