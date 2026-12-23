@@ -113,7 +113,7 @@ def test_static_musl_zigbuild_is_refused() -> None:
 def test_static_musl_build_stages_one_verified_native_binary(
     tmp_path, monkeypatch, profile, target, machine, defer
 ) -> None:
-    from ci import build_wheel
+    from ci import symbols
 
     output_profile = "release" if profile == "release" else "debug"
     binary = tmp_path / "target" / target / output_profile / "clud"
@@ -126,15 +126,21 @@ def test_static_musl_build_stages_one_verified_native_binary(
     struct.pack_into("<I", payload, 64, 1)
     binary.write_bytes(payload)
     stripped_payload = bytes(payload) + b"stripped"
-    strip_calls = []
+    split_calls = []
 
-    def strip_staged_copy(path: Path, triple: str) -> None:
-        strip_calls.append(triple)
+    def split_staged_copy(path: Path, triple: str, out_dir: Path) -> Path:
+        split_calls.append(triple)
         assert path != binary
         assert path.read_bytes() == payload
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sidecar = out_dir / f"clud-{triple}.debug"
+        sidecar.write_bytes(b"musl-dwarf")
         path.write_bytes(stripped_payload)
+        return sidecar
 
-    monkeypatch.setattr(build_wheel, "strip_elf_debug", strip_staged_copy)
+    debuginfo_dir = tmp_path / "dist-debuginfo"
+    monkeypatch.setattr(symbols, "split_binary", split_staged_copy)
+    monkeypatch.setattr(xbuild, "DEBUGINFO_DIR", debuginfo_dir)
     commands = []
     monkeypatch.setattr(xbuild, "ROOT", tmp_path)
     monkeypatch.setattr(xbuild, "build_env", lambda *_: {})
@@ -159,7 +165,11 @@ def test_static_musl_build_stages_one_verified_native_binary(
     assert commands == [[*expected, "--target", target]]
     staged = tmp_path / "standalone" / f"clud-2.9.0-{target}"
     assert staged.read_bytes() == (stripped_payload if profile == "release" else payload)
-    assert strip_calls == ([target] if profile == "release" else [])
+    assert split_calls == ([target] if profile == "release" else [])
+    if profile == "release":
+        assert (debuginfo_dir / f"clud-{target}.debug").read_bytes() == b"musl-dwarf"
+    else:
+        assert not debuginfo_dir.exists()
     assert binary.read_bytes() == payload
     assert len(native_calls) == (0 if defer else 1)
     if native_calls:

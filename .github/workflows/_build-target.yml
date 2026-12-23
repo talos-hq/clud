@@ -326,10 +326,11 @@ jobs:
           name: ${{ inputs.standalone-artifact }}
           path: standalone/clud-*
           if-no-files-found: error
+          retention-days: 7
           compression-level: 6
 
       - name: Build native PR candidate
-        if: ${{ inputs.candidate-artifact != '' }}
+        if: ${{ github.event_name == 'pull_request' && inputs.candidate-artifact != '' }}
         run: >
           "$VENV_PY" -m ci.xbuild candidate
           --target ${{ inputs.target }}
@@ -337,7 +338,7 @@ jobs:
           --profile ${{ inputs.profile }}
 
       - name: Upload native PR candidate
-        if: ${{ inputs.candidate-artifact != '' }}
+        if: ${{ github.event_name == 'pull_request' && inputs.candidate-artifact != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.candidate-artifact }}
@@ -425,6 +426,12 @@ jobs:
           --strategy ${{ inputs.strategy }}
           --profile ${{ inputs.profile }}
 
+      # PKG-007: verify *-unknown-linux-gnu release wheels require no symbol
+      # above GLIBC_2.17 and carry a matching manylinux_2_17 / manylinux2014 tag.
+      - name: Verify Linux release wheel glibc floor
+        if: ${{ inputs.profile == 'release' && endsWith(inputs.target, '-unknown-linux-gnu') && inputs.wheel-artifact != '' }}
+        run: '"$VENV_PY" -m ci.check_wheel_glibc --dist-dir dist/ --max-glibc 2.17'
+
       - name: Save clud-webterm cache
         if: ${{ success() && (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@v4
@@ -495,6 +502,23 @@ jobs:
         run: >
           "$VENV_PY" -m ci.check_windows_wheel --dist-dir dist/
           ${{ inputs.profile == 'release' && '--no-debug-symbols' || '' }}
+
+      # REL-009 (forge-ci/ci.yml#574): universal exclusion check rejecting
+      # leaked debug symbols (.dSYM/.debug/.pdb/.dwp/-symbols.tar.*) and
+      # embedded debug sections across all release wheels and the sdist.
+      - name: Verify release dist has no debug symbols
+        if: ${{ inputs.profile == 'release' && inputs.wheel-artifact != '' }}
+        run: '"$VENV_PY" -m ci.check_dist_symbols --dist-dir dist/'
+
+      # REL-009: ensure every release target (all 6 wheel targets + both static
+      # musl targets) staged its post-link debug-symbol sidecar before upload.
+      - name: Stage release debug symbols
+        if: ${{ inputs.profile == 'release' && (inputs.wheel-artifact != '' || inputs.standalone-artifact != '') }}
+        run: >
+          PYTHONPATH=. "$VENV_PY" ci/stage_release_binaries.py
+          --target ${{ inputs.target }}
+          --profile ${{ inputs.profile }}
+          --symbols-dir dist-debuginfo
 
       # Self-hosted Dell Linux x64 fast path: run the entire unit suite inline
       # right after compiling instead of packing, uploading, queuing 4 shards,
@@ -622,21 +646,24 @@ jobs:
           name: ${{ inputs.wheel-artifact }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
 
       # Debug-symbol sidecar input (REL-009): Linux `clud-<triple>.debug`,
       # MSVC `.pdb`, Apple `.dSYM`, staged by ci/xbuild.py::collect_debuginfo
-      # into dist-debuginfo/ rather than dist/. That separation is what keeps
-      # it off PyPI: only dist/* becomes a `wheels-*` artifact, and `wheels-*`
-      # is the only pattern publish-pypi downloads into its packages-dir.
-      # `ignore` here; the release job's `ci.symbols pack` step is the gate
-      # that fails a release missing a required sidecar.
+      # and ci/stage_release_binaries.py into dist-debuginfo/ rather than dist/.
+      # That separation keeps symbols off PyPI: only dist/* becomes a `wheels-*`
+      # artifact, and `wheels-*` is the only pattern publish-pypi downloads.
       - name: Upload debug info
-        if: ${{ inputs.wheel-artifact != '' }}
+        if: ${{ inputs.profile == 'release' && (inputs.wheel-artifact != '' || inputs.standalone-artifact != '') }}
         uses: actions/upload-artifact@v4
         with:
           name: debuginfo-${{ inputs.target }}
-          path: dist-debuginfo/*
-          if-no-files-found: ignore
+          path: |
+            dist-debuginfo/*
+            dist-debuginfo/*.debug
+            dist-debuginfo/*.pdb
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Diagnose Linux build failure
         if: ${{ failure() && runner.os == 'Linux' }}

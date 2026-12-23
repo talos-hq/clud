@@ -126,10 +126,14 @@ def test_split_wheel_refuses_a_wheel_without_clud(tmp_path: Path) -> None:
 def test_pack_archives_each_target_and_lists_its_member(tmp_path: Path) -> None:
     (tmp_path / "clud-x86_64-unknown-linux-gnu.debug").write_bytes(b"x86 dwarf")
     (tmp_path / "clud-aarch64-unknown-linux-gnu.debug").write_bytes(b"arm dwarf")
+    (tmp_path / "clud-x86_64-unknown-linux-musl.debug").write_bytes(b"x86 musl dwarf")
+    (tmp_path / "clud-aarch64-unknown-linux-musl.debug").write_bytes(b"arm musl dwarf")
     (tmp_path / "clud-x86_64-pc-windows-msvc.pdb").write_bytes(b"pdb")
-    dsym = tmp_path / "clud-aarch64-apple-darwin.dSYM" / "Contents"
-    dsym.mkdir(parents=True)
-    (dsym / "Info.plist").write_text("plist")
+    (tmp_path / "clud-aarch64-pc-windows-msvc.pdb").write_bytes(b"arm64 pdb")
+    for darwin_target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+        dsym = tmp_path / f"clud-{darwin_target}.dSYM" / "Contents"
+        dsym.mkdir(parents=True)
+        (dsym / "Info.plist").write_text("plist")
     (tmp_path / "BUILD-IDS.txt").write_text("ab  x86_64-unknown-linux-gnu\n")
 
     assert symbols.pack(tmp_path, "2.8.40") == 0
@@ -138,9 +142,13 @@ def test_pack_archives_each_target_and_lists_its_member(tmp_path: Path) -> None:
     assert names == [
         "BUILD-IDS.txt",
         "clud-v2.8.40-aarch64-apple-darwin-symbols.tar.zst",
+        "clud-v2.8.40-aarch64-pc-windows-msvc-symbols.tar.zst",
         "clud-v2.8.40-aarch64-unknown-linux-gnu-symbols.tar.zst",
+        "clud-v2.8.40-aarch64-unknown-linux-musl-symbols.tar.zst",
+        "clud-v2.8.40-x86_64-apple-darwin-symbols.tar.zst",
         "clud-v2.8.40-x86_64-pc-windows-msvc-symbols.tar.zst",
         "clud-v2.8.40-x86_64-unknown-linux-gnu-symbols.tar.zst",
+        "clud-v2.8.40-x86_64-unknown-linux-musl-symbols.tar.zst",
     ]
     asset = tmp_path / "clud-v2.8.40-x86_64-unknown-linux-gnu-symbols.tar.zst"
     tar = tmp_path / "check.tar"
