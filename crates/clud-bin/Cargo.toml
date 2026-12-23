@@ -69,7 +69,8 @@ kernal-api = { workspace = true, features = [
 # #3103: Link lokr directly as a Rust library dependency instead of bundling or
 # extracting an external executable. All sudo/secrets UI, catalog, MCP, and
 # keyring operations flow through this boundary (enforced by dylint).
-lokr = { git = "https://github.com/forge-ci/lokr.git", rev = "a22d6cdc2155a2b020ab52dfb024c4f9f103b1db" }
+# Pinned to v0.1.6+ (#3328) for kernal-api 0.1.50 clipboard paste support.
+lokr = { git = "https://github.com/forge-ci/lokr.git", rev = "61891ee468ef5499c7d453fe9cb90e482d89a573" }
 hmac = "0.12.1"
 # End-to-end encryption of the clud.bot session socket (remote_connect/e2e.rs,
 # DD-219): ephemeral X25519, HKDF-SHA256 and ChaCha20-Poly1305. All three

@@ -23,3 +23,29 @@ def test_build_rs_has_no_external_lokr_bundle_env_vars() -> None:
     build_rs = (ROOT / "crates" / "clud-bin" / "build.rs").read_text(encoding="utf-8")
     assert "CLUD_BUNDLED_LOKR_" not in build_rs
     assert "CLUD_LOKR_" not in build_rs
+
+
+def _semver_tuple(version: str) -> tuple[int, int, int]:
+    parts = version.split(".")
+    assert len(parts) >= 3, f"expected semver X.Y.Z, got {version!r}"
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def test_cargo_lock_unifies_lokr_and_clud_on_single_kernal_api_with_paste_support() -> None:
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+    packages = lock.get("package", [])
+    kernal_versions = [pkg["version"] for pkg in packages if pkg.get("name") == "kernal-api"]
+    lokr_versions = [pkg["version"] for pkg in packages if pkg.get("name") == "lokr"]
+
+    # clud's secret_prompt::lokr matches lokr's Hello JSON against kernal_api::json::Value,
+    # so clud and lokr must resolve to the exact same kernal-api crate in Cargo.lock (#3328).
+    assert len(kernal_versions) == 1, (
+        f"expected single kernal-api in Cargo.lock, found {kernal_versions}"
+    )
+    assert _semver_tuple(kernal_versions[0]) >= (0, 1, 50), (
+        f"kernal-api >= 0.1.50 required for gfx-egui clipboard paste, found {kernal_versions[0]}"
+    )
+    assert len(lokr_versions) == 1, f"expected single lokr in Cargo.lock, found {lokr_versions}"
+    assert _semver_tuple(lokr_versions[0]) >= (0, 1, 6), (
+        f"lokr >= 0.1.6 required for clipboard paste support, found {lokr_versions[0]}"
+    )
