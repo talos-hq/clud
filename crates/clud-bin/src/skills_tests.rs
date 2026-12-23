@@ -393,30 +393,38 @@ fn bundled_skill_frontmatter_is_valid_yaml() {
 #[test]
 fn bundled_includes_all_known_skills() {
     let names: Vec<&str> = BUNDLED_SKILLS.iter().map(|s| s.name).collect();
-    assert!(names.contains(&"grind"));
-    assert!(names.contains(&"do"));
-    assert!(names.contains(&"grind-intake"));
-    assert!(names.contains(&"grind-plan"));
-    assert!(names.contains(&"grind-edit"));
-    assert!(names.contains(&"grind-review"));
-    assert!(names.contains(&"grind-integrate"));
-    assert!(names.contains(&"grind-land"));
-    assert!(names.contains(&"grind-cron"));
     assert!(!names.contains(&"clud-meta-work"));
-    assert!(names.contains(&"clud-issue"));
-    assert!(names.contains(&"clud-issue-triage"));
-    assert!(names.contains(&"clud-fix-quick"));
-    assert!(names.contains(&"clud-review"));
-    assert!(names.contains(&"clud-tag-release"));
-    assert!(names.contains(&"clud-docker-rust-app-dev"));
-    assert!(names.contains(&"clud-windows-trash"));
-    assert!(names.contains(&"clud-extern-repos"));
-    assert!(names.contains(&"clud-omarchy"));
-    assert!(names.contains(&"clud-improve"));
-    assert!(names.contains(&"clud-docker-mac-x86"));
-    assert!(names.contains(&"clud-docker-recover"));
-    assert!(names.contains(&"clud-bosn"));
-    assert!(names.contains(&"clud-preloop"));
+    for expected in [
+        "grind",
+        "do",
+        "grind-intake",
+        "grind-plan",
+        "grind-edit",
+        "grind-review",
+        "grind-integrate",
+        "grind-land",
+        "grind-cron",
+        "clud-issue",
+        "clud-meta-issue",
+        "clud-issue-triage",
+        "clud-fix-quick",
+        "clud-review",
+        "clud-tag-release",
+        "clud-docker-rust-app-dev",
+        "clud-windows-trash",
+        "clud-extern-repos",
+        "clud-omarchy",
+        "clud-improve",
+        "clud-docker-mac-x86",
+        "clud-docker-recover",
+        "clud-bosn",
+        "clud-preloop",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing bundled skill {expected}"
+        );
+    }
 }
 
 #[test]
@@ -1479,7 +1487,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 27);
+    assert_eq!(first.installed.len(), 28);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1487,6 +1495,8 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
     for expected in [
         "clud-git",
         "clud-git-diff",
+        "clud-issue",
+        "clud-meta-issue",
         "clud-pr-stack",
         "clud-edit",
         "clud-review",
@@ -1523,7 +1533,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 27);
+    assert_eq!(second.skipped_existing.len(), 28);
 }
 
 #[test]
@@ -1627,7 +1637,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 26);
+    assert_eq!(report.installed.len(), 27);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1660,9 +1670,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 38);
-    assert_eq!(count_for(SkillTarget::Codex), 29);
-    assert_eq!(count_for(SkillTarget::Antigravity), 27);
+    assert_eq!(count_for(SkillTarget::Claude), 39);
+    assert_eq!(count_for(SkillTarget::Codex), 30);
+    assert_eq!(count_for(SkillTarget::Antigravity), 28);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
@@ -1814,4 +1824,135 @@ fn clud_step_back_skill_is_auto_discoverable_cross_harness_and_conservative() {
         .path()
         .join(".codex/skills/clud-step-back/agents/openai.yaml")
         .exists());
+}
+
+#[test]
+fn clud_meta_issue_skill_triggers_and_enforces_native_sub_issues() {
+    let bundled = BUNDLED_SKILLS
+        .iter()
+        .find(|s| s.name == "clud-meta-issue")
+        .expect("clud-meta-issue must be bundled (#3391)");
+    assert!(bundled.required_capabilities.is_empty());
+    assert_eq!(
+        bundled.invocation_policy,
+        InvocationPolicy::AutoDiscoverable
+    );
+
+    let frontmatter = parse_frontmatter(bundled);
+    assert_eq!(frontmatter.name, "clud-meta-issue");
+    let description_lower = frontmatter.description.to_ascii_lowercase();
+    let triggers_lower = frontmatter.triggers.join(" ").to_ascii_lowercase();
+
+    for phrase in ["meta issue", "parent issue", "sub-issues", "epic"] {
+        assert!(
+            description_lower.contains(phrase),
+            "clud-meta-issue description must surface {phrase:?} for automatic discovery"
+        );
+    }
+    for phrase in [
+        "/clud-meta-issue",
+        "meta issue",
+        "meta-issue",
+        "parent issue",
+        "parent-issue",
+        "sub-issues",
+        "epic",
+        "roll up",
+    ] {
+        assert!(
+            triggers_lower.contains(phrase),
+            "clud-meta-issue triggers missing {phrase:?}"
+        );
+    }
+
+    let body = bundled.skill_md;
+    assert!(body.contains(MANAGED_BY_CLUD_MARKER));
+    assert!(!body.contains("disable-model-invocation"));
+
+    let flat = flattened("clud-meta-issue");
+    for required in [
+        "RED -> GREEN",
+        "POST repos/OWNER/REPO/issues/PARENT/sub_issues",
+        "gh issue create",
+        "--parent",
+        "sub_issue_id",
+        "--paginate",
+        "repos/OWNER/REPO/issues/PARENT/sub_issues",
+        "repos/OWNER/REPO/issues/CHILD/parent",
+        "same repository owner",
+        "cross-org",
+        "replace_parent",
+        "Markdown",
+        "/clud-issue",
+    ] {
+        assert!(
+            flat.contains(required),
+            "clud-meta-issue skill missing required guidance: {required:?}"
+        );
+    }
+
+    // clud-issue must cross-link cleanly to /clud-meta-issue without duplication conflict.
+    let clud_issue = bundled_skill_md("clud-issue");
+    assert!(
+        clud_issue.contains("/clud-meta-issue"),
+        "clud-issue must cross-link to /clud-meta-issue"
+    );
+}
+
+#[test]
+fn clud_meta_issue_skill_installs_across_harnesses_and_preserves_user_edits() {
+    let bundled = BUNDLED_SKILLS
+        .iter()
+        .find(|s| s.name == "clud-meta-issue")
+        .expect("clud-meta-issue must be bundled (#3391)");
+
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+    let first = ensure_installed_at(home.path()).unwrap();
+    assert_eq!(first.len(), 3);
+
+    for rel in [
+        ".claude/skills/clud-meta-issue/SKILL.md",
+        ".codex/skills/clud-meta-issue/SKILL.md",
+        ".gemini/config/skills/clud-meta-issue/SKILL.md",
+    ] {
+        let installed = home.path().join(rel);
+        assert!(installed.is_file(), "missing {rel}");
+        assert_eq!(
+            std::fs::read_to_string(&installed).unwrap(),
+            bundled.skill_md,
+            "{rel} must match bundled bytes"
+        );
+    }
+    assert!(
+        !home
+            .path()
+            .join(".codex/skills/clud-meta-issue/agents/openai.yaml")
+            .exists(),
+        "clud-meta-issue must stay automatically invocable on Codex"
+    );
+
+    // Second pass is strictly idempotent.
+    let second = ensure_installed_at(home.path()).unwrap();
+    for (_, report) in second {
+        assert!(report.installed.is_empty());
+        assert!(report.refreshed.is_empty());
+        assert!(report.skipped_existing.contains(&"clud-meta-issue"));
+    }
+
+    // User-owned copy (marker stripped) is preserved.
+    let user_owned = home
+        .path()
+        .join(".gemini/config/skills/clud-meta-issue/SKILL.md");
+    std::fs::write(&user_owned, "# custom meta-issue skill\n").unwrap();
+    let (_, report) = ensure_installed_for_target_at(home.path(), SkillTarget::Antigravity)
+        .unwrap()
+        .expect("antigravity active");
+    assert!(report.user_owned_diverged.contains(&"clud-meta-issue"));
+    assert_eq!(
+        std::fs::read_to_string(&user_owned).unwrap(),
+        "# custom meta-issue skill\n"
+    );
 }

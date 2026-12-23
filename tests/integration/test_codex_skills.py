@@ -74,3 +74,35 @@ def test_clud_codex_dry_run_does_not_crash(
         # so the install path should never touch a real home dir.
         assert not (tmp_path / ".codex" / "skills").exists()
         assert not (tmp_path / ".agents" / "skills").exists()
+
+
+def test_clud_install_assets_syncs_clud_meta_issue_across_harnesses(
+    clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+) -> None:
+    """``clud install-assets --home <dir>`` installs ``clud-meta-issue`` cleanly
+    into Claude Code, Codex (auto-discoverable, no explicit-only openai.yaml),
+    and Antigravity skill directories."""
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".gemini" / "antigravity-cli").mkdir(parents=True)
+
+    result = process.run(
+        [str(clud_binary), "install-assets", "--home", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=mock_env,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
+
+    expected = (BUNDLED_SKILLS_DIR / "clud-meta-issue" / "SKILL.md").read_text(encoding="utf-8")
+    for rel in (
+        ".claude/skills/clud-meta-issue/SKILL.md",
+        ".codex/skills/clud-meta-issue/SKILL.md",
+        ".gemini/config/skills/clud-meta-issue/SKILL.md",
+    ):
+        installed = tmp_path / rel
+        assert installed.is_file(), f"missing installed skill: {rel}"
+        assert installed.read_text(encoding="utf-8") == expected
+    assert not (tmp_path / ".codex/skills/clud-meta-issue/agents/openai.yaml").exists()
