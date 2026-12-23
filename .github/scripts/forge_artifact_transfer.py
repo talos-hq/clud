@@ -1195,6 +1195,10 @@ def _finalize_fetched_tar(tmp_tar: Path, out_path: Path, extract: bool) -> None:
 DIRECT_R2_READY_MIN_WAIT_SECS = 180.0
 
 
+class ArtifactNotFoundError(RuntimeError):
+    """Raised when a lease request ends with HTTP 404 (not found)."""
+
+
 def _is_direct_r2_inflight_conflict(resp: HttpResponse) -> bool:
     if resp.status != 409:
         return False
@@ -1239,6 +1243,8 @@ def _acquire_lease(
                 last_wait_log = now
             time.sleep(poll_interval_secs)
             continue
+        if resp.status == 404:
+            raise ArtifactNotFoundError(f"lease failed HTTP {resp.status}: {resp.body_text}")
         if not (200 <= resp.status < 300):
             raise RuntimeError(f"lease failed HTTP {resp.status}: {resp.body_text}")
         try:
@@ -1363,7 +1369,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
     token = _resolve_auth_token(args)
     base = args.cache_url.rstrip("/")
-    lease = _acquire_lease(base, args.key, token, args.wait_secs)
+    try:
+        lease = _acquire_lease(base, args.key, token, args.wait_secs)
+    except ArtifactNotFoundError as exc:
+        print(
+            f"[forge-artifact] action=fetch status=not_found key={args.key} detail={exc}",
+            file=sys.stderr,
+        )
+        return 1
     out_path = Path(args.out)
 
     with tempfile.NamedTemporaryFile(

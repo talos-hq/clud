@@ -256,8 +256,12 @@ runs:
         fetched=false
         for ((attempt = GITHUB_RUN_ATTEMPT; attempt >= 1; attempt--)); do
           key="clud/${GITHUB_RUN_ID}/${attempt}/${BUNDLE_NAME}.tar"
-          wait=30
-          [ "$attempt" = "$GITHUB_RUN_ATTEMPT" ] || wait=0
+          # Wait up to 30 s only on attempt 1. On rerun attempts (>1), probe
+          # with wait=0 so a rerun test job whose build succeeded on an earlier
+          # attempt walks down immediately instead of paying a 30 s 404 wait
+          # (#3401). In-flight direct-to-R2 uploads still poll on HTTP 409.
+          wait=0
+          [ "$GITHUB_RUN_ATTEMPT" = "1" ] && [ "$attempt" = "1" ] && wait=30
           if "$VENV_PY" .github/scripts/forge_artifact_transfer.py fetch \
             --oidc \
             --cache-url https://artifacts.forge-ci.com \
