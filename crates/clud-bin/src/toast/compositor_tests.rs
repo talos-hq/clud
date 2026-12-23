@@ -913,3 +913,16 @@ fn tier_off_is_a_verbatim_pass_through() {
     assert!(c.on_tick(now).is_empty());
     assert!(!c.wants_tick());
 }
+
+#[test]
+fn title_fallback_sanitizes_ansi_and_c1_controls_3393() {
+    let now = Instant::now();
+    let (mut c, hub) = compositor(ToastTier::Fallback, Fallback::Title);
+    show(&hub, "alert\x1b[31m\x07\r\n\u{9b}2Jbody", now);
+    let out = String::from_utf8(c.on_tick(now)).unwrap();
+    assert!(
+        out.contains("\x1b]2;clud \u{b7} alert body\x07"),
+        "title must strip ANSI/C1/C0 sequences: {out:?}"
+    );
+    assert!(!out.contains("[31m") && !out.contains("2J"), "{out:?}");
+}

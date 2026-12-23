@@ -423,14 +423,11 @@ fn run_watchdog_loop(cfg: WedgeWatchdogCfg, stop_rx: mpsc::Receiver<()>) {
     let mut sampler = crate::platform::wedge_watchdog::ThreadIoSampler::new();
     let mut detector = WedgeDetector::new(cfg.detector_cfg());
     let mut warned_this_episode = false;
+    let mut active_toast: Option<crate::toast::StickyToastLease> = None;
 
     loop {
         if stop_rx.recv_timeout(cfg.tick).is_ok() {
-            if warned_this_episode && !cfg.toast_sink.is_discard() {
-                cfg.toast_sink.publish(crate::toast::ToastEvent::Close {
-                    key: WEDGE_TOAST_KEY.to_string(),
-                });
-            }
+            drop(active_toast);
             return;
         }
         let Some(tick) = sampler.tick(cfg.pid) else {
@@ -444,7 +441,7 @@ fn run_watchdog_loop(cfg: WedgeWatchdogCfg, stop_rx: mpsc::Receiver<()>) {
             WedgeState::Wedged => {
                 if !warned_this_episode {
                     warned_this_episode = true;
-                    emit_wedge_warning(&cfg, &tick, detector.streak_wall());
+                    active_toast = emit_wedge_warning(&cfg, &tick, detector.streak_wall());
                 }
             }
             WedgeState::Healthy => {
@@ -452,11 +449,7 @@ fn run_watchdog_loop(cfg: WedgeWatchdogCfg, stop_rx: mpsc::Receiver<()>) {
                 // recovery warns again (one warning per wedge episode).
                 if warned_this_episode {
                     warned_this_episode = false;
-                    if !cfg.toast_sink.is_discard() {
-                        cfg.toast_sink.publish(crate::toast::ToastEvent::Close {
-                            key: WEDGE_TOAST_KEY.to_string(),
-                        });
-                    }
+                    active_toast = None;
                 }
             }
             WedgeState::Suspect { .. } => {}
@@ -464,7 +457,7 @@ fn run_watchdog_loop(cfg: WedgeWatchdogCfg, stop_rx: mpsc::Receiver<()>) {
     }
 }
 
-const WEDGE_TOAST_KEY: &str = "wedge_watchdog";
+pub(crate) const WEDGE_TOAST_KEY: &str = "wedge_watchdog";
 
 /// Print the user-visible warning and log the measured signature. Split out
 /// from the loop so the message format is easy to eyeball/test in isolation.
@@ -472,28 +465,28 @@ fn emit_wedge_warning(
     cfg: &WedgeWatchdogCfg,
     tick: &crate::platform::wedge_watchdog::SampledTick,
     streak_wall: Duration,
-) {
+) -> Option<crate::toast::StickyToastLease> {
     let pct = user_pct(&tick.sample) * 100.0;
     let secs = streak_wall.as_secs();
     let backend = &cfg.backend_label;
-    if !cfg.toast_sink.is_discard() {
-        let toast = crate::toast::Toast::new(
+    let lease = if !cfg.toast_sink.is_discard() {
+        Some(crate::toast::StickyToastLease::show(
+            cfg.toast_sink.clone(),
             WEDGE_TOAST_KEY,
             format!(
                 "{backend} TUI appears wedged ({pct:.0}% CPU, {secs}s idle) — Ctrl+C then clud -c"
             ),
             crate::toast::Severity::Alert,
             std::time::Instant::now(),
-        );
-        cfg.toast_sink
-            .publish(crate::toast::ToastEvent::Show(toast));
+        ))
     } else {
         crate::loop_console::eprint_diagnostic(&format!(
             "clud: WARNING — {backend} TUI appears wedged (1 thread at {pct:.0}% CPU, no console \
              output for {secs}s). The session may still be working underneath. Consider restarting \
              the TUI: Ctrl+C, then `clud -c` (or `clud --resume`) to reconnect the {backend} session."
         ));
-    }
+        None
+    };
     crate::verbose_log::log(format_args!(
         "[clud] wedge-watchdog: WEDGED root_pid={root_pid} hot_pid={hot_pid} hot_tid={hot_tid} \
          user_pct={pct:.1} io_write_delta_bytes={io} streak_secs={secs} tick={tick_ms}ms",
@@ -503,6 +496,7 @@ fn emit_wedge_warning(
         io = tick.sample.io_write_delta,
         tick_ms = cfg.tick.as_millis(),
     ));
+    lease
 }
 
 // The Windows sampler lives in `platform/windows/wedge_watchdog.rs`.

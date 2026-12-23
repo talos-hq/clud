@@ -53,7 +53,8 @@ fn accent(severity: Severity) -> [u8; 3] {
 /// Size in cells for `text` on a terminal `term_cols` wide, or `None` when the
 /// terminal is too narrow to show a useful toast.
 pub fn toast_cells(text: &str, term_cols: u16) -> Option<(u16, u16)> {
-    let text_cols = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+    let clean = super::sanitize_toast_text(text);
+    let text_cols = u16::try_from(clean.chars().count()).unwrap_or(u16::MAX);
     let wanted = text_cols
         .saturating_add(LEAD_COLS + CLOSE_COLS + 1)
         .clamp(MIN_COLS, MAX_COLS);
@@ -85,7 +86,8 @@ pub fn cpu_cells(text: &str, term_cols: u16) -> Option<(u16, u16)> {
     if available < MIN_COLS {
         return None;
     }
-    let wanted = u16::try_from(text.chars().count())
+    let clean = super::sanitize_toast_text(text);
+    let wanted = u16::try_from(clean.chars().count())
         .unwrap_or(u16::MAX)
         .saturating_add(4)
         .clamp(MIN_COLS, MAX_COLS);
@@ -175,7 +177,8 @@ pub fn render_rgba(text: &str, severity: Severity, cols: u16, rows: u16) -> Vec<
     let close_left = w as f32 - (CLOSE_COLS as u32 * CELL_W_PX) as f32;
     if let Some(font) = font() {
         let px = h as f32 * 0.40;
-        let fitted = fit_text(font, text, px, close_left - text_left - 8.0);
+        let clean = super::sanitize_toast_text(text);
+        let fitted = fit_text(font, &clean, px, close_left - text_left - 8.0);
         canvas.text(font, &fitted, px, text_left, h as f32 / 2.0, TEXT);
     }
 
@@ -230,7 +233,8 @@ pub fn render_cpu_rgba(
     if let Some(font) = font() {
         let px = h as f32 * 0.40;
         let left = (LEAD_COLS as u32 * CELL_W_PX) as f32;
-        let fitted = fit_text(font, text, px, w as f32 - left - CELL_W_PX as f32);
+        let clean = super::sanitize_toast_text(text);
+        let fitted = fit_text(font, &clean, px, w as f32 - left - CELL_W_PX as f32);
         canvas.text(font, &fitted, px, left, h as f32 / 2.0, TEXT);
     }
     for pixel in canvas.pixels.as_chunks_mut::<4>().0 {
@@ -505,5 +509,12 @@ mod tests {
             .0
             .iter()
             .any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn render_rgba_sanitizes_ansi_and_control_chars_3393() {
+        let dirty = render_rgba("alert\x1b[31m\x07\r\n\u{9b}2Jbody", Severity::Warn, 30, 2);
+        let clean = render_rgba("alert body", Severity::Warn, 30, 2);
+        assert_eq!(dirty, clean);
     }
 }

@@ -1005,6 +1005,11 @@ pub fn run_plan_subprocess(
             "child_teardown",
             || {
                 drop(_wedge_watchdog);
+                if !notice_sink.is_discard() {
+                    notice_sink.publish(crate::toast::ToastEvent::Close {
+                        key: wedge_watchdog::WEDGE_TOAST_KEY.to_string(),
+                    });
+                }
                 drop(process);
             },
         );

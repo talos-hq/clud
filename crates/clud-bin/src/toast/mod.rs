@@ -52,12 +52,78 @@ pub enum Severity {
     Alert,
 }
 
+/// Maximum characters kept in a sanitized toast body.
+const MAX_TOAST_TEXT_CHARS: usize = 256;
+
+/// Strip ANSI escape sequences and C0/C1 control characters from toast text,
+/// collapsing newlines/tabs/runs of whitespace into single spaces and capping
+/// length (#3393). Enforced once at `Toast` construction so every rendering
+/// tier (`text_tier`, `raster`, `compositor`, `statusline`) receives clean text.
+pub(crate) fn sanitize_toast_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_TOAST_TEXT_CHARS));
+    let mut chars = raw.chars();
+    let mut prev_space = true;
+    let mut count = 0usize;
+    while let Some(c) = chars.next() {
+        if count >= MAX_TOAST_TEXT_CHARS {
+            break;
+        }
+        match c {
+            '\u{1b}' => skip_ansi_escape(&mut chars),
+            '\u{9b}' => skip_ansi_csi(&mut chars),
+            '\r' | '\n' | '\t' | ' ' => {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                    count += 1;
+                }
+            }
+            c if c.is_control() => {}
+            c => {
+                out.push(c);
+                prev_space = false;
+                count += 1;
+            }
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn skip_ansi_csi(chars: &mut std::str::Chars<'_>) {
+    for c in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&c) {
+            break;
+        }
+    }
+}
+
+fn skip_ansi_escape(chars: &mut std::str::Chars<'_>) {
+    match chars.next() {
+        Some('[') => skip_ansi_csi(chars),
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            while let Some(c) = chars.next() {
+                if c == '\u{7}' || c == '\u{9c}' {
+                    break;
+                }
+                if c == '\u{1b}' {
+                    let _ = chars.next();
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One keyed message. Publishing a toast with a key that is already visible
 /// replaces it in place, which is how a live reading updates without stacking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub key: String,
-    pub text: String,
+    text: String,
     pub severity: Severity,
     pub shown_at: Instant,
     /// `None` means "until closed": the producer owns the lifetime (a CPU
@@ -66,19 +132,51 @@ pub struct Toast {
 }
 
 impl Toast {
-    pub fn new(
+    /// Preferred constructor for transient notices: always carries a finite TTL
+    /// and sanitizes `text` at construction (#3393).
+    pub fn expiring(
         key: impl Into<String>,
-        text: impl Into<String>,
+        text: impl AsRef<str>,
+        severity: Severity,
+        now: Instant,
+        ttl: Duration,
+    ) -> Self {
+        Self::sticky(key, text, severity, now).expiring_after(ttl)
+    }
+
+    /// Explicit opt-in constructor for sticky (`expires_at: None`) alerts whose
+    /// producer owns an explicit close/recovery path (or holds a
+    /// [`StickyToastLease`]). Sanitizes `text` at construction (#3393).
+    pub fn sticky(
+        key: impl Into<String>,
+        text: impl AsRef<str>,
         severity: Severity,
         now: Instant,
     ) -> Self {
         Self {
             key: key.into(),
-            text: text.into(),
+            text: sanitize_toast_text(text.as_ref()),
             severity,
             shown_at: now,
             expires_at: None,
         }
+    }
+
+    /// Construct a toast with sanitized text. New callers should prefer
+    /// [`Self::expiring`] or [`Self::sticky`] to make lifetime intent explicit.
+    pub fn new(
+        key: impl Into<String>,
+        text: impl AsRef<str>,
+        severity: Severity,
+        now: Instant,
+    ) -> Self {
+        Self::sticky(key, text, severity, now)
+    }
+
+    /// Sanitized display text guaranteed free of ANSI escapes and C0/C1 control
+    /// characters.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
     #[must_use]
@@ -95,6 +193,70 @@ impl Toast {
     /// republished-but-unchanged reading does not force a redraw.
     pub fn same_content(&self, other: &Toast) -> bool {
         self.key == other.key && self.text == other.text && self.severity == other.severity
+    }
+}
+
+/// RAII lease for a sticky toast that automatically emits [`ToastEvent::Close`]
+/// on drop so early returns, timeouts, or panics cannot strand a sticky alert
+/// across iterations (#3393).
+#[derive(Debug)]
+#[must_use = "dropping a StickyToastLease immediately closes the toast"]
+pub struct StickyToastLease {
+    sink: ToastSink,
+    key: String,
+    active: bool,
+}
+
+impl StickyToastLease {
+    pub fn show(
+        sink: ToastSink,
+        key: impl Into<String>,
+        text: impl AsRef<str>,
+        severity: Severity,
+        now: Instant,
+    ) -> Self {
+        let key = key.into();
+        let active = !sink.is_discard();
+        if active {
+            sink.publish(ToastEvent::Show(Toast::sticky(
+                key.clone(),
+                text,
+                severity,
+                now,
+            )));
+        }
+        Self { sink, key, active }
+    }
+
+    pub fn update(&mut self, text: impl AsRef<str>, severity: Severity, now: Instant) {
+        if !self.sink.is_discard() {
+            self.active = true;
+            self.sink.publish(ToastEvent::Show(Toast::sticky(
+                self.key.clone(),
+                text,
+                severity,
+                now,
+            )));
+        }
+    }
+
+    pub fn close(mut self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&mut self) {
+        if self.active {
+            self.active = false;
+            self.sink.publish(ToastEvent::Close {
+                key: self.key.clone(),
+            });
+        }
+    }
+}
+
+impl Drop for StickyToastLease {
+    fn drop(&mut self) {
+        self.close_inner();
     }
 }
 
@@ -222,6 +384,22 @@ impl ToastHub {
             return;
         };
         if state.board.apply(event) {
+            state.version = state.version.wrapping_add(1);
+        }
+    }
+
+    /// Close a set of iteration-scoped keys in one lock acquisition (#3393).
+    pub fn close_keys(&self, keys: &[&str]) {
+        let Ok(mut state) = lock_pty(&self.state) else {
+            return;
+        };
+        let mut changed = false;
+        for &key in keys {
+            changed |= state.board.apply(ToastEvent::Close {
+                key: key.to_string(),
+            });
+        }
+        if changed {
             state.version = state.version.wrapping_add(1);
         }
     }

@@ -28,9 +28,13 @@ pub fn demo_toast(env: &dyn Fn(&str) -> Option<String>, now: Instant) -> Option<
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(DEMO_DEFAULT_SECS);
-    Some(ToastEvent::Show(
-        Toast::new("demo", text, Severity::Info, now).expiring_after(Duration::from_secs(secs)),
-    ))
+    Some(ToastEvent::Show(Toast::expiring(
+        "demo",
+        text,
+        Severity::Info,
+        now,
+        Duration::from_secs(secs),
+    )))
 }
 
 /// Publish the demo toast from the process environment, if requested.
@@ -125,7 +129,7 @@ mod tests {
         let Some(ToastEvent::Show(toast)) = demo_toast(&set, now) else {
             panic!("expected a demo toast");
         };
-        assert_eq!(toast.text, "hello kitty");
+        assert_eq!(toast.text(), "hello kitty");
         assert_eq!(toast.expires_at, Some(now + Duration::from_secs(5)));
         let bad_secs = |name: &str| match name {
             DEMO_ENV => Some("x".to_string()),

@@ -46,7 +46,7 @@ fn republishing_the_same_key_replaces_in_place() {
         Severity::Warn,
         now
     ))));
-    assert_eq!(board.visible(now).unwrap().text, "150 %");
+    assert_eq!(board.visible(now).unwrap().text(), "150 %");
     assert!(
         !board.apply(ToastEvent::Show(Toast::new(
             "cpu",
@@ -145,7 +145,7 @@ fn a_hub_sink_feeds_the_hub() {
     let sink = ToastSink::Hub(Arc::clone(&hub));
     let now = t0();
     sink.publish(ToastEvent::Show(Toast::new("a", "1", Severity::Info, now)));
-    assert_eq!(hub.snapshot(now).unwrap().visible.unwrap().text, "1");
+    assert_eq!(hub.snapshot(now).unwrap().visible.unwrap().text(), "1");
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn keyed_snapshot_keeps_cpu_and_highest_priority_other_independent() {
     )));
 
     let snapshot = hub.snapshot_with_key(now, "cpu").unwrap();
-    assert_eq!(snapshot.keyed.as_ref().unwrap().text, "hot");
+    assert_eq!(snapshot.keyed.as_ref().unwrap().text(), "hot");
     assert_eq!(snapshot.other_visible.as_ref().unwrap().key, "alert");
     assert_eq!(snapshot.visible.as_ref().unwrap().key, "alert");
 
@@ -180,4 +180,50 @@ fn keyed_snapshot_keeps_cpu_and_highest_priority_other_independent() {
     let after = hub.snapshot_with_key(now, "cpu").unwrap();
     assert_eq!(after.keyed.as_ref().unwrap().key, "cpu");
     assert_eq!(after.other_visible.as_ref().unwrap().key, "info");
+}
+
+#[test]
+fn toast_sanitizes_ansi_controls_newlines_and_length_at_construction_3393() {
+    let now = t0();
+    let toast = Toast::expiring(
+        "k",
+        " \x1b[31malert\x1b[0m\x07\r\n\t\u{9b}2Jnext\x1b]0;title\x07\x1b]0;t2\u{9c}  line ",
+        Severity::Warn,
+        now,
+        Duration::from_secs(10),
+    );
+    assert_eq!(toast.text(), "alert next line");
+    assert_eq!(toast.expires_at, Some(now + Duration::from_secs(10)));
+    assert!(!toast.text().chars().any(char::is_control));
+
+    let long = Toast::sticky("long", "a".repeat(500), Severity::Alert, now);
+    assert_eq!(long.text().chars().count(), MAX_TOAST_TEXT_CHARS);
+    assert!(long.expires_at.is_none());
+}
+
+#[test]
+fn sticky_toast_lease_auto_closes_on_drop_and_close_keys_clears_iteration_alerts_3393() {
+    let now = t0();
+    let hub = ToastHub::new();
+    let sink = ToastSink::Hub(Arc::clone(&hub));
+    {
+        let mut lease =
+            StickyToastLease::show(sink.clone(), "wedge", "wedged", Severity::Alert, now);
+        assert_eq!(hub.snapshot(now).unwrap().visible.unwrap().text(), "wedged");
+        lease.update("still wedged", Severity::Alert, now);
+        assert_eq!(
+            hub.snapshot(now).unwrap().visible.unwrap().text(),
+            "still wedged"
+        );
+    }
+    assert!(hub.snapshot(now).unwrap().visible.is_none());
+
+    hub.publish(ToastEvent::Show(Toast::sticky(
+        "wedge_watchdog",
+        "stale",
+        Severity::Alert,
+        now,
+    )));
+    hub.close_keys(&["wedge_watchdog"]);
+    assert!(hub.snapshot(now).unwrap().visible.is_none());
 }

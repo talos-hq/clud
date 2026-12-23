@@ -73,6 +73,22 @@ fn an_orphaned_live_toast_goes_stale() {
 }
 
 #[test]
+fn live_owner_keeps_sticky_statusfile_toast_alive_past_stale_window_3393() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let writer = writer_in(dir.path(), 3393);
+    writer.publish(ToastEvent::Show(Toast::sticky(
+        "codex_cache_health",
+        "fuse armed",
+        Severity::Alert,
+        Instant::now(),
+    )));
+    let future = now_ms().saturating_add(u64::try_from(STALE_AFTER.as_millis()).unwrap() + 10_000);
+    let toast = read_live_toast(writer.path(), future)
+        .expect("sticky toast from live owner must remain visible past STALE_AFTER");
+    assert_eq!(toast.text, "fuse armed");
+}
+
+#[test]
 fn dropping_the_writer_removes_the_file_and_garbage_reads_as_none() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let path = {
