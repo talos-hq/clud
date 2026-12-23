@@ -185,7 +185,7 @@ pub fn run_plan_pty(
     // background thread is stopped on drop at function exit, with a bounded
     // wait (#1172). Inert when cfg.enabled = false.
     crate::toast::launch::publish_demo_toast(&banner_sink);
-    let _cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink);
+    let _cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink.clone());
 
     // Issue #79 / #65 / #66: register the console IDropTarget for PTY
     // launches. The injector writes into `dnd_rx` which the pump drains
@@ -264,6 +264,20 @@ pub fn run_plan_pty(
         status_writer.as_ref(),
         toast_cfg.claude_statusline && statusline_injected,
     );
+    // Only route bridge/watchdog notices through the toast hub when the
+    // compositor has an active surface to render them; otherwise keep the
+    // `eprint_diagnostic` fallback (deferred by `StderrGuard` until cooked
+    // mode) so alerts are never silently dropped (#3384).
+    let notice_sink = if toast_cfg.enabled
+        && toast_tier.tier != crate::toast::tier::ToastTier::Off
+        && !(toast_tier.tier == crate::toast::tier::ToastTier::Fallback
+            && matches!(toast_fallback, crate::toast::compositor::Fallback::None))
+    {
+        banner_sink.clone()
+    } else {
+        crate::toast::ToastSink::Discard
+    };
+    runtime.set_toast_sink(notice_sink.clone());
     if verbose {
         verbose_log::log(format_args!(
             "[clud] toasts: tier={:?} fallback={:?} ({})",
@@ -373,9 +387,17 @@ pub fn run_plan_pty(
         }
         // Issue #541: wedge watchdog. See the matching comment in
         // `run_plan_subprocess` — same per-iteration lifetime.
-        let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid(
+        let iter_notice_sink = if header.is_some()
+            && matches!(toast_fallback, crate::toast::compositor::Fallback::None)
+        {
+            crate::toast::ToastSink::Discard
+        } else {
+            notice_sink.clone()
+        };
+        let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
             process.pid().ok().flatten(),
             plan.backend.executable_name(),
+            iter_notice_sink,
         );
 
         if let Some(header) = &header {
@@ -697,7 +719,7 @@ pub(super) fn start_subprocess_runtime(
     plan: &command::LaunchPlan,
     toast_cfg: crate::toast::ToastLaunchCfg,
     writer: Option<&std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
-) -> Result<ForegroundRuntime, String> {
+) -> Result<(ForegroundRuntime, bool), String> {
     let injection = if toast_cfg.claude_statusline {
         writer
             .map(std::sync::Arc::as_ref)
@@ -709,7 +731,6 @@ pub(super) fn start_subprocess_runtime(
     apply_soul_env(&mut sub_env, &plan.soul_env);
     crate::resurrect::apply_token_env(&mut sub_env, plan.resurrect_token.as_deref());
     ForegroundRuntime::start_with_statusline(plan, sub_env, injection.as_ref(), writer)
-        .map(|(runtime, _)| runtime)
         .map_err(|error| error.to_string())
 }
 

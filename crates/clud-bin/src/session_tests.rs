@@ -945,6 +945,7 @@ fn keyboard_guard_without_its_own_frame_still_unwinds_child_frames() {
 fn exit_reset_undoes_child_state_then_resets_input_modes_then_pops_clud_frame() {
     let mut guard = RawTerminalGuard {
         keyboard: KeyboardEnhancementGuard::with_pushed(true),
+        stderr_guard: None,
     };
     guard
         .keyboard

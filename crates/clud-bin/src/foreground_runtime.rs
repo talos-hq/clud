@@ -652,6 +652,15 @@ impl ForegroundRuntime {
         Ok((runtime, injected))
     }
 
+    /// Attach the launch-owned toast sink to the provider bridge when one is
+    /// running, so live bridge warnings surface through the compositor /
+    /// status line instead of writing raw stderr onto an interactive TUI (#3384).
+    pub fn set_toast_sink(&self, sink: crate::toast::ToastSink) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.set_toast_sink(sink);
+        }
+    }
+
     /// Compose clud's `statusLine` into this launch's Claude settings (#1189).
     ///
     /// The user's effective status line (explicit `--settings`, then project,

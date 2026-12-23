@@ -119,6 +119,7 @@ type SharedCacheHealth = Arc<Mutex<CacheHealthTracker>>;
 #[derive(Default)]
 struct StatusUsageState {
     writer: Option<Arc<crate::toast::statusline::StatusStateWriter>>,
+    toast_sink: crate::toast::ToastSink,
     totals: UsageTotals,
     // Background requests contribute tokens but must not replace the last
     // main turn's model when they finish after it.
@@ -885,6 +886,15 @@ impl BridgeHandle {
         }
     }
 
+    /// Attach the launch-owned toast sink so live bridge warnings surface
+    /// through the compositor / status line instead of writing raw stderr
+    /// across an interactive child TUI (#3384).
+    pub(crate) fn set_toast_sink(&self, sink: crate::toast::ToastSink) {
+        if let Ok(mut status) = lock_state(&self.status_usage) {
+            status.toast_sink = sink;
+        }
+    }
+
     #[cfg(test)]
     fn active_requests(&self) -> usize {
         self.active.load(Ordering::Acquire)
@@ -1395,7 +1405,14 @@ fn route_context_control(
             &config.status_usage,
         ),
         ContextControl::CompactFinished => {
-            serve_context_compact_finished(stream, connection.conversations, log, key);
+            serve_context_compact_finished(
+                stream,
+                connection.conversations,
+                log,
+                key,
+                connection.cache_health,
+                &config.status_usage,
+            );
         }
     }
 }
@@ -3130,13 +3147,11 @@ fn serve_context_compact(
     });
     match operation {
         Ok(Ok(())) => {
-            if let Ok(mut health) = lock_state(cache_health) {
-                health.mark_boundary(&conversation_key.id);
-            }
+            mark_cache_boundary(cache_health, &config.status_usage, &conversation_key.id);
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Ok(Err(error)) => {
-            let _ = write_pipeline_error(stream, &error, log);
+            let _ = write_pipeline_error(stream, &error, log, Some(&config.status_usage));
         }
         Err(error) => {
             write_history_error(stream, error, log);
@@ -3149,12 +3164,19 @@ fn serve_context_compact_finished(
     conversations: &ConversationStore,
     log: Option<&SharedBridgeLog>,
     conversation_key: ConversationKey,
+    cache_health: &SharedCacheHealth,
+    status_usage: &SharedStatusUsage,
 ) {
     let operation = conversations.with_history(&conversation_key.id, |history| {
         Ok(history.finish_compaction())
     });
     match operation {
         Ok(reset) => {
+            // The summary inference between PreCompact and SessionStart(compact)
+            // consumes PreCompact's cold slot; mark a fresh boundary here so
+            // the first post-compaction turn on the new prefix starts Cold
+            // rather than triggering Degraded (#3384).
+            mark_cache_boundary(cache_health, status_usage, &conversation_key.id);
             if reset {
                 if let Some(log) = log {
                     with_log(log, |log| {
@@ -3224,6 +3246,7 @@ fn serve_context_clear(
     if let Some(writer) = writer {
         writer.reset_usage(generation);
     }
+    clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
     let _ = write_response(stream, 204, "application/json", b"", false);
 }
 
@@ -3456,7 +3479,13 @@ fn dispatch_unified_messages(
                     // Nothing left to try. Re-issue against the same route with
                     // probing off so the client receives the real upstream
                     // status instead of a silent hang.
-                    warn_route_exhausted(attempt.route, verdict, state, None);
+                    warn_route_exhausted(
+                        &turn.config.status_usage,
+                        attempt.route,
+                        verdict,
+                        state,
+                        None,
+                    );
                     if verdict == RouteVerdict::ProviderFault {
                         write_provider_fault(stream, attempt.route);
                         return;
@@ -3477,7 +3506,13 @@ fn dispatch_unified_messages(
                         turn.chat,
                     );
                 };
-                warn_route_exhausted(attempt.route, verdict, state, Some(&rung));
+                warn_route_exhausted(
+                    &turn.config.status_usage,
+                    attempt.route,
+                    verdict,
+                    state,
+                    Some(&rung),
+                );
                 attempt = UnifiedAttempt {
                     provider: rung.provider,
                     route: rung.route,
@@ -3795,6 +3830,7 @@ fn dispatch_unified_attempt(
 /// One sanitized line per transition. Names the route, the reason, and the
 /// rung taken -- never a credential, prompt, or response body.
 fn warn_route_exhausted(
+    status_usage: &SharedStatusUsage,
     route: ConversationRoute,
     verdict: RouteVerdict,
     state: Option<RouteState>,
@@ -3807,19 +3843,52 @@ fn warn_route_exhausted(
         _ => String::new(),
     };
     match taken {
-        Some(rung) => crate::loop_console::diagnostic!(
-            "[clud] route: {} {}{} -> continuing on {}",
-            route.as_str(),
-            verdict.reason(),
-            clock,
-            rung.label(),
-        ),
-        None => crate::loop_console::diagnostic!(
-            "[clud] route: {} {}{}; no configured fallback is available",
-            route.as_str(),
-            verdict.reason(),
-            clock,
-        ),
+        Some(rung) => {
+            let toast_text = format!(
+                "route {} {}{} -> {}",
+                route.as_str(),
+                verdict.reason(),
+                clock,
+                rung.label(),
+            );
+            let fallback = format!(
+                "[clud] route: {} {}{} -> continuing on {}",
+                route.as_str(),
+                verdict.reason(),
+                clock,
+                rung.label(),
+            );
+            emit_bridge_notice(
+                Some(status_usage),
+                "codex_route_failover",
+                &toast_text,
+                crate::toast::Severity::Warn,
+                Some(Duration::from_secs(15)),
+                &fallback,
+            );
+        }
+        None => {
+            let toast_text = format!(
+                "route {} {}{}; no fallback available",
+                route.as_str(),
+                verdict.reason(),
+                clock,
+            );
+            let fallback = format!(
+                "[clud] route: {} {}{}; no configured fallback is available",
+                route.as_str(),
+                verdict.reason(),
+                clock,
+            );
+            emit_bridge_notice(
+                Some(status_usage),
+                "codex_route_failover",
+                &toast_text,
+                crate::toast::Severity::Alert,
+                Some(Duration::from_secs(20)),
+                &fallback,
+            );
+        }
     }
 }
 
@@ -3981,12 +4050,20 @@ fn serve_unified_anthropic_proxy(
         .and_then(|beats| beats.begin(&conversation_key.id, Instant::now()).ok());
     let routed = conversations.with_history(&conversation_key.id, |history| {
         // Automatic descent and recovery retain the caller's route epoch.
+        let mut clear_cache_notice = false;
         {
             let mut health = lock_state(cache_health)
                 .map_err(crate::codex_history::HistoryError::Synchronization)?;
             if history.enter_route(selected_route) {
+                clear_cache_notice = matches!(
+                    health.health(&conversation_key.id),
+                    CacheHealth::Degraded | CacheHealth::FuseTripped
+                );
                 health.mark_boundary(&conversation_key.id);
             }
+        }
+        if clear_cache_notice {
+            clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
         }
         let mut usage = StreamingUsage::new(provider);
         outcome = serve_anthropic_proxy(
@@ -5256,7 +5333,7 @@ fn serve_codex_discovery_messages(
             || crate::codex_translate::default_model_spec().model,
             ModelSpec::display,
         );
-        warn_once_on_anthropic_pick(base, &served);
+        warn_once_on_anthropic_pick(&config.status_usage, base, &served);
         record_model_substitution(log, base, &served);
     }
     if let Some(entry) = discovered {
@@ -5350,7 +5427,7 @@ fn serve_messages(
                 }
             }
             let status = failure.http_status();
-            let _ = write_pipeline_error(stream, &failure, log);
+            let _ = write_pipeline_error(stream, &failure, log, Some(&config.status_usage));
             return ProxyOutcome::local(status);
         }
     };
@@ -5483,17 +5560,29 @@ fn cache_fuse_tripped_on_entry(
     turn: &MessagesTurn<'_>,
 ) -> Result<bool, crate::codex_history::HistoryError> {
     let conversation_id = &turn.conversation_key.id;
-    let mut health = lock_state(turn.cache_health)
-        .map_err(crate::codex_history::HistoryError::Synchronization)?;
-    if let Some(route) = turn.unified_route {
-        if history.enter_route(route) {
-            health.mark_boundary(conversation_id);
+    let mut clear_cache_notice = false;
+    let tripped = {
+        let mut health = lock_state(turn.cache_health)
+            .map_err(crate::codex_history::HistoryError::Synchronization)?;
+        if let Some(route) = turn.unified_route {
+            if history.enter_route(route) {
+                clear_cache_notice = matches!(
+                    health.health(conversation_id),
+                    CacheHealth::Degraded | CacheHealth::FuseTripped
+                );
+                health.mark_boundary(conversation_id);
+            }
         }
+        if std::env::var("CLUD_CACHE_HEALTH_FUSE").ok().as_deref() == Some("0") {
+            false
+        } else {
+            health.health(conversation_id) == CacheHealth::FuseTripped
+        }
+    };
+    if clear_cache_notice {
+        clear_bridge_notice(&turn.config.status_usage, CACHE_HEALTH_TOAST_KEY);
     }
-    if std::env::var("CLUD_CACHE_HEALTH_FUSE").ok().as_deref() == Some("0") {
-        return Ok(false);
-    }
-    Ok(health.health(conversation_id) == CacheHealth::FuseTripped)
+    Ok(tripped)
 }
 
 /// Restore translated frames and drain a partial token even on terminal errors.
@@ -5552,6 +5641,15 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                 return Ok(None);
             }
             let streamed = stream_with_redaction(turn, &mut writer, history);
+            // Mark a cache boundary whenever in-pipeline compaction replaced
+            // history — even if the immediate retry errored (#3384).
+            if history.take_compacted_boundary() {
+                mark_cache_boundary(
+                    turn.cache_health,
+                    &config.status_usage,
+                    &conversation_key.id,
+                );
+            }
             if let Ok(summary) = &streamed {
                 if summary.history_append_rejected && writer.started() {
                     let _ = writer.finish();
@@ -5589,7 +5687,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                 // is the same failure as the pre-commit case; the only
                 // difference is that a frame had already gone out, which
                 // changes the status we can send and nothing else.
-                warn_once_on_terminal_failure(&error);
+                warn_once_on_terminal_failure(&error, Some(&config.status_usage));
                 let _ = writer.finish();
                 ProxyOutcome::local(200)
             } else {
@@ -5612,7 +5710,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                     }
                 }
                 let status = error.http_status();
-                let _ = write_pipeline_error(stream, &error, log);
+                let _ = write_pipeline_error(stream, &error, log, Some(&config.status_usage));
                 ProxyOutcome::local(status)
             }
         }
@@ -5663,7 +5761,7 @@ fn report_stream_summary(turn: &MessagesTurn<'_>, summary: &crate::codex_pipelin
             diagnostic: None,
         });
         log_pipeline_error(&error, log);
-        warn_once_on_terminal_failure(&error);
+        warn_once_on_terminal_failure(&error, Some(&turn.config.status_usage));
     }
 }
 
@@ -5676,43 +5774,53 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
             if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
-            let completed = turn
-                .pipeline
-                .complete_with_history(turn.body, turn.message_id, turn.shutdown, history)
-                .and_then(|completion| {
-                    if completion.pending_outputs_recovered > 0 {
-                        log_pending_outputs_recovered(
-                            log,
-                            conversation_key,
-                            completion.pending_outputs_recovered,
-                        );
-                    }
-                    let rendered = serde_json::to_vec(&completion.message).unwrap_or_default();
-                    let rendered = if let Some(session) = turn.redaction {
-                        restore_response(&rendered, session).map_err(|_| {
-                            PipelineError::Upstream(UpstreamError::Downstream(
-                                "secret restoration failed",
-                            ))
-                        })?
-                    } else {
-                        rendered
-                    };
-                    if write_response(stream, 200, "application/json", &rendered, false).is_ok() {
-                        completion.clear_history_after_client_commit(history);
-                    }
-                    // Keep health accounting ordered with the history mutation so a
-                    // queued sibling rechecks the fuse after this turn completes.
-                    record_cache_usage(
-                        turn.cache_health,
-                        &config.status_usage,
-                        conversation_key,
-                        &completion.model,
-                        completion.effort,
-                        completion.usage,
+            let completed = turn.pipeline.complete_with_history(
+                turn.body,
+                turn.message_id,
+                turn.shutdown,
+                history,
+            );
+            if history.take_compacted_boundary() {
+                mark_cache_boundary(
+                    turn.cache_health,
+                    &config.status_usage,
+                    &conversation_key.id,
+                );
+            }
+            let completed = completed.and_then(|completion| {
+                if completion.pending_outputs_recovered > 0 {
+                    log_pending_outputs_recovered(
                         log,
+                        conversation_key,
+                        completion.pending_outputs_recovered,
                     );
-                    Ok(())
-                });
+                }
+                let rendered = serde_json::to_vec(&completion.message).unwrap_or_default();
+                let rendered = if let Some(session) = turn.redaction {
+                    restore_response(&rendered, session).map_err(|_| {
+                        PipelineError::Upstream(UpstreamError::Downstream(
+                            "secret restoration failed",
+                        ))
+                    })?
+                } else {
+                    rendered
+                };
+                if write_response(stream, 200, "application/json", &rendered, false).is_ok() {
+                    completion.clear_history_after_client_commit(history);
+                }
+                // Keep health accounting ordered with the history mutation so a
+                // queued sibling rechecks the fuse after this turn completes.
+                record_cache_usage(
+                    turn.cache_health,
+                    &config.status_usage,
+                    conversation_key,
+                    &completion.model,
+                    completion.effort,
+                    completion.usage,
+                    log,
+                );
+                Ok(())
+            });
             Ok(Some(completed))
         }) {
         Ok(Some(Ok(()))) => ProxyOutcome::local(200),
@@ -5737,7 +5845,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
                 }
             }
             let status = error.http_status();
-            let _ = write_pipeline_error(stream, &error, log);
+            let _ = write_pipeline_error(stream, &error, log, Some(&config.status_usage));
             ProxyOutcome::local(status)
         }
         Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
@@ -5759,7 +5867,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
 /// Once per process, not per request: a failing turn can produce several of
 /// these, and a banner repeated ten times is noise that trains people to
 /// ignore it. Follows the `wedge_watchdog` warn-once-per-episode precedent.
-fn warn_once_on_terminal_failure(error: &PipelineError) {
+fn warn_once_on_terminal_failure(error: &PipelineError, status_usage: Option<&SharedStatusUsage>) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !error.is_terminal_account_failure() {
         return;
@@ -5767,12 +5875,18 @@ fn warn_once_on_terminal_failure(error: &PipelineError) {
     if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    // The leading `\x07` is a terminal bell: this is the failure most likely
-    // to be waiting on a user who has looked away from an unattended run.
-    crate::loop_console::eprint_diagnostic(&format!(
-        "\x07[clud] codex bridge: {}",
-        error.client_message()
-    ));
+    let message = error.client_message();
+    // The leading `\x07` is a terminal bell for the headless/fallback path:
+    // this is the failure most likely to be waiting on a user who has looked
+    // away from an unattended run. Interactive sessions get an Alert toast.
+    emit_bridge_notice(
+        status_usage,
+        "codex_terminal_failure",
+        &format!("codex bridge: {message}"),
+        crate::toast::Severity::Alert,
+        None,
+        &format!("\x07[clud] codex bridge: {message}"),
+    );
 }
 
 /// Whether a `claude*` id on the direct Codex route names a built-in
@@ -5804,19 +5918,27 @@ fn is_anthropic_main_model_pick(model: &str) -> bool {
 /// Once per process, like [`warn_once_on_terminal_failure`]: every turn after
 /// the pick would repeat it, and the useful information -- which model is
 /// actually being billed, and how to change it -- does not change.
-fn warn_once_on_anthropic_pick(requested: &str, served: &str) {
+fn warn_once_on_anthropic_pick(status_usage: &SharedStatusUsage, requested: &str, served: &str) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let requested = requested
         .chars()
+        .filter(|c| !c.is_control())
         .take(MAX_LOGGED_MODEL_CHARS)
         .collect::<String>();
-    crate::loop_console::diagnostic!(
-        "[clud] codex bridge: '{requested}' is a built-in Anthropic model this Codex session \
-         cannot serve; requests naming it (a /model pick, or a subagent's `model:` alias) run \
-         on {served} instead. Use a \"Codex\" row in /model to change models."
+    emit_bridge_notice(
+        Some(status_usage),
+        "codex_model_substitution",
+        &format!("codex bridge: '{requested}' served on {served}; pick a Codex row in /model"),
+        crate::toast::Severity::Warn,
+        Some(Duration::from_secs(15)),
+        &format!(
+            "[clud] codex bridge: '{requested}' is a built-in Anthropic model this Codex session \
+             cannot serve; requests naming it (a /model pick, or a subagent's `model:` alias) run \
+             on {served} instead. Use a \"Codex\" row in /model to change models."
+        ),
     );
 }
 
@@ -6003,7 +6125,7 @@ fn write_history_error(
         error.to_string(),
     ));
     let status = failure.http_status();
-    let _ = write_pipeline_error(stream, &failure, log);
+    let _ = write_pipeline_error(stream, &failure, log, None);
     status
 }
 
@@ -6011,9 +6133,10 @@ fn write_pipeline_error(
     stream: &mut BridgeSocket,
     error: &PipelineError,
     log: Option<&SharedBridgeLog>,
+    status_usage: Option<&SharedStatusUsage>,
 ) -> io::Result<()> {
     log_pipeline_error(error, log);
-    warn_once_on_terminal_failure(error);
+    warn_once_on_terminal_failure(error, status_usage);
     let status = error.http_status();
     let body = serde_json::json!({
         "type": "error",
@@ -6243,14 +6366,93 @@ fn record_cache_usage(
             }))
         });
     }
+    emit_cache_health_notice(status_usage, before, after);
+}
+
+const CACHE_HEALTH_TOAST_KEY: &str = "codex_cache_health";
+
+fn mark_cache_boundary(
+    cache_health: &SharedCacheHealth,
+    status_usage: &SharedStatusUsage,
+    conversation_id: &str,
+) {
+    let was_alert = match lock_state(cache_health) {
+        Ok(mut health) => {
+            let prev = health.health(conversation_id);
+            health.mark_boundary(conversation_id);
+            matches!(prev, CacheHealth::Degraded | CacheHealth::FuseTripped)
+        }
+        Err(_) => false,
+    };
+    if was_alert {
+        clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
+    }
+}
+
+fn bridge_toast_sink(status_usage: Option<&SharedStatusUsage>) -> crate::toast::ToastSink {
+    status_usage
+        .and_then(|state| lock_state(state).ok())
+        .map(|status| status.toast_sink.clone())
+        .unwrap_or_default()
+}
+
+fn emit_bridge_notice(
+    status_usage: Option<&SharedStatusUsage>,
+    key: &str,
+    toast_text: &str,
+    severity: crate::toast::Severity,
+    ttl: Option<Duration>,
+    fallback_line: &str,
+) {
+    let sink = bridge_toast_sink(status_usage);
+    if !sink.is_discard() {
+        let clean: String = toast_text.chars().filter(|c| !c.is_control()).collect();
+        let mut toast = crate::toast::Toast::new(key, clean, severity, Instant::now());
+        if let Some(ttl) = ttl {
+            toast = toast.expiring_after(ttl);
+        }
+        sink.publish(crate::toast::ToastEvent::Show(toast));
+    } else {
+        crate::loop_console::eprint_diagnostic(fallback_line);
+    }
+}
+
+fn clear_bridge_notice(status_usage: &SharedStatusUsage, key: &str) {
+    let sink = bridge_toast_sink(Some(status_usage));
+    if !sink.is_discard() {
+        sink.publish(crate::toast::ToastEvent::Close {
+            key: key.to_string(),
+        });
+    }
+}
+
+fn emit_cache_health_notice(
+    status_usage: &SharedStatusUsage,
+    before: CacheHealth,
+    after: CacheHealth,
+) {
     match after {
-        CacheHealth::Degraded => crate::loop_console::diagnostic!(
-            "\x07[clud] codex bridge: repeated large requests have little cache credit; the next misses may be stopped before more plan usage is consumed"
+        CacheHealth::Degraded => emit_bridge_notice(
+            Some(status_usage),
+            CACHE_HEALTH_TOAST_KEY,
+            "codex cache degraded: repeated large uncached requests",
+            crate::toast::Severity::Warn,
+            Some(Duration::from_secs(15)),
+            "\x07[clud] codex bridge: repeated large requests have little cache credit; the next misses may be stopped before more plan usage is consumed",
         ),
-        CacheHealth::FuseTripped => crate::loop_console::diagnostic!(
-            "\x07[clud] codex bridge: cache-health fuse armed; the next Codex request will be stopped before another large uncached replay"
+        CacheHealth::FuseTripped => emit_bridge_notice(
+            Some(status_usage),
+            CACHE_HEALTH_TOAST_KEY,
+            "codex cache fuse armed: next uncached replay will be stopped",
+            crate::toast::Severity::Alert,
+            None,
+            "\x07[clud] codex bridge: cache-health fuse armed; the next Codex request will be stopped before another large uncached replay",
         ),
-        CacheHealth::Cold | CacheHealth::Healthy => {}
+        CacheHealth::Cold | CacheHealth::Healthy => {
+            if matches!(before, CacheHealth::Degraded | CacheHealth::FuseTripped) {
+                clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
+            }
+        }
     }
 }
 
@@ -8064,6 +8266,15 @@ Connection: close
         )
     }
 
+    fn large_cached_response() -> Vec<u8> {
+        response_with_events(
+            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+             event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n\
+             event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0}\n\n\
+             event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100000,\"output_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":95000}}}}\n\n",
+        )
+    }
+
     fn context_length_failure_response() -> Vec<u8> {
         response_with_events(
             "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
@@ -8420,6 +8631,295 @@ Connection: close
         assert_eq!(usage.output_tokens, 1);
         // The first post-clear turn is cold.
         assert_eq!(usage.cache_health, "cold");
+    }
+
+    #[test]
+    fn compact_finished_marks_cache_boundary_for_post_compaction_turn_3384() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_uncached_response()),
+            Some(compact_success_response()),
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+        ]);
+        let directory = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let writer = std::sync::Arc::new(crate::toast::statusline::StatusStateWriter::new(
+            crate::toast::statusline::state_path(directory.path(), 3384),
+        ));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        bridge.set_status_usage_writer(std::sync::Arc::clone(&writer));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [("X-Claude-Code-Session-Id", "session-compact-boundary-3384")];
+
+        // Turn 1: initial cold turn.
+        let r1 = request(
+            addr,
+            &authorized_with_headers("POST", "/v1/messages", &token, PROBE_BODY, &headers),
+        );
+        assert_eq!(status(&r1), 200, "{r1}");
+        // PreCompact marks a boundary, then Claude's large summary turn
+        // consumes that cold slot.
+        let compact = request(
+            addr,
+            &authorized(
+                "POST",
+                "/_clud/context/compact",
+                &token,
+                r#"{"hook_event_name":"PreCompact","trigger":"auto","session_id":"session-compact-boundary-3384"}"#,
+            ),
+        );
+        assert_eq!(status(&compact), 204, "{compact}");
+        let summarize = request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &token,
+                r#"{"model":"claude-x","messages":[{"role":"user","content":"summarize"}],"tools":[{"name":"Read","description":"Read","input_schema":{"type":"object"}}],"stream":false}"#,
+                &headers,
+            ),
+        );
+        assert_eq!(status(&summarize), 200, "{summarize}");
+        // SessionStart(compact) completes compaction and must mark a fresh
+        // cache boundary for the new compacted prefix (#3384).
+        let finished = request(
+            addr,
+            &authorized(
+                "POST",
+                "/_clud/context/compact-finished",
+                &token,
+                r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"session-compact-boundary-3384"}"#,
+            ),
+        );
+        assert_eq!(status(&finished), 204, "{finished}");
+        // First post-compaction turn has 0% cached tokens on the new prefix;
+        // it must be Cold (and never Degraded).
+        let after = request(
+            addr,
+            &authorized_with_headers("POST", "/v1/messages", &token, PROBE_BODY, &headers),
+        );
+        assert_eq!(status(&after), 200, "{after}");
+        let usage = wait_for_status_usage(&writer, 3);
+        assert_eq!(usage.cache_health, "cold");
+        bridge.shutdown().unwrap();
+    }
+
+    #[test]
+    fn in_pipeline_context_length_compaction_marks_cache_boundary_3384() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_uncached_response()),
+            Some(large_cached_response()),
+            Some(context_length_failure_response()),
+            Some(compact_success_response()),
+            Some(large_uncached_response()),
+        ]);
+        let directory = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let writer = std::sync::Arc::new(crate::toast::statusline::StatusStateWriter::new(
+            crate::toast::statusline::state_path(directory.path(), 3385),
+        ));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        bridge.set_status_usage_writer(std::sync::Arc::clone(&writer));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [("X-Claude-Code-Session-Id", "session-inline-compact-3384")];
+
+        for expected_count in 1..=3 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, PROBE_BODY, &headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+            let _ = wait_for_status_usage(&writer, expected_count);
+        }
+        // Turn 3 recovered via in-pipeline compaction + retry; it must have
+        // marked a fresh cache boundary and therefore report Cold (#3384).
+        let usage = wait_for_status_usage(&writer, 3);
+        assert_eq!(usage.cache_health, "cold");
+        bridge.shutdown().unwrap();
+    }
+
+    #[test]
+    fn in_pipeline_compaction_marks_boundary_even_when_immediate_retry_fails_3384() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_uncached_response()),
+            Some(large_cached_response()),
+            Some(context_length_failure_response()),
+            Some(compact_success_response()),
+            Some(raw_response(
+                400,
+                "Bad Request",
+                r#"{"error":{"type":"invalid_request_error","message":"transient retry rejection"}}"#,
+            )),
+            Some(large_uncached_response()),
+        ]);
+        let directory = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let writer = std::sync::Arc::new(crate::toast::statusline::StatusStateWriter::new(
+            crate::toast::statusline::state_path(directory.path(), 3386),
+        ));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        bridge.set_status_usage_writer(std::sync::Arc::clone(&writer));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [(
+            "X-Claude-Code-Session-Id",
+            "session-inline-compact-err-3384",
+        )];
+
+        for expected_count in 1..=2 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, PROBE_BODY, &headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+            let _ = wait_for_status_usage(&writer, expected_count);
+        }
+        // Turn 3 compacts history, then its immediate retry returns 400.
+        let failed = request(
+            addr,
+            &authorized_with_headers("POST", "/v1/messages", &token, PROBE_BODY, &headers),
+        );
+        assert_eq!(status(&failed), 400, "{failed}");
+        // Turn 4 runs on the new compacted prefix with 0% cache hit and must
+        // observe the Cold boundary set when Turn 3 compacted (#3384).
+        let next = request(
+            addr,
+            &authorized_with_headers("POST", "/v1/messages", &token, PROBE_BODY, &headers),
+        );
+        assert_eq!(status(&next), 200, "{next}");
+        let usage = wait_for_status_usage(&writer, 3);
+        assert_eq!(usage.cache_health, "cold");
+        bridge.shutdown().unwrap();
+    }
+
+    #[test]
+    fn compact_clears_sticky_fuse_alert_toast_3384() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(compact_success_response()),
+        ]);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        bridge.set_toast_sink(crate::toast::ToastSink::Recorder(std::sync::Arc::clone(
+            &events,
+        )));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [(
+            "X-Claude-Code-Session-Id",
+            "session-compact-clear-toast-3384",
+        )];
+        let body = r#"{"model":"clud-claude-codex-astra","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+        for _ in 0..4 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, body, &headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        let compact = request(
+            addr,
+            &authorized(
+                "POST",
+                "/_clud/context/compact",
+                &token,
+                r#"{"hook_event_name":"PreCompact","trigger":"manual","session_id":"session-compact-clear-toast-3384"}"#,
+            ),
+        );
+        assert_eq!(status(&compact), 204, "{compact}");
+        bridge.shutdown().unwrap();
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            recorded.last(),
+            Some(&crate::toast::ToastEvent::Close {
+                key: CACHE_HEALTH_TOAST_KEY.to_string(),
+            }),
+            "{recorded:?}"
+        );
+    }
+
+    #[test]
+    fn cache_health_degraded_and_fuse_publish_toasts_and_clear_on_recovery_3384() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_uncached_response()), // 1: Cold
+            Some(large_uncached_response()), // 2: 1st miss after cold -> still Cold
+            Some(large_uncached_response()), // 3: 2nd consecutive miss -> Degraded (Warn toast)
+            Some(large_cached_response()),   // 4: Healthy (Close toast)
+            Some(large_uncached_response()), // 5: 1st miss after healthy -> still Healthy
+            Some(large_uncached_response()), // 6: 2nd consecutive miss -> Degraded (Warn toast)
+            Some(large_uncached_response()), // 7: 3rd consecutive miss -> FuseTripped (Alert toast)
+        ]);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        bridge.set_toast_sink(crate::toast::ToastSink::Recorder(std::sync::Arc::clone(
+            &events,
+        )));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [("X-Claude-Code-Session-Id", "session-toast-3384")];
+
+        let body = r#"{"model":"clud-claude-codex-astra","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+        for _ in 0..7 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, body, &headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        let cleared = request(
+            addr,
+            &authorized(
+                "POST",
+                "/_clud/context/clear",
+                &token,
+                r#"{"hook_event_name":"SessionStart","source":"clear","session_id":"session-toast-3384"}"#,
+            ),
+        );
+        assert_eq!(status(&cleared), 204, "{cleared}");
+        bridge.shutdown().unwrap();
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 5, "{recorded:?}");
+        match &recorded[0] {
+            crate::toast::ToastEvent::Show(toast) => {
+                assert_eq!(toast.key, CACHE_HEALTH_TOAST_KEY);
+                assert_eq!(toast.severity, crate::toast::Severity::Warn);
+                assert!(toast.expires_at.is_some());
+                assert!(!toast.text.chars().any(char::is_control), "{toast:?}");
+            }
+            other => panic!("expected Warn toast on Degraded, got {other:?}"),
+        }
+        assert_eq!(
+            recorded[1],
+            crate::toast::ToastEvent::Close {
+                key: CACHE_HEALTH_TOAST_KEY.to_string(),
+            }
+        );
+        match &recorded[2] {
+            crate::toast::ToastEvent::Show(toast) => {
+                assert_eq!(toast.key, CACHE_HEALTH_TOAST_KEY);
+                assert_eq!(toast.severity, crate::toast::Severity::Warn);
+            }
+            other => panic!("expected second Warn toast on Degraded, got {other:?}"),
+        }
+        match &recorded[3] {
+            crate::toast::ToastEvent::Show(toast) => {
+                assert_eq!(toast.key, CACHE_HEALTH_TOAST_KEY);
+                assert_eq!(toast.severity, crate::toast::Severity::Alert);
+                assert!(toast.expires_at.is_none());
+                assert!(!toast.text.chars().any(char::is_control), "{toast:?}");
+            }
+            other => panic!("expected Alert toast on FuseTripped, got {other:?}"),
+        }
+        assert_eq!(
+            recorded[4],
+            crate::toast::ToastEvent::Close {
+                key: CACHE_HEALTH_TOAST_KEY.to_string(),
+            }
+        );
     }
 
     /// The client can finish reading the HTTP response a few instructions

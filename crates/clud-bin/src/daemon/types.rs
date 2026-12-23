@@ -843,18 +843,23 @@ pub(super) enum BackgroundPromptDecision {
 /// Raw mode only. The interactive attach's kitty keyboard frame is a separate
 /// `session::KeyboardEnhancementGuard` in `attach_to_session`, because it must
 /// outlive this guard until the output relay stops (#1363).
-pub(super) struct RawTerminalGuard;
+pub(super) struct RawTerminalGuard {
+    stderr_guard: Option<crate::loop_console::StderrGuard>,
+}
 
 impl RawTerminalGuard {
     pub(super) fn enter() -> io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
-        Ok(Self)
+        Ok(Self {
+            stderr_guard: Some(crate::loop_console::StderrGuard::acquire()),
+        })
     }
 }
 
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
+        drop(self.stderr_guard.take());
     }
 }
 

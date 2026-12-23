@@ -807,6 +807,28 @@ pub fn summarize_loop_outcome(exit_code: i32) -> (&'static str, Option<String>) 
     }
 }
 
+/// Only route bridge/watchdog warnings to the status file when Claude's live
+/// interactive `statusLine` actually consumes it; headless `-p` / loop /
+/// non-Claude runs keep `eprint_diagnostic` so `LoopConsole` and stderr still
+/// surface them (#3384).
+fn subprocess_notice_sink(
+    plan: &command::LaunchPlan,
+    statusline_injected: bool,
+    has_loop_session: bool,
+    banner_sink: &crate::toast::ToastSink,
+) -> crate::toast::ToastSink {
+    if statusline_injected
+        && plan.effective_harness() == crate::backend::Backend::Claude
+        && !plan.stream_json_progress
+        && !plan.prompt_summary
+        && !has_loop_session
+    {
+        banner_sink.clone()
+    } else {
+        crate::toast::ToastSink::Discard
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
@@ -836,11 +858,11 @@ pub fn run_plan_subprocess(
         .map(crate::toast::ToastSink::StatusFile)
         .unwrap_or_default();
     crate::toast::launch::publish_demo_toast(&banner_sink);
-    let mut cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink);
+    let mut cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink.clone());
 
-    let runtime =
+    let (runtime, statusline_injected) =
         match runner_execution::start_subprocess_runtime(plan, toast_cfg, status_writer.as_ref()) {
-            Ok(runtime) => runtime,
+            Ok(started) => started,
             Err(error) => {
                 crate::launch_log::record_failure_reason(format_args!(
                     "failed to start provider bridge: {error}"
@@ -849,6 +871,13 @@ pub fn run_plan_subprocess(
                 return 1;
             }
         };
+    let notice_sink = subprocess_notice_sink(
+        plan,
+        statusline_injected,
+        loop_session.is_some(),
+        &banner_sink,
+    );
+    runtime.set_toast_sink(notice_sink.clone());
     let mut last_exit = 0i32;
     let mut verification_feedback = runner_loop_verification::VerificationFeedback::default();
     let trace_enabled = stage_trace::stderr_enabled(verbose);
@@ -938,9 +967,10 @@ pub fn run_plan_subprocess(
         // Issue #541: wedge watchdog. Fresh per iteration (new pid each
         // time); dropped at the end of this loop body, which joins its
         // background thread promptly (see `WedgeWatchdog::stop`).
-        let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid(
+        let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
             process.pid(),
             plan.backend.executable_name(),
+            notice_sink.clone(),
         );
 
         // Captured headless output supports the completion-token fallback.

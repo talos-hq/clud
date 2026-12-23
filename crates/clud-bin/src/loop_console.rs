@@ -23,12 +23,40 @@ const PASTE_CONTINUATION: Duration = Duration::from_millis(50);
 const PASTE_BURST_CHARS: usize = 2;
 
 static DASHBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE_TTY_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
-/// True while a dashboard owns the alternate screen. Background diagnostics
-/// must not `eprintln!` then: the bytes land inside the frame, and the
-/// cell-diff renderer never repaints cells it believes are unchanged.
+/// True while a dashboard or an interactive raw-mode child TUI owns the
+/// terminal. Background diagnostics must not `eprintln!` then: the bytes land
+/// inside the live frame (even right inside a child prompt box), and the
+/// cell-diff renderer never repaints cells it believes are unchanged (#3384).
 fn owns_stderr() -> bool {
-    DASHBOARD_ACTIVE.load(Ordering::SeqCst)
+    DASHBOARD_ACTIVE.load(Ordering::SeqCst) || INTERACTIVE_TTY_DEPTH.load(Ordering::SeqCst) > 0
+}
+
+/// RAII guard held while an interactive PTY child owns the terminal in raw
+/// mode. Defers `eprint_diagnostic` writes until the last guard drops (after
+/// cooked mode is restored) so background threads cannot scribble over a live
+/// TUI (#3384).
+#[derive(Debug)]
+pub(crate) struct StderrGuard {
+    _private: (),
+}
+
+impl StderrGuard {
+    pub(crate) fn acquire() -> Self {
+        INTERACTIVE_TTY_DEPTH.fetch_add(1, Ordering::SeqCst);
+        Self { _private: () }
+    }
+}
+
+impl Drop for StderrGuard {
+    fn drop(&mut self) {
+        if INTERACTIVE_TTY_DEPTH.fetch_sub(1, Ordering::SeqCst) == 1
+            && !DASHBOARD_ACTIVE.load(Ordering::SeqCst)
+        {
+            flush_deferred_diagnostics();
+        }
+    }
 }
 
 const MAX_DEFERRED_DIAGNOSTICS: usize = 1000;
@@ -973,11 +1001,39 @@ mod tests {
 
     #[test]
     fn deferred_diagnostics_wait_for_the_dashboard_to_close() {
+        let _lock = deferred_test_lock();
+        let _ = take_deferred_diagnostics();
         DASHBOARD_ACTIVE.store(true, Ordering::SeqCst);
         eprint_diagnostic("later");
         DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
         let held = take_deferred_diagnostics();
         assert!(held.contains(&"later".to_owned()));
+    }
+
+    #[test]
+    fn interactive_tty_stderr_guard_defers_diagnostics_until_drop_3384() {
+        let _lock = deferred_test_lock();
+        let _ = take_deferred_diagnostics();
+        assert!(!owns_stderr());
+        let outer = StderrGuard::acquire();
+        assert!(owns_stderr());
+        let inner = StderrGuard::acquire();
+        eprint_diagnostic("held-during-pty");
+        drop(inner);
+        // Nested guard still owns stderr, so diagnostics stay deferred.
+        assert!(owns_stderr());
+        let held = take_deferred_diagnostics();
+        assert!(held.contains(&"held-during-pty".to_owned()));
+        // Re-enqueue one item so dropping the outermost guard flushes/drains it.
+        eprint_diagnostic("flushed-on-exit");
+        drop(outer);
+        assert!(!owns_stderr());
+        assert!(take_deferred_diagnostics().is_empty());
+    }
+
+    fn deferred_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]

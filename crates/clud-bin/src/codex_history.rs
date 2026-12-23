@@ -332,6 +332,10 @@ pub struct ConversationHistory {
     /// Maps sanitized or provisional downstream `tool_use_id`s back to the
     /// raw upstream `function_call.call_id` stored in canonical history (#3277).
     sanitized_call_ids: HashMap<String, String>,
+    /// Set by `replace_history` (in-pipeline `context_length_exceeded`
+    /// compaction) so the bridge marks a cache boundary even if the immediate
+    /// retry fails (#3384).
+    compacted_boundary_pending: bool,
 }
 
 /// Positions in the harness replay, independent of assistant message text.
@@ -359,6 +363,7 @@ impl ConversationHistory {
             failed_turn: None,
             proxy_replay_start: None,
             sanitized_call_ids: HashMap::new(),
+            compacted_boundary_pending: false,
         }
     }
 
@@ -385,6 +390,7 @@ impl ConversationHistory {
         self.clear_items();
         self.reset_after_harness_compaction = false;
         self.provider_compaction_len = None;
+        self.compacted_boundary_pending = false;
     }
 
     /// Fall back from provider-side compaction to Claude's own compaction.
@@ -573,7 +579,14 @@ impl ConversationHistory {
         self.sanitized_call_ids.clear();
         self.record_call_id_aliases(compact_output);
         self.provider_compaction_len = None;
+        self.compacted_boundary_pending = true;
         Ok(())
+    }
+
+    /// Consume the pending compaction-boundary marker set by
+    /// [`Self::replace_history`] (#3384).
+    pub fn take_compacted_boundary(&mut self) -> bool {
+        std::mem::take(&mut self.compacted_boundary_pending)
     }
 
     /// Install a provider-side lifecycle compaction and cancel any stale
@@ -584,6 +597,7 @@ impl ConversationHistory {
         compact_output: &[Value],
     ) -> Result<(), HistoryError> {
         self.replace_history(compact_output)?;
+        self.compacted_boundary_pending = false;
         self.reset_after_harness_compaction = false;
         self.provider_compaction_len = Some(self.items.len());
         Ok(())
