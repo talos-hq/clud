@@ -245,8 +245,8 @@ fn backend_prompt_launch_plan(
         allow_secrets: false,
         no_computer_use: false,
         computer_use: false,
-        last: args.last,
-        resume_mode: args.resume_mode,
+        last: false,
+        resume_mode: crate::session_history::recover::ResumeMode::Auto,
         resurrect_token: args.resurrect_token.clone(),
         coauthor: args.coauthor.clone(),
         dry_run: false,
@@ -288,6 +288,7 @@ fn backend_prompt_launch_plan(
         resolved_model_selection: args.resolved_model_selection.clone(),
         raw_argv: Vec::new(),
         continue_index: None,
+        session_recovery_file: None,
         inline_api_key: None,
     };
     command::build_launch_plan_for_target(&launch_args, launch_target, backend_path)

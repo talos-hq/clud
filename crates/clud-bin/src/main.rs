@@ -126,6 +126,10 @@ fn run(mut args: args::Args) {
     let launch = resolve_launch(&mut args);
     if piped_prompt.is_some() {
         args.prompt = piped_prompt;
+        if let Some(error) = command::continuation_launch_error(&args, launch.target) {
+            eprintln!("[clud] error: {error}");
+            std::process::exit(2);
+        }
     }
     if launch.target.effective_harness == backend::Backend::Antigravity {
         if let Some(code) = validate_or_dispatch_antigravity(&args, launch.target) {
@@ -651,6 +655,8 @@ fn validate_or_dispatch_antigravity(
     }
     if let Some(error) = command::grind_launch_error(args, launch_target)
         .or_else(|| command::video_launch_error(args, launch_target))
+        .map(str::to_owned)
+        .or_else(|| command::continuation_launch_error(args, launch_target))
     {
         eprintln!("[clud] error: {error}");
         return Some(2);
@@ -1122,7 +1128,7 @@ fn resolve_launch(args: &mut args::Args) -> LaunchResolution {
     // #1357: Git Bash mintty hands a native exe pipes, not a console, so
     // the launch silently downgrades to subprocess mode. Say so once.
     clud::session::warn_if_mintty_without_console();
-    apply_session_history_picker(args, global_launch_preferences.harness);
+    apply_session_history_picker(args, &launch_preferences, &env_policy);
     let fallback_is_eligible = preferences_known
         && harness_picker::deepseek_fallback_candidate(
             args,
@@ -1190,9 +1196,11 @@ fn resolve_launch(args: &mut args::Args) -> LaunchResolution {
 /// recovery) before the launch target is resolved from them.
 fn apply_session_history_picker(
     args: &mut args::Args,
-    saved_harness: Option<backend::HarnessSelection>,
+    launch_preferences: &clud_settings::LaunchPreferencesSnapshot,
+    env_policy: &clud::metered_policy::EnvPolicy,
 ) {
-    if !clud::session_history::launch::applies(args, saved_harness) {
+    if !clud::session_history::launch::applies_for_preferences(args, launch_preferences, env_policy)
+    {
         return;
     }
     let environment = args
@@ -1371,83 +1379,19 @@ fn resolve_launch_target<'a>(
     backend::ResolvedLaunchTarget,
     Option<&'a clud_settings::ProviderProfile>,
 ) {
-    let global_launch_preferences = launch_preferences.global;
-    if args.antigravity
-        && args
-            .harness
-            .is_some_and(|harness| harness != backend::HarnessSelection::Antigravity)
-    {
-        eprintln!("Antigravity CLI: --antigravity cannot be combined with a different --harness");
-        std::process::exit(2);
-    }
-    // Routing is resolved from a read-only snapshot after the separate
-    // launcher-history write above. No provider preference is mutated merely
-    // because the user chose an installed harness from the launcher.
-    let cli_provider = if auto_selected_harness == Some(backend::Backend::Antigravity) {
-        None
-    } else if args.targets_antigravity() {
-        args.explicit_model_provider()
-    } else {
-        args.explicit_model_provider()
-            .or_else(|| auto_selected_harness.map(backend::Backend::as_model_provider))
-            .or(env_policy.selected)
-            .or(deepseek_credential_fallback.then_some(backend::ModelProvider::DeepSeek))
-    };
-    // CLUD_SUBSCRIPTION_PROVIDER replaces the built-in Claude default.
-    let global_provider = global_launch_preferences.model_provider.or((env_policy
-        .subscription_default
-        != backend::ModelProvider::Claude)
-        .then_some(env_policy.subscription_default));
-    let cli_harness = args
-        .harness
-        .or_else(|| {
-            args.antigravity
-                .then_some(backend::HarnessSelection::Antigravity)
-        })
-        .or_else(|| auto_selected_harness.map(backend::HarnessSelection::for_backend));
-    let targets_antigravity = cli_harness == Some(backend::HarnessSelection::Antigravity)
-        || (cli_harness.is_none()
-            && cli_provider.is_none()
-            && global_launch_preferences.harness == Some(backend::HarnessSelection::Antigravity));
-    let model_inferred_provider = if targets_antigravity {
-        None
-    } else {
-        args.model
-            .as_deref()
-            .and_then(clud::provider_catalog::infer_provider)
-    };
-    let direct_provider = cli_provider
-        .or(model_inferred_provider)
-        .or(global_provider)
-        .unwrap_or(backend::ModelProvider::Claude);
-    let explicit_provider_intent =
-        args.explicit_model_provider().is_some() || model_inferred_provider.is_some();
-    let provider_profile = (args.routing_mode() == backend::RoutingMode::Direct)
-        .then(|| launch_preferences.profile(direct_provider))
-        .flatten();
-    let profile_harness = (explicit_provider_intent && cli_harness.is_none())
-        .then(|| provider_profile.and_then(|profile| profile.harness))
-        .flatten();
-    let mut launch_target = match backend::resolve_routed_launch_target(
-        args.routing_mode(),
-        cli_provider.or(model_inferred_provider),
-        cli_harness,
-        global_provider,
-        profile_harness.or(global_launch_preferences.harness),
+    match backend::resolve_launch_target_from_context(
+        args,
+        launch_preferences,
+        auto_selected_harness,
+        deepseek_credential_fallback,
+        env_policy,
     ) {
-        Ok(target) => target,
+        Ok(resolved) => (resolved.target, resolved.provider_profile),
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);
         }
-    };
-    if profile_harness.is_some() {
-        launch_target.harness_source = backend::PreferenceSource::ProviderSetting;
     }
-    if deepseek_credential_fallback {
-        launch_target.provider_source = backend::PreferenceSource::CredentialFallback;
-    }
-    (launch_target, provider_profile)
 }
 
 /// `--provider-only` pins OpenRouter's upstream routing. The direct route hands
@@ -1483,6 +1427,10 @@ fn validate_launch_target(args: &args::Args, launch_target: backend::ResolvedLau
     if let Some(error) =
         command::interactive_builtin_resume_error(args, launch_target.effective_harness)
     {
+        eprintln!("[clud] error: {error}");
+        std::process::exit(2);
+    }
+    if let Some(error) = command::continuation_launch_error(args, launch_target) {
         eprintln!("[clud] error: {error}");
         std::process::exit(2);
     }

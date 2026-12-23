@@ -612,6 +612,75 @@ def test_resume_mode_rejects_unknown_values() -> None:
     assert "sideways" in result.stderr
 
 
+def test_continuation_flags_across_harnesses_and_builtins_3371() -> None:
+    """#3371 (#3372-#3375): verify continuation flags across all harnesses."""
+    # Claude & Codex-via-Claude --last and built-in subcommands emit --continue.
+    for argv in (
+        ("--last",),
+        ("--codex", "--harness", "claude", "-c"),
+        ("--codex", "--harness", "claude", "--last"),
+        ("-c", "up"),
+        ("--last", "up"),
+        ("--codex", "--harness", "claude", "-c", "fix"),
+    ):
+        result = _run("--dry-run", *argv)
+        assert result.returncode == 0, (argv, result.stderr)
+        command = json.loads(result.stdout)["command"]
+        assert "--continue" in command, (argv, command)
+
+    # Codex native --last and headless exec resume (-c / --last / --resume=<id> + -p).
+    codex_last = _run("--dry-run", "--codex", "--last")
+    assert codex_last.returncode == 0, codex_last.stderr
+    cmd = json.loads(codex_last.stdout)["command"]
+    assert "resume" in cmd, cmd
+    assert "--last" in cmd, cmd
+
+    for argv in (
+        ("--codex", "-c", "-p", "follow up"),
+        ("--codex", "--last", "-p", "follow up"),
+    ):
+        result = _run("--dry-run", *argv)
+        assert result.returncode == 0, (argv, result.stderr)
+        cmd = json.loads(result.stdout)["command"]
+        exec_idx = cmd.index("exec")
+        assert cmd[exec_idx + 1] == "resume", (argv, cmd)
+        assert "--last" in cmd, (argv, cmd)
+        assert cmd[-1] == "follow up", (argv, cmd)
+
+    codex_exec_id = _run("--dry-run", "--codex", "--resume=sess-9", "-p", "follow up")
+    assert codex_exec_id.returncode == 0, codex_exec_id.stderr
+    cmd = json.loads(codex_exec_id.stdout)["command"]
+    assert cmd[cmd.index("exec") + 1] == "resume", cmd
+    assert "sess-9" in cmd, cmd
+    assert cmd[-1] == "follow up", cmd
+
+    # OpenCode --last emits --continue.
+    oc_last = _run("--dry-run", "--claude", "--harness", "opencode", "--last")
+    assert oc_last.returncode == 0, oc_last.stderr
+    assert "--continue" in json.loads(oc_last.stdout)["command"]
+
+    # Unsupported / conflicting continuation combinations fail fast with exit 2.
+    for bad_argv in (
+        ("--harness", "deepseek", "--last"),
+        ("--harness", "deepseek", "--resume-mode", "portable"),
+        ("--codex", "-c", "2"),
+        ("--codex", "-c", "--resume-mode", "portable"),
+        ("--claude", "--harness", "opencode", "-c", "2"),
+        ("--codex", "--resume", "-p", "hi"),
+        ("-c", "--last"),
+        ("-c", "--resume=sess-1"),
+        ("--last", "--resume=sess-1"),
+        ("-c", "loop", "task"),
+        ("-c", "2", "-p", "hi"),
+        ("-c", "2", "up"),
+        ("--resume", "-p", "hi"),
+        ("--resume", "up"),
+        ("--antigravity", "-c", "loop", "task"),
+    ):
+        result = _run("--dry-run", *bad_argv)
+        assert result.returncode == 2, (bad_argv, result.returncode, result.stderr)
+
+
 def test_cliproxyapi_paren_thinking_suffix_is_accepted_on_the_model_id() -> None:
     """CLIProxyAPI spells a thinking selection ``<model>(<value>)``
     (internal/thinking/suffix.go). clud accepts it beside its own

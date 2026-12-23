@@ -48,6 +48,7 @@ pub fn deepseek_fallback_candidate(args: &Args, saved_provider: Option<ModelProv
         && args.prompt.is_none()
         && args.message.is_none()
         && !args.continue_session
+        && !args.last
         && args.resume.is_none()
         && !args.detach
         && !args.detachable
@@ -220,6 +221,7 @@ pub fn should_select(
         && args.prompt.is_none()
         && args.message.is_none()
         && !args.continue_session
+        && !args.last
         && args.resume.is_none()
         && !args.detach
         && !args.detachable
@@ -745,5 +747,12 @@ mod tests {
             picker.on_key(Key::Escape),
             Step::Done(PickerOutcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn last_disables_harness_picker_and_deepseek_fallback_3375() {
+        let args = Args::parse_from_raw(vec!["clud".into(), "--last".into()]);
+        assert!(!should_select(&args, true, true, None));
+        assert!(!deepseek_fallback_candidate(&args, None));
     }
 }

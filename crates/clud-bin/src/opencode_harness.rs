@@ -64,7 +64,7 @@ pub fn append_launch_args(
     if !args.safe {
         command.push("--auto".into());
     }
-    if args.continue_session {
+    if args.continue_session || args.last {
         command.push("--continue".into());
     } else if let Some(Some(session)) = &args.resume {
         command.extend(["--session".into(), session.clone()]);
@@ -255,6 +255,13 @@ mod tests {
         assert!(!safe_plan.command.contains(&"run".into()));
         assert!(!safe_plan.command.contains(&"--auto".into()));
         assert!(safe_plan.command.contains(&"--continue".into()));
+
+        let last_plan = plan(&["--last"]);
+        assert!(
+            last_plan.command.contains(&"--continue".into()),
+            "OpenCode --last must emit --continue: {:?}",
+            last_plan.command
+        );
     }
 
     #[test]

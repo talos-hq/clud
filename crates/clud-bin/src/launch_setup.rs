@@ -130,6 +130,7 @@ pub fn should_prompt_for_scope(args: &Args, interactive_terminal: bool) -> bool 
         && args.prompt.is_none()
         && args.message.is_none()
         && !args.continue_session
+        && !args.last
         && args.resume.is_none()
         && args.command.is_none()
         && !(args.targets_antigravity()
@@ -1047,5 +1048,19 @@ mod tests {
         )
         .unwrap();
         assert!(agy_skill.is_file());
+    }
+
+    #[test]
+    fn last_never_prompts_for_launch_setup_scope_3375() {
+        for argv in [
+            &["clud", "--codex", "--last"][..],
+            &["clud", "--codex", "--harness", "claude", "--last"][..],
+        ] {
+            let args = Args::parse_from_raw(argv.iter().map(|s| (*s).to_string()).collect());
+            assert!(
+                !should_prompt_for_scope(&args, true),
+                "{argv:?} must not prompt for setup scope"
+            );
+        }
     }
 }

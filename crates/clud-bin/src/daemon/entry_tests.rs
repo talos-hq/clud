@@ -308,6 +308,7 @@ fn transcript_forces_centralized_daemon() {
         resolved_model_selection: None,
         raw_argv: Vec::new(),
         continue_index: None,
+        session_recovery_file: None,
         inline_api_key: None,
     };
     assert!(experimental_enabled(&args));

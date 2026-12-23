@@ -54,17 +54,17 @@ pub struct Args {
     /// Continue a conversation: at a terminal, pick one of this directory's
     /// Claude-harness sessions; `-c N` resumes the Nth newest (0 is the last)
     /// without the picker. Without a terminal, the harness's own `--continue`.
-    #[arg(short = 'c', long = "continue")]
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "last"])]
     pub continue_session: bool,
 
     /// Resume a session, or open the picker when no value is supplied. Use
     /// `--resume=<session>` when the session name matches a built-in verb.
-    #[arg(short = 'r', long = "resume")]
+    #[arg(short = 'r', long = "resume", conflicts_with_all = ["continue_session", "last"])]
     pub resume: Option<Option<String>>,
 
-    /// Continue the newest Claude-harness session in this directory without
-    /// opening the `-c` picker (#922).
-    #[arg(long = "last")]
+    /// Continue the newest session in this directory without opening the `-c`
+    /// picker (#922, #3373).
+    #[arg(long = "last", conflicts_with_all = ["continue_session", "resume"])]
     pub last: bool,
 
     /// How `-c`/`--last` resumes the selected session: `auto` (native when
@@ -521,6 +521,11 @@ pub struct Args {
     /// directory without the picker; `0` is the last save spot (#2405).
     #[arg(skip)]
     pub continue_index: Option<usize>,
+
+    /// Portable recovery payload prepared by `session_history::launch` so
+    /// `LaunchPlan` carries it across both foreground and daemon launches (#3375).
+    #[arg(skip)]
+    pub session_recovery_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Args {
@@ -584,8 +589,12 @@ impl Args {
             Some("--message")
         } else if self.continue_session {
             Some("--continue")
+        } else if self.last {
+            Some("--last")
         } else if self.resume.is_some() {
             Some("--resume")
+        } else if self.resume_mode != crate::session_history::recover::ResumeMode::Auto {
+            Some("--resume-mode")
         } else if self.model.is_some() && !allow_model {
             Some("--model")
         } else if self.effort.is_some() {

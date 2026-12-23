@@ -68,6 +68,19 @@ pub struct EnvPolicy {
     pub ignored_overrides: Option<String>,
 }
 
+impl Default for EnvPolicy {
+    fn default() -> Self {
+        Self {
+            subscription_default: ModelProvider::Claude,
+            subscription_default_applied: true,
+            selected: None,
+            metered: None,
+            consented: Vec::new(),
+            ignored_overrides: None,
+        }
+    }
+}
+
 impl EnvPolicy {
     /// The provider this policy resolves to when no CLI flag overrides it.
     pub fn provider(&self) -> ModelProvider {

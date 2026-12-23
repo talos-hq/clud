@@ -581,7 +581,12 @@ pub fn configure_command(
             let Some(index) = command.iter().position(|a| a == "exec") else {
                 return false;
             };
-            command.insert(index + 1, "--json".to_string());
+            let insert_at = if command.get(index + 1).is_some_and(|a| a == "resume") {
+                index + 2
+            } else {
+                index + 1
+            };
+            command.insert(insert_at, "--json".to_string());
         }
         _ => return false,
     }
