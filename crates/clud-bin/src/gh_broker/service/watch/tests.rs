@@ -297,7 +297,7 @@ fn a_deferred_subscription_sleeps_to_the_reset_and_says_so() {
 fn the_reserve_can_turn_the_floor_off() {
     let w = world();
     let broker = GhBroker::new(
-        w._dir.path().join("other.redb"),
+        w._dir.path().join("other.sqlite3"),
         Box::new(Fake {
             server: Arc::clone(&w.server),
             now: Arc::clone(&w.now),

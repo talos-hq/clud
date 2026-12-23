@@ -88,12 +88,13 @@ url = "2"
 # Remote assistance adds system roots only to its own HTTP/WebSocket connectors.
 rustls-native-certs = "0.8"
 tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-# Issue #73 / #110: embedded KV store for the session and tracked-entry
-# registries. `redb` is pure Rust (no bundled C toolchain), single-writer
-# at the file level, and ships its own file locking — replaces the
-# previous `rusqlite` (bundled SQLite) dependency to cut cold-build time
-# and drop the C-toolchain pressure on CI.
-redb = "2"
+# Legacy embedded KV store being removed in staged PRs under #3412 (RUST-040):
+# gh-broker is migrated to SQLite WAL + JSONL; sessions and data follow next.
+redb = "2" # ci-lint: allow RUST-040 talos-hq/clud#3412
+# #3412 (RUST-036 / RUST-039 / RUST-040): bundled SQLite WAL store replacing
+# redb. Pure C compilation (no C++ runtime); all opens route through
+# `crate::sqlite_open` (enforced by clippy.toml disallowed-methods).
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 thiserror = "2"
 strum = { version = "0.27.2", features = ["derive"] }
 running-process = { version = "4.10.19", default-features = false, features = ["telemetry", "client", "originator-scan", "pty"] }

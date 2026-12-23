@@ -47,7 +47,7 @@ mod service_tests {
         let now = Arc::new(AtomicU64::new(1_000_000));
         let clock_now = Arc::clone(&now);
         let broker = GhBroker::new(
-            dir.path().join("b.redb"),
+            dir.path().join("b.sqlite3"),
             Box::new(crate::gh_broker::upstream::GhCli),
             Box::new(move || clock_now.load(Ordering::SeqCst)),
         );
