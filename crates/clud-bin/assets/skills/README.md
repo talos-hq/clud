@@ -36,7 +36,11 @@ every backend's skills dir on launch. `clud-loop` was retired once
   Contract: [grind.md](../../../../docs/architecture/grind.md). It replaces
   the retired `clud-meta-work`.
 - [clud-issue/](clud-issue/README.md) - File a researched GitHub issue without
-  an interview, or roll existing issues into a verified native meta-issue.
+  an interview (defers meta/parent-issue hierarchies to `clud-meta-issue`).
+- [clud-meta-issue/](clud-meta-issue/README.md) - Create or organize a meta
+  issue, parent issue, epic, or roll-up using verified native GitHub sub-issues
+  (forbids Markdown-only checklists, documents cross-org same-owner limits, and
+  verifies both `/sub_issues` and `/parent`).
 - [clud-issue-triage/](clud-issue-triage/README.md) - Triage GitHub issues:
   close ones that are clearly resolved and silently file follow-ups for
   un-addressed CodeRabbit comments; supports single, last-week, or all.

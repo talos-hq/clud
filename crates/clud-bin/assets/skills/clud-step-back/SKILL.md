@@ -1,6 +1,6 @@
 ---
 name: clud-step-back
-description: Conservative root-cause sweep for stalled sessions, repeated CI retries, flake loops, or narrow edit-fail cycles. Stops serial retry roulette, inventories all failing runs and local crash artifacts, fans out parallel read-only root-cause investigators, and either fixes root causes (RED -> GREEN) or rolls systemic failures into a meta-issue via /clud-issue.
+description: Conservative root-cause sweep for stalled sessions, repeated CI retries, flake loops, or narrow edit-fail cycles. Stops serial retry roulette, inventories all failing runs and local crash artifacts, fans out parallel read-only root-cause investigators, and either fixes root causes (RED -> GREEN) or rolls systemic failures into a meta-issue via /clud-meta-issue (or /clud-issue).
 triggers:
   - When the user says "/clud-step-back" or asks to step back and investigate repeated flakes or non-convergence
   - When a "[clud stall-hint]" advisory note fires after sustained CI retries, push+watch churn, narrow edit-verify whack-a-mole, or consecutive tool failures
@@ -89,10 +89,10 @@ the path that matches the blast radius:
   root cause first, implement the minimal fix, verify GREEN, run repo lint,
   then push once).
 - **>= 3 systemic or cross-cutting root causes (or regressions outside the
-  PR's scope):** Use `/clud-issue` to file a researched meta-issue with
-  native sub-issues (or link existing ones), attach exact evidence and
-  `file:line` traces, and either pause to report clearly or farm out isolated
-  worktree fixes instead of burning credits in serial CI roulette.
+  PR's scope):** Use `/clud-meta-issue` (or `/clud-issue`) to file a researched
+  meta-issue with native sub-issues (or link existing ones), attach exact
+  evidence and `file:line` traces, and either pause to report clearly or farm
+  out isolated worktree fixes instead of burning credits in serial CI roulette.
 
 ## Anti-patterns (explicitly forbidden)
 

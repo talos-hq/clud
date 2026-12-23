@@ -113,7 +113,7 @@ closes a parent issue on its own when its sub-issues close.
 
 ### Attach and verify
 
-Follow `/clud-issue`'s hierarchy mode. Get each child's numeric `id` with
+Follow `/clud-meta-issue` (and `/clud-issue`'s hierarchy mode). Get each child's numeric `id` with
 `gh api repos/{owner}/{repo}/issues/<child> --jq .id` (the API takes the id,
 not the issue number), then
 `gh api -X POST repos/{owner}/{repo}/issues/<meta>/sub_issues -F sub_issue_id=<id>`.

@@ -1,6 +1,6 @@
 ---
 name: clud-issue
-description: File a researched GitHub issue or roll existing issues into a native parent/sub-issue hierarchy. Investigates before posting and decides non-blocking judgment calls without interviewing the user.
+description: File a researched GitHub issue without interviewing the user. Investigates before posting and decides non-blocking judgment calls. For meta issues, parent issues, epics, or sub-issue hierarchies, use /clud-meta-issue (native GitHub sub-issues).
 triggers:
   - When the user types "/clud-issue" with a topic or problem statement
   - When the user asks to "file an issue with research" or "open an issue after investigating"
@@ -100,14 +100,13 @@ If the issue is for a bug fix or feature implementation, acceptance criteria mus
 
 ## Meta-issue mode
 
-Use this mode when the user asks for a meta issue, rolls issues up, creates a parent issue, or combines issues **under a parent**. It applies whether the parent is new or already exists. Do not treat an ordinary request to mention related issues as a hierarchy request. Keep the two investigation rounds below for the parent body, but replace the ordinary post step with the native relationship workflow here.
+For any request to create a meta issue, parent issue, epic, roll-up, or issue with sub-issues, **defer to `/clud-meta-issue`** as the canonical playbook (it owns the full conflict-check, cross-org same-owner rules, and verification steps without duplicating prose here).
 
-1. Resolve the repository, parent (if supplied), and intended children. Read each issue and its current parent before mutating anything. On GitHub, `gh api repos/OWNER/REPO/issues/CHILD/parent` returns the current parent; a 404 can mean no parent only after confirming the child itself exists and is accessible. A child already under the requested parent is done. A child under a different parent is a conflict: report it, and never silently reparent or set `replace_parent`.
-2. Create a new parent with `gh issue create --repo OWNER/REPO ...` only if needed. Make its body a readable coordination summary with links, not a duplicate progress checklist. For a *new* child, `gh issue create --parent PARENT` can establish the relationship at creation. For each **existing** child, obtain its numeric issue `id` (`gh api repos/OWNER/REPO/issues/CHILD --jq .id`) and attach with `gh api --method POST repos/OWNER/REPO/issues/PARENT/sub_issues -F sub_issue_id=ID`. The API takes the global numeric `id`, not the `#CHILD` issue number; GitHub requires child and parent to have the same repository owner. Pace bulk writes to avoid secondary rate limits.
-3. Verify the parent with `gh api --paginate repos/OWNER/REPO/issues/PARENT/sub_issues` and verify each requested child's `/parent` points to the parent. An existing parent may have unrelated children: preserve them and verify the *requested set is present*, not that the parent has no extras. If an attachment fails, report the unattached issue numbers and the reason. Never claim completion on partial success; keep the parent URL and successful attachments visible for a safe retry.
-4. A Markdown link or checkbox is useful prose but never substitutes for a native sub-issue. On a forge with native hierarchy, use its equivalent relationship and verify it. If the forge lacks it or the required CLI/auth is unavailable, say that a link-only tracker is not the requested hierarchy; do not claim the roll-up is complete.
+If `/clud-issue` was invoked directly on a hierarchy request, apply `/clud-meta-issue`'s invariants:
 
-For GitHub API details, use https://docs.github.com/en/rest/issues/sub-issues. The parent and child reads are part of the completion check, not optional diagnostics.
+1. Inspect each existing child's current parent (`gh api repos/OWNER/REPO/issues/CHILD/parent`) before mutating; never silently reparent or pass `replace_parent`.
+2. Attach every child as a **native sub-issue** (`gh issue create --parent PARENT` for new children, or `gh api --method POST repos/OWNER/REPO/issues/PARENT/sub_issues -F sub_issue_id=ID` using each child's global numeric `id`, same repository owner only). Markdown checkboxes or body links alone are never a completed meta issue.
+3. Verify both directions before reporting completion: `gh api --paginate repos/OWNER/REPO/issues/PARENT/sub_issues` and each child's `/parent`. Report any partial failure honestly.
 
 ## Workflow
 
