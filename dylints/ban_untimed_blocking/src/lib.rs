@@ -2,22 +2,54 @@
 
 extern crate rustc_errors;
 extern crate rustc_hir;
+extern crate rustc_lint;
 extern crate rustc_middle;
+extern crate rustc_session;
 extern crate rustc_span;
 
 use rustc_errors::DiagDecorator;
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::DefId;
-use rustc_hir::{Expr, ExprKind, MatchSource};
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_hir::{Expr, ExprKind, LetStmt, MatchSource, PatKind};
+use rustc_lint::{LateContext, LateLintPass, LintContext, LintPass, LintStore, LintVec};
 use rustc_middle::ty::Ty;
+use rustc_session::Session;
 use rustc_span::{symbol::Symbol, FileName, RemapPathScopeComponents, Span};
 
-dylint_linting::declare_late_lint! {
+dylint_linting::dylint_library!();
+
+#[no_mangle]
+#[allow(clippy::no_mangle_with_rust_abi)]
+pub fn register_lints(_sess: &Session, lint_store: &mut LintStore) {
+    lint_store.register_lints(&[BAN_UNTIMED_BLOCKING, BAN_DISCARDED_WAIT_RESULT]);
+    lint_store.register_late_lint_pass(Box::new(|_| Box::new(BanUntimedBlocking)));
+}
+
+dylint_linting::declare_lint! {
     /// Require a deadline for synchronization, subprocess and socket waits.
     pub BAN_UNTIMED_BLOCKING,
     Deny,
     "use a bounded wait through clud::sync"
+}
+
+dylint_linting::declare_lint! {
+    /// Reject `let _ = clud::sync::*(...)` in production code (RUST-037)
+    /// so bounded wait timeouts cannot be silently swallowed.
+    pub BAN_DISCARDED_WAIT_RESULT,
+    Deny,
+    "do not discard bounded wait results with `let _ =`"
+}
+
+struct BanUntimedBlocking;
+
+impl LintPass for BanUntimedBlocking {
+    fn name(&self) -> &'static str {
+        "BanUntimedBlocking"
+    }
+
+    fn get_lints(&self) -> LintVec {
+        vec![BAN_UNTIMED_BLOCKING, BAN_DISCARDED_WAIT_RESULT]
+    }
 }
 
 // Ported from soldr's ban_raw_sync_primitive and zccache's ban_unbounded_sync.
@@ -151,6 +183,61 @@ impl<'tcx> LateLintPass<'tcx> for BanUntimedBlocking {
             }
             _ => {}
         }
+    }
+
+    fn check_local(&mut self, cx: &LateContext<'tcx>, local: &'tcx LetStmt<'tcx>) {
+        if !span_is_in_scope(cx, local.span) {
+            return;
+        }
+        if !matches!(local.pat.kind, PatKind::Wild) {
+            return;
+        }
+        let Some(init) = local.init else {
+            return;
+        };
+        let Some(id) = call_def_id(cx, init) else {
+            return;
+        };
+        let path = cx.get_def_path(id);
+        let first = path.first().map(Symbol::as_str);
+        let last = path.last().map(Symbol::as_str);
+        let crate_matches = first == Some("clud") || span_is_ui_fixture(cx, local.span);
+        let is_sync_wait = crate_matches
+            && path.iter().any(|part| part.as_str() == "sync")
+            && matches!(
+                last,
+                Some(
+                    "recv"
+                        | "join"
+                        | "wait_until"
+                        | "lock_for"
+                        | "read_for"
+                        | "write_for"
+                        | "lock_external_mutex"
+                )
+            );
+        let is_file_lock_wait = crate_matches
+            && path.iter().any(|part| part.as_str() == "file_lock")
+            && matches!(last, Some("lock_exclusive_until" | "lock_shared_until"));
+        if is_sync_wait || is_file_lock_wait {
+            cx.opt_span_lint(
+                BAN_DISCARDED_WAIT_RESULT,
+                Some(local.span),
+                DiagDecorator(|diag| {
+                    diag.primary_message(
+                        "bounded wait result discarded with `let _ =`; handle or log timeouts explicitly (RUST-037)",
+                    );
+                }),
+            );
+        }
+    }
+}
+
+fn call_def_id(cx: &LateContext<'_>, expr: &Expr<'_>) -> Option<DefId> {
+    match expr.kind {
+        ExprKind::Call(callee, _) => resolved(cx, callee),
+        ExprKind::MethodCall(..) => resolved(cx, expr),
+        _ => None,
     }
 }
 
@@ -352,7 +439,13 @@ fn emit(cx: &LateContext<'_>, span: Span, message: &str) {
     );
 }
 
-fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
+fn span_is_ui_fixture(cx: &LateContext<'_>, span: Span) -> bool {
+    let filename = normalized_span_filename(cx, span);
+    filename.trim_start_matches("./").starts_with("ui/")
+        || filename.contains("/ban_untimed_blocking/ui/")
+}
+
+fn normalized_span_filename(cx: &LateContext<'_>, span: Span) -> String {
     let filename = cx.sess().source_map().span_to_filename(span);
     let filename = match &filename {
         FileName::Real(real) => real
@@ -367,7 +460,11 @@ fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
             .to_string()
             .into(),
     };
-    let filename = filename.replace('\\', "/");
+    filename.replace('\\', "/")
+}
+
+fn span_is_in_scope(cx: &LateContext<'_>, span: Span) -> bool {
+    let filename = normalized_span_filename(cx, span);
     if filename.trim_start_matches("./").starts_with("ui/")
         || filename.contains("/ban_untimed_blocking/ui/")
     {

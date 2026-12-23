@@ -880,7 +880,7 @@ pub(crate) mod tests {
     fn abandoned_lock_file_is_reused_without_removal() {
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let dir = root.path().join("grind");
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let path = write(&dir, A, r#"{"mode":"parallel"}"#);
         let lock = path.with_extension("lock");
         std::fs::write(&lock, "left by a crashed writer").unwrap();

@@ -164,7 +164,7 @@ fn alloc_skips_a_file_and_fills_a_gap() {
     let home = TemporaryDirectory::new().unwrap();
     let root = ensure_worktree_root_at(home.path()).unwrap();
     fs::write(root.join("clud-wt-7"), b"not a dir").unwrap();
-    fs::create_dir(root.join("clud-wt-7-3")).unwrap();
+    fs::create_dir_all(root.join("clud-wt-7-3")).unwrap();
     assert_eq!(
         alloc_wt_path_in(&root, "clud", "7").unwrap(),
         root.join("clud-wt-7-2")
@@ -253,7 +253,7 @@ fn every_worktree_path_is_repo_wt_name() {
 fn the_suggestion_names_the_first_free_path_and_creates_nothing() {
     let home = TemporaryDirectory::new().unwrap();
     let root = ensure_worktree_root_at(home.path()).unwrap();
-    fs::create_dir(root.join("clud-wt-1962")).unwrap();
+    fs::create_dir_all(root.join("clud-wt-1962")).unwrap();
     let path = suggest_wt_path_in(&root, "clud", "1962");
     assert_eq!(path, root.join("clud-wt-1962-2"));
     assert!(!path.exists());

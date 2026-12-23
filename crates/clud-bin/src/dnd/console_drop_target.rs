@@ -311,7 +311,12 @@ impl Drop for ConsoleDropTargetGuard {
             inner.shutdown.signal();
             if let Some(handle) = inner.worker.take() {
                 let deadline = crate::sync::Deadline::after(Duration::from_secs(2));
-                let _ = crate::sync::join(handle, deadline);
+                match crate::sync::join(handle, deadline) {
+                    Ok(())
+                    | Err(
+                        crate::sync::JoinError::TimedOut(_) | crate::sync::JoinError::Panicked(_),
+                    ) => {}
+                }
             }
             // The worker owns its own registrar reference, so it can
             // finish revoking registration after a slow shutdown.

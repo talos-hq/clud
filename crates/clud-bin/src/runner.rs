@@ -99,7 +99,9 @@ impl Drop for SharedRxLease {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = sync::join(thread, Deadline::after(SHARED_RX_JOIN_BUDGET));
+            match sync::join(thread, Deadline::after(SHARED_RX_JOIN_BUDGET)) {
+                Ok(()) | Err(sync::JoinError::TimedOut(_) | sync::JoinError::Panicked(_)) => {}
+            }
         }
     }
 }

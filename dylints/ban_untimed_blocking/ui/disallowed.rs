@@ -1,4 +1,4 @@
-#![deny(unknown_lints, ban_untimed_blocking)]
+#![deny(unknown_lints, ban_untimed_blocking, ban_discarded_wait_result)]
 #![allow(dead_code, unused_must_use)]
 
 use std::io::{Read, Write};
@@ -43,6 +43,16 @@ fn locks(mutex: &Mutex<()>, rw: &RwLock<()>) {
 fn socket(stream: &mut TcpStream, buf: &mut [u8]) {
     stream.read(buf);
     Write::write_all(stream, buf);
+}
+
+mod sync {
+    pub fn join() -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+fn discarded_wait() {
+    let _ = sync::join();
 }
 
 fn main() {}

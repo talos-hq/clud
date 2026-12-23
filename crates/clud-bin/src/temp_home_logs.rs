@@ -232,7 +232,7 @@ mod tests {
         let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let empty = home.path().join("empty");
-        std::fs::create_dir(&empty).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
         assert!(redirect(&empty, &temp.path().join("e")).unwrap());
         let dangling = home.path().join("dangling");
         crate::platform::alias_link::symlink(Path::new("/nonexistent/old-boot"), &dangling)

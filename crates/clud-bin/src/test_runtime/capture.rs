@@ -214,7 +214,11 @@ fn spawn_capture(command: &[String]) -> io::Result<(SpawnedChild, CaptureReader)
             drop(writer);
             drop(rx);
             let deadline = crate::sync::Deadline::after(Duration::from_millis(250));
-            let _ = crate::sync::join(reader_handle, deadline);
+            match crate::sync::join(reader_handle, deadline) {
+                Ok(())
+                | Err(crate::sync::JoinError::TimedOut(_) | crate::sync::JoinError::Panicked(_)) => {
+                }
+            }
             return Err(error);
         }
     };

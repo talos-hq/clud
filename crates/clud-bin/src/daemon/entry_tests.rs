@@ -689,7 +689,7 @@ fn daemon_dry_run_dispatch_preserves_isolated_state() {
             let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
             let metadata = dir.path().join("daemon.json");
             std::fs::write(&metadata, "isolated daemon sentinel").unwrap();
-            std::fs::create_dir(dir.path().join("daemon.lock")).unwrap();
+            std::fs::create_dir_all(dir.path().join("daemon.lock")).unwrap();
             let mut argv = vec!["clud", "daemon", command];
             argv.insert(position, "--dry-run");
             let mut args = parse_args(&argv);

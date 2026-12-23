@@ -81,9 +81,9 @@ impl Fixture {
             };
         }
         let state = dir.path().join("state");
-        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
         let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
         let sudo = bin.join("sudo");
         let script = STUB
             .replace("@STATE@", &state.to_string_lossy())

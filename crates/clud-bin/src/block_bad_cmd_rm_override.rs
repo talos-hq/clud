@@ -1577,7 +1577,7 @@ mod tests {
     fn missing_settings_through_parent_alias_are_protected() {
         let directory = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let home = directory.path().join("home");
-        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
         let alias = crate::platform::path_norm::test_alias(&home, &directory.path().join("alias"));
         assert!(protected_file(
             &alias.join(".clud/settings.json").to_string_lossy(),

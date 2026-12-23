@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -36,7 +36,11 @@ fn job(repo_root: &str, path: &str) -> ReclaimJob {
 fn max_overlap(locks: &Arc<RepoLocks>, jobs: Vec<ReclaimJob>) -> usize {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let start = Arc::new(Barrier::new(jobs.len()));
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test-only rendezvous barrier synchronizing parallel worker threads"
+    )]
+    let start = Arc::new(std::sync::Barrier::new(jobs.len()));
     let handles: Vec<_> = jobs
         .into_iter()
         .map(|job| {
@@ -147,7 +151,7 @@ fn reservation_rows_take_no_lock() {
 fn shared_cli_and_daemon_executor_spares_container_bound_source() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let source = tmp.path().join("source");
-    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("precious"), "work").unwrap();
     let job = job(&tmp.path().to_string_lossy(), &source.to_string_lossy());
     let result = run_reclaim_with_guard(

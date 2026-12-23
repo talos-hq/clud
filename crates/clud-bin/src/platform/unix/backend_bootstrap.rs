@@ -94,7 +94,7 @@ ln -sfn releases/0.156.0 "$root/current"
         assert_eq!(version.trim(), "codex-cli 0.156.0");
         run_verified_codex_installer(script, &digest, home).unwrap();
         let stale = releases.join(".staging.old");
-        std::fs::create_dir(&stale).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
         run_verified_codex_installer(script, &digest, home).unwrap();
         assert!(!stale.exists());
         assert!(std::fs::read_dir(home.join(".codex"))
@@ -118,7 +118,7 @@ ln -sfn releases/0.156.0 "$root/current"
         let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let home_path = home.path().to_string_lossy().into_owned();
         let shim_dir = home.path().join("session-shim");
-        std::fs::create_dir(&shim_dir).unwrap();
+        std::fs::create_dir_all(&shim_dir).unwrap();
         let poisoned_rm = shim_dir.join("rm");
         std::fs::write(&poisoned_rm, b"#!/bin/sh\nexit 27\n").unwrap();
         std::fs::set_permissions(&poisoned_rm, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -149,7 +149,7 @@ ln -sfn releases/0.156.0 "$root/current"
                 "{route} route lost the shim: {path}"
             );
             let stale = home.path().join("stale");
-            std::fs::create_dir(&stale).unwrap();
+            std::fs::create_dir_all(&stale).unwrap();
             std::fs::write(stale.join("old"), b"old").unwrap();
             run_verified_codex_installer_with_parent_env(script, &digest, home.path(), &parent_env)
                 .unwrap();

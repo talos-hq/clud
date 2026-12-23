@@ -206,7 +206,7 @@ mod tests {
         let binary = plant_binary(ours.path());
         // Unrelated name, and a home with no binary: both ignored.
         plant_binary(&root.path().join("someone-else"));
-        std::fs::create_dir(root.path().join(format!("{TEMP_HOME_PREFIX}empty"))).unwrap();
+        std::fs::create_dir_all(root.path().join(format!("{TEMP_HOME_PREFIX}empty"))).unwrap();
         assert_eq!(discover_in(root.path()), Some(binary));
     }
 

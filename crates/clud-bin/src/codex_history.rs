@@ -684,7 +684,7 @@ fn validate_conversation_id(conversation_id: &str) -> Result<(), HistoryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
 
     #[test]
     fn busy_conversation_obeys_the_acquisition_deadline() {
@@ -997,7 +997,11 @@ mod tests {
     #[test]
     fn concurrent_operations_cannot_observe_half_replaced_history() {
         let store = Arc::new(ConversationStore::default());
-        let barrier = Arc::new(Barrier::new(2));
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test-only rendezvous barrier synchronizing parallel worker threads"
+        )]
+        let barrier = Arc::new(std::sync::Barrier::new(2));
         let old = item("message", serde_json::json!({"id": "old"}));
         store
             .with_history(BRIDGE_SESSION_CONVERSATION, |history| {

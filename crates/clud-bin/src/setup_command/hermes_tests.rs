@@ -301,7 +301,7 @@ fn only_setup_hermes_module_names_hermes_paths_or_env() {
 fn optional_personality_reference_does_not_read_or_inject_the_file() {
     let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let instance = home.path().join(".hermes");
-    std::fs::create_dir(&instance).unwrap();
+    std::fs::create_dir_all(&instance).unwrap();
     std::fs::write(
         instance.join("SOUL.md"),
         "PERSONA_CONTENT_MUST_NOT_BE_INJECTED",

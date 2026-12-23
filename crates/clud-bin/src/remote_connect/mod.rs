@@ -176,7 +176,13 @@ fn pause_before_close_if_needed(
 
 fn wait_for_close_enter(stdin_rx: Option<&mpsc::Receiver<String>>) {
     if let Some(rx) = stdin_rx {
-        let _ = crate::sync::recv(rx, crate::sync::Deadline::after(Duration::from_secs(300)));
+        match crate::sync::recv(rx, crate::sync::Deadline::after(Duration::from_secs(300))) {
+            Ok(_)
+            | Err(
+                std::sync::mpsc::RecvTimeoutError::Timeout
+                | std::sync::mpsc::RecvTimeoutError::Disconnected,
+            ) => {}
+        }
     } else {
         let mut line = String::new();
         let _ = std::io::stdin().lock().read_line(&mut line);

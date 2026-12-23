@@ -783,7 +783,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let parent = tmp.path().join("writable-parent");
-        fs::create_dir(&parent).unwrap();
+        fs::create_dir_all(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
         let program = parent.join("fusermount3");
         fs::write(&program, "not a system executable").unwrap();

@@ -73,7 +73,7 @@ fn another_sessions_entry_stays_refused() {
 fn clud_trash_owner_marker_is_recognized() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let dir = tmp.path().join("20261024-abc123");
-    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     write_owner(&dir, "session-9");
     assert_eq!(load(tmp.path(), "session-9").len(), 1);
     assert!(load(tmp.path(), "session-1").is_empty());

@@ -37,7 +37,7 @@ fn readiness_report_is_atomic_and_precedes_release_and_final_report() {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("mock-agent-ready-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).expect("create isolated test directory");
+    fs::create_dir_all(&dir).expect("create isolated test directory");
     let ready = dir.join("ready.json");
     let release = dir.join("release.txt");
     let report = dir.join("report.json");
@@ -95,7 +95,7 @@ fn ansi_after_wait_emits_only_after_release() {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("mock-agent-ansi-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).expect("create isolated test directory");
+    fs::create_dir_all(&dir).expect("create isolated test directory");
     let initial = dir.join("initial.bin");
     let after = dir.join("after.bin");
     let ready = dir.join("ready.json");
@@ -144,7 +144,7 @@ fn stdin_ready_marker_is_atomic_and_precedes_input_capture() {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("mock-agent-stdin-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).expect("create isolated test directory");
+    fs::create_dir_all(&dir).expect("create isolated test directory");
     let ready = dir.join("stdin-ready.json");
     let report = dir.join("report.json");
     let mut child = Command::new(mock_agent_binary())

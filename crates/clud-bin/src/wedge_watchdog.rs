@@ -403,7 +403,11 @@ impl WedgeWatchdog {
             let _ = tx.send(());
         }
         if let Some(h) = self.handle.take() {
-            let _ = crate::sync::join(h, crate::sync::Deadline::after(Duration::from_secs(1)));
+            match crate::sync::join(h, crate::sync::Deadline::after(Duration::from_secs(1))) {
+                Ok(())
+                | Err(crate::sync::JoinError::TimedOut(_) | crate::sync::JoinError::Panicked(_)) => {
+                }
+            }
         }
     }
 }

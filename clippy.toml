@@ -1,0 +1,17 @@
+## Workspace-wide Clippy configuration (#3414).
+##
+## RUST-019 (forge-ci/ci.yml#413): guards that must not be held across `.await`.
+## Clippy's built-in `await_holding_lock` and `await_holding_refcell_ref` cover
+## `std::sync`, `parking_lot`, and `std::cell::RefCell`; register `clud::sync`'s
+## own blocking wrappers here.
+await-holding-invalid-types = [
+    { path = "clud::sync::MutexGuard", reason = "blocking clud::sync guard: release it before `.await` (RUST-019, #3414)" },
+    { path = "clud::sync::WatchedGuard", reason = "blocking clud::sync RwLock/external-mutex guard: release it before `.await` (RUST-019, #3414)" },
+]
+
+## RUST-037 (forge-ci/ci.yml#641): ban cyclic rendezvous barriers that can
+## deadlock bounded worker pools; prefer monotonic join/latch primitives.
+disallowed-types = [
+    { path = "std::sync::Barrier", reason = "use monotonic join/latch primitives instead of cyclic Barrier (RUST-037, #3414)" },
+    { path = "tokio::sync::Barrier", reason = "use monotonic join/latch primitives instead of cyclic Barrier (RUST-037, #3414)" },
+]

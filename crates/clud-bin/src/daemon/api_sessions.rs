@@ -920,7 +920,7 @@ mod tests {
     fn creates_canonical_immutable_logical_record_separate_from_worker_snapshots() {
         let temp = TemporaryDirectory::new().unwrap();
         let cwd = temp.path().join("cwd");
-        fs::create_dir(&cwd).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
         let store = ApiSessionStore::new(temp.path());
         let record = store.create(request(&cwd)).unwrap();
         assert!(record.cwd.is_absolute());

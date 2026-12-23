@@ -288,7 +288,7 @@ mod tests {
         )
         .unwrap();
         let target_dir = dir.path().join("package");
-        fs::create_dir(&target_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
         let target = target_dir.join("clud");
         let destination = dir.path().join("clud");
         symlink(&target, &destination).unwrap();

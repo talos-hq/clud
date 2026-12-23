@@ -734,7 +734,7 @@ fn form_decode(value: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
 
     #[test]
     fn clud_auth_path_is_distinct_from_codex_cli_auth() {
@@ -1015,7 +1015,11 @@ mod tests {
         )
         .unwrap();
         let refreshes = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(6));
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test-only rendezvous barrier synchronizing parallel worker threads"
+        )]
+        let barrier = Arc::new(std::sync::Barrier::new(6));
         let mut contenders = Vec::new();
         for _ in 0..6 {
             let home = home.path().to_path_buf();

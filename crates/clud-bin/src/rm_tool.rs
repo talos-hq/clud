@@ -1457,6 +1457,10 @@ fn entry_dir(
             crate::trash::timestamp_utcish(since.as_secs() as i64),
             crate::trash::randomish_hex(since)
         ));
+        #[expect(
+            clippy::create_dir,
+            reason = "atomic unique trash entry allocation relies on AlreadyExists retry"
+        )]
         match std::fs::create_dir(&dir) {
             Ok(()) => {
                 *entry = Some(dir.clone());

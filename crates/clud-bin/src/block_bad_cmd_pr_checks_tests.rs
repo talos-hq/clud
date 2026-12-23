@@ -110,7 +110,7 @@ fn trigger_recognizes_push_and_pr_create() {
 fn checks_each_push_from_its_effective_checkout() {
     let base = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     for dir in ["one", "two", "three", "four"] {
-        std::fs::create_dir(base.path().join(dir)).unwrap();
+        std::fs::create_dir_all(base.path().join(dir)).unwrap();
     }
     let command = "(cd one && git push); git -Ctwo push; \
                    git --work-tree=three push; git -C four push --dry-run";

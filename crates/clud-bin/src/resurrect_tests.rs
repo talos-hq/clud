@@ -1,4 +1,4 @@
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 
 use super::*;
@@ -156,7 +156,11 @@ fn issue_3286_twenty_way_concurrent_restore_storm_against_redb() {
     let db = Arc::new(dir.path().join("data.redb"));
     let cwd = Arc::new(canonical_cwd(dir.path()));
     let workers = 24usize;
-    let barrier = Arc::new(Barrier::new(workers));
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test-only rendezvous barrier synchronizing parallel worker threads"
+    )]
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
 
     let handles: Vec<_> = (0..workers)
         .map(|i| {

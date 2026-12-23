@@ -24,7 +24,7 @@ fn setting(pointer: &str, value: &str) -> Mutation {
 fn approved_operation_preserves_roots_and_unrelated_values_without_seeding() {
     let (directory, home, mut expected) = world();
     let root = directory.path().join("already-approved-data");
-    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     expected["safe_rm"]["extra_roots"] = json!([
         {"path": root, "reason": "Preserve the existing user decision exactly"}
     ]);
@@ -90,7 +90,7 @@ fn ordinary_operations_cannot_replace_or_remove_protected_roots() {
 fn separate_root_operations_validate_paths_and_require_a_new_decision() {
     let (directory, home, _) = world();
     let root = directory.path().join("approved-data");
-    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     let value = json!([{"path": root, "reason": "Owned test data"}]).to_string();
     let add = Mutation::Roots {
         value,
@@ -126,7 +126,7 @@ fn separate_root_operations_validate_paths_and_require_a_new_decision() {
 fn root_approval_cannot_relax_existing_validation() {
     let (directory, home, _) = world();
     let root = directory.path().join("data");
-    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     for value in [
         json!([{"path": root, "reason": ""}]),
         json!([{"path": home, "reason": "home is excluded"}]),

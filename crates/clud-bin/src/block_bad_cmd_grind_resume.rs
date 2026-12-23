@@ -232,7 +232,7 @@ mod tests {
     fn only_native_supported_origin_receipts_allow_resume_after_upgrade() {
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let path = root.path().join("session.jsonl");
-        std::fs::create_dir(root.path().join("session")).unwrap();
+        std::fs::create_dir_all(root.path().join("session")).unwrap();
         std::fs::write(&path, record(json!("2.1.306"), "session")).unwrap();
         let mut payload = payload(&path);
         payload.tool_input = Some(json!({"name": "grind-run", "args": {"orchestration": {}}}));

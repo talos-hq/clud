@@ -73,7 +73,9 @@ impl Drop for ConsoleInputHandle {
     fn drop(&mut self) {
         let _ = self.core.stop_impl();
         if let Some(bridge) = self.bridge.take() {
-            let _ = sync::join(bridge, Deadline::after(Duration::from_secs(1)));
+            match sync::join(bridge, Deadline::after(Duration::from_secs(1))) {
+                Ok(()) | Err(sync::JoinError::TimedOut(_) | sync::JoinError::Panicked(_)) => {}
+            }
         }
     }
 }

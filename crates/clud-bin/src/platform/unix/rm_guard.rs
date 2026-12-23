@@ -143,7 +143,7 @@ mod tests {
         let shim_dir = temp.path().join("session-shims");
         let real_dir = temp.path().join("usr-bin");
         for dir in [&bin_dir, &shim_dir, &real_dir] {
-            std::fs::create_dir(dir).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
         }
         let clud = bin_dir.join(crate::shim_registry::file_name("clud"));
         std::fs::write(&clud, b"clud").unwrap();
@@ -168,8 +168,8 @@ mod tests {
         let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let shim_dir = temp.path().join("shim");
         let handoff_dir = temp.path().join("handoff");
-        std::fs::create_dir(&shim_dir).unwrap();
-        std::fs::create_dir(&handoff_dir).unwrap();
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&handoff_dir).unwrap();
         let shim = shim_dir.join("rm");
         std::fs::write(&shim, b"shim").unwrap();
         let busybox = handoff_dir.join("busybox");

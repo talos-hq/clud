@@ -434,10 +434,12 @@ pub(super) fn register(
     };
     if let Err(err) = init_result {
         shutdown.signal();
-        let _ = sync::join(
+        match sync::join(
             worker,
             Deadline::after(std::time::Duration::from_millis(250)),
-        );
+        ) {
+            Ok(()) | Err(sync::JoinError::TimedOut(_) | sync::JoinError::Panicked(_)) => {}
+        }
         return Err(err);
     }
 
