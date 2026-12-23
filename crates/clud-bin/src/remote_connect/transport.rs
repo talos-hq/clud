@@ -1,4 +1,5 @@
 //! Same-origin HTTP and WebSocket transport; bearer tokens never enter diagnostics.
+use super::http_stream;
 use super::proxy_config;
 use super::tls;
 use super::{dns, e2e, peer_cache::PeerCache};
@@ -28,8 +29,83 @@ const REQUIRE_E2E: &str = "CLUD_REMOTE_REQUIRE_E2E";
 pub(super) const STARTUP_WINDOW: Duration = Duration::from_secs(60);
 /// Shortens [`STARTUP_WINDOW`] (never lengthens it), for tests.
 const STARTUP_WINDOW_ENV: &str = "CLUD_REMOTE_STARTUP_WINDOW_SECS";
+/// Optional override for selecting the client transport (`auto`, `ws`, `http`).
+const TRANSPORT_ENV: &str = "CLUD_REMOTE_TRANSPORT";
 /// Explicit User-Agent sent on both HTTP session requests and WebSocket upgrades (#3380).
 pub(super) const USER_AGENT: &str = concat!("clud/", env!("CARGO_PKG_VERSION"));
+
+static WARNED_NATIVE_CERTS: AtomicBool = AtomicBool::new(false);
+
+enum Wire {
+    WebSocket(Box<Raw>),
+    HttpChunked(Box<http_stream::HttpStreamWire>),
+}
+
+impl Wire {
+    fn read_blocking(
+        &mut self,
+        timeout: Duration,
+        control: Option<&DialControl>,
+    ) -> tungstenite::Result<Message> {
+        match self {
+            Self::WebSocket(ws) => ws.read(),
+            Self::HttpChunked(http) => http.read_blocking(timeout, control),
+        }
+    }
+
+    fn read(&mut self) -> tungstenite::Result<Message> {
+        match self {
+            Self::WebSocket(ws) => ws.read(),
+            Self::HttpChunked(http) => http.read(),
+        }
+    }
+
+    fn send(&mut self, message: Message) -> tungstenite::Result<bool> {
+        match self {
+            Self::WebSocket(ws) => queued(ws.send(message)),
+            Self::HttpChunked(http) => {
+                http.send(message)?;
+                Ok(!http.backed_up())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> tungstenite::Result<bool> {
+        match self {
+            Self::WebSocket(ws) => queued(ws.flush()),
+            Self::HttpChunked(http) => http.flush(),
+        }
+    }
+
+    fn finish_handshake(
+        &mut self,
+        timeout: Duration,
+        control: Option<&DialControl>,
+    ) -> Result<(), ConnectError> {
+        match self {
+            Self::WebSocket(ws) => ws.get_mut().finish_handshake().map_err(|_| {
+                ConnectError::Unreachable("cannot make the remote socket non-blocking".into())
+            }),
+            Self::HttpChunked(http) => http.flush_blocking(timeout, control).map_err(|_| {
+                ConnectError::Unreachable("HTTPS chunked streaming handshake failed".into())
+            }),
+        }
+    }
+
+    fn close(&mut self, frame: Option<CloseFrame>) -> tungstenite::Result<()> {
+        match self {
+            Self::WebSocket(ws) => queued(ws.close(frame)).map(|_| ()),
+            Self::HttpChunked(http) => http.close(frame),
+        }
+    }
+
+    fn backed_up(&self, ws_backlog: bool) -> bool {
+        match self {
+            Self::WebSocket(_) => ws_backlog,
+            Self::HttpChunked(http) => http.backed_up(),
+        }
+    }
+}
 
 /// The session socket. With end-to-end encryption every text and binary
 /// message is sealed on send and opened on read, so callers see plaintext
@@ -44,7 +120,7 @@ pub(super) const USER_AGENT: &str = concat!("clud/", env!("CARGO_PKG_VERSION"));
 /// Windows leaves the socket in an undefined state, and a TLS stream with a
 /// torn record cannot continue.
 pub(super) struct Socket {
-    ws: Raw,
+    wire: Wire,
     channel: Option<e2e::Channel>,
     /// The first message of a server that did not offer encryption.
     early: Option<Message>,
@@ -84,12 +160,12 @@ impl Socket {
         )
         .unwrap();
         let server = server_thread.join().unwrap();
-        (Self::plain(ws, None), server)
+        (Self::plain(Wire::WebSocket(Box::new(ws)), None), server)
     }
 
-    fn plain(ws: Raw, early: Option<Message>) -> Self {
+    fn plain(wire: Wire, early: Option<Message>) -> Self {
         Self {
-            ws,
+            wire,
             channel: None,
             early,
             failed: false,
@@ -101,13 +177,13 @@ impl Socket {
     /// until it drains, so the queue (and the delay of a heartbeat behind it)
     /// stays short.
     pub(super) fn backed_up(&self) -> bool {
-        self.backlog
+        self.wire.backed_up(self.backlog)
     }
 
     /// Write out what is queued, as far as the network takes it now.
     pub(super) fn pump(&mut self) -> tungstenite::Result<()> {
         if self.backlog && !self.failed {
-            self.backlog = !queued(self.ws.flush())?;
+            self.backlog = !self.wire.flush()?;
         }
         Ok(())
     }
@@ -127,7 +203,7 @@ impl Socket {
         };
         // tungstenite queues the frame before it writes: a write the network
         // cannot take yet keeps it, in order, for the next pump.
-        self.backlog = !queued(self.ws.send(message))?;
+        self.backlog = !self.wire.send(message)?;
         Ok(())
     }
 
@@ -141,7 +217,7 @@ impl Socket {
         if self.failed {
             return Err(tungstenite::Error::AlreadyClosed);
         }
-        let message = self.ws.read()?;
+        let message = self.wire.read()?;
         let Some(channel) = &mut self.channel else {
             return Ok(message);
         };
@@ -168,13 +244,13 @@ impl Socket {
             code: CloseCode::from(e2e::FAILED_CLOSE),
             reason: "e2e".into(),
         };
-        let _ = self.ws.close(Some(frame.clone()));
-        let _ = self.ws.flush();
+        let _ = self.wire.close(Some(frame.clone()));
+        let _ = self.wire.flush();
         Message::Close(Some(frame))
     }
 
     pub(super) fn close(&mut self, frame: Option<CloseFrame>) -> tungstenite::Result<()> {
-        queued(self.ws.close(frame)).map(|_| ())
+        self.wire.close(frame)
     }
 
     /// Close with `frame` and give a slow link up to `wait` to carry it (and
@@ -186,7 +262,7 @@ impl Socket {
             return;
         }
         while Instant::now() < deadline {
-            match queued(self.ws.flush()) {
+            match self.wire.flush() {
                 Ok(false) => std::thread::sleep(Duration::from_millis(10)),
                 Ok(true) | Err(_) => return,
             }
@@ -266,7 +342,19 @@ pub(super) struct Session {
     #[serde(skip)]
     last_peer: Arc<Mutex<Option<SocketAddr>>>,
     #[serde(skip)]
-    resolver: Arc<dns::Resolver>,
+    pub(super) resolver: Arc<dns::Resolver>,
+    /// Set once a configured HTTP proxy proved unreachable and direct succeeded.
+    #[serde(skip)]
+    proxy_bypassed: Arc<AtomicBool>,
+    /// Set once WebSocket failed and HTTPS chunked streaming succeeded.
+    #[serde(skip)]
+    http_fallback: Arc<AtomicBool>,
+}
+
+impl Session {
+    pub(super) fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
 }
 
 fn default_proxy_model() -> String {
@@ -295,11 +383,25 @@ pub(super) fn base_url(host: &str) -> Result<Url, String> {
 }
 
 fn tls_config() -> Result<Arc<ureq::rustls::ClientConfig>, String> {
-    tls_config_with(|| rustls_native_certs::load_native_certs().certs)
+    tls_config_with(
+        || {
+            let loaded = rustls_native_certs::load_native_certs();
+            (loaded.certs, loaded.errors.len())
+        },
+        || {
+            if !WARNED_NATIVE_CERTS.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "remote: warning: OS certificate store unavailable; \
+                     falling back to bundled root certificates."
+                );
+            }
+        },
+    )
 }
 
 fn tls_config_with<I>(
-    load_native: impl FnOnce() -> I,
+    load_native: impl FnOnce() -> (I, usize),
+    on_fallback: impl FnOnce(),
 ) -> Result<Arc<ureq::rustls::ClientConfig>, String>
 where
     I: IntoIterator<Item = ureq::rustls::pki_types::CertificateDer<'static>>,
@@ -311,8 +413,14 @@ where
     let mut roots = ureq::rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    if let Ok(certs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load_native)) {
-        roots.add_parsable_certificates(certs);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(load_native)) {
+        Ok((certs, error_count)) => {
+            let (added, _) = roots.add_parsable_certificates(certs);
+            if added == 0 && error_count > 0 {
+                on_fallback();
+            }
+        }
+        Err(_) => on_fallback(),
     }
     let config = ureq::rustls::ClientConfig::builder_with_provider(
         ureq::rustls::crypto::ring::default_provider().into(),
@@ -367,6 +475,7 @@ fn home_folder_name(home: Option<&std::path::Path>) -> Option<String> {
 }
 
 /// Why one startup attempt failed.
+#[derive(Debug)]
 enum Failure {
     /// The network or an overloaded server: worth another attempt.
     Retry(String),
@@ -433,7 +542,7 @@ fn push_bounded(out: &mut String, token: &str, max_bytes: usize) -> bool {
 
 /// Strip query strings, credentials, and URL tails from a low-level error so
 /// bearer tokens and proxy passwords never enter diagnostics (#3380).
-fn sanitize_diagnostic(raw: &str) -> String {
+pub(super) fn sanitize_diagnostic(raw: &str) -> String {
     let first_line = raw.lines().next().unwrap_or(raw).trim();
     let mut cleaned = String::with_capacity(first_line.len().min(160));
     let mut redact_next = false;
@@ -464,7 +573,7 @@ fn sanitize_diagnostic(raw: &str) -> String {
     cleaned
 }
 
-fn describe_ureq_transport(transport: &ureq::Transport) -> String {
+pub(super) fn describe_ureq_transport(transport: &ureq::Transport) -> String {
     let kind = format!("{:?}", transport.kind());
     match transport.message() {
         Some(message) if !message.trim().is_empty() => {
@@ -536,6 +645,77 @@ fn build_create_body(expected: bool, mode: Option<&str>, private: &Value) -> Val
     body
 }
 
+fn is_proxy_unreachable_ureq(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Transport(transport)
+            if !matches!(
+                transport.kind(),
+                ureq::ErrorKind::ProxyUnauthorized | ureq::ErrorKind::InvalidProxyUrl
+            )
+    )
+}
+
+fn post_session_request(
+    base: &Url,
+    body: &str,
+    resolver: Arc<dns::Resolver>,
+    peer: Option<SocketAddr>,
+    proxy: Option<&proxy_config::HttpProxy>,
+) -> Result<ureq::Response, Failure> {
+    let config = tls_config().map_err(Failure::Fatal)?;
+    relay_agent_with_proxy(base, peer, config, proxy, move |host, port, wait| {
+        resolver.with_fallback(host, port, wait, peer)
+    })
+    .map_err(Failure::Fatal)?
+    .post(base.join("api/remote/sessions").unwrap().as_str())
+    .set("Content-Type", "application/json")
+    .send_string(body)
+    .map_err(|error| creation_failure(&error))
+}
+
+fn post_session_with_proxy_fallback(
+    base: &Url,
+    body: &str,
+    resolver: &Arc<dns::Resolver>,
+    peer: Option<SocketAddr>,
+    proxy: Option<&proxy_config::HttpProxy>,
+    on_proxy_fallback: impl FnOnce(&str, &str),
+) -> Result<(ureq::Response, bool), Failure> {
+    let Some(proxy) = proxy else {
+        let resp = post_session_request(base, body, Arc::clone(resolver), peer, None)?;
+        return Ok((resp, false));
+    };
+    let config = tls_config().map_err(Failure::Fatal)?;
+    let res_clone = Arc::clone(resolver);
+    let agent = relay_agent_with_proxy(base, peer, config, Some(proxy), move |host, port, wait| {
+        res_clone.with_fallback(host, port, wait, peer)
+    })
+    .map_err(Failure::Fatal)?;
+    match agent
+        .post(base.join("api/remote/sessions").unwrap().as_str())
+        .set("Content-Type", "application/json")
+        .send_string(body)
+    {
+        Ok(resp) => Ok((resp, false)),
+        Err(err) if is_proxy_unreachable_ureq(&err) => {
+            let reason = match &err {
+                ureq::Error::Transport(t) => describe_ureq_transport(t),
+                ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            };
+            match post_session_request(base, body, Arc::clone(resolver), peer, None) {
+                Ok(resp) => {
+                    on_proxy_fallback(&proxy.display_endpoint(), &reason);
+                    Ok((resp, true))
+                }
+                Err(fatal @ Failure::Fatal(_)) => Err(fatal),
+                Err(Failure::Retry(_)) => Err(creation_failure(&err)),
+            }
+        }
+        Err(err) => Err(creation_failure(&err)),
+    }
+}
+
 fn create_once(
     base: &Url,
     mode: Option<&str>,
@@ -545,13 +725,21 @@ fn create_once(
     let fatal = |reason: &str| Failure::Fatal(reason.into());
     let expected = expects_e2e(base, std::env::var(REQUIRE_E2E).ok().as_deref());
     let private = private_description();
-    let body = build_create_body(expected, mode, &private);
-    let response = relay_agent(base, Arc::clone(&resolver), peer)
-        .map_err(Failure::Fatal)?
-        .post(base.join("api/remote/sessions").unwrap().as_str())
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string())
-        .map_err(|error| creation_failure(&error))?;
+    let body = build_create_body(expected, mode, &private).to_string();
+    let proxy = proxy_config::resolve_for_url(base);
+    let (response, bypassed_proxy) = post_session_with_proxy_fallback(
+        base,
+        &body,
+        &resolver,
+        peer,
+        proxy.as_ref(),
+        |endpoint, reason| {
+            eprintln!(
+                "remote: warning: HTTP proxy {endpoint} unreachable ({reason}); \
+                 falling back to direct connection."
+            );
+        },
+    )?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -588,6 +776,8 @@ fn create_once(
     }
     session.resolver = resolver;
     session.last_peer = Arc::new(Mutex::new(peer));
+    session.proxy_bypassed = Arc::new(AtomicBool::new(bypassed_proxy));
+    session.http_fallback = Arc::new(AtomicBool::new(false));
     Ok(session)
 }
 
@@ -625,16 +815,22 @@ pub(super) enum ConnectError {
     Fatal(String),
 }
 
-impl From<ConnectError> for String {
-    fn from(error: ConnectError) -> Self {
+impl From<&ConnectError> for String {
+    fn from(error: &ConnectError) -> Self {
         match error {
             ConnectError::Refused(status) => {
                 format!("could not connect remote session (HTTP {status})")
             }
             ConnectError::Unreachable(reason)
             | ConnectError::Insecure(reason)
-            | ConnectError::Fatal(reason) => reason,
+            | ConnectError::Fatal(reason) => reason.clone(),
         }
+    }
+}
+
+impl From<ConnectError> for String {
+    fn from(error: ConnectError) -> Self {
+        Self::from(&error)
     }
 }
 
@@ -680,10 +876,14 @@ pub(super) fn connect(session: &mut Session) -> Result<Socket, String> {
 
 /// Run the key exchange if the server offers it (its first message), or keep
 /// the first message of a server that does not, unless `session` requires it.
-fn secure(mut ws: Raw, session: &Session) -> Result<Socket, ConnectError> {
+fn secure(
+    mut wire: Wire,
+    session: &Session,
+    control: Option<&DialControl>,
+) -> Result<Socket, ConnectError> {
     let insecure = |reason: &str| ConnectError::Insecure(reason.into());
-    let first = ws
-        .read()
+    let first = wire
+        .read_blocking(Duration::from_secs(15), control)
         .map_err(|_| ConnectError::Unreachable("remote server did not greet".into()))?;
     let event: Value = match &first {
         Message::Text(text) => serde_json::from_str(text).unwrap_or(Value::Null),
@@ -692,27 +892,29 @@ fn secure(mut ws: Raw, session: &Session) -> Result<Socket, ConnectError> {
     let Some(offer) = e2e::parse_offer(&event).map_err(|error| insecure(&error))? else {
         if session.e2e_required {
             // Deliberate (1000): the server ends this session; it was not resumable.
-            let _ = ws.close(Some(CloseFrame {
+            let _ = wire.close(Some(CloseFrame {
                 code: CloseCode::Normal,
                 reason: "".into(),
             }));
-            let _ = ws.flush();
+            let _ = wire.flush();
             return Err(insecure(e2e::DOWNGRADE));
         }
-        return Ok(Socket::plain(ws, Some(first)));
+        wire.finish_handshake(Duration::from_secs(15), control)?;
+        return Ok(Socket::plain(wire, Some(first)));
     };
     let session_id = session
         .session_id
         .as_deref()
         .ok_or_else(|| insecure("clud.bot offered encryption without a session id"))?;
     let handshake = e2e::Handshake::new().map_err(|error| insecure(&error))?;
-    ws.send(Message::Text(handshake.accept().to_string().into()))
+    wire.send(Message::Text(handshake.accept().to_string().into()))
         .map_err(|_| ConnectError::Unreachable("remote connection lost".into()))?;
+    wire.finish_handshake(Duration::from_secs(15), control)?;
     let channel = handshake
         .finish(session_id, &offer)
         .map_err(|error| insecure(&error))?;
     Ok(Socket {
-        ws,
+        wire,
         channel: Some(channel),
         early: None,
         failed: false,
@@ -720,7 +922,7 @@ fn secure(mut ws: Raw, session: &Session) -> Result<Socket, ConnectError> {
     })
 }
 
-fn dial_addresses(
+pub(super) fn dial_addresses(
     resolved: std::io::Result<Vec<SocketAddr>>,
     last_peer: Option<SocketAddr>,
 ) -> Result<Vec<SocketAddr>, ConnectError> {
@@ -764,7 +966,7 @@ fn dial_addresses(
 const PEER_LOCK_BUDGET: Duration = Duration::from_millis(25);
 const PEER_HOLD_BUDGET: Duration = Duration::from_millis(100);
 
-fn last_peer(session: &Session) -> Option<SocketAddr> {
+pub(super) fn last_peer(session: &Session) -> Option<SocketAddr> {
     session
         .last_peer
         .lock_for(Deadline::after(PEER_LOCK_BUDGET), PEER_HOLD_BUDGET)
@@ -772,7 +974,7 @@ fn last_peer(session: &Session) -> Option<SocketAddr> {
         .and_then(|peer| *peer)
 }
 
-fn dns_wait(peer: Option<SocketAddr>) -> Duration {
+pub(super) fn dns_wait(peer: Option<SocketAddr>) -> Duration {
     if peer.is_some() {
         Duration::from_millis(500)
     } else {
@@ -786,8 +988,35 @@ pub(super) struct DialControl {
 }
 
 impl DialControl {
-    fn stopped(&self) -> bool {
+    pub(super) fn stopped(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportMode {
+    Auto,
+    WebSocketOnly,
+    HttpChunkedOnly,
+}
+
+fn transport_mode(value: Option<&str>) -> TransportMode {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("ws" | "websocket") => TransportMode::WebSocketOnly,
+        Some("http" | "sse" | "chunked") => TransportMode::HttpChunkedOnly,
+        _ => TransportMode::Auto,
+    }
+}
+
+/// Whether a failed WebSocket connection should trigger an HTTPS chunked
+/// streaming fallback attempt. Corporate firewalls, WAFs, and transparent
+/// proxies frequently reject `Upgrade: websocket` with HTTP 400/403/405/426/451
+/// or drop the socket, while allowing normal HTTPS GET/POST traffic.
+fn should_try_http_fallback(error: &ConnectError) -> bool {
+    match error {
+        ConnectError::Unreachable(_) => true,
+        ConnectError::Refused(code) => matches!(code, 400 | 403 | 405 | 426 | 451),
+        ConnectError::Insecure(_) | ConnectError::Fatal(_) => false,
     }
 }
 
@@ -802,11 +1031,22 @@ pub(super) fn reconnect_socket(
     dial(session, Some(control))
 }
 
-fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, ConnectError> {
+fn connect_http_stream_with_proxy(
+    session: &Session,
+    proxy: Option<&proxy_config::HttpProxy>,
+    control: Option<&DialControl>,
+) -> Result<Socket, ConnectError> {
+    let config = tls_config().map_err(ConnectError::Unreachable)?;
+    let wire = http_stream::HttpStreamWire::connect(session, config, proxy, control)?;
+    secure(Wire::HttpChunked(Box::new(wire)), session, control)
+}
+
+fn dial_ws_with_proxy(
+    session: &Session,
+    proxy: Option<&proxy_config::HttpProxy>,
+    control: Option<&DialControl>,
+) -> Result<Socket, ConnectError> {
     let peer = last_peer(session);
-    let proxy = Url::parse(&session.ws_url)
-        .ok()
-        .and_then(|url| proxy_config::resolve_for_url(&url));
     // Never resolve proxy hostnames through `session.resolver`: it caches a
     // single unkeyed `previous` address list for the direct relay host.
     let proxy_resolver = proxy.is_some().then(dns::Resolver::default);
@@ -817,9 +1057,114 @@ fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, Conn
             None => session.resolver.with_fallback(host, port, wait, peer),
         },
         tls_config,
-        proxy.as_ref(),
+        proxy,
         control,
     )
+}
+
+fn dial_with_transport_fallback(
+    session: &Session,
+    mode: TransportMode,
+    proxy: Option<&proxy_config::HttpProxy>,
+    control: Option<&DialControl>,
+    on_http_fallback: impl FnOnce(&str),
+) -> Result<Socket, ConnectError> {
+    match mode {
+        TransportMode::WebSocketOnly => dial_ws_with_proxy(session, proxy, control),
+        TransportMode::HttpChunkedOnly => {
+            if !session.http_fallback.swap(true, Ordering::Relaxed) {
+                eprintln!("remote: warning: using HTTPS chunked streaming ({TRANSPORT_ENV}=http).");
+            }
+            connect_http_stream_with_proxy(session, proxy, control)
+        }
+        TransportMode::Auto => {
+            if session.http_fallback.load(Ordering::Relaxed) {
+                return match connect_http_stream_with_proxy(session, proxy, control) {
+                    Ok(socket) => Ok(socket),
+                    Err(
+                        terminal @ (ConnectError::Refused(_)
+                        | ConnectError::Insecure(_)
+                        | ConnectError::Fatal(_)),
+                    ) => Err(terminal),
+                    Err(http_err) => match dial_ws_with_proxy(session, proxy, control) {
+                        Ok(socket) => Ok(socket),
+                        Err(
+                            terminal @ (ConnectError::Refused(_)
+                            | ConnectError::Insecure(_)
+                            | ConnectError::Fatal(_)),
+                        ) => Err(terminal),
+                        Err(ConnectError::Unreachable(_)) => Err(http_err),
+                    },
+                };
+            }
+            match dial_ws_with_proxy(session, proxy, control) {
+                Ok(socket) => Ok(socket),
+                Err(ws_err) if should_try_http_fallback(&ws_err) => {
+                    let ws_reason = sanitize_diagnostic(&String::from(&ws_err));
+                    match connect_http_stream_with_proxy(session, proxy, control) {
+                        Ok(socket) => {
+                            if !session.http_fallback.swap(true, Ordering::Relaxed) {
+                                on_http_fallback(&ws_reason);
+                            }
+                            Ok(socket)
+                        }
+                        Err(
+                            http_err @ (ConnectError::Refused(_)
+                            | ConnectError::Insecure(_)
+                            | ConnectError::Fatal(_)),
+                        ) => Err(http_err),
+                        Err(ConnectError::Unreachable(_)) => Err(ws_err),
+                    }
+                }
+                Err(ws_err) => Err(ws_err),
+            }
+        }
+    }
+}
+
+fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, ConnectError> {
+    let mode = transport_mode(std::env::var(TRANSPORT_ENV).ok().as_deref());
+    let proxy = if session.proxy_bypassed.load(Ordering::Relaxed) {
+        None
+    } else {
+        Url::parse(&session.ws_url)
+            .ok()
+            .and_then(|url| proxy_config::resolve_for_url(&url))
+    };
+    let warn_http = |reason: &str| {
+        eprintln!(
+            "remote: warning: WebSocket connection failed ({reason}); \
+             falling back to HTTPS chunked streaming."
+        );
+    };
+    let Some(proxy) = proxy else {
+        return dial_with_transport_fallback(session, mode, None, control, warn_http);
+    };
+    match dial_with_transport_fallback(session, mode, Some(&proxy), control, warn_http) {
+        Ok(socket) => Ok(socket),
+        Err(ConnectError::Unreachable(proxy_reason)) => {
+            match dial_with_transport_fallback(session, mode, None, control, warn_http) {
+                Ok(socket) => {
+                    if !session.proxy_bypassed.swap(true, Ordering::Relaxed) {
+                        let detail = sanitize_diagnostic(&proxy_reason);
+                        eprintln!(
+                            "remote: warning: HTTP proxy {} unreachable ({detail}); \
+                             falling back to direct connection.",
+                            proxy.display_endpoint()
+                        );
+                    }
+                    Ok(socket)
+                }
+                Err(
+                    direct @ (ConnectError::Insecure(_)
+                    | ConnectError::Refused(_)
+                    | ConnectError::Fatal(_)),
+                ) => Err(direct),
+                Err(ConnectError::Unreachable(_)) => Err(ConnectError::Unreachable(proxy_reason)),
+            }
+        }
+        Err(other) => Err(other),
+    }
 }
 
 #[cfg(test)]
@@ -938,7 +1283,7 @@ pub(super) fn connect_socket_with_proxy(
         };
         check_running()?;
         stream.set_deadline(deadline.min(Instant::now() + upgrade_timeout));
-        match upgrade(&ws_url, stream, session) {
+        match upgrade(&ws_url, stream, session, control) {
             Ok(socket) => {
                 check_running()?;
                 if proxy.is_none() {
@@ -1080,7 +1425,12 @@ fn classify_handshake_error(
     }
 }
 
-fn upgrade(ws_url: &str, stream: tls::Stream, session: &Session) -> Result<Socket, ConnectError> {
+fn upgrade(
+    ws_url: &str,
+    stream: tls::Stream,
+    session: &Session,
+    control: Option<&DialControl>,
+) -> Result<Socket, ConnectError> {
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(128 * 1024))
         .max_frame_size(Some(128 * 1024));
@@ -1088,19 +1438,18 @@ fn upgrade(ws_url: &str, stream: tls::Stream, session: &Session) -> Result<Socke
     // One upgrade at a time. Redirects are never followed.
     let (socket, _) = tungstenite::client::client_with_config(request, stream, Some(config))
         .map_err(classify_handshake_error)?;
-    let mut socket = secure(socket, session)?;
-    socket.ws.get_mut().finish_handshake().map_err(|_| {
-        ConnectError::Unreachable("cannot make the remote socket non-blocking".into())
-    })?;
-    Ok(socket)
+    secure(Wire::WebSocket(Box::new(socket)), session, control)
 }
 
 fn relay_agent(
     base: &Url,
     resolver: Arc<dns::Resolver>,
     peer: Option<SocketAddr>,
+    bypass_proxy: bool,
 ) -> Result<ureq::Agent, String> {
-    let proxy = proxy_config::resolve_for_url(base);
+    let proxy = (!bypass_proxy)
+        .then(|| proxy_config::resolve_for_url(base))
+        .flatten();
     relay_agent_with_proxy(
         base,
         peer,
@@ -1157,17 +1506,32 @@ pub(super) fn relay_agent_with_proxy(
 }
 
 pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
-    let response = match relay_agent(base, Arc::clone(&session.resolver), last_peer(session))
-        .ok()?
-        .get(base.join("api/remote/status").ok()?.as_str())
-        .query("keyword", &session.keyword)
-        .call()
-    {
+    let bypassed = session.proxy_bypassed.load(Ordering::Relaxed);
+    let has_proxy = !bypassed && proxy_config::resolve_for_url(base).is_some();
+    let url = base.join("api/remote/status").ok()?;
+    let call_status = |bypass: bool| -> Option<Result<ureq::Response, ureq::Error>> {
+        let agent = relay_agent(
+            base,
+            Arc::clone(&session.resolver),
+            last_peer(session),
+            bypass,
+        )
+        .ok()?;
+        Some(
+            agent
+                .get(url.as_str())
+                .query("keyword", &session.keyword)
+                .call(),
+        )
+    };
+    let response = match call_status(bypassed)? {
         Ok(response) => response,
-        // A 404 after a non-retryable WS refusal means the session was already
-        // expired or pruned on the server; stop reconnecting instead of looping
-        // for the full resume window (#3355).
         Err(ureq::Error::Status(404, _)) => return Some("expired".to_owned()),
+        Err(err) if has_proxy && is_proxy_unreachable_ureq(&err) => match call_status(true)? {
+            Ok(response) => response,
+            Err(ureq::Error::Status(404, _)) => return Some("expired".to_owned()),
+            Err(_) => return None,
+        },
         Err(_) => return None,
     };
     let mut bytes = Vec::new();
@@ -1455,14 +1819,47 @@ mod tests {
 
     #[test]
     fn issue_3380_tls_config_survives_panicking_windows_cert_loader() {
-        let config =
-            tls_config_with::<Vec<ureq::rustls::pki_types::CertificateDer<'static>>>(|| {
-                panic!("simulated rustls-native-certs windows CertStore unwrap panic")
-            })
-            .expect(
-                "tls_config_with must fall back to bundled webpki roots on OS cert store panic",
-            );
-        let _ = config;
+        let warned_panic = std::cell::Cell::new(0usize);
+        let _config = tls_config_with::<Vec<ureq::rustls::pki_types::CertificateDer<'static>>>(
+            || panic!("simulated rustls-native-certs windows CertStore unwrap panic"),
+            || warned_panic.set(warned_panic.get() + 1),
+        )
+        .expect("tls_config_with must fall back to bundled webpki roots on OS cert store panic");
+        assert_eq!(
+            warned_panic.get(),
+            1,
+            "cert store panic must emit fallback warning"
+        );
+
+        let warned_err = std::cell::Cell::new(0usize);
+        let _config = tls_config_with(
+            || {
+                (
+                    Vec::<ureq::rustls::pki_types::CertificateDer<'static>>::new(),
+                    2,
+                )
+            },
+            || warned_err.set(warned_err.get() + 1),
+        )
+        .expect("tls_config_with must fall back when native cert store errors with 0 certs");
+        assert_eq!(
+            warned_err.get(),
+            1,
+            "0 native certs with errors must emit fallback warning"
+        );
+
+        let warned_ok = std::cell::Cell::new(0usize);
+        let _config = tls_config_with(
+            || {
+                (
+                    Vec::<ureq::rustls::pki_types::CertificateDer<'static>>::new(),
+                    0,
+                )
+            },
+            || warned_ok.set(warned_ok.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(warned_ok.get(), 0, "0 errors must not warn");
     }
 
     #[test]
@@ -1702,5 +2099,265 @@ mod tests {
             "expected clud User-Agent in proxied HTTP request: {raw_req}"
         );
         proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn dead_proxy_falls_back_to_direct_on_session_create_with_redacted_warning() {
+        // Bind and immediately drop a TCP listener to obtain a guaranteed-closed proxy port.
+        let closed_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_proxy_addr = closed_proxy.local_addr().unwrap();
+        drop(closed_proxy);
+
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_thread = std::thread::spawn(move || {
+            let (mut client, _) = origin.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = client.read(&mut buf);
+            let _ = client.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = client.flush();
+        });
+
+        let base = Url::parse(&format!("http://{origin_addr}/")).unwrap();
+        let proxy = proxy_config::parse_http_proxy(&format!(
+            "http://alice:super-secret-pw@{dead_proxy_addr}"
+        ))
+        .unwrap();
+        let resolver = Arc::new(dns::Resolver::default());
+        let mut warned: Option<(String, String)> = None;
+        let (resp, bypassed) = post_session_with_proxy_fallback(
+            &base,
+            "{}",
+            &resolver,
+            None,
+            Some(&proxy),
+            |endpoint, reason| {
+                warned = Some((endpoint.to_owned(), reason.to_owned()));
+            },
+        )
+        .expect("unreachable proxy must fall back to direct session create");
+        assert_eq!(resp.status(), 201);
+        assert!(bypassed);
+        let (endpoint, reason) = warned.expect("proxy fallback must emit warning");
+        assert_eq!(endpoint, dead_proxy_addr.to_string());
+        assert!(
+            !endpoint.contains("super-secret-pw") && !reason.contains("super-secret-pw"),
+            "warning must redact proxy credentials: {endpoint} / {reason}"
+        );
+        origin_thread.join().unwrap();
+    }
+
+    fn spawn_ws_blocked_sse_server(
+        listener: std::net::TcpListener,
+        uplink_tx: mpsc::Sender<String>,
+    ) -> std::thread::JoinHandle<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (mut ws_conn, _) = listener.accept().unwrap();
+            let n = ws_conn.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /ws/client"));
+            ws_conn
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            drop(ws_conn);
+
+            let (mut sse_conn, _) = listener.accept().unwrap();
+            let n = sse_conn.read(&mut buf).unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/remote/stream?"));
+            let hello_b64 = STANDARD.encode(r#"{"type":"hello","state":"pending"}"#);
+            let sse_resp = "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/event-stream; charset=utf-8\r\n\
+                 Cache-Control: no-cache, no-transform\r\n\
+                 X-Accel-Buffering: no\r\n\
+                 X-Stream-Id: st_test_123\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n";
+            sse_conn.write_all(sse_resp.as_bytes()).unwrap();
+            let open_chunk = "event: open\ndata: {\"stream_id\":\"st_test_123\"}\n\n";
+            let hello_chunk = format!("data: t:{hello_b64}\n\n");
+            for chunk in [open_chunk, hello_chunk.as_str()] {
+                let framed = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+                sse_conn.write_all(framed.as_bytes()).unwrap();
+            }
+            sse_conn.flush().unwrap();
+
+            let (mut send_conn, _) = listener.accept().unwrap();
+            let n = send_conn.read(&mut buf).unwrap();
+            let _ = uplink_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            send_conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+                .unwrap();
+            drop(send_conn);
+
+            let pong_b64 = STANDARD.encode(r#"{"type":"pong"}"#);
+            let pong_chunk = format!("data: t:{pong_b64}\n\n");
+            let framed = format!("{:x}\r\n{}\r\n", pong_chunk.len(), pong_chunk);
+            sse_conn.write_all(framed.as_bytes()).unwrap();
+            let close_chunk = "data: c:1000\n\n";
+            let framed_close = format!("{:x}\r\n{}\r\n0\r\n\r\n", close_chunk.len(), close_chunk);
+            sse_conn.write_all(framed_close.as_bytes()).unwrap();
+            sse_conn.flush().unwrap();
+        })
+    }
+
+    fn read_sse_until_ready(socket: &mut Socket, deadline: Instant) -> Message {
+        loop {
+            match socket.read() {
+                Ok(msg) => return msg,
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "timed out waiting for SSE frame");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("unexpected SSE read error: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ws_blocked_falls_back_to_http_chunked_streaming_with_warning() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (uplink_tx, uplink_rx) = mpsc::channel::<String>();
+        let server = spawn_ws_blocked_sse_server(listener, uplink_tx);
+
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": format!("ws://{addr}/ws/client?token=ct_secret_fallback_tok"),
+            "client_token": "ct_secret_fallback_tok",
+        }))
+        .unwrap();
+
+        let mut warned: Option<String> = None;
+        let mut socket =
+            dial_with_transport_fallback(&session, TransportMode::Auto, None, None, |reason| {
+                warned = Some(reason.to_owned());
+            })
+            .expect("HTTP chunked streaming fallback must succeed when WS returns 403");
+        let warning_reason = warned.expect("fallback warning must fire");
+        assert!(warning_reason.contains("403"), "{warning_reason}");
+        assert!(
+            !warning_reason.contains("ct_secret_fallback_tok"),
+            "warning must never leak bearer token: {warning_reason}"
+        );
+        assert!(session.http_fallback.load(Ordering::Relaxed));
+
+        assert_eq!(
+            socket.read().unwrap(),
+            Message::Text(r#"{"type":"hello","state":"pending"}"#.into())
+        );
+
+        socket
+            .send(Message::Text(r#"{"type":"ping"}"#.into()))
+            .unwrap();
+        let raw_post = uplink_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(raw_post.starts_with("POST /api/remote/send "), "{raw_post}");
+        assert!(raw_post.contains("X-Stream-Id: st_test_123"), "{raw_post}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            read_sse_until_ready(&mut socket, deadline),
+            Message::Text(r#"{"type":"pong"}"#.into())
+        );
+        let close_msg = read_sse_until_ready(&mut socket, deadline);
+        assert!(matches!(close_msg, Message::Close(Some(ref f)) if u16::from(f.code) == 1000));
+        drop(socket);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_stream_407_is_fatal_and_never_bypasses_proxy() {
+        let status_407 = ureq::Error::Status(
+            407,
+            ureq::Response::new(407, "Proxy Authentication Required", "").unwrap(),
+        );
+        assert!(matches!(
+            http_stream::classify_stream_open_error(status_407),
+            ConnectError::Fatal(_)
+        ));
+        let status_401 =
+            ureq::Error::Status(401, ureq::Response::new(401, "Unauthorized", "").unwrap());
+        assert!(matches!(
+            http_stream::classify_stream_open_error(status_401),
+            ConnectError::Refused(401)
+        ));
+    }
+
+    #[test]
+    fn http_chunked_fallback_still_enforces_e2e_downgrade_refusal() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            // Reject WS with 502.
+            let (mut ws_conn, _) = listener.accept().unwrap();
+            let _ = ws_conn.read(&mut buf);
+            let _ = ws_conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            drop(ws_conn);
+            // Serve plaintext hello (no e2e_offer) on /api/remote/stream.
+            let (mut sse_conn, _) = listener.accept().unwrap();
+            let _ = sse_conn.read(&mut buf);
+            let hello_b64 = STANDARD.encode(r#"{"type":"hello","state":"pending"}"#);
+            let body = format!(
+                "event: open\ndata: {{\"stream_id\":\"st_plain\"}}\n\ndata: t:{hello_b64}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sse_conn.write_all(resp.as_bytes());
+            let _ = sse_conn.flush();
+        });
+
+        let mut session: Session = serde_json::from_value(serde_json::json!({
+            "session_id": "s_e2e_test",
+            "keyword": "ABCDE-FGH23",
+            "ws_url": format!("ws://{addr}/ws/client?token=ct_tok"),
+            "client_token": "ct_tok",
+        }))
+        .unwrap();
+        session.e2e_required = true;
+
+        let err = dial_with_transport_fallback(&session, TransportMode::Auto, None, None, |_| {})
+            .err()
+            .expect("plaintext HTTP stream must be refused when e2e_required=true");
+        assert!(
+            matches!(err, ConnectError::Insecure(_)),
+            "expected ConnectError::Insecure on E2E downgrade, got {err:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn both_ws_and_http_stream_403_fails_fast_as_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                let _ = conn.flush();
+            }
+        });
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": format!("ws://{addr}/ws/client?token=ct_expired"),
+            "client_token": "ct_expired",
+        }))
+        .unwrap();
+        let err = dial_with_transport_fallback(&session, TransportMode::Auto, None, None, |_| {
+            panic!("must not emit fallback warning when HTTP stream is also 403");
+        })
+        .err()
+        .expect("double 403 must fail");
+        assert!(
+            matches!(err, ConnectError::Refused(403)),
+            "expected Refused(403), got {err:?}"
+        );
+        server.join().unwrap();
     }
 }
