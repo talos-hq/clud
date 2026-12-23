@@ -713,7 +713,16 @@ fn post_session_with_proxy_fallback(
                     Ok((resp, true))
                 }
                 Err(fatal @ Failure::Fatal(_)) => Err(fatal),
-                Err(Failure::Retry(_)) => Err(creation_failure(&err)),
+                Err(Failure::Retry(direct_reason)) => {
+                    let direct_detail = direct_reason
+                        .strip_prefix("could not create remote session (")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(&direct_reason);
+                    Err(Failure::Retry(format!(
+                        "could not create remote session (proxy {}: {reason}; direct fallback: {direct_detail})",
+                        proxy.display_endpoint()
+                    )))
+                }
             }
         }
         Err(err) => Err(creation_failure(&err)),
@@ -2083,6 +2092,44 @@ mod tests {
         );
     }
 
+    /// Drain a complete HTTP/1.x request (headers through `\r\n\r\n` plus any
+    /// `Content-Length` body) before sending a response or closing the socket.
+    /// Prevents TCP RST against `ureq`'s two-write `TCP_NODELAY` POSTs when a
+    /// mock server closes with unread body bytes still in flight.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut tmp).expect("read HTTP request headers");
+            assert!(n > 0, "EOF before complete HTTP headers: {buf:?}");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let content_length: usize = header_text
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        let total_len = header_end + content_length;
+        if buf.len() < total_len {
+            let remaining = total_len - buf.len();
+            let start = buf.len();
+            buf.resize(total_len, 0);
+            stream
+                .read_exact(&mut buf[start..])
+                .unwrap_or_else(|err| panic!("read remaining {remaining} HTTP body bytes: {err}"));
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     #[test]
     fn issue_3380_relay_agent_with_proxy_sends_user_agent_through_http_proxy() {
         let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2090,11 +2137,12 @@ mod tests {
         let (req_tx, req_rx) = mpsc::channel();
         let proxy_thread = std::thread::spawn(move || {
             let (mut client, _) = proxy_listener.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let n = client.read(&mut buf).unwrap();
-            let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let raw = read_http_request(&mut client);
+            let _ = req_tx.send(raw);
+            let _ = client
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
             let _ = client.flush();
+            let _ = client.shutdown(std::net::Shutdown::Write);
         });
         let base = Url::parse("http://127.0.0.1:1/").unwrap();
         let proxy = proxy_config::parse_http_proxy(&format!("http://{proxy_addr}")).unwrap();
@@ -2121,19 +2169,22 @@ mod tests {
 
     #[test]
     fn dead_proxy_falls_back_to_direct_on_session_create_with_redacted_warning() {
-        // Bind and immediately drop a TCP listener to obtain a guaranteed-closed proxy port.
+        // Bind `origin` before dropping `closed_proxy` so the OS cannot
+        // reassign `dead_proxy_addr` to `origin`.
         let closed_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_proxy_addr = closed_proxy.local_addr().unwrap();
-        drop(closed_proxy);
-
         let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin_addr = origin.local_addr().unwrap();
+        drop(closed_proxy);
+
         let origin_thread = std::thread::spawn(move || {
             let (mut client, _) = origin.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = client.read(&mut buf);
-            let _ = client.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = read_http_request(&mut client);
+            let _ = client.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
             let _ = client.flush();
+            let _ = client.shutdown(std::net::Shutdown::Write);
         });
 
         let base = Url::parse(&format!("http://{origin_addr}/")).unwrap();
@@ -2165,24 +2216,76 @@ mod tests {
         origin_thread.join().unwrap();
     }
 
+    #[test]
+    fn dead_proxy_and_failing_direct_fallback_surfaces_direct_error() {
+        let closed_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_proxy_addr = closed_proxy.local_addr().unwrap();
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        drop(closed_proxy);
+
+        let origin_thread = std::thread::spawn(move || {
+            let (mut client, _) = origin.accept().unwrap();
+            let _ = read_http_request(&mut client);
+            let _ = client.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = client.flush();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        });
+
+        let base = Url::parse(&format!("http://{origin_addr}/")).unwrap();
+        let proxy = proxy_config::parse_http_proxy(&format!(
+            "http://alice:super-secret-pw@{dead_proxy_addr}"
+        ))
+        .unwrap();
+        let resolver = Arc::new(dns::Resolver::default());
+        let err =
+            post_session_with_proxy_fallback(&base, "{}", &resolver, None, Some(&proxy), |_, _| {
+                panic!("must not emit fallback-succeeded warning when direct also fails")
+            })
+            .expect_err("both dead proxy and 503 direct origin must fail");
+        match err {
+            Failure::Retry(msg) => {
+                assert!(
+                    msg.contains("HTTP 503"),
+                    "error must surface direct-fallback HTTP 503 instead of masking it: {msg}"
+                );
+                assert!(
+                    msg.contains(&dead_proxy_addr.to_string()),
+                    "error must retain proxy context: {msg}"
+                );
+                assert!(
+                    !msg.contains("super-secret-pw"),
+                    "error must redact proxy credentials: {msg}"
+                );
+            }
+            other => panic!("expected Failure::Retry with direct-fallback details, got {other:?}"),
+        }
+        origin_thread.join().unwrap();
+    }
+
     fn spawn_ws_blocked_sse_server(
         listener: std::net::TcpListener,
         uplink_tx: mpsc::Sender<String>,
     ) -> std::thread::JoinHandle<()> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         std::thread::spawn(move || {
-            let mut buf = [0u8; 2048];
             let (mut ws_conn, _) = listener.accept().unwrap();
-            let n = ws_conn.read(&mut buf).unwrap();
-            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /ws/client"));
+            let ws_req = read_http_request(&mut ws_conn);
+            assert!(ws_req.starts_with("GET /ws/client"));
             ws_conn
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .unwrap();
+            let _ = ws_conn.flush();
+            let _ = ws_conn.shutdown(std::net::Shutdown::Write);
             drop(ws_conn);
 
             let (mut sse_conn, _) = listener.accept().unwrap();
-            let n = sse_conn.read(&mut buf).unwrap();
-            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /api/remote/stream?"));
+            let sse_req = read_http_request(&mut sse_conn);
+            assert!(sse_req.starts_with("GET /api/remote/stream?"));
             let hello_b64 = STANDARD.encode(r#"{"type":"hello","state":"pending"}"#);
             let sse_resp = "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -2200,11 +2303,13 @@ mod tests {
             sse_conn.flush().unwrap();
 
             let (mut send_conn, _) = listener.accept().unwrap();
-            let n = send_conn.read(&mut buf).unwrap();
-            let _ = uplink_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let send_req = read_http_request(&mut send_conn);
+            let _ = uplink_tx.send(send_req);
             send_conn
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
                 .unwrap();
+            let _ = send_conn.flush();
+            let _ = send_conn.shutdown(std::net::Shutdown::Write);
             drop(send_conn);
 
             let pong_b64 = STANDARD.encode(r#"{"type":"pong"}"#);
