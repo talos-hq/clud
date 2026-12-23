@@ -2,8 +2,9 @@
 //!
 //! Readiness additionally requires the native tool outcome recorded by `evidence`.
 
-use std::io::Read;
-use std::path::Path;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -12,6 +13,7 @@ use super::{block_bad_cmd_gate, block_bad_cmd_grind_caps, HookPayloadView};
 const MAX_METADATA_BYTES: u64 = 8192;
 const MAX_GOALS: usize = 256;
 const MAX_BLOCKERS: usize = 64;
+const METADATA_FLUSH_DELAYS_MS: &[u64] = &[10, 20, 40, 80, 160, 320];
 
 #[path = "block_bad_cmd_grind_gate_evidence.rs"]
 mod evidence;
@@ -103,15 +105,26 @@ fn bound_check(payload: &HookPayloadView, facts: &Value) -> Result<String, Strin
     approved_check(graph, &label)
 }
 
-fn directory(path: &Path) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_dir() {
-        return Err("workflow identity directory is not a regular directory".into());
-    }
-    Ok(())
+enum LabelScan {
+    Found(String),
+    Retry(String),
+    Fatal(String),
 }
 
-fn native_label(payload: &HookPayloadView) -> Result<String, String> {
+fn directory_scan(path: &Path) -> Result<(), LabelScan> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(LabelScan::Fatal(
+            "workflow identity directory is not a regular directory".into(),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(LabelScan::Retry(error.to_string()))
+        }
+        Err(error) => Err(LabelScan::Fatal(error.to_string())),
+    }
+}
+
+fn validated_session_dir(payload: &HookPayloadView) -> Result<(PathBuf, String), String> {
     let session = payload.session_id.as_deref().ok_or("missing session id")?;
     let agent = payload
         .agent_id
@@ -138,58 +151,134 @@ fn native_label(payload: &HookPayloadView) -> Result<String, String> {
     {
         return Err("session transcript is not a regular file".into());
     }
-    let session_dir = transcript.with_extension("");
+    Ok((transcript.with_extension(""), agent.to_owned()))
+}
+
+// Claude Code's Workflow runtime writes `agent-<id>.meta.json` asynchronously
+// while dispatching the subagent's first model turn (#3405). Give missing or
+// partially flushed metadata a small bounded retry window; invalid roles,
+// symlinks, oversized files, and ambiguity still fail closed immediately.
+fn native_label(payload: &HookPayloadView) -> Result<String, String> {
+    let (session_dir, agent) = validated_session_dir(payload)?;
+    let mut attempt = scan_native_label(&session_dir, &agent);
+    for &delay in METADATA_FLUSH_DELAYS_MS {
+        match attempt {
+            LabelScan::Found(label) => return Ok(label),
+            LabelScan::Fatal(error) => return Err(error),
+            LabelScan::Retry(_) => {
+                std::thread::sleep(Duration::from_millis(delay));
+                attempt = scan_native_label(&session_dir, &agent);
+            }
+        }
+    }
+    match attempt {
+        LabelScan::Found(label) => Ok(label),
+        LabelScan::Retry(error) | LabelScan::Fatal(error) => Err(error),
+    }
+}
+
+fn scan_native_label(session_dir: &Path, agent: &str) -> LabelScan {
     let agents_dir = session_dir.join("subagents");
     let workflows = agents_dir.join("workflows");
-    for path in [&session_dir, &agents_dir, &workflows] {
-        directory(path)?;
+    for path in [session_dir, &agents_dir, &workflows] {
+        if let Err(outcome) = directory_scan(path) {
+            return outcome;
+        }
     }
     // A recurring native /loop keeps prior runs in this session directory.
     // Stream entries with constant memory rather than limiting session lifetime.
-    let entries = std::fs::read_dir(&workflows).map_err(|e| e.to_string())?;
+    let entries = match std::fs::read_dir(&workflows) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return LabelScan::Retry(error.to_string());
+        }
+        Err(error) => return LabelScan::Fatal(error.to_string()),
+    };
     let mut label = None;
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return LabelScan::Fatal(error.to_string()),
+        };
+        match entry_label(&entry, agent) {
+            Ok(None) => {}
+            Ok(Some(found)) if label.is_none() => label = Some(found),
+            Ok(Some(_)) => return LabelScan::Fatal("ambiguous native agent metadata".into()),
+            Err(outcome) => return outcome,
         }
-        directory(&entry.path())?;
-        let path = entry.path().join(format!("agent-{agent}.meta.json"));
-        if !path.try_exists().map_err(|e| e.to_string())? {
-            continue;
-        }
-        if label.is_some() {
-            return Err("ambiguous native agent metadata".into());
-        }
-        label = Some(read_label(&path)?);
     }
-    label.ok_or_else(|| "missing native agent metadata".into())
+    label.map_or_else(
+        || LabelScan::Retry("missing native agent metadata".into()),
+        LabelScan::Found,
+    )
 }
 
-fn read_label(path: &Path) -> Result<String, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+fn entry_label(entry: &std::fs::DirEntry, agent: &str) -> Result<Option<String>, LabelScan> {
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(LabelScan::Fatal(error.to_string())),
+    };
+    if !file_type.is_dir() {
+        return Ok(None);
+    }
+    directory_scan(&entry.path())?;
+    let path = entry.path().join(format!("agent-{agent}.meta.json"));
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(error) => return Err(LabelScan::Fatal(error.to_string())),
+    }
+    match read_label_scan(&path) {
+        LabelScan::Found(label) => Ok(Some(label)),
+        other => Err(other),
+    }
+}
+
+fn read_label_scan(path: &Path) -> LabelScan {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return LabelScan::Retry(error.to_string());
+        }
+        Err(error) => return LabelScan::Fatal(error.to_string()),
+    };
     if !metadata.file_type().is_file() {
-        return Err("agent metadata is not a regular file".into());
+        return LabelScan::Fatal("agent metadata is not a regular file".into());
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return LabelScan::Retry(error.to_string());
+        }
+        Err(error) => return LabelScan::Fatal(error.to_string()),
+    };
+    if let Err(error) = file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes) {
+        return if error.kind() == ErrorKind::NotFound {
+            LabelScan::Retry(error.to_string())
+        } else {
+            LabelScan::Fatal(error.to_string())
+        };
+    }
     if bytes.len() as u64 > MAX_METADATA_BYTES {
-        return Err("agent metadata exceeds size limit".into());
+        return LabelScan::Fatal("agent metadata exceeds size limit".into());
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => return LabelScan::Retry(error.to_string()),
+    };
     if value.get("agentType").and_then(Value::as_str) != Some(block_bad_cmd_grind_caps::GATE) {
-        return Err("native metadata role differs from grind-gate".into());
+        return LabelScan::Fatal("native metadata role differs from grind-gate".into());
     }
-    value
+    match value
         .get("description")
         .and_then(Value::as_str)
         .filter(|label| !label.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "missing native task label".into())
+    {
+        Some(label) => LabelScan::Found(label.to_owned()),
+        None => LabelScan::Fatal("missing native task label".into()),
+    }
 }
 
 fn approved_check(graph: &Value, label: &str) -> Result<String, String> {
@@ -543,5 +632,62 @@ mod tests {
             .unwrap()
             .push(goal);
         assert!(!fixture.allowed());
+    }
+
+    #[test]
+    fn native_label_waits_for_async_workflow_metadata_to_flush() {
+        let mut fixture = Fixture::new();
+        fixture.payload.agent_id = Some("delayed-agent".into());
+        let dir = fixture
+            .root
+            .path()
+            .join("session/subagents/workflows/wf-delayed");
+        let target = dir.join("agent-delayed-agent.meta.json");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                target,
+                json!({
+                    "agentType": block_bad_cmd_grind_caps::GATE,
+                    "description": "gate:downstream:0"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        assert!(fixture.allowed());
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn native_label_waits_for_partial_metadata_json_to_complete() {
+        let mut fixture = Fixture::new();
+        fixture.payload.agent_id = Some("partial-agent".into());
+        let path = fixture.metadata("wf-partial", "partial-agent", "gate:downstream:0");
+        std::fs::write(&path, "{\"agentType\": \"grind-gate\"").unwrap();
+        let target = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::fs::write(
+                target,
+                json!({
+                    "agentType": block_bad_cmd_grind_caps::GATE,
+                    "description": "gate:downstream:0"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        });
+        assert!(fixture.allowed());
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn native_label_still_fails_closed_when_metadata_never_appears() {
+        let mut fixture = Fixture::new();
+        fixture.payload.agent_id = Some("never-appears".into());
+        let err = native_label(&fixture.payload).unwrap_err();
+        assert_eq!(err, "missing native agent metadata");
     }
 }

@@ -34,7 +34,7 @@ pub(super) fn observe(event: &str, raw: &Value, payload: &HookPayloadView) {
     }
     let facts = crate::grind_facts::lookup(payload.session_id.as_deref());
     if graph_call(payload, facts.facts()) && reason_for(payload, facts.facts()).is_none() {
-        if let Some(version) = transcript_version(payload) {
+        if let Some(version) = verified_version(payload) {
             let _ = origin::record(payload, raw, version);
         }
     }
@@ -87,7 +87,7 @@ fn reason_for(payload: &HookPayloadView, facts: Option<&Value>) -> Option<String
 // refused immediately, and an unverified version never authorizes execution.
 fn verified_version(payload: &HookPayloadView) -> Option<[u64; 3]> {
     let mut version = transcript_version(payload);
-    for delay in [10, 20, 40, 80, 160] {
+    for delay in [10, 20, 40, 80, 160, 320] {
         if version.is_some() {
             break;
         }
@@ -306,6 +306,27 @@ mod tests {
         });
         assert!(reason_for(&payload, None).is_none());
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn observe_waits_for_native_transcript_metadata_to_flush() {
+        let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = root.path().join("session.jsonl");
+        let mut payload = payload(&path);
+        payload.tool_input = Some(json!({"name": "grind-run", "args": {"orchestration": {}}}));
+        let response =
+            json!({"tool_response": {"runId": "wf-delayed", "scriptPath": "/native/script.js"}});
+        let target = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::fs::write(target, record(json!("2.1.306"), "session")).unwrap();
+        });
+        observe("PostToolUse", &response, &payload);
+        writer.join().unwrap();
+        assert!(path
+            .with_extension("")
+            .join("grind-resume-wf-delayed.json")
+            .is_file());
     }
 
     #[test]
