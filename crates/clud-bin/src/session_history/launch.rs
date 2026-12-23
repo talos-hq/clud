@@ -58,10 +58,17 @@ pub struct Environment {
 
 /// Whether this launch should go through the session picker at all.
 ///
-/// Only a plain interactive `clud -c` (or `--last`) on the Claude harness.
-/// A saved or explicit Codex/DeepSeek harness keeps its own resume; prompts
-/// and subcommands keep today's pass-through.
-pub fn applies(args: &Args, default_harness: Option<HarnessSelection>) -> bool {
+/// Only a plain `clud -c` (or `--last`) whose resolved effective harness is
+/// `Backend::Claude`. Delegates target resolution to
+/// `backend::resolve_launch_target_from_context` so `--codex --harness claude`,
+/// `--provider codex`, model-inferred providers, saved global/per-provider
+/// preferences, `--unified`, and env policy all agree with the actual launch
+/// (#3372).
+pub fn applies_for_preferences(
+    args: &Args,
+    launch_preferences: &crate::clud_settings::LaunchPreferencesSnapshot,
+    env_policy: &crate::metered_policy::EnvPolicy,
+) -> bool {
     if !(args.continue_session || args.last) || args.dry_run {
         return false;
     }
@@ -71,41 +78,48 @@ pub fn applies(args: &Args, default_harness: Option<HarnessSelection>) -> bool {
     if !matches!(args.command, None | Some(Command::Run)) {
         return false;
     }
-    let explicit_other_harness = args.codex
-        || args.antigravity
-        || matches!(
-            args.harness,
-            Some(
-                HarnessSelection::Codex
-                    | HarnessSelection::DeepSeek
-                    | HarnessSelection::OpenCode
-                    | HarnessSelection::Antigravity
-            )
-        );
-    let saved_other_harness = args.harness.is_none()
-        && !args.claude
-        && matches!(
-            default_harness,
-            Some(
-                HarnessSelection::Codex
-                    | HarnessSelection::DeepSeek
-                    | HarnessSelection::OpenCode
-                    | HarnessSelection::Antigravity
-            )
-        );
-    !explicit_other_harness && !saved_other_harness
+    crate::backend::resolve_launch_target_from_context(
+        args,
+        launch_preferences,
+        None,
+        false,
+        env_policy,
+    )
+    .is_ok_and(|resolved| resolved.target.effective_harness == crate::backend::Backend::Claude)
 }
 
-/// True when the command line names a provider or routing mode.
+/// Compatibility wrapper using only a global default harness preference.
+pub fn applies(args: &Args, default_harness: Option<HarnessSelection>) -> bool {
+    let preferences = crate::clud_settings::LaunchPreferencesSnapshot {
+        global: crate::clud_settings::GlobalLaunchPreferences {
+            model_provider: None,
+            harness: default_harness,
+        },
+        ..Default::default()
+    };
+    applies_for_preferences(
+        args,
+        &preferences,
+        &crate::metered_policy::EnvPolicy::default(),
+    )
+}
+
+fn inferred_model_provider(args: &Args) -> Option<ModelProvider> {
+    (!args.targets_antigravity())
+        .then(|| {
+            args.model
+                .as_deref()
+                .and_then(crate::provider_catalog::infer_provider)
+        })
+        .flatten()
+}
+
+/// True when the command line names a provider, routing mode, or provider-specific model.
 pub fn has_explicit_provider(args: &Args) -> bool {
-    args.claude
-        || args.codex
-        || args.deepseek
-        || args.kimi
-        || args.openrouter
-        || args.provider.is_some()
+    args.explicit_model_provider().is_some()
         || args.unified
         || args.mode.is_some()
+        || inferred_model_provider(args).is_some()
 }
 
 /// The route the command line asks for, if it names one.
@@ -113,19 +127,9 @@ pub fn requested_route(args: &Args) -> Option<Route> {
     if args.unified || args.mode.is_some() {
         return Some(super::hook::route_from_arg("unified"));
     }
-    let provider = if args.claude {
-        ModelProvider::Claude
-    } else if args.codex {
-        ModelProvider::Codex
-    } else if args.deepseek {
-        ModelProvider::DeepSeek
-    } else if args.kimi {
-        ModelProvider::Kimi
-    } else if args.openrouter {
-        ModelProvider::OpenRouter
-    } else {
-        args.provider?
-    };
+    let provider = args
+        .explicit_model_provider()
+        .or_else(|| inferred_model_provider(args))?;
     Some(super::hook::route_from_arg(provider.as_str()))
 }
 
@@ -222,7 +226,12 @@ pub fn prepare(
         eprintln!("[clud] warning: could not import earlier sessions: {error}");
     }
     let cwd = canonical_cwd(&env.cwd);
-    let candidates = candidates(&env.state_dir, &cwd);
+    let explicit = has_explicit_provider(args);
+    let explicit_claude_harness = explicit || args.harness == Some(HarnessSelection::Claude);
+    let mut candidates = candidates(&env.state_dir, &cwd);
+    if explicit_claude_harness {
+        candidates.retain(|c| c.entry.route != Route::Antigravity);
+    }
     if candidates.is_empty() {
         if direct {
             return Err("no earlier Claude sessions were found for this directory".to_string());
@@ -237,7 +246,6 @@ pub fn prepare(
         .find(|c| c.entry.session_id == session_id)
         .ok_or("the selected session disappeared")?;
 
-    let explicit = has_explicit_provider(args);
     let requested = explicit.then(|| requested_route(args)).flatten();
     let (mode, checkpoint) = match &choice {
         RecoveryChoice::Full => (args.resume_mode, None),
@@ -266,6 +274,7 @@ pub fn prepare(
     args.continue_session = false;
     args.last = false;
     args.continue_index = None;
+    args.resume_mode = ResumeMode::Auto;
     let title = candidate
         .entry
         .title
@@ -285,33 +294,54 @@ pub fn prepare(
         ResumePlan::Portable {
             from_session,
             checkpoint,
-        } => {
-            let transcript = Transcript::load(&candidate.entry.transcript_path)
-                .map_err(|e| format!("could not read the selected transcript: {e}"))?;
-            let recovery =
-                recover::build_recovery(&transcript, &from_session, checkpoint.as_deref(), budget)?;
-            let new_id = super::new_session_uuid()?;
-            let path = index::index_dir(&env.state_dir)
-                .join("recovery")
-                .join(format!("{new_id}.json"));
-            let file = RecoveryFile {
-                context: recovery.context,
-                lineage: recovery.lineage,
-            };
-            let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
-            crate::fs_private::write_private_atomic(&path, &bytes)
-                .map_err(|e| format!("could not write the recovery file: {e}"))?;
-            *lock_pending_recovery()
-                .map_err(|error| format!("could not publish recovery file: {error}"))? = Some(path);
-            args.passthrough.push("--session-id".to_string());
-            args.passthrough.push(new_id);
-            format!(
-                "[clud] recovering \"{title}\" into a new session on {route} (~{} tokens of history, truncated)",
-                crate::session_history::picker::short_tokens(recovery.tokens)
-            )
-        }
+        } => write_portable_recovery(
+            args,
+            &env.state_dir,
+            &candidate.entry.transcript_path,
+            &from_session,
+            checkpoint.as_deref(),
+            budget,
+            &title,
+            &route,
+        )?,
     };
     Ok(Some(note))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_portable_recovery(
+    args: &mut Args,
+    state_dir: &Path,
+    transcript_path: &Path,
+    from_session: &str,
+    checkpoint: Option<&str>,
+    budget: u64,
+    title: &str,
+    route: &str,
+) -> Result<String, String> {
+    let transcript = Transcript::load(transcript_path)
+        .map_err(|e| format!("could not read the selected transcript: {e}"))?;
+    let recovery = recover::build_recovery(&transcript, from_session, checkpoint, budget)?;
+    let new_id = super::new_session_uuid()?;
+    let path = index::index_dir(state_dir)
+        .join("recovery")
+        .join(format!("{new_id}.json"));
+    let file = RecoveryFile {
+        context: recovery.context,
+        lineage: recovery.lineage,
+    };
+    let bytes = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
+    crate::fs_private::write_private_atomic(&path, &bytes)
+        .map_err(|e| format!("could not write the recovery file: {e}"))?;
+    args.session_recovery_file = Some(path.clone());
+    *lock_pending_recovery()
+        .map_err(|error| format!("could not publish recovery file: {error}"))? = Some(path);
+    args.passthrough.push("--session-id".to_string());
+    args.passthrough.push(new_id);
+    Ok(format!(
+        "[clud] recovering \"{title}\" into a new session on {route} (~{} tokens of history, truncated)",
+        crate::session_history::picker::short_tokens(recovery.tokens)
+    ))
 }
 
 #[cfg(test)]

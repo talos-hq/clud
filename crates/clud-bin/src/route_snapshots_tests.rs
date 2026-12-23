@@ -89,6 +89,7 @@ fn plan(provider: ModelProvider, harness: Backend) -> LaunchPlan {
         route: None,
         antigravity_overlay: None,
         resurrect_token: None,
+        session_recovery_file: None,
     }
 }
 

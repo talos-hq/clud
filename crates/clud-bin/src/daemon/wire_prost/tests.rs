@@ -60,6 +60,7 @@ fn sample_launch_spec() -> WorkerLaunchSpec {
             route: None,
             antigravity_overlay: None,
             resurrect_token: None,
+            session_recovery_file: None,
         },
         kind: SessionKind::Subprocess,
         name: Some("sample".to_string()),

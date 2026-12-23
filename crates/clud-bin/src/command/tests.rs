@@ -1,5 +1,6 @@
 use super::builder::{
-    build_launch_plan, build_launch_plan_at, build_launch_plan_for_target, grind_launch_error,
+    build_headless_turn_plan, build_launch_plan, build_launch_plan_at,
+    build_launch_plan_for_target, continuation_launch_error, grind_launch_error,
     interactive_builtin_resume_error, next_run_at_millis, parse_repeat_interval,
     plan_mode_suppression_notice, repeat_implies_no_done_warning, video_launch_error,
 };
@@ -7,7 +8,7 @@ use super::prompts::{
     build_claude_do_goal, build_do_prompt, build_fix_prompt, build_grind_prompt, build_up_prompt,
     is_github_url, CLAUDE_GOAL_CONDITION_LIMIT, FIX_PROMPT,
 };
-use super::types::LaunchPlan;
+use super::types::{HeadlessSession, HeadlessTurnRequest, LaunchPlan};
 use crate::args::Args;
 use crate::backend::{
     Backend, HarnessSelection, LaunchMode, ModelProvider, PreferenceSource, ResolvedLaunchTarget,

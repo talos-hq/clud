@@ -302,7 +302,9 @@ fn start_worker_session_with_board(
             crate::antigravity_cli::materialize_worker_overlay(&spec.plan)
                 .map_err(|err| format!("[clud] failed to prepare Antigravity overlay: {err}"))?
         } else {
-            (None, spec.plan.command.clone())
+            let mut command = spec.plan.command.clone();
+            launch_runtime.apply_command(&mut command);
+            (None, command)
         };
     let runtime = match spec.kind {
         SessionKind::Subprocess => start_subprocess_session(

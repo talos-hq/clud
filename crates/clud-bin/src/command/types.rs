@@ -148,6 +148,11 @@ pub struct LaunchPlan {
     /// child agent processes across foreground and daemon launches (#3301).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resurrect_token: Option<String>,
+    /// Private portable-recovery file prepared by `session_history::launch`
+    /// (#922, #3375), carried on the plan so centralized daemon workers hand
+    /// `--recovery-file` to `SessionStart` just like foreground launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_recovery_file: Option<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -211,6 +216,7 @@ mod tests {
             route: None,
             antigravity_overlay: None,
             resurrect_token: None,
+            session_recovery_file: None,
         }
     }
 
@@ -318,6 +324,31 @@ mod tests {
         assert_eq!(
             decoded.resurrect_token.as_deref(),
             Some("tok-launch-plan-1")
+        );
+    }
+
+    #[test]
+    fn issue_3375_launch_plan_session_recovery_file_round_trips_and_omits_when_none() {
+        let mut plan = plan_with_metadata(
+            ModelProvider::Codex,
+            HarnessSelection::Claude,
+            Backend::Claude,
+            PreferenceSource::Cli,
+            PreferenceSource::Cli,
+        );
+        let without = serde_json::to_string(&plan).unwrap();
+        assert!(
+            !without.contains("session_recovery_file"),
+            "skip_serializing_if must omit None: {without}"
+        );
+
+        let path = PathBuf::from("/tmp/clud-recovery-test.json");
+        plan.session_recovery_file = Some(path.clone());
+        let with = serde_json::to_string(&plan).unwrap();
+        let decoded: LaunchPlan = serde_json::from_str(&with).unwrap();
+        assert_eq!(
+            decoded.session_recovery_file.as_deref(),
+            Some(path.as_path())
         );
     }
 }

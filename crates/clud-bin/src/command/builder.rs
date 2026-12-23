@@ -124,6 +124,117 @@ pub fn interactive_builtin_resume_error(args: &Args, backend: Backend) -> Option
         )
 }
 
+/// Validate continuation flags (`-c N`, `--last`, `--resume`, `--resume-mode`)
+/// against the resolved effective harness and subcommand (#3373, #3374).
+pub fn continuation_launch_error(args: &Args, target: ResolvedLaunchTarget) -> Option<String> {
+    let backend = target.effective_harness;
+    let wants_any = args.continue_session || args.last || args.resume.is_some();
+    if wants_any && matches!(args.command, Some(Command::Loop(_))) {
+        return Some(
+            "`clud loop` runs fresh iterations and cannot be combined with `--continue`, `--last`, or `--resume`"
+                .to_string(),
+        );
+    }
+    if args.resume_mode != crate::session_history::recover::ResumeMode::Auto
+        && backend != Backend::Claude
+    {
+        return Some(format!(
+            "`--resume-mode` applies only to the Claude harness, not {}",
+            backend.settings_name()
+        ));
+    }
+    if let Some(index) = args.continue_index.filter(|&index| index > 0) {
+        match backend {
+            Backend::Codex | Backend::OpenCode => {
+                return Some(format!(
+                    "`-c {index}` is not supported on the {} harness; use `-c` / `--last` for the most recent session or `--resume=<session>`",
+                    backend.settings_name()
+                ));
+            }
+            Backend::Claude
+                if args.prompt.is_some()
+                    || args.message.is_some()
+                    || !matches!(args.command, None | Some(Command::Run)) =>
+            {
+                return Some(format!(
+                    "`-c {index}` with an index > 0 is only supported for interactive `clud -c N`; use `-c` / `--last` or `--resume=<session>`"
+                ));
+            }
+            Backend::Claude | Backend::DeepSeek | Backend::Antigravity => {}
+        }
+    }
+    if matches!(backend, Backend::Antigravity)
+        && args.command.is_some()
+        && (wants_continue_last(args) || args.resume.is_some())
+    {
+        return Some(
+            "Antigravity cannot combine `-c` / `--last` / `--resume` with a clud workflow subcommand"
+                .to_string(),
+        );
+    }
+    if matches!(backend, Backend::Claude)
+        && matches!(args.resume, Some(None))
+        && (args.prompt.is_some()
+            || matches!(
+                args.command,
+                Some(
+                    Command::Do { .. }
+                        | Command::Grind { .. }
+                        | Command::Up { .. }
+                        | Command::Rebase
+                        | Command::Fix { .. }
+                        | Command::Video(_)
+                )
+            ))
+    {
+        return Some(
+            "`--resume` without a session cannot be combined with `-p` or a built-in prompt subcommand on Claude; use `--continue` / `--last` or pass `--resume=<session>`"
+                .to_string(),
+        );
+    }
+    if matches!(backend, Backend::Codex)
+        && has_noninteractive_prompt(args, backend)
+        && matches!(args.resume, Some(None))
+    {
+        return Some(
+            "`--resume` without a session cannot run headlessly with Codex; use `--continue` / `--last` or pass `--resume=<session>`"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn wants_continue_last(args: &Args) -> bool {
+    args.continue_session || args.last
+}
+
+fn push_claude_continuation_args(cmd: &mut Vec<String>, args: &Args) {
+    let eligible = matches!(
+        args.command,
+        None | Some(
+            Command::Run
+                | Command::Do { .. }
+                | Command::Up { .. }
+                | Command::Rebase
+                | Command::Fix { .. }
+                | Command::Grind { .. }
+                | Command::Video(_)
+        )
+    );
+    if !eligible {
+        return;
+    }
+    if wants_continue_last(args) {
+        cmd.push("--continue".to_string());
+    }
+    if let Some(ref resume) = args.resume {
+        cmd.push("--resume".to_string());
+        if let Some(ref term) = resume {
+            cmd.push(term.clone());
+        }
+    }
+}
+
 pub fn has_noninteractive_prompt(args: &Args, backend: Backend) -> bool {
     if args.prompt.is_some() {
         return true;
@@ -389,7 +500,10 @@ fn build_loop_verifier_command(
     judge.prompt = Some(String::new());
     judge.message = None;
     judge.continue_session = false;
+    judge.last = false;
+    judge.continue_index = None;
     judge.resume = None;
+    judge.session_recovery_file = None;
     judge.pty = false;
     judge.subprocess = true;
     judge.passthrough.clear();
@@ -466,7 +580,10 @@ pub(crate) fn build_headless_turn_plan(
     turn_args.prompt = Some(request.message.clone());
     turn_args.message = None;
     turn_args.continue_session = false;
+    turn_args.last = false;
+    turn_args.continue_index = None;
     turn_args.resume = None;
+    turn_args.session_recovery_file = None;
     turn_args.pty = false;
     turn_args.subprocess = true;
     turn_args.passthrough.clear();
@@ -1083,6 +1200,7 @@ fn build_antigravity_launch_plan(
         route: None,
         antigravity_overlay,
         resurrect_token: crate::resurrect::active_token(args),
+        session_recovery_file: None,
     };
     plan.route = Some(crate::route_plan::resolve(
         &plan,
@@ -1168,9 +1286,11 @@ fn build_launch_plan_for_target_at(
 
     let codex_uses_exec =
         matches!(backend, Backend::Codex) && has_noninteractive_prompt(args, backend);
+    let codex_exec_resume =
+        codex_uses_exec && (wants_continue_last(args) || matches!(args.resume, Some(Some(_))));
     let codex_uses_resume = matches!(backend, Backend::Codex)
         && !codex_uses_exec
-        && (args.continue_session || args.resume.is_some());
+        && (wants_continue_last(args) || args.resume.is_some());
     // A bare `--resume` opens Codex's session picker. It cannot also carry a
     // generated prompt because Codex would parse that first positional as the
     // session id. `main` rejects the combination; this guard keeps direct plan
@@ -1253,6 +1373,9 @@ fn build_launch_plan_for_target_at(
 
     if codex_uses_exec {
         cmd.push("exec".to_string());
+        if codex_exec_resume {
+            cmd.push("resume".to_string());
+        }
     } else if codex_uses_resume {
         cmd.push("resume".to_string());
     }
@@ -1472,15 +1595,17 @@ fn build_launch_plan_for_target_at(
         }
     }
 
-    // Codex `resume` selection must precede a generated built-in prompt:
-    // `resume [SESSION_ID] [PROMPT]`. Otherwise Codex mistakes the prompt for
-    // the session id. `-c` uses the explicit `--last` selector.
-    if codex_uses_resume {
-        if args.continue_session {
+    // Codex `resume` selection must precede a generated built-in or exec prompt:
+    // `[exec] resume [SESSION_ID] [PROMPT]`. Otherwise Codex mistakes the prompt
+    // for the session id. `-c` / `--last` use the explicit `--last` selector.
+    if codex_uses_resume || codex_exec_resume {
+        if wants_continue_last(args) {
             cmd.push("--last".to_string());
         } else if let Some(Some(session_id)) = &args.resume {
             cmd.push(session_id.clone());
         }
+    } else if matches!(backend, Backend::Claude) {
+        push_claude_continuation_args(&mut cmd, args);
     }
 
     let mut loop_markers: Option<LoopMarkers> = None;
@@ -1697,25 +1822,6 @@ fn build_launch_plan_for_target_at(
                     cmd.push(message.clone());
                 }
             }
-            if args.continue_session && matches!(backend, Backend::Claude) {
-                cmd.push("--continue".to_string());
-            }
-            if let Some(ref resume) = args.resume {
-                match backend {
-                    Backend::Claude => {
-                        cmd.push("--resume".to_string());
-                        if let Some(ref term) = resume {
-                            cmd.push(term.clone());
-                        }
-                    }
-                    // Codex's session selector was emitted before the command
-                    // arm so generated built-in prompts follow it in argv.
-                    Backend::Codex
-                    | Backend::DeepSeek
-                    | Backend::OpenCode
-                    | Backend::Antigravity => {}
-                }
-            }
         }
     }
 
@@ -1802,6 +1908,7 @@ fn build_launch_plan_for_target_at(
         route: None,
         antigravity_overlay: None,
         resurrect_token: crate::resurrect::active_token(args),
+        session_recovery_file: args.session_recovery_file.clone(),
     };
     // Resolve once for every runtime renderer and dry run.
     plan.route = Some(crate::route_plan::resolve(

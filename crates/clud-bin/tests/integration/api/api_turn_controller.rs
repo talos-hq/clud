@@ -70,6 +70,7 @@ fn plan(
         route: None,
         antigravity_overlay: None,
         resurrect_token: None,
+        session_recovery_file: None,
     }
 }
 

@@ -754,7 +754,8 @@ impl ForegroundRuntime {
             plan.model_provider(),
             plan.routing_mode == crate::backend::RoutingMode::Unified,
         );
-        let recovery = crate::session_history::launch::take_pending_recovery();
+        let pending = crate::session_history::launch::take_pending_recovery();
+        let recovery = plan.session_recovery_file.clone().or(pending);
         let Some(fragment) = crate::session_history::hook::settings_fragment(
             &exe,
             &state_dir,
@@ -850,6 +851,26 @@ impl ForegroundRuntime {
         self.bridge.as_ref().map(BridgeHandle::bearer_token)
     }
 
+    /// Apply launch-scoped runtime command rewrites (`--settings` hook
+    /// composition and Windows `.cmd` batch prompt spilling) so both direct
+    /// foreground spawns and centralized daemon workers pass the same argv.
+    pub fn apply_command(&self, command: &mut Vec<String>) {
+        if let Some(settings) = &self.claude_settings {
+            // Claude accepts a single --settings source. Compose an explicit
+            // user source during startup, then replace it here so neither the
+            // user's settings nor the lifecycle hooks can shadow the other.
+            if settings.replaces_user_argument {
+                remove_user_settings_argument(command);
+            }
+            remove_settings_effort(command);
+            command.insert(1, settings.value.clone());
+            command.insert(1, "--settings".to_string());
+        }
+        if crate::subprocess::argv_is_batch_wrapped(command) {
+            spill_system_prompt_for_batch_wrapper(command, crate::gc::session_tmp::ensure_dir);
+        }
+    }
+
     pub fn spawn_with<Output, Adapter: SpawnAdapter<Output>>(
         &self,
         adapter: &Adapter,
@@ -857,20 +878,7 @@ impl ForegroundRuntime {
         mut command: Vec<String>,
         cwd: Option<String>,
     ) -> Result<Output, Adapter::Error> {
-        if let Some(settings) = &self.claude_settings {
-            // Claude accepts a single --settings source. Compose an explicit
-            // user source during startup, then replace it here so neither the
-            // user's settings nor the lifecycle hooks can shadow the other.
-            if settings.replaces_user_argument {
-                remove_user_settings_argument(&mut command);
-            }
-            remove_settings_effort(&mut command);
-            command.insert(1, settings.value.clone());
-            command.insert(1, "--settings".to_string());
-        }
-        if crate::subprocess::argv_is_batch_wrapped(&command) {
-            spill_system_prompt_for_batch_wrapper(&mut command, crate::gc::session_tmp::ensure_dir);
-        }
+        self.apply_command(&mut command);
         adapter.spawn(mode, command, cwd, self.env.clone())
     }
 
@@ -2407,6 +2415,7 @@ pub(crate) mod tests {
             route: None,
             antigravity_overlay: None,
             resurrect_token: None,
+            session_recovery_file: None,
         }
     }
 
@@ -4755,6 +4764,47 @@ pub(crate) mod tests {
         }
         assert!(document.get("attribution").is_none());
         assert!(lookup(runtime.env(), crate::clud_hooks_compile::DISPATCH_ENV).is_none());
+    }
+
+    #[test]
+    fn session_recovery_file_on_launch_plan_reaches_session_start_hook_3375() {
+        let repo = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        // Ensure process-local PENDING_RECOVERY is empty (simulating a daemon
+        // worker process that receives only the serialized LaunchPlan).
+        let _ = crate::session_history::launch::take_pending_recovery();
+        let recovery_path = repo.path().join("recovery-worker.json");
+        let mut plan = plan_in(ModelProvider::Claude, Backend::Claude, repo.path());
+        plan.session_recovery_file = Some(recovery_path.clone());
+
+        let runtime = ForegroundRuntime::start(&plan, Vec::new()).unwrap();
+        let path = settings_argument(&runtime).expect("session-history hooks");
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let start_entries = document["hooks"]["SessionStart"].as_array().unwrap();
+        let expected_path = if crate::platform::host::WINDOWS {
+            crate::path_norm::slash_separators(&recovery_path.to_string_lossy())
+        } else {
+            recovery_path.to_string_lossy().into_owned()
+        };
+        assert!(
+            start_entries.iter().any(|entry| {
+                entry["hooks"][0]["command"].as_str().is_some_and(|cmd| {
+                    cmd.contains("--recovery-file") && cmd.contains(&expected_path)
+                })
+            }),
+            "SessionStart hook must carry plan.session_recovery_file: {start_entries:?}"
+        );
+        // Centralized daemon workers apply launch_runtime.apply_command(&mut cmd)
+        // before spawning so the --settings file reaches the spawned claude process.
+        let mut worker_cmd = plan.command.clone();
+        runtime.apply_command(&mut worker_cmd);
+        assert!(
+            worker_cmd
+                .windows(2)
+                .any(|pair| pair[0] == "--settings" && pair[1] == path),
+            "apply_command must inject --settings for daemon worker launches: {worker_cmd:?}"
+        );
     }
 
     /// #1317: by default a Claude launch hides the co-author trailer and the

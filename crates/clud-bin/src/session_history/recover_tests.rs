@@ -238,3 +238,21 @@ fn a_summary_bigger_than_the_budget_is_an_actionable_error() {
     let error = build_recovery(&transcript, "src", None, 1_000).unwrap_err();
     assert!(error.contains("exceeds the destination budget"), "{error}");
 }
+
+#[test]
+fn native_mode_switching_from_claude_to_codex_bridge_names_codex_in_error_3372() {
+    let claude = Route::Claude;
+    let codex = Route::ViaClaude("Codex".into());
+    let error = decide(&decision(
+        ResumeMode::Native,
+        &claude,
+        Some(&codex),
+        None,
+        10,
+    ))
+    .unwrap_err();
+    assert!(
+        error.contains("Codex via Claude"),
+        "error should name the bridge route, got: {error}"
+    );
+}

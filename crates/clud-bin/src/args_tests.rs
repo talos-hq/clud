@@ -393,7 +393,9 @@ fn deepseek_harness_rejects_clud_options_it_cannot_translate() {
     for (argv, expected) in [
         (vec!["clud", "--message", "system"], "--message"),
         (vec!["clud", "--continue"], "--continue"),
+        (vec!["clud", "--last"], "--last"),
         (vec!["clud", "--resume"], "--resume"),
+        (vec!["clud", "--resume-mode", "portable"], "--resume-mode"),
         (vec!["clud", "--model", "model"], "--model"),
         (vec!["clud", "--effort", "high"], "--effort"),
         (vec!["clud", "--context-window", "1m"], "--context-window"),
@@ -2326,4 +2328,20 @@ fn install_migration_provider_is_local_repeatable_and_validated() {
     assert!(
         Args::try_parse_from(["clud", "install", "hermes", "--migrate-provider", "typo"]).is_err()
     );
+}
+
+#[test]
+fn conflicting_continuation_flags_are_rejected_3375() {
+    for argv in [
+        &["clud", "-c", "--last"][..],
+        &["clud", "-c", "--resume=sess-1"][..],
+        &["clud", "--last", "--resume=sess-1"][..],
+        &["clud", "--codex", "-c", "--resume=sess-1"][..],
+        &["clud", "--codex", "--harness", "claude", "--last", "-c"][..],
+    ] {
+        assert!(
+            Args::try_parse_from(argv).is_err(),
+            "{argv:?} must fail with a flag conflict"
+        );
+    }
 }

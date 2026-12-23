@@ -238,3 +238,136 @@ fn test_claude_do_goal_prefers_the_prepared_compacted_goal() {
         "/goal Execute /x/brief.md exactly. Never push."
     );
 }
+
+#[test]
+fn claude_last_emits_continue_in_plan_builder_3373() {
+    let p = plan(&["clud", "--last"]);
+    assert!(
+        p.command.iter().any(|arg| arg == "--continue"),
+        "expected --continue in {:?}",
+        p.command
+    );
+    let prompt_plan = plan(&["clud", "--last", "-p", "follow up"]);
+    assert!(
+        prompt_plan.command.iter().any(|arg| arg == "--continue"),
+        "expected --continue in {:?}",
+        prompt_plan.command
+    );
+    assert_eq!(last_arg(&prompt_plan), "follow up");
+}
+
+#[test]
+fn claude_builtins_preserve_continue_last_and_resume_3374() {
+    for argv in [
+        &["clud", "-c", "up"][..],
+        &["clud", "--last", "up"][..],
+        &["clud", "-c", "rebase"][..],
+        &["clud", "-c", "fix"][..],
+        &[
+            "clud",
+            "-c",
+            "do",
+            "https://github.com/talos-hq/clud/issues/1",
+        ][..],
+        &[
+            "clud",
+            "-c",
+            "grind",
+            "https://github.com/talos-hq/clud/issues",
+        ][..],
+        &["clud", "-c", "video"][..],
+    ] {
+        let p = plan(argv);
+        assert!(
+            p.command.iter().any(|arg| arg == "--continue"),
+            "missing --continue for {argv:?}: {:?}",
+            p.command
+        );
+    }
+
+    for argv in [
+        &["clud", "--resume=sess-1", "up"][..],
+        &["clud", "--resume=sess-1", "rebase"][..],
+        &["clud", "--resume=sess-1", "fix"][..],
+        &[
+            "clud",
+            "--resume=sess-1",
+            "do",
+            "https://github.com/talos-hq/clud/issues/1",
+        ][..],
+        &[
+            "clud",
+            "--resume=sess-1",
+            "grind",
+            "https://github.com/talos-hq/clud/issues",
+        ][..],
+        &["clud", "--resume=sess-1", "video"][..],
+    ] {
+        let p = plan(argv);
+        assert!(
+            p.command
+                .windows(2)
+                .any(|pair| pair == ["--resume", "sess-1"]),
+            "missing --resume sess-1 for {argv:?}: {:?}",
+            p.command
+        );
+    }
+}
+
+#[test]
+fn bare_resume_and_continue_index_on_claude_prompts_and_antigravity_are_rejected_3374() {
+    let claude_target = ResolvedLaunchTarget {
+        routing_mode: RoutingMode::Direct,
+        model_provider: ModelProvider::Claude,
+        requested_harness: HarnessSelection::Claude,
+        effective_harness: Backend::Claude,
+        provider_source: crate::backend::PreferenceSource::BuiltInDefault,
+        harness_source: crate::backend::PreferenceSource::BuiltInDefault,
+    };
+    for argv in [
+        &["clud", "--resume", "-p", "hi"][..],
+        &[
+            "clud",
+            "--resume",
+            "do",
+            "https://github.com/talos-hq/clud/issues/1",
+        ][..],
+        &[
+            "clud",
+            "--resume",
+            "grind",
+            "https://github.com/talos-hq/clud/issues",
+        ][..],
+        &["clud", "--resume", "up"][..],
+        &["clud", "--resume", "rebase"][..],
+        &["clud", "--resume", "fix"][..],
+        &["clud", "--resume", "video"][..],
+        &["clud", "-c", "2", "-p", "hi", "--dry-run"][..],
+        &["clud", "-c", "2", "up", "--dry-run"][..],
+    ] {
+        let args = parse(argv);
+        assert!(
+            continuation_launch_error(&args, claude_target).is_some(),
+            "expected continuation_launch_error for {argv:?}"
+        );
+    }
+
+    let agy_target = ResolvedLaunchTarget {
+        routing_mode: RoutingMode::Direct,
+        model_provider: ModelProvider::Claude,
+        requested_harness: HarnessSelection::Antigravity,
+        effective_harness: Backend::Antigravity,
+        provider_source: crate::backend::PreferenceSource::BuiltInDefault,
+        harness_source: crate::backend::PreferenceSource::Cli,
+    };
+    for argv in [
+        &["clud", "--antigravity", "-c", "loop", "task"][..],
+        &["clud", "--resume-mode", "portable"][..],
+    ] {
+        let args = parse(argv);
+        assert!(
+            continuation_launch_error(&args, agy_target).is_some(),
+            "expected Antigravity continuation_launch_error for {argv:?}"
+        );
+    }
+}

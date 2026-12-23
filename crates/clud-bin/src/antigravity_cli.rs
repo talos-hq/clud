@@ -1323,16 +1323,21 @@ mod tests {
             launch_argv(&last, "agy", None),
             ["agy", "--dangerously-skip-permissions", "--continue"]
         );
-        for tail in [
-            &["--last", "--conversation", "id"][..],
-            &["-c", "0", "--resume=id"][..],
-        ] {
-            let argv: Vec<_> = ["clud", "--antigravity"]
-                .into_iter()
-                .chain(tail.iter().copied())
-                .collect();
-            assert!(validate_passthrough(&parse(&argv)).is_err(), "{tail:?}");
-        }
+        assert!(validate_passthrough(&parse(&[
+            "clud",
+            "--antigravity",
+            "--last",
+            "--conversation",
+            "id",
+        ]))
+        .is_err());
+        // Conflicting continuation flags are now rejected at clap parse time
+        // across all harnesses (#3375), and `validate_passthrough` still guards
+        // structurally constructed `Args` as defense in depth.
+        assert!(Args::try_parse_from(["clud", "--antigravity", "-c", "--resume=id"]).is_err());
+        let mut conflicting_struct = parse(&["clud", "--antigravity", "-c", "0"]);
+        conflicting_struct.resume = Some(Some("id".to_string()));
+        assert!(validate_passthrough(&conflicting_struct).is_err());
         assert!(validate_passthrough(&parse(&["clud", "--antigravity", "--unsafe"])).is_ok());
     }
 

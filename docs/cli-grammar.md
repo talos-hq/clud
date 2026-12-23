@@ -316,9 +316,9 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `--set-web-term` | `[=on|off]` |  | Persist the web-terminal preference. With no value this enables it; pass `off` to restore the ordinary console launch. Conflicts with `--web-term`. |
 | `-p`, `--prompt` | `<PROMPT>` |  | Run with this prompt and exit when the agent finishes. |
 | `-m`, `--message` | `<MESSAGE>` |  | Send a one-off message. |
-| `-c`, `--continue` | switch |  | Continue a conversation: at a terminal, pick one of this directory's Claude-harness sessions; `-c N` resumes the Nth newest (0 is the last) without the picker. Without a terminal, the harness's own `--continue` |
-| `-r`, `--resume` | `[=<RESUME>]` |  | Resume a session, or open the picker when no value is supplied. Use `--resume=<session>` when the session name matches a built-in verb. |
-| `--last` | switch |  | Continue the newest Claude-harness session in this directory without opening the `-c` picker (#922) |
+| `-c`, `--continue` | switch |  | Continue a conversation: at a terminal, pick one of this directory's Claude-harness sessions; `-c N` resumes the Nth newest (0 is the last) without the picker. Without a terminal, the harness's own `--continue` Conflicts with `-r`, `--resume`, `--last`. |
+| `-r`, `--resume` | `[=<RESUME>]` |  | Resume a session, or open the picker when no value is supplied. Use `--resume=<session>` when the session name matches a built-in verb. Conflicts with `-c`, `--continue`, `--last`. |
+| `--last` | switch |  | Continue the newest session in this directory without opening the `-c` picker (#922, #3373) Conflicts with `-c`, `--continue`, `-r`, `--resume`. |
 | `--resume-mode` | `auto|native|portable` | `auto` | How `-c`/`--last` resumes the selected session: `auto` (native when safe, portable recovery otherwise), `native` (Claude's own resume), or `portable` (a new session rebuilt from the transcript) |
 | `--resurrect-token` | `<TOKEN>` |  | Bind or restore this terminal via a stable resurrect token stored in `~/.clud/data.redb` (`terminal_sessions`), guaranteeing 1:1 session restore across crashes and reboots (#3286) |
 | `--claude` | switch |  | Use Claude as the backend (the default) Conflicts with `--codex`, `--deepseek`, `--kimi`, `--openrouter`. |

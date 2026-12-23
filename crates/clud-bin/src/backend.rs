@@ -540,6 +540,99 @@ pub fn validate_provider_options(
     Ok(())
 }
 
+/// Resolved launch target plus the matched per-provider profile, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedTargetContext<'a> {
+    pub target: ResolvedLaunchTarget,
+    pub provider_profile: Option<&'a crate::clud_settings::ProviderProfile>,
+}
+
+/// Single source of truth for resolving `(provider, harness, routing_mode)`
+/// from CLI args, saved global/per-provider preferences, env policy, and
+/// optional bare-launch fallback state (#3372).
+///
+/// Used both by `main::resolve_launch_target` and by
+/// `session_history::launch::applies_for_preferences` so the continuation
+/// picker and the actual launch can never disagree on `effective_harness`.
+pub fn resolve_launch_target_from_context<'a>(
+    args: &crate::args::Args,
+    launch_preferences: &'a crate::clud_settings::LaunchPreferencesSnapshot,
+    auto_selected_harness: Option<Backend>,
+    deepseek_credential_fallback: bool,
+    env_policy: &crate::metered_policy::EnvPolicy,
+) -> Result<ResolvedTargetContext<'a>, String> {
+    let global_launch_preferences = launch_preferences.global;
+    if args.antigravity
+        && args
+            .harness
+            .is_some_and(|harness| harness != HarnessSelection::Antigravity)
+    {
+        return Err(
+            "Antigravity CLI: --antigravity cannot be combined with a different --harness"
+                .to_string(),
+        );
+    }
+    let cli_provider = if auto_selected_harness == Some(Backend::Antigravity) {
+        None
+    } else if args.targets_antigravity() {
+        args.explicit_model_provider()
+    } else {
+        args.explicit_model_provider()
+            .or_else(|| auto_selected_harness.map(Backend::as_model_provider))
+            .or(env_policy.selected)
+            .or(deepseek_credential_fallback.then_some(ModelProvider::DeepSeek))
+    };
+    let global_provider = global_launch_preferences
+        .model_provider
+        .or((env_policy.subscription_default != ModelProvider::Claude)
+            .then_some(env_policy.subscription_default));
+    let cli_harness = args
+        .harness
+        .or_else(|| args.antigravity.then_some(HarnessSelection::Antigravity))
+        .or_else(|| auto_selected_harness.map(HarnessSelection::for_backend));
+    let targets_antigravity = cli_harness == Some(HarnessSelection::Antigravity)
+        || (cli_harness.is_none()
+            && cli_provider.is_none()
+            && global_launch_preferences.harness == Some(HarnessSelection::Antigravity));
+    let model_inferred_provider = (!targets_antigravity)
+        .then(|| {
+            args.model
+                .as_deref()
+                .and_then(crate::provider_catalog::infer_provider)
+        })
+        .flatten();
+    let direct_provider = cli_provider
+        .or(model_inferred_provider)
+        .or(global_provider)
+        .unwrap_or(ModelProvider::Claude);
+    let explicit_provider_intent =
+        args.explicit_model_provider().is_some() || model_inferred_provider.is_some();
+    let provider_profile = (args.routing_mode() == RoutingMode::Direct)
+        .then(|| launch_preferences.profile(direct_provider))
+        .flatten();
+    let profile_harness = (explicit_provider_intent && cli_harness.is_none())
+        .then(|| provider_profile.and_then(|profile| profile.harness))
+        .flatten();
+    let mut target = resolve_routed_launch_target(
+        args.routing_mode(),
+        cli_provider.or(model_inferred_provider),
+        cli_harness,
+        global_provider,
+        profile_harness.or(global_launch_preferences.harness),
+    )
+    .map_err(|error| error.to_string())?;
+    if profile_harness.is_some() {
+        target.harness_source = PreferenceSource::ProviderSetting;
+    }
+    if deepseek_credential_fallback {
+        target.provider_source = PreferenceSource::CredentialFallback;
+    }
+    Ok(ResolvedTargetContext {
+        target,
+        provider_profile,
+    })
+}
+
 pub fn saved_harness_override_notice(
     target: ResolvedLaunchTarget,
     stderr_is_terminal: bool,

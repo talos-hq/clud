@@ -397,3 +397,220 @@ fn test_codex_auto_review_respects_passthrough_choice() {
         );
     }
 }
+
+#[test]
+fn codex_last_flag_emits_resume_last_3373() {
+    for argv in [
+        &["clud", "--codex", "--last"][..],
+        &["clud", "--codex", "--last", "up"][..],
+    ] {
+        let p = plan(argv);
+        let resume = p
+            .command
+            .iter()
+            .position(|arg| arg == "resume")
+            .unwrap_or_else(|| panic!("missing resume in {:?}", p.command));
+        let last = p
+            .command
+            .iter()
+            .position(|arg| arg == "--last")
+            .unwrap_or_else(|| panic!("missing --last in {:?}", p.command));
+        assert!(resume < last, "{:?}", p.command);
+    }
+}
+
+#[test]
+fn codex_exec_prompt_preserves_continue_last_and_resume_id_3374() {
+    for argv in [
+        &["clud", "--codex", "-c", "-p", "follow up"][..],
+        &["clud", "--codex", "--last", "-p", "follow up"][..],
+    ] {
+        let p = plan(argv);
+        let exec = p.command.iter().position(|arg| arg == "exec").unwrap();
+        assert_eq!(
+            p.command.get(exec + 1).map(String::as_str),
+            Some("resume"),
+            "{argv:?}: {:?}",
+            p.command
+        );
+        assert_eq!(
+            p.command.get(exec + 2).map(String::as_str),
+            Some("--json"),
+            "{argv:?}: {:?}",
+            p.command
+        );
+        let last = p
+            .command
+            .iter()
+            .position(|arg| arg == "--last")
+            .unwrap_or_else(|| panic!("missing --last in {:?}", p.command));
+        assert_eq!(last + 1, p.command.len() - 1, "{:?}", p.command);
+        assert_eq!(p.command.last().map(String::as_str), Some("follow up"));
+    }
+
+    let resumed = plan(&["clud", "--codex", "--resume=sess-42", "-p", "follow up"]);
+    let exec = resumed
+        .command
+        .iter()
+        .position(|arg| arg == "exec")
+        .unwrap();
+    assert_eq!(
+        resumed.command.get(exec + 1).map(String::as_str),
+        Some("resume")
+    );
+    assert_eq!(
+        resumed.command.get(exec + 2).map(String::as_str),
+        Some("--json")
+    );
+    let sess = resumed
+        .command
+        .iter()
+        .position(|arg| arg == "sess-42")
+        .unwrap_or_else(|| panic!("missing sess-42 in {:?}", resumed.command));
+    assert_eq!(sess + 1, resumed.command.len() - 1, "{:?}", resumed.command);
+    assert_eq!(
+        resumed.command.last().map(String::as_str),
+        Some("follow up")
+    );
+}
+
+#[test]
+fn continuation_launch_error_validates_index_resume_mode_bare_exec_and_loop_3373_3374() {
+    let target = |provider: ModelProvider, harness: Backend| ResolvedLaunchTarget {
+        routing_mode: RoutingMode::Direct,
+        model_provider: provider,
+        requested_harness: HarnessSelection::for_backend(harness),
+        effective_harness: harness,
+        provider_source: PreferenceSource::Cli,
+        harness_source: PreferenceSource::Cli,
+    };
+
+    // -c 0 is allowed on Codex and OpenCode; -c 2 fails fast.
+    assert!(continuation_launch_error(
+        &parse(&["clud", "--codex", "-c", "0"]),
+        target(ModelProvider::Codex, Backend::Codex)
+    )
+    .is_none());
+    assert!(continuation_launch_error(
+        &parse(&["clud", "--codex", "-c", "2"]),
+        target(ModelProvider::Codex, Backend::Codex)
+    )
+    .unwrap()
+    .contains("-c 2"));
+    assert!(continuation_launch_error(
+        &parse(&["clud", "--claude", "--harness", "opencode", "-c", "0"]),
+        target(ModelProvider::Claude, Backend::OpenCode)
+    )
+    .is_none());
+    assert!(continuation_launch_error(
+        &parse(&["clud", "--claude", "--harness", "opencode", "-c", "2"]),
+        target(ModelProvider::Claude, Backend::OpenCode)
+    )
+    .unwrap()
+    .contains("-c 2"));
+    // -c 2 with -p on Claude (bypasses picker) fails fast, while plain `clud -c 2` is allowed.
+    assert!(continuation_launch_error(
+        &parse(&["clud", "-c", "2", "-p", "hi"]),
+        target(ModelProvider::Claude, Backend::Claude)
+    )
+    .unwrap()
+    .contains("-c 2"));
+    assert!(continuation_launch_error(
+        &parse(&["clud", "-c", "2"]),
+        target(ModelProvider::Claude, Backend::Claude)
+    )
+    .is_none());
+
+    // --resume-mode non-default fails on Codex and OpenCode, allowed on Claude & Codex-via-Claude.
+    assert!(continuation_launch_error(
+        &parse(&["clud", "--codex", "-c", "--resume-mode", "portable"]),
+        target(ModelProvider::Codex, Backend::Codex)
+    )
+    .unwrap()
+    .contains("--resume-mode"));
+    assert!(continuation_launch_error(
+        &parse(&[
+            "clud",
+            "--claude",
+            "--harness",
+            "opencode",
+            "-c",
+            "--resume-mode",
+            "native",
+        ]),
+        target(ModelProvider::Claude, Backend::OpenCode)
+    )
+    .unwrap()
+    .contains("--resume-mode"));
+    assert!(continuation_launch_error(
+        &parse(&[
+            "clud",
+            "--codex",
+            "--harness",
+            "claude",
+            "-c",
+            "--resume-mode",
+            "portable",
+        ]),
+        target(ModelProvider::Codex, Backend::Claude)
+    )
+    .is_none());
+
+    // Bare --resume with headless Codex -p fails fast.
+    assert!(continuation_launch_error(
+        &parse(&["clud", "--codex", "--resume", "-p", "hi"]),
+        target(ModelProvider::Codex, Backend::Codex)
+    )
+    .unwrap()
+    .contains("--resume=<session>"));
+
+    // `clud loop` rejects continuation flags instead of silently dropping them.
+    for argv in [
+        &["clud", "-c", "loop", "task"][..],
+        &["clud", "--last", "loop", "task"][..],
+        &["clud", "--codex", "--resume=sess-1", "loop", "task"][..],
+    ] {
+        assert!(
+            continuation_launch_error(&parse(argv), target(ModelProvider::Claude, Backend::Claude))
+                .unwrap()
+                .contains("clud loop"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn headless_turn_and_loop_verifier_strip_last_and_continue_index_3375() {
+    let mut args = parse(&["clud", "--codex", "--last"]);
+    args.continue_index = Some(0);
+    let target = ResolvedLaunchTarget {
+        routing_mode: RoutingMode::Direct,
+        model_provider: ModelProvider::Codex,
+        requested_harness: HarnessSelection::Codex,
+        effective_harness: Backend::Codex,
+        provider_source: PreferenceSource::Cli,
+        harness_source: PreferenceSource::Cli,
+    };
+    let cwd = std::env::temp_dir();
+    let turn = build_headless_turn_plan(
+        &args,
+        target,
+        "codex",
+        &HeadlessTurnRequest {
+            message: "hi".into(),
+            cwd,
+            session: HeadlessSession::Initial {
+                claude_session_id: None,
+            },
+        },
+    )
+    .unwrap();
+    assert!(
+        !turn
+            .command
+            .iter()
+            .any(|arg| arg == "resume" || arg == "--last"),
+        "initial headless turn must not inherit --last: {:?}",
+        turn.command
+    );
+}

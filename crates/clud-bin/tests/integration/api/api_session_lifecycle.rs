@@ -56,6 +56,7 @@ fn plan(executable: PathBuf, cwd: &Path, args: Vec<String>) -> LaunchPlan {
         route: None,
         antigravity_overlay: None,
         resurrect_token: None,
+        session_recovery_file: None,
     }
 }
 

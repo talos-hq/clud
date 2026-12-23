@@ -117,9 +117,14 @@ pub fn decide(decision: &Decision) -> Result<ResumePlan, String> {
                 );
             }
             if bridge_state {
+                let bridge_route = if needs_bridge_private_state(decision.source_route) {
+                    decision.source_route
+                } else {
+                    decision.requested_route.unwrap_or(decision.source_route)
+                };
                 return Err(format!(
                     "{} sessions keep conversation state outside Claude's transcript; resume with --resume-mode portable",
-                    decision.source_route.label()
+                    bridge_route.label()
                 ));
             }
             if oversized {
