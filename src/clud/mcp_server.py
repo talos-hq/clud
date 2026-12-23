@@ -339,10 +339,11 @@ class SessionError(RuntimeError):
         return v.normalize(out)
 
 
-def _dump(payload: dict) -> str:
+def _dump(payload: object) -> str:
     """Serialize a tool result in the ``{ok, code, message, fix}`` shape."""
+    normalized: object = v.normalize(payload) if isinstance(payload, dict) else payload
     try:
-        return json.dumps(v.normalize(payload), indent=2, default=str)
+        return json.dumps(normalized, indent=2, default=str)
     except (TypeError, ValueError):
         return json.dumps({"error": "result was not JSON-serializable"})
 
@@ -378,9 +379,7 @@ def _is_antigravity_subcommand_error(err_text: str) -> bool:
     return "antigravity cannot be combined" in err_text.lower()
 
 
-async def _run_api_info_cli(
-    clud_bin: str, *extra_args: str
-) -> tuple[DaemonEndpoint | None, str]:
+async def _run_api_info_cli(clud_bin: str, *extra_args: str) -> tuple[DaemonEndpoint | None, str]:
     """Invoke ``<clud_bin> [*extra_args] daemon api-info --json``."""
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -492,9 +491,7 @@ def _candidate_clud_bins(exclude: str) -> list[str]:
     return candidates
 
 
-def _allow_state_dir_fallback(
-    cli_err: str, explicit_bin: bool, explicit_state_dir: bool
-) -> bool:
+def _allow_state_dir_fallback(cli_err: str, explicit_bin: bool, explicit_state_dir: bool) -> bool:
     """Whether CLI failure may fall back to reading ``daemon.json`` directly."""
     return (
         _is_daemon_version_skew(cli_err)
@@ -660,9 +657,7 @@ async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionR
     try:
         status, record = await _api(endpoint, HttpMethod.GET, f"/v1/sessions/{session_id}")
     except _TRANSPORT_ERRORS as exc:
-        raise SessionError(
-            f"session lookup transport error: {exc}", session_id=session_id
-        ) from exc
+        raise SessionError(f"session lookup transport error: {exc}", session_id=session_id) from exc
     try:
         if status != 200:
             raise ValueError("unexpected session status")
@@ -673,9 +668,7 @@ async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionR
         ) from exc
 
 
-async def _fetch_event_page(
-    endpoint: DaemonEndpoint, session_id: str, cursor: int
-) -> EventPage:
+async def _fetch_event_page(endpoint: DaemonEndpoint, session_id: str, cursor: int) -> EventPage:
     try:
         status, page = await _api(
             endpoint,
@@ -800,7 +793,6 @@ async def _start_turn(
         raise SessionError(f"submit turn failed ({status}): {turn}", session_id=session_id) from exc
 
 
-
 async def _wait_for_turn(
     endpoint: DaemonEndpoint, session_id: str, turn_id: str, wait_seconds: float
 ) -> tuple[SessionRecord, float]:
@@ -821,9 +813,7 @@ async def _wait_for_turn(
         await asyncio.sleep(_WAIT_TICK_SECONDS)
 
 
-def _seal_message(
-    record: SessionRecord, session_id: str, turn_id: str, text: str = ""
-) -> str:
+def _seal_message(record: SessionRecord, session_id: str, turn_id: str, text: str = "") -> str:
     turn = record.turn(turn_id)
     disposition = (turn.disposition if turn else None) or ""
     exit_code = None
@@ -847,9 +837,7 @@ def _seal_message(
             "session_id": session_id,
             "turn_id": turn_id,
             "state": (
-                "idle"
-                if turn_state in (TurnState.COMPLETED, TurnState.INTERRUPTED)
-                else "failed"
+                "idle" if turn_state in (TurnState.COMPLETED, TurnState.INTERRUPTED) else "failed"
             ),
             "exit_code": exit_code,
             "summary": first_line[:400],
@@ -1659,8 +1647,7 @@ def _board_identity() -> str:
     or a stable per-process fallback ``mcp-<pid>-<hex>`` when both are unset.
     """
     explicit = (
-        os.environ.get("CLUD_BOARD_ID", "").strip()
-        or os.environ.get("CLUD_SESSION_ID", "").strip()
+        os.environ.get("CLUD_BOARD_ID", "").strip() or os.environ.get("CLUD_SESSION_ID", "").strip()
     )
     if explicit:
         return explicit
@@ -1869,9 +1856,7 @@ def _format_status_result(payload: object) -> str:
         conflicts = payload.get("conflicts")
         if isinstance(conflicts, list) and conflicts:
             peers = [
-                c["id"]
-                for c in conflicts
-                if isinstance(c, dict) and isinstance(c.get("id"), str)
+                c["id"] for c in conflicts if isinstance(c, dict) and isinstance(c.get("id"), str)
             ]
             if peers:
                 payload = {
@@ -2156,7 +2141,7 @@ async def _board_read_poll(
         if attempt > 0 and remaining < 0.001:
             empty = BoardPage(
                 wire={"messages": [], "next_cursor": cursor},
-                messages=[],
+                messages=(),
                 next_cursor=cursor,
             )
             return empty, None
@@ -2195,15 +2180,12 @@ def _format_empty_board_read(
     payload: dict[str, object], waited_s: float, budget: float, capped: bool
 ) -> dict[str, object]:
     """Annotate an empty `board_read` page with wait/re-arm guidance."""
-    note = (
-        f"nothing on the board; waited {waited_s:.0f}s. "
-        + (
-            "Call board_read with wait_seconds instead of polling again: "
-            f"wait_seconds={int(budget)} blocks until a message arrives."
-            if budget
-            else "If you are polling, call board_read(wait_seconds="
-            f"{BOARD_POLL_REARM_SECONDS}) so one call covers the wait."
-        )
+    note = f"nothing on the board; waited {waited_s:.0f}s. " + (
+        "Call board_read with wait_seconds instead of polling again: "
+        f"wait_seconds={int(budget)} blocks until a message arrives."
+        if budget
+        else "If you are polling, call board_read(wait_seconds="
+        f"{BOARD_POLL_REARM_SECONDS}) so one call covers the wait."
     )
     out: dict[str, object] = {
         **payload,

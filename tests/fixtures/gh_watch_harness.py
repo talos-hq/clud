@@ -104,12 +104,14 @@ def gate(*_args, **_kwargs):
         human_review_ids=frozenset(),
         coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
         coderabbit=coderabbit,
-        head_checks=(FAILING_HEAD if scenario == "fail"
-                     else SCOPE_HEAD if scenario == "scope" else None),
+        head_checks=(
+            FAILING_HEAD if scenario == "fail" else SCOPE_HEAD if scenario == "scope" else None
+        ),
     )
 
 
 watcher.fetch_gate_snapshot = gate
+
 
 # No remote edge is permitted in this fixture, even if production adds a new read.
 def unexpected_remote(*_args, **_kwargs):
@@ -134,6 +136,7 @@ if os.environ.get("GH_WATCH_CONTROLLED_SESSION") == "1":
     if sys.stdin.readline().strip() != "continue":
         raise SystemExit("missing test controller release")
 
+
 def actual_watchdog_result():
     """Exercise clud's real resumable-tool wrapper with a local blocked uv fixture."""
     sys.path.insert(0, str(ROOT))
@@ -144,17 +147,30 @@ def actual_watchdog_result():
     uv = fake_bin / "uv"
     uv.write_text("#!/bin/sh\nsleep 2\n", encoding="utf-8")
     uv.chmod(0o755)
-    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
-               CLUD_TEST_TOOL_COMMAND_TIMEOUT_MS="100")
+    env = dict(
+        os.environ,
+        PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        CLUD_TEST_TOOL_COMMAND_TIMEOUT_MS="100",
+    )
     result = process.run(
-        [os.environ["GH_WATCH_CLUD_BINARY"], "tool", "run", "github/pr_merge_watch.py",
-         "--", "123", "--repo", "zackees/clud"],
-        env=env, capture_output=True, text=True, timeout=10,
+        [
+            os.environ["GH_WATCH_CLUD_BINARY"],
+            "tool",
+            "run",
+            "github/pr_merge_watch.py",
+            "--",
+            "123",
+            "--repo",
+            "zackees/clud",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
     )
     sys.stdout.write(result.stdout)
     sys.stderr.write(result.stderr)
     return result.returncode
 
 
-raise SystemExit(actual_watchdog_result() if scenario == "watchdog"
-                 else watcher.main(sys.argv[1:]))
+raise SystemExit(actual_watchdog_result() if scenario == "watchdog" else watcher.main(sys.argv[1:]))

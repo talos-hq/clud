@@ -621,9 +621,7 @@ def attach_dylint(
         slot = Path(state.read_text(encoding="utf-8").strip())
         restored_root = _dylint_target_root(workspace, env)
         if not reuse:
-            both_populated = all(
-                _dir_is_populated(restored_root / tree) for tree in DYLINT_TREES
-            )
+            both_populated = all(_dir_is_populated(restored_root / tree) for tree in DYLINT_TREES)
             for tree in DYLINT_TREES:
                 path = restored_root / tree
                 dest = slot / "dylint-trees" / tree

@@ -3,6 +3,7 @@
 This only copies the first launch's actual references and arguments. It never
 changes tool results, journal entries, authorization decisions or gate evidence.
 """
+
 from __future__ import annotations
 
 import json
@@ -26,12 +27,17 @@ def main() -> int:
             return 0
         next_epochs = epochs
     response = event.get("tool_response")
-    if (not isinstance(response, dict)
-            or not response.get("runId") or not response.get("scriptPath")):
+    if (
+        not isinstance(response, dict)
+        or not response.get("runId")
+        or not response.get("scriptPath")
+    ):
         return 0
     args = {**original["args"], "gateEpochs": next_epochs}
     payload = {
-        "scriptPath": response["scriptPath"], "resumeFromRunId": response["runId"], "args": args,
+        "scriptPath": response["scriptPath"],
+        "resumeFromRunId": response["runId"],
+        "args": args,
     }
     target = Path(sys.argv[2])
     temporary = target.with_suffix(".tmp")

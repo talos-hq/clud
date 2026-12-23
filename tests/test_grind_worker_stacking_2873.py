@@ -610,8 +610,9 @@ def test_endless_waiting_hands_the_pr_back_without_a_fixer(tmp_path: Path) -> No
 
 
 def test_the_same_problem_on_the_same_head_goes_to_a_fixer_once(tmp_path: Path) -> None:
-    review = _verdict("needs_fix", failure_log="changes requested",
-                      head_sha="e" * 40, evidence_id="review-9")
+    review = _verdict(
+        "needs_fix", failure_log="changes requested", head_sha="e" * 40, evidence_id="review-9"
+    )
     out = _ok(
         probe(
             tmp_path,

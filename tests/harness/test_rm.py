@@ -158,9 +158,7 @@ def test_human_cleanup_script_deletes_outside_agent_roots(harness: Harness) -> N
     cache.mkdir(parents=True)
     (cache / "old").write_text("remove", encoding="utf-8")
     cleanup = h.repo / "cleanup.sh"
-    cleanup.write_text(
-        "#!/bin/sh\n" + "r" + 'm -rf "$HOME/.cache/probe"\n', encoding="utf-8"
-    )
+    cleanup.write_text("#!/bin/sh\n" + "r" + 'm -rf "$HOME/.cache/probe"\n', encoding="utf-8")
     cleanup.chmod(0o755)
     script = _main([_bash("./cleanup.sh"), _after(OK, {"text": "DONE"})])
     result = h.run("run the cleanup script", script)
@@ -178,14 +176,10 @@ def test_human_script_unset_operand_cannot_reach_real_handoff(harness: Harness) 
     stub_dir.mkdir()
     handoff_log = h.root / "handoff.log"
     stub = stub_dir / ("r" + "m")
-    stub.write_text(
-        '#!/bin/sh\n/usr/bin/touch "$RM_HANDOFF_LOG"\n', encoding="utf-8"
-    )
+    stub.write_text('#!/bin/sh\n/usr/bin/touch "$RM_HANDOFF_LOG"\n', encoding="utf-8")
     stub.chmod(0o755)
     cleanup = h.repo / "cleanup.sh"
-    cleanup.write_text(
-        "#!/bin/sh\nunset SP\n" + "r" + 'm -rf "$SP"/\n', encoding="utf-8"
-    )
+    cleanup.write_text("#!/bin/sh\nunset SP\n" + "r" + 'm -rf "$SP"/\n', encoding="utf-8")
     cleanup.chmod(0o755)
     script = _main(
         [
@@ -221,9 +215,22 @@ def test_clud_injected_deny_blocks_deletion_when_claude_hooks_are_disabled(
     with h.backend(script) as base_url:
         result = process.run(
             [
-                str(h.clud), "--claude", "--no-daemon", "--subprocess", "-p", "clean up",
-                "--", "--settings", str(settings_path), "--session-id", h.session_id,
-                "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5",
+                str(h.clud),
+                "--claude",
+                "--no-daemon",
+                "--subprocess",
+                "-p",
+                "clean up",
+                "--",
+                "--settings",
+                str(settings_path),
+                "--session-id",
+                h.session_id,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "claude-sonnet-5",
             ],
             cwd=str(h.repo),
             env=h.env({"ANTHROPIC_BASE_URL": base_url}),

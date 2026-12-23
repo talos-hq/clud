@@ -75,9 +75,15 @@ def _branch(goal: str) -> str:
 
 
 def _workflow(args: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "Workflow", "input": {
-        "name": "grind-run", "args": {**STAGED, **args},
-    }}}
+    return {
+        "tool_use": {
+            "name": "Workflow",
+            "input": {
+                "name": "grind-run",
+                "args": {**STAGED, **args},
+            },
+        }
+    }
 
 
 # ---- world ---------------------------------------------------------------------

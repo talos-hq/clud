@@ -25,6 +25,7 @@ def _synthetic(path: Path, platform_tag: str = "manylinux_2_17_x86_64") -> Path:
     wheel = path / f"clud-2.8.20-py3-none-{platform_tag}.whl"
     suffix = ".exe" if platform_tag.startswith("win") else ""
     with zipfile.ZipFile(wheel, "w") as archive:
+
         def put(name: str, data: bytes, mode: int) -> None:
             info = zipfile.ZipInfo(name, date_time=DATE)
             info.compress_type = zipfile.ZIP_DEFLATED

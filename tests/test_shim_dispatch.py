@@ -178,9 +178,7 @@ def test_stale_session_passes_through(tmp_path: Path, name: str) -> None:
 
 
 @pytest.mark.parametrize("name", PASSTHROUGH)
-def test_shim_alone_on_path_is_command_not_found_not_recursion(
-    tmp_path: Path, name: str
-) -> None:
+def test_shim_alone_on_path_is_command_not_found_not_recursion(tmp_path: Path, name: str) -> None:
     shim, _, _ = _world(tmp_path, name)
     second = tmp_path / "second"
     second.mkdir()
@@ -276,8 +274,15 @@ def test_git_credential_helper_reaches_real_gh_without_askpass(tmp_path: Path) -
         GIT_TERMINAL_PROMPT="0",
     )
     result = _run(
-        [git, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-         "credential", "fill"],
+        [
+            git,
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+            "credential",
+            "fill",
+        ],
         env,
         tmp_path,
         stdin="protocol=https\nhost=github.com\n\n",

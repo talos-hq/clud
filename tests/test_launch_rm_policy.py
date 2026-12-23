@@ -19,7 +19,11 @@ def plan(tmp_path: Path, *extra: str, backend: str = "claude") -> list[str]:
     binary = Path(os.environ.get("CLUD_TEST_BINARY", "/build/target/debug/clud"))
     result = process.run(
         [str(binary), "--dry-run", f"--{backend}", "--no-daemon", "-p", "hello", *extra],
-        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=30,
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)["command"]
@@ -66,7 +70,7 @@ def test_codex_dry_run_carries_trusted_hook_and_instructions(tmp_path: Path) -> 
     assert len([item for item in overrides if item.startswith("hooks.PreToolUse=")]) == 1
     state = [item for item in overrides if item.startswith("hooks.state=")]
     assert len(state) == 1
-    assert "trusted_hash=\"sha256:" in state[0]
+    assert 'trusted_hash="sha256:' in state[0]
     assert "/<session-flags>/config.toml:pre_tool_use:0:0" in state[0]
     instructions = [item for item in overrides if item.startswith("developer_instructions=")]
     assert len(instructions) == 1

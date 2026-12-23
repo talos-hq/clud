@@ -78,7 +78,7 @@ def _text_stream(index: int, input_tokens: int, cached_tokens: int) -> bytes:
         {"type": "response.completed", "response": response},
     ]
     return b"".join(
-        f'event: {event["type"]}\ndata: {json.dumps(event, separators=(",", ":"))}\n\n'.encode()
+        f"event: {event['type']}\ndata: {json.dumps(event, separators=(',', ':'))}\n\n".encode()
         for event in events
     )
 
@@ -132,7 +132,7 @@ def _tool_stream(
         {"type": "response.completed", "response": response},
     ]
     return b"".join(
-        f'event: {event["type"]}\ndata: {json.dumps(event, separators=(",", ":"))}\n\n'.encode()
+        f"event: {event['type']}\ndata: {json.dumps(event, separators=(',', ':'))}\n\n".encode()
         for event in events
     )
 
@@ -286,9 +286,7 @@ def test_clud_launches_real_codex_with_trusted_rewrite(
     cache_probe = home / ".cache" / "probe"
     cache_probe.mkdir(parents=True)
     cleanup = repo / "cleanup.sh"
-    cleanup.write_text(
-        '#!/bin/sh\n' + 'r' + 'm -rf "$HOME/.cache/probe"\n', encoding="utf-8"
-    )
+    cleanup.write_text("#!/bin/sh\n" + "r" + 'm -rf "$HOME/.cache/probe"\n', encoding="utf-8")
     cleanup.chmod(0o755)
     monkeypatch.setattr(
         responses_fixture,
@@ -443,26 +441,34 @@ def test_user_hook_sources_and_trust_survive_clud_launch(
     toml_command = f"touch {shlex.quote(str(toml_marker))}"
     hooks_path = config / "hooks.json"
     hooks_path.write_text(
-        json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-            {"type": "command", "command": json_command}
-        ]}]}}),
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": json_command}]}
+                    ]
+                }
+            }
+        ),
         encoding="utf-8",
     )
     config_path = config / "config.toml"
     config_path.write_text(
-        "\n".join([
-            "[[hooks.PreToolUse]]",
-            'matcher = "Bash"',
-            "[[hooks.PreToolUse.hooks]]",
-            'type = "command"',
-            f"command = {json.dumps(toml_command)}",
-            "",
-            f"[hooks.state.{json.dumps(str(hooks_path) + ':pre_tool_use:0:0')}]",
-            f'trusted_hash = "sha256:{_hook_digest(json_command)}"',
-            f"[hooks.state.{json.dumps(str(config_path) + ':pre_tool_use:0:0')}]",
-            f'trusted_hash = "sha256:{_hook_digest(toml_command)}"',
-            "",
-        ]),
+        "\n".join(
+            [
+                "[[hooks.PreToolUse]]",
+                'matcher = "Bash"',
+                "[[hooks.PreToolUse.hooks]]",
+                'type = "command"',
+                f"command = {json.dumps(toml_command)}",
+                "",
+                f"[hooks.state.{json.dumps(str(hooks_path) + ':pre_tool_use:0:0')}]",
+                f'trusted_hash = "sha256:{_hook_digest(json_command)}"',
+                f"[hooks.state.{json.dumps(str(config_path) + ':pre_tool_use:0:0')}]",
+                f'trusted_hash = "sha256:{_hook_digest(toml_command)}"',
+                "",
+            ]
+        ),
         encoding="utf-8",
     )
     original_json = hooks_path.read_bytes()
@@ -481,14 +487,25 @@ def test_user_hook_sources_and_trust_survive_clud_launch(
         env = os.environ.copy()
         build_dir = Path(os.environ.get("CLUD_TEST_BINARY", "/build/target/debug/clud")).parent
         env.update(
-            HOME=str(home), CODEX_HOME=str(config), OPENAI_API_KEY="fixture-key",
-            PATH=os.pathsep.join((str(build_dir), env["PATH"])), PWD=str(repo),
+            HOME=str(home),
+            CODEX_HOME=str(config),
+            OPENAI_API_KEY="fixture-key",
+            PATH=os.pathsep.join((str(build_dir), env["PATH"])),
+            PWD=str(repo),
         )
         result = process.run(
             [
-                str(build_dir / "clud"), "--codex", "--no-daemon", "--subprocess",
-                "-p", "clean build", "--", "--skip-git-repo-check", "--ephemeral",
-                "-c", 'model_provider="fixture"',
+                str(build_dir / "clud"),
+                "--codex",
+                "--no-daemon",
+                "--subprocess",
+                "-p",
+                "clean build",
+                "--",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "-c",
+                'model_provider="fixture"',
                 "-c",
                 (
                     'model_providers.fixture={name="fixture",'
@@ -496,7 +513,11 @@ def test_user_hook_sources_and_trust_survive_clud_launch(
                     'env_key="OPENAI_API_KEY",wire_api="responses"}'
                 ),
             ],
-            cwd=str(repo), env=env, capture_output=True, text=True, timeout=40,
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=40,
         )
         assert result.returncode == 0, result.stderr
         assert json_marker.exists(), result.stderr

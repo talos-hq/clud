@@ -82,9 +82,10 @@ def test_kitty_bundle_preserves_layout_and_record(tmp_path) -> None:
         assert {prefix + name for name in KITTY_BUNDLE_FILES} <= names
         assert prefix + "clud-kittyterm.lua" in names
         assert archive.read(prefix + "clud-kittyterm-paste.exe") == helper.read_bytes()
-        assert archive.read(prefix + "mesa/opengl32.dll") == (
-            bundle / "mesa/opengl32.dll"
-        ).read_bytes()
+        assert (
+            archive.read(prefix + "mesa/opengl32.dll")
+            == (bundle / "mesa/opengl32.dll").read_bytes()
+        )
         assert archive.read("clud-2.7.1.data/scripts/clud.exe") == b"clud"
         record = archive.read("clud-2.7.1.dist-info/RECORD").decode()
         for name in (*KITTY_BUNDLE_FILES, "clud-kittyterm-paste.exe"):
@@ -102,8 +103,15 @@ def test_kitty_bundle_installs_with_uv_windows_scheme(tmp_path: Path) -> None:
     installed = tmp_path / "installed"
     result = process.run(
         [
-            "uv", "pip", "install", "--target", str(installed),
-            "--python-platform", "x86_64-pc-windows-msvc", "--no-deps", str(wheel),
+            "uv",
+            "pip",
+            "install",
+            "--target",
+            str(installed),
+            "--python-platform",
+            "x86_64-pc-windows-msvc",
+            "--no-deps",
+            str(wheel),
         ],
         capture_output=True,
         text=True,
@@ -184,9 +192,7 @@ def test_kitty_bundle_rejects_gui_without_exit_code_flag(tmp_path) -> None:
     wheel = _wheel(tmp_path)
     bundle, config = _bundle(tmp_path)
     (bundle / "wezterm-gui.exe").write_bytes(
-        (bundle / "wezterm-gui.exe")
-        .read_bytes()
-        .replace(b"--wait-exit", b"--no-such-x")
+        (bundle / "wezterm-gui.exe").read_bytes().replace(b"--wait-exit", b"--no-such-x")
     )
     with pytest.raises(RuntimeError, match="wait-exit"):
         add_kitty_bundle(wheel, bundle, config, "x86_64-pc-windows-msvc", _paste_helper(tmp_path))
@@ -199,9 +205,10 @@ def test_kitty_wheel_check_rejects_gui_without_exit_code_flag(tmp_path) -> None:
     member = "clud-2.7.1.data/data/clud-kittyterm/wezterm-gui.exe"
     with pytest.warns(UserWarning, match="Duplicate name"):
         with zipfile.ZipFile(wheel, "a") as archive:
-            archive.writestr(member, (bundle / "wezterm-gui.exe").read_bytes().replace(
-                b"--wait-exit", b"--no-such-x"
-            ))
+            archive.writestr(
+                member,
+                (bundle / "wezterm-gui.exe").read_bytes().replace(b"--wait-exit", b"--no-such-x"),
+            )
     assert any("wait-exit" in error for error in check_kitty_wheel(wheel))
 
 

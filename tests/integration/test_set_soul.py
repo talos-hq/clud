@@ -746,9 +746,7 @@ def test_dashboard_app_menu_surfaces_active_and_cached_souls(
             f"expected launch session with forge-ci soul in {state['sessions']}"
         )
 
-        req_html = urllib.request.Request(
-            f"http://127.0.0.1:{dash_port}/", headers=cookie_headers
-        )
+        req_html = urllib.request.Request(f"http://127.0.0.1:{dash_port}/", headers=cookie_headers)
         with urllib.request.urlopen(req_html, timeout=10) as resp:
             html = resp.read().decode("utf-8")
         assert 'data-tab="souls"' in html

@@ -1,4 +1,5 @@
 """Read actual native completion results, excluding echoed workflow source."""
+
 from __future__ import annotations
 
 import html
@@ -16,8 +17,9 @@ def workflow_notices(result: RunResult) -> dict[str, str]:
         if row.get("role") != "main":
             continue
         for text in _message_texts(row.get("messages", [])):
-            for match in re.finditer(r"<task-notification>(.*?)</task-notification>",
-                                     text, re.DOTALL):
+            for match in re.finditer(
+                r"<task-notification>(.*?)</task-notification>", text, re.DOTALL
+            ):
                 notice = match[1]
                 identity = re.search(r"<task-id>([^<]+)</task-id>", notice)
                 if identity:

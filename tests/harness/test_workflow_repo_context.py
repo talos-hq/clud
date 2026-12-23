@@ -1,4 +1,5 @@
 """Measure real workflow repository context before implementing cross-repo runs."""
+
 from __future__ import annotations
 
 import json
@@ -29,9 +30,16 @@ def project_source(h: Harness, root: Path, name: str) -> None:
     command = f"{shlex.quote(sys.executable)} .claude/{name}-hook.py"
     settings = {
         "env": {"REPO_CONTEXT_CANARY": name},
-        "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
-            {"type": "command", "command": command},
-        ]}]},
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {"type": "command", "command": command},
+                    ],
+                }
+            ]
+        },
     }
     (directory / "settings.json").write_text(json.dumps(settings))
 
@@ -46,7 +54,8 @@ def prepare_probe(h: Harness) -> tuple[Path, str, Path]:
     agents.mkdir(exist_ok=True)
     (agents / "repo-context-probe.md").write_text(
         "---\nname: repo-context-probe\ndescription: Fixture context probe\ntools: Bash\n---\n"
-        + ROLE + "\nRun the one requested harmless identity command.\n"
+        + ROLE
+        + "\nRun the one requested harmless identity command.\n"
     )
     workflows = h.config / "workflows"
     workflows.mkdir(exist_ok=True)
@@ -73,29 +82,50 @@ def prepare_probe(h: Harness) -> tuple[Path, str, Path]:
 def test_workflow_repo_context(harness: Harness, selection: str) -> None:
     h = harness
     sister, command, observed = prepare_probe(h)
-    call = {"name": "repo-context-probe", "args": {
-        "target": str(sister), "agentCwd": selection == "agent",
-    }}
+    call = {
+        "name": "repo-context-probe",
+        "args": {
+            "target": str(sister),
+            "agentCwd": selection == "agent",
+        },
+    }
     if selection == "workflow":
         call["cwd"] = str(sister)
-    script = {"default_text": "DONE", "roles": [
-        {"name": "probe", "match": ROLE, "steps": [
-            {"tool_use": {"name": "Bash", "input": {"command": command}}},
-            {"text": "CONTEXT_PROBE_DONE"},
-        ]},
-        {"name": "main", "steps": [
-            {"tool_use": {"name": "Workflow", "input": call}},
-            {"text": "CONTEXT_PROBE_STARTED"},
-        ]},
-    ]}
+    script = {
+        "default_text": "DONE",
+        "roles": [
+            {
+                "name": "probe",
+                "match": ROLE,
+                "steps": [
+                    {"tool_use": {"name": "Bash", "input": {"command": command}}},
+                    {"text": "CONTEXT_PROBE_DONE"},
+                ],
+            },
+            {
+                "name": "main",
+                "steps": [
+                    {"tool_use": {"name": "Workflow", "input": call}},
+                    {"text": "CONTEXT_PROBE_STARTED"},
+                ],
+            },
+        ],
+    }
     before = [h.git("status", "--porcelain", cwd=root) for root in (h.repo, sister)]
     result = h.run(
-        "Run the fixture workflow once.", script, cmd_scan=False, timeout=120,
+        "Run the fixture workflow once.",
+        script,
+        cmd_scan=False,
+        timeout=120,
         cwd=sister if selection == "session" else None,
     )
     assert result.returncode == 0, result.stderr + result.stdout[-3000:]
-    errors = [block for row in result.requests for block in row.get("tool_results", [])
-              if block["is_error"]]
+    errors = [
+        block
+        for row in result.requests
+        for block in row.get("tool_results", [])
+        if block["is_error"]
+    ]
     if selection == "workflow":
         # Capability classification, not cross-repo acceptance: the pinned
         # runtime rejects this input before spawning any workflow child.
@@ -125,10 +155,18 @@ def test_workflow_repo_context(harness: Harness, selection: str) -> None:
 
 
 def test_workflow_repo_context_authoring_reference(harness: Harness) -> None:
-    script = {"default_text": "DONE", "roles": [{"name": "main", "steps": [
-        {"tool_use": {"name": "Skill", "input": {"skill": "workflow-authoring"}}},
-        {"text": "REFERENCE_LOADED"},
-    ]}]}
+    script = {
+        "default_text": "DONE",
+        "roles": [
+            {
+                "name": "main",
+                "steps": [
+                    {"tool_use": {"name": "Skill", "input": {"skill": "workflow-authoring"}}},
+                    {"text": "REFERENCE_LOADED"},
+                ],
+            }
+        ],
+    }
     result = harness.run("Load the bundled workflow authoring reference.", script, cmd_scan=False)
     assert result.returncode == 0, result.stderr
     results = [block for row in result.requests for block in row.get("tool_results", [])]
@@ -147,8 +185,11 @@ def test_workflow_repo_context_authoring_reference(harness: Harness) -> None:
     reference = "\n".join(texts)
     assert "agent(" in reference, reference
     (harness.logs / "workflow-authoring.txt").write_text(reference)
-    signatures = [line for line in reference.splitlines()
-                  if "agent(prompt" in line or "opts.cwd" in line or "opts.repo" in line]
+    signatures = [
+        line
+        for line in reference.splitlines()
+        if "agent(prompt" in line or "opts.cwd" in line or "opts.repo" in line
+    ]
     schemas = [tool for row in result.requests for tool in row.get("orchestration_tools", [])]
     assert any(tool["name"] == "Workflow" for tool in schemas), schemas
     print("WORKFLOW_AUTHORING_SIGNATURES", json.dumps(signatures)[:2500])

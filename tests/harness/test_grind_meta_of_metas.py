@@ -471,9 +471,7 @@ def test_m5_sub_metas_rewritten_by_an_earlier_run_are_kept(harness: Harness) -> 
     assert not _calls(after, "api")
     assert after["issues"] == before["issues"]
     assert plan["stages"][1]["sub_meta"] == 2
-    assert plan["deferred_groups"] == [
-        {"group": "cli", "sub_meta": 3, "children": ["7", "8", "9"]}
-    ]
+    assert plan["deferred_groups"] == [{"group": "cli", "sub_meta": 3, "children": ["7", "8", "9"]}]
 
 
 def test_m7_one_feature_group_creates_no_sub_meta(harness: Harness) -> None:
@@ -712,9 +710,15 @@ def test_m6_only_the_picked_feature_group_is_worked(harness: Harness) -> None:
     main = {
         "name": "main",
         "steps": [
-            {"tool_use": {"name": "Workflow", "input": {
-                "name": "grind-run", "args": {**STAGED, **args},
-            }}},
+            {
+                "tool_use": {
+                    "name": "Workflow",
+                    "input": {
+                        "name": "grind-run",
+                        "args": {**STAGED, **args},
+                    },
+                }
+            },
             {"text": "GRIND_DONE"},
         ],
     }

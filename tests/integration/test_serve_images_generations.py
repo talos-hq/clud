@@ -288,9 +288,7 @@ def test_serve_codex_relays_a_streaming_image_request(
         connection.request(
             "POST",
             "/v1/images/generations",
-            body=json.dumps(
-                {"model": "gpt-image-1.5", "prompt": "a cat", "stream": True}
-            ),
+            body=json.dumps({"model": "gpt-image-1.5", "prompt": "a cat", "stream": True}),
             headers={"x-api-key": token, "content-type": "application/json"},
         )
         response = connection.getresponse()

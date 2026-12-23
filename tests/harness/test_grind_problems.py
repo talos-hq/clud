@@ -193,9 +193,15 @@ def _script(
         "goals": [{"id": GOAL, "title": f"child {GOAL}", "brief": f"do {GOAL}"}],
     }
     start = [
-        {"tool_use": {"name": "Workflow", "input": {
-            "name": "grind-run", "args": {**STAGED, **args},
-        }}},
+        {
+            "tool_use": {
+                "name": "Workflow",
+                "input": {
+                    "name": "grind-run",
+                    "args": {**STAGED, **args},
+                },
+            }
+        },
         {"text": "GRIND_STARTED"},
     ]
     pad = [{"text": "unused"}] * len(start)

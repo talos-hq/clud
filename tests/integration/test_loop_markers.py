@@ -190,8 +190,7 @@ def test_codex_loop_verifies_original_task_before_accepting_done(
     assert "Group B remains open" in result.stderr
     assert "Both groups verified" in result.stderr
     requests = [
-        json.loads(line)
-        for line in (loop_dir / "mock-verifier.jsonl").read_text().splitlines()
+        json.loads(line) for line in (loop_dir / "mock-verifier.jsonl").read_text().splitlines()
     ]
     assert len(requests) == 2
     assert all(task in request["prompt"] for request in requests)

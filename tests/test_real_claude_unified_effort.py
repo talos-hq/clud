@@ -57,9 +57,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             body = {"_invalid_json": True}
         headers = {name.lower(): value for name, value in self.headers.items()}
-        type(self).requests.append(
-            {"path": self.path, "body": body, "headers": headers}
-        )
+        type(self).requests.append({"path": self.path, "body": body, "headers": headers})
         # The protocol signal under test is the outbound request. A permanent
         # local response keeps the fixture fast and prevents client retries.
         response = json.dumps(
@@ -131,9 +129,7 @@ def _isolated_claude_env(home: Path, base_url: str) -> dict[str, str]:
             "CLAUDE_CONFIG_DIR": str(config),
             "ANTHROPIC_BASE_URL": base_url,
             "ANTHROPIC_API_KEY": "fixture-api-key-canary",
-            "ANTHROPIC_CUSTOM_HEADERS": (
-                "X-Clud-Gateway-Token: fixture-token-canary"
-            ),
+            "ANTHROPIC_CUSTOM_HEADERS": ("X-Clud-Gateway-Token: fixture-token-canary"),
             "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
             "NO_PROXY": "127.0.0.1,localhost",
         }

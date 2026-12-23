@@ -116,8 +116,10 @@ def test_rules_file_is_loaded_from_disk_and_a_typo_is_refused(tmp_path: Path) ->
         json.dumps(
             {
                 "override": [
-                    {"models": [{"name": "gpt-*", "protocol": "codex"}],
-                     "params": {"reasoning.effort": "high"}}
+                    {
+                        "models": [{"name": "gpt-*", "protocol": "codex"}],
+                        "params": {"reasoning.effort": "high"},
+                    }
                 ]
             }
         ),
@@ -168,15 +170,19 @@ def test_query_selectors_reach_array_elements_by_field(tmp_path: Path) -> None:
         json.dumps(
             {
                 "filter": [
-                    {"models": [{"name": "gpt-*", "protocol": "codex"}],
-                     "params": [
-                         'input.#(type=="additional_tools")#.tools'
-                         '.#(name=="functions")#.tools.#(name=="apply_patch")#'
-                     ]}
+                    {
+                        "models": [{"name": "gpt-*", "protocol": "codex"}],
+                        "params": [
+                            'input.#(type=="additional_tools")#.tools'
+                            '.#(name=="functions")#.tools.#(name=="apply_patch")#'
+                        ],
+                    }
                 ],
                 "override": [
-                    {"models": [{"name": "gpt-*", "protocol": "codex"}],
-                     "params": {'tools.#(name=="WebSearch").type': "disabled"}}
+                    {
+                        "models": [{"name": "gpt-*", "protocol": "codex"}],
+                        "params": {'tools.#(name=="WebSearch").type': "disabled"},
+                    }
                 ],
             }
         ),
@@ -298,14 +304,22 @@ def test_a_header_condition_gates_a_rule_on_the_callers_own_headers() -> None:
 def test_match_not_match_exist_and_not_exist_select_on_payload_shape() -> None:
     rules = {
         "override": [
-            {"models": [{"name": "claude-*", "match": [{"metadata.client": "codex"}]}],
-             "params": {"metadata.matched": True}},
-            {"models": [{"name": "claude-*", "not-match": [{"metadata.mode": "dev"}]}],
-             "params": {"metadata.not_matched": True}},
-            {"models": [{"name": "claude-*", "exist": ["metadata.user_id"]}],
-             "params": {"metadata.existed": True}},
-            {"models": [{"name": "claude-*", "not-exist": ["metadata.disable_payload"]}],
-             "params": {"metadata.not_existed": True}},
+            {
+                "models": [{"name": "claude-*", "match": [{"metadata.client": "codex"}]}],
+                "params": {"metadata.matched": True},
+            },
+            {
+                "models": [{"name": "claude-*", "not-match": [{"metadata.mode": "dev"}]}],
+                "params": {"metadata.not_matched": True},
+            },
+            {
+                "models": [{"name": "claude-*", "exist": ["metadata.user_id"]}],
+                "params": {"metadata.existed": True},
+            },
+            {
+                "models": [{"name": "claude-*", "not-exist": ["metadata.disable_payload"]}],
+                "params": {"metadata.not_existed": True},
+            },
         ]
     }
     hit = _apply(
@@ -322,12 +336,17 @@ def test_match_not_match_exist_and_not_exist_select_on_payload_shape() -> None:
 
     missed = _apply(
         rules,
-        {"model": "claude-sonnet-4", "metadata": {"client": "claude", "mode": "dev",
-                                                  "disable_payload": 1}},
+        {
+            "model": "claude-sonnet-4",
+            "metadata": {"client": "claude", "mode": "dev", "disable_payload": 1},
+        },
         "claude-sonnet-4",
     )
-    assert missed["payload"]["metadata"] == {"client": "claude", "mode": "dev",
-                                             "disable_payload": 1}
+    assert missed["payload"]["metadata"] == {
+        "client": "claude",
+        "mode": "dev",
+        "disable_payload": 1,
+    }
     assert missed["outcome"]["changed"] is False
 
 
@@ -335,8 +354,10 @@ def test_a_malformed_condition_path_is_reported_and_skips_only_its_rule() -> Non
     """A bad condition path must not fail the request nor the good rules."""
     rules = {
         "override": [
-            {"models": [{"name": "claude-*", "match": [{"a..b": 1}]}],
-             "params": {"metadata.bad": True}},
+            {
+                "models": [{"name": "claude-*", "match": [{"a..b": 1}]}],
+                "params": {"metadata.bad": True},
+            },
             {"models": [{"name": "claude-*"}], "params": {"metadata.good": True}},
         ]
     }
@@ -373,9 +394,7 @@ def test_raw_rules_set_json_text_and_are_refused_when_unparsable(tmp_path: Path)
                 "params": {"generationConfig.responseJsonSchema": '{"type":"object"}'},
             }
         ],
-        "override-raw": [
-            {"models": [{"name": "gemini-*"}], "params": {"candidateCount": "2"}}
-        ],
+        "override-raw": [{"models": [{"name": "gemini-*"}], "params": {"candidateCount": "2"}}],
     }
     result = _apply(
         rules,
@@ -421,10 +440,14 @@ def test_from_protocol_selects_on_the_shape_the_client_spoke() -> None:
     """
     rules = {
         "override": [
-            {"models": [{"name": "claude-*", "from-protocol": "openai"}],
-             "params": {"max_tokens": 32}},
-            {"models": [{"name": "claude-*", "from-protocol": "claude"}],
-             "params": {"metadata.via": "messages"}},
+            {
+                "models": [{"name": "claude-*", "from-protocol": "openai"}],
+                "params": {"max_tokens": 32},
+            },
+            {
+                "models": [{"name": "claude-*", "from-protocol": "claude"}],
+                "params": {"metadata.via": "messages"},
+            },
         ]
     }
     chat = _apply(
@@ -483,9 +506,7 @@ def test_settings_json_owns_the_rules_under_requests_payload(tmp_path: Path) -> 
     settings = {
         "requests": {
             "payload": {
-                "override": [
-                    {"models": [{"name": "claude-*"}], "params": {"temperature": 0.3}}
-                ]
+                "override": [{"models": [{"name": "claude-*"}], "params": {"temperature": 0.3}}]
             }
         },
         "model_contexts": {"windows": {"claude-sonnet-4": 200000}},

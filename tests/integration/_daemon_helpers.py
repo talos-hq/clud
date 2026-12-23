@@ -261,7 +261,9 @@ def read_session_id(
                 f"exit={proc.returncode}, last_line={line!r}, "
                 f"next_stdout={_pending(proc, 'stdout')}, "
                 f"next_stderr={_pending(proc, 'stderr')}\n"
-                f"--- stderr lines seen ---\n" + ("\n".join(seen) or "<none>") + "\n"
+                f"--- stderr lines seen ---\n"
+                + ("\n".join(seen) or "<none>")
+                + "\n"
                 + (describe() if describe is not None else "")
             )
     running = proc.poll() is None

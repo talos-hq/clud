@@ -166,9 +166,15 @@ def test_untrusted_extern_hooks_stay_off_with_a_visible_notice(tmp_path: Path) -
     marker = tmp_path / "ran.txt"
     _frontend_hooks(
         extern,
-        {"PreToolUse": [{"command": _python_hook(
-            tmp_path / "guard.py", f'open(r"{marker.as_posix()}", "w").write("ran")\n'
-        )}]},
+        {
+            "PreToolUse": [
+                {
+                    "command": _python_hook(
+                        tmp_path / "guard.py", f'open(r"{marker.as_posix()}", "w").write("ran")\n'
+                    )
+                }
+            ]
+        },
     )
 
     result = _run(tmp_path, payload=_edit_in_extern(repo, extern))
@@ -184,10 +190,16 @@ def test_trusting_the_checkout_turns_its_hooks_on(tmp_path: Path) -> None:
     marker = tmp_path / "ran.txt"
     _frontend_hooks(
         extern,
-        {"PreToolUse": [{"command": _python_hook(
-            tmp_path / "guard.py",
-            f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
-        )}]},
+        {
+            "PreToolUse": [
+                {
+                    "command": _python_hook(
+                        tmp_path / "guard.py",
+                        f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
+                    )
+                }
+            ]
+        },
     )
 
     trust = _trust_cli(tmp_path, repo, "dep")
@@ -204,9 +216,15 @@ def test_a_reclone_from_a_different_origin_does_not_carry_trust(tmp_path: Path) 
     repo = _make_repo(tmp_path)
     extern = _make_extern(repo, "dep", "https://example.com/dep.git")
     marker = tmp_path / "ran.txt"
-    hooks = {"PreToolUse": [{"command": _python_hook(
-        tmp_path / "guard.py", f'open(r"{marker.as_posix()}", "w").write("ran")\n'
-    )}]}
+    hooks = {
+        "PreToolUse": [
+            {
+                "command": _python_hook(
+                    tmp_path / "guard.py", f'open(r"{marker.as_posix()}", "w").write("ran")\n'
+                )
+            }
+        ]
+    }
     _frontend_hooks(extern, hooks)
     assert _trust_cli(tmp_path, repo, "dep").returncode == 0
 
@@ -225,10 +243,16 @@ def test_a_stale_entry_after_gc_teardown_is_harmless(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     extern = _make_extern(repo, "dep", "https://example.com/dep.git")
     marker = tmp_path / "ran.txt"
-    hooks = {"PreToolUse": [{"command": _python_hook(
-        tmp_path / "guard.py",
-        f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
-    )}]}
+    hooks = {
+        "PreToolUse": [
+            {
+                "command": _python_hook(
+                    tmp_path / "guard.py",
+                    f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
+                )
+            }
+        ]
+    }
     _frontend_hooks(extern, hooks)
     assert _trust_cli(tmp_path, repo, "dep").returncode == 0
 
@@ -261,10 +285,20 @@ def test_an_opted_in_extern_checkout_is_trust_gated_too(tmp_path: Path) -> None:
     marker = tmp_path / "ran.txt"
     (extern / ".clud").mkdir()
     (extern / ".clud" / "hooks.json").write_text(
-        json.dumps({"hooks": {"PreToolUse": [{"command": _python_hook(
-            tmp_path / "guard.py",
-            f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
-        )}]}}),
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "command": _python_hook(
+                                tmp_path / "guard.py",
+                                f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
+                            )
+                        }
+                    ]
+                }
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -290,12 +324,18 @@ def test_an_extern_hook_runs_rooted_at_the_checkout(tmp_path: Path) -> None:
     observed = tmp_path / "observed.txt"
     _frontend_hooks(
         extern,
-        {"PreToolUse": [{"command": _python_hook(
-            tmp_path / "observe.py",
-            "import os\n"
-            f'open(r"{observed.as_posix()}", "w").write('
-            'os.getcwd() + "|" + os.environ.get("CLUD_PROJECT_DIR", ""))\n',
-        )}]},
+        {
+            "PreToolUse": [
+                {
+                    "command": _python_hook(
+                        tmp_path / "observe.py",
+                        "import os\n"
+                        f'open(r"{observed.as_posix()}", "w").write('
+                        'os.getcwd() + "|" + os.environ.get("CLUD_PROJECT_DIR", ""))\n',
+                    )
+                }
+            ]
+        },
     )
     assert _trust_cli(tmp_path, repo, "dep").returncode == 0
 
@@ -323,10 +363,7 @@ def _make_child(repo: Path) -> Path:
 
 
 def _append_hook(script: Path, order: Path, text: str, block: bool) -> str:
-    body = (
-        f'open(r"{order.as_posix()}", "a").write({text!r})\n'
-        + (BLOCKING_HOOK if block else "")
-    )
+    body = f'open(r"{order.as_posix()}", "a").write({text!r})\n' + (BLOCKING_HOOK if block else "")
     return _python_hook(script, body)
 
 
@@ -357,9 +394,9 @@ def test_layered_deny_runs_parent_first_and_stops_at_the_first_block(
     )
 
     assert result.returncode == 2, result.stdout + result.stderr
-    assert (
-        order.read_text(encoding="utf-8") == "parent\n"
-    ), "the parent's deny must stop the call before the child's hooks run"
+    assert order.read_text(encoding="utf-8") == "parent\n", (
+        "the parent's deny must stop the call before the child's hooks run"
+    )
 
 
 def test_layered_deny_child_blocks_when_the_parent_allows(tmp_path: Path) -> None:
@@ -385,9 +422,9 @@ def test_layered_deny_child_blocks_when_the_parent_allows(tmp_path: Path) -> Non
     )
 
     assert result.returncode == 2, result.stdout + result.stderr
-    assert (
-        order.read_text(encoding="utf-8") == "parent\nchild\n"
-    ), "both layers run, in order, when neither denies"
+    assert order.read_text(encoding="utf-8") == "parent\nchild\n", (
+        "both layers run, in order, when neither denies"
+    )
     assert "child" in result.stderr or "Blocked by the project hook" in result.stderr
 
 
@@ -399,10 +436,16 @@ def test_child_hooks_fire_in_a_codex_session_only_when_the_project_is_trusted(
     child = _make_child(repo)
     _frontend_hooks(
         child,
-        {"PreToolUse": [{"command": _python_hook(
-            tmp_path / "guard.py",
-            f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
-        )}]},
+        {
+            "PreToolUse": [
+                {
+                    "command": _python_hook(
+                        tmp_path / "guard.py",
+                        f'open(r"{marker.as_posix()}", "w").write("ran")\n' + BLOCKING_HOOK,
+                    )
+                }
+            ]
+        },
     )
     home = tmp_path / "codex-home"
     payload = {
@@ -491,9 +534,15 @@ def test_untrusted_hooks_do_not_run_without_a_readable_origin(tmp_path: Path) ->
     marker = tmp_path / "ran.txt"
     _frontend_hooks(
         extern,
-        {"PreToolUse": [{"command": _python_hook(
-            tmp_path / "guard.py", f'open(r"{marker.as_posix()}", "w").write("ran")\n'
-        )}]},
+        {
+            "PreToolUse": [
+                {
+                    "command": _python_hook(
+                        tmp_path / "guard.py", f'open(r"{marker.as_posix()}", "w").write("ran")\n'
+                    )
+                }
+            ]
+        },
     )
 
     result = _run(tmp_path, payload=_edit_in_extern(repo, extern))

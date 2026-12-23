@@ -83,9 +83,7 @@ def first_page(nodes: list[dict], cursor: str | None) -> dict:
 def later_page(nodes: list[dict], cursor: str | None) -> dict:
     return {
         "data": {
-            "repository": {
-                "object": {"statusCheckRollup": {"contexts": connection(nodes, cursor)}}
-            }
+            "repository": {"object": {"statusCheckRollup": {"contexts": connection(nodes, cursor)}}}
         }
     }
 

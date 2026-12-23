@@ -177,9 +177,7 @@ def split_wheel(wheel: Path, target: str, out_dir: Path, tools: ElfTools | None 
     return staged
 
 
-def split_binary(
-    binary: Path, target: str, out_dir: Path, tools: ElfTools | None = None
-) -> Path:
+def split_binary(binary: Path, target: str, out_dir: Path, tools: ElfTools | None = None) -> Path:
     """Split a standalone ELF binary in place and stage `clud-<triple>.debug`.
 
     Used for static musl release binaries (`ci/xbuild.py::cmd_standalone`) so

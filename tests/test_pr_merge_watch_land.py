@@ -19,32 +19,77 @@ spec.loader.exec_module(w)
 HEAD = "a" * 40
 MOVED = "b" * 40
 MERGE_SHA = "c" * 40
-QUEUE_RULESET = {"id": 11, "name": "main", "target": "branch", "enforcement": "active",
-                 "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-                 "rules": [{"type": "merge_queue"}, {"type": "pull_request"}]}
+QUEUE_RULESET = {
+    "id": 11,
+    "name": "main",
+    "target": "branch",
+    "enforcement": "active",
+    "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+    "rules": [{"type": "merge_queue"}, {"type": "pull_request"}],
+}
 PLAIN_RULESET = {**QUEUE_RULESET, "id": 12, "name": "protect", "rules": [{"type": "deletion"}]}
 
 
 def _pr(*, draft=False, status="CLEAN", mergeable="MERGEABLE", head=HEAD, checks=None):
-    nodes = checks if checks is not None else [
-        {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True}]
-    return {"data": {"repository": {"pullRequest": {
-        "id": "PR_1", "state": "OPEN", "isDraft": draft, "mergeable": mergeable,
-        "mergeStateStatus": status, "headRefOid": head, "baseRefName": "main",
-        "mergeQueueEntry": None,
-        "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": {"contexts": {
-            "pageInfo": {"hasNextPage": False}, "nodes": nodes}}}}]}}}}}
+    nodes = (
+        checks
+        if checks is not None
+        else [{"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True}]
+    )
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "id": "PR_1",
+                    "state": "OPEN",
+                    "isDraft": draft,
+                    "mergeable": mergeable,
+                    "mergeStateStatus": status,
+                    "headRefOid": head,
+                    "baseRefName": "main",
+                    "mergeQueueEntry": None,
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "oid": head,
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": nodes,
+                                        }
+                                    },
+                                }
+                            }
+                        ]
+                    },
+                }
+            }
+        }
+    }
 
 
 class Api:
     """Stub for gh_json keyed on the request shape; records every call."""
 
-    def __init__(self, *, rulesets=(), queue=False, repo=None, ready=None, merge_ok=True,
-                 rulesets_readable=True):
+    def __init__(
+        self,
+        *,
+        rulesets=(),
+        queue=False,
+        repo=None,
+        ready=None,
+        merge_ok=True,
+        rulesets_readable=True,
+    ):
         self.rulesets = list(rulesets)
         self.queue = queue
-        self.repo = repo or {"default_branch": "main", "allow_squash_merge": True,
-                             "allow_merge_commit": True, "allow_rebase_merge": True}
+        self.repo = repo or {
+            "default_branch": "main",
+            "allow_squash_merge": True,
+            "allow_merge_commit": True,
+            "allow_rebase_merge": True,
+        }
         self.ready = list(ready or [_pr()])
         self.merge_ok = merge_ok
         self.readable = rulesets_readable
@@ -90,8 +135,16 @@ def _install(monkeypatch, api, method=None):
 
 
 def _q(**kw):
-    base = dict(state="OPEN", base_ref="main", auto_merge=False, entry_state=None, position=None,
-                queue_sha=None, removal_reason=None, removed_at=None)
+    base = dict(
+        state="OPEN",
+        base_ref="main",
+        auto_merge=False,
+        entry_state=None,
+        position=None,
+        queue_sha=None,
+        removal_reason=None,
+        removed_at=None,
+    )
     return w.QueueState(**{**base, **kw})
 
 
@@ -100,6 +153,7 @@ def _seen():
 
 
 # ---- detection ----
+
 
 def test_detect_queue_from_merge_queue_rule(monkeypatch, capsys) -> None:
     _install(monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True))
@@ -140,6 +194,7 @@ def test_unreadable_rulesets_refuse_never_direct(monkeypatch, capsys) -> None:
 
 # ---- queue path ----
 
+
 def test_queue_strategy_enqueues_on_green(monkeypatch, capsys) -> None:
     api = _install(monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True))
     assert w._enqueue_step("o/r", 7, _q(), _seen())
@@ -156,8 +211,9 @@ def test_queue_noop_when_already_queued(monkeypatch) -> None:
 
 def test_queue_refuses_pending_check(monkeypatch, capsys) -> None:
     pending = [{"name": "build", "status": "IN_PROGRESS", "conclusion": None, "isRequired": True}]
-    api = _install(monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True,
-                                    ready=[_pr(checks=pending)]))
+    api = _install(
+        monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True, ready=[_pr(checks=pending)])
+    )
     assert not w._enqueue_step("o/r", 7, _q(), _seen())
     assert api.enqueues() == []
     assert "NOT-READY check-pending" in capsys.readouterr().out
@@ -190,8 +246,11 @@ def test_real_drop_is_not_reenqueued(monkeypatch, capsys) -> None:
 
 def test_unmergeable_queue_entry_reported_not_retried(monkeypatch) -> None:
     api = _install(monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True))
-    monkeypatch.setattr(w, "fetch_queue_state", lambda repo, pr: _q(entry_state="UNMERGEABLE",
-                                                                   position=1, queue_sha=HEAD))
+    monkeypatch.setattr(
+        w,
+        "fetch_queue_state",
+        lambda repo, pr: _q(entry_state="UNMERGEABLE", position=1, queue_sha=HEAD),
+    )
     monkeypatch.setattr(w, "EXPLICIT_MERGE_WAIT", True)
     seen = _seen()
     assert w._poll_queue("o/r", 7, seen, None) is None
@@ -202,6 +261,7 @@ def test_unmergeable_queue_entry_reported_not_retried(monkeypatch) -> None:
 
 
 # ---- direct path ----
+
 
 def test_direct_merges_on_green_and_prints_sha_and_time(monkeypatch, capsys) -> None:
     api = _install(monkeypatch, Api())
@@ -215,24 +275,36 @@ def test_direct_merges_on_green_and_prints_sha_and_time(monkeypatch, capsys) -> 
 
 
 def test_direct_uses_only_allowed_method(monkeypatch) -> None:
-    repo = {"default_branch": "main", "allow_squash_merge": False, "allow_merge_commit": True,
-            "allow_rebase_merge": False}
+    repo = {
+        "default_branch": "main",
+        "allow_squash_merge": False,
+        "allow_merge_commit": True,
+        "allow_rebase_merge": False,
+    }
     api = _install(monkeypatch, Api(repo=repo))
     assert w._enqueue_step("o/r", 7, _q(), _seen())
     assert "merge_method=merge" in api.merges()[0]
 
 
 def test_direct_history_convention_when_no_squash(monkeypatch) -> None:
-    repo = {"default_branch": "main", "allow_squash_merge": False, "allow_merge_commit": True,
-            "allow_rebase_merge": True}
+    repo = {
+        "default_branch": "main",
+        "allow_squash_merge": False,
+        "allow_merge_commit": True,
+        "allow_rebase_merge": True,
+    }
     api = _install(monkeypatch, Api(repo=repo))
     assert w._enqueue_step("o/r", 7, _q(), _seen())
     assert "merge_method=merge" in api.merges()[0]  # stub history has merge commits
 
 
 def test_direct_refuses_squash_on_merge_commit_only_repo(monkeypatch, capsys) -> None:
-    repo = {"default_branch": "main", "allow_squash_merge": False, "allow_merge_commit": True,
-            "allow_rebase_merge": False}
+    repo = {
+        "default_branch": "main",
+        "allow_squash_merge": False,
+        "allow_merge_commit": True,
+        "allow_rebase_merge": False,
+    }
     api = _install(monkeypatch, Api(repo=repo), method="squash")
     assert not w._enqueue_step("o/r", 7, _q(), _seen())
     assert api.merges() == []
@@ -241,11 +313,17 @@ def test_direct_refuses_squash_on_merge_commit_only_repo(monkeypatch, capsys) ->
 
 def test_direct_refusals_have_distinct_codes(monkeypatch, capsys) -> None:
     pending = [{"name": "build", "status": "QUEUED", "conclusion": None, "isRequired": True}]
-    failing = [{"name": "build", "status": "COMPLETED", "conclusion": "FAILURE",
-                "isRequired": True}]
-    cases = {"draft": _pr(draft=True), "blocked": _pr(status="BLOCKED"),
-             "dirty": _pr(status="DIRTY"), "conflict": _pr(mergeable="CONFLICTING", status="DIRTY"),
-             "check-pending": _pr(checks=pending), "check-failing": _pr(checks=failing)}
+    failing = [
+        {"name": "build", "status": "COMPLETED", "conclusion": "FAILURE", "isRequired": True}
+    ]
+    cases = {
+        "draft": _pr(draft=True),
+        "blocked": _pr(status="BLOCKED"),
+        "dirty": _pr(status="DIRTY"),
+        "conflict": _pr(mergeable="CONFLICTING", status="DIRTY"),
+        "check-pending": _pr(checks=pending),
+        "check-failing": _pr(checks=failing),
+    }
     for code, ready in cases.items():
         api = _install(monkeypatch, Api(ready=[ready]))
         assert not w._enqueue_step("o/r", 7, _q(), _seen())

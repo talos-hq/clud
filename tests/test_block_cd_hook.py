@@ -142,13 +142,7 @@ def test_a_repo_without_hooks_sees_no_behavior_change(tmp_path: Path) -> None:
 
 def test_path_binary_hooks_resolve_to_escape_only(tmp_path: Path) -> None:
     hooks = json.dumps(
-        {
-            "hooks": {
-                "PreToolUse": [
-                    {"matcher": "Bash", "hooks": [{"command": "clud-cmd-scan"}]}
-                ]
-            }
-        }
+        {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "clud-cmd-scan"}]}]}}
     )
     repo = _make_repo(tmp_path, hooks=hooks)
 
@@ -198,13 +192,7 @@ def test_a_migrated_repo_relaxes_to_allow_in_repo_cd(tmp_path: Path) -> None:
         tmp_path,
         hooks=None,
         hooks_json=json.dumps(
-            {
-                "hooks": {
-                    "Stop": [
-                        {"command": "uv run python ci/hooks/check-on-stop.py"}
-                    ]
-                }
-            }
+            {"hooks": {"Stop": [{"command": "uv run python ci/hooks/check-on-stop.py"}]}}
         ),
     )
 
@@ -226,13 +214,7 @@ def test_a_migrated_repo_that_keeps_a_sensitive_raw_hook_stays_strict(
         tmp_path,
         hooks=SENSITIVE_HOOK,
         hooks_json=json.dumps(
-            {
-                "hooks": {
-                    "Stop": [
-                        {"command": "uv run python ci/hooks/check-on-stop.py"}
-                    ]
-                }
-            }
+            {"hooks": {"Stop": [{"command": "uv run python ci/hooks/check-on-stop.py"}]}}
         ),
     )
 
@@ -251,9 +233,7 @@ def test_relaxed_movement_judges_against_the_whole_registered_root_set(
     repo = _make_repo(
         tmp_path,
         hooks=None,
-        hooks_json=json.dumps(
-            {"hooks": {"Stop": [{"command": "check-on-stop.py"}]}}
-        ),
+        hooks_json=json.dumps({"hooks": {"Stop": [{"command": "check-on-stop.py"}]}}),
     )
     extern = tmp_path / "extern" / "dep"
     extern.mkdir(parents=True)

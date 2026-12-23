@@ -109,9 +109,7 @@ def test_bot_never_syncs_the_project(workflow: str) -> None:
         ("run: uv run --no-project python a.py && uv run python b.py", False),
     ],
 )
-def test_bare_uv_run_guard_allows_safe_flags_and_rejects_bare(
-    snippet: str, allowed: bool
-) -> None:
+def test_bare_uv_run_guard_allows_safe_flags_and_rejects_bare(snippet: str, allowed: bool) -> None:
     offenders = _find_bare_uv_run(snippet)
     assert (offenders == []) is allowed, offenders
 

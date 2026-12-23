@@ -225,9 +225,7 @@ def run_in_terminal(
     """
     child_env = dict(env)
     child_env[REQUIRE_PTY_ENV] = "1"
-    terminal = PseudoTerminalProcess(
-        argv, cwd=ROOT, env=child_env, capture=True, rows=50, cols=200
-    )
+    terminal = PseudoTerminalProcess(argv, cwd=ROOT, env=child_env, capture=True, rows=50, cols=200)
     deadline = time.monotonic() + timeout
     try:
         while time.monotonic() < deadline:
@@ -507,7 +505,8 @@ def run_streamed(argv: list[str], env: dict[str, str], log_path: Path) -> int:
             print(line, flush=True)
             log.write(line + "\n")
             log.flush()
-    return proc.wait()
+    code = proc.wait()
+    return code if isinstance(code, int) else 1
 
 
 def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str) -> int:

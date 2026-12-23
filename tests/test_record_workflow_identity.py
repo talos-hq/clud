@@ -13,15 +13,7 @@ from tests.harness.record_workflow_identity import observe
 def test_observe_waits_for_async_workflow_metadata_to_flush(tmp_path: Path) -> None:
     session = "sess-flush"
     agent = "agent-flush"
-    meta_dir = (
-        tmp_path
-        / "projects"
-        / "proj-a"
-        / session
-        / "subagents"
-        / "workflows"
-        / "wf-1"
-    )
+    meta_dir = tmp_path / "projects" / "proj-a" / session / "subagents" / "workflows" / "wf-1"
     meta_path = meta_dir / f"agent-{agent}.meta.json"
 
     def write_delayed() -> None:

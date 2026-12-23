@@ -43,9 +43,7 @@ def _post_agent(state_dir: Path, payload: dict) -> dict:
         return json.loads(resp.read())
 
 
-def _run_pre_tool_use(
-    clud_binary: Path, payload: dict, env: dict[str, str]
-):
+def _run_pre_tool_use(clud_binary: Path, payload: dict, env: dict[str, str]):
     result = process.run(
         [str(clud_binary), "__cmd-scan", "--event", "PreToolUse"],
         input=json.dumps(payload),

@@ -60,7 +60,7 @@ def smoke(wheel: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--wheel-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     return smoke(select_wheel(args.wheel_dir))

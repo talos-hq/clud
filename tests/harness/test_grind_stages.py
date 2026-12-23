@@ -203,9 +203,15 @@ def _script(
     main = {
         "name": "main",
         "steps": [
-            {"tool_use": {"name": "Workflow", "input": {
-                "name": "grind-run", "args": {**STAGED, **args},
-            }}},
+            {
+                "tool_use": {
+                    "name": "Workflow",
+                    "input": {
+                        "name": "grind-run",
+                        "args": {**STAGED, **args},
+                    },
+                }
+            },
             {"text": "GRIND_DONE"},
         ],
     }
@@ -260,9 +266,7 @@ def _all_roles(h: Harness, **landers: list[dict[str, Any]]) -> list[dict[str, An
     return roles
 
 
-def _run(
-    h: Harness, roles: list[dict[str, Any]], *, plan: dict[str, Any] | None
-) -> RunResult:
+def _run(h: Harness, roles: list[dict[str, Any]], *, plan: dict[str, Any] | None) -> RunResult:
     _seed(h)
     _run_facts(h)
     if plan is not None:

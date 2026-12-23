@@ -105,13 +105,12 @@ install_direct() {
 }
 
 sync_from_wheelhouse() (
-  local assets=$1 work cleanup requirements hashed_requirements direct_requirements key archive
+  local assets=$1 work requirements hashed_requirements direct_requirements key archive
   [[ -d "$assets" && -d "${RUNNER_TEMP:-}" ]] || return 1
   [[ "${GITHUB_REPOSITORY_ID:-}" =~ ^[0-9]+$ ]] || return 1
 
   work=$(mktemp -d "$RUNNER_TEMP/clud-wheels.XXXXXX") || return 1
-  printf -v cleanup '%q' "$work"
-  trap "python -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' $cleanup" EXIT
+  trap 'python -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$work"' EXIT
   requirements="$work/requirements.txt"
   hashed_requirements="$work/hashed-requirements.txt"
   direct_requirements="$work/direct-requirements.txt"

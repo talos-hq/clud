@@ -100,9 +100,7 @@ def test_mock_env_launch_never_runs_mcp_venv_install_or_manifest_fetch(
 
     home = Path(mock_env["HOME"])
     attempt_file = home / ".clud" / "cache" / "models" / "manifest.json.last-attempt"
-    assert not attempt_file.exists(), (
-        "mock_env should disable remote models-manifest.json fetches"
-    )
+    assert not attempt_file.exists(), "mock_env should disable remote models-manifest.json fetches"
     bridge_state = home / ".clud" / "state" / "mcp-bridge"
     venv_dirs = list(bridge_state.glob("venv-*")) if bridge_state.is_dir() else []
     assert not venv_dirs, f"unexpected MCP bridge venv created: {venv_dirs}"

@@ -26,16 +26,12 @@ def _clud_binary() -> Path:
     configured = os.environ.get("CLUD_TEST_BINARY")
     if configured:
         return Path(configured)
-    candidate = (
-        Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
-    )
+    candidate = Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
     assert candidate.is_file(), f"clud test binary not found at {candidate}"
     return candidate
 
 
-def _translate(
-    request: dict[str, object], *extra: str
-) -> process.CompletedProcess[object]:
+def _translate(request: dict[str, object], *extra: str) -> process.CompletedProcess[object]:
     return process.run(
         [str(_clud_binary()), "__gemini-client-translate", *extra],
         input=json.dumps(request),
@@ -76,9 +72,7 @@ def test_function_call_and_response_pair_up_across_the_process_seam() -> None:
                 {"role": "user", "parts": [{"text": "read it"}]},
                 {
                     "role": "model",
-                    "parts": [
-                        {"functionCall": {"name": "Read.File", "args": {"path": "a"}}}
-                    ],
+                    "parts": [{"functionCall": {"name": "Read.File", "args": {"path": "a"}}}],
                 },
                 {
                     "role": "user",
@@ -159,9 +153,7 @@ def test_an_untranslatable_user_attachment_is_refused_by_name() -> None:
             "contents": [
                 {
                     "role": "user",
-                    "parts": [
-                        {"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}
-                    ],
+                    "parts": [{"inlineData": {"mimeType": "video/mp4", "data": "AAAA"}}],
                 }
             ]
         },
@@ -174,9 +166,7 @@ def test_an_untranslatable_user_attachment_is_refused_by_name() -> None:
 
 
 def test_a_request_with_no_model_and_no_override_is_refused() -> None:
-    completed = _translate(
-        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
-    )
+    completed = _translate({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})
     assert completed.returncode == 2
     assert "names no model" in completed.stderr
 
@@ -184,9 +174,7 @@ def test_a_request_with_no_model_and_no_override_is_refused() -> None:
 # --- response half: Claude Messages -> Gemini generateContent -----------------
 
 
-def _translate_response(
-    payload: str, *extra: str
-) -> process.CompletedProcess[object]:
+def _translate_response(payload: str, *extra: str) -> process.CompletedProcess[object]:
     return process.run(
         [str(_clud_binary()), "__gemini-client-translate", "--response", *extra],
         input=payload,
@@ -198,8 +186,7 @@ def _translate_response(
 
 def _sse(*events: dict[str, object]) -> str:
     return "".join(
-        f"event: {event.get('type', 'message')}\ndata: {json.dumps(event)}\n\n"
-        for event in events
+        f"event: {event.get('type', 'message')}\ndata: {json.dumps(event)}\n\n" for event in events
     )
 
 

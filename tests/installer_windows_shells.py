@@ -39,19 +39,29 @@ def windows_shell_commands() -> dict[str, list[str]]:
     )
     return {
         "powershell-5.1": [
-            resolved["powershell.exe"], "-NoProfile", "-NonInteractive",
-            "-Command", powershell_lookup,
+            resolved["powershell.exe"],
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            powershell_lookup,
         ],
         "powershell-7": [
-            resolved["pwsh.exe"], "-NoProfile", "-NonInteractive",
-            "-Command", powershell_lookup,
+            resolved["pwsh.exe"],
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            powershell_lookup,
         ],
         "cmd": [
-            resolved["cmd.exe"], "/d", "/c",
+            resolved["cmd.exe"],
+            "/d",
+            "/c",
             "chcp 65001 >nul && where.exe clud && clud --version",
         ],
         "git-bash": [
-            str(bash), "--login", "-c",
+            str(bash),
+            "--login",
+            "-c",
             'cygpath -w "$(command -v clud)"; clud --version',
         ],
     }

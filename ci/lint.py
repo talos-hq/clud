@@ -1,15 +1,69 @@
-"""Lint orchestrator for clud: ruff + banned imports + banned cross tools
+"""Lint orchestrator for clud: ruff + basedpyright + shellcheck + repo guards
 + cargo fmt + clippy."""
 
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import sys
-from pathlib import Path
-
-from ci import process
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from ci import process  # noqa: E402
+
+_SHELL_SKIPPED_PARTS = frozenset(
+    {"tests", "fixtures", "vendor", "_vender", "node_modules", "target"}
+)
+_SHELL_SHEBANG = re.compile(rb"^#!\s*(?:/\S*/env\s+(?:-\S+\s+)*)?(?:/\S*/)?(?:ba|da|k)?sh(?:\s|$)")
+
+
+def tracked_shell_scripts(root: Path = ROOT) -> list[str]:
+    """Tracked `.sh`/`.bash` and extensionless POSIX shell scripts (GATE-021)."""
+    listed = process.run(
+        ["git", "ls-files", "-z"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        return []
+    scripts: list[str] = []
+    for rel in listed.stdout.strip("\0").split("\0"):
+        if not rel:
+            continue
+        posix = PurePosixPath(rel)
+        if _SHELL_SKIPPED_PARTS & set(posix.parts[:-1]):
+            continue
+        full = root / rel
+        if full.is_symlink() or not full.is_file():
+            continue
+        if posix.suffix in {".sh", ".bash"}:
+            scripts.append(rel)
+        elif not posix.suffix:
+            try:
+                with full.open("rb") as handle:
+                    if _SHELL_SHEBANG.match(handle.readline(128)):
+                        scripts.append(rel)
+            except OSError:
+                continue
+    return sorted(scripts)
+
+
+def _run_with_venv_path(cmd: list[str]) -> int:
+    from ci.env import clean_env
+
+    env = clean_env()
+    bin_dir = str(Path(sys.executable).parent)
+    current = env.get("PATH", "")
+    env["PATH"] = f"{bin_dir}{os.pathsep}{current}" if current else bin_dir
+    resolved = shutil.which(cmd[0], path=env["PATH"])
+    argv = [resolved, *cmd[1:]] if resolved else cmd
+    return process.run(argv, cwd=ROOT, env=env).returncode
 
 
 def run(cmd: list[str]) -> int:
@@ -132,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     argv = list(sys.argv[1:] if argv is None else argv)
     static_only = "--static-only" in argv
     host_only = "--host-only" in argv
+    skip_python_tools = "--skip-python-tools" in argv
 
     from ci.env import activate
 
@@ -149,16 +204,23 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     from ci.fetch_fallbacks import main as check_fetch_fallbacks
     from ci.harness_budget import main as check_harness_budget
 
-    # Ordered cheapest-first so the common failure reds out soonest: ruff is a
-    # pure-Python scan (~1s), the two banned-* scans are source greps, and only
-    # then do we pay for a cargo process. The old order put ruff last,
-    # behind fmt.
-    if run([sys.executable, "-m", "ruff", "check", "src", "tests", "ci"]) != 0:
-        return 1
-    # The complexity ratchet (zackees/ci.yml#229, PY-004) covers every tracked
-    # Python file, not just the three trees above: bench/, installer/ and the
-    # bundled tool assets carry C901 noqa baselines too.
-    if run([sys.executable, "-m", "ruff", "check", "--select", "C901", "."]) != 0:
+    # Ordered cheapest-first (GEN-036) so the common failure reds out soonest:
+    # Ruff check + format (~1s), basedpyright (~3s), shellcheck -S info (~1s),
+    # repo source greps, and only then a cargo/soldr process.
+    if not skip_python_tools:
+        if run([sys.executable, "-m", "ruff", "check", "src", "tests", "ci"]) != 0:
+            return 1
+        # The complexity ratchet (zackees/ci.yml#229, PY-004) covers every tracked
+        # Python file, not just the three trees above: bench/, installer/ and the
+        # bundled tool assets carry C901 noqa baselines too.
+        if run([sys.executable, "-m", "ruff", "check", "--select", "C901", "."]) != 0:
+            return 1
+        if run([sys.executable, "-m", "ruff", "format", "--check", "src", "tests", "ci"]) != 0:
+            return 1
+        if run([sys.executable, "-m", "basedpyright"]) != 0:
+            return 1
+    shell_scripts = tracked_shell_scripts(ROOT)
+    if shell_scripts and _run_with_venv_path(["shellcheck", "-S", "info", *shell_scripts]) != 0:
         return 1
     if check_banned_imports() != 0:
         return 1

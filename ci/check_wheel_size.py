@@ -120,8 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.max_mb is None:
         print(
-            f"{len(sized)} wheel(s) measured; no --max-mb given, so nothing "
-            "was enforced.",
+            f"{len(sized)} wheel(s) measured; no --max-mb given, so nothing was enforced.",
             file=sys.stderr,
         )
         return 0

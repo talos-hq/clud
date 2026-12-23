@@ -66,9 +66,7 @@ def add_windows_create_no_window(kwargs: dict) -> None:
     if creationflags & CREATE_NEW_PROCESS_GROUP:
         kwargs["creationflags"] = creationflags
         return
-    kwargs["creationflags"] = creationflags | getattr(
-        process, "CREATE_NO_WINDOW", CREATE_NO_WINDOW
-    )
+    kwargs["creationflags"] = creationflags | getattr(process, "CREATE_NO_WINDOW", CREATE_NO_WINDOW)
 
 
 # Windows STATUS_CONTROL_C_EXIT. Python may report it unsigned (3221225786) or

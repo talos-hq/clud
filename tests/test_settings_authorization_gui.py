@@ -26,9 +26,12 @@ def test_settings_authorization_native_window(tmp_path: Path, action: str) -> No
     if action == "approve":
         existing_root = tmp_path / "existing-user-root"
         existing_root.mkdir()
-        document["safe_rm"]["extra_roots"] = [{
-            "path": str(existing_root.resolve()), "reason": "Existing user decision",
-        }]
+        document["safe_rm"]["extra_roots"] = [
+            {
+                "path": str(existing_root.resolve()),
+                "reason": "Existing user decision",
+            }
+        ]
         settings.write_text(json.dumps(document), encoding="utf-8")
     original = settings.read_bytes()
     expected = json.loads(original)
@@ -44,10 +47,24 @@ def test_settings_authorization_native_window(tmp_path: Path, action: str) -> No
     env.pop("WAYLAND_DISPLAY", None)
     # The driver inherits only this test-owned HOME and talks to a fresh X server.
     result = process.run(
-        ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", sys.executable,
-         "-m", "tests.settings_approval_driver", binary, str(repo), str(settings),
-         action, json.dumps(mutation)],
-        env=env, capture_output=True, text=True, timeout=70,
+        [
+            "xvfb-run",
+            "-a",
+            "-s",
+            "-screen 0 1024x768x24",
+            sys.executable,
+            "-m",
+            "tests.settings_approval_driver",
+            binary,
+            str(repo),
+            str(settings),
+            action,
+            json.dumps(mutation),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=70,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     outcome = json.loads(result.stdout.strip().splitlines()[-1])

@@ -13,15 +13,31 @@ def main() -> None:
     binary, repo, target, action, mutation_json = sys.argv[1:]
     child = process.Popen(
         [binary, "settings", *json.loads(mutation_json)],
-        cwd=repo, stdin=process.DEVNULL, stdout=process.PIPE, stderr=process.PIPE,
+        cwd=repo,
+        stdin=process.DEVNULL,
+        stdout=process.PIPE,
+        stderr=process.PIPE,
         text=True,
     )
     try:
-        window = process.run(
-            ["xdotool", "search", "--sync", "--onlyvisible", "--name",
-             "^clud settings approval$"],
-            capture_output=True, text=True, timeout=20, check=True,
-        ).stdout.strip().splitlines()[0]
+        window = (
+            process.run(
+                [
+                    "xdotool",
+                    "search",
+                    "--sync",
+                    "--onlyvisible",
+                    "--name",
+                    "^clud settings approval$",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+            )
+            .stdout.strip()
+            .splitlines()[0]
+        )
         process.run(["xdotool", "windowfocus", "--sync", window], timeout=10, check=True)
         if action == "changed":
             Path(target).write_text('{"concurrent":true}', encoding="utf-8")
@@ -36,7 +52,8 @@ def main() -> None:
         keys = {"cancel": ["Escape"], "enter": ["Return"]}.get(action, ["Tab", "Return"])
         process.run(
             ["xdotool", "key", "--clearmodifiers", "--delay", "150", *keys],
-            timeout=10, check=True,
+            timeout=10,
+            check=True,
         )
         stdout, stderr = child.communicate(timeout=20)
         print(json.dumps({"returncode": child.returncode, "stdout": stdout, "stderr": stderr}))

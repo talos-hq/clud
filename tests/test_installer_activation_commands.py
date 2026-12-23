@@ -1,4 +1,5 @@
 """Execute the installer's printed commands without inheriting an activated PATH."""
+
 from __future__ import annotations
 
 import os
@@ -19,12 +20,20 @@ from tests.test_installer_native_entry import (
 def install_commands(env: dict[str, str]) -> dict[str, str]:
     result = run_process(
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
-        env=env, capture_output=True, timeout=30, check=False,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert b"activation required" in result.stderr
-    labels = {"Bash/zsh", "fish", "PowerShell", "Git Bash",
-              "Command Prompt (new shell in this terminal)"}
+    labels = {
+        "Bash/zsh",
+        "fish",
+        "PowerShell",
+        "Git Bash",
+        "Command Prompt (new shell in this terminal)",
+    }
     commands = {}
     for line in result.stderr.decode("utf-8").splitlines():
         label, separator, command = line.partition(": ")
@@ -53,8 +62,11 @@ def clud_version() -> bytes:
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shells")
 @pytest.mark.parametrize(
     ("shell", "flags", "label"),
-    [("bash", ["--noprofile", "--norc"], "Bash/zsh"),
-     ("zsh", ["-f"], "Bash/zsh"), ("fish", ["--no-config"], "fish")],
+    [
+        ("bash", ["--noprofile", "--norc"], "Bash/zsh"),
+        ("zsh", ["-f"], "Bash/zsh"),
+        ("fish", ["--no-config"], "fish"),
+    ],
 )
 def test_printed_posix_activation_command(tmp_path: Path, shell: str, flags: list[str], label: str):
     executable = required_shell(shell)
@@ -66,7 +78,10 @@ def test_printed_posix_activation_command(tmp_path: Path, shell: str, flags: lis
     commands = install_commands(env)
     result = run_process(
         [executable, *flags, "-c", commands[label] + "; command -v clud; clud --version"],
-        env=env, capture_output=True, timeout=15, check=False,
+        env=env,
+        capture_output=True,
+        timeout=15,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     version = run_process([str(clud_binary()), "--version"], capture_output=True, check=True).stdout
@@ -79,11 +94,15 @@ def test_printed_powershell_activation_command(windows_install, clud_version: by
     env, destination, commands = windows_install
     command = (
         "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
-        + commands["PowerShell"] + "; (Get-Command clud).Source; clud --version"
+        + commands["PowerShell"]
+        + "; (Get-Command clud).Source; clud --version"
     )
     result = run_process(
         [required_shell(shell), "-NoLogo", "-NoProfile", "-Command", command],
-        env=env, capture_output=True, timeout=30, check=False,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     lines = result.stdout.decode("utf-8").splitlines()
@@ -98,7 +117,10 @@ def test_printed_cmd_activation_opens_activated_child(windows_install, clud_vers
     result = run_process(
         [required_shell("cmd"), "/D", "/V:ON", "/C", command],
         input=b"where clud\r\nclud --version\r\nexit\r\n",
-        env=env, capture_output=True, timeout=30, check=False,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     lines = result.stdout.decode("utf-8", errors="replace").splitlines()
@@ -117,7 +139,10 @@ def test_printed_git_bash_activation_command(windows_install, clud_version: byte
     command = commands["Git Bash"] + '; cygpath -w "$(command -v clud)"; clud --version'
     result = run_process(
         [str(bash), "--noprofile", "--norc", "-c", command],
-        env=env, capture_output=True, timeout=30, check=False,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     lines = result.stdout.decode("utf-8").splitlines()

@@ -546,4 +546,3 @@ def test_zero_step_cancelled_job_never_cancels_sibling_runs_even_with_opt_in(
     )
     assert cancel_calls == []
     assert code == watcher.EXIT_GREEN
-

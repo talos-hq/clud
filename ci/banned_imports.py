@@ -175,15 +175,11 @@ def scan_file(path: Path) -> list[tuple[int, str, str]]:  # noqa: C901
     if command_builders:
         code_only = _rust_code_only(content)
         for name in command_builders:
-            raw_execution = re.compile(
-                rf"\b{re.escape(name)}\s*\.\s*(?:spawn|status|output)\s*\("
-            )
+            raw_execution = re.compile(rf"\b{re.escape(name)}\s*\.\s*(?:spawn|status|output)\s*\(")
             for match in raw_execution.finditer(code_only):
                 line_num = code_only.count("\n", 0, match.start()) + 1
                 line = content.splitlines()[line_num - 1].strip()
-                violations.append(
-                    (line_num, line, "hand std::process::Command to running_process")
-                )
+                violations.append((line_num, line, "hand std::process::Command to running_process"))
 
     return violations
 
@@ -245,9 +241,7 @@ def iter_python_files() -> list[Path]:
     paths: list[Path] = []
     for root, directories, files in os.walk(ROOT):
         directories[:] = [
-            directory
-            for directory in directories
-            if directory not in EXCLUDED_PYTHON_PARTS
+            directory for directory in directories if directory not in EXCLUDED_PYTHON_PARTS
         ]
         paths.extend(Path(root, filename) for filename in files if filename.endswith(".py"))
     return sorted(paths)
@@ -265,20 +259,21 @@ def scan_python_file(path: Path) -> list[tuple[int, str, str]]:
     violations: list[tuple[int, str, str]] = []
     seen: set[int] = set()
     for node in ast.walk(tree):
-        banned = False
+        lineno: int | None = None
         if isinstance(node, ast.Import):
-            banned = any(alias.name == "subprocess" for alias in node.names)
+            if any(alias.name == "subprocess" for alias in node.names):
+                lineno = node.lineno
         elif isinstance(node, ast.ImportFrom):
-            banned = node.module == "subprocess"
+            if node.module == "subprocess":
+                lineno = node.lineno
         elif isinstance(node, ast.Attribute):
-            banned = isinstance(node.value, ast.Name) and node.value.id == "subprocess"
-        if not banned or node.lineno in seen:
+            if isinstance(node.value, ast.Name) and node.value.id == "subprocess":
+                lineno = node.lineno
+        if lineno is None or lineno in seen:
             continue
-        seen.add(node.lineno)
-        line = lines[node.lineno - 1].strip() if node.lineno <= len(lines) else ""
-        violations.append(
-            (node.lineno, line, "use the Python running_process package instead")
-        )
+        seen.add(lineno)
+        line = lines[lineno - 1].strip() if lineno <= len(lines) else ""
+        violations.append((lineno, line, "use the Python running_process package instead"))
     return violations
 
 

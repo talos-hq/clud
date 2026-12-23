@@ -47,21 +47,15 @@ def _fake_clud(tmp_path: Path, stdout_text: str) -> str:
     the launcher only has to be something each platform will exec.
     """
     impl = tmp_path / "fake_clud_impl.py"
-    impl.write_text(
-        f"import sys\nsys.stdout.write({stdout_text!r})\n", encoding="utf-8"
-    )
+    impl.write_text(f"import sys\nsys.stdout.write({stdout_text!r})\n", encoding="utf-8")
     if os.name == "nt":
         # CreateProcess does run `.cmd` (via cmd.exe); it will not run a
         # extension-less script.
         launcher = tmp_path / "fake-clud.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8"
-        )
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8")
     else:
         launcher = tmp_path / "fake-clud"
-        launcher.write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8"
-        )
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8")
         launcher.chmod(0o755)
     return str(launcher)
 
@@ -285,17 +279,13 @@ def test_extract_text_collapses_the_result_echo(bridge) -> None:
 def test_dry_run_returns_the_launch_plan_json(bridge, tmp_path: Path, monkeypatch) -> None:
     fake = _fake_clud(tmp_path, '{"model_provider":"claude","dry_run":true}\n')
     monkeypatch.setenv("CLUD_BIN", fake)
-    result = asyncio.run(
-        bridge.dry_run("hello", _FakeCtx(), backend="codex", model="terra")
-    )
+    result = asyncio.run(bridge.dry_run("hello", _FakeCtx(), backend="codex", model="terra"))
     plan = json.loads(result)
     assert plan["model_provider"] == "claude"
     assert plan["dry_run"] is True
 
 
-def test_run_streams_output_and_appends_exit_code(
-    bridge, tmp_path: Path, monkeypatch
-) -> None:
+def test_run_streams_output_and_appends_exit_code(bridge, tmp_path: Path, monkeypatch) -> None:
     fake = _fake_clud(tmp_path, "hello-from-clud\n")
     monkeypatch.setenv("CLUD_BIN", fake)
     result = asyncio.run(bridge.run("hello", _FakeCtx()))
@@ -312,9 +302,7 @@ def test_run_drains_output_past_the_log_cap(bridge, tmp_path: Path, monkeypatch)
     assert "[clud exited with code 0]" in result
 
 
-def test_run_keeps_a_character_split_across_reads(
-    bridge, tmp_path: Path, monkeypatch
-) -> None:
+def test_run_keeps_a_character_split_across_reads(bridge, tmp_path: Path, monkeypatch) -> None:
     fake = _fake_clud(tmp_path, "a" * 8191 + "\u00e9\n")
     monkeypatch.setenv("CLUD_BIN", fake)
     result = asyncio.run(bridge.run("hello", _FakeCtx()))
@@ -322,9 +310,7 @@ def test_run_keeps_a_character_split_across_reads(
     assert "\ufffd" not in result
 
 
-def test_run_rejects_unknown_backend(
-    bridge, tmp_path: Path, monkeypatch
-) -> None:
+def test_run_rejects_unknown_backend(bridge, tmp_path: Path, monkeypatch) -> None:
     # Pin CLUD_BIN so the run reaches the backend validation instead of
     # failing earlier on a PATH miss (the exec runners have no `clud` on PATH).
     fake = _fake_clud(tmp_path, "hi\n")
@@ -478,14 +464,10 @@ def _failing_clud(tmp_path: Path, stderr_text: str, name: str = "old-clud") -> s
     )
     if os.name == "nt":
         launcher = tmp_path / f"{name}.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8"
-        )
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8")
     else:
         launcher = tmp_path / name
-        launcher.write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8"
-        )
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8")
         launcher.chmod(0o755)
     return str(launcher)
 
@@ -499,9 +481,7 @@ def _health_server(
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    payload = (
-        {"status": "ok", "api_version": "v1"} if health_payload is None else health_payload
-    )
+    payload = {"status": "ok", "api_version": "v1"} if health_payload is None else health_payload
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args) -> None:
@@ -569,9 +549,7 @@ def test_discover_api_rejects_incompatible_future_api_version(
     bridge, tmp_path: Path, monkeypatch
 ) -> None:
     """#2981: bridge must fail fast with upgrade instructions if daemon drops /v1."""
-    server, thread = _health_server(
-        "tok", health_payload={"status": "ok", "api_version": "v2"}
-    )
+    server, thread = _health_server("tok", health_payload={"status": "ok", "api_version": "v2"})
     try:
         port = server.server_address[1]
         state_dir = tmp_path / "state"
@@ -736,14 +714,10 @@ def test_discover_api_retries_with_harness_default_on_antigravity_subcommand_err
     )
     if os.name == "nt":
         launcher = tmp_path / "agy-old-clud.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8"
-        )
+        launcher.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8")
     else:
         launcher = tmp_path / "agy-old-clud"
-        launcher.write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8"
-        )
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{impl}" "$@"\n', encoding="utf-8")
         launcher.chmod(0o755)
 
     monkeypatch.setenv("CLUD_BIN", str(launcher))

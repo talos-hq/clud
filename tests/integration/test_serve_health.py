@@ -60,9 +60,7 @@ def test_serve_health_probe_is_token_gated_and_provider_free(
         assert address.port is not None
 
         def probe(method: str, token: str | None) -> tuple[int, bytes]:
-            connection = http.client.HTTPConnection(
-                address.hostname, address.port, timeout=15
-            )
+            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
             headers = {} if token is None else {"x-api-key": token}
             connection.request(method, "/healthz", headers=headers)
             response = connection.getresponse()

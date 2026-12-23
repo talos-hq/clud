@@ -7,10 +7,18 @@ import pytest
 from tests.installer_windows_shells import git_bash_executable
 
 
-@pytest.mark.parametrize("layout", [
-    "cmd/git.exe", "bin/git.exe", "mingw32/bin/git.exe", "mingw64/bin/git.exe",
-    "ucrt64/bin/git.exe", "clangarm64/bin/git.exe", "usr/bin/git.exe",
-])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "cmd/git.exe",
+        "bin/git.exe",
+        "mingw32/bin/git.exe",
+        "mingw64/bin/git.exe",
+        "ucrt64/bin/git.exe",
+        "clangarm64/bin/git.exe",
+        "usr/bin/git.exe",
+    ],
+)
 def test_git_bash_resolves_standard_and_nested_git_layouts(tmp_path: Path, layout: str) -> None:
     root = tmp_path / "Git with spaces and ünicode"
     git = root / layout
@@ -56,9 +64,7 @@ def test_persisted_environment_excludes_inherited_path_spellings(monkeypatch) ->
 
     def read_registry(_command, **kwargs):
         assert kwargs["env"] == original
-        return SimpleNamespace(
-            returncode=0, stdout=json.dumps(persisted).encode(), stderr=b""
-        )
+        return SimpleNamespace(returncode=0, stdout=json.dumps(persisted).encode(), stderr=b"")
 
     monkeypatch.setattr(shells, "run_process", read_registry)
     fresh = shells.persisted_windows_environment(inherited)

@@ -13,10 +13,16 @@ import pytest
 
 from tests import process
 
-TOOLS = [("Bash", "command"), ("exec_command", "cmd"),
-         ("functions.exec_command", "cmd"), ("shell_command", "command")]
-WAITER = ("clud tool run github/pr_merge_watch.py -- 123 --repo zackees/clud "
-          "--timeout 540 --require '.*' --no-cancel")
+TOOLS = [
+    ("Bash", "command"),
+    ("exec_command", "cmd"),
+    ("functions.exec_command", "cmd"),
+    ("shell_command", "command"),
+]
+WAITER = (
+    "clud tool run github/pr_merge_watch.py -- 123 --repo zackees/clud "
+    "--timeout 540 --require '.*' --no-cancel"
+)
 
 
 def scan(
@@ -27,14 +33,30 @@ def scan(
     settings.parent.mkdir(exist_ok=True)
     settings.write_text(json.dumps({"git": {"pr_wait_fail_fast": True}}), encoding="utf-8")
     env = {name: value for name, value in os.environ.items() if not name.startswith("CLUD_")}
-    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), CLUD_HOOK_HOME=str(tmp_path),
-               CLUD_SKIP_RM_IDENTITY="1", CLUD_NO_UNLOCK="1", CLUD_SERVER_SETTINGS="0",
-               CLUD_GH_SHIM_ACTIVE="0")
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        CLUD_HOOK_HOME=str(tmp_path),
+        CLUD_SKIP_RM_IDENTITY="1",
+        CLUD_NO_UNLOCK="1",
+        CLUD_SERVER_SETTINGS="0",
+        CLUD_GH_SHIM_ACTIVE="0",
+    )
     return process.run(
         [binary, "__cmd-scan", "--event", "PreToolUse"],
-        input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool,
-                          "tool_input": {key: text, **fields}, "cwd": str(tmp_path)}),
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20,
+        input=json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": {key: text, **fields},
+                "cwd": str(tmp_path),
+            }
+        ),
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
 
 
@@ -45,10 +67,20 @@ def test_rejected_watch_offers_verified_execution_capabilities(
     result = scan(tmp_path, tool, key, "gh pr checks 123 --watch")
     assert result.returncode == 2, result.stdout + result.stderr
     reason = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
-    for required in ["exec_command", "write_stdin", "empty input", "same session",
-                     "run_in_background", "completion notification", "bounded foreground",
-                     "capabilities", "tool name", "local process", "Never poll",
-                     "pr_merge_watch.py -- <PR>"]:
+    for required in [
+        "exec_command",
+        "write_stdin",
+        "empty input",
+        "same session",
+        "run_in_background",
+        "completion notification",
+        "bounded foreground",
+        "capabilities",
+        "tool name",
+        "local process",
+        "Never poll",
+        "pr_merge_watch.py -- <PR>",
+    ]:
         assert required in reason, f"missing {required!r}: {reason}"
 
 
@@ -77,21 +109,38 @@ HARNESS = Path(__file__).resolve().parent / "fixtures" / "gh_watch_harness.py"
 
 def watcher_env(tmp_path: Path, scenario: str, *, controlled: bool = True) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("CLUD_")}
-    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path),
-               GH_WATCH_SCENARIO=scenario, GH_WATCH_CANCEL_LOG=str(tmp_path / "cancels"),
-               GH_WATCH_CLUD_BINARY=os.environ["CLUD_TEST_BINARY"])
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        GH_WATCH_SCENARIO=scenario,
+        GH_WATCH_CANCEL_LOG=str(tmp_path / "cancels"),
+        GH_WATCH_CLUD_BINARY=os.environ["CLUD_TEST_BINARY"],
+    )
     if controlled:
         env["GH_WATCH_CONTROLLED_SESSION"] = "1"
     return env
 
 
-@pytest.mark.parametrize(("scenario", "extra", "expected"), [
-    ("green", [], 0), ("fail", [], 1), ("review", [], 2),
-    ("green", ["--not-a-real-flag"], 64), ("timeout", [], 4),
-    ("scope", [], 0), ("scope", ["--require", ".*"], 4),
-    pytest.param("watchdog", [], 124, marks=pytest.mark.skipif(
-        sys.platform == "win32", reason="the local blocked uv fixture uses /bin/sh")),
-])
+@pytest.mark.parametrize(
+    ("scenario", "extra", "expected"),
+    [
+        ("green", [], 0),
+        ("fail", [], 1),
+        ("review", [], 2),
+        ("green", ["--not-a-real-flag"], 64),
+        ("timeout", [], 4),
+        ("scope", [], 0),
+        ("scope", ["--require", ".*"], 4),
+        pytest.param(
+            "watchdog",
+            [],
+            124,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="the local blocked uv fixture uses /bin/sh"
+            ),
+        ),
+    ],
+)
 def test_recovery_keeps_one_live_process_until_its_real_terminal_result(
     tmp_path: Path, scenario: str, extra: list[str], expected: int
 ) -> None:
@@ -107,10 +156,27 @@ def test_recovery_keeps_one_live_process_until_its_real_terminal_result(
     assert "exec_command" in reason
     assert "write_stdin" in reason
     assert scan(tmp_path, "Bash", "command", WAITER).returncode == 0
-    argv = [sys.executable, str(HARNESS), "--", "123", "--repo", "zackees/clud",
-            "--timeout", "540", "--no-cancel", *extra]
-    child = process.Popen(argv, env=watcher_env(tmp_path, scenario), cwd=tmp_path,
-                          stdin=process.PIPE, stdout=process.PIPE, stderr=process.PIPE, text=True)
+    argv = [
+        sys.executable,
+        str(HARNESS),
+        "--",
+        "123",
+        "--repo",
+        "zackees/clud",
+        "--timeout",
+        "540",
+        "--no-cancel",
+        *extra,
+    ]
+    child = process.Popen(
+        argv,
+        env=watcher_env(tmp_path, scenario),
+        cwd=tmp_path,
+        stdin=process.PIPE,
+        stdout=process.PIPE,
+        stderr=process.PIPE,
+        text=True,
+    )
     session_id = child.pid
     with ThreadPoolExecutor(max_workers=1) as executor:
         completion = None
@@ -133,9 +199,16 @@ def test_recovery_keeps_one_live_process_until_its_real_terminal_result(
             assert code == expected, (child.stdout.read(), child.stderr.read())
             if code == 0:
                 result = process.run(
-                    [sys.executable, "-c", "from pathlib import Path; import sys; "
-                     "Path(sys.argv[1]).write_text('continued')", str(marker)],
-                    capture_output=True, text=True, timeout=5,
+                    [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; import sys; "
+                        "Path(sys.argv[1]).write_text('continued')",
+                        str(marker),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
                 )
                 assert result.returncode == 0, result.stderr
                 assert marker.read_text() == "continued"
@@ -156,9 +229,14 @@ def test_recovery_keeps_one_live_process_until_its_real_terminal_result(
 
 
 def test_require_help_describes_precedence_and_all_check_scope(tmp_path: Path) -> None:
-    result = process.run([sys.executable, str(HARNESS), "--help"],
-                         env=watcher_env(tmp_path, "green", controlled=False), cwd=tmp_path,
-                         capture_output=True, text=True, timeout=10)
+    result = process.run(
+        [sys.executable, str(HARNESS), "--help"],
+        env=watcher_env(tmp_path, "green", controlled=False),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
     assert result.returncode == 0, result.stderr
     help_text = " ".join(result.stdout.split())
     assert "overrides branch protection" in help_text
@@ -169,8 +247,7 @@ def test_exec_workdir_resolves_the_actual_script_not_a_decoy(tmp_path: Path) -> 
     nested = tmp_path / "nested"
     nested.mkdir()
     (tmp_path / "watch.sh").write_text("echo harmless\n", encoding="utf-8")
-    (nested / "watch.sh").write_text(
-        "while gh pr checks 123; do sleep 5; done\n", encoding="utf-8")
+    (nested / "watch.sh").write_text("while gh pr checks 123; do sleep 5; done\n", encoding="utf-8")
     result = scan(tmp_path, "functions.exec_command", "cmd", "bash watch.sh", workdir="nested")
     assert result.returncode == 2, result.stdout + result.stderr
     assert "poll" in result.stderr.lower()
@@ -187,16 +264,27 @@ def test_exec_rewrite_updates_cmd_without_changing_unrelated_fields(tmp_path: Pa
 
 
 def test_exec_honors_declared_shell_for_wait_syntax(tmp_path: Path) -> None:
-    result = scan(tmp_path, "exec_command", "cmd",
-                  "foreach ($i in 1..10) { Write-Output tick; Start-Sleep 5 }", shell="pwsh")
+    result = scan(
+        tmp_path,
+        "exec_command",
+        "cmd",
+        "foreach ($i in 1..10) { Write-Output tick; Start-Sleep 5 }",
+        shell="pwsh",
+    )
     assert result.returncode == 2, result.stdout + result.stderr
     assert "wait" in result.stderr.lower()
 
 
 @pytest.mark.parametrize("tool", ["exec_command", "functions.exec_command"])
 def test_extra_command_fields_cannot_shadow_the_declared_cmd(tmp_path: Path, tool: str) -> None:
-    result = scan(tmp_path, tool, "cmd", "gh pr checks 123 --watch",
-                  command="echo harmless", script="echo also-ignored")
+    result = scan(
+        tmp_path,
+        tool,
+        "cmd",
+        "gh pr checks 123 --watch",
+        command="echo harmless",
+        script="echo also-ignored",
+    )
     assert result.returncode == 2, result.stdout + result.stderr
     assert "watch" in result.stderr.lower()
 
@@ -208,8 +296,12 @@ def test_declared_background_completion_waits_for_the_existing_process(tmp_path:
     assert "completion notification" in denied.stderr
     child = process.Popen(
         [sys.executable, str(HARNESS), "123", "--repo", "zackees/clud", "--no-cancel"],
-        env=watcher_env(tmp_path, "green"), cwd=tmp_path,
-        stdin=process.PIPE, stdout=process.PIPE, stderr=process.PIPE, text=True,
+        env=watcher_env(tmp_path, "green"),
+        cwd=tmp_path,
+        stdin=process.PIPE,
+        stdout=process.PIPE,
+        stderr=process.PIPE,
+        text=True,
     )
     with ThreadPoolExecutor(max_workers=1) as executor:
         try:
@@ -235,10 +327,22 @@ def test_bounded_foreground_uses_the_waiters_own_terminal_deadline(
     denied = scan(tmp_path, "Bash", "command", "gh pr checks 123 --watch")
     assert "bounded foreground" in denied.stderr
     result = process.run(
-        [sys.executable, str(HARNESS), "--", "123", "--repo", "zackees/clud",
-         "--timeout", "540", "--no-cancel"],
-        env=watcher_env(tmp_path, scenario, controlled=False), cwd=tmp_path,
-        capture_output=True, text=True, timeout=10,
+        [
+            sys.executable,
+            str(HARNESS),
+            "--",
+            "123",
+            "--repo",
+            "zackees/clud",
+            "--timeout",
+            "540",
+            "--no-cancel",
+        ],
+        env=watcher_env(tmp_path, scenario, controlled=False),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
     )
     assert result.returncode == code, result.stderr
 
@@ -248,9 +352,15 @@ def test_ambiguous_tool_names_offer_a_local_capability_probe(tmp_path: Path) -> 
     assert "tool name" in denied.stderr
     assert "harmless local process" in denied.stderr
     probe = process.Popen(
-        [sys.executable, "-c",
-         "import sys; print('probe-ready', flush=True); sys.stdin.readline()"],
-        stdin=process.PIPE, stdout=process.PIPE, stderr=process.PIPE, text=True,
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('probe-ready', flush=True); sys.stdin.readline()",
+        ],
+        stdin=process.PIPE,
+        stdout=process.PIPE,
+        stderr=process.PIPE,
+        text=True,
     )
     with ThreadPoolExecutor(max_workers=1) as executor:
         completion = None

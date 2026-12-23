@@ -1,4 +1,5 @@
 """Activation repair requires separate consent and permits at most one attempt."""
+
 from __future__ import annotations
 
 import errno
@@ -93,7 +94,9 @@ def setup_home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
 @pytest.mark.parametrize("decision", ["approve", "decline", "conflict_again"])
 @pytest.mark.parametrize("structured", [False, True])
 def test_activation_repair_requires_separate_bounded_consent(
-    tmp_path: Path, decision: str, structured: bool,
+    tmp_path: Path,
+    decision: str,
+    structured: bool,
 ) -> None:
     home, env = setup_home(tmp_path)
     profile = home / ".bashrc"
@@ -123,9 +126,14 @@ def test_activation_repair_requires_separate_bounded_consent(
         assert terminal.output.count(b"Additional activation repair plan:") == 1
         if structured:
             report = terminal_report(terminal)
-            assert report["status"] == {
-                "approve": "complete", "decline": "refused", "conflict_again": "failed",
-            }[decision]
+            assert (
+                report["status"]
+                == {
+                    "approve": "complete",
+                    "decline": "refused",
+                    "conflict_again": "failed",
+                }[decision]
+            )
             assert report["exit_code"] == expected
             assert report["binary_committed"] is True
             assert report["activation_verified"] is (decision == "approve")
@@ -148,9 +156,17 @@ def test_unattended_activation_failure_never_repairs(tmp_path: Path, structured:
         profile.write_text(original)
         profile.chmod(0o600)
     result = run_process(
-        [str(clud_binary()), "--installer", "--install-current", "--yes",
-         *(["--installer-json"] if structured else [])],
-        env=env, capture_output=True, timeout=30, check=False,
+        [
+            str(clud_binary()),
+            "--installer",
+            "--install-current",
+            "--yes",
+            *(["--installer-json"] if structured else []),
+        ],
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 1, result.stderr.decode(errors="replace")
     assert b"activation failed" in result.stderr

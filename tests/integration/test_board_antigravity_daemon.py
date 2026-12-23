@@ -51,9 +51,7 @@ def _daemon_request(state_dir: Path, path: str, payload: dict | None = None) -> 
         return json.loads(resp.read())
 
 
-def _wait_card_state(
-    state_dir: Path, agent_id: str, expected: str, timeout: float = 15.0
-) -> dict:
+def _wait_card_state(state_dir: Path, agent_id: str, expected: str, timeout: float = 15.0) -> dict:
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -274,9 +272,7 @@ def test_centralized_daemon_session_registers_active_lease_and_releases_on_exit(
             env=nested_cen_env,
         )
         assert nested.returncode == 0, nested.stderr
-        assert (
-            _wait_card_state(state_dir, "cen-parent", "active", timeout=5.0)["state"] == "active"
-        )
+        assert _wait_card_state(state_dir, "cen-parent", "active", timeout=5.0)["state"] == "active"
         children = _daemon_request(state_dir, "/v1/board/agents?parent=cen-parent")["agents"]
         assert len(children) == 1
         assert children[0]["id"] != "cen-parent"

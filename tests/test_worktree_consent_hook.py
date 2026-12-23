@@ -210,9 +210,11 @@ def test_a_mention_that_says_no_is_still_denied(world: dict[str, object]) -> Non
         "find stale worktrees that we can purge",
     ):
         assert _prompt(world, text).returncode == 0
-    assert world["daemon"].sets() == [
-        {"session_flag_op": "set", "session_id": SESSION, "key": "worktrees", "value": False}
-    ] * 4
+    assert (
+        world["daemon"].sets()
+        == [{"session_flag_op": "set", "session_id": SESSION, "key": "worktrees", "value": False}]
+        * 4
+    )
     _assert_denied(_worktree_add(world), "has not allowed")
 
 

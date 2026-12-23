@@ -53,9 +53,7 @@ def iter_imported_dll_names(pe_bytes: bytes) -> list[str]:  # noqa: C901
     coff_off = pe_offset + 4
     # IMAGE_FILE_HEADER: 20 bytes. We need SizeOfOptionalHeader to skip past
     # the optional header and find section headers.
-    (_, _, _, _, _, size_of_optional_header, _) = struct.unpack_from(
-        "<HHIIIHH", pe_bytes, coff_off
-    )
+    (_, _, _, _, _, size_of_optional_header, _) = struct.unpack_from("<HHIIIHH", pe_bytes, coff_off)
 
     opt_off = coff_off + 20
     # Magic 0x10b = PE32, 0x20b = PE32+. The offset of the DataDirectories
@@ -180,10 +178,10 @@ def windows_manifest_resource(pe_bytes: bytes) -> bytes | None:  # noqa: C901
     type_entry = lookup(resource_off, 24)  # RT_MANIFEST
     if type_entry is None or not type_entry & 0x8000_0000:
         return None
-    name_entry = lookup(resource_off + (type_entry & 0x7fff_ffff), 1)
+    name_entry = lookup(resource_off + (type_entry & 0x7FFF_FFFF), 1)
     if name_entry is None or not name_entry & 0x8000_0000:
         return None
-    language_off = resource_off + (name_entry & 0x7fff_ffff)
+    language_off = resource_off + (name_entry & 0x7FFF_FFFF)
     _named, ids = struct.unpack_from("<HH", pe_bytes, language_off + 12)
     if ids == 0:
         return None
@@ -257,7 +255,8 @@ def check_wheel(wheel_path: Path) -> list[str]:
 
             errors.extend(check_kitty_wheel(wheel_path))
         exe_members = [
-            name for name in archive.namelist()
+            name
+            for name in archive.namelist()
             if _is_clud_script_exe(name) or _is_kitty_bundle_exe(name)
         ]
         if not exe_members:
@@ -352,7 +351,8 @@ def main(argv: list[str] | None = None) -> int:
         help="check every *.whl in this directory",
     )
     parser.add_argument(
-        "--no-debug-symbols", action="store_true",
+        "--no-debug-symbols",
+        action="store_true",
         help="reject debug symbols in Windows release wheels",
     )
     args = parser.parse_args(argv)

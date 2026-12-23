@@ -699,8 +699,9 @@ def test_cliproxyapi_paren_thinking_suffix_is_accepted_on_the_model_id() -> None
 
 def _built_in_codex_default() -> tuple[str, str]:
     settings = json.loads(
-        (Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/server-settings.json")
-        .read_text(encoding="utf-8")
+        (
+            Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/server-settings.json"
+        ).read_text(encoding="utf-8")
     )
     codex = settings["sections"]["codex"]
     return codex["default_model"], codex["default_effort"]

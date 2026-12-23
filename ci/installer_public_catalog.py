@@ -52,7 +52,9 @@ def catalog_url(mode: str, tag: str) -> str:
     if not VERSION.fullmatch(version) or "-" in version or "+" in version:
         raise ValueError("public release tag must be a stable-form version")
     if mode == "candidate":
-        return f"https://github.com/{REPO}/releases/download/{tag}/installer-candidate-manifest.json"
+        return (
+            f"https://github.com/{REPO}/releases/download/{tag}/installer-candidate-manifest.json"
+        )
     if mode == "released":
         return ONLINE_URL
     raise ValueError("invalid public installer mode")
@@ -78,9 +80,7 @@ def resolve(mode: str, tag: str, os_name: str, arch: str) -> dict:
         raise ValueError("canonical catalog exposes a candidate channel")
     release = next(row for row in catalog["releases"] if row["version"] == version)
     asset = native_row(release, os_name, arch)["asset"]
-    expected_url = (
-        f"https://github.com/{REPO}/releases/download/{tag}/{asset['filename']}"
-    )
+    expected_url = f"https://github.com/{REPO}/releases/download/{tag}/{asset['filename']}"
     if asset["urls"] != [expected_url]:
         raise ValueError("public native asset URL is not fixed to the release tag")
     if len(asset["sha256"]) != 64 or asset["size_bytes"] <= 0:

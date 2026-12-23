@@ -135,9 +135,15 @@ def _workflow_steps(args: dict[str, Any]) -> list[dict[str, Any]]:
     carries no `content_contains` check.
     """
     return [
-        {"tool_use": {"name": "Workflow", "input": {
-            "name": "grind-run", "args": {**STAGED, **args},
-        }}},
+        {
+            "tool_use": {
+                "name": "Workflow",
+                "input": {
+                    "name": "grind-run",
+                    "args": {**STAGED, **args},
+                },
+            }
+        },
         {"text": "grind-run is running in the background; waiting for it to finish"},
     ]
 
@@ -360,9 +366,7 @@ def test_e2e_1_bugs_only_each_lands_on_main_and_the_meta_is_not_hand_closed(
         f"{S1_PROBLEM['evidence']} Refs #{S1_META} "
         f"<!-- grind:followup meta={S1_META} stage=bugs feature-pr=none -->"
     )
-    followup = (
-        f"gh issue create --repo o/r --title {title} --label {FOLLOWUP} --body {body}"
-    )
+    followup = f"gh issue create --repo o/r --title {title} --label {FOLLOWUP} --body {body}"
     launch, wait = _workflow_steps(args)
     main_steps = _chain(
         [
@@ -688,9 +692,7 @@ def test_e2e_2_prompt_feature_auto_merge_bugs_first_then_one_feature_merge_commi
                 ),
                 ("Where do problems go?", "Problems", ["New issue per problem", "Comment"]),
             ),
-            _after(
-                _saw("Stash it"), _bash(f"git -C {repo} stash push -q -u -m {S2_STASH}")
-            ),
+            _after(_saw("Stash it"), _bash(f"git -C {repo} stash push -q -u -m {S2_STASH}")),
             _bash(draft),
             *_workflow_steps(args),
             # Finish, on the workflow's notification turn: the problem comment.
@@ -1143,9 +1145,7 @@ def test_e2e_3_regrouped_epic_decide_later_one_feature_then_bugs_only(  # noqa: 
                 _saw(S3_FEATURE),
                 _ask((S3_PROBLEMS_Q, "Problems", ["New issue per problem", "Comment"])),
             ),
-            _after(
-                _saw("New issue per problem"), _write(_run_path(h), json.dumps(run2, indent=1))
-            ),
+            _after(_saw("New issue per problem"), _write(_run_path(h), json.dumps(run2, indent=1))),
             *_workflow_steps(args2),
             {"text": S3_REPORT2},
         ]

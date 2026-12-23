@@ -15,12 +15,22 @@
 # ignore all attestations.
 version: 1
 lanes:
+  py-static:
+    run: [python, ci/lint.py, --static-only, --attested-rustfmt]
+    stage: lint
+    inputs: ["**/*.py", "**/*.pyi", "**/*.sh", "**/*.bash", pyproject.toml, uv.lock, lint, test, build, push, install, publish, ci-attestations.yml]
   rust:
     run: soldr
     stage: lint
     inputs: ["**/*.rs", "**/Cargo.toml", Cargo.lock, "rust-toolchain*", "**/rust-toolchain*", "**/.rustfmt.toml", "**/rustfmt.toml", "**/clippy.toml", "**/.clippy.toml", "**/.cargo/**", "crates/**", "testbins/**", "dylints/**", "clud-webterm/**", "proto/**", "src/clud/**", "tests/fixtures/**", "docs/architecture/grind.md", "docs/cli-grammar.md", "models/README.md", "bosn/Dockerfile", ".claude/settings.json", ".codex/hooks.json", "ci/**", pyproject.toml, uv.lock, lint, ci-attestations.yml]
 gates:
   rust/all/lint: {lane: rust}
+  python/all/basedpyright: {lane: py-static}
+  python/all/ruff-check: {lane: py-static}
+  python/all/ruff-format: {lane: py-static}
 jobs:
   ci.yml:lint:
     - rust/all/lint
+    - python/all/basedpyright
+    - python/all/ruff-check
+    - python/all/ruff-format

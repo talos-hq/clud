@@ -14,6 +14,9 @@ windows-arm = { target = "aarch64-pc-windows-msvc",   runs-on = "windows-11-arm"
 macos-arm   = { target = "aarch64-apple-darwin",      runs-on = "macos-15",         group = "macos" }
 macos-x64   = { target = "x86_64-apple-darwin",       runs-on = "ubuntu-24.04",     group = "macos" }
 
+[lint]
+job = "static-checks"
+
 [suites]
 static      = { run = "python -m ci.lint --static-only",      required = true }
 lint        = { run = "soldr lint rust --check --cross-dylint", required = true }

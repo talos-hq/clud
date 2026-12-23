@@ -151,8 +151,10 @@ def main() -> int:
         except (OSError, UnicodeDecodeError):
             continue
         for number, line in stray_urls(rel, text):
-            print(f"{rel}:{number}: BANNED published URL outside a fallback list — {REASON}",
-                  file=sys.stderr)
+            print(
+                f"{rel}:{number}: BANNED published URL outside a fallback list — {REASON}",
+                file=sys.stderr,
+            )
             print(f"  {line}", file=sys.stderr)
             total += 1
         if rel in REGISTRIES:

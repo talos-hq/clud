@@ -599,5 +599,3 @@ def test_wait_complete_returns_ok_when_run_finishes_success_despite_zero_step_ca
     monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
     assert run_watch.main(["123", "--repo", "o/r", "--wait-complete"]) == run_watch.EXIT_OK
     assert "GREEN" in capsys.readouterr().out
-
-

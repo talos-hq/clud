@@ -20,6 +20,7 @@ CI_YML = REPO / ".github" / "workflows" / "ci.yml"
 # Kept out of `.py` files so the content check never flags this test itself.
 FIXTURES = REPO / "tests" / "fixtures" / "windows_sensitive"
 
+
 def fixture(name: str) -> str:
     return (FIXTURES / name).read_text(encoding="utf-8")
 
@@ -101,9 +102,7 @@ def test_other_paths_do_not_match(path: str) -> None:
 
 def test_every_pattern_names_a_tracked_file() -> None:
     """A renamed area must not leave a dead pattern behind."""
-    tracked = [
-        p.relative_to(REPO).as_posix() for p in (REPO / "crates").rglob("*") if p.is_file()
-    ]
+    tracked = [p.relative_to(REPO).as_posix() for p in (REPO / "crates").rglob("*") if p.is_file()]
     for pattern in WINDOWS_SENSITIVE_PATHS:
         assert any(sensitive_path(path) == pattern for path in tracked), pattern
 
@@ -111,9 +110,7 @@ def test_every_pattern_names_a_tracked_file() -> None:
 def test_content_detector_flags_the_incident_patterns() -> None:
     assert python_test_hazards(PATH_STUB_TEST) == ["puts an executable stub on PATH"]
     assert python_test_hazards(EXEC_BIT_TEST) == ["checks POSIX execute bits"]
-    assert python_test_hazards(fixture("x_ok.txt")) == [
-        "checks POSIX execute bits"
-    ]
+    assert python_test_hazards(fixture("x_ok.txt")) == ["checks POSIX execute bits"]
 
 
 def test_content_detector_passes_the_portable_patterns() -> None:
@@ -232,7 +229,7 @@ def test_workflow_lists_changed_files_for_pull_requests_and_merge_groups() -> No
     step = step.split("- name:", 1)[0]
     assert "if: github.event_name == 'pull_request' || github.event_name == 'merge_group'" in step
     assert '"$BASE_SHA...$HEAD_SHA"' in step
-    assert 'CHANGED_FILES=' in step
+    assert "CHANGED_FILES=" in step
     # The list must exist before the mode resolves.
     assert static.index("List the pull request's changed files") < static.index(
         "Resolve CI mode and candidate SHA"

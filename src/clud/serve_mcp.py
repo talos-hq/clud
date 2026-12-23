@@ -45,6 +45,26 @@ class GatewayConnection:
         }
 
 
+def _parse_gateway_url(banner: str) -> str:
+    prefix = "clud serve listening at "
+    if not banner.startswith(prefix):
+        raise ValueError("missing startup banner")
+    url = banner.removeprefix(prefix)
+    address = urlsplit(url)
+    if (
+        address.scheme != "http"
+        or address.hostname != "127.0.0.1"
+        or address.username is not None
+        or address.password is not None
+        or not address.port
+        or address.path not in ("", "/")
+        or address.query
+        or address.fragment
+    ):
+        raise ValueError("invalid gateway endpoint")
+    return url
+
+
 class GatewayManager:
     """Keep a gateway reachable by handle and reap it on MCP shutdown."""
 
@@ -89,29 +109,15 @@ class GatewayManager:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                self._drains = [asyncio.create_task(self._discard(self._process.stderr))]
-                line = await asyncio.wait_for(
-                    self._process.stdout.readline(), timeout=_STARTUP_TIMEOUT
-                )
-                prefix = "clud serve listening at "
-                banner = line.decode("utf-8", "replace").strip()
-                if not banner.startswith(prefix):
-                    raise ValueError("missing startup banner")
-                url = banner.removeprefix(prefix)
-                address = urlsplit(url)
-                if (
-                    address.scheme != "http"
-                    or address.hostname != "127.0.0.1"
-                    or address.username is not None
-                    or address.password is not None
-                    or not address.port
-                    or address.path not in ("", "/")
-                    or address.query
-                    or address.fragment
-                ):
-                    raise ValueError("invalid gateway endpoint")
+                stdout = self._process.stdout
+                stderr = self._process.stderr
+                if stdout is None or stderr is None:
+                    raise ValueError("gateway subprocess missing stdout/stderr pipes")
+                self._drains = [asyncio.create_task(self._discard(stderr))]
+                line = await asyncio.wait_for(stdout.readline(), timeout=_STARTUP_TIMEOUT)
+                url = _parse_gateway_url(line.decode("utf-8", "replace").strip())
                 self._connection = GatewayConnection(selection, url, token)
-                self._drains.append(asyncio.create_task(self._discard(self._process.stdout)))
+                self._drains.append(asyncio.create_task(self._discard(stdout)))
                 return self.status()
             except asyncio.CancelledError:
                 with anyio.CancelScope(shield=True):

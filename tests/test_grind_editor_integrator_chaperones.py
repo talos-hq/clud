@@ -394,8 +394,10 @@ def test_a_session_override_can_pick_the_chaperone_model(tmp_path: Path) -> None
     """`models.chaperone` is the legacy name for the fixer's model (#2873)."""
     out = probe(
         tmp_path,
-        {"chaperone:g1": [_verdict("needs_fix", failure_log="red"), MERGED],
-         "chaperone-fix:g1": [FIXED]},
+        {
+            "chaperone:g1": [_verdict("needs_fix", failure_log="red"), MERGED],
+            "chaperone-fix:g1": [FIXED],
+        },
         models={"chaperone": "fable"},
     )
     fix = next(p for p in out["prompts"] if p.get("label", "").startswith("chaperone-fix:g1"))

@@ -32,8 +32,9 @@ def test_a_registry_must_end_with_a_github_owned_url() -> None:
         ' "https://github.com/o/r/releases/latest/download/cu.json"];\n'
     )
     assert guard.registry_problems(RUST, good) == []
-    no_fallback = good.replace("https://github.com/o/r/releases/latest/download/c.json",
-                               "https://mirror.example/c.json")
+    no_fallback = good.replace(
+        "https://github.com/o/r/releases/latest/download/c.json", "https://mirror.example/c.json"
+    )
     assert any("GitHub-owned" in p for p in guard.registry_problems(RUST, no_fallback))
     missing = good.split("\n", 1)[1]
     assert any("INSTALL_CATALOG" in p for p in guard.registry_problems(RUST, missing))

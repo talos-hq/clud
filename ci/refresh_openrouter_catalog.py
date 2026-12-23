@@ -79,7 +79,7 @@ def _reasoning(row: Any, model_id: str) -> dict[str, Any]:
     a capability claim clud may act on, so a silent coercion would be worse
     than no catalog at all.
     """
-    empty = dict.fromkeys(REASONING_KEYS)
+    empty: dict[str, Any] = dict.fromkeys(REASONING_KEYS)
     if row is None:
         return empty
     if not isinstance(row, dict):
@@ -144,14 +144,14 @@ def normalize_row(row: Any, index: int) -> dict[str, Any]:  # noqa: C901
     architecture = row.get("architecture")
     if not isinstance(architecture, dict):
         raise RefreshError(f"{model_id}: missing architecture")
-    modalities, output_modalities = (
-        architecture.get("input_modalities"),
-        architecture.get("output_modalities"),
-    )
+    modalities = architecture.get("input_modalities")
+    output_modalities = architecture.get("output_modalities")
     parameters = row.get("supported_parameters")
-    if not all(
-        isinstance(value, list) and all(isinstance(item, str) for item in value)
-        for value in (modalities, output_modalities, parameters)
+    if (
+        not isinstance(modalities, list)
+        or not isinstance(output_modalities, list)
+        or not isinstance(parameters, list)
+        or not all(isinstance(item, str) for item in (*modalities, *output_modalities, *parameters))
     ):
         raise RefreshError(f"{model_id}: malformed modalities or supported_parameters")
     tools = "tools" in parameters and "tool_choice" in parameters

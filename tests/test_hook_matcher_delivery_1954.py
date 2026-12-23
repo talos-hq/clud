@@ -75,9 +75,7 @@ def _launch_matchers(tmp_path: Path, repo: Path) -> list[str]:
 
 
 def _delivered(matchers: list[str], tool: str) -> bool:
-    return any(
-        m in ("", "*") or re.fullmatch(f"(?:{m})", tool) is not None for m in matchers
-    )
+    return any(m in ("", "*") or re.fullmatch(f"(?:{m})", tool) is not None for m in matchers)
 
 
 def _deliver(

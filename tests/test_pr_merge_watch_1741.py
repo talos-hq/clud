@@ -195,14 +195,21 @@ def _assert_every_gh_call_targets(fake: FakeProcesses, repo: str) -> None:
 def test_fork_selector_is_looked_up_on_origin_not_the_parent(
     watcher, monkeypatch, tmp_path, selector: list[str]
 ) -> None:
-    code, fake = _main(
-        watcher, monkeypatch, tmp_path, selector, "git@github.com:zackees/act2.git"
-    )
+    code, fake = _main(watcher, monkeypatch, tmp_path, selector, "git@github.com:zackees/act2.git")
 
     _assert_every_gh_call_targets(fake, "zackees/act2")
     # An omitted selector means the current branch, as `gh pr checks` reads it.
-    assert ["pr", "view", "feat-x", "--repo", "zackees/act2", "--json", "number",
-            "--jq", ".number"] in fake.gh_calls
+    assert [
+        "pr",
+        "view",
+        "feat-x",
+        "--repo",
+        "zackees/act2",
+        "--json",
+        "number",
+        "--jq",
+        ".number",
+    ] in fake.gh_calls
     assert fake.gh_calls[-1][:3] == ["pr", "view", "7"]
     assert code == watcher.EXIT_GREEN
 

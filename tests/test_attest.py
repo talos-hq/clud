@@ -38,6 +38,12 @@ BUILD_YML = (WORKFLOWS / "_build-target.yml").read_text(encoding="utf-8")
 POLICY_TEXT = attest.POLICY.read_text(encoding="utf-8")
 LINT_JOB = "ci.yml:lint"
 LINT_GATE = "rust/all/lint"
+PY_GATES = (
+    "python/all/basedpyright",
+    "python/all/ruff-check",
+    "python/all/ruff-format",
+)
+ALL_LINT_GATES = (LINT_GATE, *PY_GATES)
 
 
 def _policy() -> Policy:
@@ -49,7 +55,8 @@ def _policy() -> Policy:
 
 def test_policy_lanes_are_exactly_the_producer_lanes() -> None:
     assert set(_policy().lanes) == set(attest.lanes())
-    assert set(attest.lanes()) == {"rust"}
+    assert set(attest.lanes()) == {"py-static", "rust"}
+    assert list(attest.lanes()) == ["py-static", "rust"]
 
 
 EXPECTED_LINT_ARGV = (
@@ -63,9 +70,10 @@ EXPECTED_LINT_ARGV = (
 
 def test_policy_covers_only_the_unified_lint_job() -> None:
     policy = _policy()
-    assert policy.jobs == {LINT_JOB: (LINT_GATE,)}
+    assert policy.jobs == {LINT_JOB: ALL_LINT_GATES}
     assert policy.runs["rust"] == ("soldr", "lint")
     assert policy.stages["rust"] == "lint"
+    assert policy.stages["py-static"] == "lint"
 
 
 def test_rust_lane_matches_the_hosted_lint_job() -> None:
@@ -260,11 +268,29 @@ def _plan(root: Path, **kwargs: object) -> dict[str, bool]:
 
 @pytestmark_git
 def test_a_passing_lane_stamps_its_gates_and_skips_lint_job(repo: Path) -> None:
+    Repo(repo).lane("py-static").run(list(PASS))
     Repo(repo).lane("rust").run(list(PASS))
     gates = {a.gate for a in Trailers.parse(_git(repo, "log", "-1", "--format=%B")).attestations}
-    assert gates == {LINT_GATE}
+    assert gates == set(ALL_LINT_GATES)
     plan = _plan(repo)
     assert plan == {LINT_JOB: True}
+
+
+def test_gen_036_fail_fast_stops_before_rust_when_py_static_fails(repo: Path) -> None:
+    ran: list[str] = []
+
+    def runner(name: str) -> attest.LaneResult:
+        ran.append(name)
+        if name == "py-static":
+            return attest.LaneResult(name, 1, 1)
+        return attest.LaneResult(name, 0, 1)
+
+    rc = attest.attest(["py-static", "rust"], root=repo, run=runner, ledger_root=repo / "ledger")
+    assert rc == 1
+    assert ran == ["py-static"]
+    assert attest.classify_outcome(0) == "ok"
+    assert attest.classify_outcome(1) == "command_failed"
+    assert attest.classify_outcome(1, worker_fault=True) == "worker_fault"
 
 
 @pytestmark_git
@@ -498,6 +524,7 @@ def test_untrusted_heads_skip_nothing(
 @pytestmark_git
 def test_the_base_policy_judges_not_the_head(repo: Path) -> None:
     """The base's policy decides which gates a job needs, whatever the head says."""
+    Repo(repo).lane("py-static").run(list(PASS))
     Repo(repo).lane("rust").run(list(PASS))
     assert _plan(repo)[LINT_JOB] is True
     message = "\n".join(

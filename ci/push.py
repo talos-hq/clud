@@ -45,11 +45,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
+from ci.attest import OutcomeKind, classify_outcome
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_SLUG = "talos-hq/clud"
 PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
-HOST_LANES = ("rust",)
+HOST_LANES = ("py-static", "rust")
 CROSS_LANES: tuple[str, ...] = ()
 PROTECTED = ("main", "master")
 EX_TEMPFAIL = 75
@@ -212,13 +213,17 @@ def _offload_remote_gate(
         return None
     code = runner(remote_gate_argv(remote_gate, root, environ))
     if code == EX_TEMPFAIL:
-        print("Dells unavailable or draining; falling back to local ./push", file=sys.stderr)
+        outcome: OutcomeKind = classify_outcome(code, worker_fault=True)
+        print(
+            f"Dells unavailable or draining (outcome_kind={outcome}); falling back to local ./push",
+            file=sys.stderr,
+        )
         return None
     return code if code != 0 else None
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(prog="./push", description=__doc__.split("\n\n", 1)[0])
+    ap = argparse.ArgumentParser(prog="./push", description=(__doc__ or "").split("\n\n", 1)[0])
     ap.add_argument("--cross", action="store_true", help="also attest the cross Dylint lanes")
     ap.add_argument("--test", action="store_true", help="also run `bash test --host` after lint")
     ap.add_argument("--local", action="store_true", help="skip remote offload and run locally")
@@ -306,8 +311,11 @@ def _execute_steps(
                 continue
         code = run(step.argv)
         if code != 0:
+            outcome = classify_outcome(code, worker_fault=code == EX_TEMPFAIL)
             print(
-                f"./push: {step.name} failed (exit {code}); nothing after it ran", file=sys.stderr
+                f"./push: {step.name} failed (exit {code}, outcome_kind={outcome}); "
+                "nothing after it ran",
+                file=sys.stderr,
             )
             return 1
     return 0

@@ -177,9 +177,7 @@ def test_repo_worktree_occupancy_conflicts_and_sibling_worktrees(
 
     with _isolated_board_daemon(bridge, clud_binary, mock_env, tmp_path, monkeypatch):
         # Main agent claims sub_a inside clud-main.
-        main_card = json.loads(
-            asyncio.run(bridge.board_status("editing crate a", cwd=str(sub_a)))
-        )
+        main_card = json.loads(asyncio.run(bridge.board_status("editing crate a", cwd=str(sub_a))))
         assert main_card["state"] == "active"
         assert main_card["repo"] == "talos-hq/clud"
         assert Path(main_card["worktree"]).resolve() == repo.resolve()
@@ -390,9 +388,9 @@ def test_daemon_session_kill_releases_lease_immediately(
 
         asyncio.run(bridge.session_kill(session_id, _FakeCtx()))
         assert _wait_card_state(bridge, session_id, "idle", timeout=5.0)["state"] == "idle"
-        active_repos = json.loads(
-            asyncio.run(bridge.board_repos(cwd=str(repo), active_only=True))
-        )["repos"]
+        active_repos = json.loads(asyncio.run(bridge.board_repos(cwd=str(repo), active_only=True)))[
+            "repos"
+        ]
         assert active_repos == []
 
 
@@ -458,9 +456,7 @@ def test_foreground_clud_registers_and_releases_board_lease_on_exit(
         assert children[0]["state"] == "idle"
 
 
-def _run_hook(
-    clud_binary: Path, event: str, payload: dict[str, object], env: dict[str, str]
-):
+def _run_hook(clud_binary: Path, event: str, payload: dict[str, object], env: dict[str, str]):
     result = process.run(
         [str(clud_binary), "__cmd-scan", "--event", event],
         input=json.dumps(payload),
@@ -529,9 +525,7 @@ def test_interactive_pty_hooks_renew_move_warn_and_release_lease(
         # 2. Externally release lease while throttle stamp stays fresh;
         #    PostToolUse MUST be suppressed and leave the card idle.
         _post_board_agent(state_dir, {"id": "pty-interactive-1", "release": True})
-        assert (
-            _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)["state"] == "idle"
-        )
+        assert _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)["state"] == "idle"
         _run_hook(
             clud_binary,
             "PostToolUse",
@@ -594,9 +588,7 @@ def test_interactive_pty_hooks_renew_move_warn_and_release_lease(
             == "active"
         )
         _run_hook(clud_binary, "SessionEnd", {"cwd": str(repo1)}, hook_env)
-        assert (
-            _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)["state"] == "idle"
-        )
+        assert _wait_card_state(bridge, "pty-interactive-1", "idle", timeout=5.0)["state"] == "idle"
         assert list((state_dir / "board-hook-throttle").glob("*.ts")) == []
 
 

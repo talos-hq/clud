@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-template="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/INSTRUCTIONS.md"
+template="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)/INSTRUCTIONS.md"
 shared_dir="${XDG_CONFIG_HOME:-$HOME/.config}/agent-directives"
 shared_file="$shared_dir/INSTRUCTIONS.md"
 codex_file="${CODEX_HOME:-$HOME/.codex}/AGENTS.md"

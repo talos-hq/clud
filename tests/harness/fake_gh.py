@@ -392,9 +392,7 @@ def _issue_json(state: dict, number: str) -> dict | None:
         "url": _issue_url(state, number),
         "labels": [{"name": n} for n in issue.get("labels", [])],
         "assignees": [{"login": n} for n in issue.get("assignees", [])],
-        "comments": [
-            {"id": c["id"], "body": c.get("body", "")} for c in issue.get("comments", [])
-        ],
+        "comments": [{"id": c["id"], "body": c.get("body", "")} for c in issue.get("comments", [])],
     }
 
 
@@ -619,22 +617,38 @@ def _graphql_merge(path: Path, state: dict, argv: list[str]) -> int | None:
         snapshot = snapshots.pop(0) if len(snapshots) > 1 else (snapshots[0] if snapshots else {})
         _save(path, state)
         entry_state = snapshot.get("entry")
-        entry = {"state": entry_state, "position": snapshot.get("position"),
-                 "headCommit": None} if entry_state else None
+        entry = (
+            {"state": entry_state, "position": snapshot.get("position"), "headCommit": None}
+            if entry_state
+            else None
+        )
         # A queue *removal* is only readable when the timeline's last node carries
         # the reason and its timestamp (#2266): an empty `mergeQueueEntry` with no
         # removal node is an unreadable sample, not an ejection, and merge-watch
         # treats it as such. A fixture asks for one with `removed` on the snapshot.
         removal = snapshot.get("removed")
-        nodes = ([{"reason": removal.get("reason"), "createdAt": removal.get("createdAt")}]
-                 if isinstance(removal, dict) else [])
-        value = {"state": snapshot.get("state", "OPEN"), "baseRefName": pr.get("base", "main"),
-                 "autoMergeRequest": None, "mergeQueueEntry": entry,
-                 "timelineItems": {"nodes": nodes}}
+        nodes = (
+            [{"reason": removal.get("reason"), "createdAt": removal.get("createdAt")}]
+            if isinstance(removal, dict)
+            else []
+        )
+        value = {
+            "state": snapshot.get("state", "OPEN"),
+            "baseRefName": pr.get("base", "main"),
+            "autoMergeRequest": None,
+            "mergeQueueEntry": entry,
+            "timelineItems": {"nodes": nodes},
+        }
         return _emit(argv, {"data": {"repository": {"pullRequest": value}}})
     if "enqueuePullRequest" in query:
-        pr = next((p for p in state.get("prs", [])
-                   if f"{_repo(state)}#{p['number']}" == fields.get("id")), None)
+        pr = next(
+            (
+                p
+                for p in state.get("prs", [])
+                if f"{_repo(state)}#{p['number']}" == fields.get("id")
+            ),
+            None,
+        )
         if pr is None or pr.get("head_oid") != fields.get("sha"):
             return _emit(argv, {"errors": [{"message": "head changed"}]})
         if _needs_review(state, pr) and not pr.get("approved"):
@@ -644,12 +658,18 @@ def _graphql_merge(path: Path, state: dict, argv: list[str]) -> int | None:
         return _emit(argv, {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "entry"}}}})
     if "pullRequest(number:" in query and "headRefOid" in query:
         pr = _find_pr(state, str(fields.get("number", "")))
-        value = None if pr is None else {
-            "id": f"{_repo(state)}#{pr['number']}", "state": pr.get("state", "OPEN"),
-            "isDraft": pr.get("draft", False), "headRefOid": pr.get("head_oid"),
-            "baseRefName": pr.get("base", "main"),
-            "mergeQueueEntry": {"id": "entry"} if pr.get("queued") else None,
-        }
+        value = (
+            None
+            if pr is None
+            else {
+                "id": f"{_repo(state)}#{pr['number']}",
+                "state": pr.get("state", "OPEN"),
+                "isDraft": pr.get("draft", False),
+                "headRefOid": pr.get("head_oid"),
+                "baseRefName": pr.get("base", "main"),
+                "mergeQueueEntry": {"id": "entry"} if pr.get("queued") else None,
+            }
+        )
         return _emit(argv, {"data": {"repository": {"pullRequest": value}}})
     if "mergeQueue(branch:" in query:
         queue = {"id": "queue"} if fields.get("base") in state.get("queue_branches", []) else None
@@ -1167,9 +1187,12 @@ def _pr(path: Path, state: dict, argv: list[str]) -> int:  # noqa: C901
 
 def _release_json(state: dict, tag: str, value: dict) -> dict:
     return {
-        "tagName": tag, "name": tag, "isDraft": False,
+        "tagName": tag,
+        "name": tag,
+        "isDraft": False,
         "url": f"https://github.com/{_repo(state)}/releases/tag/{tag}",
-        "publishedAt": None, **value,
+        "publishedAt": None,
+        **value,
     }
 
 
@@ -1192,8 +1215,10 @@ def _release_observation(path: Path, state: dict, argv: list[str], tag: str) -> 
     after = transition.get("after")
     if not isinstance(after, int) or isinstance(after, bool) or after < 0:
         return
-    views = sum(call[:2] == ["release", "view"] and _release_tag(call) == tag
-                for call in state.get("calls", []))
+    views = sum(
+        call[:2] == ["release", "view"] and _release_tag(call) == tag
+        for call in state.get("calls", [])
+    )
     if views > after:
         state["releases"][tag] = _release_json(state, tag, transition.get("release", {}))
         _save(path, state)
@@ -1211,10 +1236,15 @@ def _release(path: Path, state: dict, argv: list[str]) -> int:
             print("release already exists", file=sys.stderr)
             return 1
         draft = "--draft" in argv
-        releases[tag] = _release_json(state, tag, {
-            "name": _flag(argv, "--title") or tag, "isDraft": draft,
-            "publishedAt": None if draft else _now(),
-        })
+        releases[tag] = _release_json(
+            state,
+            tag,
+            {
+                "name": _flag(argv, "--title") or tag,
+                "isDraft": draft,
+                "publishedAt": None if draft else _now(),
+            },
+        )
         _save(path, state)
         print(releases[tag]["url"])
         return 0
@@ -1236,8 +1266,14 @@ def _release_api(state: dict, argv: list[str], parts: list[str], method: str) ->
     values = []
     for tag in tags:
         release = _release_json(state, tag, releases[tag])
-        values.append({"tag_name": tag, "draft": release["isDraft"],
-                       "published_at": release["publishedAt"], "html_url": release["url"]})
+        values.append(
+            {
+                "tag_name": tag,
+                "draft": release["isDraft"],
+                "published_at": release["publishedAt"],
+                "html_url": release["url"],
+            }
+        )
     return _emit(argv, values if len(parts) == 4 else values[0])
 
 

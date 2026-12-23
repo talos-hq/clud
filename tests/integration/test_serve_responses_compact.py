@@ -155,9 +155,9 @@ def test_serve_codex_answers_responses_compact(
         streaming = dict(payload, stream=True)
         status, body = _call(address, "/v1/responses/compact", streaming, token)
         assert status == 400, body
-        assert "Streaming not supported for compact responses" in json.loads(body)["error"][
-            "message"
-        ]
+        assert (
+            "Streaming not supported for compact responses" in json.loads(body)["error"]["message"]
+        )
         assert len(upstream.requests) == 1
     finally:
         if child.poll() is None:

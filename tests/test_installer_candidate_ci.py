@@ -207,10 +207,14 @@ def test_distribution_matrix_runs_every_required_architecture_on_matching_hosts(
     )
     assert len(rows) == 8
     assert {(distro, arch) for distro, arch, *_ in rows} == {
-        ("archlinux", "x86_64"), ("alpine", "x86_64"),
-        ("ubuntu", "x86_64"), ("ubuntu", "aarch64"),
-        ("debian", "x86_64"), ("debian", "aarch64"),
-        ("fedora", "x86_64"), ("fedora", "aarch64"),
+        ("archlinux", "x86_64"),
+        ("alpine", "x86_64"),
+        ("ubuntu", "x86_64"),
+        ("ubuntu", "aarch64"),
+        ("debian", "x86_64"),
+        ("debian", "aarch64"),
+        ("fedora", "x86_64"),
+        ("fedora", "aarch64"),
     }
     for _distro, arch, runner, docker_platform, target, image in rows:
         assert runner == ("ubuntu-24.04-arm" if arch == "aarch64" else "ubuntu-24.04")
@@ -348,7 +352,11 @@ def test_native_candidate_installs_by_name_and_writes_host_evidence(
         fixture_asset.write_bytes(original_asset)
 
     assert_public_latest_install(
-        binary, env, destination, version, metadata["sha256"],
+        binary,
+        env,
+        destination,
+        version,
+        metadata["sha256"],
         Path(os.environ["CLUD_CANDIDATE_EVIDENCE"]).with_suffix(".latest.terminal.log"),
     )
     if actual_os == "windows":
@@ -409,6 +417,4 @@ def test_candidate_chain_follows_its_parent_result_not_an_inherited_skip(
     ).read_text(encoding="utf-8")
     body = workflow.split(f"\n  {job}:\n", 1)[1].split("\n  candidate-", 1)[0]
     assert f"    needs: {parent}\n" in body
-    assert (
-        f"    if: always() && !cancelled() && needs.{parent}.result == 'success'\n" in body
-    )
+    assert f"    if: always() && !cancelled() && needs.{parent}.result == 'success'\n" in body

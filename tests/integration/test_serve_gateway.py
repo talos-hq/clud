@@ -373,9 +373,7 @@ def test_serve_answers_openai_chat_completions(
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
             "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": claude.url.replace("http://", "https://"),
-            "CLUD_TEST_UNIFIED_ANTHROPIC_UPSTREAM_URL": claude.url.replace(
-                "http://", "https://"
-            ),
+            "CLUD_TEST_UNIFIED_ANTHROPIC_UPSTREAM_URL": claude.url.replace("http://", "https://"),
             # The test-upstream override is all-or-nothing, so every route needs
             # a fake even though this test only exercises Claude.
             "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": openrouter.url.replace(
@@ -599,9 +597,7 @@ def test_serve_anthropic_compat_providers_route_by_model(
             "no_proxy": "127.0.0.1,localhost",
             "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": claude.url.replace("http://", "https://"),
             "CLUD_TEST_UNIFIED_ANTHROPIC_UPSTREAM_URL": claude.url.replace("http://", "https://"),
-            "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": deepseek.url.replace(
-                "http://", "https://"
-            ),
+            "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": deepseek.url.replace("http://", "https://"),
             "CLUD_TEST_UNIFIED_OPENROUTER_UPSTREAM_URL": openrouter.url.replace(
                 "http://", "https://"
             ),
@@ -744,9 +740,7 @@ def test_serve_applies_payload_rules_to_the_upstream_body(
             "CLUD_TEST_UNIFIED_ANTHROPIC_UPSTREAM_URL": claude.url.replace("http://", "https://"),
             # The unified seam is all-or-nothing: one missing URL sends the
             # launch at the real providers.
-            "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": deepseek.url.replace(
-                "http://", "https://"
-            ),
+            "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": deepseek.url.replace("http://", "https://"),
             "CLUD_TEST_UNIFIED_KIMI_UPSTREAM_URL": kimi.url.replace("http://", "https://"),
             "CLUD_TEST_UNIFIED_OPENROUTER_UPSTREAM_URL": openrouter.url.replace(
                 "http://", "https://"
@@ -864,9 +858,7 @@ def test_serve_applies_payload_rules_to_the_translated_chat_body(
             "CLUD_TEST_UNIFIED_ANTHROPIC_UPSTREAM_URL": claude.url.replace("http://", "https://"),
             # The unified seam is all-or-nothing: one missing URL sends the
             # launch at the real providers.
-            "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": deepseek.url.replace(
-                "http://", "https://"
-            ),
+            "CLUD_TEST_UNIFIED_DEEPSEEK_UPSTREAM_URL": deepseek.url.replace("http://", "https://"),
             "CLUD_TEST_UNIFIED_KIMI_UPSTREAM_URL": kimi.url.replace("http://", "https://"),
             "CLUD_TEST_UNIFIED_OPENROUTER_UPSTREAM_URL": openrouter.url.replace(
                 "http://", "https://"

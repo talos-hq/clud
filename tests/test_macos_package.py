@@ -99,7 +99,7 @@ def test_app_installs_from_a_pristine_helper_beside_the_bound_main_executable(tm
     contents = app / "Contents"
     assert (contents / "MacOS" / "clud").read_bytes() == universal.read_bytes()
     assert (contents / "Helpers" / "clud").read_bytes() == universal.read_bytes()
-    assert "Contents/Helpers/clud\" --installer" in pkg.README
+    assert 'Contents/Helpers/clud" --installer' in pkg.README
 
 
 def test_offline_block_restarts_the_ticket_daemons_before_the_gate_runs(monkeypatch) -> None:
@@ -108,14 +108,16 @@ def test_offline_block_restarts_the_ticket_daemons_before_the_gate_runs(monkeypa
     calls: list[list[str]] = []
     monkeypatch.setattr(pkg, "_require", lambda command, *a, **k: calls.append(command) or "")
     monkeypatch.setattr(pkg, "_quiet", lambda command, **k: calls.append(command) or (0, ""))
-    monkeypatch.setattr(pkg.socket, "getaddrinfo",
-                        lambda host, port: [(None, None, None, "", ("127.0.0.1", port))])
+    monkeypatch.setattr(
+        pkg.socket, "getaddrinfo", lambda host, port: [(None, None, None, "", ("127.0.0.1", port))]
+    )
     with pkg.ticket_service_blocked():
         inside = list(calls)
     kills = [c[-1] for c in inside if c[:3] == ["sudo", "killall", "-9"]]
     assert kills == list(pkg.TICKET_DAEMONS)
     assert inside.index(["sudo", "tee", "-a", "/etc/hosts"]) < inside.index(
-        ["sudo", "killall", "-9", "syspolicyd"])
+        ["sudo", "killall", "-9", "syspolicyd"]
+    )
 
 
 def test_installer_result_is_found_among_interleaved_progress_lines() -> None:
@@ -124,7 +126,7 @@ def test_installer_result_is_found_among_interleaved_progress_lines() -> None:
     output = f"Selected version: 2.8.70\n{result}\n# >>> clud installer PATH >>>\nnot json {{\n"
     assert pkg.installer_result(output)["status"] == "complete"
     # Proof run 44832773691: no newline after the JSON, stderr glued on.
-    glued = f"{result}Selected version: 2.8.70\ncase \"$PATH\" in {{\n"
+    glued = f'{result}Selected version: 2.8.70\ncase "$PATH" in {{\n'
     assert pkg.installer_result(glued)["version"] == "2.8.70"
     with pytest.raises(pkg.SigningError, match="no clud-installer-result/v1 line"):
         pkg.installer_result('{"schema":"other"}\nprogress\n')

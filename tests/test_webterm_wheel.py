@@ -93,7 +93,7 @@ def test_webterm_input_digest_tracks_source_and_ignores_target_dir(tmp_path) -> 
     assert d1 == d2
 
     # Any change in source, target, profile, or rustc version must change the digest.
-    (src / "src" / "main.rs").write_text("fn main() { println!(\"hi\"); }\n", encoding="utf-8")
+    (src / "src" / "main.rs").write_text('fn main() { println!("hi"); }\n', encoding="utf-8")
     assert webterm_input_digest(src, "x86_64-pc-windows-msvc", "debug", "rustc 1.98.1") != d1
     assert webterm_input_digest(src, "aarch64-pc-windows-msvc", "debug", "rustc 1.98.1") != d1
     assert webterm_input_digest(src, "x86_64-pc-windows-msvc", "release", "rustc 1.98.1") != d1

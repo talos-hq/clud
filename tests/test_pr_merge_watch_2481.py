@@ -33,12 +33,24 @@ def test_without_an_entry_time_every_run_counts() -> None:
 
 
 def test_queue_state_reads_enqueued_at() -> None:
-    data = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-        "mergeQueueEntry": {"state": "AWAITING_CHECKS", "position": 1,
-                            "enqueuedAt": "2026-10-31T22:30:00Z", "headCommit": {"oid": "abc"}},
-        "timelineItems": {"nodes": []},
-    }}}}
+    data = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": {
+                        "state": "AWAITING_CHECKS",
+                        "position": 1,
+                        "enqueuedAt": "2026-10-31T22:30:00Z",
+                        "headCommit": {"oid": "abc"},
+                    },
+                    "timelineItems": {"nodes": []},
+                }
+            }
+        }
+    }
     state = watcher.parse_queue_state(data)
     assert state is not None
     assert state.enqueued_at == ENQUEUED

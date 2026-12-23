@@ -240,9 +240,7 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
     rel_new, map_new = _full_release("2.8.78")
     rel_old, map_old = _full_release("2.8.77")
     blobs = {**map_old, **map_new}
-    prior = releases_manifest_from_releases(
-        [rel_new, rel_old], "2.8.78", lambda url: blobs[url]
-    )
+    prior = releases_manifest_from_releases([rel_new, rel_old], "2.8.78", lambda url: blobs[url])
 
     fetched: list[str] = []
 
@@ -260,14 +258,30 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
 @pytest.mark.parametrize(
     "corrupt",
     [
-        {"kind": "ReleaseCatalog", "schema_version": 1, "tool": "clud",
-         "online_url": RELEASES_MANIFEST_URL, "channels": None, "releases": []},
-        {"kind": "ReleaseCatalog", "schema_version": 1, "tool": "clud",
-         "online_url": RELEASES_MANIFEST_URL, "channels": {"latest-stable": "2.8.77"},
-         "releases": None},
-        {"kind": "ReleaseCatalog", "schema_version": 1, "tool": "clud",
-         "online_url": RELEASES_MANIFEST_URL, "channels": {"latest-stable": "2.8.77"},
-         "releases": [{"version": "2.8.77", "packages": None}]},
+        {
+            "kind": "ReleaseCatalog",
+            "schema_version": 1,
+            "tool": "clud",
+            "online_url": RELEASES_MANIFEST_URL,
+            "channels": None,
+            "releases": [],
+        },
+        {
+            "kind": "ReleaseCatalog",
+            "schema_version": 1,
+            "tool": "clud",
+            "online_url": RELEASES_MANIFEST_URL,
+            "channels": {"latest-stable": "2.8.77"},
+            "releases": None,
+        },
+        {
+            "kind": "ReleaseCatalog",
+            "schema_version": 1,
+            "tool": "clud",
+            "online_url": RELEASES_MANIFEST_URL,
+            "channels": {"latest-stable": "2.8.77"},
+            "releases": [{"version": "2.8.77", "packages": None}],
+        },
     ],
 )
 def test_corrupt_cached_manifest_falls_back_cleanly(corrupt: dict) -> None:

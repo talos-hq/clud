@@ -71,9 +71,7 @@ def _plan_phase(h: Harness, mode: str | None = None) -> None:
     run.write_text(json.dumps(facts), encoding="utf-8")
 
 
-def _script(
-    h: Harness, children: list[int], planner_steps: list[dict[str, Any]]
-) -> dict[str, Any]:
+def _script(h: Harness, children: list[int], planner_steps: list[dict[str, Any]]) -> dict[str, Any]:
     goals = [{"id": str(n), "title": f"child {n}", "brief": f"do {n}"} for n in children]
     args = {
         "repo": str(h.repo),

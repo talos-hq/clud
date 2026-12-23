@@ -91,9 +91,7 @@ def _write(
     rows = [record_line(info.filename, data) for info, data in entries if not info.is_dir()]
     rows.append(f"{record_info.filename},,")
     record = ("\n".join(rows) + "\n").encode()
-    with tempfile.NamedTemporaryFile(
-        dir=destination.parent, suffix=".whl", delete=False
-    ) as handle:
+    with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".whl", delete=False) as handle:
         temporary = Path(handle.name)
     try:
         with zipfile.ZipFile(
@@ -143,9 +141,7 @@ def rewrite_wheel(
     _write(wheel, [*kept, *added], record_info, compresslevel)
 
 
-def write_wheel(
-    destination: Path, members: Iterable[tuple[str, bytes, int | None]]
-) -> None:
+def write_wheel(destination: Path, members: Iterable[tuple[str, bytes, int | None]]) -> None:
     """Create a wheel from `(name, data, mode)` members; RECORD is generated."""
     entries = [new_entry(name, data, mode) for name, data, mode in members]
     record_name = f"{dist_info_dir(info.filename for info, _ in entries)}/RECORD"

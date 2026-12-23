@@ -1029,9 +1029,7 @@ def test_session_tools_catch_transport_errors(bridge, monkeypatch, tmp_path) -> 
     assert started["ok"] is False
     assert "transport error" in started["message"]
 
-    ran = _result(
-        _run(bridge.run_json("hello", _FakeCtx(), backend="codex", cwd=str(tmp_path)))
-    )
+    ran = _result(_run(bridge.run_json("hello", _FakeCtx(), backend="codex", cwd=str(tmp_path))))
     assert ran["ok"] is False
     assert "transport error" in ran["message"]
 

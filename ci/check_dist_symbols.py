@@ -112,9 +112,7 @@ def elf_debug_sections(data: bytes) -> list[str]:
     return found
 
 
-def _macho_segment_debug(
-    data: bytes, offset: int, endian: str, is_64: bool
-) -> list[str]:
+def _macho_segment_debug(data: bytes, offset: int, endian: str, is_64: bool) -> list[str]:
     segname = data[offset + 8 : offset + 24].split(b"\x00", 1)[0].decode("ascii", errors="replace")
     found: list[str] = []
     if segname == "__DWARF":

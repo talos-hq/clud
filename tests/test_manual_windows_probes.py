@@ -53,8 +53,7 @@ def test_every_run_manually_ignored_test_is_in_the_checklist() -> None:
             missing.append(f"{path.relative_to(REPO_ROOT)}: expected `{command}`")
     assert not missing, (
         "Manually-run ignored probes are not listed in "
-        f"{CI_DOC.relative_to(REPO_ROOT)} (see issue #1368):\n  "
-        + "\n  ".join(missing)
+        f"{CI_DOC.relative_to(REPO_ROOT)} (see issue #1368):\n  " + "\n  ".join(missing)
     )
 
 
