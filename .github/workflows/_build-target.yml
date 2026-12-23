@@ -483,7 +483,7 @@ jobs:
 
       - name: Build sdist
         if: ${{ inputs.include-sdist }}
-        run: '"$VENV_PY" -m maturin sdist --out dist'
+        run: uv build --sdist --out-dir dist --no-create-gitignore
 
       # Guards a real regression class: the shipped Windows exes must not import
       # the MinGW runtime (ci/check_windows_wheel.py:29-35). The soldr cross

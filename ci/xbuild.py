@@ -15,13 +15,13 @@ provisions the sysroot in .github/actions/setup-build and exports the
 target-scoped Cargo/cc-rs/linker env, then `soldr build --target <triple>`
 links against it.
 
-The link-producing `build` verb goes through `soldr build`; clippy, `cargo test
---no-run` and doc tests go through `soldr cargo <verb> --target <triple>`, the
-target hooks setup-soldr advertises for every canonical triple (setup-soldr#443,
-#648). Neither path reconstructs compiler, SDK or linker state: `soldr prepare`
-exported it, and `crates/clud-bin/build.rs` links `advapi32` on Windows without
-mutating global RUSTFLAGS. Wheels still run maturin from the dev venv
-(`ci.env.maturin_argv`); moving them onto the PEP 517 hook is #2139.
+The link-producing `build` verb goes through `soldr build`, wheels go through
+`soldr wheel` (#2139), and clippy, `cargo test --no-run` and doc tests go
+through `soldr cargo <verb> --target <triple>`, the target hooks setup-soldr
+advertises for every canonical triple (setup-soldr#443, #648). Neither path
+reconstructs compiler, SDK or linker state: `soldr prepare` exported it, and
+`crates/clud-bin/build.rs` links `advapi32` on Windows without mutating global
+RUSTFLAGS.
 
 Design: docs/architecture/ci.md
 """
@@ -456,7 +456,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     step populated. Release GNU Linux wheels are the exception: their
     manylinux link must not reuse a host-default glibc artifact.
     """
-    from ci.env import maturin_argv
+    from ci.env import soldr_wheel_argv
     from ci.webterm_wheel import (
         add_companion,
         companion_name,
@@ -547,43 +547,32 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         if args.profile == "release":
             collect_debuginfo(args.target, profile)
         return 0
-    subcommand = [
-        "build",
-        "--target",
-        args.target,
-        "--interpreter",
-        sys.executable,
-        "--out",
-        str(ROOT / "dist"),
-    ]
+    extra_args = ["--out", str(ROOT / "dist")]
     if args.profile == "dev":
         # Dev wheels are CI artifacts that ci.bundle re-compresses anyway;
         # deflate level 1 packs the ~hundreds-of-MB debug binaries far faster.
         # Same entries and modes, only the zip compression level differs.
-        subcommand += ["--profile", "dev", "--compression-level", str(DEV_WHEEL_COMPRESSLEVEL)]
+        extra_args += ["--compression-level", str(DEV_WHEEL_COMPRESSLEVEL)]
         if args.target.endswith("-unknown-linux-gnu"):
             # Dev wheels are CI artifacts, not distributables, and must not be
-            # audited for manylinux compliance. maturin audits by default on
-            # Linux even with no --compatibility flag; --compatibility linux
-            # opts out. The release path below asserts the floor properly.
-            subcommand += ["--compatibility", "linux"]
-    else:
-        subcommand.append("--release")
-        if args.target.endswith("-unknown-linux-gnu"):
-            # No --zig. soldr's blessed catalogue GNU toolchain
-            # (gcc-13.3.0-glibc-2.17-1, soldr#2238) is prepared by `soldr
-            # prepare --target <triple>` in setup-build and supplies the pinned
-            # glibc-2.17 floor for every object, so maturin's manylinux2014
-            # audit passes without zig -- and, since #1207, without the static
-            # C++/unwind link flags whisper-rs-sys needed: no C++ `-sys` crate
-            # is left in the graph (`ring` and `blake3` are C). This replaces
-            # the `maturin --zig` path and the env-scrub denylist it required.
-            # See docs/architecture/ci.md and soldr#2299.
-            subcommand += ["--compatibility", "manylinux2014"]
-        else:
-            subcommand += ["--compatibility", "pypi"]
+            # audited for manylinux compliance. --compatibility linux opts out.
+            extra_args += ["--compatibility", "linux"]
+    elif not args.target.endswith("-unknown-linux-gnu"):
+        # Release *-unknown-linux-gnu wheels are automatically linked against
+        # soldr's catalogue glibc-2.17 sysroot and tagged manylinux_2_17
+        # (soldr#3432). Non-GNU targets use PyPI platform tags.
+        extra_args += ["--compatibility", "pypi"]
 
-    if run(maturin_argv(subcommand, env=env), env) != 0:
+    # soldr wheel invokes maturin's `cargo metadata` internally; ensure agent
+    # SOLDR_PORCELAIN=1 mode cannot corrupt cargo metadata JSON stdout.
+    wheel_env = {k: v for k, v in env.items() if k != "SOLDR_PORCELAIN"}
+    wheel_cmd = soldr_wheel_argv(
+        target=args.target,
+        release=args.profile == "release",
+        maturin_args=extra_args,
+        env=wheel_env,
+    )
+    if run(wheel_cmd, wheel_env) != 0:
         return 1
 
     from ci.build_wheel import (
