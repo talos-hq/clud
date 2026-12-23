@@ -181,6 +181,88 @@ fn stdin_ready_marker_is_atomic_and_precedes_input_capture() {
     fs::remove_dir_all(&dir).expect("remove isolated test directory");
 }
 
+#[test]
+fn workflow_calls_jsonl_is_atomic_under_concurrent_writers() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "mock-agent-wf-calls-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).expect("create isolated test directory");
+    let responses = dir.join("responses.json");
+    fs::write(&responses, "{}").expect("write empty responses table");
+    let calls_path = PathBuf::from(format!("{}.calls", responses.display()));
+
+    let workers = 24usize;
+    let large_schema = format!(
+        r#"{{"type":"object","description":"{}","properties":{{"a":{{"type":"string"}},"b":{{"type":"number"}},"c":{{"type":"boolean"}},"d":{{"type":"array","items":{{"type":"string"}}}}}}}}"#,
+        "x".repeat(5000)
+    );
+    let small_schema = r#"{"type":"object","properties":{"findings":{"type":"array","items":{"type":"string"}},"notes":{"type":"string"},"severity":{"type":"string"}}}"#.to_string();
+
+    let mut children = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let prompt = format!("review worker-{i:02} {}", "token ".repeat(8));
+        let schema = if i % 4 == 0 {
+            &large_schema
+        } else {
+            &small_schema
+        };
+        let child = Command::new(mock_agent_binary())
+            .args(["-p", &prompt, "--json-schema", schema])
+            .env("MOCK_AGENT_WORKFLOW_RESPONSES", &responses)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent mock-agent workflow writer");
+        children.push((i, child));
+    }
+
+    for (i, child) in children {
+        let output = child
+            .wait_with_output()
+            .expect("wait for concurrent mock-agent");
+        assert!(
+            output.status.success(),
+            "worker {i} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let raw = fs::read_to_string(&calls_path).expect("read .calls log");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(
+        lines.len(),
+        workers,
+        "expected {workers} complete JSONL lines, got {}:\n{raw}",
+        lines.len()
+    );
+    let mut seen = std::collections::HashSet::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let parsed: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|err| {
+            panic!("corrupted/interleaved JSONL at line {idx}: {err}\nline={line:?}")
+        });
+        let prompt = parsed["prompt"]
+            .as_str()
+            .expect("parsed call record must contain string prompt");
+        assert!(
+            seen.insert(prompt.to_owned()),
+            "duplicate prompt recorded: {prompt}"
+        );
+        let schema_str = parsed["schema"]
+            .as_str()
+            .expect("parsed call record must contain string schema");
+        serde_json::from_str::<serde_json::Value>(schema_str)
+            .expect("recorded schema must itself be valid JSON");
+    }
+    assert_eq!(seen.len(), workers);
+    fs::remove_dir_all(&dir).expect("remove isolated test directory");
+}
+
 fn mock_agent_binary() -> PathBuf {
     if let Some(dir) = std::env::var_os("CLUD_TEST_BIN_DIR") {
         let candidate = PathBuf::from(dir).join(exe_file_name("mock-agent"));

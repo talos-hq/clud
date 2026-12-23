@@ -1231,6 +1231,38 @@ fn run_bash_nounset_probe(report_path: &Path) {
     let _ = std::fs::write(report_path, serde_json::to_string_pretty(&report).unwrap());
 }
 
+/// Append one pre-serialized line to `path` under a cross-process exclusive
+/// file lock so concurrent `mock-agent` invocations never interleave partial
+/// writes on POSIX (including lines exceeding `PIPE_BUF`) or Windows.
+fn append_workflow_call(path: &Path, line: &[u8]) -> io::Result<()> {
+    // `.read(true).append(true)` is required on Windows because `LockFileEx`
+    // rejects append-only handles (`std::fs::File::try_lock` contract).
+    let mut calls = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match calls.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for exclusive lock on workflow .calls log",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    let write_result = calls.write_all(line).and_then(|()| calls.flush());
+    let _ = calls.unlock();
+    write_result
+}
+
 /// Reply to a headless `-p` call from the `MOCK_AGENT_WORKFLOW_RESPONSES`
 /// table and exit. Does nothing when no `-p`/`--print` prompt is present.
 fn emit_workflow_response(table_path: &str, args: &[String]) {
@@ -1250,21 +1282,17 @@ fn emit_workflow_response(table_path: &str, args: &[String]) {
         .and_then(|m| m.iter().find(|(k, _)| prompt.contains(k.as_str())))
         .map(|(_, v)| v.clone())
         .unwrap_or_else(|| serde_json::json!({"result": format!("echo: {prompt}")}));
-    if let Ok(mut calls) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(format!("{table_path}.calls"))
+    let schema = args
+        .iter()
+        .position(|a| a == "--json-schema")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    if let Ok(mut line) =
+        serde_json::to_string(&serde_json::json!({"prompt": prompt, "schema": schema}))
     {
-        let schema = args
-            .iter()
-            .position(|a| a == "--json-schema")
-            .and_then(|i| args.get(i + 1))
-            .cloned();
-        let _ = writeln!(
-            calls,
-            "{}",
-            serde_json::json!({"prompt": prompt, "schema": schema})
-        );
+        line.push('\n');
+        let calls_path = PathBuf::from(format!("{table_path}.calls"));
+        let _ = append_workflow_call(&calls_path, line.as_bytes());
     }
     let mut result = serde_json::json!({
         "type": "result",
