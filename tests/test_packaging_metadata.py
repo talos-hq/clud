@@ -442,16 +442,15 @@ def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> Non
     ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     lint_job = ci_yml.split("\n  lint:\n", 1)[1].split("\n  build-linux-x64:\n", 1)[0]
 
-    for label, text in (("setup-build", setup_build), ("ci.yml lint", lint_job)):
-        assert "ZCCACHE_CACHE_SIZE_BYTES=53687091200" in text, label
-        expected_max = (
-            "cache-payload-max-bytes: "
-            "${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}"
-        )
-        assert expected_max in text, label
-        assert (
-            "build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}"
-            in text
-        ), label
-
-    assert "dylint-cache: true" in lint_job
+    assert "ZCCACHE_CACHE_SIZE_BYTES=53687091200" in setup_build
+    expected_max = (
+        "cache-payload-max-bytes: "
+        "${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}"
+    )
+    assert expected_max in setup_build
+    assert (
+        "build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}"
+        in setup_build
+    )
+    assert "uses: ./.github/actions/setup-build" in lint_job
+    assert 'dylint-cache: "true"' in lint_job

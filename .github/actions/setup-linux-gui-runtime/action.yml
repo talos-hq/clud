@@ -43,9 +43,10 @@ runs:
 
     - name: Restore Linux native window runtime packages
       id: gui-debs
-      if: runner.os == 'Linux'
-      uses: actions/cache/restore@v4
+      if: runner.os == 'Linux' && runner.environment != 'self-hosted'
+      uses: ./.github/actions/cache
       with:
+        mode: restore
         path: ~/gui-runtime-debs
         key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v2
         restore-keys: |
@@ -129,11 +130,12 @@ runs:
 
     - name: Save Linux native window runtime packages
       if: >-
-        runner.os == 'Linux'
+        runner.os == 'Linux' && runner.environment != 'self-hosted'
         && steps.gui-debs.outputs.cache-hit != 'true'
         && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         && steps.gui-install.outputs.debs == 'true'
-      uses: actions/cache/save@v4
+      uses: ./.github/actions/cache
       with:
+        mode: save
         path: ~/gui-runtime-debs
         key: ${{ steps.gui-debs.outputs.cache-primary-key }}

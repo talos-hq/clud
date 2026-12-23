@@ -107,8 +107,8 @@ def test_bundle_zstd_falls_back_when_gnu_tar_unavailable(
     archive = bundle._write_archive(staging, archives, prefer_zstd=True)
     assert archive.name == bundle.ZSTD_ARCHIVE_NAME
     assert any(
-        cmd[:5] == ["zstd", "-q", "-8", "--long=27", "-T0"] for cmd in seen_commands
-    ), f"expected zstd -8 --long=27 -T0 fallback, got {seen_commands!r}"
+        cmd[:5] == ["zstd", "-q", "-9", "--long=27", "-T0"] for cmd in seen_commands
+    ), f"expected zstd -9 --long=27 -T0 fallback, got {seen_commands!r}"
 
     extracted = tmp_path / "extracted"
     assert bundle.unpack(archives, extracted) == 0

@@ -25,6 +25,7 @@ jobs:
         with:
           version: "0.12.19"
           enable-cache: false
+          save-cache: "false"
       # Stdlib only (urllib); `--no-project` bypasses `pyproject.toml`
       # (`build-backend = "soldr"`) so `uv run` never triggers a PEP 517
       # maturin build.

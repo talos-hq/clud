@@ -70,9 +70,10 @@ runs:
 
     - name: Restore Linux native window runtime packages
       id: gui-debs
-      if: runner.os == 'Linux' && inputs.native-window-runtime == 'true'
-      uses: actions/cache/restore@v4
+      if: runner.os == 'Linux' && inputs.native-window-runtime == 'true' && runner.environment != 'self-hosted'
+      uses: ./.github/actions/cache
       with:
+        mode: restore
         path: ~/gui-runtime-debs
         key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v2
         restore-keys: |
@@ -169,11 +170,13 @@ runs:
     - name: Save Linux native window runtime packages
       if: >-
         runner.os == 'Linux' && inputs.native-window-runtime == 'true'
+        && runner.environment != 'self-hosted'
         && steps.gui-debs.outputs.cache-hit != 'true'
         && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         && steps.gui-install.outputs.debs == 'true'
-      uses: actions/cache/save@v4
+      uses: ./.github/actions/cache
       with:
+        mode: save
         path: ~/gui-runtime-debs
         key: ${{ steps.gui-debs.outputs.cache-primary-key }}
 
@@ -184,19 +187,22 @@ runs:
     - uses: astral-sh/setup-uv@v5
       with:
         version: "0.12.19"
-        # Keep uv's wheel cache on Linux/macOS when the .venv cache misses.
-        # Windows already restores .venv below; setup-uv's post-job cache
-        # prune intermittently exits 2 after passing tests (#1475), turning
-        # otherwise-green Windows jobs red. Disable only that cache path.
-        enable-cache: ${{ runner.os != 'Windows' }}
+        # Keep uv's wheel cache on hosted Linux/macOS when the .venv cache misses.
+        # Windows already restores .venv below; self-hosted Dell runners skip GHA
+        # cache (CACHE-042). Only main pushes save (CACHE-003/013).
+        enable-cache: ${{ runner.os != 'Windows' && runner.environment != 'self-hosted' }}
+        save-cache: ${{ runner.os != 'Windows' && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        cache-suffix: ${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '' }}
 
     # Read-only everywhere but `main` pushes (CACHE-003): a PR or branch save
     # is scoped to that ref, so nothing else can restore it, yet it still
     # counts against the 10 GB budget and pushes live entries into LRU.
     - name: Restore venv
       id: venv-cache
-      uses: actions/cache/restore@v4
+      if: runner.environment != 'self-hosted'
+      uses: ./.github/actions/cache
       with:
+        mode: restore
         path: .venv
         key: venv-exec-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('uv.lock') }}
         restore-keys: |
@@ -213,9 +219,10 @@ runs:
       run: uv sync --frozen --no-default-groups --group test --no-install-project --python 3.11
 
     - name: Save venv
-      if: steps.venv-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@v4
+      if: runner.environment != 'self-hosted' && steps.venv-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: ./.github/actions/cache
       with:
+        mode: save
         path: .venv
         key: ${{ steps.venv-cache.outputs.cache-primary-key }}
 

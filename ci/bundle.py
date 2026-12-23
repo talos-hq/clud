@@ -108,7 +108,7 @@ def _exe(name: str, target: str) -> str:
 # Linux ioctl number: _IOW(0x94, 9, int) == 0x40049409 (CoW extent clone on btrfs/xfs).
 _FICLONE = 0x40049409
 _MAX_STRIP_WORKERS = 16
-_ZSTD_COMPRESS_CMD = "zstd -q -8 --long=27 -T0"
+_ZSTD_COMPRESS_CMD = "zstd -q -9 --long=27 -T0"
 _PIGZ_COMPRESS_CMD = "pigz -q -6"
 
 
@@ -246,7 +246,7 @@ def stage(target: str, profile: str, dest: Path) -> int:  # noqa: C901
     return 0
 
 
-def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = False) -> int:
+def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = True) -> int:
     staging = CI_SCRATCH / f"bundle-{target}"
     rc = stage(target, profile, staging)
     if rc != 0:
@@ -296,7 +296,7 @@ def _write_zstd_archive(staging: Path, dest: Path) -> Path:
             with tarfile.open(raw, "w:") as tar:
                 tar.add(staging, arcname=".")
             process.run(
-                ["zstd", "-q", "-8", "--long=27", "-T0", str(raw), "-o", str(compressed)],
+                ["zstd", "-q", "-9", "--long=27", "-T0", str(raw), "-o", str(compressed)],
                 check=True,
             )
         compressed.replace(archive)
@@ -388,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     pack_parser.add_argument("--target", required=True)
     pack_parser.add_argument("--profile", default="dev")
     pack_parser.add_argument("--dest", type=Path, required=True)
-    pack_parser.add_argument("--prefer-zstd", action="store_true")
+    pack_parser.add_argument("--prefer-zstd", action="store_true", default=True)
 
     unpack_parser = sub.add_parser("unpack")
     unpack_parser.add_argument("--archive-dir", type=Path, required=True)
