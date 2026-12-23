@@ -296,6 +296,8 @@ fn identity(root: &Path) {
     git(root, &["config", "user.name", "t"]);
     git(root, &["config", "commit.gpgsign", "false"]);
     git(root, &["config", "core.hooksPath", ""]);
+    git(root, &["config", "maintenance.auto", "false"]);
+    git(root, &["config", "gc.auto", "0"]);
 }
 
 fn commit_file(dir: &Path, name: &str, body: &str, msg: &str) {
@@ -380,17 +382,19 @@ fn all_clear() -> ProcessCwdSnapshot {
     }
 }
 
-fn with_env<T>(f: impl FnOnce(&CleanEnv<'_>) -> T) -> T {
-    let liveness = MockLivenessProbe::with_alive([]);
-    let env = CleanEnv {
-        lookup_prs: Arc::new(no_prs),
-        procs: Arc::new(all_clear),
-        wt_root: None,
-        liveness: &liveness,
-        locked_hard_age: days(7),
-        verdict_deadline: Duration::from_secs(60),
-    };
-    f(&env)
+fn with_env<T>(root: &Path, f: impl FnOnce(&CleanEnv<'_>) -> T) -> T {
+    with_no_container_mounts(root, || {
+        let liveness = MockLivenessProbe::with_alive([]);
+        let env = CleanEnv {
+            lookup_prs: Arc::new(no_prs),
+            procs: Arc::new(all_clear),
+            wt_root: None,
+            liveness: &liveness,
+            locked_hard_age: days(7),
+            verdict_deadline: crate::test_env::scaled(Duration::from_secs(60)),
+        };
+        f(&env)
+    })
 }
 
 /// #1648: a verdict source that never answers in time.
@@ -432,7 +436,7 @@ fn dry_run_previews_the_verdict_and_reason_the_real_run_acts_on() {
     let fx = fixture();
     let mut o = opts(false);
     o.dry_run = true;
-    let (_, plan) = with_env(|env| plan_in(&fx.repo, &o, env)).unwrap();
+    let (_, plan) = with_env(fx._tmp.path(), |env| plan_in(&fx.repo, &o, env)).unwrap();
 
     assert_eq!(plan.candidates.len(), 1, "{plan:?}");
     let c = &plan.candidates[0];
@@ -455,7 +459,7 @@ fn dry_run_previews_the_verdict_and_reason_the_real_run_acts_on() {
         "dirty (use --force to remove); verdict: dirty"
     );
 
-    assert_eq!(with_env(|env| run_in(&fx.repo, &o, env)), 0);
+    assert_eq!(with_env(fx._tmp.path(), |env| run_in(&fx.repo, &o, env)), 0);
     for dir in [&fx.merged, &fx.dirty, &fx.unmerged] {
         assert!(dir.exists(), "--dry-run touched {}", dir.display());
     }
@@ -517,9 +521,7 @@ fn a_slow_verdict_source_is_cut_off_at_the_deadline_and_spares() {
 #[test]
 fn the_cli_removes_a_squash_merged_worktree_and_keeps_dirty_and_unmerged_ones() {
     let fx = fixture();
-    let result = with_no_container_mounts(fx._tmp.path(), || {
-        with_env(|env| run_in(&fx.repo, &opts(false), env))
-    });
+    let result = with_env(fx._tmp.path(), |env| run_in(&fx.repo, &opts(false), env));
     assert_eq!(result, 0);
 
     assert!(
@@ -547,7 +549,7 @@ fn the_cli_removes_a_squash_merged_worktree_and_keeps_dirty_and_unmerged_ones() 
 #[test]
 fn a_worktree_reclaimed_by_someone_else_after_planning_is_skipped() {
     let fx = fixture();
-    let (_, plan) = with_env(|env| plan_in(&fx.repo, &opts(false), env)).unwrap();
+    let (_, plan) = with_env(fx._tmp.path(), |env| plan_in(&fx.repo, &opts(false), env)).unwrap();
     let c = plan
         .candidates
         .iter()
@@ -560,7 +562,9 @@ fn a_worktree_reclaimed_by_someone_else_after_planning_is_skipped() {
         &["worktree", "remove", fx.merged.to_str().unwrap()],
     );
 
-    let tally = with_env(|env| execute_candidate(&fx.repo, c, &opts(false), env));
+    let tally = with_env(fx._tmp.path(), |env| {
+        execute_candidate(&fx.repo, c, &opts(false), env)
+    });
     assert_eq!(
         tally,
         Tally::Skipped("verdict changed before removal: gone from git worktree list".to_string())
@@ -572,7 +576,7 @@ fn a_worktree_reclaimed_by_someone_else_after_planning_is_skipped() {
 #[test]
 fn a_commit_after_planning_spares_the_worktree() {
     let fx = fixture();
-    let (_, plan) = with_env(|env| plan_in(&fx.repo, &opts(false), env)).unwrap();
+    let (_, plan) = with_env(fx._tmp.path(), |env| plan_in(&fx.repo, &opts(false), env)).unwrap();
     let c = plan
         .candidates
         .iter()
@@ -581,9 +585,16 @@ fn a_commit_after_planning_spares_the_worktree() {
         .clone();
     commit_file(&fx.merged, "late.txt", "late\n", "after merge");
 
-    let tally = with_env(|env| execute_candidate(&fx.repo, &c, &opts(false), env));
+    let tally = with_env(fx._tmp.path(), |env| {
+        execute_candidate(&fx.repo, &c, &opts(false), env)
+    });
     assert!(
-        matches!(&tally, Tally::Skipped(r) if r.starts_with("verdict changed before removal")),
+        matches!(
+            &tally,
+            Tally::Skipped(r)
+                if r.starts_with("verdict changed before removal")
+                    && !r.contains("container references unavailable")
+        ),
         "{tally:?}"
     );
     assert!(fx.merged.exists());

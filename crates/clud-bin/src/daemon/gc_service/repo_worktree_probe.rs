@@ -144,7 +144,11 @@ pub(crate) fn normalize_diff(raw: &str) -> String {
 }
 
 pub(super) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    match probe_cmd("git", cwd, args, GIT_TIMEOUT)? {
+    #[cfg(test)]
+    let timeout = crate::test_env::scaled(GIT_TIMEOUT);
+    #[cfg(not(test))]
+    let timeout = GIT_TIMEOUT;
+    match probe_cmd("git", cwd, args, timeout)? {
         (0, out) => Some(out),
         _ => None,
     }
