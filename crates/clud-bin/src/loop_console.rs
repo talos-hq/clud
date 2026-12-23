@@ -33,6 +33,22 @@ fn owns_stderr() -> bool {
     DASHBOARD_ACTIVE.load(Ordering::SeqCst) || INTERACTIVE_TTY_DEPTH.load(Ordering::SeqCst) > 0
 }
 
+/// True while a dashboard or interactive raw-mode TUI owns the terminal.
+pub(crate) fn stderr_is_owned() -> bool {
+    owns_stderr()
+}
+
+#[cfg(test)]
+pub(crate) fn take_deferred_for_test() -> Vec<String> {
+    take_deferred_diagnostics()
+}
+
+#[cfg(test)]
+pub(crate) fn deferred_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// RAII guard held while an interactive PTY child owns the terminal in raw
 /// mode. Defers `eprint_diagnostic` writes until the last guard drops (after
 /// cooked mode is restored) so background threads cannot scribble over a live
@@ -56,6 +72,35 @@ impl Drop for StderrGuard {
         {
             flush_deferred_diagnostics();
         }
+    }
+}
+
+/// Canonical RAII guard for terminal raw mode (#3394).
+///
+/// Acquires [`StderrGuard`] before entering raw mode and drops it strictly
+/// *after* `disable_raw_mode()` restores cooked mode, so background
+/// `eprint_diagnostic` / `diagnostic!` calls can never scribble onto a live
+/// raw-mode TUI or secret prompt. Every raw-mode consumer in `clud` goes
+/// through this guard (enforced by `ban_live_tui_stderr`).
+#[derive(Debug)]
+pub(crate) struct RawModeGuard {
+    stderr_guard: Option<StderrGuard>,
+}
+
+impl RawModeGuard {
+    pub(crate) fn enter() -> io::Result<Self> {
+        let stderr_guard = StderrGuard::acquire();
+        terminal::enable_raw_mode()?;
+        Ok(Self {
+            stderr_guard: Some(stderr_guard),
+        })
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        drop(self.stderr_guard.take());
     }
 }
 
@@ -602,6 +647,7 @@ pub(crate) struct LoopConsole {
     dirty: bool,
     last_draw: Option<Instant>,
     paste_until: Option<Instant>,
+    raw_mode: Option<RawModeGuard>,
 }
 
 impl LoopConsole {
@@ -612,7 +658,11 @@ impl LoopConsole {
         {
             return Ok(None);
         }
-        terminal::enable_raw_mode()?;
+        // Acquire RawModeGuard (which holds StderrGuard) before enabling raw
+        // mode and set DASHBOARD_ACTIVE before entering the alternate screen
+        // so there is zero race window for background stderr writes (#3394).
+        let raw_mode = RawModeGuard::enter()?;
+        DASHBOARD_ACTIVE.store(true, Ordering::SeqCst);
         let mut console = Self {
             root: root.to_owned(),
             dashboard: Dashboard::default(),
@@ -622,8 +672,8 @@ impl LoopConsole {
             dirty: false,
             last_draw: None,
             paste_until: None,
+            raw_mode: Some(raw_mode),
         };
-        DASHBOARD_ACTIVE.store(true, Ordering::SeqCst);
         // Construct the guard first so a partial setup failure still restores the terminal.
         execute!(
             io::stderr(),
@@ -734,7 +784,6 @@ impl LoopConsole {
 
 impl Drop for LoopConsole {
     fn drop(&mut self) {
-        DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
         if !crate::platform::host::WINDOWS {
             let _ = execute!(io::stderr(), crossterm::event::DisableBracketedPaste);
         }
@@ -745,13 +794,19 @@ impl Drop for LoopConsole {
         let _ = execute!(err, cursor::Show);
         let _ = execute!(err, terminal::EnableLineWrap);
         let _ = execute!(err, terminal::LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
+        // Keep `DASHBOARD_ACTIVE` true until after the alternate screen, raw
+        // mode, and transcript print have all completed (#3394), so background
+        // diagnostics cannot interleave into the scrollback transcript.
+        drop(self.raw_mode.take());
         // The alternate screen is gone: this is the only copy left in scrollback.
         let transcript = self.transcript();
         if !transcript.is_empty() {
             eprintln!("{transcript}");
         }
-        flush_deferred_diagnostics();
+        DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
+        if !owns_stderr() {
+            flush_deferred_diagnostics();
+        }
     }
 }
 
@@ -1029,11 +1084,6 @@ mod tests {
         drop(outer);
         assert!(!owns_stderr());
         assert!(take_deferred_diagnostics().is_empty());
-    }
-
-    fn deferred_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]

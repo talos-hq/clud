@@ -574,18 +574,15 @@ where
     Ok(drained)
 }
 
-struct RawModeGuard;
+struct RawModeGuard {
+    _inner: crate::loop_console::RawModeGuard,
+}
 
 impl RawModeGuard {
     fn enable() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
+        Ok(Self {
+            _inner: crate::loop_console::RawModeGuard::enter()?,
+        })
     }
 }
 

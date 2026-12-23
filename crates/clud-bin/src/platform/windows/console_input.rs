@@ -344,7 +344,9 @@ pub fn spawn_terminal_input_adapter_with_paste_format(
                 Err(TerminalInputError::Timeout) => continue,
                 Err(TerminalInputError::Closed) => break,
                 Err(error) => {
-                    eprintln!("[clud] warning: native terminal input failed: {error}");
+                    crate::loop_console::diagnostic!(
+                        "[clud] warning: native terminal input failed: {error}"
+                    );
                     break;
                 }
             }

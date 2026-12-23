@@ -110,7 +110,7 @@ impl VoiceMode {
         // mid-session works.
         if let Some(message) = recording_blocker(&self.config) {
             if !self.missing_model_reported {
-                eprintln!("[clud] voice: {message}");
+                crate::loop_console::diagnostic!("[clud] voice: {message}");
                 self.missing_model_reported = true;
             }
             return;
@@ -138,7 +138,7 @@ impl VoiceMode {
                 play_cue(CueTone::Start);
                 self.recording = Some(recording);
             }
-            Err(err) => eprintln!("[clud] voice: {err}"),
+            Err(err) => crate::loop_console::diagnostic!("[clud] voice: {err}"),
         }
     }
 
@@ -155,13 +155,13 @@ impl VoiceMode {
                     .worker
                     .get_or_insert_with(|| VoiceWorker::spawn(self.config.clone()));
                 if let Err(err) = worker.request_transcription(audio) {
-                    eprintln!("[clud] voice: {err}");
+                    crate::loop_console::diagnostic!("[clud] voice: {err}");
                     self.transcribing = false;
                 } else {
                     self.transcribing = true;
                 }
             }
-            Err(err) => eprintln!("[clud] voice: {err}"),
+            Err(err) => crate::loop_console::diagnostic!("[clud] voice: {err}"),
         }
     }
 
@@ -182,7 +182,7 @@ impl VoiceMode {
                 }
                 Ok(WorkerEvent::Error(err)) => {
                     self.transcribing = false;
-                    eprintln!("[clud] voice: {err}");
+                    crate::loop_console::diagnostic!("[clud] voice: {err}");
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {

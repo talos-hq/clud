@@ -8,7 +8,6 @@ use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use crossterm::terminal;
 use zeroize::Zeroizing;
 
 use crate::args::{Args, Command, DeepseekAuthSubcommand};
@@ -659,7 +658,7 @@ pub fn run(subcommand: &DeepseekAuthSubcommand) -> i32 {
 pub(crate) fn prompt_secret(display_name: &str) -> Result<String, ()> {
     eprint!("{display_name} API key: ");
     io::stderr().flush().map_err(|_| ())?;
-    terminal::enable_raw_mode().map_err(|_| ())?;
+    let raw_guard = crate::loop_console::RawModeGuard::enter().map_err(|_| ())?;
     let result = (|| {
         let mut secret = String::new();
         loop {
@@ -675,7 +674,7 @@ pub(crate) fn prompt_secret(display_name: &str) -> Result<String, ()> {
             }
         }
     })();
-    let _ = terminal::disable_raw_mode();
+    drop(raw_guard);
     crate::loop_console::diagnostic!("");
     result
 }

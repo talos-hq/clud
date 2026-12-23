@@ -33,15 +33,21 @@ pub fn enable_file_logging() -> io::Result<PathBuf> {
 pub fn log(message: impl std::fmt::Display) {
     let start = LAUNCH_START.get_or_init(Instant::now);
     let line = format!("{:.2} {}", start.elapsed().as_secs_f64(), message);
-    crate::loop_console::eprint_diagnostic(&line);
-    let Some(log_file) = LOG_FILE.get() else {
-        return;
-    };
-    if let Ok(mut slot) = log_file.lock_for(Deadline::after(WRITE_LOCK_BUDGET), FILE_HOLD_BUDGET) {
-        if let Some(file) = slot.as_mut() {
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
+    let mut wrote_to_file = false;
+    if let Some(log_file) = LOG_FILE.get() {
+        if let Ok(mut slot) =
+            log_file.lock_for(Deadline::after(WRITE_LOCK_BUDGET), FILE_HOLD_BUDGET)
+        {
+            if let Some(file) = slot.as_mut() {
+                wrote_to_file = writeln!(file, "{line}").and_then(|()| file.flush()).is_ok();
+            }
         }
+    }
+    // When a live raw-mode TUI or dashboard owns stderr and file logging is
+    // already capturing every line, skip `DEFERRED_DIAGNOSTICS` so long
+    // `--verbose` sessions do not saturate the 1,000-line exit buffer (#3394).
+    if !(wrote_to_file && crate::loop_console::stderr_is_owned()) {
+        crate::loop_console::eprint_diagnostic(&line);
     }
 }
 
@@ -114,13 +120,30 @@ mod tests {
         assert!(rendered.ends_with("x.log"), "rendered={rendered}");
     }
 
+    fn file_log_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_log_file_for_test() {
+        if let Some(log_file) = LOG_FILE.get() {
+            if let Ok(mut slot) =
+                log_file.lock_for(Deadline::after(ENABLE_BUDGET), FILE_HOLD_BUDGET)
+            {
+                *slot = None;
+            }
+        }
+    }
+
     #[test]
     fn enabled_file_logging_writes_timestamped_lines() {
+        let _lock = file_log_test_lock();
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
         std::env::set_var(ENV_VERBOSE_LOG_DIR, tmp.path());
         let path = enable_file_logging().expect("enable file logging");
 
         log("[clud] test message");
+        clear_log_file_for_test();
 
         let text = std::fs::read_to_string(&path).expect("read log");
         assert!(text.contains("[clud] test message"), "text={text:?}");
@@ -129,6 +152,30 @@ mod tests {
                 .any(|line| line.split_once(' ').is_some_and(|(ts, _)| ts.contains('.'))),
             "text={text:?}"
         );
+        std::env::remove_var(ENV_VERBOSE_LOG_DIR);
+    }
+
+    #[test]
+    fn file_logging_during_owned_stderr_does_not_flood_deferred_buffer_3394() {
+        let _lock = file_log_test_lock();
+        let _deferred_lock = crate::loop_console::deferred_test_lock();
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
+        std::env::set_var(ENV_VERBOSE_LOG_DIR, tmp.path());
+        let path = enable_file_logging().expect("enable file logging");
+
+        let _guard = crate::loop_console::StderrGuard::acquire();
+        let _ = crate::loop_console::take_deferred_for_test();
+        log("[clud] verbose-only-to-file-3394");
+        let deferred = crate::loop_console::take_deferred_for_test();
+        clear_log_file_for_test();
+        assert!(
+            !deferred
+                .iter()
+                .any(|line| line.contains("verbose-only-to-file-3394")),
+            "file-backed verbose logs must not flood DEFERRED_DIAGNOSTICS during raw mode: {deferred:?}"
+        );
+        let text = std::fs::read_to_string(&path).expect("read log");
+        assert!(text.contains("verbose-only-to-file-3394"), "text={text:?}");
         std::env::remove_var(ENV_VERBOSE_LOG_DIR);
     }
 }
