@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scale, scaled
 
 from ._daemon_helpers import (
     daemon_env,
@@ -44,12 +45,18 @@ def _start_daemon(
     return json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
 
 
+def _scaled_timeout(timeout: float) -> float:
+    value = scaled(timeout)
+    assert value is not None
+    return value
+
+
 def _wait_for_identity_exit(
     info: dict[str, object],
     timeout: float = 10.0,
     state_dir: Path | None = None,
 ) -> None:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + _scaled_timeout(timeout)
     while time.monotonic() < deadline:
         if not process_identity_is_alive(
             int(info["pid"]),
@@ -137,7 +144,7 @@ def _wait_for_owned_identities(
     session_id: str,
     timeout: float = 10.0,
 ) -> list[tuple[int, int]]:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + _scaled_timeout(timeout)
     while time.monotonic() < deadline:
         metadata = session_metadata(state_dir, session_id)
         root_pid = metadata.get("root_pid")
@@ -164,7 +171,7 @@ def _wait_for_identities_exit(
     identities: list[tuple[int, int]],
     timeout: float = 10.0,
 ) -> None:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + _scaled_timeout(timeout)
     while time.monotonic() < deadline:
         if not any(
             process_identity_is_alive(pid, start_time)
@@ -186,24 +193,49 @@ def _events(state_dir: Path) -> list[dict[str, object]]:
     ]
 
 
+def _bounded_client_output(client: process.Popen[str], stream: str) -> str:
+    """Drain up to a few buffered lines without blocking on an inherited pipe."""
+    lines: list[str] = []
+    reader = client.next_stdout if stream == "stdout" else client.next_stderr
+    for _ in range(20):
+        try:
+            line = reader(timeout=0.1)
+        except TimeoutError:
+            break
+        if line is None:
+            break
+        lines.append(str(line))
+    return "\n".join(lines) if lines else "<none>"
+
+
 def _wait_for_events(
     state_dir: Path,
     expected_ops: set[str],
     timeout: float = 10.0,
+    *,
+    client: process.Popen[str] | None = None,
 ) -> set[str]:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + _scaled_timeout(timeout)
     ops: set[str] = set()
     while time.monotonic() < deadline:
         try:
             ops = {str(event["op"]) for event in _events(state_dir)}
         except (json.JSONDecodeError, OSError):
-            time.sleep(0.05)
-            continue
+            ops = set()
         if expected_ops <= ops:
             return ops
+        if client is not None and client.poll() is not None:
+            raise AssertionError(
+                f"foreground client exited early (exit={client.returncode}) while waiting "
+                f"for daemon events {sorted(expected_ops)} (saw {sorted(ops)})\n"
+                f"foreground stdout:\n{_bounded_client_output(client, 'stdout')}\n"
+                f"foreground stderr:\n{_bounded_client_output(client, 'stderr')}\n"
+                + _daemon_diagnostics(state_dir)
+            )
         time.sleep(0.05)
     raise AssertionError(
-        f"daemon events did not include {sorted(expected_ops)}: {sorted(ops)}"
+        f"daemon events did not include {sorted(expected_ops)}: {sorted(ops)}\n"
+        + _daemon_diagnostics(state_dir)
     )
 
 
@@ -270,24 +302,27 @@ def test_test_daemon_exits_at_hard_max_without_another_request(
 ) -> None:
     state_dir = tmp_path / "daemon-state"
     env = daemon_env(mock_env, state_dir)
-    env["CLUD_DAEMON_TEST_MAX_LIFETIME_SECS"] = "4"
-    env["CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS"] = "30"
+    hard_max = max(6, min(12, round(4 * scale())))
+    env["CLUD_DAEMON_TEST_MAX_LIFETIME_SECS"] = str(hard_max)
+    env["CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS"] = str(hard_max + 30)
     proc, session_id = launch_daemonized(
         clud_binary,
         env,
         "--codex",
+        "--model",
+        "gpt-6-sol",
         "-p",
         "hard-expiry",
         "--",
         "--mock-sleep-ms",
-        "30000",
+        str((hard_max + 25) * 1000),
     )
     proc.kill()
     proc.wait(timeout=10)
     owned_identities = _wait_for_owned_identities(state_dir, session_id)
     info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
 
-    _wait_for_identity_exit(info, timeout=12)
+    _wait_for_identity_exit(info, timeout=hard_max + 12, state_dir=state_dir)
     _wait_for_identities_exit(owned_identities)
 
     assert not (state_dir / "daemon.json").exists()
@@ -523,7 +558,7 @@ def test_foreground_client_lease_blocks_configured_production_idle_timeout(
         # used to skip the lease on this (centralized) path, so the daemon it
         # started retired during slow Windows startup and `Create` spawned a
         # second one; the test then watched the first, dead, PID.
-        _wait_for_events(state_dir, {"client_lease_acquired"}, timeout=8)
+        _wait_for_events(state_dir, {"client_lease_acquired"}, timeout=30, client=client)
         wait_for_file(started, timeout=30)
         info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
 
@@ -605,6 +640,8 @@ def test_test_session_starts_no_host_scanners(
         clud_binary,
         env,
         "--codex",
+        "--model",
+        "gpt-6-sol",
         "-p",
         "scanner-free",
         "--",
