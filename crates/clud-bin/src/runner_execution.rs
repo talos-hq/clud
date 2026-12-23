@@ -484,6 +484,11 @@ pub fn run_plan_pty(
         }
         drop(raw_guard);
         drop(_console_guard);
+        // Stop the watchdog before clearing its sticky toast so a late tick
+        // cannot republish after cleanup; clear the key explicitly in case
+        // stop() timed out (#3393).
+        drop(_wedge_watchdog);
+        toast_hub.close_keys(&[wedge_watchdog::WEDGE_TOAST_KEY]);
         // Windows: the guard is a real `ConsoleInputHandle` whose Drop
         // retires the reader's channel, and moving it out here is what scopes
         // capture to one PTY iteration (#141, #575). Everywhere else it is an

@@ -7,6 +7,7 @@
 //! a scroll would push toast cells into the terminal's native scrollback for
 //! good. The compositor enforces that restriction.
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vt100::Screen;
 
 use super::Toast;
@@ -40,7 +41,8 @@ pub fn toast_rect(text: &str, rows: u16, cols: u16) -> Option<CellRect> {
     if cols < MIN_TERM_COLS || rows < 3 {
         return None;
     }
-    let text_cols = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+    let clean = super::sanitize_toast_text(text);
+    let text_cols = u16::try_from(clean.width()).unwrap_or(u16::MAX);
     // " text  ✕ " : leading space, text, two spaces, glyph, trailing space.
     let width = text_cols.saturating_add(5).min(cols.saturating_sub(2));
     Some(CellRect {
@@ -69,16 +71,37 @@ fn severity_sgr(toast: &Toast) -> &'static str {
     }
 }
 
+/// Truncate `text` to fit within `max_cols` display cells, appending `'…'`
+/// when truncated, and return `(fitted, used_cols)` (#3393).
+fn fit_display_cells(text: &str, max_cols: usize) -> (String, usize) {
+    let total = text.width();
+    if total <= max_cols {
+        return (text.to_string(), total);
+    }
+    if max_cols == 0 {
+        return (String::new(), 0);
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    (out, used + 1)
+}
+
 /// Paint the toast into `rect`. Leaves the cursor and pen wherever the paint
 /// ends; the compositor restores both afterwards.
 pub fn render_cells(toast: &Toast, rect: CellRect) -> Vec<u8> {
     let inner = usize::from(rect.width).saturating_sub(5);
-    let mut text: String = toast.text.chars().take(inner).collect();
-    if toast.text.chars().count() > inner && inner > 0 {
-        text.pop();
-        text.push('…');
-    }
-    let pad = inner.saturating_sub(text.chars().count());
+    let (text, used) = fit_display_cells(toast.text(), inner);
+    let pad = inner.saturating_sub(used);
     let mut out = Vec::new();
     out.extend_from_slice(cup(rect.row, rect.col).as_bytes());
     out.extend_from_slice(severity_sgr(toast).as_bytes());
@@ -263,5 +286,47 @@ mod tests {
         assert!(close.contains_1based(close.col + 1, 1));
         assert!(!close.contains_1based(close.col, 1));
         assert!(!close.contains_1based(close.col + 1, 2));
+    }
+
+    #[test]
+    fn render_cells_strips_control_chars_and_handles_wide_chars_3393() {
+        let raw = "alert\x1b[31m\x07\r\n漢漢漢";
+        let t = toast(raw);
+        let rect = toast_rect(raw, 24, 24).unwrap();
+        let bytes = render_cells(&t, rect);
+        let rendered = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            !rendered.contains("\x1b[31m")
+                && !rendered.contains('\x07')
+                && !rendered.contains('\n'),
+            "raw control sequences leaked into text_tier output: {rendered:?}"
+        );
+        // Feed into vt100 and verify the toast stays on row 0 without wrapping
+        // past the terminal width or losing the close glyph.
+        let term = screen_after(24, 24, &bytes);
+        let row0: String = term.screen().rows(0, 24).next().unwrap();
+        let row1: String = term.screen().rows(0, 24).nth(1).unwrap();
+        assert!(row0.contains(CLOSE_GLYPH), "row0={row0:?}");
+        assert!(row1.trim().is_empty(), "toast wrapped onto row1: {row1:?}");
+    }
+
+    #[test]
+    fn fit_display_cells_and_narrow_render_truncate_wide_chars_cleanly_3393() {
+        assert_eq!(fit_display_cells("abc", 0), (String::new(), 0));
+        assert_eq!(fit_display_cells("abc", 1), ("…".to_string(), 1));
+        assert_eq!(fit_display_cells("漢", 1), ("…".to_string(), 1));
+        assert_eq!(fit_display_cells("aa漢漢", 4), ("aa…".to_string(), 3));
+
+        // Force truncation on a narrow (MIN_TERM_COLS=24) terminal with wide
+        // characters straddling the ellipsis boundary.
+        let t = toast("alert a漢漢漢漢漢漢");
+        let rect = toast_rect(t.text(), 24, 24).unwrap();
+        let bytes = render_cells(&t, rect);
+        let term = screen_after(24, 24, &bytes);
+        let row0: String = term.screen().rows(0, 24).next().unwrap();
+        let row1: String = term.screen().rows(0, 24).nth(1).unwrap();
+        assert!(row0.contains('…'), "expected ellipsis in row0={row0:?}");
+        assert!(row0.contains(CLOSE_GLYPH), "row0={row0:?}");
+        assert!(row1.trim().is_empty(), "toast wrapped onto row1: {row1:?}");
     }
 }

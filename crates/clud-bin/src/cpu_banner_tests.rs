@@ -703,8 +703,8 @@ fn a_running_episode_shows_a_live_toast_without_the_clud_prefix() {
         panic!("expected one Show, got {events:?}");
     };
     assert_eq!(toast.key, CPU_TOAST_KEY);
-    assert!(toast.text.starts_with("cpu 287 %"), "{}", toast.text);
-    assert!(!toast.text.contains("[clud]"));
+    assert!(toast.text().starts_with("cpu 287 %"), "{}", toast.text());
+    assert!(!toast.text().contains("[clud]"));
     assert_eq!(
         toast.expires_at, None,
         "an episode toast lives until the episode ends"
@@ -729,9 +729,9 @@ fn the_clear_banner_becomes_an_expiring_back_to_normal_toast() {
         panic!("expected one Show, got {events:?}");
     };
     assert!(
-        toast.text.starts_with("cpu back to normal"),
+        toast.text().starts_with("cpu back to normal"),
         "{}",
-        toast.text
+        toast.text()
     );
     assert_eq!(toast.expires_at, Some(now + CLEAR_TOAST_TTL));
 }

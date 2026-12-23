@@ -367,7 +367,7 @@ impl Compositor {
         } else {
             snapshot
                 .keyed
-                .filter(|toast| self.cpu_cells(&toast.text).is_some())
+                .filter(|toast| self.cpu_cells(toast.text()).is_some())
         };
         let visible = if cpu.is_some() || matches!(self.fallback, Fallback::StatusFile(_)) {
             snapshot.other_visible
@@ -400,7 +400,7 @@ impl Compositor {
         let Fallback::StatusFile(writer) = &self.fallback else {
             return;
         };
-        let next = toast.map(|t| (t.text.clone(), t.severity, t.shown_at, t.expires_at));
+        let next = toast.map(|t| (t.text().to_owned(), t.severity, t.shown_at, t.expires_at));
         if next == self.status_cpu {
             return;
         }
@@ -650,23 +650,23 @@ impl Compositor {
     fn cpu_target(&self) -> bool {
         self.cpu
             .as_ref()
-            .is_some_and(|toast| self.cpu_cells(&toast.text).is_some())
+            .is_some_and(|toast| self.cpu_cells(toast.text()).is_some())
     }
 
     fn render_cpu(&mut self, now: Instant) -> Vec<u8> {
         let Some(toast) = self.cpu.clone() else {
             return self.remove_cpu_drawn();
         };
-        let Some((cols, rows)) = self.cpu_cells(&toast.text) else {
+        let Some((cols, rows)) = self.cpu_cells(toast.text()) else {
             return self.remove_cpu_drawn();
         };
         let (_, term_cols) = self.shadow.screen().size();
         let opacity = self.cpu_opacity(now);
-        let content = (toast.text.clone(), toast.severity, cols, rows, opacity);
+        let content = (toast.text().to_owned(), toast.severity, cols, rows, opacity);
         let mut out = Vec::new();
         let image_id = self.cpu_image_id();
         if self.cpu_transmitted.as_ref() != Some(&content) {
-            let Ok(png) = raster::render_cpu_png(&toast.text, toast.severity, cols, rows, opacity)
+            let Ok(png) = raster::render_cpu_png(toast.text(), toast.severity, cols, rows, opacity)
             else {
                 return Vec::new();
             };
@@ -720,13 +720,13 @@ impl Compositor {
 
     fn draw_kitty(&mut self, toast: &Toast) -> Vec<u8> {
         let (_, term_cols) = self.shadow.screen().size();
-        let Some((cols, rows)) = raster::toast_cells(&toast.text, term_cols) else {
+        let Some((cols, rows)) = raster::toast_cells(toast.text(), term_cols) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let content = (toast.text.clone(), toast.severity, cols, rows);
+        let content = (toast.text().to_owned(), toast.severity, cols, rows);
         if self.transmitted.as_ref() != Some(&content) {
-            let Ok(png) = raster::render_png(&toast.text, toast.severity, cols, rows) else {
+            let Ok(png) = raster::render_png(toast.text(), toast.severity, cols, rows) else {
                 return Vec::new();
             };
             if self.transmitted.is_some() {
@@ -766,7 +766,7 @@ impl Compositor {
 
     fn draw_cells(&mut self, toast: &Toast) -> Vec<u8> {
         let (rows, cols) = self.shadow.screen().size();
-        let Some(rect) = text_tier::toast_rect(&toast.text, rows, cols) else {
+        let Some(rect) = text_tier::toast_rect(toast.text(), rows, cols) else {
             return Vec::new();
         };
         let out = self.with_cursor_parked(text_tier::render_cells(toast, rect));
@@ -776,7 +776,7 @@ impl Compositor {
     }
 
     fn draw_title(&mut self, toast: &Toast) -> Vec<u8> {
-        self.draw_title_text(&toast.text)
+        self.draw_title_text(toast.text())
     }
 
     fn draw_usage_title(&mut self) -> Vec<u8> {
@@ -790,7 +790,7 @@ impl Compositor {
             out.extend_from_slice(b"\x1b[22;0t");
             self.title_pushed = true;
         }
-        let text: String = value.chars().filter(|c| !c.is_control()).collect();
+        let text = super::sanitize_toast_text(value);
         out.extend_from_slice(format!("\x1b]2;clud \u{b7} {text}\x07").as_bytes());
         self.drawn = Drawn::Title;
         self.input.set(None);

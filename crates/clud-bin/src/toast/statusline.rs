@@ -336,7 +336,7 @@ impl StatusStateWriter {
             launch_nonce: self.launch_nonce.clone(),
             provider_label: Some(self.provider_label.clone()),
             toast: visible.map(|toast| StatusToast {
-                text: toast.text.clone(),
+                text: toast.text().to_owned(),
                 severity: toast.severity,
                 expires_ms: toast.expires_at.map(|at| {
                     wall.saturating_add(
@@ -475,16 +475,20 @@ impl Drop for StatusStateWriter {
 }
 
 /// The toast to show at `now_ms`, or `None` when absent, expired, or orphaned.
+///
+/// Reconciles `StatusFile` sticky toasts (`expires_ms: None`) with `ToastHub`
+/// (#3393): when `owner_identity` is recorded, a sticky toast stays visible as
+/// long as the owning `clud` process is live, and disappears as soon as it
+/// exits; legacy files without `owner_identity` fall back to `STALE_AFTER`.
 pub fn read_live_toast(path: &Path, now_ms: u64) -> Option<StatusToast> {
-    let state = read_live_state(path, now_ms)?;
+    let state = read_state(path)?;
+    if !state_owner_live(&state, now_ms) {
+        return None;
+    }
     let toast = state.toast?;
     match toast.expires_ms {
         Some(expires) if now_ms >= expires => None,
-        Some(_) => Some(toast),
-        None => {
-            let stale_ms = u64::try_from(STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
-            (now_ms.saturating_sub(state.updated_ms) <= stale_ms).then_some(toast)
-        }
+        Some(_) | None => Some(toast),
     }
 }
 
@@ -509,12 +513,6 @@ fn state_owner_live(state: &StatusState, now_ms: u64) -> bool {
     now_ms.saturating_sub(state.updated_ms) <= stale_ms
 }
 
-fn read_live_state(path: &Path, now_ms: u64) -> Option<StatusState> {
-    let state = read_state(path)?;
-    let stale_ms = u64::try_from(STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
-    (now_ms.saturating_sub(state.updated_ms) <= stale_ms).then_some(state)
-}
-
 fn read_state(path: &Path) -> Option<StatusState> {
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -526,7 +524,7 @@ pub fn render_line(toast: &StatusToast) -> String {
         Severity::Warn => "\x1b[38;5;214m",
         Severity::Alert => "\x1b[1;38;5;203m",
     };
-    let text: String = toast.text.chars().filter(|c| !c.is_control()).collect();
+    let text = super::sanitize_toast_text(&toast.text);
     format!("{colour}clud \u{b7} {text}\x1b[0m")
 }
 

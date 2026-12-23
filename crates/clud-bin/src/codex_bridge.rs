@@ -120,6 +120,14 @@ type SharedCacheHealth = Arc<Mutex<CacheHealthTracker>>;
 struct StatusUsageState {
     writer: Option<Arc<crate::toast::statusline::StatusStateWriter>>,
     toast_sink: crate::toast::ToastSink,
+    /// Per-conversation active cache-health alerts (`Degraded` / `FuseTripped`)
+    /// so an auxiliary conversation recovering cannot clear `main`'s sticky
+    /// fuse alert (#3393).
+    active_cache_alerts: std::collections::HashMap<String, CacheHealth>,
+    /// Tracks whether `TERMINAL_FAILURE_TOAST_KEY` is currently active for this
+    /// bridge so `/clear`, route switches, or successful recovery clear it and
+    /// re-arm the warn-once gate (#3393).
+    terminal_failure_warned: bool,
     totals: UsageTotals,
     // Background requests contribute tokens but must not replace the last
     // main turn's model when they finish after it.
@@ -3246,7 +3254,8 @@ fn serve_context_clear(
     if let Some(writer) = writer {
         writer.reset_usage(generation);
     }
-    clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
+    clear_session_cache_alerts(status_usage, &conversation_key.session_prefix);
+    clear_terminal_failure_notice(status_usage);
     let _ = write_response(stream, 204, "application/json", b"", false);
 }
 
@@ -4050,20 +4059,18 @@ fn serve_unified_anthropic_proxy(
         .and_then(|beats| beats.begin(&conversation_key.id, Instant::now()).ok());
     let routed = conversations.with_history(&conversation_key.id, |history| {
         // Automatic descent and recovery retain the caller's route epoch.
-        let mut clear_cache_notice = false;
+        let mut route_changed = false;
         {
             let mut health = lock_state(cache_health)
                 .map_err(crate::codex_history::HistoryError::Synchronization)?;
             if history.enter_route(selected_route) {
-                clear_cache_notice = matches!(
-                    health.health(&conversation_key.id),
-                    CacheHealth::Degraded | CacheHealth::FuseTripped
-                );
+                route_changed = true;
                 health.mark_boundary(&conversation_key.id);
             }
         }
-        if clear_cache_notice {
-            clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
+        if route_changed {
+            emit_cache_health_notice(status_usage, &conversation_key.id, CacheHealth::Cold);
+            clear_terminal_failure_notice(status_usage);
         }
         let mut usage = StreamingUsage::new(provider);
         outcome = serve_anthropic_proxy(
@@ -5581,16 +5588,13 @@ fn cache_fuse_tripped_on_entry(
     turn: &MessagesTurn<'_>,
 ) -> Result<bool, crate::codex_history::HistoryError> {
     let conversation_id = &turn.conversation_key.id;
-    let mut clear_cache_notice = false;
+    let mut route_changed = false;
     let tripped = {
         let mut health = lock_state(turn.cache_health)
             .map_err(crate::codex_history::HistoryError::Synchronization)?;
         if let Some(route) = turn.unified_route {
             if history.enter_route(route) {
-                clear_cache_notice = matches!(
-                    health.health(conversation_id),
-                    CacheHealth::Degraded | CacheHealth::FuseTripped
-                );
+                route_changed = true;
                 health.mark_boundary(conversation_id);
             }
         }
@@ -5600,8 +5604,13 @@ fn cache_fuse_tripped_on_entry(
             health.health(conversation_id) == CacheHealth::FuseTripped
         }
     };
-    if clear_cache_notice {
-        clear_bridge_notice(&turn.config.status_usage, CACHE_HEALTH_TOAST_KEY);
+    if route_changed {
+        emit_cache_health_notice(
+            &turn.config.status_usage,
+            conversation_id,
+            CacheHealth::Cold,
+        );
+        clear_terminal_failure_notice(&turn.config.status_usage);
     }
     Ok(tripped)
 }
@@ -5889,11 +5898,20 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
 /// these, and a banner repeated ten times is noise that trains people to
 /// ignore it. Follows the `wedge_watchdog` warn-once-per-episode precedent.
 fn warn_once_on_terminal_failure(error: &PipelineError, status_usage: Option<&SharedStatusUsage>) {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FALLBACK_WARNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     if !error.is_terminal_account_failure() {
         return;
     }
-    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if let Some(state) = status_usage {
+        let Ok(mut status) = lock_state(state) else {
+            return;
+        };
+        if status.terminal_failure_warned {
+            return;
+        }
+        status.terminal_failure_warned = true;
+    } else if FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let message = error.client_message();
@@ -5902,12 +5920,21 @@ fn warn_once_on_terminal_failure(error: &PipelineError, status_usage: Option<&Sh
     // away from an unattended run. Interactive sessions get an Alert toast.
     emit_bridge_notice(
         status_usage,
-        "codex_terminal_failure",
+        TERMINAL_FAILURE_TOAST_KEY,
         &format!("codex bridge: {message}"),
         crate::toast::Severity::Alert,
         None,
         &format!("\x07[clud] codex bridge: {message}"),
     );
+}
+
+fn clear_terminal_failure_notice(status_usage: &SharedStatusUsage) {
+    let was_active = lock_state(status_usage)
+        .map(|mut status| std::mem::replace(&mut status.terminal_failure_warned, false))
+        .unwrap_or(false);
+    if was_active {
+        clear_bridge_notice(status_usage, TERMINAL_FAILURE_TOAST_KEY);
+    }
 }
 
 /// Whether a `claude*` id on the direct Codex route names a built-in
@@ -6366,6 +6393,7 @@ fn record_cache_usage(
     if let Some((writer, status)) = published {
         writer.publish_usage(status);
     }
+    clear_terminal_failure_notice(status_usage);
     if after == before {
         return;
     }
@@ -6387,27 +6415,21 @@ fn record_cache_usage(
             }))
         });
     }
-    emit_cache_health_notice(status_usage, before, after);
+    emit_cache_health_notice(status_usage, &conversation_key.id, after);
 }
 
 const CACHE_HEALTH_TOAST_KEY: &str = "codex_cache_health";
+const TERMINAL_FAILURE_TOAST_KEY: &str = "codex_terminal_failure";
 
 fn mark_cache_boundary(
     cache_health: &SharedCacheHealth,
     status_usage: &SharedStatusUsage,
     conversation_id: &str,
 ) {
-    let was_alert = match lock_state(cache_health) {
-        Ok(mut health) => {
-            let prev = health.health(conversation_id);
-            health.mark_boundary(conversation_id);
-            matches!(prev, CacheHealth::Degraded | CacheHealth::FuseTripped)
-        }
-        Err(_) => false,
-    };
-    if was_alert {
-        clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
+    if let Ok(mut health) = lock_state(cache_health) {
+        health.mark_boundary(conversation_id);
     }
+    emit_cache_health_notice(status_usage, conversation_id, CacheHealth::Cold);
 }
 
 fn bridge_toast_sink(status_usage: Option<&SharedStatusUsage>) -> crate::toast::ToastSink {
@@ -6427,11 +6449,11 @@ fn emit_bridge_notice(
 ) {
     let sink = bridge_toast_sink(status_usage);
     if !sink.is_discard() {
-        let clean: String = toast_text.chars().filter(|c| !c.is_control()).collect();
-        let mut toast = crate::toast::Toast::new(key, clean, severity, Instant::now());
-        if let Some(ttl) = ttl {
-            toast = toast.expiring_after(ttl);
-        }
+        let now = Instant::now();
+        let toast = match ttl {
+            Some(ttl) => crate::toast::Toast::expiring(key, toast_text, severity, now, ttl),
+            None => crate::toast::Toast::sticky(key, toast_text, severity, now),
+        };
         sink.publish(crate::toast::ToastEvent::Show(toast));
     } else {
         crate::loop_console::eprint_diagnostic(fallback_line);
@@ -6447,12 +6469,48 @@ fn clear_bridge_notice(status_usage: &SharedStatusUsage, key: &str) {
     }
 }
 
-fn emit_cache_health_notice(
-    status_usage: &SharedStatusUsage,
-    before: CacheHealth,
-    after: CacheHealth,
-) {
-    match after {
+fn highest_active_cache_alert(
+    alerts: &std::collections::HashMap<String, CacheHealth>,
+) -> Option<CacheHealth> {
+    if alerts
+        .values()
+        .any(|state| *state == CacheHealth::FuseTripped)
+    {
+        Some(CacheHealth::FuseTripped)
+    } else if alerts.values().any(|state| *state == CacheHealth::Degraded) {
+        Some(CacheHealth::Degraded)
+    } else {
+        None
+    }
+}
+
+fn clear_session_cache_alerts(status_usage: &SharedStatusUsage, session_prefix: &str) {
+    let (had_any, prev_highest, next_highest) = {
+        let Ok(mut status) = lock_state(status_usage) else {
+            return;
+        };
+        let had_any = !status.active_cache_alerts.is_empty();
+        let prev_highest = highest_active_cache_alert(&status.active_cache_alerts);
+        status
+            .active_cache_alerts
+            .retain(|id, _| !id.starts_with(session_prefix));
+        (
+            had_any,
+            prev_highest,
+            highest_active_cache_alert(&status.active_cache_alerts),
+        )
+    };
+    match next_highest {
+        Some(highest) if prev_highest != Some(highest) => {
+            publish_cache_health_level(status_usage, highest);
+        }
+        None if had_any => clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY),
+        _ => {}
+    }
+}
+
+fn publish_cache_health_level(status_usage: &SharedStatusUsage, level: CacheHealth) {
+    match level {
         CacheHealth::Degraded => emit_bridge_notice(
             Some(status_usage),
             CACHE_HEALTH_TOAST_KEY,
@@ -6469,11 +6527,48 @@ fn emit_cache_health_notice(
             None,
             "\x07[clud] codex bridge: cache-health fuse armed; the next Codex request will be stopped before another large uncached replay",
         ),
-        CacheHealth::Cold | CacheHealth::Healthy => {
-            if matches!(before, CacheHealth::Degraded | CacheHealth::FuseTripped) {
-                clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY);
+        CacheHealth::Cold | CacheHealth::Healthy => {}
+    }
+}
+
+fn emit_cache_health_notice(
+    status_usage: &SharedStatusUsage,
+    conversation_id: &str,
+    after: CacheHealth,
+) {
+    let (had_any, prev_highest, next_highest) = {
+        let Ok(mut status) = lock_state(status_usage) else {
+            return;
+        };
+        let had_any = !status.active_cache_alerts.is_empty();
+        let prev_highest = highest_active_cache_alert(&status.active_cache_alerts);
+        match after {
+            CacheHealth::Degraded | CacheHealth::FuseTripped => {
+                status
+                    .active_cache_alerts
+                    .insert(conversation_id.to_string(), after);
+            }
+            CacheHealth::Cold | CacheHealth::Healthy => {
+                status.active_cache_alerts.remove(conversation_id);
             }
         }
+        (
+            had_any,
+            prev_highest,
+            highest_active_cache_alert(&status.active_cache_alerts),
+        )
+    };
+    match next_highest {
+        Some(highest)
+            if (matches!(after, CacheHealth::Degraded | CacheHealth::FuseTripped)
+                && highest == after)
+                || prev_highest != Some(highest) =>
+        {
+            publish_cache_health_level(status_usage, highest);
+        }
+        Some(_) => {}
+        None if had_any => clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY),
+        None => {}
     }
 }
 
@@ -8863,6 +8958,137 @@ Connection: close
     }
 
     #[test]
+    fn auxiliary_agent_recovery_does_not_clobber_main_sticky_fuse_toast_3393() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            // Main: 4 large uncached turns -> FuseTripped (sticky Alert toast).
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            // Agent: 3 large uncached turns -> Degraded, then 1 cached -> Healthy.
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(large_uncached_response()),
+            Some(large_cached_response()),
+        ]);
+        let hub = crate::toast::ToastHub::new();
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        bridge.set_toast_sink(crate::toast::ToastSink::Hub(std::sync::Arc::clone(&hub)));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let main_headers = [("X-Claude-Code-Session-Id", "session-iso-3393")];
+        let agent_headers = [
+            ("X-Claude-Code-Session-Id", "session-iso-3393"),
+            ("x-claude-code-agent-id", "subagent-iso-3393"),
+        ];
+        let body = r#"{"model":"clud-claude-codex-astra","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+
+        for _ in 0..4 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, body, &main_headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        for _ in 0..4 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, body, &agent_headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        bridge.shutdown().unwrap();
+
+        let visible = hub
+            .snapshot(Instant::now())
+            .unwrap()
+            .visible
+            .expect("main's sticky FuseTripped alert must remain visible after agent recovers");
+        assert_eq!(visible.key, CACHE_HEALTH_TOAST_KEY);
+        assert_eq!(visible.severity, crate::toast::Severity::Alert);
+        assert!(visible.expires_at.is_none());
+    }
+
+    #[test]
+    fn terminal_failure_toast_clears_and_rewarns_after_recovery_3393() {
+        let status_usage: SharedStatusUsage = Arc::new(Mutex::new(StatusUsageState::default()));
+        let hub = crate::toast::ToastHub::new();
+        lock_state(&status_usage).unwrap().toast_sink =
+            crate::toast::ToastSink::Hub(Arc::clone(&hub));
+        let err = PipelineError::Upstream(crate::codex_upstream::UpstreamError::Credentials(
+            "session expired",
+        ));
+        assert!(err.is_terminal_account_failure());
+
+        warn_once_on_terminal_failure(&err, Some(&status_usage));
+        let first = hub
+            .snapshot(Instant::now())
+            .unwrap()
+            .visible
+            .expect("terminal failure alert should appear");
+        assert_eq!(first.key, TERMINAL_FAILURE_TOAST_KEY);
+        assert_eq!(first.severity, crate::toast::Severity::Alert);
+
+        // Second failure before clear is suppressed by warn-once.
+        warn_once_on_terminal_failure(&err, Some(&status_usage));
+        assert!(lock_state(&status_usage).unwrap().terminal_failure_warned);
+
+        // Clear removes the sticky alert and re-arms the gate.
+        clear_terminal_failure_notice(&status_usage);
+        assert!(hub.snapshot(Instant::now()).unwrap().visible.is_none());
+        assert!(!lock_state(&status_usage).unwrap().terminal_failure_warned);
+
+        // A later terminal failure warns again.
+        warn_once_on_terminal_failure(&err, Some(&status_usage));
+        let second = hub
+            .snapshot(Instant::now())
+            .unwrap()
+            .visible
+            .expect("terminal failure alert should re-arm after clear");
+        assert_eq!(second.key, TERMINAL_FAILURE_TOAST_KEY);
+    }
+
+    #[test]
+    fn main_boundary_downgrades_sticky_fuse_when_agent_degraded_3393() {
+        let status_usage: SharedStatusUsage = Arc::new(Mutex::new(StatusUsageState::default()));
+        let hub = crate::toast::ToastHub::new();
+        lock_state(&status_usage).unwrap().toast_sink =
+            crate::toast::ToastSink::Hub(Arc::clone(&hub));
+        let cache_health: SharedCacheHealth = Arc::new(Mutex::new(CacheHealthTracker::default()));
+
+        emit_cache_health_notice(&status_usage, "sess:main", CacheHealth::FuseTripped);
+        emit_cache_health_notice(&status_usage, "sess:agent:a1", CacheHealth::Degraded);
+        assert_eq!(
+            hub.snapshot(Instant::now())
+                .unwrap()
+                .visible
+                .unwrap()
+                .severity,
+            crate::toast::Severity::Alert
+        );
+
+        // Clearing main's boundary downgrades the visible toast to agent's expiring Warn.
+        mark_cache_boundary(&cache_health, &status_usage, "sess:main");
+        let downgraded = hub
+            .snapshot(Instant::now())
+            .unwrap()
+            .visible
+            .expect("agent Degraded toast should replace main FuseTripped");
+        assert_eq!(downgraded.severity, crate::toast::Severity::Warn);
+        assert!(downgraded.expires_at.is_some());
+
+        // Clearing an unrelated session must not republish or alter the active alert.
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        lock_state(&status_usage).unwrap().toast_sink =
+            crate::toast::ToastSink::Recorder(Arc::clone(&events));
+        clear_session_cache_alerts(&status_usage, "other-sess:");
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "unrelated session /clear must not republish active alerts"
+        );
+    }
+
+    #[test]
     fn cache_health_degraded_and_fuse_publish_toasts_and_clear_on_recovery_3384() {
         let upstream = FakeResponses::start_with_responses(vec![
             Some(large_uncached_response()), // 1: Cold
@@ -8909,7 +9135,7 @@ Connection: close
                 assert_eq!(toast.key, CACHE_HEALTH_TOAST_KEY);
                 assert_eq!(toast.severity, crate::toast::Severity::Warn);
                 assert!(toast.expires_at.is_some());
-                assert!(!toast.text.chars().any(char::is_control), "{toast:?}");
+                assert!(!toast.text().chars().any(char::is_control), "{toast:?}");
             }
             other => panic!("expected Warn toast on Degraded, got {other:?}"),
         }
@@ -8931,7 +9157,7 @@ Connection: close
                 assert_eq!(toast.key, CACHE_HEALTH_TOAST_KEY);
                 assert_eq!(toast.severity, crate::toast::Severity::Alert);
                 assert!(toast.expires_at.is_none());
-                assert!(!toast.text.chars().any(char::is_control), "{toast:?}");
+                assert!(!toast.text().chars().any(char::is_control), "{toast:?}");
             }
             other => panic!("expected Alert toast on FuseTripped, got {other:?}"),
         }
