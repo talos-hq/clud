@@ -830,7 +830,9 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
     assert (
         "publish-bundle: >- ${{ (needs.static.outputs.linux_x64_runner_labels == '' "
         "&& needs.static.outputs.skip_test-linux-x64-unit != 'true') "
-        "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' }}"
+        "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' "
+        "|| needs.static.outputs.run_linux_integration == 'true' "
+        "|| needs.static.outputs.run_linux_harness == 'true' }}"
         in build
     )
     reusable = BUILD_YML.read_text(encoding="utf-8")
@@ -1141,3 +1143,184 @@ def test_harness_claude_install_fails_without_fallback_when_already_upstream(
     )
     assert res.returncode == 1
     assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def _run_matrix_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    event_name: str,
+    changed: list[str],
+    pr_labels: str = "",
+) -> dict[str, str]:
+    from ci import ci_matrix
+
+    listing = tmp_path / "changed-files.txt"
+    listing.write_text("\n".join(changed) + "\n", encoding="utf-8")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    argv = ["--event-name", event_name, "--changed-files", str(listing)]
+    if pr_labels:
+        argv.extend(["--pr-labels", pr_labels])
+    assert ci_matrix.main(argv) == 0
+    lines = capsys.readouterr().out.splitlines()
+    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("::"))
+
+
+def test_test_004_integration_edit_selects_linux_integration_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["tests/integration/test_daemon_restart.py"],
+    )
+    assert out["tier"] == "minimal"
+    assert out["run_linux_integration"] == "true"
+    assert out["run_linux_harness"] == "false"
+    assert out["auto_windows"] == "[]"
+    assert out["auto_macos"] == "[]"
+
+
+def test_test_004_harness_edit_selects_linux_harness_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["tests/harness/test_grind.py"],
+    )
+    assert out["tier"] == "minimal"
+    assert out["run_linux_integration"] == "false"
+    assert out["run_linux_harness"] == "true"
+    assert out["auto_windows"] == "[]"
+    assert out["auto_macos"] == "[]"
+
+
+def test_test_004_platform_unix_routes_to_macos_not_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["crates/clud-bin/src/platform/unix/host.rs"],
+    )
+    assert out["tier"] == "macos"
+    assert "aarch64-apple-darwin" in out["build"]
+    assert "x86_64-apple-darwin" in out["build"]
+    assert "x86_64-pc-windows-msvc" not in out["build"]
+    assert out["auto_windows"] == "[]"
+    assert "platform/unix/host.rs" in out["auto_macos"]
+
+
+def test_test_004_platform_windows_routes_to_windows_not_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["crates/clud-bin/src/platform/windows/console_input.rs"],
+    )
+    assert out["tier"] == "windows"
+    assert "x86_64-pc-windows-msvc" in out["build"]
+    assert "apple-darwin" not in out["build"]
+    assert "platform/windows/console_input.rs" in out["auto_windows"]
+    assert out["auto_macos"] == "[]"
+
+
+def test_test_004_docs_and_isolated_unit_edits_stay_minimal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["docs/architecture/ci.md", "crates/clud-bin/src/args.rs"],
+    )
+    assert out["tier"] == "minimal"
+    assert out["run_linux_integration"] == "false"
+    assert out["run_linux_harness"] == "false"
+    assert out["auto_windows"] == "[]"
+    assert out["auto_macos"] == "[]"
+
+
+def test_test_004_merge_group_honors_linux_integration_and_harness_without_native_os(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="merge_group",
+        changed=[
+            "tests/integration/test_daemon_restart.py",
+            "tests/harness/test_grind.py",
+            "crates/clud-bin/src/platform/windows/console_input.rs",
+            "crates/clud-bin/src/platform/unix/host.rs",
+        ],
+    )
+    assert out["tier"] == "minimal"
+    assert out["run_linux_integration"] == "true"
+    assert out["run_linux_harness"] == "true"
+    assert "windows" not in out["build"]
+    assert "apple-darwin" not in out["build"]
+
+
+def test_test_004_workflow_wiring_and_suite_check() -> None:
+    ci_text = CI_YML.read_text(encoding="utf-8")
+    static = _job_block(ci_text, "static")
+    assert "github.event_name == 'merge_group'" in static
+    assert "github.event.merge_group.base_sha" in static
+    assert "run_linux_integration: ${{ steps.mode.outputs.run_linux_integration }}" in static
+    assert "run_linux_harness: ${{ steps.mode.outputs.run_linux_harness }}" in static
+
+    integration = _job_block(ci_text, "test-linux-x64-integration")
+    assert "needs.static.outputs.run_linux_integration == 'true'" in integration
+    harness = _job_block(ci_text, "test-linux-x64-harness")
+    assert "needs.static.outputs.run_linux_harness == 'true'" in harness
+    build_linux = _job_block(ci_text, "build-linux-x64")
+    assert "needs.static.outputs.run_linux_integration == 'true'" in build_linux
+    assert "needs.static.outputs.run_linux_harness == 'true'" in build_linux
+
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    assert "-m ci.suite_check" in run_tests
+    build_target = BUILD_YML.read_text(encoding="utf-8")
+    assert "-m ci.suite_check" in build_target
+
+
+def test_test_004_every_routing_pattern_matches_a_tracked_file() -> None:
+    from fnmatch import fnmatchcase
+
+    from ci.path_routing import (
+        HARNESS_PATHS,
+        INTEGRATION_PATHS,
+        MACOS_PATHS,
+        WINDOWS_EXTRA_PATHS,
+    )
+
+    repo = CI_YML.parent.parent.parent
+    tracked = [
+        p.relative_to(repo).as_posix()
+        for top in ("crates", "testbins", "tests", "ci")
+        if (repo / top).is_dir()
+        for p in (repo / top).rglob("*")
+        if p.is_file()
+    ]
+    for group_name, patterns in (
+        ("INTEGRATION_PATHS", INTEGRATION_PATHS),
+        ("HARNESS_PATHS", HARNESS_PATHS),
+        ("MACOS_PATHS", MACOS_PATHS),
+        ("WINDOWS_EXTRA_PATHS", WINDOWS_EXTRA_PATHS),
+    ):
+        for pattern in patterns:
+            assert any(fnmatchcase(path, pattern) for path in tracked), (group_name, pattern)

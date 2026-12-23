@@ -563,6 +563,11 @@ jobs:
           unset CLUD_USE_SOLDR_SHIMS CARGO_TERM_COLOR RUSTC_WRAPPER
           "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all
 
+      - name: Verify unit suite executed tests (TEST-001 / TEST-002)
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        run: '"$VENV_PY" -m ci.suite_check --suite unit --shard all --logs-dir logs'
+
       - name: Pack bundle
         if: ${{ inputs.bundle && inputs.publish-bundle }}
         run: >

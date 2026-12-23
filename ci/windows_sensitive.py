@@ -54,8 +54,10 @@ WINDOWS_SENSITIVE_PATHS: tuple[str, ...] = (
     f"{_SRC}shim_*",
     f"{_SRC}multicall.rs",
     f"{_SRC}alias_link.rs",
-    # Every crate's platform boundary (DD-175).
-    "crates/*/src/platform/*",
+    # Windows platform implementations and the shared platform selector (DD-175).
+    # `crates/*/src/platform/unix/*` routes to macOS in `ci/path_routing.py`, not Windows (#3402).
+    "crates/*/src/platform/windows/*",
+    "crates/*/src/platform/mod.rs",
 )
 
 #: Only Python tests get the content check; the tool under test is matched by
