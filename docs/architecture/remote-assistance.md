@@ -101,6 +101,38 @@ the inference URL from the user-selected origin, never from an arbitrary returne
 URL. Its remote HTTP and WebSocket connectors combine bundled public roots with
 system trust; unrelated HTTP clients keep their existing trust policy.
 
+## Connection resilience fallbacks and warnings
+
+To survive restrictive corporate firewalls, transparent proxies, AV web shields,
+stale VPN proxies, broken DNS, and malformed local OS certificate stores (such
+as on Windows 11), `remote_connect` implements a 4-layer automatic fallback
+ladder. Every fallback prints a clear, token- and credential-redacted warning on
+`stderr` when it activates and preserves both TLS certificate verification and
+mandatory E2E encryption (`e2e=1`):
+
+1. **WebSocket → HTTPS chunked streaming (`http_stream.rs`, SPEC §4.2.6):**
+   When WebSocket upgrade (`wss://.../ws/client`) fails with a reachability
+   error or a proxy/WAF upgrade refusal (`400`/`403`/`405`/`426`/`451`), the
+   client automatically falls back to same-origin HTTPS chunked streaming
+   (`GET /api/remote/stream` Server-Sent Events downlink + `POST /api/remote/send`
+   batched uplink) running the identical E2E-encrypted session protocol, and
+   warns: `remote: warning: WebSocket connection failed (<reason>); falling back to HTTPS chunked streaming.`
+   Terminal refusals on both endpoints (`403`), proxy auth (`407`), and E2E
+   downgrade refusals remain fatal. Override via `CLUD_REMOTE_TRANSPORT=auto|ws|http`.
+2. **HTTP proxy → Direct connection (`transport.rs`):**
+   If a configured environment or Windows `Internet Settings` proxy is
+   unreachable (e.g., a stale corporate/VPN proxy), the client retries directly
+   and warns: `remote: warning: HTTP proxy <host:port> unreachable (<reason>); falling back to direct connection.`
+   HTTP `407 Proxy Authentication Required` is never bypassed.
+3. **System DNS → Cached verified peer (`dns.rs`):**
+   When DNS lookup fails or times out and a cached verified peer or prior
+   answer is used, the client warns once per outage:
+   `remote: warning: DNS lookup for <host> failed; falling back to cached address.`
+4. **OS certificate store → Bundled roots (`transport.rs`):**
+   If `rustls-native-certs` panics or returns errors with zero loaded OS roots,
+   the client continues with bundled `webpki_roots` and warns once:
+   `remote: warning: OS certificate store unavailable; falling back to bundled root certificates.`
+
 ## `clud` in the operator's shell
 
 `clud` typed into the operator's shell runs the binary serving the session.

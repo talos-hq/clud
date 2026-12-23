@@ -5,6 +5,7 @@ mod console;
 mod desktop;
 mod dns;
 mod e2e;
+mod http_stream;
 // The leader half runs only where `platform::remote_shell` is supported; on
 // hosts with the stub (Windows) only the client half is reachable.
 #[allow(

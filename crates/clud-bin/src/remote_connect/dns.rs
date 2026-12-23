@@ -1,6 +1,7 @@
 //! Limit how long a dial waits for DNS without spawning a resolver on every retry.
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use event_listener::{Event, Listener};
@@ -30,6 +31,7 @@ impl Lookup {
 #[derive(Debug, Default)]
 pub(super) struct Resolver {
     state: Mutex<State>,
+    fallback_warned: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -41,6 +43,7 @@ struct State {
 impl Resolver {
     /// Try current DNS first. The verified peer takes precedence over
     /// in-process DNS answers from an earlier request when DNS is down.
+    /// Prints a one-time warning per outage whenever a cached address is used.
     pub(super) fn with_fallback(
         &self,
         host: &str,
@@ -48,12 +51,23 @@ impl Resolver {
         wait: Duration,
         peer: Option<SocketAddr>,
     ) -> Answer {
-        let host = host.to_owned();
-        self.with_fallback_using(wait, peer, move || {
-            (host.as_str(), port)
-                .to_socket_addrs()
-                .map(Iterator::collect)
-        })
+        let host_owned = host.to_owned();
+        let host_for_warn = host.to_owned();
+        self.with_fallback_using(
+            wait,
+            peer,
+            move || {
+                (host_owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map(Iterator::collect)
+            },
+            || {
+                eprintln!(
+                    "remote: warning: DNS lookup for {host_for_warn} failed; \
+                     falling back to cached address."
+                );
+            },
+        )
     }
 
     fn with_fallback_using(
@@ -61,10 +75,12 @@ impl Resolver {
         wait: Duration,
         peer: Option<SocketAddr>,
         lookup: impl FnOnce() -> Answer + Send + 'static,
+        on_fallback: impl FnOnce(),
     ) -> Answer {
         let deadline = Deadline::after(wait);
         let fresh = self.resolve_until(deadline, lookup);
         if fresh.as_ref().is_ok_and(|addresses| !addresses.is_empty()) {
+            self.fallback_warned.store(false, Ordering::Relaxed);
             return fresh;
         }
         let mut fallback: Vec<_> = peer.into_iter().collect();
@@ -73,6 +89,9 @@ impl Resolver {
         }
         if fallback.is_empty() {
             return fresh;
+        }
+        if !self.fallback_warned.swap(true, Ordering::Relaxed) {
+            on_fallback();
         }
         Ok(fallback)
     }
@@ -147,23 +166,74 @@ mod tests {
         let address = "192.0.2.1:443".parse().unwrap();
         let verified = "[2001:db8::1]:443".parse().unwrap();
         let wait = Duration::from_secs(2);
+        let warnings = std::cell::Cell::new(0usize);
         assert_eq!(
             resolver
-                .with_fallback_using(wait, None, move || Ok(vec![address]))
+                .with_fallback_using(
+                    wait,
+                    None,
+                    move || Ok(vec![address]),
+                    || { warnings.set(warnings.get() + 1) }
+                )
                 .unwrap(),
             [address]
         );
+        assert_eq!(warnings.get(), 0);
         assert_eq!(
             resolver
-                .with_fallback_using(wait, Some(verified), || Err(io::ErrorKind::NotFound.into()))
+                .with_fallback_using(
+                    wait,
+                    Some(verified),
+                    || Err(io::ErrorKind::NotFound.into()),
+                    || warnings.set(warnings.get() + 1),
+                )
                 .unwrap(),
             [verified, address]
         );
+        assert_eq!(warnings.get(), 1, "first DNS fallback must warn");
         assert_eq!(
             resolver
-                .with_fallback_using(wait, None, || Ok(vec![]))
+                .with_fallback_using(
+                    wait,
+                    None,
+                    || Ok(vec![]),
+                    || warnings.set(warnings.get() + 1),
+                )
                 .unwrap(),
             [address]
+        );
+        assert_eq!(
+            warnings.get(),
+            1,
+            "repeated fallbacks during the same DNS outage must not spam"
+        );
+        // Once fresh DNS recovers, a later outage warns again.
+        assert_eq!(
+            resolver
+                .with_fallback_using(
+                    wait,
+                    None,
+                    move || Ok(vec![address]),
+                    || { warnings.set(warnings.get() + 1) }
+                )
+                .unwrap(),
+            [address]
+        );
+        assert_eq!(
+            resolver
+                .with_fallback_using(
+                    wait,
+                    None,
+                    || Err(io::ErrorKind::NotFound.into()),
+                    || warnings.set(warnings.get() + 1),
+                )
+                .unwrap(),
+            [address]
+        );
+        assert_eq!(
+            warnings.get(),
+            2,
+            "a new DNS outage after recovery must warn"
         );
     }
 
@@ -184,9 +254,14 @@ mod tests {
             })
         };
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
-        let answer = resolver.with_fallback_using(Duration::from_millis(20), Some(peer), || {
-            panic!("the in-flight lookup should be shared");
-        });
+        let answer = resolver.with_fallback_using(
+            Duration::from_millis(20),
+            Some(peer),
+            || {
+                panic!("the in-flight lookup should be shared");
+            },
+            || {},
+        );
         release.send(()).unwrap();
         assert_eq!(answer.unwrap(), [peer]);
         assert_eq!(waiting.join().unwrap().unwrap(), [peer]);

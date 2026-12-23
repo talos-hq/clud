@@ -20,10 +20,16 @@ consent boundary, protocol and executable integration check.
   queries, clipboard writes and input-reporting modes, keeps all drawing.
 - `transport.rs`: session creation and first connection (retried on network
   failures for up to 60 s), same-origin bearer validation, HTTP/WebSocket TLS
-  with bundled plus system roots, and the non-blocking session socket that
-  queues what a slow link cannot take yet (`Socket::pump`, `backed_up`) and
-  the loops' idle wait (`Idle`). See
+  with bundled plus system roots, automatic fallback ladder (WebSocket → HTTPS
+  chunked streaming, unreachable HTTP proxy → direct, DNS → cached peer, OS
+  cert store → bundled roots) with explicit token-redacted stderr warnings, and
+  the non-blocking session socket that queues what a slow link cannot take yet
+  (`Socket::pump`, `backed_up`) and the loops' idle wait (`Idle`). See
   [a slow link is waited out](../../../../docs/architecture/remote-assistance.md#a-slow-link-is-waited-out).
+- `http_stream.rs`: HTTPS chunked streaming fallback (`GET /api/remote/stream`
+  SSE downlink + `POST /api/remote/send` batched keep-alive uplink) behind
+  `transport::Socket` when WebSocket upgrades are blocked, preserving full E2E
+  encryption and strict ChaCha20-Poly1305 counter ordering.
 - `tls.rs`: TLS for the non-blocking session socket (`TlsStream`: unbounded
   send buffer, reads not held back by a full uplink) and the plain/TLS
   `Stream` the socket runs on.
