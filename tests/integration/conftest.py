@@ -281,6 +281,13 @@ def mock_env(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
     # hot-reload safety net anyway; the repo isn't pip-installing over a
     # running clud during tests.
     env["CLUD_NO_UNLOCK"] = "1"
+    # Isolate mock-agent integration tests from live remote manifest/settings
+    # fetches and from building throwaway MCP bridge venvs via `uv pip install`
+    # (#3406). Tests that explicitly exercise manifest fetching set
+    # `CLUD_MODEL_MANIFEST_URL`, which takes precedence over `CLUD_MODEL_MANIFEST=0`.
+    env["CLUD_MODEL_MANIFEST"] = "0"
+    env["CLUD_SERVER_SETTINGS"] = "0"
+    env["CLUD_MCP_BRIDGE_PYTHON"] = sys.executable
     for name in (
         "CLUD_DAEMON_TEST_MAX_LIFETIME_SECS",
         "CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS",
@@ -326,6 +333,9 @@ def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str
     env.pop("VIRTUAL_ENV", None)
     env["RUNNING_PROCESS_CHILD_PID_LOG_PATH"] = str(tmp_path / "child_pids.log")
     env["CLUD_NO_UNLOCK"] = "1"
+    env["CLUD_MODEL_MANIFEST"] = "0"
+    env["CLUD_SERVER_SETTINGS"] = "0"
+    env["CLUD_MCP_BRIDGE_PYTHON"] = sys.executable
     return env
 
 
@@ -351,6 +361,9 @@ def mock_env_cmd_wrappers(mock_agent_binary: Path, tmp_path: Path) -> dict[str, 
     env.pop("VIRTUAL_ENV", None)
     env["RUNNING_PROCESS_CHILD_PID_LOG_PATH"] = str(tmp_path / "child_pids.log")
     env["CLUD_NO_UNLOCK"] = "1"
+    env["CLUD_MODEL_MANIFEST"] = "0"
+    env["CLUD_SERVER_SETTINGS"] = "0"
+    env["CLUD_MCP_BRIDGE_PYTHON"] = sys.executable
     return env
 
 
