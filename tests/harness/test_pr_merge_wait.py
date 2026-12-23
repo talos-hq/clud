@@ -38,8 +38,9 @@ def test_agent_waits_for_merge(harness: Harness, sequence: list[dict], message: 
         {"number": 101, "state": "OPEN", "queue_sequence": sequence},
     ]})
     timeout = 2 if message == "TIMEOUT" else 30
+    interval = 1 if message == "TIMEOUT" else 0
     command = ("clud tool run github/pr_merge_watch.py -- 101 --repo o/r --until merged "
-               f"--interval 0 --timeout {timeout} --no-cancel")
+               f"--interval {interval} --timeout {timeout} --no-cancel")
     script = {"default_text": "DONE", "roles": [{"name": "main", "steps": [
         {"tool_use": {"name": "Bash", "input": {"command": command}}},
         {"text": "DONE"},
@@ -48,7 +49,10 @@ def test_agent_waits_for_merge(harness: Harness, sequence: list[dict], message: 
     assert result.returncode == 0, result.stderr
     results = [item for request in result.requests for item in request.get("tool_results", [])]
     matching = [item for item in results if message in str(item.get("content", ""))]
-    assert matching, results
+    assert matching, (
+        f"expected {message!r} in tool_results={results!r}; "
+        f"stderr={result.stderr!r}"
+    )
     assert matching[0]["is_error"] is error
     if message == "MERGED":
         assert "position=4 state=AWAITING_CHECKS" in matching[0]["content"]

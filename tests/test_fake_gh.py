@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -765,3 +766,38 @@ def test_do_preflight_reads_are_complete_and_read_only(world, capsys):
     assert code == 0
     assert json.loads(out) == [{"name": "ready"}]
     assert _state(world)["issues"]["7"]["comments"] == comments
+
+
+def test_fake_gh_save_preserves_state_when_write_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2795: interrupting _save mid-write must never truncate gh-state.json."""
+    state_path = tmp_path / "gh-state.json"
+    initial = {"repo": "o/r", "issues": {}, "prs": [], "calls": [["pr", "view"]]}
+    state_path.write_text(json.dumps(initial), encoding="utf-8")
+
+    real_write_text = Path.write_text
+
+    def interrupted_write(self: Path, data: str, *args: object, **kwargs: object) -> int:
+        # Simulate SIGKILL / interruption after opening and truncating the target.
+        real_write_text(self, "", *args, **kwargs)
+        raise OSError("simulated mid-write interruption")
+
+    monkeypatch.setattr(Path, "write_text", interrupted_write)
+    with pytest.raises(OSError, match="simulated mid-write interruption"):
+        fake_gh._save(state_path, {**initial, "calls": [*initial["calls"], ["api", "graphql"]]})
+
+    # Prior state must remain valid JSON and no temp file may linger.
+    assert json.loads(state_path.read_text(encoding="utf-8")) == initial
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_harness_read_gh_state_reports_empty_file_clearly(tmp_path: Path) -> None:
+    """#2795: an empty or corrupt gh-state.json must name the file and emptiness."""
+    from tests.harness.harness import Harness
+
+    fake_harness = object.__new__(Harness)
+    fake_harness.gh_state = tmp_path / "gh-state.json"
+    fake_harness.gh_state.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"gh-state\.json.*0 bytes.*<empty>"):
+        fake_harness.read_gh_state()

@@ -185,10 +185,25 @@ class Harness:
             (self.bin / f"{name}{EXE}").chmod(0o755)
 
     def write_gh_state(self, state: dict[str, Any]) -> None:
-        self.gh_state.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        payload = json.dumps(state, indent=1)
+        tmp = self.gh_state.with_name(f".{self.gh_state.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self.gh_state)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def read_gh_state(self) -> dict[str, Any]:
-        return json.loads(self.gh_state.read_text(encoding="utf-8"))
+        raw = self.gh_state.read_text(encoding="utf-8")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as error:
+            preview = "<empty>" if not raw else repr(raw[:200])
+            raise ValueError(
+                f"invalid fake gh state in {self.gh_state} "
+                f"({len(raw)} bytes, preview={preview}): {error}"
+            ) from error
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         result = process.run(
