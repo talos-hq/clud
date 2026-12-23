@@ -40,6 +40,7 @@ pub mod process_identity;
 pub mod process_tree;
 pub mod provider_auth;
 pub mod reaper_facts;
+pub mod remote_proxy;
 pub mod remote_shell;
 pub mod repo_worktree_reclaim_exec;
 pub mod rm_guard;

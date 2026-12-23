@@ -468,3 +468,25 @@ fn issue_3353_state_pending_and_control_revoked_and_prompt_mutex() {
         "expected return-to-queue notice, got: {out2:?}"
     );
 }
+
+#[test]
+fn issue_3380_standalone_console_pauses_only_on_non_ctrl_c_error_exit() {
+    let mut out = Vec::new();
+    let mut waited = false;
+    super::pause_before_close_if_needed(0, true, &mut out, || waited = true);
+    assert!(out.is_empty() && !waited, "must not pause on clean exit");
+
+    super::pause_before_close_if_needed(130, true, &mut out, || waited = true);
+    assert!(out.is_empty() && !waited, "must not pause on Ctrl+C exit");
+
+    super::pause_before_close_if_needed(1, false, &mut out, || waited = true);
+    assert!(
+        out.is_empty() && !waited,
+        "must not pause in shared/non-standalone console"
+    );
+
+    super::pause_before_close_if_needed(1, true, &mut out, || waited = true);
+    let shown = String::from_utf8(out).unwrap();
+    assert!(waited, "must wait for Enter on standalone console failure");
+    assert!(shown.contains("Press Enter to close"), "{shown:?}");
+}
