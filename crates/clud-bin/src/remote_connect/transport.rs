@@ -1,4 +1,5 @@
 //! Same-origin HTTP and WebSocket transport; bearer tokens never enter diagnostics.
+use super::proxy_config;
 use super::tls;
 use super::{dns, e2e, peer_cache::PeerCache};
 use serde::Deserialize;
@@ -27,6 +28,8 @@ const REQUIRE_E2E: &str = "CLUD_REMOTE_REQUIRE_E2E";
 pub(super) const STARTUP_WINDOW: Duration = Duration::from_secs(60);
 /// Shortens [`STARTUP_WINDOW`] (never lengthens it), for tests.
 const STARTUP_WINDOW_ENV: &str = "CLUD_REMOTE_STARTUP_WINDOW_SECS";
+/// Explicit User-Agent sent on both HTTP session requests and WebSocket upgrades (#3380).
+pub(super) const USER_AGENT: &str = concat!("clud/", env!("CARGO_PKG_VERSION"));
 
 /// The session socket. With end-to-end encryption every text and binary
 /// message is sealed on send and opened on read, so callers see plaintext
@@ -292,12 +295,25 @@ pub(super) fn base_url(host: &str) -> Result<Url, String> {
 }
 
 fn tls_config() -> Result<Arc<ureq::rustls::ClientConfig>, String> {
+    tls_config_with(|| rustls_native_certs::load_native_certs().certs)
+}
+
+fn tls_config_with<I>(
+    load_native: impl FnOnce() -> I,
+) -> Result<Arc<ureq::rustls::ClientConfig>, String>
+where
+    I: IntoIterator<Item = ureq::rustls::pki_types::CertificateDer<'static>>,
+{
     // Preserve bundled public roots while allowing an operator-installed CA.
-    // This is remote-only; unrelated ureq callers retain their existing trust.
+    // Guard the OS cert loader against panics (rustls-native-certs' Windows
+    // backend unwraps per-certificate store queries) so a malformed local cert
+    // cannot crash clud-remote before connecting (#3380).
     let mut roots = ureq::rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if let Ok(certs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load_native)) {
+        roots.add_parsable_certificates(certs);
+    }
     let config = ureq::rustls::ClientConfig::builder_with_provider(
         ureq::rustls::crypto::ring::default_provider().into(),
     )
@@ -391,18 +407,99 @@ fn retrying<T>(host: &str, mut attempt: impl FnMut() -> Result<T, Failure>) -> R
     }
 }
 
+fn push_bounded(out: &mut String, token: &str, max_bytes: usize) -> bool {
+    let sep = usize::from(!out.is_empty());
+    if out.len() + sep + token.len() <= max_bytes {
+        if sep == 1 {
+            out.push(' ');
+        }
+        out.push_str(token);
+        return true;
+    }
+    let remaining = max_bytes.saturating_sub(out.len() + sep);
+    if remaining > 0 {
+        if sep == 1 {
+            out.push(' ');
+        }
+        let end = token
+            .char_indices()
+            .take_while(|(idx, ch)| idx + ch.len_utf8() <= remaining)
+            .last()
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+        out.push_str(&token[..end]);
+    }
+    false
+}
+
+/// Strip query strings, credentials, and URL tails from a low-level error so
+/// bearer tokens and proxy passwords never enter diagnostics (#3380).
+fn sanitize_diagnostic(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or(raw).trim();
+    let mut cleaned = String::with_capacity(first_line.len().min(160));
+    let mut redact_next = false;
+    for word in first_line.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        let is_auth_prefix = matches!(
+            lower.as_str(),
+            "basic" | "bearer" | "authorization:" | "proxy-authorization:"
+        );
+        let token = if is_auth_prefix {
+            redact_next = true;
+            word
+        } else if redact_next
+            || lower.contains("token=")
+            || word.contains('?')
+            || word.contains("://")
+            || word.contains('@')
+        {
+            redact_next = false;
+            "<redacted>"
+        } else {
+            word
+        };
+        if !push_bounded(&mut cleaned, token, 160) {
+            break;
+        }
+    }
+    cleaned
+}
+
+fn describe_ureq_transport(transport: &ureq::Transport) -> String {
+    let kind = format!("{:?}", transport.kind());
+    match transport.message() {
+        Some(message) if !message.trim().is_empty() => {
+            format!("{kind}: {}", sanitize_diagnostic(message))
+        }
+        _ => kind,
+    }
+}
+
 /// Whether a failed session creation is worth another attempt: the request
 /// never got an answer, or the server is overloaded or restarting.
 fn creation_failure(error: &ureq::Error) -> Failure {
-    let retry = match error {
-        ureq::Error::Status(code, _) => matches!(code, 408 | 429) || *code >= 500,
-        ureq::Error::Transport(_) => true,
-    };
-    let reason = "could not create remote session".to_owned();
-    if retry {
-        Failure::Retry(reason)
-    } else {
-        Failure::Fatal(reason)
+    match error {
+        ureq::Error::Status(code, _) => {
+            let reason = format!("could not create remote session (HTTP {code})");
+            if matches!(code, 408 | 429) || *code >= 500 {
+                Failure::Retry(reason)
+            } else {
+                Failure::Fatal(reason)
+            }
+        }
+        ureq::Error::Transport(transport) => {
+            let reason = format!(
+                "could not create remote session ({})",
+                describe_ureq_transport(transport)
+            );
+            if matches!(
+                transport.kind(),
+                ureq::ErrorKind::ProxyUnauthorized | ureq::ErrorKind::InvalidProxyUrl
+            ) {
+                Failure::Fatal(reason)
+            } else {
+                Failure::Retry(reason)
+            }
+        }
     }
 }
 
@@ -518,19 +615,25 @@ fn validate_socket_url(base: &Url, text: &str) -> Result<(), String> {
 pub(super) enum ConnectError {
     /// The server answered the handshake with an HTTP error: the token is no
     /// longer accepted (the session ended) or the request was refused.
-    Refused,
+    Refused(u16),
     /// The server could not be reached or the handshake did not complete.
     Unreachable(String),
     /// The socket would not be end-to-end encrypted as required, or the key
     /// exchange failed. Final: retrying cannot make it safe.
     Insecure(String),
+    /// Non-retryable client/proxy configuration error (e.g. HTTP 407 proxy auth).
+    Fatal(String),
 }
 
 impl From<ConnectError> for String {
     fn from(error: ConnectError) -> Self {
         match error {
-            ConnectError::Refused => "could not connect remote session".into(),
-            ConnectError::Unreachable(reason) | ConnectError::Insecure(reason) => reason,
+            ConnectError::Refused(status) => {
+                format!("could not connect remote session (HTTP {status})")
+            }
+            ConnectError::Unreachable(reason)
+            | ConnectError::Insecure(reason)
+            | ConnectError::Fatal(reason) => reason,
         }
     }
 }
@@ -701,18 +804,74 @@ pub(super) fn reconnect_socket(
 
 fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, ConnectError> {
     let peer = last_peer(session);
-    connect_socket_with(
+    let proxy = Url::parse(&session.ws_url)
+        .ok()
+        .and_then(|url| proxy_config::resolve_for_url(&url));
+    // Never resolve proxy hostnames through `session.resolver`: it caches a
+    // single unkeyed `previous` address list for the direct relay host.
+    let proxy_resolver = proxy.is_some().then(dns::Resolver::default);
+    connect_socket_with_proxy(
         session,
-        |host, port, wait| session.resolver.with_fallback(host, port, wait, peer),
+        |host, port, wait| match &proxy_resolver {
+            Some(resolver) => resolver.with_fallback(host, port, wait, None),
+            None => session.resolver.with_fallback(host, port, wait, peer),
+        },
         tls_config,
+        proxy.as_ref(),
         control,
     )
 }
 
+#[cfg(test)]
 pub(super) fn connect_socket_with(
     session: &Session,
     resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
     tls_config: impl FnOnce() -> Result<Arc<ureq::rustls::ClientConfig>, String>,
+    control: Option<&DialControl>,
+) -> Result<Socket, ConnectError> {
+    connect_socket_with_proxy(session, resolve, tls_config, None, control)
+}
+
+fn resolve_dial_candidates(
+    host: &str,
+    port: u16,
+    peer: Option<SocketAddr>,
+    proxy: Option<&proxy_config::HttpProxy>,
+    resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
+    control: Option<&DialControl>,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    let (dial_host, dial_port, fallback_peer) = match proxy {
+        Some(proxy) => (proxy.host.as_str(), proxy.port, None),
+        None => (host, port, peer),
+    };
+    let mut wait = dns_wait(fallback_peer);
+    if let Some(control) = control {
+        wait = wait.min(control.deadline.saturating_duration_since(Instant::now()));
+    }
+    let resolved = resolve(dial_host, dial_port, wait);
+    dial_addresses(resolved, fallback_peer)
+}
+
+fn remember_verified_peer(url: &Url, address: SocketAddr, session: &Session) {
+    if url.scheme() != "wss" {
+        return;
+    }
+    if let Ok(mut peer) = session
+        .last_peer
+        .lock_for(Deadline::after(PEER_LOCK_BUDGET), PEER_HOLD_BUDGET)
+    {
+        *peer = Some(address);
+    }
+    if let Some(cache) = PeerCache::for_url(url) {
+        cache.remember(address);
+    }
+}
+
+pub(super) fn connect_socket_with_proxy(
+    session: &Session,
+    resolve: impl FnOnce(&str, u16, Duration) -> io::Result<Vec<SocketAddr>>,
+    tls_config: impl FnOnce() -> Result<Arc<ureq::rustls::ClientConfig>, String>,
+    proxy: Option<&proxy_config::HttpProxy>,
     control: Option<&DialControl>,
 ) -> Result<Socket, ConnectError> {
     let ws_url = socket_url(session);
@@ -729,17 +888,12 @@ pub(super) fn connect_socket_with(
         .host_str()
         .ok_or_else(|| unreachable("missing remote host"))?
         .trim_matches(['[', ']']);
-    let peer = last_peer(session);
     let port = url
         .port_or_known_default()
         .ok_or_else(|| unreachable("missing remote port"))?;
-    let mut wait = dns_wait(peer);
-    if let Some(control) = control {
-        wait = wait.min(control.deadline.saturating_duration_since(Instant::now()));
-    }
-    let resolved = resolve(host, port, wait);
+    let candidates =
+        resolve_dial_candidates(host, port, last_peer(session), proxy, resolve, control)?;
     check_running()?;
-    let candidates = dial_addresses(resolved, peer)?;
     let config = if url.scheme() == "wss" {
         Some(tls_config().map_err(ConnectError::Unreachable)?)
     } else {
@@ -754,7 +908,7 @@ pub(super) fn connect_socket_with(
     } else {
         Duration::from_secs(15)
     };
-    let streams = race_candidates(candidates, host, config, deadline);
+    let streams = race_candidates(candidates, host, port, config, proxy.cloned(), deadline);
     let mut reason = "cannot reach remote host".into();
     loop {
         check_running()?;
@@ -767,26 +921,28 @@ pub(super) fn connect_socket_with(
         } else {
             remaining
         };
-        let (address, mut stream) = match streams.ready.recv_timeout(wait) {
-            Ok(candidate) => candidate,
+        let outcome = match streams.ready.recv_timeout(wait) {
+            Ok(outcome) => outcome,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let (address, mut stream) = match outcome {
+            Ok(candidate) => candidate,
+            Err((fatal, error)) => {
+                if fatal {
+                    return Err(ConnectError::Fatal(error));
+                }
+                reason = error;
+                continue;
+            }
         };
         check_running()?;
         stream.set_deadline(deadline.min(Instant::now() + upgrade_timeout));
         match upgrade(&ws_url, stream, session) {
             Ok(socket) => {
                 check_running()?;
-                if url.scheme() == "wss" {
-                    if let Ok(mut peer) = session
-                        .last_peer
-                        .lock_for(Deadline::after(PEER_LOCK_BUDGET), PEER_HOLD_BUDGET)
-                    {
-                        *peer = Some(address);
-                    }
-                    if let Some(cache) = PeerCache::for_url(&url) {
-                        cache.remember(address);
-                    }
+                if proxy.is_none() {
+                    remember_verified_peer(&url, address, session);
                 }
                 return Ok(socket);
             }
@@ -798,7 +954,7 @@ pub(super) fn connect_socket_with(
 }
 
 struct CandidateRace {
-    ready: mpsc::Receiver<(SocketAddr, tls::Stream)>,
+    ready: mpsc::Receiver<Result<(SocketAddr, tls::Stream), (bool, String)>>,
     finished: Arc<AtomicBool>,
 }
 
@@ -808,12 +964,14 @@ impl Drop for CandidateRace {
     }
 }
 
-/// Candidates may complete TCP and TLS in parallel. Only the caller can
-/// present the bearer token and replace the relay's current socket.
+/// Candidates may complete TCP, proxy CONNECT, and TLS in parallel. Only the
+/// caller can present the bearer token and replace the relay's current socket.
 fn race_candidates(
     addresses: Vec<SocketAddr>,
     host: &str,
+    port: u16,
     config: Option<Arc<ureq::rustls::ClientConfig>>,
+    proxy: Option<proxy_config::HttpProxy>,
     deadline: Instant,
 ) -> CandidateRace {
     let (ready, streams) = mpsc::channel();
@@ -822,6 +980,7 @@ fn race_candidates(
         let ready = ready.clone();
         let host = host.to_owned();
         let config = config.clone();
+        let proxy = proxy.clone();
         let finished = Arc::clone(&finished);
         std::thread::spawn(move || {
             // A short head start preserves the system resolver's preference.
@@ -829,8 +988,16 @@ fn race_candidates(
             if finished.load(Ordering::Relaxed) {
                 return;
             }
-            if let Ok(stream) = preconnect(address, &host, config, deadline) {
-                let _ = ready.send((address, stream));
+            match preconnect(address, &host, port, config, proxy.as_ref(), deadline) {
+                Ok(stream) => {
+                    let _ = ready.send(Ok((address, stream)));
+                }
+                Err(error) => {
+                    let fatal = error.kind() == io::ErrorKind::PermissionDenied;
+                    let detail = sanitize_diagnostic(&error.to_string());
+                    let _ =
+                        ready.send(Err((fatal, format!("cannot reach remote host ({detail})"))));
+                }
             }
         });
     }
@@ -843,7 +1010,9 @@ fn race_candidates(
 fn preconnect(
     address: SocketAddr,
     host: &str,
+    port: u16,
     config: Option<Arc<ureq::rustls::ClientConfig>>,
+    proxy: Option<&proxy_config::HttpProxy>,
     deadline: Instant,
 ) -> io::Result<tls::Stream> {
     let timeout = deadline.saturating_duration_since(Instant::now());
@@ -851,11 +1020,14 @@ fn preconnect(
         return Err(io::ErrorKind::TimedOut.into());
     }
     let budget = Deadline::at(deadline);
-    let tcp = DeadlineTcpStream::from_stream(
+    let mut tcp = DeadlineTcpStream::from_stream(
         TcpStream::connect_timeout(&address, timeout)?,
         budget,
         budget,
     );
+    if let Some(proxy) = proxy {
+        proxy_config::tunnel_connect(&mut tcp, host, port, proxy, USER_AGENT)?;
+    }
     if let Some(config) = config {
         let mut stream = tls::TlsStream::new(config, host, tcp)?;
         stream.flush()?;
@@ -865,21 +1037,57 @@ fn preconnect(
     }
 }
 
+fn build_ws_request(ws_url: &str) -> Result<tungstenite::handshake::client::Request, ConnectError> {
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::http::header::{HeaderValue, USER_AGENT as UA_HEADER};
+
+    let mut request = ws_url
+        .into_client_request()
+        .map_err(|_| ConnectError::Unreachable("invalid remote WebSocket URL".into()))?;
+    if let Ok(value) = HeaderValue::from_str(USER_AGENT) {
+        request.headers_mut().insert(UA_HEADER, value);
+    }
+    Ok(request)
+}
+
+fn classify_handshake_error(
+    error: tungstenite::HandshakeError<tungstenite::ClientHandshake<tls::Stream>>,
+) -> ConnectError {
+    match error {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
+            let status = response.status().as_u16();
+            if !response.status().is_server_error() && !matches!(status, 408 | 429) {
+                ConnectError::Refused(status)
+            } else {
+                ConnectError::Unreachable(format!(
+                    "could not connect remote session (HTTP {status})"
+                ))
+            }
+        }
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Io(io_err)) => {
+            ConnectError::Unreachable(format!(
+                "could not connect remote session ({})",
+                sanitize_diagnostic(&io_err.to_string())
+            ))
+        }
+        tungstenite::HandshakeError::Failure(other) => ConnectError::Unreachable(format!(
+            "could not connect remote session ({})",
+            sanitize_diagnostic(&other.to_string())
+        )),
+        tungstenite::HandshakeError::Interrupted(_) => ConnectError::Unreachable(
+            "could not connect remote session (handshake interrupted)".into(),
+        ),
+    }
+}
+
 fn upgrade(ws_url: &str, stream: tls::Stream, session: &Session) -> Result<Socket, ConnectError> {
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(128 * 1024))
         .max_frame_size(Some(128 * 1024));
+    let request = build_ws_request(ws_url)?;
     // One upgrade at a time. Redirects are never followed.
-    let (socket, _) = tungstenite::client::client_with_config(ws_url, stream, Some(config))
-        .map_err(|error| match error {
-            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response))
-                if !response.status().is_server_error()
-                    && !matches!(response.status().as_u16(), 408 | 429) =>
-            {
-                ConnectError::Refused
-            }
-            _ => ConnectError::Unreachable("could not connect remote session".into()),
-        })?;
+    let (socket, _) = tungstenite::client::client_with_config(request, stream, Some(config))
+        .map_err(classify_handshake_error)?;
     let mut socket = secure(socket, session)?;
     socket.ws.get_mut().finish_handshake().map_err(|_| {
         ConnectError::Unreachable("cannot make the remote socket non-blocking".into())
@@ -892,21 +1100,38 @@ fn relay_agent(
     resolver: Arc<dns::Resolver>,
     peer: Option<SocketAddr>,
 ) -> Result<ureq::Agent, String> {
-    relay_agent_with(base, peer, tls_config()?, move |host, port, wait| {
-        resolver.with_fallback(host, port, wait, peer)
-    })
+    let proxy = proxy_config::resolve_for_url(base);
+    relay_agent_with_proxy(
+        base,
+        peer,
+        tls_config()?,
+        proxy.as_ref(),
+        move |host, port, wait| resolver.with_fallback(host, port, wait, peer),
+    )
 }
 
+#[cfg(test)]
 pub(super) fn relay_agent_with(
     base: &Url,
     peer: Option<SocketAddr>,
     config: Arc<ureq::rustls::ClientConfig>,
     resolve: impl Fn(&str, u16, Duration) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
 ) -> Result<ureq::Agent, String> {
+    relay_agent_with_proxy(base, peer, config, None, resolve)
+}
+
+pub(super) fn relay_agent_with_proxy(
+    base: &Url,
+    peer: Option<SocketAddr>,
+    config: Arc<ureq::rustls::ClientConfig>,
+    proxy: Option<&proxy_config::HttpProxy>,
+    resolve: impl Fn(&str, u16, Duration) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+) -> Result<ureq::Agent, String> {
     let host = base.host_str().ok_or("missing remote host")?.to_owned();
     let port = base.port_or_known_default().ok_or("missing remote port")?;
     let netloc = format!("{host}:{port}");
-    Ok(ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent(USER_AGENT)
         .tls_config(config)
         .resolver(move |lookup: &str| {
             if lookup != netloc {
@@ -918,8 +1143,17 @@ pub(super) fn relay_agent_with(
             dial_addresses(addresses, peer).map_err(|error| io::Error::other(String::from(error)))
         })
         .redirects(0)
-        .timeout(Duration::from_secs(15))
-        .build())
+        .timeout(Duration::from_secs(15));
+    if let Some(proxy) = proxy {
+        let parsed = ureq::Proxy::new(&proxy.ureq_url).map_err(|_| {
+            format!(
+                "invalid HTTP proxy configuration ({})",
+                proxy.display_endpoint()
+            )
+        })?;
+        builder = builder.proxy(parsed);
+    }
+    Ok(builder.build())
 }
 
 pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
@@ -1217,5 +1451,256 @@ mod tests {
             !client.contains_key("cwd"),
             "null cwd must be omitted: {body}"
         );
+    }
+
+    #[test]
+    fn issue_3380_tls_config_survives_panicking_windows_cert_loader() {
+        let config =
+            tls_config_with::<Vec<ureq::rustls::pki_types::CertificateDer<'static>>>(|| {
+                panic!("simulated rustls-native-certs windows CertStore unwrap panic")
+            })
+            .expect(
+                "tls_config_with must fall back to bundled webpki roots on OS cert store panic",
+            );
+        let _ = config;
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn issue_3380_websocket_upgrade_sends_clud_user_agent_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ua_tx, ua_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept_hdr(
+                stream,
+                |req: &tungstenite::handshake::server::Request,
+                 resp: tungstenite::handshake::server::Response| {
+                    let ua = req
+                        .headers()
+                        .get("user-agent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let _ = ua_tx.send(ua);
+                    Ok(resp)
+                },
+            )
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"hello","state":"pending"}"#.into(),
+            ))
+            .unwrap();
+            let _ = ws.close(None);
+        });
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": format!("ws://{addr}/ws/client?token=secret-token-3380"),
+            "client_token": "secret-token-3380",
+        }))
+        .unwrap();
+        let mut socket =
+            connect_socket_with_proxy(&session, |_, _, _| Ok(vec![addr]), tls_config, None, None)
+                .unwrap();
+        let greeting = socket.read().unwrap();
+        assert!(matches!(greeting, Message::Text(_)));
+        let observed_ua = ua_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(observed_ua.as_deref(), Some(USER_AGENT));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn issue_3380_websocket_tunnels_through_http_connect_proxy_and_skips_peer_cache() {
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_thread = std::thread::spawn(move || {
+            let (stream, _) = origin.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"hello","state":"pending"}"#.into(),
+            ))
+            .unwrap();
+            let _ = ws.close(None);
+        });
+
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut client, _) = proxy_listener.accept().unwrap();
+            let mut header = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            let _ = req_tx.send(String::from_utf8_lossy(&header).into_owned());
+            let mut upstream = TcpStream::connect(origin_addr).unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            client.flush().unwrap();
+            let mut c_read = client.try_clone().unwrap();
+            let mut u_write = upstream.try_clone().unwrap();
+            let fwd = std::thread::spawn(move || {
+                let _ = io::copy(&mut c_read, &mut u_write);
+                let _ = u_write.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = fwd.join();
+        });
+
+        let proxy =
+            proxy_config::parse_http_proxy(&format!("http://alice:proxy-pass-3380@{proxy_addr}"))
+                .unwrap();
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": format!("ws://{origin_addr}/ws/client?token=bearer-secret-3380"),
+            "client_token": "bearer-secret-3380",
+        }))
+        .unwrap();
+        let mut socket = connect_socket_with_proxy(
+            &session,
+            |host, port, _| {
+                assert_eq!(host, proxy_addr.ip().to_string());
+                assert_eq!(port, proxy_addr.port());
+                Ok(vec![proxy_addr])
+            },
+            tls_config,
+            Some(&proxy),
+            None,
+        )
+        .unwrap();
+        let greeting = socket.read().unwrap();
+        assert!(matches!(greeting, Message::Text(_)));
+        assert_eq!(
+            last_peer(&session),
+            None,
+            "proxy address must never be cached as the direct relay peer"
+        );
+        let connect_req = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            connect_req.starts_with(&format!("CONNECT {origin_addr} HTTP/1.1\r\n")),
+            "{connect_req}"
+        );
+        assert!(
+            connect_req.contains(&format!("User-Agent: {USER_AGENT}\r\n")),
+            "{connect_req}"
+        );
+        assert!(
+            connect_req.contains("Proxy-Authorization: Basic "),
+            "{connect_req}"
+        );
+        drop(socket);
+        proxy_thread.join().unwrap();
+        origin_thread.join().unwrap();
+    }
+
+    #[test]
+    fn issue_3380_proxy_407_and_http_errors_surface_redacted_diagnostics() {
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut client, _) = proxy_listener.accept().unwrap();
+            let mut header = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            let _ = client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+            let _ = client.flush();
+        });
+        let proxy =
+            proxy_config::parse_http_proxy(&format!("http://bob:ultra-secret-pw@{proxy_addr}"))
+                .unwrap();
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": "ws://127.0.0.1:1/ws/client?token=ct_super_secret_token",
+            "client_token": "ct_super_secret_token",
+        }))
+        .unwrap();
+        let err = connect_socket_with_proxy(
+            &session,
+            |_, _, _| Ok(vec![proxy_addr]),
+            tls_config,
+            Some(&proxy),
+            None,
+        )
+        .err()
+        .expect("407 must fail connect");
+        assert!(
+            matches!(err, ConnectError::Fatal(_)),
+            "HTTP 407 must be fatal (no 60s retry stall), got {err:?}"
+        );
+        let msg = String::from(err);
+        assert!(msg.contains("HTTP 407"), "expected HTTP 407 in {msg:?}");
+        assert!(
+            !msg.contains("ultra-secret-pw") && !msg.contains("ct_super_secret_token"),
+            "diagnostic must redact secrets: {msg:?}"
+        );
+        proxy_thread.join().unwrap();
+
+        let status_429 = ureq::Error::Status(
+            429,
+            ureq::Response::new(429, "Too Many Requests", "").unwrap(),
+        );
+        match creation_failure(&status_429) {
+            Failure::Retry(reason) => assert!(reason.contains("HTTP 429"), "{reason}"),
+            Failure::Fatal(reason) => panic!("expected retry for 429, got fatal {reason}"),
+        }
+        let redacted = sanitize_diagnostic(
+            "connect failed /ws/client?code=secret1 Authorization: Basic dXNlcjpwYXNz Bearer tok999 to wss://clud.bot/ws/client?Token=ct_abc123 via user:pass@proxy",
+        );
+        assert!(
+            !redacted.contains("ct_abc123")
+                && !redacted.contains("user:pass")
+                && !redacted.contains("secret1")
+                && !redacted.contains("dXNlcjpwYXNz")
+                && !redacted.contains("tok999"),
+            "secrets leaked: {redacted}"
+        );
+        assert!(
+            redacted.len() <= 160,
+            "expected <= 160 bytes: {}",
+            redacted.len()
+        );
+    }
+
+    #[test]
+    fn issue_3380_relay_agent_with_proxy_sends_user_agent_through_http_proxy() {
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (req_tx, req_rx) = mpsc::channel();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut client, _) = proxy_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = client.read(&mut buf).unwrap();
+            let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = client.flush();
+        });
+        let base = Url::parse("http://127.0.0.1:1/").unwrap();
+        let proxy = proxy_config::parse_http_proxy(&format!("http://{proxy_addr}")).unwrap();
+        let agent = relay_agent_with_proxy(
+            &base,
+            None,
+            tls_config().unwrap(),
+            Some(&proxy),
+            |_, _, _| panic!("proxied HTTP request must dial proxy, not direct target"),
+        )
+        .unwrap();
+        let resp = agent
+            .get(base.join("api/remote/status").unwrap().as_str())
+            .call()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let raw_req = req_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            raw_req.contains(&format!("User-Agent: {USER_AGENT}\r\n")),
+            "expected clud User-Agent in proxied HTTP request: {raw_req}"
+        );
+        proxy_thread.join().unwrap();
     }
 }

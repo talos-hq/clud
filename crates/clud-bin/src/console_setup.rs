@@ -82,7 +82,9 @@ pub(crate) fn enable_vt_processing(console: &mut impl OutputConsoleModes) {
 /// failing handle does not skip the other.
 /// Returns a guard that restores both original modes on drop.
 /// On non-Windows platforms this is a no-op.
-pub use crate::platform::console_setup::{enable_console_vt_input, ConsoleVtGuard};
+pub use crate::platform::console_setup::{
+    enable_console_vt_input, owns_standalone_console, ConsoleVtGuard,
+};
 
 /// Check if stdin is a terminal (not piped).
 pub fn atty_is_terminal() -> bool {

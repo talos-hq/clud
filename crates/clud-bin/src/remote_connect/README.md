@@ -36,6 +36,9 @@ consent boundary, protocol and executable integration check.
   See [model requests ride the session socket](../../../../docs/architecture/remote-assistance.md#model-requests-ride-the-session-socket).
 - `proxy.rs`: ephemeral inference environment, credential isolation and
   foreground-only nested launch selection before local credential access.
+- `proxy_config.rs`: HTTP proxy resolution (environment variables plus Windows
+  `Internet Settings` registry proxy) and bounded HTTP `CONNECT` tunneling for
+  remote HTTP and WebSocket connections (#3380).
 - `startup_alias.rs`: immediate startup `clud` (`clud.exe`) alias materialization
   for `clud-remote` download-alias launches (drops a non-symlink hardlink/copy
   beside `clud-remote(.exe)`, stages a private `clud-remote-bin-*` directory for

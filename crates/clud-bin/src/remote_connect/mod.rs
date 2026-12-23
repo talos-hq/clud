@@ -17,6 +17,7 @@ mod open_url;
 mod paste;
 mod peer_cache;
 pub mod proxy;
+mod proxy_config;
 mod resume;
 mod size;
 mod startup_alias;
@@ -125,6 +126,9 @@ pub fn run_download_alias(argv: &[OsString]) -> i32 {
             0
         }
         Ok(RemoteAliasCommand::Connect(host)) => {
+            // Capture console ownership BEFORE `run_session` spawns `stdin_lines`
+            // (which holds `stdin().lock()` for the rest of the process).
+            let standalone_console = crate::console_setup::owns_standalone_console();
             // Multicall dispatch runs before `main`'s startup setup, so enable
             // VT output and materialize the `clud` alias immediately on startup
             // (before threads spawn or the network connects).
@@ -133,26 +137,66 @@ pub fn run_download_alias(argv: &[OsString]) -> i32 {
             if let Some(alias) = startup_alias.as_ref() {
                 alias.activate_in_current_process();
             }
-            run_with_alias(&Action::Connect { host }, startup_alias)
+            let (code, stdin_rx) =
+                run_with_alias_for_download(&Action::Connect { host }, startup_alias);
+            pause_before_close_if_needed(code, standalone_console, &mut std::io::stderr(), || {
+                wait_for_close_enter(stdin_rx.as_ref());
+            });
+            code
         }
         Err(error) => {
+            let standalone_console = crate::console_setup::owns_standalone_console();
             eprintln!("{program}: {error}");
+            pause_before_close_if_needed(2, standalone_console, &mut std::io::stderr(), || {
+                wait_for_close_enter(None);
+            });
             2
         }
     }
 }
 
-pub fn run(action: &Action) -> i32 {
-    run_with_alias(action, None)
+/// Keep a double-clicked standalone Windows console window open on failure so
+/// the user can read and relay the error instead of watching the window flash
+/// shut (#3380). Never pauses on clean exit (0), Ctrl+C (130), or shared/piped
+/// consoles, and evaluates `wait_enter` lazily so `stdin().lock()` is never
+/// acquired unless a pause is actually required.
+fn pause_before_close_if_needed(
+    code: i32,
+    standalone_console: bool,
+    out: &mut impl Write,
+    wait_enter: impl FnOnce(),
+) {
+    if code != 0 && code != 130 && standalone_console {
+        let _ = write!(out, "\nPress Enter to close...");
+        let _ = out.flush();
+        wait_enter();
+    }
 }
 
-fn run_with_alias(action: &Action, startup_alias: Option<startup_alias::StartupCludAlias>) -> i32 {
+fn wait_for_close_enter(stdin_rx: Option<&mpsc::Receiver<String>>) {
+    if let Some(rx) = stdin_rx {
+        let _ = crate::sync::recv(rx, crate::sync::Deadline::after(Duration::from_secs(300)));
+    } else {
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+    }
+}
+
+pub fn run(action: &Action) -> i32 {
+    run_with_alias_for_download(action, None).0
+}
+
+fn run_with_alias_for_download(
+    action: &Action,
+    startup_alias: Option<startup_alias::StartupCludAlias>,
+) -> (i32, Option<mpsc::Receiver<String>>) {
     let Action::Connect { host } = action;
-    match run_session(host, None, startup_alias) {
-        Ok(code) => code,
+    let mut stdin_rx = None;
+    match run_session_tracking_stdin(host, None, startup_alias, &mut stdin_rx) {
+        Ok(code) => (code, stdin_rx),
         Err(error) => {
             eprintln!("remote: {error}");
-            1
+            (1, stdin_rx)
         }
     }
 }
@@ -192,6 +236,16 @@ fn run_session(
     host: &str,
     mode: Option<connect::Mode>,
     startup_alias: Option<startup_alias::StartupCludAlias>,
+) -> Result<i32, String> {
+    let mut stdin_rx = None;
+    run_session_tracking_stdin(host, mode, startup_alias, &mut stdin_rx)
+}
+
+fn run_session_tracking_stdin(
+    host: &str,
+    mode: Option<connect::Mode>,
+    startup_alias: Option<startup_alias::StartupCludAlias>,
+    stdin_slot: &mut Option<mpsc::Receiver<String>>,
 ) -> Result<i32, String> {
     let base = transport::base_url(host)?;
     let mut session = transport::create(&base, mode.map(connect::Mode::wire))?;
@@ -244,7 +298,11 @@ fn run_session(
         input,
         stop,
     };
-    link.run(&mut state, socket)
+    let result = link.run(&mut state, socket);
+    // Hand the stdin receiver back so a standalone Windows console pause never
+    // deadlocks trying to lock stdin behind `stdin_lines()`.
+    *stdin_slot = Some(link.input);
+    result
 }
 
 /// How a connected phase ended.

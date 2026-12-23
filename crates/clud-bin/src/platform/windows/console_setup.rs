@@ -119,6 +119,20 @@ fn restore_console_mode(handle: isize, mode: u32) {
     }
 }
 
+/// True when this process is the sole process attached to an interactive
+/// console window (e.g., launched by double-clicking `clud-remote.exe` from
+/// Explorer or a browser's Downloads bar rather than from an existing shell).
+pub fn owns_standalone_console() -> bool {
+    use std::io::IsTerminal;
+    use windows::Win32::System::Console::GetConsoleProcessList;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return false;
+    }
+    let mut pids = [0u32; 2];
+    // SAFETY: `pids` is a valid writable slice of length 2.
+    unsafe { GetConsoleProcessList(&mut pids) == 1 }
+}
+
 #[cfg(test)]
 mod tests {
     /// Windows: `enable_console_vt_input()` must actually set the

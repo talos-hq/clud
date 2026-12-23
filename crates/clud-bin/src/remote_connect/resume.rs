@@ -301,13 +301,17 @@ impl Reconnector {
             // A fresh exchange: every socket has its own ephemeral keys.
             let outcome = match transport::reconnect_socket(&session, &control) {
                 Ok(socket) => Attempt::Connected(Box::new(socket)),
-                Err(ConnectError::Refused)
+                Err(ConnectError::Refused(_))
                     if !control.cancelled.load(Ordering::Relaxed)
                         && Instant::now() < control.deadline =>
                 {
                     ended(&base, &session).map_or(Attempt::Failed, Attempt::Ended)
                 }
-                Err(ConnectError::Unreachable(_) | ConnectError::Refused) => Attempt::Failed,
+                Err(
+                    ConnectError::Unreachable(_)
+                    | ConnectError::Refused(_)
+                    | ConnectError::Fatal(_),
+                ) => Attempt::Failed,
                 Err(ConnectError::Insecure(message)) => Attempt::Insecure(message),
             };
             let _ = tx.send(outcome);

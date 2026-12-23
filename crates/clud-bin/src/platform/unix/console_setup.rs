@@ -28,3 +28,9 @@ impl Drop for ConsoleVtGuard {
 pub fn enable_console_vt_input() -> ConsoleVtGuard {
     ConsoleVtGuard {}
 }
+
+/// Always `false` on POSIX: Unix terminals do not close on non-zero exit the
+/// way double-clicked Windows console executables do.
+pub fn owns_standalone_console() -> bool {
+    false
+}
