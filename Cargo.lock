@@ -209,7 +209,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
  "wl-clipboard-rs",
  "x11rb 0.13.2",
 ]
@@ -3112,9 +3112,9 @@ dependencies = [
 
 [[package]]
 name = "kernal-api"
-version = "0.1.49"
+version = "0.1.50"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0eb6b792ee6297f7107d878f124574317fc9d33300bc6a6dddde0e610586ba5e"
+checksum = "fdcb31462e1b5ae8d441dfaeb09c0d0813f4c53df1f8a4e3d48f7474a8fafbb1"
 dependencies = [
  "blake3",
  "bytes",
@@ -3340,8 +3340,8 @@ dependencies = [
 
 [[package]]
 name = "lokr"
-version = "0.1.5"
-source = "git+https://github.com/forge-ci/lokr.git?rev=a22d6cdc2155a2b020ab52dfb024c4f9f103b1db#a22d6cdc2155a2b020ab52dfb024c4f9f103b1db"
+version = "0.1.6"
+source = "git+https://github.com/forge-ci/lokr.git?rev=61891ee468ef5499c7d453fe9cb90e482d89a573#61891ee468ef5499c7d453fe9cb90e482d89a573"
 dependencies = [
  "kernal-api",
  "keyring",

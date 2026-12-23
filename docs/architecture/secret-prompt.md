@@ -53,27 +53,15 @@ guard, not a boundary against a malicious local process impersonating a caller.
 Never run askpass directly from a captured agent shell.
 
 The prompt and catalog belong to [forge-ci/lokr](https://github.com/forge-ci/lokr).
-Published clud executables select a functional native lokr release, pinned by
-version, exact size and SHA-256 in `crates/clud-bin/assets/lokr-release.json`.
-The native installer extracts it offline under
-`~/.clud/libexec/lokr/<version>-<digest>/` before committing clud. Native binaries
-carry the bytes for offline extraction. Release wheels carry the exact URL,
-size and digest, downloading and verifying the helper on first actual use;
-later uses verify the cache without downloading. This keeps wheels below the
-existing size limit. Resolution prefers that managed copy over sibling/PATH programs;
-the non-functional crates.io lokr 0.0.1 is never the production dependency.
-Static Linux clud includes GNU lokr for desktop dynamic loading and Nix-ld, plus
-a musl fallback for hosts without the GNU loader. Windows/macOS carry their
-matching native executable. `--dry-run` reports the selected engine/path but
-never downloads or extracts it, starts it or writes the secret sink.
-
-Development builds remain network-free: they first look for an already-installed,
-SHA-256-verified cached copy matching `crates/clud-bin/assets/lokr-release.json`
-under `~/.clud/libexec/lokr/<version>-<digest>/` (GNU then musl fallback on
-Linux; tampered copies fail closed), then fall back to a functional sibling/PATH
-lokr. Their native installer still refuses to claim success without pinned
-distribution data. Missing or modified managed bytes fail closed with an install
-hint. clud never opens zenity, systemd-ask-password or a separate credential UI.
+`clud-bin` links `lokr` directly as a Rust library dependency (`crates/clud-bin/Cargo.toml`,
+#3103) and dispatches internal `clud secrets-lokr ...` invocations in-process rather than
+extracting or downloading a separate companion executable. Both `clud` and `lokr` unify on
+a single `kernal-api` release (`=0.1.50`+, #3328) so `gfx-egui` dialogs support clipboard
+paste (`Ctrl/Cmd+V`, `Shift+Insert`, and right-click -> Paste) across Linux (X11/Wayland),
+macOS, and Windows while keeping `kernal_api::json::Value` identical across the crate
+boundary. `--dry-run` reports the linked `lokr` version without opening any prompt,
+reading any credential, or touching any sink. clud never opens zenity,
+systemd-ask-password or a separate credential UI.
 
 `--title`, `--hint`, `--pattern`, `--multiline`, `--to-file`, `--to-keyring` and `--to-command`
 map directly to `lokr request`; `--label`/`--message` map to `--message`.

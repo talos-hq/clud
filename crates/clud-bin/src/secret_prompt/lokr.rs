@@ -413,9 +413,21 @@ mod tests {
     #[test]
     fn linked_lokr_reports_semantic_version_and_supports_elevation() {
         let version = embedded_version();
+        let parts: Vec<u64> = version
+            .split('.')
+            .take(3)
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "expected linked lokr semver X.Y.Z, got {version:?}"
+        );
+        // #3328: lokr 0.1.6+ brings kernal-api 0.1.50 clipboard paste support
+        // (Ctrl/Cmd+V, Shift+Insert, and right-click Paste context menu).
         assert!(
-            version.split('.').count() >= 3,
-            "expected linked lokr semver, got {version:?}"
+            (parts[0], parts[1], parts[2]) >= (0, 1, 6),
+            "expected linked lokr >= 0.1.6 for clipboard paste support, got {version:?}"
         );
         assert!(elevation_supported());
         assert!(preview().contains(&version));
