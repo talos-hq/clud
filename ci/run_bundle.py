@@ -331,8 +331,76 @@ def run_terminal_test(argv: list[str], name: str, env: dict[str, str]) -> int:
     return rc
 
 
+_RUST_TEST_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED\s*$")
+
+
+def rust_harness_log_path(name: str) -> Path:
+    """Where Rust harness output is teed; uploaded by `_run-tests.yml` and `_build-target.yml`."""
+    return LOG_DIR / f"rust-{name}.log"
+
+
+def describe_harness_exit(returncode: int) -> str:
+    """Describe a Rust harness exit code, naming POSIX signals and Windows NTSTATUS crashes."""
+    if returncode < 0:
+        signum = -returncode
+        name = _POSIX_SIGNAL_NAMES.get(signum, f"signal {signum}")
+        return f"exit {returncode}: killed by {name}"
+    unsigned = returncode & 0xFFFFFFFF
+    if unsigned in _NTSTATUS_MEANINGS:
+        return f"exit {returncode} (0x{unsigned:08X}): {_NTSTATUS_MEANINGS[unsigned]}"
+    return f"exit {returncode}"
+
+
+def _summary_failure_name(line: str) -> str | None:
+    if not line.startswith("    ") or line.startswith("    ---- "):
+        return None
+    name = line.strip()
+    return name if name and " " not in name else None
+
+
+def parse_failed_rust_tests(text: str) -> list[str]:
+    """Extract failing test names from libtest output even when interleaved or truncated (#3195)."""
+    failed: dict[str, None] = {}
+    in_failures_list = False
+    for line in text.splitlines():
+        match = _RUST_TEST_FAILED.match(line)
+        if match is not None:
+            failed.setdefault(match.group(1), None)
+            continue
+        if line == "failures:":
+            in_failures_list = True
+            continue
+        if not in_failures_list:
+            continue
+        if not line.strip() or line.startswith("test result:"):
+            in_failures_list = False
+        elif (name := _summary_failure_name(line)) is not None:
+            failed.setdefault(name, None)
+    return list(failed)
+
+
+def _report_harness_failure(label: str, returncode: int, log_path: Path) -> str:
+    """Emit a top-level CI error naming every failed Rust test (or the exit + log if none)."""
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    failed_tests = parse_failed_rust_tests(text)
+    if failed_tests:
+        names = ", ".join(failed_tests)
+        print(f"::error::failing Rust tests in {label}: {names}", file=sys.stderr)
+        return f"{label} (rc={returncode}: {names})"
+    detail = describe_harness_exit(returncode)
+    print(
+        f"::error::{label} failed with no FAILED test line ({detail}); inspect {log_path.name}",
+        file=sys.stderr,
+    )
+    return f"{label} ({detail}; see {log_path.name})"
+
+
 def run_split_harness(argv: list[str], env: dict[str, str]) -> int:
     """Run the integration harness one category per process (#1726)."""
+    harness_name = Path(argv[0]).name
     names = list_tests(Path(argv[0]), env)
     if not names:
         print(f"::error::{argv[0]} listed no tests", file=sys.stderr)
@@ -342,11 +410,15 @@ def run_split_harness(argv: list[str], env: dict[str, str]) -> int:
         run_argv = run.argv(argv)
         if run.terminal:
             rc = run_terminal_test(run_argv, run.tests[0], env)
+            if rc != 0:
+                failed.append(run.tests[0])
         else:
-            print(f"+ {Path(argv[0]).name}: {run.category} ({len(run.tests)} tests)", flush=True)
-            rc = process.run(run_argv, cwd=ROOT, env=env).returncode
-        if rc != 0:
-            failed.append(run.tests[0] if run.terminal else f"{run.category} (rc={rc})")
+            print(f"+ {harness_name}: {run.category} ({len(run.tests)} tests)", flush=True)
+            log_path = rust_harness_log_path(f"{harness_name}-{run.category}")
+            rc = run_streamed(run_argv, env, log_path)
+            if rc != 0:
+                label = f"{harness_name}:{run.category}"
+                failed.append(_report_harness_failure(label, rc, log_path))
     if failed:
         print(f"::error::failing integration tests: {', '.join(failed)}", file=sys.stderr)
         return 1
@@ -373,11 +445,15 @@ def run_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
         print(f"::group::{harness.name}", flush=True)
         if harness_plan.is_split(harness):
             rc = run_split_harness(argv, env)
+            print("::endgroup::", flush=True)
+            if rc != 0:
+                failures.append(f"{harness.name} (rc={rc})")
         else:
-            rc = process.run(argv, cwd=ROOT, env=env).returncode
-        print("::endgroup::", flush=True)
-        if rc != 0:
-            failures.append(f"{harness.name} (rc={rc})")
+            log_path = rust_harness_log_path(harness.name)
+            rc = run_streamed(argv, env, log_path)
+            print("::endgroup::", flush=True)
+            if rc != 0:
+                failures.append(_report_harness_failure(harness.name, rc, log_path))
 
     if failures:
         print(f"::error::failing Rust harnesses: {', '.join(failures)}", file=sys.stderr)

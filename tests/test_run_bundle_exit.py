@@ -273,3 +273,74 @@ def test_ci_marker_selects_real_harness_tests_without_running_them() -> None:
     assert "test_scripted_bash_call_runs_and_is_recorded" in output
     assert "test_command_guard_denies_are_visible_to_the_script" in output
     assert "test_success_codes_are_unchanged" not in output
+
+
+def _make_fake_harness(path: Path, body: str) -> Path:
+    """Create a runnable script that mimics a Rust libtest harness."""
+    if sys.platform == "win32":
+        script = path.parent.parent / f"{path.name}.py"
+        script.write_text(body, encoding="utf-8")
+        wrapper = path.with_suffix(".cmd")
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+        return wrapper
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_run_harnesses_names_failed_tests_despite_interleaved_fixture_output(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """#3195: interleaved fixture-child output and missing summary must not hide failed tests."""
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    bundle = tmp_path / "bundle"
+    tests_dir = bundle / "tests"
+    tests_dir.mkdir(parents=True)
+    harness = _make_fake_harness(
+        tests_dir / "clud-fake1234",
+        (
+            "import sys\n"
+            "print('running 3 tests')\n"
+            "print('test alpha::passes ... ok')\n"
+            "print('test daemon::gc_service::a_real_tick ... FAILED')\n"
+            "print('running 1 test')\n"
+            "print('test tool_run::buffered_progress_fixture_child ... ok')\n"
+            "print('test result: ok. 1 passed; 0 failed; 6559 filtered out')\n"
+            "print('test beta::also_fails ... FAILED')\n"
+            "sys.exit(101)\n"
+        ),
+    )
+
+    rc = run_bundle.run_harnesses(bundle, {}, os.environ.copy())
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "daemon::gc_service::a_real_tick" in captured.err
+    assert "beta::also_fails" in captured.err
+    assert "buffered_progress_fixture_child" not in captured.err
+    log_path = run_bundle.rust_harness_log_path(harness.name)
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "daemon::gc_service::a_real_tick ... FAILED" in log_text
+
+
+def test_run_harnesses_reports_log_and_exit_when_no_failed_line_was_printed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """#3195: an abrupt harness exit with no FAILED line still names the harness, exit, and log."""
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    bundle = tmp_path / "bundle"
+    tests_dir = bundle / "tests"
+    tests_dir.mkdir(parents=True)
+    harness = _make_fake_harness(
+        tests_dir / "clud-crash9999",
+        "import sys\nprint('running 1 test')\nsys.exit(42)\n",
+    )
+
+    rc = run_bundle.run_harnesses(bundle, {}, os.environ.copy())
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert harness.name in captured.err
+    assert "42" in captured.err
+    log_path = run_bundle.rust_harness_log_path(harness.name)
+    assert log_path.is_file()
+    assert log_path.name in captured.err
