@@ -546,3 +546,75 @@ def test_published_releases_drops_drafts_an_authenticated_listing_shows() -> Non
     assert "0.0.9" not in tags
     assert tags[-1] == "0.1.0"
     assert len(tags) == 100
+
+
+def test_fetch_retries_github_403_rate_limit_with_backoff_and_fails_fast_on_auth_403(
+    monkeypatch,
+) -> None:
+    """#2773: catalog.fetch retries transient GitHub API 403 rate limits with backoff."""
+    from email.message import Message
+    from urllib.error import HTTPError
+
+    monkeypatch.setenv("GH_TOKEN", "t0k")
+    sleeps: list[float] = []
+    calls = [0]
+
+    def fake_urlopen(request, timeout):
+        del request, timeout
+        calls[0] += 1
+        if calls[0] <= 2:
+            hdrs = Message()
+            hdrs["X-RateLimit-Remaining"] = "0"
+            hdrs["Retry-After"] = "3"
+            raise HTTPError(
+                catalog.REPO_API,
+                403,
+                "Forbidden",
+                hdrs,
+                BytesIO(b'{"message":"API rate limit exceeded"}'),
+            )
+        return _Response(b"[]")
+
+    monkeypatch.setattr(catalog, "urlopen", fake_urlopen)
+    assert catalog.fetch(catalog.REPO_API, sleep_fn=sleeps.append) == b"[]"
+    assert calls[0] == 3
+    assert sleeps == [3.0, 3.0]
+
+    # Non-rate-limit 403 fails fast on the first attempt.
+    calls[0] = 0
+    sleeps.clear()
+
+    def fake_auth_403(request, timeout):
+        del request, timeout
+        calls[0] += 1
+        raise HTTPError(
+            catalog.REPO_API,
+            403,
+            "Forbidden",
+            Message(),
+            BytesIO(b'{"message":"Resource not accessible by integration"}'),
+        )
+
+    monkeypatch.setattr(catalog, "urlopen", fake_auth_403)
+    with pytest.raises(HTTPError) as exc_info:
+        catalog.fetch(catalog.REPO_API, sleep_fn=sleeps.append)
+    assert exc_info.value.code == 403
+    assert calls[0] == 1
+    assert sleeps == []
+
+
+def test_filter_excluded_tag_omits_candidate_release_for_rollback_site() -> None:
+    """#3116: rollback Pages can be built before demoting GitHub Releases via --exclude-tag."""
+    from installer.site import filter_excluded_tag
+
+    releases = [
+        {"tag_name": "2.8.77", "prerelease": False},
+        {"tag_name": "v2.8.76", "prerelease": False},
+        {"tag_name": "2.8.75", "prerelease": False},
+    ]
+    filtered = filter_excluded_tag(releases, "2.8.77")
+    assert [r["tag_name"] for r in filtered] == ["v2.8.76", "2.8.75"]
+    assert [r["tag_name"] for r in filter_excluded_tag(releases, "2.8.76")] == [
+        "2.8.77",
+        "2.8.75",
+    ]

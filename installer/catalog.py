@@ -12,7 +12,11 @@ import json
 import os
 import re
 import struct
+import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
@@ -383,6 +387,8 @@ def candidate_catalog_from_release(
 
 
 GITHUB_API_HOST = "api.github.com"
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_RATE_LIMIT_BODY_MARKERS = ("rate limit", "secondary rate limit", "abuse detection")
 
 
 def github_token() -> str | None:
@@ -394,21 +400,102 @@ def github_token() -> str | None:
     return None
 
 
-def fetch(url: str) -> bytes:
-    request = Request(
-        url,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "clud-catalog"},
-    )
+def is_github_rate_limit_error(error: HTTPError, body: str = "") -> bool:
+    """True when an HTTP 403 is a transient GitHub API rate limit, not an auth denial."""
+    if error.code != 403:
+        return False
+    headers = error.headers
+    if headers is not None:
+        if headers.get("Retry-After"):
+            return True
+        if headers.get("X-RateLimit-Remaining") == "0":
+            return True
+    lower = body.lower()
+    return any(marker in lower for marker in _RATE_LIMIT_BODY_MARKERS)
+
+
+def _read_http_error_body(error: HTTPError) -> str:
+    try:
+        raw = error.read()
+    except Exception:
+        return ""
+    return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+
+def retry_backoff_seconds(
+    error: HTTPError,
+    attempt: int,
+    *,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+    now_fn: Callable[[], float] = time.time,
+) -> float:
+    """Compute bounded backoff seconds, honoring Retry-After and X-RateLimit-Reset."""
+    headers = error.headers
+    if headers is not None:
+        retry_after = headers.get("Retry-After")
+        if retry_after:
+            try:
+                return min(max(float(retry_after), 0.0), max_delay)
+            except ValueError:
+                pass
+        if headers.get("X-RateLimit-Remaining") == "0":
+            reset = headers.get("X-RateLimit-Reset")
+            if reset:
+                try:
+                    wait = float(reset) - now_fn() + 1.0
+                    return min(max(wait, base_delay), max_delay)
+                except ValueError:
+                    pass
+    return min(base_delay * (2**attempt), max_delay)
+
+
+def _should_retry_http(error: HTTPError, body: str) -> bool:
+    return error.code in _RETRYABLE_HTTP_STATUSES or is_github_rate_limit_error(error, body)
+
+
+def fetch(
+    url: str,
+    *,
+    max_attempts: int = 5,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], float] = time.time,
+) -> bytes:
     token = github_token()
-    # Anonymous REST calls share a 60/hour limit per runner IP, and a 403 there
-    # failed 2.8.63's post-promotion check and rolled the release back. Only
-    # the metadata API gets the token; release asset bytes stay anonymous so
-    # the checks still prove what the public downloads. Unredirected: the
-    # token never follows a redirect to another host.
-    if token and urlsplit(url).hostname == GITHUB_API_HOST:
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urlopen(request, timeout=60) as response:
-        return response.read()
+    is_github_api = urlsplit(url).hostname == GITHUB_API_HOST
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        request = Request(
+            url,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "clud-catalog"},
+        )
+        # Anonymous REST calls share a 60/hour limit per runner IP, and a 403 there
+        # failed 2.8.63's post-promotion check and rolled the release back. Only
+        # the metadata API gets the token; release asset bytes stay anonymous so
+        # the checks still prove what the public downloads. Unredirected: the
+        # token never follows a redirect to another host.
+        if token and is_github_api:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            with urlopen(request, timeout=60) as response:
+                return response.read()
+        except HTTPError as error:
+            body = _read_http_error_body(error)
+            if attempt + 1 >= attempts or not _should_retry_http(error, body):
+                raise
+            delay = retry_backoff_seconds(
+                error, attempt, base_delay=base_delay, max_delay=max_delay, now_fn=now_fn
+            )
+            print(
+                f"catalog fetch HTTP {error.code} for {url} "
+                f"(attempt {attempt + 1}/{attempts}); retrying in {delay:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep_fn(delay)
+    raise AssertionError("unreachable")
 
 
 def fetch_first(urls: tuple[str, ...], fetch_bytes=fetch) -> bytes:

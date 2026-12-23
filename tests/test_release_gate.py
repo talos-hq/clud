@@ -148,6 +148,17 @@ def test_release_workflow_gates_every_publish_path() -> None:
     assert "mode: released" in text
     assert "rollback-public:" in text
     assert "python -m ci.public_release verify-rollback" in text
+    rollback_block = text.split("  rollback-public:\n", 1)[1]
+    # #3390: verify-rollback must cover Fastly's 600s max-age TTL instead of a 60s loop.
+    assert "--timeout-secs 660" in rollback_block
+    # #3116: Pages rollback must stage & deploy BEFORE demoting GitHub Releases,
+    # pass the deploy outcome to rollback, and always report channel sync state.
+    assert "--exclude-tag" in rollback_block
+    assert rollback_block.index("uses: actions/deploy-pages@v4") < rollback_block.index(
+        "python -m ci.public_release rollback"
+    )
+    assert "--pages-deploy-outcome" in rollback_block
+    assert "python -m ci.public_release report-channels" in rollback_block
     assert "name: Execute release static musl ARM64" in text
     installer = (WORKFLOWS / "installer-check.yml").read_text(encoding="utf-8")
     assert "candidate-build:" in installer

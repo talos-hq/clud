@@ -1197,16 +1197,16 @@ jobs:
         with:
           name: candidate-public-state
           path: release-state
-      - name: Demote exact failed release and restore prior latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -m ci.public_release rollback release-state/candidate-public-state.json
       - name: Rebuild previous canonical installer Pages and preserve models
         env:
           # Authenticated API metadata only (installer/catalog.py fetch); asset bytes stay anonymous.
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
-          python -m installer.site site
+          # Build, validate, upload, and deploy the rollback Pages site BEFORE
+          # demoting GitHub Releases (#3116) so a Pages failure never leaves
+          # GitHub /releases/latest and Pages out of sync.
+          python -m installer.site site --exclude-tag "$RELEASE_TAG"
           python -m models.preserve site
           python -m pip install 'git+https://github.com/zackees/manifest.json@main'
           manifest-validate site/install/manifest.json
@@ -1216,15 +1216,28 @@ jobs:
         with:
           name: github-pages-rollback-${{ github.run_attempt }}
           path: site
-      - uses: actions/deploy-pages@v4
+      - id: rollback-pages
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
         with:
           artifact_name: github-pages-rollback-${{ github.run_attempt }}
+      - name: Demote exact failed release and restore prior latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python -m ci.public_release rollback
+          release-state/candidate-public-state.json
+          --pages-deploy-outcome "${{ steps.rollback-pages.outcome }}"
       - name: Prove public prior pointer is restored
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          for attempt in $(seq 1 12); do
-            if python -m ci.public_release verify-rollback release-state/candidate-public-state.json; then exit 0; fi
-            sleep 5
-          done
-          exit 1
+        run: >-
+          python -m ci.public_release verify-rollback
+          release-state/candidate-public-state.json
+          --timeout-secs 660
+          --poll-interval-secs 15
+      - name: Report release channel sync state (GitHub, Pages, PyPI)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m ci.public_release report-channels release-state/candidate-public-state.json
