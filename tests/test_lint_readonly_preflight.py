@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from ci import lint
+from ci.platforms import IS_WINDOWS
 
 
 def _make_deps(tmp_path: Path) -> Path:
@@ -23,7 +24,7 @@ def _read_only(path: Path) -> None:
 
 
 READONLY_UNENFORCED = pytest.mark.skipif(
-    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    IS_WINDOWS or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="chmod read-only is not enforced for the owner on Windows, or for root "
     "(e.g. CI under act)",
 )

@@ -53,6 +53,19 @@ class Target:
     root: Path
 
 
+@dataclass(frozen=True)
+class AutoTarget:
+    name: str
+    path: Path
+
+
+@dataclass(frozen=True)
+class MergedTarget:
+    name: str
+    path: Path
+    test_enabled: bool
+
+
 def _mod_file(owner: Path, name: str, explicit: str | None) -> Path | None:
     """Resolve `mod name;` declared in `owner` the way rustc does."""
     if explicit is not None:
@@ -88,42 +101,42 @@ def has_test(root: Path) -> bool:
     return False
 
 
-def _auto_tests(pkg_dir: Path) -> list[tuple[str, Path]]:
+def _auto_tests(pkg_dir: Path) -> list[AutoTarget]:
     tests = pkg_dir / "tests"
-    found: list[tuple[str, Path]] = []
+    found: list[AutoTarget] = []
     if not tests.is_dir():
         return found
     for entry in sorted(tests.iterdir()):
         if entry.is_file() and entry.suffix == ".rs":
-            found.append((entry.stem, entry))
+            found.append(AutoTarget(entry.stem, entry))
         elif entry.is_dir() and (entry / "main.rs").is_file():
-            found.append((entry.name, entry / "main.rs"))
+            found.append(AutoTarget(entry.name, entry / "main.rs"))
     return found
 
 
-def _auto_bins(pkg_dir: Path, package: str) -> list[tuple[str, Path]]:
-    found: list[tuple[str, Path]] = []
+def _auto_bins(pkg_dir: Path, package: str) -> list[AutoTarget]:
+    found: list[AutoTarget] = []
     if (pkg_dir / "src" / "main.rs").is_file():
-        found.append((package, pkg_dir / "src" / "main.rs"))
+        found.append(AutoTarget(package, pkg_dir / "src" / "main.rs"))
     bin_dir = pkg_dir / "src" / "bin"
     if bin_dir.is_dir():
         for entry in sorted(bin_dir.iterdir()):
             if entry.is_file() and entry.suffix == ".rs":
-                found.append((entry.stem, entry))
+                found.append(AutoTarget(entry.stem, entry))
             elif entry.is_dir() and (entry / "main.rs").is_file():
-                found.append((entry.name, entry / "main.rs"))
+                found.append(AutoTarget(entry.name, entry / "main.rs"))
     return found
 
 
 def _merge(
-    explicit: list[dict], auto: list[tuple[str, Path]], enabled: bool, pkg_dir: Path
-) -> list[tuple[str, Path, bool]]:
+    explicit: list[dict], auto: list[AutoTarget], enabled: bool, pkg_dir: Path
+) -> list[MergedTarget]:
     """Explicit entries override auto-discovered ones of the same name or path."""
-    out: dict[str, tuple[str, Path, bool]] = {}
+    out: dict[str, MergedTarget] = {}
     if enabled:
-        for name, path in auto:
-            out[name] = (name, path, True)
-    discovered = dict(auto)
+        for item in auto:
+            out[item.name] = MergedTarget(item.name, item.path, True)
+    discovered = {item.name: item.path for item in auto}
     for entry in explicit:
         if "path" in entry:
             path = pkg_dir / entry["path"]
@@ -131,10 +144,10 @@ def _merge(
             path = discovered[entry["name"]]
         else:
             continue
-        for key, (_, auto_path, _) in list(out.items()):
-            if auto_path == path:
+        for key, merged in list(out.items()):
+            if merged.path == path:
                 del out[key]
-        out[entry["name"]] = (entry["name"], path, entry.get("test", True))
+        out[entry["name"]] = MergedTarget(entry["name"], path, entry.get("test", True))
     return list(out.values())
 
 
@@ -153,9 +166,9 @@ def package_targets(manifest: Path) -> list[Target]:
     )
     tests = _merge(data.get("test", []), _auto_tests(pkg_dir), pkg.get("autotests", True), pkg_dir)
     for kind, entries in (("bin", bins), ("test", tests)):
-        for name, root, enabled in entries:
-            if enabled and root.is_file():
-                targets.append(Target(manifest, kind, name, root))
+        for entry in entries:
+            if entry.test_enabled and entry.path.is_file():
+                targets.append(Target(manifest, kind, entry.name, entry.path))
     return targets
 
 

@@ -17,6 +17,7 @@ import struct
 import sys
 import tarfile
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci.check_windows_wheel import pe_debug_sections
@@ -67,8 +68,18 @@ def _cstr(blob: bytes, offset: int) -> str:
     return raw.decode("ascii", errors="replace")
 
 
-def _elf_section_table(data: bytes) -> tuple[str, int, int, int, int, int]:
-    """Return `(endian, shoff, shentsize, shnum, shstrndx, name_offset_size)`."""
+@dataclass(frozen=True)
+class ElfSectionTable:
+    endian: str
+    shoff: int
+    shentsize: int
+    shnum: int
+    shstrndx: int
+    bits: int
+
+
+def _elf_section_table(data: bytes) -> ElfSectionTable:
+    """Return parsed ELF section header table metadata."""
     if len(data) < 64 or data[:4] != _ELF_MAGIC:
         raise ValueError("not an ELF binary")
     ei_class = data[4]
@@ -79,17 +90,23 @@ def _elf_section_table(data: bytes) -> tuple[str, int, int, int, int, int]:
     if ei_class == 2:
         (shoff,) = struct.unpack_from(f"{endian}Q", data, 40)
         shentsize, shnum, shstrndx = struct.unpack_from(f"{endian}HHH", data, 58)
-        return endian, shoff, shentsize, shnum, shstrndx, 64
+        return ElfSectionTable(endian, shoff, shentsize, shnum, shstrndx, 64)
     if ei_class == 1:
         (shoff,) = struct.unpack_from(f"{endian}I", data, 32)
         shentsize, shnum, shstrndx = struct.unpack_from(f"{endian}HHH", data, 46)
-        return endian, shoff, shentsize, shnum, shstrndx, 32
+        return ElfSectionTable(endian, shoff, shentsize, shnum, shstrndx, 32)
     raise ValueError(f"unsupported ELF class: {ei_class}")
 
 
 def elf_debug_sections(data: bytes) -> list[str]:
     """Return `.debug*` / `.zdebug*` section names embedded in an ELF binary."""
-    endian, shoff, shentsize, shnum, shstrndx, bits = _elf_section_table(data)
+    table = _elf_section_table(data)
+    endian = table.endian
+    shoff = table.shoff
+    shentsize = table.shentsize
+    shnum = table.shnum
+    shstrndx = table.shstrndx
+    bits = table.bits
     if shoff == 0 or shnum == 0 or shentsize == 0 or shstrndx >= shnum:
         return []
     str_hdr = shoff + shstrndx * shentsize

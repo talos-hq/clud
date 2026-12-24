@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_LINUX, IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
 from tests.metered_consent import consent_for
@@ -46,7 +47,7 @@ def _cargo_argv(subcommand: list[str]) -> list[str]:
     MSVC target via the rustup-managed toolchain. Mirrors
     `tests/integration/conftest.py::_cargo_argv`.
     """
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         try:
             from ci.env import build_env, cargo_argv
 
@@ -84,7 +85,7 @@ def _clud_binary() -> str:
         ):
             return msg["executable"]
 
-    ext = ".exe" if sys.platform == "win32" else ""
+    ext = ".exe" if IS_WINDOWS else ""
     # The MSVC-pinned env lands artifacts in a triple-qualified subdir; bare
     # cargo lands in target/debug. Check both.
     for fallback in (
@@ -122,7 +123,7 @@ def copied_clud_env(_source: Path) -> dict[str, str]:
 
 def _copied_clud_tempdir() -> tempfile.TemporaryDirectory:
     """Return a tempdir safe for copied Windows executable launches."""
-    return tempfile.TemporaryDirectory(ignore_cleanup_errors=sys.platform == "win32")
+    return tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS)
 
 
 @functools.lru_cache(maxsize=1)
@@ -182,7 +183,7 @@ _FAKE_CLAUDE_VERSION = "2.1.223 (Claude Code)"
 
 def _fake_claude_on_path(bin_dir: Path) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         fake = bin_dir / "claude.cmd"
         fake.write_text(
             f'@echo off\r\nif "%1"=="--version" echo {_FAKE_CLAUDE_VERSION}\r\nexit /b 0\r\n',
@@ -203,7 +204,7 @@ def _offline_gh_on_path(bin_dir: Path) -> dict[str, str]:
     """Shadow `gh` with a stub that fails at once, so `clud do`'s issue
     preflight never reaches the network from a test (#3092 merge queue)."""
     bin_dir.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         (bin_dir / "gh.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
     else:
         fake = bin_dir / "gh"
@@ -288,7 +289,7 @@ def _shutdown_daemon(state_dir: Path) -> None:
 def _pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         try:
             result = process.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
@@ -347,7 +348,7 @@ def test_kitty_term_reports_unavailable_host_or_companion(tmp_path: Path) -> Non
         env_overrides={"CLUD_KITTY_TERM_BINARY": str(missing_binary)},
     )
     assert result.returncode == 1
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         assert "supported on Windows only" in result.stderr
     else:
         assert (
@@ -495,7 +496,7 @@ def test_top_once_json_arg_surface() -> None:
 
 
 def test_linux_binary_does_not_require_libasound_at_startup() -> None:
-    if not sys.platform.startswith("linux"):
+    if not IS_LINUX:
         return
     ldd = shutil.which("ldd")
     if ldd is None:
@@ -1544,7 +1545,7 @@ def test_dry_run_uses_global_harness_and_cli_can_override_it(tmp_path: Path) -> 
 def test_saved_harness_override_is_announced_once_in_green_on_tty(
     tmp_path: Path,
 ) -> None:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         # Python's stdlib has no ConPTY API. The pure Rust policy test covers
         # Windows; this subprocess wiring test runs on Unix CI with openpty.
         return
@@ -1722,7 +1723,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
 def test_installed_harness_picker_launches_default_and_restores_terminal(
     tmp_path: Path,
 ) -> None:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         # Python's stdlib has no ConPTY API; the picker state machine and the
         # Windows crossterm build are covered by the Rust suite.
         pytest.skip("running-process has no supported Windows test PTY")
@@ -1762,7 +1763,7 @@ def test_plan_mode_suppression_is_announced_once_in_green_on_tty(
     duplicated block, a wrong `stderr_is_terminal`, or the block drifting above
     the `--dry-run` early-exit and polluting the JSON.
     """
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         # Python's stdlib has no ConPTY API. The pure Rust policy test covers
         # Windows; this subprocess wiring test runs on Unix CI with openpty.
         return

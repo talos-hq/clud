@@ -13,10 +13,13 @@ run that still reports pass/fail (issue #726).
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
+from ci import platforms as host_platform
 from ci import process, tracked_files
 from ci.aliases import materialize as materialize_aliases
+from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -25,12 +28,19 @@ ROOT = Path(__file__).resolve().parent.parent
 _PYTEST_NO_TESTS_COLLECTED = 5
 
 
-def _select_suites(argv: list[str]) -> tuple[bool, bool, list[str]]:
+@dataclass(frozen=True)
+class SuiteSelection:
+    unit: bool
+    integration: bool
+    pytest_args: list[str]
+
+
+def _select_suites(argv: list[str]) -> SuiteSelection:
     full = "--full" in argv
     integration = "--integration" in argv or full
     unit = not integration or full
     pytest_args = [a for a in argv if a not in ("--integration", "--full", "--use-installed-clud")]
-    return unit, integration, pytest_args
+    return SuiteSelection(unit=unit, integration=integration, pytest_args=pytest_args)
 
 
 def _use_installed_clud(argv: list[str]) -> bool:
@@ -74,7 +84,7 @@ def _cargo(subcommand: list[str], *, env: dict[str, str] | None = None) -> list[
 
 
 def _binary_name(name: str) -> str:
-    return f"{name}.exe" if sys.platform == "win32" else name
+    return host_platform.exe_name(name)
 
 
 def _target_debug_dirs(env: dict[str, str]) -> list[Path]:
@@ -106,7 +116,7 @@ def _prepare_pytest_binaries(
     env: dict[str, str],
     *,
     prefer_installed_clud: bool,
-) -> dict[str, str] | None:
+) -> EnvDict | None:
     installed_clud = _installed_script("clud") if prefer_installed_clud else None
     packages = (
         ["mock-agent"] if installed_clud is not None else ["clud", "mock-agent", "daemon-stub"]
@@ -141,7 +151,7 @@ def _prepare_pytest_binaries(
     origin = "installed wheel" if installed_clud is not None else "freshly built"
     print(f"[ci.test] clud under test: {clud_binary}  ({origin})", file=sys.stderr)
 
-    pytest_env = env.copy()
+    pytest_env = EnvDict(env)
     pytest_env["CLUD_TEST_BINARY"] = str(clud_binary)
     pytest_env["CLUD_TEST_BLOCK_BAD_CMD_BINARY"] = str(block_guard_binary)
     pytest_env["CLUD_TEST_MOCK_AGENT_BINARY"] = str(mock_agent_binary)
@@ -161,9 +171,9 @@ def _tracked_files_changed(before: tracked_files.Snapshot | None, *, during: str
     return bool(changed)
 
 
-def _marked_test_env(env: dict[str, str]) -> dict[str, str]:
+def _marked_test_env(env: dict[str, str]) -> EnvDict:
     """Mark spawned clud binaries so their forensic logs stay test-only."""
-    marked = env.copy()
+    marked = EnvDict(env)
     marked["CLUD_INTEGRATION_TESTS"] = "1"
     return marked
 
@@ -183,9 +193,9 @@ _BINARY_ENV_VARS = (
 )
 
 
-def host_tier_env(env: dict[str, str]) -> dict[str, str]:
+def host_tier_env(env: dict[str, str]) -> EnvDict:
     """Tier 0 environment: every test-binary variable names a missing file."""
-    tier0 = env.copy()
+    tier0 = EnvDict(env)
     # tests/conftest.py skips importing `daemon` modules under this flag:
     # some resolve their binary at import time, before markers deselect.
     tier0[TIER_ENV_VAR] = "0"
@@ -203,7 +213,7 @@ def run_host_tier(env: dict[str, str], pytest_args: list[str]) -> int:
     """
     cargo_test = _cargo(["test", "--workspace", "--lib"], env=env)
     cargo_test += ["--", "--skip", RUST_TIER1_PREFIX]
-    if sys.platform == "win32":
+    if host_platform.is_windows():
         cargo_test += ["--test-threads=1"]
     tracked_before = tracked_files.snapshot(ROOT)
     if run(cargo_test, env=env) != 0:
@@ -234,7 +244,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_suites(env: dict[str, str], argv: list[str]) -> int:
-    run_unit, run_integration, pytest_args = _select_suites(argv)
+    selected = _select_suites(argv)
+    run_unit = selected.unit
+    run_integration = selected.integration
+    pytest_args = selected.pytest_args
 
     # Rust and Python tests need workspace binaries on disk, but
     # `cargo test --no-run` only compiles test binaries, not workspace bins.
@@ -263,7 +276,7 @@ def _run_suites(env: dict[str, str], argv: list[str]) -> int:
         ):
             return 1
         cargo_test = _cargo(["test", "--workspace"], env=rust_test_env)
-        if sys.platform == "win32":
+        if host_platform.is_windows():
             cargo_test += ["--", "--test-threads=1"]
         # #1426: a Rust test once rewrote the checkout's committed hook
         # configs. Taken after `--no-run` so a Cargo.lock refresh by the

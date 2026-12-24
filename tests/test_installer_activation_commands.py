@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests.process import run as run_process
 from tests.test_installer_native_entry import (
     clud_binary,
@@ -59,7 +59,7 @@ def clud_version() -> bytes:
     return run_process([str(clud_binary()), "--version"], capture_output=True, check=True).stdout
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shells")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX shells")
 @pytest.mark.parametrize(
     ("shell", "flags", "label"),
     [
@@ -88,7 +88,7 @@ def test_printed_posix_activation_command(tmp_path: Path, shell: str, flags: lis
     assert result.stdout.splitlines() == [os.fsencode(home / ".local/bin/clud"), version.strip()]
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PowerShell")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires Windows PowerShell")
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
 def test_printed_powershell_activation_command(windows_install, clud_version: bytes, shell: str):
     env, destination, commands = windows_install
@@ -110,7 +110,7 @@ def test_printed_powershell_activation_command(windows_install, clud_version: by
     assert lines[1] == clud_version.decode().strip()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Command Prompt")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires Windows Command Prompt")
 def test_printed_cmd_activation_opens_activated_child(windows_install, clud_version: bytes):
     env, destination, commands = windows_install
     command = commands["Command Prompt (new shell in this terminal)"]
@@ -130,7 +130,7 @@ def test_printed_cmd_activation_opens_activated_child(windows_install, clud_vers
     assert clud_version.decode().strip() in lines
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Git for Windows")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires Git for Windows")
 def test_printed_git_bash_activation_command(windows_install, clud_version: bytes):
     from tests.installer_windows_shells import git_bash_executable
 

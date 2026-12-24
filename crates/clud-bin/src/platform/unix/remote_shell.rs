@@ -19,7 +19,6 @@ use crate::remote_connect::leader::{self, Leader, Reply, Request, Sudo};
 use crate::sync::Deadline;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -65,7 +64,7 @@ pub fn run(argv: &[OsString]) -> i32 {
 
 /// The leader with an explicit configuration; tests pass a stub sudo.
 pub fn run_with(config: Config) -> i32 {
-    deny_inspection();
+    crate::platform::remote_shell::deny_inspection();
     let client = match connect_client() {
         Ok(client) => client,
         Err(error) => {
@@ -92,17 +91,6 @@ pub fn run_with(config: Config) -> i32 {
     };
     let leader = Leader::new(config.sudo.map(Sudo::new), config.keepalive, config.cap);
     serve(client, shell, leader, &stop)
-}
-
-/// The same-uid operator must not read the password out of this process:
-/// non-dumpable blocks ptrace and `/proc/<pid>/{mem,environ}` (Linux). On
-/// macOS the signed release binary's hardened runtime refuses debuggers.
-fn deny_inspection() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: PR_SET_DUMPABLE takes plain integer arguments.
-    unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
 }
 
 fn connect_client() -> io::Result<LocalSocket> {
@@ -408,7 +396,7 @@ impl LeaderListener {
         pid: &dyn Fn() -> Option<u32>,
         deadline: Deadline,
     ) -> Option<u32> {
-        let peer = peer_pid(stream).ok()?;
+        let peer = crate::platform::remote_shell::peer_pid(stream).ok()?;
         let expected = pid().and_then(|pid| libc::pid_t::try_from(pid).ok());
         // SAFETY: getsid only reads the session ID of `peer`.
         if expected != Some(peer) || unsafe { libc::getsid(peer) } != peer {
@@ -421,52 +409,6 @@ impl LeaderListener {
             && line.as_slice() == self.nonce.as_bytes();
         known.then(|| u32::try_from(peer).ok()).flatten()
     }
-}
-
-#[cfg(target_os = "linux")]
-fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
-        .map_err(|_| io::Error::other("ucred size"))?;
-    // SAFETY: `cred` and `len` are valid out-pointers sized for SO_PEERCRED.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(cred.pid)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
-    let mut pid: libc::pid_t = 0;
-    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>())
-        .map_err(|_| io::Error::other("pid size"))?;
-    // SAFETY: `pid` and `len` are valid out-pointers sized for LOCAL_PEERPID.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            std::ptr::addr_of_mut!(pid).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(pid)
 }
 
 /// The client's authenticated connection to the leader.
@@ -530,7 +472,3 @@ impl Write for LeaderStream {
         self.stream.flush()
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "remote_shell_tests.rs"]
-mod tests;

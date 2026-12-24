@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,6 +10,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import kill_process_only, managed_env
@@ -51,7 +51,7 @@ def _phase_timings_line(state_dir: Path) -> str:
 # being ready, so a fixed 10s lease deadline expired with the client still
 # blocked inside `ensure_daemon`. The waits are event-driven and return as soon
 # as the event lands, so the generous bound costs nothing on a healthy run.
-_WINDOWS = sys.platform == "win32"
+_WINDOWS = IS_WINDOWS
 DAEMON_READY_TIMEOUT = 120.0 if _WINDOWS else 30.0
 LEASE_TIMEOUT = 60.0 if _WINDOWS else 15.0
 PRUNE_TIMEOUT = 60.0 if _WINDOWS else 20.0

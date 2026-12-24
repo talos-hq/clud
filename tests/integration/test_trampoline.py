@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 pytestmark = [pytest.mark.integration]
@@ -111,7 +112,7 @@ def _pip_uninstall_after_run(venv_python: Path) -> process.CompletedProcess[str]
 
 def _clud_exe(venv_dir: Path) -> Path:
     """Find clud binary in a venv."""
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         return venv_dir / "Scripts" / "clud.exe"
     return venv_dir / "bin" / "clud"
 
@@ -131,7 +132,7 @@ def test_venv(tmp_path: Path) -> Path:
 
 
 def _venv_python(venv_dir: Path) -> Path:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         return venv_dir / "Scripts" / "python.exe"
     return venv_dir / "bin" / "python"
 
@@ -289,7 +290,7 @@ class TestPipInstallWhileRunning:
             )
             assert run_result.returncode == 0, f"Run #{i + 1} failed: {run_result.stderr}"
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific lock test")
+    @pytest.mark.skipif(not IS_WINDOWS, reason="Windows-specific lock test")
     def test_old_file_cleanup(self, test_venv: Path, prebuilt_wheel: Path) -> None:
         """Verify .old files are cleaned up on next launch."""
         python = _venv_python(test_venv)

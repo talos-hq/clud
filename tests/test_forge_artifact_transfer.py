@@ -8,7 +8,6 @@ import http.server
 import importlib.util
 import io
 import json
-import os
 import re
 import stat
 import sys
@@ -20,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from ci.platforms import IS_WINDOWS
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ def test_pack_and_safe_extract_preserves_exec_bit_and_blocks_traversal(
     MOD.safe_extract_tar(out_tar, extracted)
     assert (extracted / "package" / "soldr").read_bytes() == bin_path.read_bytes()
     assert (extracted / "macos-arm64-tests.tar.zst").read_bytes() == archive_path.read_bytes()
-    if os.name != "nt" and (bin_path.stat().st_mode & stat.S_IXUSR):
+    if not IS_WINDOWS and (bin_path.stat().st_mode & stat.S_IXUSR):
         assert (extracted / "package" / "soldr").stat().st_mode & stat.S_IXUSR
 
     # Adversarial tar with path traversal MUST be rejected!
@@ -557,7 +558,7 @@ def test_native_priority_and_daemon_url_forwarding_probes_help(
     )
     assert fe_v04[-2:] == ["--daemon-url", "http://172.17.0.1:7891"]
 
-    if os.name != "nt":
+    if not IS_WINDOWS:
         # Exercise real subprocess --help probe via a tiny shell stub
         stub_v04 = tmp_path / "forge-artifact-v04"
         stub_v04.write_text(
@@ -842,7 +843,7 @@ def test_native_compress_forwarding_and_v04_fallback(
     )
     assert cmd_none[-2:] == ["--compress", "none"]
 
-    if os.name != "nt":
+    if not IS_WINDOWS:
         # Exercise real subprocess --help probe for v0.4 vs v0.5 stubs
         stub_v04 = tmp_path / "forge-artifact-v04"
         stub_v04.write_text("#!/bin/sh\necho '  --priority <PRIORITY>'\n", encoding="utf-8")

@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
 def _binary(name: str) -> Path:
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     clud = os.environ.get("CLUD_TEST_BINARY")
     candidate = (
         Path(clud).with_name(name + suffix)
@@ -24,7 +24,7 @@ def _binary(name: str) -> Path:
 
 
 def test_pretool_hook_allows_literal_backticks_in_shell_arguments(tmp_path: Path) -> None:
-    shim_name = "r" + "m" + (".exe" if sys.platform == "win32" else "")
+    shim_name = "r" + "m" + (".exe" if IS_WINDOWS else "")
     shim = tmp_path / shim_name
     shutil.copy2(_binary("clud-shim"), shim)
     tick = chr(96)

@@ -29,6 +29,7 @@ from typing import Any
 from running_process import RunningProcess
 
 from bench.codex_context_3361.fixtures import FIXTURE_SCHEMA_VERSION
+from ci.ci_types import JsonValue, StrIntMap
 
 SENTINEL_ORIGIN = "SENTINEL_ORIGIN_PRE_COMPACT_3361"
 SENTINEL_PROVIDER_COMPACT = "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361"
@@ -37,13 +38,20 @@ SENTINEL_POST_TURN_1 = "SENTINEL_POST_COMPACT_TURN_1_3361"
 SENTINEL_POST_TURN_2 = "SENTINEL_POST_COMPACT_TURN_2_3361"
 
 
+@dataclass(frozen=True)
+class HttpPayload:
+    status: int
+    content_type: str
+    body: bytes
+
+
 @dataclass
 class UpstreamRequestRecord:
     seq: int
     path: str
     model: str
     input_count: int
-    input_kinds: dict[str, int]
+    input_kinds: StrIntMap
     body_bytes: int
     scope: int | None
     sentinels_present: list[str]
@@ -56,7 +64,7 @@ class ResponsesServerState:
     fixture_file: str
     compact_status: int = 200
     lock: threading.Lock = field(default_factory=threading.Lock)
-    scopes: dict[str, int] = field(default_factory=dict, repr=False)
+    scopes: StrIntMap = field(default_factory=StrIntMap, repr=False)
     seq: int = 0
     responses_turn: int = 0
     post_compact_turn: int = 0
@@ -68,11 +76,11 @@ class ResponsesServerState:
     delay_first_main_s: float = 0.0
 
     def record_request(
-        self, path: str, payload: dict[str, Any], raw_bytes: int
+        self, path: str, payload: dict[str, JsonValue], raw_bytes: int
     ) -> UpstreamRequestRecord:
         self.seq += 1
         inp = payload.get("input") or []
-        kinds: dict[str, int] = {}
+        kinds = StrIntMap()
         for item in inp if isinstance(inp, list) else []:
             k = item.get("type", "other") if isinstance(item, dict) else "other"
             kinds[k] = kinds.get(k, 0) + 1
@@ -105,7 +113,7 @@ class ResponsesServerState:
         return rec
 
 
-def _sse(event: str, payload: dict[str, Any]) -> bytes:
+def _sse(event: str, payload: dict[str, JsonValue]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
@@ -188,7 +196,7 @@ def _responses_sse_tool(
     resp_id: str,
     call_id: str,
     tool_name: str,
-    arguments: dict[str, Any],
+    arguments: dict[str, JsonValue],
     input_tokens: int,
     cached_tokens: int,
     output_tokens: int = 350,
@@ -266,8 +274,8 @@ def _responses_sse_tool(
 
 
 def _handle_compact_post(
-    state: ResponsesServerState, path: str, payload: dict[str, Any], raw_len: int
-) -> tuple[int, str, bytes]:
+    state: ResponsesServerState, path: str, payload: dict[str, JsonValue], raw_len: int
+) -> HttpPayload:
     with state.lock:
         state.compact_calls += 1
         state.saw_compact_request = True
@@ -277,7 +285,7 @@ def _handle_compact_post(
         err = json.dumps(
             {"error": {"type": "server_error", "message": "synthetic compact error"}}
         ).encode()
-        return status, "application/json", err
+        return HttpPayload(status, "application/json", err)
     body = json.dumps(
         {
             "output": [
@@ -288,12 +296,12 @@ def _handle_compact_post(
             ]
         }
     ).encode()
-    return 200, "application/json", body
+    return HttpPayload(200, "application/json", body)
 
 
 def _handle_responses_post(
-    state: ResponsesServerState, path: str, payload: dict[str, Any], raw_len: int
-) -> tuple[int, str, bytes]:
+    state: ResponsesServerState, path: str, payload: dict[str, JsonValue], raw_len: int
+) -> HttpPayload:
     with state.lock:
         rec = state.record_request(path, payload, raw_len)
         delay = state.delay_first_main_s if rec.seq == 1 else 0.0
@@ -312,7 +320,7 @@ def _handle_responses_post(
                     }
                 }
             ).encode()
-            return 400, "application/json", err
+            return HttpPayload(400, "application/json", err)
         turn = state.responses_turn
         state.responses_turn += 1
         saw_compact = state.saw_compact_request
@@ -323,7 +331,7 @@ def _handle_responses_post(
     if delay > 0:
         time.sleep(delay)
     body = _dispatch_responses_body(mode, turn, post_turn, rec, saw_compact, state.fixture_file)
-    return 200, "text/event-stream", body
+    return HttpPayload(200, "text/event-stream", body)
 
 
 def _make_responses_handler(state: ResponsesServerState) -> type[BaseHTTPRequestHandler]:
@@ -336,12 +344,12 @@ def _make_responses_handler(state: ResponsesServerState) -> type[BaseHTTPRequest
             raw = self.rfile.read(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8"))
             if self.path.endswith("/compact"):
-                status, ctype, body = _handle_compact_post(state, self.path, payload, len(raw))
+                res = _handle_compact_post(state, self.path, payload, len(raw))
             elif self.path.endswith("/responses"):
-                status, ctype, body = _handle_responses_post(state, self.path, payload, len(raw))
+                res = _handle_responses_post(state, self.path, payload, len(raw))
             else:
-                status, ctype, body = 404, "application/json", b'{"error":"not_found"}'
-            self._send(status, ctype, body)
+                res = HttpPayload(404, "application/json", b'{"error":"not_found"}')
+            self._send(res.status, res.content_type, res.body)
 
         def _send(self, status: int, ctype: str, body: bytes) -> None:
             self.send_response(status)
@@ -445,7 +453,7 @@ def _dispatch_responses_body(
 
 def run_real_claude_bridge_c3(
     clud_bin: str, claude_bin: str, compact_status: int
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Run REAL `clud --codex --harness claude` + REAL `claude` through auto-compact."""
     tmp = Path(tempfile.mkdtemp(prefix=f"clud3361-c3-{compact_status}-"))
     try:
@@ -523,7 +531,7 @@ def run_real_claude_bridge_c3(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, Any]:
+def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, JsonValue]:
     """Prove A5 PreCompact model mismatch on Astra->Sol switch + reactive 400 recovery."""
     tmp = Path(tempfile.mkdtemp(prefix="clud3361-a5-"))
     try:
@@ -586,7 +594,7 @@ def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, Any]:
+def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, JsonValue]:
     """Replay repeated low-growth no-op ticks through real clud + Claude (C6)."""
     tmp = Path(tempfile.mkdtemp(prefix="clud3361-c6-"))
     try:
@@ -653,7 +661,7 @@ def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, Any]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, Any]:
+def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, JsonValue]:
     """Spawn REAL `clud --codex --harness claude` with a synthetic `claude` driver script.
 
     Exercises A5 (model switching + PreCompact model mismatch), B3 (concurrency +

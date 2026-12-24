@@ -18,6 +18,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 # `tests/conftest.py` has no sibling `tests/__init__.py`, so pytest puts
@@ -55,7 +56,7 @@ def test_windows_no_window_flags_returns_empty_dict_on_posix() -> None:
     POSIX-only kwarg the caller wanted to thread through. The helper's
     whole point is to be safely spreadable cross-platform.
     """
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         # On Windows we expect the OPPOSITE branch — see the dedicated
         # Windows-only test below. Skipping here keeps each test single-
         # purpose and easy to read in CI logs.
@@ -72,7 +73,7 @@ def test_windows_no_window_flags_returns_create_no_window_on_windows() -> None:
     just ``process.CREATE_NO_WINDOW``) so a future Python that exposed
     a different value under the same name would still fail the test.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         import pytest
 
         pytest.skip("POSIX-only: see returns_empty_dict_on_posix")
@@ -94,7 +95,7 @@ def test_windows_no_window_flags_can_be_spread_into_subprocess_kwargs() -> None:
     merged = {**base, **windows_no_window_flags()}
     assert merged["text"] is True
     assert merged["stdin"] is process.PIPE
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         assert merged["creationflags"] == 0x0800_0000
     else:
         assert "creationflags" not in merged
@@ -105,7 +106,7 @@ def test_windows_no_window_flags_can_be_spread_into_subprocess_kwargs() -> None:
 
 def test_add_windows_create_no_window_is_noop_on_posix() -> None:
     """The mutator helper must not touch kwargs on POSIX."""
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         import pytest
 
         pytest.skip("Windows-only path covered separately")
@@ -116,7 +117,7 @@ def test_add_windows_create_no_window_is_noop_on_posix() -> None:
 
 def test_add_windows_create_no_window_sets_flag_on_windows() -> None:
     """When no creationflags is set, the helper installs CREATE_NO_WINDOW."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         import pytest
 
         pytest.skip("Windows-only behavior")
@@ -133,7 +134,7 @@ def test_add_windows_create_no_window_leaves_process_group_visible() -> None:
     launches prevents reliable Ctrl+Break delivery, so the popup-suppression
     helper must leave the flags alone.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         import pytest
 
         pytest.skip("Windows-only behavior")
@@ -150,7 +151,7 @@ def test_add_windows_create_no_window_recovers_from_non_int_creationflags() -> N
     helper resets to a clean bitfield instead of raising. This matches
     the conftest's existing tolerance — better to suppress the popup
     than abort the whole pytest session over a stray ``None``."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         import pytest
 
         pytest.skip("Windows-only behavior")
@@ -163,7 +164,7 @@ def test_add_windows_create_no_window_does_not_strip_other_kwargs() -> None:
     """The helper must touch only ``creationflags``, leaving every other
     Popen/run kwarg untouched (otherwise threading it through real call
     sites would silently drop ``stdin`` / ``cwd`` / ``env`` etc.)."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         import pytest
 
         pytest.skip("Windows-only behavior")

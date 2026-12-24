@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
+
 pytest.importorskip("mcp")
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +50,7 @@ def _fake_clud(tmp_path: Path, stdout_text: str) -> str:
     """
     impl = tmp_path / "fake_clud_impl.py"
     impl.write_text(f"import sys\nsys.stdout.write({stdout_text!r})\n", encoding="utf-8")
-    if os.name == "nt":
+    if IS_WINDOWS:
         # CreateProcess does run `.cmd` (via cmd.exe); it will not run a
         # extension-less script.
         launcher = tmp_path / "fake-clud.cmd"
@@ -462,7 +464,7 @@ def _failing_clud(tmp_path: Path, stderr_text: str, name: str = "old-clud") -> s
     impl.write_text(
         f"import sys\nsys.stderr.write({stderr_text!r})\nsys.exit(1)\n", encoding="utf-8"
     )
-    if os.name == "nt":
+    if IS_WINDOWS:
         launcher = tmp_path / f"{name}.cmd"
         launcher.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8")
     else:
@@ -627,11 +629,11 @@ def test_discover_api_finds_installed_clud_when_path_lacks_it(
     """When CLUD_BIN is unset and PATH has no clud, fall back to installed versions."""
     home = tmp_path / "home"
     state_dir = home / ".clud" / "state"
-    exe_name = "clud.exe" if os.name == "nt" else "clud"
+    exe_name = "clud.exe" if IS_WINDOWS else "clud"
     version_image_dir = state_dir / "versions" / "v2.8.77-abcdef0123456789" / "image"
     version_image_dir.mkdir(parents=True)
     # Write a fake executable in the versioned image dir (POSIX) or mock via Path.
-    if os.name == "nt":
+    if IS_WINDOWS:
         # Windows CreateProcess will not execute a text script named clud.exe;
         # verify version-ordered candidate ranking instead.
         (version_image_dir / exe_name).write_bytes(b"")
@@ -712,7 +714,7 @@ def test_discover_api_retries_with_harness_default_on_antigravity_subcommand_err
         "sys.exit(2)\n",
         encoding="utf-8",
     )
-    if os.name == "nt":
+    if IS_WINDOWS:
         launcher = tmp_path / "agy-old-clud.cmd"
         launcher.write_text(f'@echo off\r\n"{sys.executable}" "{impl}" %*\r\n', encoding="utf-8")
     else:

@@ -4,6 +4,7 @@ import os
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from ci.platforms import is_posix
 from ci.wheel_rewrite import new_entry, rewrite_wheel
 
 _LIBSTDCPP = "libstdc++-6.dll"
@@ -16,7 +17,7 @@ _LIBWINPTHREAD = "libwinpthread-1.dll"
 
 
 def repair_windows_gnu_wheel(wheel: Path) -> bool:
-    if os.name != "nt":
+    if is_posix():
         return False
     if not wheel.is_file():
         return False

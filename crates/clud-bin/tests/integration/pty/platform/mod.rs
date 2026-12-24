@@ -2,13 +2,13 @@
 //! `tests/integration/pty/` that selects a host. Host-only test modules
 //! live in the concrete trees below.
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 mod windows;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use unix::bash_executable;
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub(super) use windows::bash_executable;

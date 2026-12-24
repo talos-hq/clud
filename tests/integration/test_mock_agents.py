@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._subprocess_helpers import is_ctrl_c_exit
 from tests._timeouts import scaled
@@ -162,7 +163,7 @@ class TestBackendSelection:
         report = _parse_agent_report(result)
         assert "claude" in report["program"].lower()
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell PATH-poisoning fixture")
+    @pytest.mark.skipif(IS_WINDOWS, reason="POSIX shell PATH-poisoning fixture")
     @pytest.mark.parametrize("use_daemon", [False, True])
     def test_child_invokes_launching_clud_not_path_stub(
         self,
@@ -198,7 +199,7 @@ class TestBackendSelection:
         assert "STUB-CLUD" not in report["clud_exe_probe"]["stdout"]
         assert not marker.exists(), "the PATH-first stub intercepted an internal invocation"
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object lifecycle")
+    @pytest.mark.skipif(not IS_WINDOWS, reason="Windows Job Object lifecycle")
     def test_tool_shell_exit_reaps_leaked_client(
         self,
         clud_binary: Path,
@@ -226,7 +227,7 @@ class TestBackendSelection:
         report = _parse_agent_report(result)
         assert report["cwd"] == str(Path.cwd())
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only codex.cmd repro")
+    @pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only codex.cmd repro")
     def test_codex_cmd_wrapper_launches_noninteractive_exec(
         self, clud_binary: Path, mock_env_codex_cmd: dict[str, str]
     ) -> None:
@@ -600,7 +601,7 @@ class TestCodexBridgeForeground:
         assert sent["model"] == wire
         assert sent["reasoning"]["effort"] == "high"
 
-    @pytest.mark.skipif(sys.platform == "win32", reason="fixture uses a POSIX executable script")
+    @pytest.mark.skipif(IS_WINDOWS, reason="fixture uses a POSIX executable script")
     @pytest.mark.parametrize(
         (
             "available",
@@ -1576,7 +1577,7 @@ class TestLoopMode:
         assert "--dangerously-bypass-approvals-and-sandbox" in cmd
         assert "-p" not in cmd
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only codex.cmd repro")
+    @pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only codex.cmd repro")
     def test_codex_loop_with_cmd_wrapper(
         self, clud_binary: Path, mock_env_codex_cmd: dict[str, str]
     ) -> None:
@@ -1615,7 +1616,7 @@ class TestInterruptReporting:
         assert tail_text(b"abc") == "abc"
         assert tail_file(tmp_path / "missing").startswith("<unreadable")
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only cmd.exe prompt repro")
+    @pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only cmd.exe prompt repro")
     @pytest.mark.parametrize(
         ("backend_args", "backend_name"),
         [
@@ -1713,7 +1714,7 @@ class TestInterruptReporting:
     ) -> None:
         started = tmp_path / "pty-ctrl-c-started.json"
         kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
+        if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
         # PR #145 gated the "[clud] interrupted via Ctrl+C (pty)" diagnostic
@@ -1747,7 +1748,7 @@ class TestInterruptReporting:
 
         try:
             wait_for_file(started, timeout=scaled(30))
-            if sys.platform == "win32":
+            if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 proc.send_signal(signal.SIGINT)
@@ -1757,7 +1758,7 @@ class TestInterruptReporting:
                 proc.kill()
                 proc.wait(timeout=5)
 
-        if sys.platform == "win32":
+        if IS_WINDOWS:
             assert is_ctrl_c_exit(proc.returncode), proc.returncode
         else:
             assert proc.returncode == 130

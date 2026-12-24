@@ -12,15 +12,15 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import registry
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX inode checks")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="POSIX inode checks")
 
 
 def _binary(name: str) -> Path:

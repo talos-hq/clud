@@ -25,8 +25,24 @@ import argparse
 import struct
 import sys
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
+
+
+@dataclass(frozen=True)
+class PeSection:
+    virtual_address: int
+    virtual_size: int
+    raw_offset: int
+
+
+@dataclass(frozen=True)
+class PeLayout:
+    num_rva_off: int
+    data_dirs_off: int
+    sections: list[PeSection]
+
 
 # MinGW runtime DLLs that MUST NOT appear in the import table of any
 # native .exe we ship. Exact casing is matched case-insensitively when scanning.
@@ -77,7 +93,7 @@ def iter_imported_dll_names(pe_bytes: bytes) -> list[str]:  # noqa: C901
     # Section headers start right after the optional header.
     num_sections = struct.unpack_from("<H", pe_bytes, coff_off + 2)[0]
     sections_off = opt_off + size_of_optional_header
-    sections: list[tuple[int, int, int]] = []  # (virtual_address, virtual_size, raw_offset)
+    sections: list[PeSection] = []
     for i in range(num_sections):
         header_off = sections_off + i * 40
         _name = pe_bytes[header_off : header_off + 8]
@@ -85,13 +101,10 @@ def iter_imported_dll_names(pe_bytes: bytes) -> list[str]:  # noqa: C901
         virtual_address = struct.unpack_from("<I", pe_bytes, header_off + 12)[0]
         _size_of_raw_data = struct.unpack_from("<I", pe_bytes, header_off + 16)[0]
         pointer_to_raw_data = struct.unpack_from("<I", pe_bytes, header_off + 20)[0]
-        sections.append((virtual_address, virtual_size, pointer_to_raw_data))
+        sections.append(PeSection(virtual_address, virtual_size, pointer_to_raw_data))
 
     def rva_to_offset(rva: int) -> int | None:
-        for va, size, raw in sections:
-            if va <= rva < va + max(size, 1):
-                return raw + (rva - va)
-        return None
+        return _rva_to_offset(rva, sections)
 
     import_table_off = rva_to_offset(import_rva)
     if import_table_off is None:
@@ -115,7 +128,7 @@ def iter_imported_dll_names(pe_bytes: bytes) -> list[str]:  # noqa: C901
     return names
 
 
-def _pe_layout(pe_bytes: bytes) -> tuple[int, int, list[tuple[int, int, int]]]:
+def _pe_layout(pe_bytes: bytes) -> PeLayout:
     """Return the PE data-directory offset and RVA-to-file layout."""
     if pe_bytes[:2] != b"MZ":
         raise ValueError("not a PE/DOS executable (no MZ signature)")
@@ -137,26 +150,29 @@ def _pe_layout(pe_bytes: bytes) -> tuple[int, int, list[tuple[int, int, int]]]:
         raise ValueError(f"unexpected optional header magic: 0x{magic:x}")
     data_dirs_off = num_rva_off + 4
     sections_off = opt_off + size_of_optional_header
-    sections = []
+    sections: list[PeSection] = []
     for i in range(num_sections):
         header_off = sections_off + i * 40
         virtual_size = struct.unpack_from("<I", pe_bytes, header_off + 8)[0]
         virtual_address = struct.unpack_from("<I", pe_bytes, header_off + 12)[0]
         pointer_to_raw_data = struct.unpack_from("<I", pe_bytes, header_off + 20)[0]
-        sections.append((virtual_address, virtual_size, pointer_to_raw_data))
-    return num_rva_off, data_dirs_off, sections
+        sections.append(PeSection(virtual_address, virtual_size, pointer_to_raw_data))
+    return PeLayout(num_rva_off=num_rva_off, data_dirs_off=data_dirs_off, sections=sections)
 
 
-def _rva_to_offset(rva: int, sections: list[tuple[int, int, int]]) -> int | None:
-    for va, size, raw in sections:
-        if va <= rva < va + max(size, 1):
-            return raw + (rva - va)
+def _rva_to_offset(rva: int, sections: list[PeSection]) -> int | None:
+    for sec in sections:
+        if sec.virtual_address <= rva < sec.virtual_address + max(sec.virtual_size, 1):
+            return sec.raw_offset + (rva - sec.virtual_address)
     return None
 
 
 def windows_manifest_resource(pe_bytes: bytes) -> bytes | None:  # noqa: C901
     """Return RT_MANIFEST resource id 1 from a PE, if it is present."""
-    num_rva_off, data_dirs_off, sections = _pe_layout(pe_bytes)
+    layout = _pe_layout(pe_bytes)
+    num_rva_off = layout.num_rva_off
+    data_dirs_off = layout.data_dirs_off
+    sections = layout.sections
     num_rva_sizes = struct.unpack_from("<I", pe_bytes, num_rva_off)[0]
     if num_rva_sizes < 3:
         return None

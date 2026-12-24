@@ -31,9 +31,17 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci.process import check_output
+
+
+@dataclass(frozen=True)
+class Python3Hit:
+    line: int
+    text: str
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -78,21 +86,21 @@ def tracked_files() -> list[str]:
     return [p for p in str(out).split("\0") if p]
 
 
-def scan(text: str) -> list[tuple[int, str]]:
+def scan(text: str) -> list[Python3Hit]:
     """Lines that name `python3` without the allow marker.
 
     The marker covers its own line, or, as ``allow-next-line``, the line
     after it. The second form is for lines that end in a shell or Dockerfile
     `\\` continuation, where a trailing comment would break the command.
     """
-    violations = []
+    violations: list[Python3Hit] = []
     previous = ""
     for number, line in enumerate(text.splitlines(), start=1):
         allowed = (ALLOW_MARKER in line and NEXT_LINE_MARKER not in line) or (
             NEXT_LINE_MARKER in previous
         )
         if PATTERN.search(line) and not allowed:
-            violations.append((number, line.strip()))
+            violations.append(Python3Hit(number, line.strip()))
         previous = line
     return violations
 
@@ -114,9 +122,9 @@ def main() -> int:
             text = (ROOT / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for number, line in scan(text):
-            print(f"{rel}:{number}: BANNED `python3` — {REASON}", file=sys.stderr)
-            print(f"  {line}", file=sys.stderr)
+        for hit in scan(text):
+            print(f"{rel}:{hit.line}: BANNED `python3` — {REASON}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total += 1
     if total:
         print(

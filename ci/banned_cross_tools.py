@@ -56,9 +56,30 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class CrossToolRule:
+    tool: str
+    pattern: re.Pattern[str]
+
+
+@dataclass(frozen=True)
+class RustScanResult:
+    stripped: str
+    ended_clean: bool
+
+
+@dataclass(frozen=True, order=True)
+class CrossToolViolation:
+    line: int
+    tool: str
+    reason: str
+
 
 #: Triples soldr owns end-to-end. A conditional tool aimed at one of these is a
 #: failure; the same tool aimed at Linux is the supported path.
@@ -80,8 +101,8 @@ SOLDR_OWNED_TARGET = re.compile(
 #: argv-list form is caught too: `["cargo", "xwin", "build"]` is the same
 #: command as `cargo xwin build`, and "move it from YAML into Python" must not
 #: be a way around the rule.
-BANNED_ALWAYS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("cargo xwin", re.compile(r"""\bcargo["',\s-]+xwin\b""")),
+BANNED_ALWAYS: tuple[CrossToolRule, ...] = (
+    CrossToolRule("cargo xwin", re.compile(r"""\bcargo["',\s-]+xwin\b""")),
     # The standalone splatter, which is what actually downloads the CRT. Flags
     # sit between the binary and its subcommand in every real invocation
     # (`xwin --accept-license splat --output ...`, which is the form xwin's own
@@ -90,7 +111,7 @@ BANNED_ALWAYS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # and the binary may not be the tail of a path. `[^\n]*?` instead would
     # flag `PATHS = ["/opt/xwin", "list"]` and `"the xwin cache does not
     # download automatically"` — `list` and `download` are ordinary words.
-    (
+    CrossToolRule(
         "xwin CLI",
         re.compile(
             r"""(?<![/\\\w-])xwin\b(?:["',\s]+-{1,2}[\w-]+(?:[=\s]+[^\s"',]+)?)*"""
@@ -100,15 +121,15 @@ BANNED_ALWAYS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # `CARGO_XWIN_*` is cargo-xwin's own env prefix and is the half a real user
     # sets. `\b` does not match between `CARGO_` and `XWIN_` — `_` is a word
     # character — so the prefix has to be spelled out rather than assumed.
-    ("XWIN_* environment", re.compile(r"\b(?:CARGO_)?XWIN_[A-Z0-9_]+")),
-    ("osxcross", re.compile(r"\bosxcross\b")),
+    CrossToolRule("XWIN_* environment", re.compile(r"\b(?:CARGO_)?XWIN_[A-Z0-9_]+")),
+    CrossToolRule("osxcross", re.compile(r"\bosxcross\b")),
     # `cross` is an ordinary English word, so unlike the others this one is
     # anchored at a command position: start of line, a shell/Dockerfile
     # continuation, or a YAML `run:`. Without that anchor `name: cross build
     # matrix` and `let msg = "cross build failed";` both fail the lint, which
     # is how a rule earns a revert. The argv-list form needs its own pattern
     # because there the quotes *are* the anchor.
-    (
+    CrossToolRule(
         "cross",
         re.compile(
             r"""(?:^|[|&;(]|\bRUN\s|\brun:\s*)\s*"""
@@ -128,7 +149,7 @@ BANNED_ALWAYS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The quoted argv form, where the quotes are the anchor. Flags and a
     # toolchain override may precede the verb, so the same verb list as the
     # shell rule stays reachable: `["cross", "+nightly", "build"]`.
-    (
+    CrossToolRule(
         "cross (argv list)",
         # Intervening arguments may be unquoted variables, not just string
         # literals — `["cross", "--target", target, "build"]` is the shape a
@@ -139,16 +160,18 @@ BANNED_ALWAYS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"""["'](?:build|test|run|check|rustc|bench|clippy)["']"""
         ),
     ),
-    ("Cross.toml", re.compile(r"\bCross\.toml\b")),
+    CrossToolRule("Cross.toml", re.compile(r"\bCross\.toml\b")),
     # Zig — banned at EVERY target (soldr#2299). soldr 0.8.40's catalogue GNU
     # toolchain replaced zig for `*-unknown-linux-gnu` and the manylinux wheel,
     # which was zig's last legitimate use in this repo, so the invocation rules
     # move from "flag only next to an Apple/MSVC triple" to unconditional. The
     # acquisition rules in BANNED_INSTALLS were already unconditional; this
     # closes the matching invocation hole so nothing zig can slip back in.
-    ("cargo zigbuild", re.compile(r"""\bcargo["',\s-]+zigbuild\b""")),
-    ("zig cc / zig c++ / zig build", re.compile(r"""\bzig["',\s]+(?:cc|c\+\+|build)\b""")),
-    ("maturin --zig", re.compile(r"--zig\b")),
+    CrossToolRule("cargo zigbuild", re.compile(r"""\bcargo["',\s-]+zigbuild\b""")),
+    CrossToolRule(
+        "zig cc / zig c++ / zig build", re.compile(r"""\bzig["',\s]+(?:cc|c\+\+|build)\b""")
+    ),
+    CrossToolRule("maturin --zig", re.compile(r"--zig\b")),
 )
 
 #: Provisioning a cross toolchain by hand, at any target. soldr owns toolchain
@@ -161,12 +184,12 @@ BANNED_ALWAYS: tuple[tuple[str, re.Pattern[str]], ...] = (
 #: `(?:\n[^\n]*){0,4}?` window is deliberately bounded — an unbounded `.*?`
 #: would pair an install-action step at the top of a workflow with an unrelated
 #: mention hundreds of lines below.
-BANNED_INSTALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
+BANNED_INSTALLS: tuple[CrossToolRule, ...] = (
+    CrossToolRule(
         "cargo install cargo-xwin",
         re.compile(r"cargo\s+(?:install|binstall)\s+[^\n]*\b(?:cargo-)?xwin\b"),
     ),
-    (
+    CrossToolRule(
         "cargo install cargo-zigbuild",
         re.compile(r"cargo\s+(?:install|binstall)\s+[^\n]*\bcargo-zigbuild\b"),
     ),
@@ -176,11 +199,11 @@ BANNED_INSTALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # both misattributes the install and — since an install suppresses the
     # invocation rules across its span — silences every genuine violation in
     # between.
-    (
+    CrossToolRule(
         "taiki-e/install-action: cargo-xwin",
         re.compile(r"taiki-e/install-action[^\n]*(?:\n(?!\s*-\s)[^\n]*){0,4}?\bcargo-xwin\b"),
     ),
-    (
+    CrossToolRule(
         "taiki-e/install-action: cargo-zigbuild",
         re.compile(r"taiki-e/install-action[^\n]*(?:\n(?!\s*-\s)[^\n]*){0,4}?\bcargo-zigbuild\b"),
     ),
@@ -189,7 +212,7 @@ BANNED_INSTALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # cross. The item must be nothing but the tool name, so a following
     # `- run: cargo-xwin build` — a separate step, and a separate violation —
     # is not swallowed by an install match that started above it.
-    (
+    CrossToolRule(
         "taiki-e/install-action: tool list item",
         # Earlier items in the same sequence must be skippable, or only a
         # single-tool list is caught and `tool:` with `- cargo-nextest` above
@@ -216,35 +239,37 @@ BANNED_INSTALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.MULTILINE,
         ),
     ),
-    (
+    CrossToolRule(
         "ziglang dependency declaration",
         re.compile(r"""["']ziglang(?:[<>=!~^,\w.*+-]+)?["']"""),
     ),
-    (
+    CrossToolRule(
         "python -m ziglang",
         re.compile(r"""\b(?:python(?:3(?:\.\d+)?)?|sys\.executable)["',\s]+-m["',\s]+ziglang\b"""),
     ),
-    ("pip install ziglang", re.compile(r"pip3?\s+install\s+[^\n]*\bziglang\b")),
-    ("brew install zig", re.compile(r"brew\s+install\s+[^\n]*\bzig(?:lang)?\b")),
-    (
+    CrossToolRule("pip install ziglang", re.compile(r"pip3?\s+install\s+[^\n]*\bziglang\b")),
+    CrossToolRule("brew install zig", re.compile(r"brew\s+install\s+[^\n]*\bzig(?:lang)?\b")),
+    CrossToolRule(
         "system package manager: zig",
         re.compile(
             r"\b(?:apt-get|apt|dnf|yum|apk|pacman|choco|scoop|winget)\s+"
             r"(?:[-\w]+\s+)*(?:install|add|-S)\s+[^\n]*\bzig(?:lang)?\b"
         ),
     ),
-    ("goto-bus-stop/setup-zig", re.compile(r"goto-bus-stop/setup-zig")),
-    ("mlugg/setup-zig", re.compile(r"mlugg/setup-zig")),
-    ("houseabsolute/actions-rust-cross", re.compile(r"houseabsolute/actions-rust-cross")),
-    ("cross-rs/cross", re.compile(r"\bcross-rs/cross\b")),
+    CrossToolRule("goto-bus-stop/setup-zig", re.compile(r"goto-bus-stop/setup-zig")),
+    CrossToolRule("mlugg/setup-zig", re.compile(r"mlugg/setup-zig")),
+    CrossToolRule(
+        "houseabsolute/actions-rust-cross", re.compile(r"houseabsolute/actions-rust-cross")
+    ),
+    CrossToolRule("cross-rs/cross", re.compile(r"\bcross-rs/cross\b")),
     # The plain crates.io install. `(?!-)` so `cargo install cross-something`
     # — an unrelated crate that merely starts with the word — stays legal.
-    (
+    CrossToolRule(
         "cargo install cross",
         re.compile(r"cargo\s+(?:install|binstall)\s+[^\n]*\bcross\b(?!-)"),
     ),
-    ("osxcross checkout", re.compile(r"tpoechtrager/osxcross")),
-    (
+    CrossToolRule("osxcross checkout", re.compile(r"tpoechtrager/osxcross")),
+    CrossToolRule(
         "hand-rolled linker for a soldr-owned target",
         # The key may be quoted (`[target."x86_64-pc-windows-msvc"]` is equally
         # idiomatic TOML) and `linker` need not be the section's first key. The
@@ -378,10 +403,10 @@ RUST_RAW_STRING = re.compile(r'b?r(#*)"')
 
 def _strip_rust_comments(text: str) -> str:
     """Blank Rust comments; see `_scan_rust` for the scanner and its contract."""
-    return _scan_rust(text)[0]
+    return _scan_rust(text).stripped
 
 
-def _scan_rust(text: str) -> tuple[str, bool]:  # noqa: C901
+def _scan_rust(text: str) -> RustScanResult:  # noqa: C901
     """Blank out Rust comments, character for character.
 
     A scanner rather than a regex, because all three of the cheap regex
@@ -491,7 +516,9 @@ def _scan_rust(text: str) -> tuple[str, bool]:  # noqa: C901
             index += 2
         else:
             index += 1
-    return "".join(out), not (depth or in_string or unterminated_raw)
+    return RustScanResult(
+        stripped="".join(out), ended_clean=not (depth or in_string or unterminated_raw)
+    )
 
 
 def _strip_comment(line: str, suffix: str) -> str:
@@ -526,12 +553,12 @@ def _may_match(text: str) -> bool:
     return any(needle in lowered for needle in PREFILTER_NEEDLES)
 
 
-def scan_text(text: str, suffix: str = ".py") -> list[tuple[int, str, str]]:
-    """Return `(line_number, tool, reason)` for every violation in `text`.
+def scan_text(text: str, suffix: str = ".py") -> list[CrossToolViolation]:
+    """Return `CrossToolViolation` records for every violation in `text`.
 
     Pure so the fixtures can exercise it directly, without writing files.
     """
-    violations: list[tuple[int, str, str]] = []
+    violations: list[CrossToolViolation] = []
     # A UTF-8 BOM is not whitespace (U+FEFF is a format character), so it sits
     # between the start of the file and the first command and defeats every
     # `^`-anchored rule on line 1 — `cross build --target …` as the opening
@@ -579,12 +606,12 @@ def scan_text(text: str, suffix: str = ".py") -> list[tuple[int, str, str]]:
     # them.
     joined = "\n".join(stripped)
     install_lines: set[int] = set()
-    for tool, pattern in BANNED_INSTALLS:
-        for match in pattern.finditer(joined):
+    for rule in BANNED_INSTALLS:
+        for match in rule.pattern.finditer(joined):
             number = joined.count("\n", 0, match.start()) + 1
             last = joined.count("\n", 0, match.end()) + 1
             install_lines.update(range(number, last + 1))
-            violations.append((number, tool, _install_reason(tool)))
+            violations.append(CrossToolViolation(number, rule.tool, _install_reason(rule.tool)))
 
     for number, line in enumerate(stripped, start=1):
         if number in install_lines:
@@ -597,13 +624,13 @@ def scan_text(text: str, suffix: str = ".py") -> list[tuple[int, str, str]]:
         # when the line happens to carry one makes the fix copy-pasteable.
         named = target.group(0) if target else "<triple>"
 
-        for tool, pattern in BANNED_ALWAYS:
-            if pattern.search(line):
+        for rule in BANNED_ALWAYS:
+            if rule.pattern.search(line):
                 violations.append(
-                    (
+                    CrossToolViolation(
                         number,
-                        tool,
-                        f"drives `{tool}`, which has no supported target here; "
+                        rule.tool,
+                        f"drives `{rule.tool}`, which has no supported target here; "
                         "soldr owns cross-toolchain acquisition for every target "
                         "(Apple, MSVC, and Linux since soldr#2299) — use `soldr "
                         f"build --target {named}` (see docs/architecture/ci.md)",
@@ -627,8 +654,8 @@ def main() -> int:
             text = path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError):
             continue
-        for number, _tool, reason in scan_text(text, path.suffix):
-            print(f"{rel}:{number}: BANNED CROSS TOOL — {reason}", file=sys.stderr)
+        for hit in scan_text(text, path.suffix):
+            print(f"{rel}:{hit.line}: BANNED CROSS TOOL — {hit.reason}", file=sys.stderr)
             total += 1
 
     if total:

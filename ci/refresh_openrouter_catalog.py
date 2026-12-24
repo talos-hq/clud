@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ci.ci_types import JsonValue
+
 DATASHEET_URL = "https://openrouter.ai/api/v1/models"
 ASSET_PATH = (
     Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/openrouter-catalog.json"
@@ -40,7 +42,7 @@ class RefreshError(RuntimeError):
     """The upstream response is unsafe to publish."""
 
 
-def fetch_rows(timeout: float = 30.0) -> list[dict[str, Any]]:
+def fetch_rows(timeout: float = 30.0) -> list[dict[str, JsonValue]]:
     request = urllib.request.Request(
         DATASHEET_URL, headers={"User-Agent": "clud-openrouter-catalog/1"}
     )
@@ -70,7 +72,7 @@ def _number(value: Any, model_id: str, field: str) -> float | None:
 REASONING_KEYS = ("supported_efforts", "default_effort", "default_enabled", "mandatory")
 
 
-def _reasoning(row: Any, model_id: str) -> dict[str, Any]:
+def _reasoning(row: Any, model_id: str) -> dict[str, JsonValue]:
     """Reduce OpenRouter's `reasoning` object to the four keys clud consumes.
 
     Always returns the object with every key present, using `null` for a value
@@ -79,7 +81,7 @@ def _reasoning(row: Any, model_id: str) -> dict[str, Any]:
     a capability claim clud may act on, so a silent coercion would be worse
     than no catalog at all.
     """
-    empty: dict[str, Any] = dict.fromkeys(REASONING_KEYS)
+    empty: dict[str, JsonValue] = dict.fromkeys(REASONING_KEYS)
     if row is None:
         return empty
     if not isinstance(row, dict):
@@ -110,7 +112,7 @@ def _reasoning(row: Any, model_id: str) -> dict[str, Any]:
     }
 
 
-def normalize_row(row: Any, index: int) -> dict[str, Any]:  # noqa: C901
+def normalize_row(row: Any, index: int) -> dict[str, JsonValue]:  # noqa: C901
     if not isinstance(row, dict):
         raise RefreshError(f"row {index} is not an object")
     model_id, name = row.get("id"), row.get("name")
@@ -192,15 +194,15 @@ def normalize_row(row: Any, index: int) -> dict[str, Any]:  # noqa: C901
     }
 
 
-def weighted_cost(model: dict[str, Any]) -> float:
+def weighted_cost(model: dict[str, JsonValue]) -> float:
     return 1_000_000 * (
-        model["input_price_per_token"] * INPUT_WEIGHT
-        + model["output_price_per_token"] * OUTPUT_WEIGHT
-        + model["cached_input_price_per_token"] * CACHED_INPUT_WEIGHT
+        float(model["input_price_per_token"]) * INPUT_WEIGHT  # type: ignore[arg-type]
+        + float(model["output_price_per_token"]) * OUTPUT_WEIGHT  # type: ignore[arg-type]
+        + float(model["cached_input_price_per_token"]) * CACHED_INPUT_WEIGHT  # type: ignore[arg-type]
     )
 
 
-def normalize(rows: list[Any], generated_at: str | None = None) -> dict[str, Any]:
+def normalize(rows: list[Any], generated_at: str | None = None) -> dict[str, JsonValue]:
     models = [normalize_row(row, index) for index, row in enumerate(rows)]
     if not models:
         raise RefreshError("datasheet produced no models")
@@ -248,7 +250,7 @@ def normalize(rows: list[Any], generated_at: str | None = None) -> dict[str, Any
     }
 
 
-def rewrite(original: str, document: dict[str, Any]) -> str:
+def rewrite(original: str, document: dict[str, JsonValue]) -> str:
     try:
         previous = json.loads(original)
     except json.JSONDecodeError:

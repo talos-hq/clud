@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-POSIX_ARTIFACTS = pytest.mark.skipif(
-    sys.platform in {"win32", "darwin"}, reason="ACL checks pending"
-)
+from ci.platforms import IS_MACOS, IS_WINDOWS
+
+POSIX_ARTIFACTS = pytest.mark.skipif((IS_WINDOWS or IS_MACOS), reason="ACL checks pending")
 
 TOOL = (
     Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/ci_failure_report.py"
@@ -238,7 +238,7 @@ def test_saved_artifacts_are_unique_and_private(report, tmp_path, monkeypatch):
     assert first != second
     assert first.read_bytes() == b"first"
     assert second.read_bytes() == b"second"
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         assert first.stat().st_mode & 0o077 == 0
 
 
@@ -385,7 +385,7 @@ def test_nextest_duplicate_name_reports_attribution_uncertainty(report):
 
 
 def test_insecure_output_directory_is_rejected(report, tmp_path, monkeypatch):
-    if sys.platform in {"win32", "darwin"}:
+    if IS_WINDOWS or IS_MACOS:
         pytest.skip("private artifact ACL verification is pending")
     root = tmp_path / "shared"
     root.mkdir(mode=0o755)
@@ -415,11 +415,11 @@ def test_default_gh_host_is_consistent_for_both_requests(report, tmp_path, monke
     report.github_get("repos/o/r/actions/jobs/1")
     report.github_download("repos/o/r/actions/jobs/1/logs", tmp_path / "report.log", None)
     assert "--hostname" not in calls[0]
-    assert "--hostname" not in calls[1][2 if os.name != "nt" else 4]
+    assert "--hostname" not in calls[1][2 if not IS_WINDOWS else 4]
 
 
 @POSIX_ARTIFACTS
-@pytest.mark.skipif(os.name == "nt", reason="POSIX executable fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX executable fixture")
 def test_real_download_preserves_large_binary_output(report, tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -456,7 +456,7 @@ def test_windows_quoting_rejects_powershell_metacharacters(report):
 
 
 def test_writable_output_parent_is_rejected(report, tmp_path, monkeypatch):
-    if sys.platform in {"win32", "darwin"}:
+    if IS_WINDOWS or IS_MACOS:
         pytest.skip("private artifact ACL verification is pending")
     root = tmp_path / "shared"
     root.mkdir(mode=0o700)

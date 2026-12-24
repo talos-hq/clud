@@ -10,12 +10,34 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import tomllib
 
 from ci import process
+from ci.ci_types import JsonValue
+
+
+@dataclass(frozen=True)
+class ProjectMeta:
+    name: str
+    version: str
+
+
+@dataclass(frozen=True)
+class HttpIncludeResponse:
+    status: int
+    headers: dict[str, JsonValue]
+    body: str
+
+
+@dataclass(frozen=True)
+class RunLookup:
+    etag: str | None
+    run: dict[str, JsonValue] | None
+
 
 ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = "auto-release.yml"
@@ -43,10 +65,10 @@ def run_capture_allow_failure(command: list[str]) -> process.CompletedProcess[st
     return process.run(command, capture_output=True, text=True, errors="replace")
 
 
-def read_project_meta() -> tuple[str, str]:
+def read_project_meta() -> ProjectMeta:
     with (ROOT / "pyproject.toml").open("rb") as handle:
         project = tomllib.load(handle)["project"]
-    return project["name"], project["version"]
+    return ProjectMeta(name=project["name"], version=project["version"])
 
 
 def detect_repo() -> str:
@@ -138,22 +160,22 @@ def trigger(repo: str, version: str) -> int:
     raise SystemExit(f"timed out waiting for {RELEASE_WORKFLOW} to start")
 
 
-def split_include(text: str) -> tuple[int, dict[str, str], str]:
-    """`gh api -i` output -> (status, lower-case headers, body)."""
+def split_include(text: str) -> HttpIncludeResponse:
+    """`gh api -i` output -> `HttpIncludeResponse`."""
     head, _, body = text.replace("\r\n", "\n").partition("\n\n")
     lines = head.split("\n")
     parts = lines[0].split()
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-    headers = {}
+    headers: dict[str, JsonValue] = {}
     for line in lines[1:]:
         name, sep, value = line.partition(":")
         if sep:
             headers[name.strip().lower()] = value.strip()
-    return status, headers, body
+    return HttpIncludeResponse(status=status, headers=headers, body=body)
 
 
-def read_run(repo: str, run_id: int, etag: str | None) -> tuple[str | None, dict | None]:
-    """The run object, revalidated with its ETag: `(etag, None)` while it
+def read_run(repo: str, run_id: int, etag: str | None) -> RunLookup:
+    """The run object, revalidated with its ETag: `RunLookup(etag, None)` while it
     is unchanged (a `304`, which GitHub does not charge), else the new ETag
     and run. Raises SystemExit when GitHub cannot be read."""
     command = ["gh", "api", "-i", f"repos/{repo}/actions/runs/{run_id}"]
@@ -161,19 +183,24 @@ def read_run(repo: str, run_id: int, etag: str | None) -> tuple[str | None, dict
         command += ["-H", f"If-None-Match: {etag}"]
     # gh exits 1 on a 304: judge by the status line, not the exit code.
     result = run_capture_allow_failure(command)
-    status, headers, body = split_include(result.stdout)
-    if status == 304 and etag:
-        return etag, None
-    if status != 200:
-        raise SystemExit(f"could not read run {run_id}: {result.stderr.strip() or status}")
-    return headers.get("etag"), json.loads(body)
+    parsed = split_include(result.stdout)
+    if parsed.status == 304 and etag:
+        return RunLookup(etag=etag, run=None)
+    if parsed.status != 200:
+        raise SystemExit(f"could not read run {run_id}: {result.stderr.strip() or parsed.status}")
+    raw_etag = parsed.headers.get("etag")
+    return RunLookup(
+        etag=str(raw_etag) if raw_etag is not None else None,
+        run=json.loads(parsed.body),
+    )
 
 
 def wait_for_run(repo: str, run_id: int) -> None:
     started = time.time()
     etag: str | None = None
     while time.time() - started < RELEASE_WAIT_SEC:
-        etag, state = read_run(repo, run_id, etag)
+        lookup = read_run(repo, run_id, etag)
+        etag, state = lookup.etag, lookup.run
         if state is not None and state.get("status") == "completed":
             if state.get("conclusion") != "success":
                 raise SystemExit(
@@ -194,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         help="describe the release dispatch without starting a workflow",
     )
     args = parser.parse_args(argv)
-    name, version = read_project_meta()
+    meta = read_project_meta()
+    name, version = meta.name, meta.version
 
     if args.dry_run:
         log(

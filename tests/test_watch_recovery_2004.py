@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 TOOLS = [
@@ -136,7 +137,7 @@ def watcher_env(tmp_path: Path, scenario: str, *, controlled: bool = True) -> di
             [],
             124,
             marks=pytest.mark.skipif(
-                sys.platform == "win32", reason="the local blocked uv fixture uses /bin/sh"
+                IS_WINDOWS, reason="the local blocked uv fixture uses /bin/sh"
             ),
         ),
     ],

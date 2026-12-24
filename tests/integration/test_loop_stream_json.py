@@ -18,12 +18,12 @@ restores the live-progress UX the old Python loop had.
 from __future__ import annotations
 
 import json
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import copy_launcher
@@ -101,7 +101,7 @@ _WIN_ONLY_SKIP = (
 )
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason=_WIN_ONLY_SKIP)
+@pytest.mark.skipif(not IS_WINDOWS, reason=_WIN_ONLY_SKIP)
 def test_loop_renders_stream_json_as_progress_lines(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
@@ -158,7 +158,7 @@ def test_loop_renders_stream_json_as_progress_lines(
     )
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason=_WIN_ONLY_SKIP)
+@pytest.mark.skipif(not IS_WINDOWS, reason=_WIN_ONLY_SKIP)
 def test_loop_passes_through_non_json_stderr_lines(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:

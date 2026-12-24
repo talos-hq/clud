@@ -34,7 +34,15 @@ import argparse
 import struct
 import sys
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True, order=True)
+class BuildIdEntry:
+    triple: str
+    build_id: str
+
 
 #: The release asset the fetcher reads. Must match `BUILD_IDS_ASSET` in
 #: crates/clud-bin/src/symbols.rs.
@@ -175,20 +183,20 @@ def combine(debuginfo_dir: Path) -> Path | None:
     fragments = sorted(debuginfo_dir.glob(f"*{FRAGMENT_SUFFIX}"))
     if not fragments:
         return None
-    lines: list[tuple[str, str]] = []
+    entries: list[BuildIdEntry] = []
     for fragment in fragments:
         for raw in fragment.read_text(encoding="utf-8").splitlines():
             parts = raw.split()
             if len(parts) != 2:
                 raise ValueError(f"malformed build-id fragment {fragment}: {raw!r}")
-            lines.append((parts[1], parts[0].lower()))
-    triples = [triple for triple, _ in lines]
+            entries.append(BuildIdEntry(triple=parts[1], build_id=parts[0].lower()))
+    triples = [entry.triple for entry in entries]
     duplicates = sorted({triple for triple in triples if triples.count(triple) > 1})
     if duplicates:
         raise ValueError(f"more than one build-id for {', '.join(duplicates)}")
     out = debuginfo_dir / BUILD_IDS_ASSET
     out.write_text(
-        "".join(fragment_line(build_id, triple) for triple, build_id in sorted(lines)),
+        "".join(fragment_line(entry.build_id, entry.triple) for entry in sorted(entries)),
         encoding="utf-8",
     )
     for fragment in fragments:

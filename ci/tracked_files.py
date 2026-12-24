@@ -14,11 +14,20 @@ a test that further edits an already-modified file is still caught.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
 
-Snapshot = dict[str, tuple[str, str | None]]
+
+@dataclass(frozen=True)
+class FileState:
+    status: str
+    digest: str | None
+
+
+class Snapshot(dict[str, FileState]):
+    """Status and content digest of each dirty tracked file."""
 
 
 def _git_status(root: Path) -> str | None:
@@ -60,7 +69,7 @@ def snapshot(root: Path) -> Snapshot | None:
     if output is None:
         return None
     entries = output.split("\0")
-    result: Snapshot = {}
+    result = Snapshot()
     index = 0
     while index < len(entries):
         entry = entries[index]
@@ -70,7 +79,7 @@ def snapshot(root: Path) -> Snapshot | None:
         status, path = entry[:2], entry[3:]
         if "R" in status or "C" in status:
             index += 1  # the rename/copy source follows as its own entry
-        result[path] = (status, _digest(root / path))
+        result[path] = FileState(status=status, digest=_digest(root / path))
     return result
 
 

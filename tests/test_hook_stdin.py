@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
 
@@ -33,7 +34,7 @@ def _hook_env(home: Path) -> dict[str, str]:
 
 
 def _binary_name(name: str) -> str:
-    return f"{name}.exe" if sys.platform == "win32" else name
+    return f"{name}.exe" if IS_WINDOWS else name
 
 
 def _block_bad_cmd_binary() -> Path:
@@ -225,7 +226,7 @@ def test_unparseable_payload_without_a_removal_is_still_allowed(
         assert "permissionDecision" not in result.stdout
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipe fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX pipe fixture")
 def test_complete_safe_tool_payload_is_processed_with_held_open_stdin(tmp_path: Path) -> None:
     home = tmp_path / "home"
     payload = json.dumps(

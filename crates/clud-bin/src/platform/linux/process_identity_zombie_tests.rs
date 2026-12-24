@@ -1,5 +1,4 @@
 //! Native Linux zombie fixture for the process-identity liveness contract.
-#![cfg(target_os = "linux")]
 
 use crate::process_identity::ProcessIdentity;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};

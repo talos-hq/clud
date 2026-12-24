@@ -15,12 +15,13 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests._timeouts import scaled
 from tests.test_hello import _run
 
 PASSWORD = "pw-SENTINEL-4711"
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="sudo is a Unix tool")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="sudo is a Unix tool")
 
 FAKE_SUDO = r"""
 import json, os, sys
@@ -375,7 +376,7 @@ def _hook(tmp_path: Path, command: str):
 
     from tests import process
 
-    name = "clud-cmd-scan.exe" if sys.platform == "win32" else "clud-cmd-scan"
+    name = "clud-cmd-scan.exe" if IS_WINDOWS else "clud-cmd-scan"
     binary = None
     if os.environ.get("CLUD_TEST_BINARY"):
         sibling = Path(os.environ["CLUD_TEST_BINARY"]).with_name(name)

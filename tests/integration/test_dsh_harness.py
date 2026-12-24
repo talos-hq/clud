@@ -10,17 +10,18 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 from pathlib import Path
 
 import pytest
+
+from ci.platforms import IS_WINDOWS
 
 from .test_mock_agents import _run
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        platform.system() == "Windows",
+        IS_WINDOWS,
         reason="the fake dsh is a POSIX script; Windows .cmd launch is covered natively",
     ),
 ]

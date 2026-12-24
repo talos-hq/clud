@@ -20,7 +20,26 @@ import stat
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
+class SudoVersion:
+    version_line: str
+    is_sudo_rs: bool
+
+
+class GuestEnv(dict[str, str]):
+    """Mutable environment dict for guest container commands."""
+
 
 ALICE_PASS = "l4-test-pass-4711"
 ROOT_PASS = "l4-root-pass-9999"
@@ -140,7 +159,7 @@ def run_cmd(
     env: dict[str, str] | None = None,
     as_user: str | None = None,
     timeout_s: float = 30.0,
-) -> tuple[int, str, str]:
+) -> CmdResult:
     """Run `argv` without a controlling tty, optionally dropping to `as_user`."""
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
@@ -180,7 +199,7 @@ def run_cmd(
         exit_code = 124
     stdout = _read_fd_all(out_r).decode("utf-8", errors="replace")
     stderr = _read_fd_all(err_r).decode("utf-8", errors="replace")
-    return exit_code, stdout, stderr
+    return CmdResult(returncode=exit_code, stdout=stdout, stderr=stderr)
 
 
 def set_sudoers(lines: list[str], *, allow_targetpw: bool = False) -> None:
@@ -197,10 +216,13 @@ def set_sudoers(lines: list[str], *, allow_targetpw: bool = False) -> None:
     os.chmod(SUDOERS_DROPIN, 0o440)
 
 
-def sudo_version_info() -> tuple[str, bool]:
-    code, out, err = run_cmd(["sudo", "--version"])
-    text = (out + "\n" + err).strip()
-    return text.splitlines()[0] if text else f"exit={code}", "sudo-rs" in text.lower()
+def sudo_version_info() -> SudoVersion:
+    res = run_cmd(["sudo", "--version"])
+    text = (res.stdout + "\n" + res.stderr).strip()
+    return SudoVersion(
+        version_line=text.splitlines()[0] if text else f"exit={res.returncode}",
+        is_sudo_rs="sudo-rs" in text.lower(),
+    )
 
 
 def reset_faillock() -> None:
@@ -212,20 +234,22 @@ def make_env(
     state_dir: Path,
     lokr_path: Path,
     extra: dict[str, str] | None = None,
-) -> dict[str, str]:
+) -> GuestEnv:
     pw = pwd.getpwnam("alice")
-    env = {
-        "HOME": pw.pw_dir,
-        "USER": "alice",
-        "LOGNAME": "alice",
-        "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        "CLUD_INTEGRATION_TESTS": "1",
-        "CLUD_TEST_LOKR_BINARY": str(lokr_path),
-        "LOKR_TEST_MODE": "1",
-        "SUDO_ASKPASS": "",
-        "CLUD_SUDO_REMEMBER_SECS": "0",
-        "L4_LOKR_STATE": str(state_dir),
-    }
+    env = GuestEnv(
+        {
+            "HOME": pw.pw_dir,
+            "USER": "alice",
+            "LOGNAME": "alice",
+            "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "CLUD_INTEGRATION_TESTS": "1",
+            "CLUD_TEST_LOKR_BINARY": str(lokr_path),
+            "LOKR_TEST_MODE": "1",
+            "SUDO_ASKPASS": "",
+            "CLUD_SUDO_REMEMBER_SECS": "0",
+            "L4_LOKR_STATE": str(state_dir),
+        }
+    )
     if extra:
         env.update(extra)
     return env
@@ -250,13 +274,15 @@ def load_lokr_records(state_dir: Path) -> list[dict]:
 def check_correct_and_prompt_parse(state_dir: Path, lokr_path: Path) -> None:
     set_sudoers([])
     clear_state(state_dir, [f"{ALICE_PASS}|once"])
-    code, out, err = run_cmd(
+    res = run_cmd(
         [str(CLUD_BIN), "sudo", "--", "id", "-u"],
         env=make_env(state_dir, lokr_path),
         as_user="alice",
     )
-    assert code == 0, f"correct password failed: code={code} out={out!r} err={err!r}"
-    assert out.strip() == "0", out
+    assert res.returncode == 0, (
+        f"correct password failed: code={res.returncode} out={res.stdout!r} err={res.stderr!r}"
+    )
+    assert res.stdout.strip() == "0", res.stdout
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
     assert records[0]["submits"] == 1
@@ -268,13 +294,15 @@ def check_wrong_then_right_and_three_wrong(state_dir: Path, lokr_path: Path) -> 
     set_sudoers([])
     reset_faillock()
     clear_state(state_dir, ["wrong-1|once", f"{ALICE_PASS}|once"])
-    code, out, err = run_cmd(
+    res = run_cmd(
         [str(CLUD_BIN), "sudo", "--", "id", "-u"],
         env=make_env(state_dir, lokr_path),
         as_user="alice",
     )
-    assert code == 0, f"wrong-then-right failed: {code} {out!r} {err!r}"
-    assert out.strip() == "0", f"wrong-then-right out: {out!r}"
+    assert res.returncode == 0, (
+        f"wrong-then-right failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
+    )
+    assert res.stdout.strip() == "0", f"wrong-then-right out: {res.stdout!r}"
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
     assert records[0]["submits"] == 2, records
@@ -284,13 +312,13 @@ def check_wrong_then_right_and_three_wrong(state_dir: Path, lokr_path: Path) -> 
 
     reset_faillock()
     clear_state(state_dir, ["bad-1|once", "bad-2|once", "bad-3|once"])
-    code, out, _ = run_cmd(
+    res = run_cmd(
         [str(CLUD_BIN), "sudo", "--", "id", "-u"],
         env=make_env(state_dir, lokr_path),
         as_user="alice",
     )
-    assert code != 0, f"3 wrong unexpectedly succeeded: {code} {out!r}"
-    assert out.strip() != "0", f"3 wrong unexpectedly ran as root: {out!r}"
+    assert res.returncode != 0, f"3 wrong unexpectedly succeeded: {res.returncode} {res.stdout!r}"
+    assert res.stdout.strip() != "0", f"3 wrong unexpectedly ran as root: {res.stdout!r}"
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
     assert records[0]["submits"] == 3, records
@@ -311,11 +339,11 @@ def check_timestamp_timeout_zero(state_dir: Path, lokr_path: Path) -> None:
                 "CLUD_SUDO_REMEMBER_SECS": "300",
             },
         )
-        code, out, err = run_cmd(
-            [str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice"
+        res = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
+        assert res.returncode == 0, (
+            f"timeout=0 failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
         )
-        assert code == 0, f"timeout=0 failed: {code} {out!r} {err!r}"
-        assert out.strip() == "0", f"timeout=0 out: {out!r}"
+        assert res.stdout.strip() == "0", f"timeout=0 out: {res.stdout!r}"
         records = load_lokr_records(state_dir)
         assert len(records) == 1
         assert any(r.get("type") == "downgraded" for r in records[0]["replies"]), records
@@ -327,29 +355,31 @@ def check_timestamp_timeout_zero(state_dir: Path, lokr_path: Path) -> None:
 def check_targetpw_and_requiretty(state_dir: Path, lokr_path: Path, is_sudo_rs: bool) -> None:
     set_sudoers(["Defaults targetpw"], allow_targetpw=True)
     clear_state(state_dir, [f"{ROOT_PASS}|once"])
-    code, out, err = run_cmd(
+    res = run_cmd(
         [str(CLUD_BIN), "sudo", "--", "id", "-u"],
         env=make_env(state_dir, lokr_path),
         as_user="alice",
     )
     if not is_sudo_rs:
-        assert code == 0, f"targetpw failed: {code} {out!r} {err!r}"
-        assert out.strip() == "0", f"targetpw out: {out!r}"
+        assert res.returncode == 0, (
+            f"targetpw failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
+        )
+        assert res.stdout.strip() == "0", f"targetpw out: {res.stdout!r}"
         records = load_lokr_records(state_dir)
         assert records, records
         assert records[0]["open"]["account"] == "root", records
 
     set_sudoers(["Defaults requiretty"])
     clear_state(state_dir, [f"{ALICE_PASS}|once"])
-    code, out, _ = run_cmd(
+    res = run_cmd(
         [str(CLUD_BIN), "sudo", "--", "id", "-u"],
         env=make_env(state_dir, lokr_path),
         as_user="alice",
         timeout_s=15.0,
     )
     if not is_sudo_rs:
-        assert code != 0, f"requiretty should refuse without tty: {code}"
-        assert out.strip() != "0", f"requiretty ran as root: {out!r}"
+        assert res.returncode != 0, f"requiretty should refuse without tty: {res.returncode}"
+        assert res.stdout.strip() != "0", f"requiretty ran as root: {res.stdout!r}"
     set_sudoers([])
 
 
@@ -357,13 +387,15 @@ def check_faillock_two_wrong_one_right(state_dir: Path, lokr_path: Path) -> None
     set_sudoers([])
     reset_faillock()
     clear_state(state_dir, ["bad-a|once", "bad-b|once", f"{ALICE_PASS}|once"])
-    code, out, err = run_cmd(
+    res = run_cmd(
         [str(CLUD_BIN), "sudo", "--", "id", "-u"],
         env=make_env(state_dir, lokr_path),
         as_user="alice",
     )
-    assert code == 0, f"2-wrong-1-right failed: {code} {out!r} {err!r}"
-    assert out.strip() == "0", f"2-wrong-1-right out: {out!r}"
+    assert res.returncode == 0, (
+        f"2-wrong-1-right failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
+    )
+    assert res.stdout.strip() == "0", f"2-wrong-1-right out: {res.stdout!r}"
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
     assert records[0]["submits"] == 3, records
@@ -404,27 +436,27 @@ def check_session_grant_forget_expiry_and_exit(
             },
         )
         clear_state(state_dir, [f"{ALICE_PASS}|session"])
-        c1, o1, e1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
-        assert c1 == 0, f"grant 1 failed: {c1} {o1!r} {e1!r}"
-        assert o1.strip() == "0", o1
+        r1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
+        assert r1.returncode == 0, f"grant 1 failed: {r1.returncode} {r1.stdout!r} {r1.stderr!r}"
+        assert r1.stdout.strip() == "0", r1.stdout
 
         # Second command reuses leader grant with ZERO prompts.
-        c2, o2, e2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
-        assert c2 == 0, f"grant 2 failed: {c2} {o2!r} {e2!r}"
-        assert o2.strip() == "0", o2
+        r2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
+        assert r2.returncode == 0, f"grant 2 failed: {r2.returncode} {r2.stdout!r} {r2.stderr!r}"
+        assert r2.stdout.strip() == "0", r2.stdout
         assert len(load_lokr_records(state_dir)) == 1
 
         # --status reports active grant (and global scope on classic sudo).
-        cs, os_out, _ = run_cmd([str(CLUD_BIN), "sudo", "--status"], env=env, as_user="alice")
-        assert cs == 0, os_out
-        assert "active" in os_out.lower(), os_out
+        rs = run_cmd([str(CLUD_BIN), "sudo", "--status"], env=env, as_user="alice")
+        assert rs.returncode == 0, rs.stdout
+        assert "active" in rs.stdout.lower(), rs.stdout
         if not is_sudo_rs:
-            assert "all of your processes" in os_out, os_out
+            assert "all of your processes" in rs.stdout, rs.stdout
 
         # --forget revokes immediately.
-        cf, of_out, _ = run_cmd([str(CLUD_BIN), "sudo", "--forget"], env=env, as_user="alice")
-        assert cf == 0, of_out
-        assert "forgot" in of_out.lower(), of_out
+        rf = run_cmd([str(CLUD_BIN), "sudo", "--forget"], env=env, as_user="alice")
+        assert rf.returncode == 0, rf.stdout
+        assert "forgot" in rf.stdout.lower(), rf.stdout
     finally:
         _stop_holder(holder)
         set_sudoers([])
@@ -442,13 +474,17 @@ def check_session_grant_forget_expiry_and_exit(
             },
         )
         clear_state(state_dir, [f"{ALICE_PASS}|session", f"{ALICE_PASS}|once"])
-        c1, o1, e1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env2, as_user="alice")
-        assert c1 == 0, f"expiry setup failed: {c1} {o1!r} {e1!r}"
-        assert o1.strip() == "0", o1
+        r1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env2, as_user="alice")
+        assert r1.returncode == 0, (
+            f"expiry setup failed: {r1.returncode} {r1.stdout!r} {r1.stderr!r}"
+        )
+        assert r1.stdout.strip() == "0", r1.stdout
         time.sleep(4.0)
-        c2, o2, e2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env2, as_user="alice")
-        assert c2 == 0, f"post-expiry failed: {c2} {o2!r} {e2!r}"
-        assert o2.strip() == "0", o2
+        r2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env2, as_user="alice")
+        assert r2.returncode == 0, (
+            f"post-expiry failed: {r2.returncode} {r2.stdout!r} {r2.stderr!r}"
+        )
+        assert r2.stdout.strip() == "0", r2.stdout
         assert len(load_lokr_records(state_dir)) == 2
     finally:
         _stop_holder(holder2)
@@ -465,20 +501,20 @@ def check_session_grant_forget_expiry_and_exit(
         },
     )
     clear_state(state_dir, [f"{ALICE_PASS}|session", f"{ALICE_PASS}|once"])
-    c1, o1, e1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env3, as_user="alice")
-    assert c1 == 0, f"exit setup failed: {c1} {o1!r} {e1!r}"
-    assert o1.strip() == "0", o1
+    r1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env3, as_user="alice")
+    assert r1.returncode == 0, f"exit setup failed: {r1.returncode} {r1.stdout!r} {r1.stderr!r}"
+    assert r1.stdout.strip() == "0", r1.stdout
     _stop_holder(holder3)
     # Leader checks CLUD_SESSION_PID every SESSION_POLL (5s); wait up to 8s.
     poll_deadline = time.monotonic() + 8.0
     while time.monotonic() < poll_deadline:
-        _, st_out, _ = run_cmd([str(CLUD_BIN), "sudo", "--status"], env=env3, as_user="alice")
+        st_out = run_cmd([str(CLUD_BIN), "sudo", "--status"], env=env3, as_user="alice").stdout
         if "active" not in st_out.lower():
             break
         time.sleep(0.5)
-    c2, o2, e2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env3, as_user="alice")
-    assert c2 == 0, f"post-exit failed: {c2} {o2!r} {e2!r}"
-    assert o2.strip() == "0", o2
+    r2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env3, as_user="alice")
+    assert r2.returncode == 0, f"post-exit failed: {r2.returncode} {r2.stdout!r} {r2.stderr!r}"
+    assert r2.stdout.strip() == "0", r2.stdout
     assert len(load_lokr_records(state_dir)) == 2, load_lokr_records(state_dir)
 
 
@@ -487,7 +523,8 @@ def main() -> int:
     parser.add_argument("--distro", required=True)
     args = parser.parse_args()
     assert CLUD_BIN.is_file(), f"missing mounted clud binary at {CLUD_BIN}"
-    version_line, is_sudo_rs = sudo_version_info()
+    sudo_ver = sudo_version_info()
+    version_line, is_sudo_rs = sudo_ver.version_line, sudo_ver.is_sudo_rs
     print(f"[L4:{args.distro}] sudo={version_line} sudo_rs={is_sudo_rs}", flush=True)
 
     state_dir = Path(tempfile.mkdtemp(prefix="clud-l4-"))

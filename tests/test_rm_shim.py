@@ -13,13 +13,14 @@ from pathlib import Path
 import psutil
 import pytest
 
+from ci.platforms import IS_MACOS, IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
 from tests.shim_env import session_env
 
 
 def binary(name: str) -> Path:
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     value = os.environ.get("CLUD_TEST_BINARY")
     candidate = (
         Path(value).with_name(name + suffix)
@@ -32,7 +33,7 @@ def binary(name: str) -> Path:
 
 @pytest.fixture
 def world(tmp_path: Path) -> tuple[Path, Path, dict[str, str], Path]:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         pytest.skip("POSIX fixture")
     shim_dir = tmp_path / "shim"
     stub_dir = tmp_path / "stub"
@@ -85,7 +86,7 @@ def test_unsafe_session_hands_catastrophic_rm_to_the_real_binary(world) -> None:
     assert json.loads(log.read_text(encoding="utf-8")) == ["-rf", str(home)]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX backend fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX backend fixture")
 def test_codex_launch_keeps_deletion_instructions_and_shell_mode_in_sync(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -251,7 +252,7 @@ def test_hook_leaves_investigation_false_positives_unchanged(tmp_path: Path, com
 def test_launcher_restores_shim_path_in_codex_login_shell(
     tmp_path: Path, nounset_opt_out: bool
 ) -> None:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         pytest.skip("Bash login-shell fixture")
     home = tmp_path / "home"
     home.mkdir()
@@ -379,7 +380,7 @@ def test_handoff_is_the_first_real_executable_after_shim(world) -> None:
     result = run(shim, env, "-rf", str(home / "missing"))
     assert result.returncode == 0, result
     args = json.loads(log.read_text(encoding="utf-8"))
-    prefix = ["-x"] if sys.platform == "darwin" else ["--preserve-root=all", "--one-file-system"]
+    prefix = ["-x"] if IS_MACOS else ["--preserve-root=all", "--one-file-system"]
     assert args == [*prefix, "-rf", str(home / "missing")]
 
 
@@ -415,7 +416,7 @@ def test_handoff_injects_guard_flags_even_when_names_follow_double_dash(world) -
     result = run(shim, env, "--", "--preserve-root=all", "--one-file-system")
     assert result.returncode == 0, result
     args = json.loads(log.read_text(encoding="utf-8"))
-    prefix = ["-x"] if sys.platform == "darwin" else ["--preserve-root=all", "--one-file-system"]
+    prefix = ["-x"] if IS_MACOS else ["--preserve-root=all", "--one-file-system"]
     assert args == [
         *prefix,
         "--",

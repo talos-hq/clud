@@ -1,6 +1,6 @@
 //! Linux-only test of `crate::build_id`: the test binary itself is an ELF.
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use crate::build_id::*;
 

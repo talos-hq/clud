@@ -85,17 +85,6 @@ pub fn install_unix_termination_probe(interrupted: &Arc<AtomicBool>) {
     }
 }
 
-// `libc` defines these for Linux but not for Apple targets, whose values
-// differ (`<sys/signal.h>`).
-#[cfg(target_os = "macos")]
-const SI_USER: libc::c_int = 0x10001;
-#[cfg(target_os = "macos")]
-const SI_QUEUE: libc::c_int = 0x10002;
-#[cfg(not(target_os = "macos"))]
-const SI_USER: libc::c_int = libc::SI_USER;
-#[cfg(not(target_os = "macos"))]
-const SI_QUEUE: libc::c_int = libc::SI_QUEUE;
-
 /// The sender `siginfo_t` names (#520). Only a signal sent by a process
 /// (`kill(2)`, `SI_USER`) or `sigqueue(3)` (`SI_QUEUE`) carries one; a
 /// terminal-generated SIGHUP or SIGQUIT does not.
@@ -105,7 +94,10 @@ fn signal_origin(
     // macOS delivers a `kill(2)` with `si_code` 0, not its `SI_USER`
     // (0x10001); on Linux `SI_USER` is 0 already.
     let code = info.code()?;
-    if code != 0 && code != SI_USER && code != SI_QUEUE {
+    if code != 0
+        && code != crate::platform::startup::SI_USER
+        && code != crate::platform::startup::SI_QUEUE
+    {
         return None;
     }
     let pid = info.sender_pid()?;

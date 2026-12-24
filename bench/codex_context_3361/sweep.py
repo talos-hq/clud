@@ -32,6 +32,7 @@ from bench.codex_context_3361.fixtures import (
     trace_tool_burst_jump,
     trace_usage_drop_3351,
 )
+from ci.ci_types import EnvDict, JsonValue
 
 CODEX_DISCOVERY_ROWS = [
     {"id": "clud-claude-codex-astra", "display_name": "Codex · gpt-6.3-astra", "type": "model"},
@@ -79,7 +80,20 @@ class SweepCase:
     true_inputs: tuple[int, ...] = ()
 
 
-def _classify_request(payload: dict[str, Any]) -> str:
+@dataclass(frozen=True)
+class HttpPayload:
+    status: int
+    content_type: str
+    body: bytes
+
+
+@dataclass(frozen=True)
+class MatrixCase:
+    case: SweepCase
+    fixture: TraceFixture
+
+
+def _classify_request(payload: dict[str, JsonValue]) -> str:
     tools = payload.get("tools")
     messages = payload.get("messages") or []
     last_text = _extract_text(messages[-1]) if messages else ""
@@ -108,7 +122,7 @@ def _extract_text(msg: Any) -> str:
     return ""
 
 
-def _sse_frame(event: str, body: dict[str, Any]) -> bytes:
+def _sse_frame(event: str, body: dict[str, JsonValue]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(body)}\n\n".encode()
 
 
@@ -121,7 +135,7 @@ def _build_sse_response(
     call_id: str | None,
     text: str,
 ) -> bytes:
-    start_usage: dict[str, Any] = {"input_tokens": 0, "output_tokens": 0}
+    start_usage: dict[str, JsonValue] = {"input_tokens": 0, "output_tokens": 0}
     if sample.usage_on_start and not sample.omit_usage:
         start_usage = {
             "input_tokens": 0 if sample.zero_usage else sample.uncached_input_tokens,
@@ -207,12 +221,12 @@ def _build_sse_response(
         )
         stop_reason = "end_turn"
 
-    delta_body: dict[str, Any] = {
+    delta_body: dict[str, JsonValue] = {
         "type": "message_delta",
         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
     }
     if not sample.omit_usage:
-        usage: dict[str, Any] = {
+        usage: dict[str, JsonValue] = {
             "input_tokens": 0 if sample.zero_usage else sample.uncached_input_tokens,
             "output_tokens": 0 if sample.zero_usage else sample.output_tokens,
         }
@@ -239,13 +253,13 @@ class SyntheticHarnessState:
         self.post_compact_turns = 0
         self.compacted = False
         self.pending_compact_summary = False
-        self.pre_compact_events: list[dict[str, Any]] = []
-        self.post_compact_events: list[dict[str, Any]] = []
-        self.compact_finished_events: list[dict[str, Any]] = []
+        self.pre_compact_events: list[dict[str, JsonValue]] = []
+        self.post_compact_events: list[dict[str, JsonValue]] = []
+        self.compact_finished_events: list[dict[str, JsonValue]] = []
         self.requests: list[RequestRecord] = []
         self.last_reported_total = 0
 
-    def next_response(self, payload: dict[str, Any], body_bytes: int) -> tuple[int, str, bytes]:
+    def next_response(self, payload: dict[str, JsonValue], body_bytes: int) -> HttpPayload:
         with self.lock:
             self.seq += 1
             seq = self.seq
@@ -346,7 +360,7 @@ class SyntheticHarnessState:
                         },
                     }
                 ).encode("utf-8")
-                return 400, "application/json", err
+                return HttpPayload(400, "application/json", err)
 
             if self.compacted:
                 self.post_compact_turns += 1
@@ -443,13 +457,13 @@ class SyntheticHarnessState:
         msg_count: int,
         tool_count: int,
         body_bytes: int,
-        payload: dict[str, Any],
+        payload: dict[str, JsonValue],
         sample: UsageSample,
         tool_file: str | None,
         call_id: str | None,
         text: str,
         oracle_hit: bool,
-    ) -> tuple[int, str, bytes]:
+    ) -> HttpPayload:
         self.requests.append(
             RequestRecord(
                 seq=seq,
@@ -486,7 +500,7 @@ class SyntheticHarnessState:
                 call_id=call_id,
                 text=text,
             )
-            return 200, "text/event-stream", body
+            return HttpPayload(200, "text/event-stream", body)
         body = json.dumps(
             {
                 "id": f"msg_syn_{seq:04d}",
@@ -502,10 +516,10 @@ class SyntheticHarnessState:
                 },
             }
         ).encode("utf-8")
-        return 200, "application/json", body
+        return HttpPayload(200, "application/json", body)
 
 
-def _dispatch_post(state: SyntheticHarnessState, path: str, raw: bytes) -> tuple[int, str, bytes]:
+def _dispatch_post(state: SyntheticHarnessState, path: str, raw: bytes) -> HttpPayload:
     if path == "/_hook/pre-compact":
         with state.lock:
             had_guard_reject = any(r.message_guard_rejected for r in state.requests)
@@ -518,21 +532,21 @@ def _dispatch_post(state: SyntheticHarnessState, path: str, raw: bytes) -> tuple
                     "reactive_after_error": had_guard_reject,
                 }
             )
-        return 204, "application/json", b""
+        return HttpPayload(204, "application/json", b"")
     if path == "/_hook/post-compact":
         with state.lock:
             state.post_compact_events.append({"seq": state.seq, "main_turns": state.main_turn})
-        return 204, "application/json", b""
+        return HttpPayload(204, "application/json", b"")
     if path == "/_hook/compact-finished":
         with state.lock:
             state.compact_finished_events.append({"seq": state.seq, "main_turns": state.main_turn})
-        return 204, "application/json", b""
+        return HttpPayload(204, "application/json", b"")
     if path.startswith("/v1/messages/count_tokens"):
-        return 200, "application/json", b'{"input_tokens": 1000}'
+        return HttpPayload(200, "application/json", b'{"input_tokens": 1000}')
     if path.startswith("/v1/messages"):
         payload = json.loads(raw.decode("utf-8"))
         return state.next_response(payload, len(raw))
-    return 404, "application/json", b'{"error":"not_found"}'
+    return HttpPayload(404, "application/json", b'{"error":"not_found"}')
 
 
 def _make_handler(state: SyntheticHarnessState) -> type[BaseHTTPRequestHandler]:
@@ -550,8 +564,8 @@ def _make_handler(state: SyntheticHarnessState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            status, ctype, body = _dispatch_post(state, self.path, raw)
-            self._send(status, ctype, body)
+            response = _dispatch_post(state, self.path, raw)
+            self._send(response.status, response.content_type, response.body)
 
         def _send(self, status: int, ctype: str, body: bytes) -> None:
             self.send_response(status)
@@ -564,24 +578,26 @@ def _make_handler(state: SyntheticHarnessState) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def _build_child_env(case: SweepCase, base_url: str, config_dir: Path) -> dict[str, str]:
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(config_dir.parent),
-        "USER": os.environ.get("USER", "bench"),
-        "TERM": "xterm-256color",
-        "CLAUDE_CONFIG_DIR": str(config_dir),
-        "ANTHROPIC_BASE_URL": base_url,
-        "ANTHROPIC_AUTH_TOKEN": "synthetic-local-token",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": "clud-claude-codex-astra",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "Codex · gpt-6.3-astra",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": "clud-claude-codex-terra",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Codex · gpt-6.1-terra",
-        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-        "DISABLE_TELEMETRY": "1",
-        "DISABLE_ERROR_REPORTING": "1",
-    }
+def _build_child_env(case: SweepCase, base_url: str, config_dir: Path) -> EnvDict:
+    env = EnvDict(
+        {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(config_dir.parent),
+            "USER": os.environ.get("USER", "bench"),
+            "TERM": "xterm-256color",
+            "CLAUDE_CONFIG_DIR": str(config_dir),
+            "ANTHROPIC_BASE_URL": base_url,
+            "ANTHROPIC_AUTH_TOKEN": "synthetic-local-token",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "clud-claude-codex-astra",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "Codex · gpt-6.3-astra",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "clud-claude-codex-terra",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "Codex · gpt-6.1-terra",
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "DISABLE_TELEMETRY": "1",
+            "DISABLE_ERROR_REPORTING": "1",
+        }
+    )
     if case.output_cap:
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(case.output_cap)
     if case.max_context_tokens is not None:
@@ -597,7 +613,7 @@ def _build_child_env(case: SweepCase, base_url: str, config_dir: Path) -> dict[s
 
 def run_case(
     claude_bin: str, case: SweepCase, fixture: TraceFixture, timeout_s: int = 90
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Run one offline case against real Claude Code and return redacted metrics."""
     tmp = Path(tempfile.mkdtemp(prefix="clud3361-sweep-"))
     try:
@@ -689,7 +705,7 @@ def _summarize_case(
     state: SyntheticHarnessState,
     exit_code: int,
     elapsed_ms: int,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     main_reqs = [r for r in state.requests if r.kind == "main"]
     compact_reqs = [r for r in state.requests if r.kind == "compact_summary"]
     side_reqs = [r for r in state.requests if r.kind == "side_call"]
@@ -735,12 +751,12 @@ def _summarize_case(
     }
 
 
-def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
+def build_default_matrix(mode: str) -> list[MatrixCase]:
     """Build the paired offline sweep cases for Phase 2."""
     pr3360 = trace_3360_replay()
     if mode == "smoke":
         return [
-            (
+            MatrixCase(
                 SweepCase(
                     "control_legacy_1050k_unset",
                     "clud-claude-codex-astra",
@@ -754,7 +770,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
                 ),
                 pr3360,
             ),
-            (
+            MatrixCase(
                 SweepCase(
                     "baseline_872k_180k",
                     "clud-claude-codex-astra",
@@ -770,10 +786,10 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
             ),
         ]
 
-    cases: list[tuple[SweepCase, TraceFixture]] = []
+    cases: list[MatrixCase] = []
     # 1. Controls + Paired ceiling sweep at fixed 180K window (A3)
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "control_legacy_1050k_unset",
                 "clud-claude-codex-astra",
@@ -790,7 +806,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     )
     for ceiling in (258_400, 272_000, 475_000, 500_000, 872_000):
         cases.append(
-            (
+            MatrixCase(
                 SweepCase(
                     f"ceiling_{ceiling}_win_180k",
                     "clud-claude-codex-astra",
@@ -809,7 +825,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     for win in (None, 160_000, 180_000, 200_000, 220_000, 258_400):
         label = "unset" if win is None else str(win)
         cases.append(
-            (
+            MatrixCase(
                 SweepCase(
                     f"ceiling_872k_win_{label}",
                     "clud-claude-codex-astra",
@@ -827,7 +843,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     # 3. Dense bracket around 180K trigger + effort variation (C1)
     dense = trace_dense_bracket(140_000, 180_000, 2_000)
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "dense_872k_180k_medium",
                 "clud-claude-codex-astra",
@@ -844,7 +860,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
         )
     )
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "dense_258k_180k_medium",
                 "clud-claude-codex-astra",
@@ -861,7 +877,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
         )
     )
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "dense_872k_180k_high",
                 "clud-claude-codex-astra",
@@ -879,7 +895,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     )
     dense_big_out = trace_dense_bracket(140_000, 180_000, 2_000, output=16_000)
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "dense_872k_180k_out16k",
                 "clud-claude-codex-astra",
@@ -900,7 +916,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     for ratio, tag in ((0.0, "cold0"), (0.50, "half50"), (0.95, "warm95")):
         tr = trace_cache_split_pair(totals, ratio, tag)
         cases.append(
-            (
+            MatrixCase(
                 SweepCase(
                     f"cache_{tag}_872k_180k",
                     "clud-claude-codex-astra",
@@ -918,7 +934,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
         )
     # 5. Precedence & overrides: pct override and disabled auto-compact (A4)
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "pct_override_50_872k_180k",
                 "clud-claude-codex-astra",
@@ -934,7 +950,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
         )
     )
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "disable_autocompact_872k_180k",
                 "clud-claude-codex-astra",
@@ -952,7 +968,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     # 6. Hazard traces: #3351 drops, missing/zero usage, +95K tool burst (B2 / C2)
     drops = trace_usage_drop_3351()
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "drops_3351_872k_180k",
                 "clud-claude-codex-astra",
@@ -969,7 +985,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
         )
     )
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "drops_3351_872k_200k",
                 "clud-claude-codex-astra",
@@ -987,7 +1003,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     )
     missing = trace_missing_and_zero_usage()
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "missing_usage_872k_180k",
                 "clud-claude-codex-astra",
@@ -1005,7 +1021,7 @@ def build_default_matrix(mode: str) -> list[tuple[SweepCase, TraceFixture]]:
     )
     burst = trace_tool_burst_jump()
     cases.append(
-        (
+        MatrixCase(
             SweepCase(
                 "burst_95k_872k_180k",
                 "clud-claude-codex-astra",
@@ -1032,7 +1048,7 @@ def _edges(add, out):
     for cap in (8000, 64000):
         for delta in (-1, 0, 1):
             add(f"cap_{cap}_{delta}", 180000 - min(cap, 20000) - 13022 + delta)
-            out[-1][0].output_cap = cap
+            out[-1].case.output_cap = cap
     for output in (800, 10000):
         for delta in (-1, 0, 1):
             add(f"output_{output}_{delta}", 146978 - output + delta, output)
@@ -1054,7 +1070,7 @@ def _drop_controls(add, out):
                 for v in (140000, 165000, 260000)
             ),
         )
-        out[-1][0].true_inputs = (140000, 165000, 260000)
+        out[-1].case.true_inputs = (140000, 165000, 260000)
     for prior, low in ((108512, 13483), (167425, 10653)):
         for reset in (False, True):
             values = (prior, low, low + 95000)
@@ -1064,12 +1080,12 @@ def _drop_controls(add, out):
                 win=None,
                 extra_samples=tuple(UsageSample(v, 0, 0) for v in values),
             )
-            out[-1][0].true_inputs = values if reset else (prior, prior + 1000, prior + 96000)
+            out[-1].case.true_inputs = values if reset else (prior, prior + 1000, prior + 96000)
 
 
-def build_bracket_matrix() -> list[tuple[SweepCase, TraceFixture]]:
+def build_bracket_matrix() -> list[MatrixCase]:
     """Exact +/-1 boundary bracket and B1/C1/A4 usage-accounting probes."""
-    out: list[tuple[SweepCase, TraceFixture]] = []
+    out: list[MatrixCase] = []
 
     def add(
         cid: str,
@@ -1104,7 +1120,7 @@ def build_bracket_matrix() -> list[tuple[SweepCase, TraceFixture]]:
         case = SweepCase(
             cid, model, max_ctx, win, pct, False, "medium", cid, 258_400, message_guard=None
         )
-        out.append((case, tr))
+        out.append(MatrixCase(case, tr))
 
     _edges(add, out)
     # 1. Exact +/-1 around 147,000 for win=180,000 (input + output sum)
@@ -1165,7 +1181,8 @@ def main() -> int:
 
     matrix = build_bracket_matrix() if args.mode == "bracket" else build_default_matrix(args.mode)
     results = []
-    for case, fixture in matrix:
+    for entry in matrix:
+        case, fixture = entry.case, entry.fixture
         res = run_case(args.claude, case, fixture)
         results.append(res)
         hooks = (

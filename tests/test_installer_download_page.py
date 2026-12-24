@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from installer import site
 from installer.site import render_page
 from tests.process import run as run_process
@@ -522,7 +523,7 @@ def test_site_serves_download_page_at_root_and_install_sh(tmp_path) -> None:
 # ---------------------------------------------------------------- install.sh
 
 # install.sh is the macOS/Linux route; its stubs are POSIX shell scripts.
-posix_only = pytest.mark.skipif(os.name == "nt", reason="install.sh targets macOS and Linux")
+posix_only = pytest.mark.skipif(IS_WINDOWS, reason="install.sh targets macOS and Linux")
 
 
 def installer_stub(tmp_path: Path) -> str:

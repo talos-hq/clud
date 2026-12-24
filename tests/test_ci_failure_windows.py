@@ -1,12 +1,13 @@
 """Windows CI diagnostics fail closed until protected artifacts are supported (#2246)."""
 
 import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific contract")
+from ci.platforms import IS_WINDOWS
+
+pytestmark = pytest.mark.skipif(not IS_WINDOWS, reason="Windows-specific contract")
 
 
 def test_windows_does_not_create_unprotected_artifact():

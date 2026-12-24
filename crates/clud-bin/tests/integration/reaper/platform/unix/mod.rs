@@ -1,6 +1,4 @@
-//! Unix-only `reaper` integration tests.
+//! Shared POSIX `reaper` integration tests (Linux and macOS).
 
 mod daemon_spawn_hygiene;
-#[cfg(target_os = "linux")]
-mod reaper_session_members;
 mod wedge_watchdog_e2e;

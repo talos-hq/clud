@@ -33,15 +33,23 @@ def read_process(path: Path) -> Process:
     except OSError:
         variables = []
     value = next(
-        (item.removeprefix(b"RUNNING_PROCESS_ORIGINATOR=CLUD:") for item in variables
-         if item.startswith(b"RUNNING_PROCESS_ORIGINATOR=CLUD:")),
+        (
+            item.removeprefix(b"RUNNING_PROCESS_ORIGINATOR=CLUD:")
+            for item in variables
+            if item.startswith(b"RUNNING_PROCESS_ORIGINATOR=CLUD:")
+        ),
         b"",
     )
     last = read_stat(path / "stat")
     if first.start != last.start:
         raise ValueError("process changed while sampling")
     return Process(
-        last.pid, last.parent, last.session, last.start, last.state, last.name,
+        last.pid,
+        last.parent,
+        last.session,
+        last.start,
+        last.state,
+        last.name,
         int(value) if value.isdigit() and len(value) <= 10 else None,
     )
 
@@ -59,8 +67,11 @@ def snapshot(proc: Path) -> dict[int, Process]:
 
 
 def match_session(
-    processes: dict[int, Process], owner: int, owner_start: int,
-    *, next_owner_start: int | None = None,
+    processes: dict[int, Process],
+    owner: int,
+    owner_start: int,
+    *,
+    next_owner_start: int | None = None,
 ) -> list[dict]:
     """Use start ticks from this boot, including for an exited launch's owner."""
     root = processes.get(owner)
@@ -71,8 +82,9 @@ def match_session(
         upper = min(upper, root.start) if upper is not None else root.start
     ordered = sorted(processes.values(), key=lambda row: (row.start, row.pid))
     eligible = [
-        row for row in ordered if row.pid != owner and row.start >= owner_start
-        and (upper is None or row.start < upper)
+        row
+        for row in ordered
+        if row.pid != owner and row.start >= owner_start and (upper is None or row.start < upper)
     ]
     matched.update((row.pid, "originator tag") for row in eligible if row.origin == owner)
     # Same-tick forks can have wrapped PIDs, so walk until the matched graph is closed.
@@ -82,14 +94,18 @@ def match_session(
         for row in eligible:
             parent = processes.get(row.parent)
             if (
-                row.pid not in matched and row.origin is None and row.parent in matched
-                and parent is not None and parent.start <= row.start
+                row.pid not in matched
+                and row.origin is None
+                and row.parent in matched
+                and parent is not None
+                and parent.start <= row.start
             ):
                 matched[row.pid] = "parent chain"
                 changed = True
     return [
         {**asdict(row), "matched_by": matched[row.pid], "zombie": row.state == "Z"}
-        for row in ordered if row.pid in matched
+        for row in ordered
+        if row.pid in matched
     ]
 
 
@@ -106,10 +122,12 @@ def main() -> None:
         if root is None or root.name != "clud" or root.state == "Z":
             parser.error("provide the original owner's start ticks for an exited launch")
         start = root.start
-    print(json.dumps(
-        match_session(processes, args.owner, start, next_owner_start=args.next_owner_start),
-        indent=2,
-    ))
+    print(
+        json.dumps(
+            match_session(processes, args.owner, start, next_owner_start=args.next_owner_start),
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

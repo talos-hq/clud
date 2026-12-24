@@ -21,9 +21,24 @@ import stat
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPT_MODE = 0o755
+
+
+@dataclass(frozen=True)
+class WheelEntry:
+    info: zipfile.ZipInfo
+    data: bytes
+
+
+@dataclass(frozen=True)
+class WheelMember:
+    name: str
+    data: bytes
+    mode: int | None = None
+
 
 #: `transform(info, data)` returns the bytes to keep (the same or new) or
 #: `None` to drop the entry. The entry keeps its original ZipInfo either way.
@@ -43,7 +58,7 @@ def record_line(name: str, data: bytes) -> str:
     return f"{name},sha256={digest},{len(data)}"
 
 
-def new_entry(name: str, data: bytes, mode: int | None = None) -> tuple[zipfile.ZipInfo, bytes]:
+def new_entry(name: str, data: bytes, mode: int | None = None) -> WheelEntry:
     """An added entry with an explicit Unix mode (scripts default to 0755)."""
     if mode is None:
         if not is_script(name):
@@ -53,7 +68,7 @@ def new_entry(name: str, data: bytes, mode: int | None = None) -> tuple[zipfile.
     info.compress_type = zipfile.ZIP_DEFLATED
     info.create_system = 3  # Unix, so pip honours external_attr
     info.external_attr = (stat.S_IFREG | mode) << 16
-    return info, data
+    return WheelEntry(info=info, data=data)
 
 
 def _copy_info(source: zipfile.ZipInfo) -> zipfile.ZipInfo:
@@ -84,11 +99,13 @@ def wheel_dist_info_dir(wheel: Path) -> str:
 
 def _write(
     destination: Path,
-    entries: list[tuple[zipfile.ZipInfo, bytes]],
+    entries: list[WheelEntry],
     record_info: zipfile.ZipInfo,
     compresslevel: int | None = None,
 ) -> None:
-    rows = [record_line(info.filename, data) for info, data in entries if not info.is_dir()]
+    rows = [
+        record_line(entry.info.filename, entry.data) for entry in entries if not entry.info.is_dir()
+    ]
     rows.append(f"{record_info.filename},,")
     record = ("\n".join(rows) + "\n").encode()
     with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".whl", delete=False) as handle:
@@ -97,8 +114,8 @@ def _write(
         with zipfile.ZipFile(
             temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compresslevel
         ) as output:
-            for info, data in entries:
-                output.writestr(info, data)
+            for entry in entries:
+                output.writestr(entry.info, entry.data)
             output.writestr(record_info, record)
         temporary.replace(destination)
     finally:
@@ -109,7 +126,7 @@ def rewrite_wheel(
     wheel: Path,
     transform: Transform | None = None,
     *,
-    add: Iterable[tuple[zipfile.ZipInfo, bytes]] = (),
+    add: Iterable[WheelEntry] = (),
     compresslevel: int | None = None,
 ) -> None:
     """Rewrite `wheel` in place entry by entry and regenerate RECORD once.
@@ -119,8 +136,8 @@ def rewrite_wheel(
     trades size for speed (CI dev wheels pass 1); entry bytes are unchanged.
     """
     added = list(add)
-    added_names = {info.filename for info, _ in added}
-    kept: list[tuple[zipfile.ZipInfo, bytes]] = []
+    added_names = {entry.info.filename for entry in added}
+    kept: list[WheelEntry] = []
     record_info: zipfile.ZipInfo | None = None
     with zipfile.ZipFile(wheel) as source:
         names = source.namelist()
@@ -134,15 +151,15 @@ def rewrite_wheel(
             result = data if transform is None else transform(info, data)
             if result is None:
                 continue
-            kept.append((_copy_info(info), result))
+            kept.append(WheelEntry(info=_copy_info(info), data=result))
     if record_info is None:
         record_name = f"{dist_info_dir([*names, *added_names])}/RECORD"
-        record_info = new_entry(record_name, b"", 0o644)[0]
+        record_info = new_entry(record_name, b"", 0o644).info
     _write(wheel, [*kept, *added], record_info, compresslevel)
 
 
-def write_wheel(destination: Path, members: Iterable[tuple[str, bytes, int | None]]) -> None:
-    """Create a wheel from `(name, data, mode)` members; RECORD is generated."""
-    entries = [new_entry(name, data, mode) for name, data, mode in members]
-    record_name = f"{dist_info_dir(info.filename for info, _ in entries)}/RECORD"
-    _write(destination, entries, new_entry(record_name, b"", 0o644)[0])
+def write_wheel(destination: Path, members: Iterable[WheelMember]) -> None:
+    """Create a wheel from `WheelMember` records; RECORD is generated."""
+    entries = [new_entry(member.name, member.data, member.mode) for member in members]
+    record_name = f"{dist_info_dir(entry.info.filename for entry in entries)}/RECORD"
+    _write(destination, entries, new_entry(record_name, b"", 0o644).info)

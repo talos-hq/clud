@@ -9,7 +9,15 @@ import stat
 import tarfile
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+
+@dataclass(frozen=True)
+class VerifiedBinary:
+    name: str
+    data: bytes
+
 
 VERSION = "1.124.0"
 BASE_URL = f"https://gitlab.com/gitlab-org/cli/-/releases/v{VERSION}/downloads/"
@@ -87,7 +95,7 @@ def tar_binary(payload: bytes, binary: str) -> bytes:
             return stream.read(MAX_BYTES + 1)
 
 
-def verified_binary(payload: bytes, name: str, digest: str) -> tuple[str, bytes]:
+def verified_binary(payload: bytes, name: str, digest: str) -> VerifiedBinary:
     if len(payload) > MAX_BYTES:
         raise ValueError("GitLab CLI archive exceeds the download limit")
     if hashlib.sha256(payload).hexdigest() != digest:
@@ -96,17 +104,17 @@ def verified_binary(payload: bytes, name: str, digest: str) -> tuple[str, bytes]
     data = zip_binary(payload, binary) if name.endswith(".zip") else tar_binary(payload, binary)
     if not data or len(data) > MAX_BYTES:
         raise ValueError("GitLab CLI executable size is invalid")
-    return binary, data
+    return VerifiedBinary(name=binary, data=data)
 
 
 def install(target: str, destination: Path) -> Path:
     if target not in ASSETS:
         raise ValueError(f"unsupported GitLab CLI acceptance target: {target}")
     name, digest = ASSETS[target]
-    binary, data = verified_binary(download(name), name, digest)
+    verified = verified_binary(download(name), name, digest)
     destination.mkdir(parents=True, exist_ok=True)
-    output = destination / binary
-    output.write_bytes(data)
+    output = destination / verified.name
+    output.write_bytes(verified.data)
     output.chmod(0o755)
     return output.resolve()
 

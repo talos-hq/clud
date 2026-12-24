@@ -9,12 +9,13 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 SCRIPT = (
     Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/pr_merge_watch.py"
 )
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX launcher fixtures")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="POSIX launcher fixtures")
 
 
 def _fake(path: Path, body: str) -> None:

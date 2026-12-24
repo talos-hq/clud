@@ -24,12 +24,12 @@ observer → VoiceMode → PTY write is intact.
 
 from __future__ import annotations
 
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import copy_launcher
@@ -69,7 +69,7 @@ def _run(
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32",
+    IS_WINDOWS,
     reason=(
         "Windows ConPTY does not deliver kitty release sequences; the press "
         "is observed but the release relies on VAD auto-stop, which can't be "

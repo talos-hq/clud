@@ -23,7 +23,9 @@ def test_bundle_scratch_does_not_collide_with_the_build_entrypoint() -> None:
 
 
 def test_linux_runner_wraps_cargo_with_memory_limit(monkeypatch) -> None:
-    monkeypatch.setattr(xbuild.platform, "system", lambda: "Linux")
+    from ci import platforms as ci_platform
+
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     assert xbuild._run_argv(["cargo", "clippy"]) == [
         "bash",
         "-c",
@@ -35,7 +37,9 @@ def test_linux_runner_wraps_cargo_with_memory_limit(monkeypatch) -> None:
 
 
 def test_non_linux_runner_does_not_wrap_cargo(monkeypatch) -> None:
-    monkeypatch.setattr(xbuild.platform, "system", lambda: "Darwin")
+    from ci import platforms as ci_platform
+
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Darwin")
     assert xbuild._run_argv(["cargo", "clippy"]) == ["cargo", "clippy"]
 
 

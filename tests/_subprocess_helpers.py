@@ -12,8 +12,7 @@ without needing the integration harness to be enabled.
 
 from __future__ import annotations
 
-import sys
-
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 # Documented value of the Win32 ``CREATE_NO_WINDOW`` process-creation flag.
@@ -41,7 +40,7 @@ def windows_no_window_flags() -> dict[str, int]:
     the allocation for piped/non-interactive children without changing any
     other launch semantics.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return {}
     # ``getattr`` keeps the helper safe on hypothetical Python builds where
     # ``process.CREATE_NO_WINDOW`` was not exposed; the documented bit
@@ -58,7 +57,7 @@ def add_windows_create_no_window(kwargs: dict) -> None:
 
     No-op on non-Windows platforms.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return
     creationflags = kwargs.get("creationflags", 0)
     if not isinstance(creationflags, int):

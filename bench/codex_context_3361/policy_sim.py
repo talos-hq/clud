@@ -19,13 +19,13 @@ import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from bench.codex_context_3361.fixtures import (
     FIXTURE_SCHEMA_VERSION,
     multi_step_workflow_fixture,
     retention_seeded_facts,
 )
+from ci.ci_types import JsonValue
 
 # Empirically measured reserve in Claude Code 2.1.355 (Phase 2 bracket).
 CLAUDE_COMPACT_RESERVE_TOKENS = 33_000
@@ -49,19 +49,30 @@ def clopper_pearson_upper_95(failures: int, sessions: int) -> float:
     return round(min(1.0, (center + radius) / denom), 4)
 
 
-def mean_ci_95(values: list[float]) -> tuple[float, float, float]:
-    """Return (mean, lo, hi) 95% normal/t-approximated interval across sessions."""
+@dataclass(frozen=True)
+class ConfidenceInterval:
+    mean: float
+    lo: float
+    hi: float
+
+    def as_list(self) -> list[float]:
+        return [self.mean, self.lo, self.hi]
+
+
+def mean_ci_95(values: list[float]) -> ConfidenceInterval:
+    """Return 95% normal/t-approximated interval across sessions."""
     n = len(values)
     if n == 0:
-        return 0.0, 0.0, 0.0
+        return ConfidenceInterval(0.0, 0.0, 0.0)
     mu = sum(values) / n
     if n == 1:
-        return round(mu, 2), round(mu, 2), round(mu, 2)
+        r = round(mu, 2)
+        return ConfidenceInterval(r, r, r)
     var = sum((x - mu) ** 2 for x in values) / (n - 1)
     se = math.sqrt(var / n)
     # Conservative t_0.975 multiplier for moderate n (12..30).
     t_mult = 2.201 if n <= 12 else (2.093 if n <= 20 else 2.045)
-    return round(mu, 2), round(mu - t_mult * se, 2), round(mu + t_mult * se, 2)
+    return ConfidenceInterval(round(mu, 2), round(mu - t_mult * se, 2), round(mu + t_mult * se, 2))
 
 
 @dataclass(frozen=True)
@@ -245,7 +256,7 @@ def _should_compact(
     )
 
 
-def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, Any]:
+def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, JsonValue]:
     """Simulate one session under `policy`, separating true occupancy from reported usage."""
     model = session.initial_model
     true_occ = reported_occ = hwm_occ = session.pinned_floor_tokens
@@ -342,7 +353,7 @@ def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, A
     }
 
 
-def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> dict[str, Any]:
+def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> dict[str, JsonValue]:
     """Aggregate session-level results with 95% CIs and zero-error upper bounds."""
     rows = [simulate_session(s, policy) for s in sessions]
     n = len(rows)
@@ -370,15 +381,15 @@ def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> dict
         "total_compact_cycles": sum(r["compact_cycles"] for r in rows),
         "total_provider_calls": sum(r["provider_calls"] for r in rows),
         "no_progress_compact_cycles": sum(r["no_progress_cycles"] for r in rows),
-        "cycles_per_100_useful_turns_ci95": list(mean_ci_95(cycles_per_100)),
-        "cache_reuse_ci95": list(mean_ci_95(cache_ratios)),
-        "tokens_per_useful_turn_ci95": list(mean_ci_95(tok_per_turn)),
+        "cycles_per_100_useful_turns_ci95": mean_ci_95(cycles_per_100).as_list(),
+        "cache_reuse_ci95": mean_ci_95(cache_ratios).as_list(),
+        "tokens_per_useful_turn_ci95": mean_ci_95(tok_per_turn).as_list(),
         "passes_simulated_budget_only": err_sessions == 0
         and policy.per_model_live_switch_supported,
     }
 
 
-def score_retention_response(response: dict[str, Any]) -> dict[str, Any]:
+def score_retention_response(response: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """Independent executable D1-D5 scoring rubric for one model/condition output."""
     facts = retention_seeded_facts()
     workflow = multi_step_workflow_fixture()
@@ -430,7 +441,7 @@ def score_retention_response(response: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_rubric_self_check() -> list[dict[str, Any]]:
+def run_rubric_self_check() -> list[dict[str, JsonValue]]:
     """Verify the D1-D5 rubric catches omissions, stale decisions, and duplicate effects."""
     profiles = [
         {
@@ -504,7 +515,7 @@ def main() -> int:
     if args.output:
         generate(args.output.parent, policies, sessions)
     agg = [aggregate_policy(p, sessions) for p in policies]
-    by_workload: dict[str, list[dict[str, Any]]] = {}
+    by_workload: dict[str, JsonValue] = {}
     for wl in sorted({s.workload for s in sessions}):
         subset = [s for s in sessions if s.workload == wl]
         by_workload[wl] = [aggregate_policy(p, subset) for p in policies]

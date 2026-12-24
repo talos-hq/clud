@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests._timeouts import scaled
 
 TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/notify/bus.py"
@@ -94,7 +95,7 @@ def test_fan_out_replay_and_gap(broker, capsys):
 
 def test_refuses_missing_or_wrong_token(broker, capsys):
     # Windows stat exposes synthetic mode bits, not its directory/file ACL.
-    if os.name != "nt":
+    if not IS_WINDOWS:
         assert bus.addr_path().stat().st_mode & 0o077 == 0
     info = bus._read_addr()
     assert info["host"] == "127.0.0.1"
@@ -111,7 +112,7 @@ def test_refuses_missing_or_wrong_token(broker, capsys):
     assert "refused: wrong token" in capsys.readouterr().err
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX creation mode contract")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX creation mode contract")
 def test_private_writer_requests_mode_and_replaces_content_atomically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -151,7 +152,7 @@ def test_private_writer_requests_mode_and_replaces_content_atomically(
     assert operations == [("open", 0o600), ("chmod", 0o600), ("replace", None)]
     assert destination.read_text() == "new"
     assert not temporary.exists()
-    if os.name != "nt":
+    if not IS_WINDOWS:
         assert destination.stat().st_mode & 0o077 == 0
 
 
@@ -178,7 +179,7 @@ def test_windows_private_writer_fails_closed(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [destination]
 
 
-@pytest.mark.skipif(os.name != "nt", reason="native Windows DACL contract")
+@pytest.mark.skipif(not IS_WINDOWS, reason="native Windows DACL contract")
 @pytest.mark.parametrize("override", [False, True])
 def test_windows_state_has_protected_owner_only_dacl(tmp_path, monkeypatch, override):
     from ctypes import wintypes as w

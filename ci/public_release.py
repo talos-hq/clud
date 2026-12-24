@@ -8,12 +8,14 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
+from ci.ci_types import JsonValue, StrMap
 from installer.catalog import (
     ONLINE_URL,
     is_github_rate_limit_error,
@@ -22,6 +24,46 @@ from installer.catalog import (
 )
 from installer.releases_manifest import RELEASES_MANIFEST_URL
 from installer.verify_native_assets import verify as verify_native_assets
+
+
+@dataclass(frozen=True)
+class ExpectedAsset:
+    size: int
+    digest: str
+
+
+@dataclass(frozen=True)
+class PublicBytes:
+    data: bytes
+    meta: StrMap
+
+
+@dataclass(frozen=True)
+class PublicCatalog:
+    document: dict[str, JsonValue]
+    sha256: str
+    meta: StrMap = field(default_factory=StrMap)
+
+
+@dataclass(frozen=True)
+class PagesOriginLatest:
+    version: str | None
+    meta: StrMap
+
+
+@dataclass(frozen=True)
+class GithubRollbackState:
+    candidate: dict[str, JsonValue]
+    latest: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class PagesPair:
+    install_catalog: dict[str, JsonValue]
+    install_meta: StrMap
+    releases_catalog: dict[str, JsonValue]
+    releases_meta: StrMap
+
 
 # The repository moved to talos-hq (#2126). One owner for every release URL.
 REPO = "talos-hq/clud"
@@ -69,7 +111,7 @@ def asset_snapshot(release: dict) -> dict:
     return result
 
 
-def require_prerelease(release: dict, tag: str, expected: dict[str, tuple[int, str]]) -> dict:
+def require_prerelease(release: dict, tag: str, expected: Mapping[str, ExpectedAsset]) -> dict:
     if (
         release.get("tag_name") != tag
         or release.get("draft")
@@ -79,7 +121,8 @@ def require_prerelease(release: dict, tag: str, expected: dict[str, tuple[int, s
     if not isinstance(release.get("id"), int):
         raise ValueError("public prerelease has no ID")
     assets = asset_snapshot(release)
-    for name, (size, digest) in expected.items():
+    for name, spec in expected.items():
+        size, digest = (spec.size, spec.digest) if isinstance(spec, ExpectedAsset) else spec
         row = assets.get(name)
         if row is None:
             raise ValueError(f"missing final native release asset: {name}")
@@ -244,7 +287,7 @@ def public_bytes_with_meta(
     limit: int = 200 * 1024 * 1024,
     *,
     cache_bust: str | None = None,
-) -> tuple[bytes, dict[str, str]]:
+) -> PublicBytes:
     if not url.startswith("https://"):
         raise ValueError("public release URL must use HTTPS")
     target = _with_cache_buster(url, cache_bust) if cache_bust is not None else url
@@ -258,7 +301,7 @@ def public_bytes_with_meta(
             raise ValueError("public release redirected away from HTTPS")
         data = response.read(limit + 1)
         resp_headers = getattr(response, "headers", None)
-        meta: dict[str, str] = {"url": target}
+        meta = StrMap({"url": target})
         if resp_headers is not None:
             for key in ("age", "x-cache", "cache-control", "etag"):
                 val = resp_headers.get(key)
@@ -266,26 +309,28 @@ def public_bytes_with_meta(
                     meta[key] = str(val)
     if len(data) > limit:
         raise ValueError("public release response exceeds size limit")
-    return data, meta
+    return PublicBytes(data=data, meta=meta)
 
 
 def public_bytes(url: str, limit: int = 200 * 1024 * 1024) -> bytes:
-    data, _meta = public_bytes_with_meta(url, limit)
-    return data
+    return public_bytes_with_meta(url, limit).data
 
 
 def public_catalog_with_meta(
     *,
     url: str = ONLINE_URL,
     cache_bust: str | None = None,
-) -> tuple[dict, str, dict[str, str]]:
-    data, meta = public_bytes_with_meta(url, 8 * 1024 * 1024, cache_bust=cache_bust)
-    return json.loads(data), hashlib.sha256(data).hexdigest(), meta
+) -> PublicCatalog:
+    fetched = public_bytes_with_meta(url, 8 * 1024 * 1024, cache_bust=cache_bust)
+    return PublicCatalog(
+        document=json.loads(fetched.data),
+        sha256=hashlib.sha256(fetched.data).hexdigest(),
+        meta=fetched.meta,
+    )
 
 
-def public_catalog() -> tuple[dict, str]:
-    catalog, digest, _meta = public_catalog_with_meta()
-    return catalog, digest
+def public_catalog() -> PublicCatalog:
+    return public_catalog_with_meta()
 
 
 def release_by_tag(tag: str) -> dict:
@@ -310,8 +355,8 @@ def snapshot_command(tag: str, output: Path) -> None:
     else:
         raise ValueError("release tag already exists")
     latest = api("releases/latest")
-    catalog, digest = public_catalog()
-    snapshot = {**capture_prior(latest, catalog, tag), "catalog_sha256": digest}
+    pub = public_catalog()
+    snapshot = {**capture_prior(latest, pub.document, tag), "catalog_sha256": pub.sha256}
     save(output, snapshot)
     if path := os.environ.get("GITHUB_OUTPUT"):
         with Path(path).open("a", encoding="utf-8") as stream:
@@ -322,13 +367,13 @@ def snapshot_command(tag: str, output: Path) -> None:
 
 def require_prior_public(snapshot: dict) -> None:
     latest = api("releases/latest")
-    catalog, digest = public_catalog()
+    pub = public_catalog()
     if (
         latest.get("id") != snapshot["prior_id"]
         or latest.get("tag_name") != snapshot["prior_tag"]
-        or catalog.get("channels", {}).get("latest-stable")
+        or pub.document.get("channels", {}).get("latest-stable")  # type: ignore[union-attr]
         != snapshot["prior_tag"].removeprefix("v")
-        or digest != snapshot["catalog_sha256"]
+        or pub.sha256 != snapshot["catalog_sha256"]
     ):
         raise ValueError("previous public stable state changed during candidate checks")
 
@@ -338,8 +383,11 @@ def verify_prerelease_command(tag: str, native_dir: Path, prior_path: Path, outp
     require_prior_public(prior)
     version = tag.removeprefix("v")
     expected = verify_native_assets(native_dir, version)
+    expected_assets = {
+        name: ExpectedAsset(size=size, digest=digest) for name, (size, digest) in expected.items()
+    }
     release = release_by_tag(tag)
-    snapshot = {**prior, **require_prerelease(release, tag, expected)}
+    snapshot = {**prior, **require_prerelease(release, tag, expected_assets)}
     if "installer-candidate-manifest.json" not in snapshot["assets"]:
         raise ValueError("public candidate catalog asset is missing")
     for asset in release["assets"]:
@@ -388,16 +436,20 @@ def promote_command(snapshot: dict) -> None:
 def verify_promoted_command(snapshot: dict) -> None:
     require_promoted(release_by_tag(snapshot["tag"]), snapshot)
     latest = api("releases/latest")
-    catalog, _digest = public_catalog()
-    if latest.get("id") != snapshot["release_id"] or catalog.get("channels", {}).get(
-        "latest-stable"
-    ) != snapshot["tag"].removeprefix("v"):
+    pub = public_catalog()
+    channels = pub.document.get("channels")
+    latest_stable = channels.get("latest-stable") if isinstance(channels, Mapping) else None
+    if latest.get("id") != snapshot["release_id"] or latest_stable != snapshot["tag"].removeprefix(
+        "v"
+    ):
         raise ValueError("public stable pointer has not reached the promoted release")
 
 
-def _pages_origin_latest(url: str, nonce: str) -> tuple[str | None, dict[str, str]]:
-    catalog, _digest, meta = public_catalog_with_meta(url=url, cache_bust=nonce)
-    return catalog.get("channels", {}).get("latest-stable"), meta
+def _pages_origin_latest(url: str, nonce: str) -> PagesOriginLatest:
+    pub = public_catalog_with_meta(url=url, cache_bust=nonce)
+    channels = pub.document.get("channels")
+    version = channels.get("latest-stable") if isinstance(channels, Mapping) else None
+    return PagesOriginLatest(version=str(version) if version is not None else None, meta=pub.meta)
 
 
 def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> None:
@@ -406,9 +458,9 @@ def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> Non
         return
     prior_version = snapshot["prior_tag"].removeprefix("v")
     nonce = f"pre-demote-{int(time.time())}"
-    install_ver, install_meta = _pages_origin_latest(ONLINE_URL, nonce)
-    releases_ver, releases_meta = _pages_origin_latest(RELEASES_MANIFEST_URL, nonce)
-    if install_ver == prior_version and releases_ver == prior_version:
+    install = _pages_origin_latest(ONLINE_URL, nonce)
+    releases = _pages_origin_latest(RELEASES_MANIFEST_URL, nonce)
+    if install.version == prior_version and releases.version == prior_version:
         print(
             f"::warning::deploy-pages outcome was {pages_deploy_outcome!r}, but live Pages "
             f"already serves prior stable {prior_version!r}; proceeding to demote GitHub Release.",
@@ -419,8 +471,8 @@ def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> Non
     raise ValueError(
         f"refusing to demote GitHub Release {snapshot['tag']!r} after deploy-pages "
         f"outcome={pages_deploy_outcome!r} to avoid split-brain: Pages install/manifest.json="
-        f"{install_ver!r}{_format_http_meta(install_meta)}, Pages releases/manifest.json="
-        f"{releases_ver!r}{_format_http_meta(releases_meta)}, expected prior {prior_version!r}"
+        f"{install.version!r}{_format_http_meta(install.meta)}, Pages releases/manifest.json="
+        f"{releases.version!r}{_format_http_meta(releases.meta)}, expected prior {prior_version!r}"
     )
 
 
@@ -452,13 +504,13 @@ def _wait_github_rollback(
     poll_interval_secs: float,
     sleep_fn: Callable[[float], None],
     monotonic_fn: Callable[[], float],
-) -> tuple[dict, dict]:
+) -> GithubRollbackState:
     while True:
         bad = release_by_tag(snapshot["tag"])
         latest = api("releases/latest")
         failures = _github_rollback_failures(bad, latest, snapshot)
         if not failures:
-            return bad, latest
+            return GithubRollbackState(candidate=bad, latest=latest)
         now = monotonic_fn()
         if now >= deadline:
             raise ValueError("rollback verification failed: " + "; ".join(failures))
@@ -470,14 +522,15 @@ def _wait_github_rollback(
         sleep_fn(wait)
 
 
-def _fetch_pages_pair(
-    *, cache_bust: str | None = None
-) -> tuple[dict, dict[str, str], dict, dict[str, str]]:
-    install_cat, _d1, install_meta = public_catalog_with_meta(url=ONLINE_URL, cache_bust=cache_bust)
-    releases_cat, _d2, releases_meta = public_catalog_with_meta(
-        url=RELEASES_MANIFEST_URL, cache_bust=cache_bust
+def _fetch_pages_pair(*, cache_bust: str | None = None) -> PagesPair:
+    install = public_catalog_with_meta(url=ONLINE_URL, cache_bust=cache_bust)
+    releases = public_catalog_with_meta(url=RELEASES_MANIFEST_URL, cache_bust=cache_bust)
+    return PagesPair(
+        install_catalog=install.document,
+        install_meta=install.meta,
+        releases_catalog=releases.document,
+        releases_meta=releases.meta,
     )
-    return install_cat, install_meta, releases_cat, releases_meta
 
 
 def _wait_pages_rollback(
@@ -496,16 +549,16 @@ def _wait_pages_rollback(
     while True:
         attempt += 1
         nonce = f"{cache_bust_prefix}-{attempt}" if cache_bust_prefix else None
-        install_cat, install_meta, releases_cat, releases_meta = _fetch_pages_pair(cache_bust=nonce)
+        pages = _fetch_pages_pair(cache_bust=nonce)
         try:
             require_rollback(
                 bad,
                 latest,
-                install_cat,
+                pages.install_catalog,
                 snapshot,
-                catalog_meta=install_meta,
-                releases_manifest=releases_cat,
-                releases_meta=releases_meta,
+                catalog_meta=pages.install_meta,
+                releases_manifest=pages.releases_catalog,
+                releases_meta=pages.releases_meta,
             )
             return
         except ValueError as err:
@@ -534,20 +587,20 @@ def verify_rollback_command(
     if timeout_secs <= 0:
         bad = release_by_tag(snapshot["tag"])
         latest = api("releases/latest")
-        install_cat, install_meta, releases_cat, releases_meta = _fetch_pages_pair()
+        pages = _fetch_pages_pair()
         require_rollback(
             bad,
             latest,
-            install_cat,
+            pages.install_catalog,
             snapshot,
-            catalog_meta=install_meta,
-            releases_manifest=releases_cat,
-            releases_meta=releases_meta,
+            catalog_meta=pages.install_meta,
+            releases_manifest=pages.releases_catalog,
+            releases_meta=pages.releases_meta,
         )
         return
 
     gh_deadline = start + min(60.0, timeout_secs)
-    bad, latest = _wait_github_rollback(
+    gh_state = _wait_github_rollback(
         snapshot,
         deadline=gh_deadline,
         poll_interval_secs=poll_interval_secs,
@@ -556,8 +609,8 @@ def verify_rollback_command(
     )
     origin_deadline = monotonic_fn() + min(origin_timeout_secs, timeout_secs)
     _wait_pages_rollback(
-        bad,
-        latest,
+        gh_state.candidate,
+        gh_state.latest,
         snapshot,
         label="Pages origin (cache-busted)",
         cache_bust_prefix="rollback-origin",
@@ -573,8 +626,8 @@ def verify_rollback_command(
     )
     cdn_deadline = start + timeout_secs
     _wait_pages_rollback(
-        bad,
-        latest,
+        gh_state.candidate,
+        gh_state.latest,
         snapshot,
         label="Pages Fastly CDN",
         cache_bust_prefix=None,
@@ -604,8 +657,10 @@ def pypi_release_state(version: str) -> dict:
 
 def _safe_pages_latest(url: str) -> str:
     try:
-        catalog, _digest, _meta = public_catalog_with_meta(url=url, cache_bust="channel-report")
-        return str(catalog.get("channels", {}).get("latest-stable") or "unknown")
+        pub = public_catalog_with_meta(url=url, cache_bust="channel-report")
+        channels = pub.document.get("channels")
+        latest_stable = channels.get("latest-stable") if isinstance(channels, Mapping) else None
+        return str(latest_stable or "unknown")
     except Exception as exc:
         return f"error: {exc}"
 
@@ -722,7 +777,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = _build_parser().parse_args()
-    handlers: dict[str, Callable[[], object]] = {
+    handlers = {
         "snapshot": lambda: snapshot_command(args.tag, args.output),
         "verify-prerelease": lambda: verify_prerelease_command(
             args.tag, args.native_dir, args.prior, args.output

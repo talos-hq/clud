@@ -13,11 +13,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 SESSION = "sess-2996"
@@ -26,7 +26,7 @@ RULE = "No symbols in the PyPI upload; wheels carry the stripped binary."
 
 
 def _binary(name: str) -> Path:
-    exe = f"{name}.exe" if sys.platform == "win32" else name
+    exe = f"{name}.exe" if IS_WINDOWS else name
     clud_binary = os.environ.get("CLUD_TEST_BINARY")
     if clud_binary:
         sibling = Path(clud_binary).with_name(exe)

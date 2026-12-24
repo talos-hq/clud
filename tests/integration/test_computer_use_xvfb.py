@@ -17,16 +17,16 @@ import json
 import os
 import random
 import shutil
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_LINUX
 from tests.process import DEVNULL, PIPE, Popen, TimeoutExpired, run
 
 pytestmark = pytest.mark.skipif(
-    sys.platform != "linux"
+    not IS_LINUX
     or os.environ.get("CLUD_TEST_CUA_E2E") != "1"
     or not shutil.which("Xvfb")
     or not shutil.which("xlogo"),

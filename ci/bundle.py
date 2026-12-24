@@ -38,6 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ci import platforms as host_platform
 from ci import process
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -114,7 +115,7 @@ _PIGZ_COMPRESS_CMD = "pigz -q -6"
 
 def _try_reflink(src: Path, dst: Path) -> bool:
     """Clone `src` into `dst` copy-on-write on Linux filesystems that support FICLONE."""
-    if sys.platform != "linux":
+    if not host_platform.is_linux():
         return False
     import fcntl
 
@@ -133,7 +134,7 @@ def _copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not _try_reflink(src, dst):
         shutil.copy2(src, dst)
-    if os.name != "nt":
+    if host_platform.is_posix():
         dst.chmod(dst.stat().st_mode | 0o111)
 
 
@@ -263,7 +264,7 @@ def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = True) -> 
 
 def _gnu_tar() -> str | None:
     """Return the `tar` binary on POSIX when it is GNU tar (supports `-I`)."""
-    if os.name == "nt":
+    if not host_platform.is_posix():
         return None
     tar_bin = shutil.which("tar")
     if not tar_bin:

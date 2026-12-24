@@ -11,9 +11,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 SENSITIVE_HOOK = json.dumps(
@@ -35,7 +35,7 @@ SENSITIVE_HOOK = json.dumps(
 
 
 def _binary_name(name: str) -> str:
-    return f"{name}.exe" if sys.platform == "win32" else name
+    return f"{name}.exe" if IS_WINDOWS else name
 
 
 def _cmd_scan_binary() -> Path:

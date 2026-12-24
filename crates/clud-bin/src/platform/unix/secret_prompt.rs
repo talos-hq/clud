@@ -1,7 +1,7 @@
 //! Desktop display availability probe for native approval windows on Unix.
 
 pub fn graphics_available() -> bool {
-    if !super::host::LINUX {
+    if !crate::platform::host::LINUX {
         return true;
     }
     let present = |name| {

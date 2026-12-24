@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "wasm"
@@ -21,7 +22,7 @@ def _clud_binary() -> str:
         return env_binary
 
     venv = Path(sys.executable).parent
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         candidate = venv / "clud.exe"
     else:
         candidate = venv / "clud"

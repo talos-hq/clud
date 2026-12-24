@@ -123,48 +123,10 @@ pub fn accept(listener: &UnixListener, timeout: Duration) -> io::Result<Option<S
 
 /// True when the peer runs as this process's user.
 pub fn same_user(stream: &Stream) -> bool {
-    peer_uid(stream).is_ok_and(|uid| {
+    crate::platform::sudo_cache::peer_uid(stream).is_ok_and(|uid| {
         // SAFETY: getuid has no preconditions.
         uid == unsafe { libc::getuid() }
     })
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_uid(stream: &Stream) -> io::Result<libc::uid_t> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
-        .map_err(|_| io::Error::other("ucred size"))?;
-    // SAFETY: cred and len are valid for writes of the sizes passed.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::addr_of_mut!(cred).cast(),
-            &mut len,
-        )
-    };
-    if rc == 0 {
-        Ok(cred.uid)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn peer_uid(stream: &Stream) -> io::Result<libc::uid_t> {
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: uid and gid are valid out-pointers.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0 {
-        Ok(uid)
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 /// Send this process's stdin, stdout and stderr with one marker byte.
@@ -315,16 +277,14 @@ fn restore(saved: &[OwnedFd; 3]) {
 /// Linux; on macOS `CLOCK_MONOTONIC` already includes sleep), so a laptop
 /// that sleeps through a grant's deadline wakes with the grant gone.
 pub fn suspend_aware_now() -> Duration {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `now` is a valid out-pointer for the call.
-    if unsafe { libc::clock_gettime(CLOCK, &mut now) } != 0 {
+    if unsafe { libc::clock_gettime(crate::platform::sudo_cache::SUSPEND_AWARE_CLOCK, &mut now) }
+        != 0
+    {
         return Duration::ZERO;
     }
     Duration::new(

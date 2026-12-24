@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import json
 import signal
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
 
@@ -426,7 +426,7 @@ class TestDaemonManagedSessionFlags:
         started = tmp_path / "detachable-started.json"
         release = tmp_path / "release-detachable-worker"
         kwargs: dict[str, object] = {}
-        if sys.platform == "win32":
+        if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
         proc = process.Popen(
@@ -464,7 +464,7 @@ class TestDaemonManagedSessionFlags:
                 assert listed.returncode == 0
                 assert session_id not in listed.stdout
 
-                if sys.platform == "win32":
+                if IS_WINDOWS:
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
                 else:
                     proc.send_signal(signal.SIGINT)
@@ -511,7 +511,7 @@ class TestDaemonManagedSessionFlags:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
         kwargs: dict[str, object] = {}
-        if sys.platform == "win32":
+        if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
         proc = process.Popen(
@@ -536,7 +536,7 @@ class TestDaemonManagedSessionFlags:
         try:
             session_id = read_session_id(proc)
             time.sleep(0.5)
-            if sys.platform == "win32":
+            if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 proc.send_signal(signal.SIGINT)
@@ -575,13 +575,13 @@ class TestDaemonManagedSessionFlags:
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
         errors: list[str] = []
-        attempts = 5 if sys.platform == "win32" else 1
+        attempts = 5 if IS_WINDOWS else 1
 
         for attempt in range(attempts):
             state_dir = tmp_path / f"daemon-state-{attempt}"
             env = daemon_env(mock_env, state_dir)
             kwargs: dict[str, object] = {}
-            if sys.platform == "win32":
+            if IS_WINDOWS:
                 kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
             proc = process.Popen(
@@ -607,7 +607,7 @@ class TestDaemonManagedSessionFlags:
                 session_id = read_session_id(proc)
                 time.sleep(0.5)
                 started = time.perf_counter()
-                if sys.platform == "win32":
+                if IS_WINDOWS:
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
                 else:
                     proc.send_signal(signal.SIGINT)
@@ -769,7 +769,7 @@ class TestDaemonManagedSessionFlags:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
         kwargs: dict[str, object] = {}
-        if sys.platform == "win32":
+        if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
         proc = process.Popen(
@@ -794,7 +794,7 @@ class TestDaemonManagedSessionFlags:
         try:
             session_id = read_session_id(proc)
             time.sleep(0.5)
-            if sys.platform == "win32":
+            if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 proc.send_signal(signal.SIGINT)

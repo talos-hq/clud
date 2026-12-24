@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import re
-import sys
 from pathlib import Path
 
 import pytest
@@ -21,6 +20,7 @@ from ci.installer_candidate import (
     require_evidence,
     verify_artifact,
 )
+from ci.platforms import IS_MACOS, IS_WINDOWS
 from tests.installer_windows_shells import assert_windows_shell_activation
 from tests.process import run as run_process
 from tests.test_installer_native_entry import installer_target  # noqa: F401
@@ -281,9 +281,7 @@ def test_native_candidate_installs_by_name_and_writes_host_evidence(
     version = os.environ["CLUD_CANDIDATE_VERSION"]
     metadata = verify_artifact(Path(artifact_dir), target, source_sha, version)
     os_name, arch, _kind, _suffix = TARGETS[target]
-    actual_os = (
-        "windows" if sys.platform == "win32" else "darwin" if sys.platform == "darwin" else "linux"
-    )
+    actual_os = "windows" if IS_WINDOWS else "darwin" if IS_MACOS else "linux"
     actual_arch = platform.machine().lower()
     actual_arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(actual_arch, actual_arch)
     assert (actual_os, actual_arch) == (os_name, arch)

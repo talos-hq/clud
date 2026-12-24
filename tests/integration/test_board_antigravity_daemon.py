@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 import urllib.request
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import copy_launcher, daemon_env
@@ -104,7 +104,7 @@ def test_foreground_antigravity_registers_active_lease_and_releases_on_exit(
 
     agy_bin_dir = tmp_path / "agy-bin"
     agy_bin_dir.mkdir()
-    agy_name = "agy.exe" if sys.platform == "win32" else "agy"
+    agy_name = "agy.exe" if IS_WINDOWS else "agy"
     copy_launcher(mock_agent_binary, agy_bin_dir / agy_name)
     env["PATH"] = str(agy_bin_dir) + os.pathsep + env.get("PATH", "")
 

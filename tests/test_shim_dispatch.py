@@ -17,10 +17,11 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import registry, session_env, session_key_names
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX recorder scripts")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="POSIX recorder scripts")
 
 
 def _binary(name: str) -> Path:
@@ -34,7 +35,7 @@ def _binary(name: str) -> Path:
     return candidate
 
 
-if sys.platform == "win32":
+if IS_WINDOWS:
     SHIM = Path()
     REGISTRY: dict = {"shims": []}
 else:

@@ -19,10 +19,25 @@ import hashlib
 import json
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+
+from ci.ci_types import JsonValue
 
 SCHEMA_VERSION = 1
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+@dataclass(frozen=True)
+class EntryCheck:
+    name: str | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class LoadedManifest:
+    manifest: dict[str, JsonValue] | None
+    error: str | None
 
 
 def _sha256_file(path: Path) -> str:
@@ -41,7 +56,7 @@ def _dist_files(dist_dir: Path) -> list[Path]:
     )
 
 
-def write_manifest(dist_dir: Path, candidate_sha: str, output: Path) -> dict[str, object]:
+def write_manifest(dist_dir: Path, candidate_sha: str, output: Path) -> dict[str, JsonValue]:
     """Hash every `.whl` and `.tar.gz` in `dist_dir` and write `release-manifest.json`."""
     if not _SHA_RE.fullmatch(candidate_sha):
         raise ValueError(f"candidate_sha must be a 40-char hex SHA, got {candidate_sha!r}")
@@ -50,7 +65,7 @@ def write_manifest(dist_dir: Path, candidate_sha: str, output: Path) -> dict[str
     files = _dist_files(dist_dir)
     if not files:
         raise ValueError(f"no .whl or .tar.gz artifacts found in {dist_dir}")
-    manifest: dict[str, object] = {
+    manifest: dict[str, JsonValue] = {
         "schema_version": SCHEMA_VERSION,
         "candidate_sha": candidate_sha.lower(),
         "artifacts": [{"path": path.name, "sha256": _sha256_file(path)} for path in files],
@@ -60,9 +75,9 @@ def write_manifest(dist_dir: Path, candidate_sha: str, output: Path) -> dict[str
     return manifest
 
 
-def _verify_entry(dist_dir: Path, entry: object) -> tuple[str | None, str | None]:
+def _verify_entry(dist_dir: Path, entry: object) -> EntryCheck:
     if not isinstance(entry, dict):
-        return None, f"malformed artifact entry {entry!r}"
+        return EntryCheck(None, f"malformed artifact entry {entry!r}")
     name, expected = entry.get("path"), entry.get("sha256")
     if (
         not isinstance(name, str)
@@ -71,35 +86,39 @@ def _verify_entry(dist_dir: Path, entry: object) -> tuple[str | None, str | None
         or "\\" in name
         or name in ("", ".", "..")
     ):
-        return None, f"malformed artifact entry {entry!r}"
+        return EntryCheck(None, f"malformed artifact entry {entry!r}")
     target = dist_dir / name
     if not target.is_file():
-        return name, f"'{name}' is frozen in release-manifest.json but missing from {dist_dir}"
+        return EntryCheck(
+            name, f"'{name}' is frozen in release-manifest.json but missing from {dist_dir}"
+        )
     actual = _sha256_file(target)
     if actual != expected:
-        return name, (
-            f"'{name}' hashes to {actual[:16]}..., expected frozen {expected[:16]}... (REL-004)"
+        return EntryCheck(
+            name,
+            f"'{name}' hashes to {actual[:16]}..., expected frozen {expected[:16]}... (REL-004)",
         )
-    return name, None
+    return EntryCheck(name, None)
 
 
-def _load_manifest(manifest_path: Path) -> tuple[dict[str, object] | None, str | None]:
+def _load_manifest(manifest_path: Path) -> LoadedManifest:
     try:
         raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return None, f"cannot read {manifest_path}: {exc}"
+        return LoadedManifest(None, f"cannot read {manifest_path}: {exc}")
     if not isinstance(raw, dict) or raw.get("schema_version") != SCHEMA_VERSION:
-        return None, f"{manifest_path}: expected schema_version {SCHEMA_VERSION}"
-    return raw, None
+        return LoadedManifest(None, f"{manifest_path}: expected schema_version {SCHEMA_VERSION}")
+    return LoadedManifest(raw, None)
 
 
 def verify_manifest(dist_dir: Path, manifest_path: Path, candidate_sha: str) -> list[str]:
     """Verify every staged file in `dist_dir` matches its frozen schema-1 manifest."""
     if not dist_dir.is_dir():
         return [f"{dist_dir} is not a directory"]
-    raw, load_err = _load_manifest(manifest_path)
-    if load_err is not None or raw is None:
-        return [load_err or f"cannot load {manifest_path}"]
+    loaded = _load_manifest(manifest_path)
+    if loaded.error is not None or loaded.manifest is None:
+        return [loaded.error or f"cannot load {manifest_path}"]
+    raw = loaded.manifest
     errors: list[str] = []
     if raw.get("candidate_sha") != candidate_sha.lower():
         errors.append(
@@ -110,11 +129,11 @@ def verify_manifest(dist_dir: Path, manifest_path: Path, candidate_sha: str) -> 
         return [*errors, f"{manifest_path}: frozen manifest lists no artifacts"]
     listed: set[str] = set()
     for entry in entries:
-        name, err = _verify_entry(dist_dir, entry)
-        if name is not None:
-            listed.add(name)
-        if err is not None:
-            errors.append(err)
+        check = _verify_entry(dist_dir, entry)
+        if check.name is not None:
+            listed.add(check.name)
+        if check.error is not None:
+            errors.append(check.error)
     extra_errors = [
         f"'{extra.name}' is in {dist_dir} but absent from release-manifest.json (REL-004)"
         for extra in _dist_files(dist_dir)

@@ -7,13 +7,14 @@ where a host may be named. Rules and rationale:
 - `managed_codex`: persistent Linux user service for the configured Hermes Codex gateway; see [standalone gateway](../../../../docs/architecture/standalone-gateway.md#managed-codex-gateway-for-hermes).
 - `stdio` (#2386): `redirect_stderr_to(&File)` points the process stderr at a file (`dup2` / `SetStdHandle`); used by the daemon entry.
 - `session_tmp_live`: verifies protected desktop-service identity and manager lineage for temp GC; unsupported hosts retain the unknown-process safeguard.
-- `mod.rs` is the selector. It declares `unix` or `windows` and re-exports
-  the selected tree, so `crate::platform::<area>` resolves to the current
-  host's implementation.
-- `windows/` and `unix/` hold one module per area with the same public
-  items in both trees: for example `host` (the `WINDOWS`/`UNIX`/`LINUX`/`MACOS`
-  consts) and `subprocess` (the suspended spawn and the `.cmd`/`.bat`
-  rewrite). Each tree's `mod.rs` lists its areas.
+- `mod.rs` is the selector. It declares explicit `linux`, `macos`, or `windows`
+  trees (with `unix` holding shared pure-POSIX helpers) and re-exports the
+  selected OS tree, so `crate::platform::<area>` resolves to the current host's
+  implementation.
+- `windows/`, `linux/`, and `macos/` hold one module per area with matching
+  public items (re-exporting pure-POSIX areas from `unix/`): for example `host`
+  (the `WINDOWS`/`UNIX`/`LINUX`/`MACOS` consts) and `subprocess` (the suspended
+  spawn and the `.cmd`/`.bat` rewrite). Each tree's `mod.rs` lists its areas.
 - When a concept exists on one host only, the other tree's module is a stub
   that preserves that host's behaviour.
 
@@ -23,8 +24,8 @@ signatures, declare `pub mod <area>;` in both `mod.rs` files, and call
 
 ## Kernel fixtures
 
-`unix/process_identity_zombie_tests.rs` contains the Linux-only `waitid(WNOWAIT)`
-regression for zombie liveness (#1993). `unix/mod.rs` includes it as
+`linux/process_identity_zombie_tests.rs` contains the Linux-only `waitid(WNOWAIT)`
+regression for zombie liveness (#1993). `linux/mod.rs` includes it as
 a test module so the native API and host selection stay inside this boundary.
 The raw child remains unreaped during direct and batched identity observations,
 then is reaped before the assertions. No production wait API is introduced.

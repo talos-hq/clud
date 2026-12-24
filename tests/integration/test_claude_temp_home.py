@@ -9,17 +9,18 @@ after a reboot wiped the temp dir.
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
+
+from ci.platforms import IS_WINDOWS
 
 from ._daemon_helpers import copy_launcher, run_clud
 from .test_mock_agents import _parse_agent_report, _strip_ansi
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(sys.platform == "win32", reason="the temp-home fallback is POSIX only"),
+    pytest.mark.skipif(IS_WINDOWS, reason="the temp-home fallback is POSIX only"),
 ]
 
 _TIMEOUT = 30

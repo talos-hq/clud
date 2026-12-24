@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import tomllib
 
+from ci import platforms as host_platform
 from ci import process
+from ci.ci_types import EnvDict
 
 
 def cargo_home() -> Path:
@@ -50,8 +51,8 @@ def load_toolchain_channel() -> str:
 
 
 def host_target_triple() -> str:
-    system = platform.system()
-    machine = platform.machine().lower()
+    system = host_platform.host_system()
+    machine = host_platform.host_machine().lower()
     arch = {
         "amd64": "x86_64",
         "x86_64": "x86_64",
@@ -173,8 +174,8 @@ def _find_vsdevcmd() -> Path | None:
     return None
 
 
-def _windows_build_env() -> dict[str, str]:
-    env = os.environ.copy()
+def _windows_build_env() -> EnvDict:
+    env = EnvDict(os.environ)
     toolchain_bin_dir = toolchain_bin()
     use_soldr_shims = _soldr_shims_requested(env)
     if toolchain_bin_dir.is_dir():
@@ -333,21 +334,21 @@ def scrub_clud_session_path(env: dict[str, str] | os._Environ[str]) -> list[str]
     return removed
 
 
-def suite_env() -> dict[str, str]:
+def suite_env() -> EnvDict:
     """`clean_env()` minus inherited clud session variables (#1423) and shims (#1817)."""
-    env = clean_env()
+    env = EnvDict(clean_env())
     scrub_clud_session_env(env)
     scrub_clud_session_path(env)
     return env
 
 
-def clean_env() -> dict[str, str]:
+def clean_env() -> EnvDict:
     activate()
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     env.setdefault("PYTHONUTF8", "1")
-    if platform.system() == "Windows":
-        env = env | _windows_build_env()
+    if host_platform.host_system() == "Windows":
+        env = EnvDict(env | _windows_build_env())
         env.pop("VIRTUAL_ENV", None)
         env.setdefault("PYTHONUTF8", "1")
     env.setdefault("RUSTUP_TOOLCHAIN", toolchain_name())
@@ -358,7 +359,7 @@ def clean_env() -> dict[str, str]:
     return env
 
 
-def build_env() -> dict[str, str]:
+def build_env() -> EnvDict:
     return clean_env()
 
 
@@ -372,8 +373,8 @@ def soldr_path(env: dict[str, str] | None = None) -> str | None:
     # which is not on PATH for `.venv/bin/python -m ci.xbuild ...` run without
     # activating the venv. Probe it so the local path does not silently miss
     # the repo's own recommended install (#1017).
-    scripts = "Scripts" if os.name == "nt" else "bin"
-    binary = "soldr.exe" if os.name == "nt" else "soldr"
+    scripts = host_platform.venv_scripts_dirname()
+    binary = host_platform.exe_name("soldr")
     candidate = repo_root() / ".venv" / scripts / binary
     if candidate.is_file():
         return str(candidate)

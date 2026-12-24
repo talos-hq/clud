@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_LINUX
 from tests import process
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="hook latency budget is measured on Linux")
+@pytest.mark.skipif(not IS_LINUX, reason="hook latency budget is measured on Linux")
 def test_mixed_hook_payloads_have_sub_20ms_p99(tmp_path: Path) -> None:
     if os.environ.get("RM_HOOK_BENCH") != "1":
         pytest.skip("latency budget runs in the dedicated bosn benchmark lane")

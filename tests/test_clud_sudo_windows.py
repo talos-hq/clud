@@ -10,15 +10,15 @@ is meaningless here.
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.test_hello import _isolated_clud_env, _session_clud_copy
 
-pytestmark = pytest.mark.skipif(os.name != "nt", reason="UAC and the broker are Windows-only")
+pytestmark = pytest.mark.skipif(not IS_WINDOWS, reason="UAC and the broker are Windows-only")
 
 ECHO = ["--", "cmd", "/d", "/c", "echo RAN-ELEVATED& exit /b 7"]
 
@@ -159,4 +159,4 @@ def test_dry_run_describes_consent_then_uac(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "Run as administrator: net session" in result.stdout
     assert "UAC" in result.stdout
-    assert sys.platform == "win32"
+    assert IS_WINDOWS

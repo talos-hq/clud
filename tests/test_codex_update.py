@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
 def clud_binary() -> Path:
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     binary = Path(os.environ.get("CLUD_TEST_BINARY", "target/debug/clud"))
     if suffix and binary.suffix != suffix:
         binary = binary.with_suffix(suffix)

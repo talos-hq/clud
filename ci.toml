@@ -144,7 +144,15 @@ tools             = ["soldr", "uv", "git", "jq", "python"]
 setup-soldr       = { only-in = ".github/actions/setup-build", require = { save-cache-remote = "plan" } }
 setup-uv          = { require = { save-cache = "plan" } }
 platform-selector = "ci/ci_matrix.py"
-platform-code     = ["ci/platform/**"]
+platform-code     = [
+    "ci/platforms/**",
+    "src/clud/platforms/**",
+    "clud-webterm/src/platform/**",
+    "crates/*/src/platform/**",
+    "crates/*/tests/**/platform/**",
+    "testbins/*/src/platform/**",
+    "testbins/*/tests/**/platform/**",
+]
 
 [allow.permissions]
 "actions: write" = [

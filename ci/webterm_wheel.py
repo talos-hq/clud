@@ -6,17 +6,25 @@ import hashlib
 import os
 import shutil
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from ci.wheel_rewrite import new_entry, rewrite_wheel, wheel_dist_info_dir
 
+
+@dataclass(frozen=True)
+class BinaryFormat:
+    kind: str
+    arch: str
+
+
 #: Expected native binary format per desktop target triple for fail-closed cache validation.
-WEBTERM_TARGET_FORMATS: dict[str, tuple[str, str]] = {
-    "x86_64-pc-windows-msvc": ("pe", "x86_64"),
-    "aarch64-pc-windows-msvc": ("pe", "aarch64"),
-    "x86_64-apple-darwin": ("macho", "x86_64"),
-    "aarch64-apple-darwin": ("macho", "aarch64"),
+WEBTERM_TARGET_FORMATS: dict[str, BinaryFormat] = {
+    "x86_64-pc-windows-msvc": BinaryFormat("pe", "x86_64"),
+    "aarch64-pc-windows-msvc": BinaryFormat("pe", "aarch64"),
+    "x86_64-apple-darwin": BinaryFormat("macho", "x86_64"),
+    "aarch64-apple-darwin": BinaryFormat("macho", "aarch64"),
 }
 
 _IGNORED_DIRS = frozenset({"target", ".git", "__pycache__"})
@@ -66,9 +74,8 @@ def _verify_companion_bytes(data: bytes, target: str) -> bool:
         return bool(data)
     from installer.verify_native_assets import verify_format
 
-    kind, arch = fmt
     try:
-        verify_format(data, kind, arch)
+        verify_format(data, fmt.kind, fmt.arch)
     except ValueError:
         return False
     return True

@@ -17,6 +17,7 @@ import os
 import sys
 from pathlib import Path
 
+from ci import platforms as host_platform
 from ci import run_bundle
 from ci.run_bundle import (
     _pytest_ok,
@@ -288,7 +289,7 @@ def test_ci_marker_selects_real_harness_tests_without_running_them() -> None:
 
 def _make_fake_harness(path: Path, body: str) -> Path:
     """Create a runnable script that mimics a Rust libtest harness."""
-    if sys.platform == "win32":
+    if host_platform.is_windows():
         script = path.parent.parent / f"{path.name}.py"
         script.write_text(body, encoding="utf-8")
         wrapper = path.with_suffix(".cmd")

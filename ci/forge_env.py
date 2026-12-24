@@ -485,7 +485,9 @@ def _retry_read_only_cleanup(
     entry = Path(path)
     parent = entry.parent
     parent.chmod(parent.stat().st_mode | stat.S_IWUSR)
-    if os.name == "nt" and remove is os.unlink and not entry.is_symlink():
+    from ci.platforms import is_windows
+
+    if is_windows() and remove is os.unlink and not entry.is_symlink():
         entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
     remove(path)
 

@@ -464,7 +464,9 @@ def _resolved_path_str(raw: str) -> str:
 
 def _candidate_clud_bins(exclude: str) -> list[str]:
     """Installed ``clud`` executables to try when ``CLUD_BIN`` is unset."""
-    exe_name = "clud.exe" if os.name == "nt" else "clud"
+    from clud.platforms import exe_name as platform_exe_name
+
+    exe_name = platform_exe_name("clud")
     paths: list[Path] = []
     versions_dir = _daemon_state_dir() / "versions"
     if versions_dir.is_dir():

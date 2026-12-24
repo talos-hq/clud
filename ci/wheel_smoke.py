@@ -18,6 +18,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ci import platforms as host_platform
 from ci import process
 
 
@@ -30,7 +31,7 @@ def select_wheel(wheel_dir: Path) -> Path:
 
 
 def venv_scripts_dir(venv: Path) -> Path:
-    return venv / ("Scripts" if os.name == "nt" else "bin")
+    return venv / host_platform.venv_scripts_dirname()
 
 
 def smoke(wheel: Path) -> int:
@@ -41,7 +42,7 @@ def smoke(wheel: Path) -> int:
         for argv in (
             [sys.executable, "-m", "venv", str(venv)],
             [
-                str(venv_scripts_dir(venv) / ("python.exe" if os.name == "nt" else "python")),
+                str(venv_scripts_dir(venv) / host_platform.venv_python_name()),
                 "-m",
                 "pip",
                 "install",

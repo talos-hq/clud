@@ -40,6 +40,7 @@ from running_process.pty import KEYBOARD_INTERRUPT_EXIT_CODES
 
 from ci import harness_plan, process
 from ci.aliases import materialize as materialize_aliases
+from ci.ci_types import EnvDict
 from ci.pytest_shard import SHARD_OPTION, applied_marker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -143,9 +144,9 @@ def _exe(name: str, manifest: dict) -> str:
     return f"{name}.exe" if "windows" in manifest["target"] else name
 
 
-def bundle_env(bundle: Path, manifest: dict) -> dict[str, str]:
+def bundle_env(bundle: Path, manifest: dict) -> EnvDict:
     bin_dir = _bin_dir(bundle, manifest)
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     env.setdefault("PYTHONUTF8", "1")
     env["RUST_BACKTRACE"] = "1"
@@ -438,7 +439,9 @@ def run_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
         argv = [str(harness)]
         # Mirrors ci/test.py:138-139 -- the Rust suite is not parallel-safe on
         # Windows (shared console/PTY state).
-        if sys.platform == "win32":
+        from ci.platforms import is_windows
+
+        if is_windows():
             argv += ["--test-threads=1"]
         print(f"::group::{harness.name}", flush=True)
         if harness_plan.is_split(harness):

@@ -1,12 +1,12 @@
 """voice/transcribe.py parses real voxtype output and refuses bad input."""
 
 import importlib.util
-import os
-import sys
 import wave
 from pathlib import Path
 
 import pytest
+
+from ci.platforms import IS_WINDOWS
 
 TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/voice/transcribe.py"
 
@@ -70,7 +70,7 @@ def test_missing_binary(tool, tmp_path, monkeypatch, capsys):
     assert "CLUD_VOICE_TRANSCRIBER" in capsys.readouterr().err
 
 
-@pytest.mark.skipif(sys.platform == "win32" or os.name == "nt", reason="fake is a shell script")
+@pytest.mark.skipif(IS_WINDOWS or IS_WINDOWS, reason="fake is a shell script")
 class TestFakeTranscriber:
     def test_success(self, tool, tmp_path, monkeypatch, capsys):
         _fake(tmp_path, monkeypatch, "echo 'VAD: 1s'; echo; echo 'hello there'")

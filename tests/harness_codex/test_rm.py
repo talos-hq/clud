@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.integration import test_mock_agents as responses_fixture
 from tests.shim_env import session_env
@@ -197,7 +198,7 @@ def test_scripted_custom_tool_call_reaches_disposable_repo(
     config.mkdir(parents=True)
     shim_dir = tmp_path / "bin"
     shim_dir.mkdir()
-    suffix = ".exe" if os.name == "nt" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     build_dir = Path(os.environ.get("CLUD_TEST_BINARY", "/build/target/debug/clud")).parent
     shutil.copy2(build_dir / ("clud-shim" + suffix), shim_dir / ("rm" + suffix))
     shutil.copy2(build_dir / ("clud-shim" + suffix), shim_dir / ("safe-" + "r" + "m" + suffix))

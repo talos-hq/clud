@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 
 from ci import process
+from ci.platforms import IS_LINUX
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "ci" / "sync_build_python.sh"
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Dell runner shell contract")
+pytestmark = pytest.mark.skipif(not IS_LINUX, reason="Dell runner shell contract")
 
 
 @pytest.fixture

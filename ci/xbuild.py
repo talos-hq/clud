@@ -32,7 +32,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import shlex
 import shutil
 import sys
@@ -84,6 +83,7 @@ def _reject_by_path_invocation() -> None:
 _reject_by_path_invocation()
 
 from ci import cargo_messages, process  # noqa: E402 - must follow the guard above
+from ci.ci_types import EnvDict  # noqa: E402 - must follow the guard above
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -101,12 +101,14 @@ def _run_argv(argv: list[str]) -> list[str]:
     argv-only Bash wrapper on Linux instead: it applies the same 13 GB virtual
     memory cap the old pre-exec hook supplied, then replaces itself with cargo.
     """
-    if platform.system() != "Linux":
+    from ci.platforms import host_system
+
+    if host_system() != "Linux":
         return argv
     return ["bash", "-c", 'ulimit -v 13000000; exec "$@"', "clud-xbuild", *argv]
 
 
-def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
+def target_env(target: str, env: dict[str, str]) -> EnvDict:
     """Preserve `soldr prepare`'s target-scoped MSVC link config cleanly.
 
     Setting generic RUSTFLAGS would override the target-scoped /LIBPATH
@@ -116,7 +118,7 @@ def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
     extra generic flags are present (so Cargo reuses 100% of `soldr cook`'s
     dependency fingerprints, #3175; `advapi32` is linked in `clud-bin/build.rs`).
     """
-    env = env.copy()
+    env = EnvDict(env)
     if not _is_windows(target):
         return env
     rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
@@ -140,7 +142,7 @@ def target_env(target: str, env: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> dict[str, str]:
+def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> EnvDict:
     """Avoid doubling `soldr prepare`'s MSVC RUSTFLAGS under `soldr build`.
 
     `setup-build` runs `soldr prepare --github-env` so plain `cargo` verbs
@@ -151,8 +153,8 @@ def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> 
     doubling `target/` on the shared 48 GiB Dell tmpfs (#3175).
     """
     if strategy != "soldr" or not _is_windows(target):
-        return env
-    cleaned = env.copy()
+        return EnvDict(env)
+    cleaned = EnvDict(env)
     rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
     prepared = cleaned.get(rustflags_key, "")
     if "linker-flavor=lld-link" in prepared and "/LIBPATH:" in prepared:
@@ -163,7 +165,7 @@ def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> 
     return cleaned
 
 
-def build_env(target: str, strategy: str) -> dict[str, str]:
+def build_env(target: str, strategy: str) -> EnvDict:
     from ci.env import build_env as base_env
 
     env = target_env(target, base_env())
@@ -672,7 +674,7 @@ def _host_triple() -> str | None:
     return None
 
 
-def parse_github_env(text: str) -> dict[str, str]:
+def parse_github_env(text: str) -> EnvDict:
     """Parse a `$GITHUB_ENV`-format file into a mapping.
 
     GitHub's format is `KEY=VALUE` per line, plus the heredoc shape
@@ -680,7 +682,7 @@ def parse_github_env(text: str) -> dict[str, str]:
     --github-env` writes the former today; the latter is accepted so a future
     multi-line export does not silently corrupt the environment.
     """
-    env: dict[str, str] = {}
+    env = EnvDict()
     lines = text.splitlines()
     i = 0
     while i < len(lines):

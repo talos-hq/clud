@@ -26,9 +26,9 @@ def _record(event: str, nodeid: str) -> None:
         output.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
 
-def pytest_runtest_logstart(nodeid: str, location: tuple[str, int | None, str]) -> None:
+def pytest_runtest_logstart(nodeid: str, location: object) -> None:
     _record("start", nodeid)
 
 
-def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int | None, str]) -> None:
+def pytest_runtest_logfinish(nodeid: str, location: object) -> None:
     _record("finish", nodeid)

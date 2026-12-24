@@ -14,13 +14,13 @@ import json
 import os
 import shutil
 import socketserver
-import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 SESSION = "sess-1984"
@@ -28,7 +28,7 @@ DENIED = "Git worktrees are off for this session"
 
 
 def _binary_name(name: str) -> str:
-    return f"{name}.exe" if sys.platform == "win32" else name
+    return f"{name}.exe" if IS_WINDOWS else name
 
 
 def _cmd_scan_binary() -> Path:

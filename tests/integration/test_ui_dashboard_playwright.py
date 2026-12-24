@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import copy_launcher, stop_daemon
@@ -187,7 +188,7 @@ class TestUiDashboardShowsLiveSessions:
                 clud_proc.terminate()
                 clud_proc.wait(timeout=10)
             except process.TimeoutExpired:
-                if sys.platform == "win32":
+                if IS_WINDOWS:
                     process.terminate_process_tree(clud_proc.pid)
                 else:
                     clud_proc.kill()

@@ -42,6 +42,7 @@ from urllib.request import Request, urlopen
 import tomllib
 
 from ci.cancel_superseded import queue_pr
+from ci.ci_types import JsonValue, StrMap
 
 QUEUE_POLICY = "ci-attestations-queue.toml"
 MODES = ("off", "shadow", "on")
@@ -54,7 +55,11 @@ SIGNATURE_QUERY = """query($owner:String!,$name:String!,$number:Int!,$head:GitOb
   }
 }"""
 
-GraphQL = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
+GraphQL = Callable[[str, Mapping[str, JsonValue]], dict[str, JsonValue]]
+
+
+class SkipMap(dict[str, bool]):
+    """Mapping from policy job name to whether it may be skipped."""
 
 
 @dataclass(frozen=True)
@@ -84,15 +89,17 @@ class Decision:
 
     mode: str
     reason: str
-    skips: Mapping[str, bool]
+    skips: SkipMap
 
-    def outputs(self) -> dict[str, str]:
+    def outputs(self) -> StrMap:
         """`skip_<job>` for every policy job; only `on` may say true."""
         live = self.mode == "on"
-        return {
-            "skip_" + job.split(":", 1)[1]: "true" if live and skip else "false"
-            for job, skip in self.skips.items()
-        }
+        return StrMap(
+            {
+                "skip_" + job.split(":", 1)[1]: "true" if live and skip else "false"
+                for job, skip in self.skips.items()
+            }
+        )
 
 
 def signer_problem(
@@ -134,7 +141,7 @@ def judge(
 ) -> Decision:
     """Apply conditions 2-5 for `policy.mode`; the caller has applied 1."""
     jobs = tuple(repo.policy(base).jobs)
-    hosted = dict.fromkeys(jobs, False)
+    hosted = SkipMap({job: False for job in jobs})
     number = queue_pr(queue_ref)
     if number is None:
         return Decision(policy.mode, f"{queue_ref!r} is not a merge-queue ref", hosted)
@@ -151,7 +158,7 @@ def judge(
             policy.mode, "queue tree differs from the PR head (branch behind main)", hosted
         )
     plan = repo.queue(pr_head=pr.sha, queue_head=queued.sha, base=base, now=now)
-    skips = {job.job: job.skip for job in plan.jobs}
+    skips = SkipMap({job.job: job.skip for job in plan.jobs})
     proven = ", ".join(job for job, skip in skips.items() if skip) or "nothing"
     return Decision(policy.mode, f"PR #{number} head {pr.sha[:12]}: proves {proven}", skips)
 
@@ -165,7 +172,7 @@ def open_repo(root: str) -> Any:
     return Repo(root=Path(top), surfaces=(*DEFAULT_SURFACES, QUEUE_POLICY))
 
 
-def github_graphql(query: str, variables: Mapping[str, Any]) -> Mapping[str, Any]:
+def github_graphql(query: str, variables: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     request = Request(
         "https://api.github.com/graphql",
         data=json.dumps({"query": query, "variables": dict(variables)}).encode(),

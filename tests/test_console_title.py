@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -136,7 +137,7 @@ $process.WaitForExit()
     return str(observed["title"])
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only console-title API")
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only console-title API")
 def test_clud_stamps_console_title_on_windows() -> None:
     """A dedicated child console reports Clud's expected startup title."""
     with tempfile.TemporaryDirectory(prefix="clud-title-test-") as tmp:
@@ -148,7 +149,7 @@ def test_clud_stamps_console_title_on_windows() -> None:
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32",
+    IS_WINDOWS,
     reason="POSIX-only contract — Windows uses SetConsoleTitleW, not OSC",
 )
 def test_clud_does_not_emit_osc_title_on_posix() -> None:

@@ -20,12 +20,12 @@ probe is an `echo` of the same expansion.
 from __future__ import annotations
 
 import json
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import copy_launcher, run_clud
@@ -41,7 +41,7 @@ from ._daemon_helpers import copy_launcher, run_clud
 # coverage-that-is-not-there failure this change exists to prevent.
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash only"),
+    pytest.mark.skipif(IS_WINDOWS, reason="POSIX bash only"),
 ]
 
 # 30s for the same reason as `test_mock_agents` (#994): a real clud launch
