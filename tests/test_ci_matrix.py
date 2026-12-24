@@ -909,6 +909,30 @@ def test_run_tests_timeout_gives_ubuntu_fallback_integration_and_harness_45_minu
             target="x86_64-apple-darwin",
             suite="integration",
         )
+        == 60
+    )
+    assert (
+        eval_timeout(
+            runner_labels='"ubuntu-24.04"',
+            target="x86_64-apple-darwin",
+            suite="darling-unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels='"ubuntu-24.04"',
+            target="x86_64-apple-darwin",
+            suite="kvm-kernel",
+        )
+        == 60
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="x86_64-pc-windows-msvc",
+            suite="integration",
+        )
         == 35
     )
     assert (
