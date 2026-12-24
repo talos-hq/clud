@@ -876,25 +876,23 @@ fn subprocess_toast_surfaces(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-)]
-pub fn run_plan_subprocess(
+struct SubprocessLaunchSetup {
+    notice_sink: crate::toast::ToastSink,
+    cpu_banner: cpu_banner::BannerWatcher,
+    runtime: crate::foreground_runtime::ForegroundRuntime,
+    _status_writer: Option<std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
+}
+
+fn prepare_subprocess_launch(
     plan: &command::LaunchPlan,
-    job_tracker: Option<&crate::job_orphan_reaper::ForegroundJobTracker>,
-    verbose: bool,
-    interrupted: &AtomicBool,
-    mut loop_session: Option<&mut loop_artifacts::LoopSession>,
+    has_loop_session: bool,
     cpu_banner_cfg: cpu_banner::CpuBannerCfg,
     toast_cfg: crate::toast::ToastLaunchCfg,
-) -> i32 {
-    use std::path::PathBuf;
-
+) -> Result<SubprocessLaunchSetup, i32> {
     // Issue #466: CPU-burn banner. Inert when cfg.enabled = false (no thread
-    // spawned). Stopped explicitly below under a `cpu_banner_stop` stage on
-    // the normal exit path; the early returns rely on `Drop`, which performs
-    // the same bounded stop (#1172).
+    // spawned). Stopped explicitly in `finish_subprocess_launch` under a
+    // `cpu_banner_stop` stage on the normal exit path; early returns rely on
+    // `Drop`, which performs the same bounded stop (#1172).
     //
     // #1189 & #3395: subprocess mode cannot draw into the terminal the child
     // owns. Interactive Claude launches with an injected status line route
@@ -909,7 +907,7 @@ pub fn run_plan_subprocess(
                     "failed to start provider bridge: {error}"
                 ));
                 eprintln!("[clud] failed to start provider bridge: {error}");
-                return 1;
+                return Err(1);
             }
         };
     let surfaces = subprocess_toast_surfaces(
@@ -917,17 +915,257 @@ pub fn run_plan_subprocess(
         toast_cfg,
         status_writer.as_ref(),
         statusline_injected,
-        loop_session.is_some(),
+        has_loop_session,
         crate::session::terminals_are_interactive(),
     );
     crate::toast::launch::publish_demo_toast(&surfaces.banner_sink);
-    let mut cpu_banner =
-        cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, surfaces.banner_sink.clone());
+    let cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, surfaces.banner_sink.clone());
     let notice_sink = surfaces.notice_sink;
     runtime.set_toast_sink(notice_sink.clone());
+    Ok(SubprocessLaunchSetup {
+        notice_sink,
+        cpu_banner,
+        runtime,
+        _status_writer: status_writer,
+    })
+}
+
+struct SubprocessIterationEnv<'a> {
+    plan: &'a command::LaunchPlan,
+    runtime: &'a crate::foreground_runtime::ForegroundRuntime,
+    job_tracker: Option<&'a crate::job_orphan_reaper::ForegroundJobTracker>,
+    interrupted: &'a AtomicBool,
+    verbose: bool,
+    trace_enabled: bool,
+    notice_sink: &'a crate::toast::ToastSink,
+}
+
+fn spawn_and_wait_subprocess_iteration(
+    env: &SubprocessIterationEnv<'_>,
+    iter_num: u32,
+    verification_feedback: &runner_loop_verification::VerificationFeedback,
+    loop_session: &mut Option<&mut loop_artifacts::LoopSession>,
+    console: &mut Option<crate::loop_console::LoopConsole>,
+) -> Result<(ProcessOutcome, String), i32> {
+    use std::path::PathBuf;
+
+    if console.is_none() {
+        *console = match runner_execution::loop_console(
+            loop_session.as_deref(),
+            iter_num,
+            env.plan.iterations,
+        ) {
+            Ok(console) => console,
+            Err(error) => {
+                eprintln!("[clud] loop dashboard: {error}");
+                return Err(1);
+            }
+        };
+    }
+    let batch_wrapped = subprocess::argv_is_batch_wrapped(&env.plan.command);
+    // Windows pipe-owning launches use `ManagedSubprocess`'s suspended spawn:
+    // the child is assigned to its Job Object before it can run.
+    // Console-attached launches and every non-Windows launch retain the
+    // existing NativeProcess path and its Ctrl-C process-group behavior.
+    let process = match env.runtime.spawn_subprocess(
+        runner_loop_verification::worker_command(env.plan, verification_feedback.reason.as_deref()),
+        env.plan.cwd.as_ref().map(PathBuf::from),
+        env.plan.stream_json_progress || env.plan.prompt_summary || console.is_some(),
+        win_creation_flags::user_facing_backend_creationflags(),
+        console.is_some(),
+    ) {
+        Ok(process) => process,
+        Err(e) => {
+            drop(console.take());
+            eprintln!("[clud] failed to execute {}: {}", env.plan.command[0], e);
+            if env.verbose {
+                verbose_log::log(format_args!("[clud] subprocess: start failed: {e}"));
+            }
+            if let Some(s) = loop_session.as_deref_mut() {
+                s.on_iteration_end(iter_num, 1, Some(format!("failed to start: {e}")));
+            }
+            return Err(1);
+        }
+    };
+    if env.verbose {
+        verbose_log::log("[clud] subprocess: started");
+    }
+    if let (Some(pid), Some(tracker)) = (process.pid(), env.job_tracker) {
+        tracker.register_backend(pid, env.plan.backend.executable_name());
+    }
+    // Issue #541: wedge watchdog. Fresh per iteration (new pid each time);
+    // dropped at the end of this iteration, which joins its background thread
+    // promptly (see `WedgeWatchdog::stop`).
+    let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
+        process.pid(),
+        env.plan.backend.executable_name(),
+        env.notice_sink.clone(),
+    );
+
+    // Captured headless output supports the completion-token fallback.
+    let mut captured_output = String::new();
+    // Trace both waiting and teardown: descendant-held pipes can wedge either
+    // phase on Windows (#1168).
+    let wait_started =
+        stage_trace::begin(env.trace_enabled, stage_trace::Phase::Launch, "child_wait");
+    let exit_code = runner_execution::wait_loop_child(
+        &process,
+        env.interrupted,
+        &mut captured_output,
+        batch_wrapped,
+        iter_num,
+        env.plan,
+        console.as_mut(),
+    );
+    runner_execution::note_iteration_summary(console.as_mut(), &captured_output, iter_num);
+    if !runner_execution::loop_continues(&exit_code, env.plan, iter_num, &captured_output) {
+        drop(console.take());
+    }
+    stage_trace::done(
+        env.trace_enabled,
+        stage_trace::Phase::Launch,
+        "child_wait",
+        wait_started,
+    );
+    stage_trace::scoped(
+        env.trace_enabled,
+        stage_trace::Phase::Launch,
+        "child_teardown",
+        || {
+            drop(_wedge_watchdog);
+            if !env.notice_sink.is_discard() {
+                env.notice_sink.publish(crate::toast::ToastEvent::Close {
+                    key: wedge_watchdog::WEDGE_TOAST_KEY.to_string(),
+                });
+            }
+            drop(process);
+        },
+    );
+    Ok((exit_code, captured_output))
+}
+
+enum SubprocessIterationAction {
+    Continue(i32),
+    Restart,
+    Return(i32),
+}
+
+fn handle_subprocess_outcome(
+    exit_code: ProcessOutcome,
+    plan: &command::LaunchPlan,
+    runtime: &crate::foreground_runtime::ForegroundRuntime,
+    iter_num: u32,
+    verbose: bool,
+    loop_session: &mut Option<&mut loop_artifacts::LoopSession>,
+) -> SubprocessIterationAction {
+    match exit_code {
+        ProcessOutcome::Exited(code) => {
+            if verbose {
+                verbose_log::log(format_args!("[clud] subprocess: exited code {code}"));
+            }
+            if let Some(s) = loop_session.as_deref_mut() {
+                s.on_iteration_end(iter_num, code, None);
+            }
+            if code != 0 && (plan.iterations > 1 || plan.loop_markers.is_some()) {
+                eprintln!(
+                    "[clud] iteration {} failed with exit code {}",
+                    iter_num, code
+                );
+                note_silent_bridge(runtime, code);
+                return SubprocessIterationAction::Return(code);
+            }
+            SubprocessIterationAction::Continue(code)
+        }
+        ProcessOutcome::Restart => {
+            if let Some(s) = loop_session.as_deref_mut() {
+                s.on_iteration_end(
+                    iter_num,
+                    130,
+                    Some("Restarted with operator message".to_owned()),
+                );
+            }
+            runner_execution::clear_restart_markers(plan);
+            SubprocessIterationAction::Restart
+        }
+        ProcessOutcome::Interrupted => {
+            if verbose {
+                verbose_log::log("[clud] interrupted via Ctrl+C");
+            }
+            if let Some(s) = loop_session.as_deref_mut() {
+                s.on_iteration_end(iter_num, 130, Some("Interrupted by user".to_string()));
+            }
+            SubprocessIterationAction::Return(130)
+        }
+        ProcessOutcome::Error => {
+            if verbose {
+                verbose_log::log("[clud] subprocess: runner error");
+            }
+            if let Some(s) = loop_session.as_deref_mut() {
+                s.on_iteration_end(iter_num, 1, Some("runner error".to_string()));
+            }
+            SubprocessIterationAction::Return(1)
+        }
+    }
+}
+
+fn finish_subprocess_launch(
+    runtime: crate::foreground_runtime::ForegroundRuntime,
+    mut cpu_banner: cpu_banner::BannerWatcher,
+    last_exit: i32,
+    trace_enabled: bool,
+) -> i32 {
+    note_silent_bridge(&runtime, last_exit);
+    stage_trace::scoped(
+        trace_enabled,
+        stage_trace::Phase::Launch,
+        "runtime_drop",
+        || drop(runtime),
+    );
+    // #1172: the #1168 trace isolated a Windows `clud -p` wedge to the window
+    // after `runtime_drop`, where this was the only untraced step -- an
+    // unbounded join on the banner thread. The stop is bounded now, and it
+    // has a breadcrumb so the next stall names it or clears it.
+    let outcome = stage_trace::scoped(
+        trace_enabled,
+        stage_trace::Phase::Launch,
+        "cpu_banner_stop",
+        || cpu_banner.stop(),
+    );
+    if outcome == cpu_banner::StopOutcome::Detached {
+        stage_trace::trace(
+            trace_enabled,
+            "launch-stage note cpu_banner_stop detached the sampler thread mid-refresh",
+        );
+    }
+    last_exit
+}
+
+pub fn run_plan_subprocess(
+    plan: &command::LaunchPlan,
+    job_tracker: Option<&crate::job_orphan_reaper::ForegroundJobTracker>,
+    verbose: bool,
+    interrupted: &AtomicBool,
+    mut loop_session: Option<&mut loop_artifacts::LoopSession>,
+    cpu_banner_cfg: cpu_banner::CpuBannerCfg,
+    toast_cfg: crate::toast::ToastLaunchCfg,
+) -> i32 {
+    let setup =
+        match prepare_subprocess_launch(plan, loop_session.is_some(), cpu_banner_cfg, toast_cfg) {
+            Ok(setup) => setup,
+            Err(code) => return code,
+        };
     let mut last_exit = 0i32;
     let mut verification_feedback = runner_loop_verification::VerificationFeedback::default();
     let trace_enabled = stage_trace::stderr_enabled(verbose);
+    let iter_env = SubprocessIterationEnv {
+        plan,
+        runtime: &setup.runtime,
+        job_tracker,
+        interrupted,
+        verbose,
+        trace_enabled,
+        notice_sink: &setup.notice_sink,
+    };
 
     let mut iteration = 0;
     // One dashboard for the whole loop: see `runner_execution::loop_continues`.
@@ -959,7 +1197,6 @@ pub fn run_plan_subprocess(
         if let Some(s) = loop_session.as_deref_mut() {
             s.on_iteration_start(iter_num);
         }
-
         if verbose {
             verbose_log::log(format_args!(
                 "[clud] exec (subprocess): {}",
@@ -967,151 +1204,32 @@ pub fn run_plan_subprocess(
             ));
         }
 
-        if console.is_none() {
-            console = match runner_execution::loop_console(
-                loop_session.as_deref(),
-                iter_num,
-                plan.iterations,
-            ) {
-                Ok(console) => console,
-                Err(error) => {
-                    eprintln!("[clud] loop dashboard: {error}");
-                    return 1;
-                }
-            };
-        }
-        let batch_wrapped = subprocess::argv_is_batch_wrapped(&plan.command);
-        // Windows pipe-owning launches use `ManagedSubprocess`'s suspended
-        // spawn: the child is assigned to its Job Object before it can run.
-        // Console-attached launches and every non-Windows launch retain the
-        // existing NativeProcess path and its Ctrl-C process-group behavior.
-        let process = match runtime.spawn_subprocess(
-            runner_loop_verification::worker_command(plan, verification_feedback.reason.as_deref()),
-            plan.cwd.as_ref().map(PathBuf::from),
-            plan.stream_json_progress || plan.prompt_summary || console.is_some(),
-            win_creation_flags::user_facing_backend_creationflags(),
-            console.is_some(),
-        ) {
-            Ok(process) => process,
-            Err(e) => {
-                drop(console.take());
-                eprintln!("[clud] failed to execute {}: {}", plan.command[0], e);
-                if verbose {
-                    verbose_log::log(format_args!("[clud] subprocess: start failed: {e}"));
-                }
-                if let Some(s) = loop_session.as_deref_mut() {
-                    s.on_iteration_end(iter_num, 1, Some(format!("failed to start: {e}")));
-                }
-                return 1;
-            }
-        };
-        if verbose {
-            verbose_log::log("[clud] subprocess: started");
-        }
-        if let (Some(pid), Some(tracker)) = (process.pid(), job_tracker) {
-            tracker.register_backend(pid, plan.backend.executable_name());
-        }
-        // Issue #541: wedge watchdog. Fresh per iteration (new pid each
-        // time); dropped at the end of this loop body, which joins its
-        // background thread promptly (see `WedgeWatchdog::stop`).
-        let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
-            process.pid(),
-            plan.backend.executable_name(),
-            notice_sink.clone(),
-        );
-
-        // Captured headless output supports the completion-token fallback.
-        let mut captured_output = String::new();
-        // Trace both waiting and teardown: descendant-held pipes can wedge
-        // either phase on Windows (#1168).
-        let wait_started =
-            stage_trace::begin(trace_enabled, stage_trace::Phase::Launch, "child_wait");
-        let exit_code = runner_execution::wait_loop_child(
-            &process,
-            interrupted,
-            &mut captured_output,
-            batch_wrapped,
+        let (exit_code, captured_output) = match spawn_and_wait_subprocess_iteration(
+            &iter_env,
             iter_num,
+            &verification_feedback,
+            &mut loop_session,
+            &mut console,
+        ) {
+            Ok(result) => result,
+            Err(code) => return code,
+        };
+        match handle_subprocess_outcome(
+            exit_code,
             plan,
-            console.as_mut(),
-        );
-        runner_execution::note_iteration_summary(console.as_mut(), &captured_output, iter_num);
-        if !runner_execution::loop_continues(&exit_code, plan, iter_num, &captured_output) {
-            drop(console.take());
-        }
-
-        stage_trace::done(
-            trace_enabled,
-            stage_trace::Phase::Launch,
-            "child_wait",
-            wait_started,
-        );
-        stage_trace::scoped(
-            trace_enabled,
-            stage_trace::Phase::Launch,
-            "child_teardown",
-            || {
-                drop(_wedge_watchdog);
-                if !notice_sink.is_discard() {
-                    notice_sink.publish(crate::toast::ToastEvent::Close {
-                        key: wedge_watchdog::WEDGE_TOAST_KEY.to_string(),
-                    });
-                }
-                drop(process);
-            },
-        );
-        match exit_code {
-            ProcessOutcome::Exited(code) => {
-                last_exit = code;
-                if verbose {
-                    verbose_log::log(format_args!("[clud] subprocess: exited code {code}"));
-                }
-                if let Some(s) = loop_session.as_deref_mut() {
-                    s.on_iteration_end(iter_num, code, None);
-                }
-                if last_exit != 0 && (plan.iterations > 1 || plan.loop_markers.is_some()) {
-                    eprintln!(
-                        "[clud] iteration {} failed with exit code {}",
-                        iter_num, last_exit
-                    );
-                    note_silent_bridge(&runtime, last_exit);
-                    return last_exit;
-                }
-            }
-            ProcessOutcome::Restart => {
-                if let Some(s) = loop_session.as_deref_mut() {
-                    s.on_iteration_end(
-                        iter_num,
-                        130,
-                        Some("Restarted with operator message".to_owned()),
-                    );
-                }
-                runner_execution::clear_restart_markers(plan);
-                continue;
-            }
-            ProcessOutcome::Interrupted => {
-                if verbose {
-                    verbose_log::log("[clud] interrupted via Ctrl+C");
-                }
-                if let Some(s) = loop_session.as_deref_mut() {
-                    s.on_iteration_end(iter_num, 130, Some("Interrupted by user".to_string()));
-                }
-                return 130;
-            }
-            ProcessOutcome::Error => {
-                if verbose {
-                    verbose_log::log("[clud] subprocess: runner error");
-                }
-                if let Some(s) = loop_session.as_deref_mut() {
-                    s.on_iteration_end(iter_num, 1, Some("runner error".to_string()));
-                }
-                return 1;
-            }
+            &setup.runtime,
+            iter_num,
+            verbose,
+            &mut loop_session,
+        ) {
+            SubprocessIterationAction::Continue(code) => last_exit = code,
+            SubprocessIterationAction::Restart => continue,
+            SubprocessIterationAction::Return(code) => return code,
         }
 
         if let Some(code) = runner_execution::finish_subprocess_iteration(
             plan,
-            &runtime,
+            &setup.runtime,
             &mut iteration,
             &captured_output,
             interrupted,
@@ -1126,30 +1244,7 @@ pub fn run_plan_subprocess(
         return code;
     }
 
-    note_silent_bridge(&runtime, last_exit);
-    stage_trace::scoped(
-        trace_enabled,
-        stage_trace::Phase::Launch,
-        "runtime_drop",
-        || drop(runtime),
-    );
-    // #1172: the #1168 trace isolated a Windows `clud -p` wedge to the window
-    // after `runtime_drop`, where this was the only untraced step -- an
-    // unbounded join on the banner thread. The stop is bounded now, and it
-    // has a breadcrumb so the next stall names it or clears it.
-    let outcome = stage_trace::scoped(
-        trace_enabled,
-        stage_trace::Phase::Launch,
-        "cpu_banner_stop",
-        || cpu_banner.stop(),
-    );
-    if outcome == cpu_banner::StopOutcome::Detached {
-        stage_trace::trace(
-            trace_enabled,
-            "launch-stage note cpu_banner_stop detached the sampler thread mid-refresh",
-        );
-    }
-    last_exit
+    finish_subprocess_launch(setup.runtime, setup.cpu_banner, last_exit, trace_enabled)
 }
 
 /// Classify a launch that is exiting non-zero having never asked the bridge for

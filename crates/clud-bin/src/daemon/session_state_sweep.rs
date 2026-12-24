@@ -177,22 +177,29 @@ mod tests {
     /// keeping every session forever is still a bug worth catching.
     #[test]
     fn ambient_event_names_match_record_ambient_call_sites() {
-        let bridge = include_str!("../codex_bridge.rs");
+        let sources = [
+            include_str!("../codex_bridge.rs"),
+            include_str!("../codex_bridge/cache_notices.rs"),
+            include_str!("../codex_bridge/context_control.rs"),
+            include_str!("../codex_bridge/proxy.rs"),
+        ];
         let mut found: Vec<&str> = Vec::new();
-        for (index, _) in bridge.match_indices("record_ambient(") {
-            // The event name is the first `"event": "..."` after the call.
-            let tail = &bridge[index..];
-            let Some(key) = tail.find("\"event\":") else {
-                continue;
-            };
-            let after = &tail[key + "\"event\":".len()..];
-            let Some(open) = after.find('"') else {
-                continue;
-            };
-            let Some(close) = after[open + 1..].find('"') else {
-                continue;
-            };
-            found.push(&after[open + 1..open + 1 + close]);
+        for bridge in sources {
+            for (index, _) in bridge.match_indices("record_ambient(") {
+                // The event name is the first `"event": "..."` after the call.
+                let tail = &bridge[index..];
+                let Some(key) = tail.find("\"event\":") else {
+                    continue;
+                };
+                let after = &tail[key + "\"event\":".len()..];
+                let Some(open) = after.find('"') else {
+                    continue;
+                };
+                let Some(close) = after[open + 1..].find('"') else {
+                    continue;
+                };
+                found.push(&after[open + 1..open + 1 + close]);
+            }
         }
         found.sort_unstable();
         found.dedup();
