@@ -81,7 +81,9 @@ def test_full_and_release_include_both_hosted_macos_architectures():
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= release
     workflow = CI_YML.read_text(encoding="utf-8")
     arm = workflow.split("\n  build-macos-arm:\n", 1)[1].split("\n  test-macos-arm:\n", 1)[0]
-    assert "if: needs.static.outputs.mode == 'full'" in arm
+    assert "needs.static.outputs.mode == 'full'" in arm
+    assert "!cancelled()" in arm
+    assert "needs.static.result == 'success'" in arm
     gate = workflow.split("\n  ci-ok:\n", 1)[1]
     assert "- test-macos-arm" in gate
     assert "- test-macos-x64" in gate

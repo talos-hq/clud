@@ -13,8 +13,8 @@ def test_readme_badges_select_canonical_push_runs() -> None:
         "badge.svg?branch=main&event=push)](https://github.com/talos-hq/clud/"
         "actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)",
         "[![Auto Release](https://github.com/talos-hq/clud/actions/workflows/"
-        "auto-release.yml/badge.svg?event=push)](https://github.com/talos-hq/"
-        "clud/actions/workflows/auto-release.yml?query=event%3Apush)",
+        "auto-release.yml/badge.svg?branch=main&event=push)](https://github.com/talos-hq/"
+        "clud/actions/workflows/auto-release.yml?query=branch%3Amain+event%3Apush)",
     )
 
     for badge in expected_badges:

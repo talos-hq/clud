@@ -27,9 +27,10 @@ def test_ci_ok_still_runs_in_a_cancelled_run() -> None:
 
 
 def test_only_a_superseded_run_skips_verification() -> None:
-    """#2273: a superseded run passes; a hand-cancelled one still fails."""
+    """#2273/#3305: a superseded run passes; a hand-cancelled one still fails."""
     steps = _job_block("ci-ok").split("steps:", 1)[1]
     detect = steps.split("- name: Detect superseded run", 1)[1].split("- name:", 1)[0]
+    assert "always()" in detect
     assert "contains(toJSON(needs.*.result), 'cancelled')" in detect
     assert "head_sha=$HEAD_SHA" in detect
     assert "select(.id > $GITHUB_RUN_ID)" in detect

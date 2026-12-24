@@ -1225,7 +1225,10 @@ jobs:
   notify-stable-release:
     name: Emit stable-release-accepted repository dispatch
     needs: [preflight, released-acceptance-gate]
-    if: ${{ !inputs.notarize_only }}
+    if: >-
+      always() && !cancelled() && !inputs.notarize_only &&
+      needs.preflight.result == 'success' &&
+      needs.released-acceptance-gate.result == 'success'
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5

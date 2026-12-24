@@ -17,6 +17,7 @@ PUBLICATION = (
     "deploy-install-site",
     "verify-promoted-public",
     "verify-published-installer",
+    "notify-stable-release",
 )
 PUBLIC_ACCEPTANCE = (
     "public-host",
@@ -204,3 +205,22 @@ def test_proof_chain_runs_past_the_skipped_gate_only_on_success(name):
                 dependency,
                 state,
             )
+
+
+CROSS_BUILD_JOBS = (
+    "build-windows-x64",
+    "build-macos-arm",
+    "build-linux-arm",
+    "build-windows-arm",
+    "build-macos-x64",
+)
+
+
+@pytest.mark.parametrize("name", CROSS_BUILD_JOBS)
+def test_ci_cross_builds_survive_skipped_pool_builds(name):
+    """#3400 (WF-004): cross-build jobs need an explicit status guard so a skipped
+    `pool-builds` falls back cleanly instead of triggering a skip cascade."""
+    dependencies, condition = job("ci.yml", name)
+    assert dependencies == ["static", "pool-builds"]
+    assert "!cancelled()" in condition, (name, condition)
+    assert "needs.static.result == 'success'" in condition, (name, condition)
