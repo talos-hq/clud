@@ -191,7 +191,7 @@ fn workflow_calls_jsonl_is_atomic_under_concurrent_writers() {
         "mock-agent-wf-calls-{}-{nonce}",
         std::process::id()
     ));
-    fs::create_dir(&dir).expect("create isolated test directory");
+    fs::create_dir_all(&dir).expect("create isolated test directory");
     let responses = dir.join("responses.json");
     fs::write(&responses, "{}").expect("write empty responses table");
     let calls_path = PathBuf::from(format!("{}.calls", responses.display()));
