@@ -26,20 +26,32 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Literal
 
 from ci import harness_plan, process
+from ci.aliases import TEST_ALIASES
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "logs"
 
-#: Darling release pinned from Experiment M1 (`forge-ci/ci.yml` ledger).
+#: Darling release pinned from Experiment M1 (`forge-ci/ci.yml` ledger) and
+#: verified in `forge-ci/gh-runner#1801` for Ubuntu 24.04 Noble.
 DARLING_PINNED_VERSION = "v0.1.20260608"
+DARLING_DEBS_URL = (
+    f"https://github.com/darlinghq/darling/releases/download/{DARLING_PINNED_VERSION}"
+    "/debs_20260608.zip"
+)
+DARLING_DEBS_SHA256 = "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd"
+
+#: Maximum lines printed per failing KVM guest log to keep CI output readable.
+KVM_MAX_FAILURE_LOG_LINES = 120
+_RUST_TEST_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED\s*$")
 
 #: Harnesses whose entire contents require a real Darwin kernel (real PTYs,
 #: daemons, signal delivery, orphan reaper, or CLI subprocess execution).
@@ -344,19 +356,31 @@ def batch_exact_filters(
 
 
 def darling_env(base_env: dict[str, str], tmpfs_root: Path) -> dict[str, str]:
-    """Build Darling execution env with HOME, TMPDIR, and DPREFIX on tmpfs."""
+    """Build Darling execution env with HOME and DPREFIX on tmpfs.
+
+    `TMPDIR` is pinned to `/tmp` (inside Darling's `$DPREFIX/tmp`, which is
+    already backed by tmpfs) rather than a host-only `/dev/shm/...` path that
+    does not exist inside Darling's mount namespace.
+    """
     home = tmpfs_root / "home"
-    tmp_dir = tmpfs_root / "tmp"
     dprefix = tmpfs_root / "dprefix"
-    for directory in (home, tmp_dir, dprefix):
+    for directory in (home, dprefix):
         directory.mkdir(parents=True, exist_ok=True)
     env = dict(base_env)
     env["HOME"] = str(home)
-    env["TMPDIR"] = str(tmp_dir)
+    env["TMPDIR"] = "/tmp"
     env["DPREFIX"] = str(dprefix)
     env["RUST_BACKTRACE"] = "1"
     env["CLUD_DARLING_TIER1"] = "1"
     return env
+
+
+def darling_guest_path(harness: Path) -> PurePosixPath:
+    """Translate a host Linux path to Darling's `/Volumes/SystemRoot/...` view."""
+    posix = harness.resolve().as_posix()
+    if posix.startswith("/Volumes/SystemRoot/"):
+        return PurePosixPath(posix)
+    return PurePosixPath("/Volumes/SystemRoot" + (posix if posix.startswith("/") else f"/{posix}"))
 
 
 def darling_test_argv(darling_bin: str, harness: PurePath, tests: tuple[str, ...]) -> list[str]:
@@ -378,8 +402,13 @@ def _list_darling_tests(darling_bin: str, harness: PurePath, env: dict[str, str]
         env=env,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"darling --list failed for {harness.as_posix()} (rc={result.returncode}): {detail}"
+        )
     return [
         line.removesuffix(": test")
         for line in (result.stdout or "").splitlines()
@@ -395,7 +424,8 @@ def _run_darling_harness(
         print(f"[tier1-darling] {harness.name}: deferred to Tier 2 KVM (tier2_only harness)")
         return 0, {"harness": harness.name, "classification": "tier2_only", "tier1": 0, "tier2": -1}
 
-    names = _list_darling_tests(darling_bin, harness, env)
+    guest_harness = darling_guest_path(harness)
+    names = _list_darling_tests(darling_bin, guest_harness, env)
     part = partition_tests(name, names)
     print(
         f"[tier1-darling] {harness.name}: {len(part.tier1)} Tier 1 unit tests, "
@@ -404,7 +434,7 @@ def _run_darling_harness(
     )
     rc = 0
     for batch in batch_exact_filters(part.tier1):
-        res = process.run(darling_test_argv(darling_bin, harness, batch), cwd=ROOT, env=env)
+        res = process.run(darling_test_argv(darling_bin, guest_harness, batch), cwd=ROOT, env=env)
         if res.returncode != 0:
             rc = res.returncode
             break
@@ -474,21 +504,66 @@ def run_darling_tier1(
 
 
 def _tier2_pattern_lines() -> list[str]:
-    return [rule.pattern for rule in TIER2_KERNEL_SURFACE_RULES]
+    lines: list[str] = []
+    for rule in TIER2_KERNEL_SURFACE_RULES:
+        if rule.match_kind == "prefix":
+            lines.append(f"{rule.pattern.rstrip(':')}::")
+        else:
+            lines.append(rule.pattern)
+    return lines
+
+
+def _kvm_tier2_only_lines(name: str) -> list[str]:
+    bin_path = f"/tmp/work/target/debug/deps/{name}"
+    if harness_plan.is_split(Path(name)):
+        return [
+            f'if curl -fsS -o "{bin_path}" "{GUEST_HTTP_BASE}/{name}"; then',
+            f'  chmod +x "{bin_path}"',
+            f'  "{bin_path}" --list --format terse 2>/dev/null \\',
+            f'    | sed -n "s/: test$//p" > "/tmp/work/{name}.list"',
+            f'  for cat in $(awk -F:: \'{{print $1}}\' "/tmp/work/{name}.list" | sort -u); do',
+            f'    grep "^${{cat}}::" "/tmp/work/{name}.list" > "/tmp/work/{name}.${{cat}}" || true',
+            f'    if [ -s "/tmp/work/{name}.${{cat}}" ]; then',
+            f'      xargs -n 50 "{bin_path}" --test-threads=1 --exact \\',
+            f'        < "/tmp/work/{name}.${{cat}}" > "/tmp/results/{name}-${{cat}}.log" 2>&1 \\',
+            "        || TIER2_OK=1",
+            "    fi",
+            "  done",
+            "else",
+            "  TIER2_OK=1",
+            "fi",
+        ]
+    return [
+        f'if curl -fsS -o "{bin_path}" "{GUEST_HTTP_BASE}/{name}"; then',
+        f'  chmod +x "{bin_path}"',
+        f'  "{bin_path}" --test-threads=1 \\',
+        f'    > "/tmp/results/{name}.log" 2>&1 || TIER2_OK=1',
+        "else",
+        "  TIER2_OK=1",
+        "fi",
+    ]
 
 
 def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]) -> str:
-    """Emit POSIX-sh / bash-3.2 guest script for `zackees/docker-mac-x64` Tier 2."""
+    """Emit POSIX-sh / bash-3.2 guest script for `zackees/docker-mac-x64` Tier 2.
+
+    Stages binaries under `/tmp/work/target/debug/` and harnesses under
+    `/tmp/work/target/debug/deps/` with `CARGO_TARGET_DIR=/tmp/work/target` and
+    `clud`'s argv[0] alias symlinks so Rust integration helpers (like
+    `mock_agent_path()`) resolve prebuilt binaries without invoking `cargo`.
+    """
+    alias_list = " ".join(TEST_ALIASES)
     lines = [
         "#!/bin/sh",
         "set +e",
-        "mkdir -p /tmp/results /tmp/work/bin /tmp/work/tests /tmp/work/home /tmp/work/tmp",
+        "mkdir -p /tmp/results /tmp/work/target/debug/deps /tmp/work/home /tmp/work/tmp",
         "SUMMARY=/tmp/results/summary.txt",
         ': > "$SUMMARY"',
         "FAIL=0",
         "HOME=/tmp/work/home",
         "TMPDIR=/tmp/work/tmp",
-        "export HOME TMPDIR",
+        "RUST_BACKTRACE=1",
+        "export HOME TMPDIR RUST_BACKTRACE",
         "",
         "record() {",
         '  if [ -n "$3" ]; then',
@@ -503,20 +578,24 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         "ARCH=$(uname -m)",
         'if [ "$ARCH" = x86_64 ]; then record arch pass "$ARCH"; else record arch fail "$ARCH"; fi',
         "",
-        f'if curl -fsS -o /tmp/work/bin/clud "{GUEST_HTTP_BASE}/clud"; then',
-        "  chmod +x /tmp/work/bin/clud",
+        "BIN_DIR=/tmp/work/target/debug",
+        f'if curl -fsS -o "$BIN_DIR/clud" "{GUEST_HTTP_BASE}/clud"; then',
+        '  chmod +x "$BIN_DIR/clud"',
+        f"  for alias_name in {alias_list}; do",
+        '    ln -sf "$BIN_DIR/clud" "$BIN_DIR/$alias_name"',
+        "  done",
         "  record fetch_clud pass",
         "else",
         '  record fetch_clud fail "curl clud failed"',
         "fi",
         "",
-        "if [ -x /tmp/work/bin/clud ]; then",
-        "  VOUT=$(/tmp/work/bin/clud --version 2>&1)",
+        'if [ -x "$BIN_DIR/clud" ]; then',
+        '  VOUT=$("$BIN_DIR/clud" --version 2>&1)',
         '  case "$VOUT" in',
         '    "clud "*) record version pass "$VOUT" ;;',
         '    *) record version fail "$VOUT" ;;',
         "  esac",
-        "  if /tmp/work/bin/clud --help >/tmp/results/help.out 2>&1; then",
+        '  if "$BIN_DIR/clud" --help >/tmp/results/help.out 2>&1; then',
         "    record help pass",
         "  else",
         '    record help fail "clud --help failed"',
@@ -528,39 +607,37 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         "",
         f'curl -fsS -o /tmp/work/tier2-patterns.txt "{GUEST_HTTP_BASE}/tier2-patterns.txt" || true',
         "for helper in mock-agent daemon-stub clud-ctrlc-probe tap; do",
-        f'  curl -fsS -o "/tmp/work/bin/$helper" "{GUEST_HTTP_BASE}/$helper" \\',
-        '    && chmod +x "/tmp/work/bin/$helper" || true',
+        f'  curl -fsS -o "$BIN_DIR/$helper" "{GUEST_HTTP_BASE}/$helper" \\',
+        '    && chmod +x "$BIN_DIR/$helper" || true',
         "done",
-        "CLUD_TEST_BIN_DIR=/tmp/work/bin",
-        "CLUD_TEST_BINARY=/tmp/work/bin/clud",
-        "CLUD_TEST_MOCK_AGENT_BINARY=/tmp/work/bin/mock-agent",
-        "export CLUD_TEST_BIN_DIR CLUD_TEST_BINARY CLUD_TEST_MOCK_AGENT_BINARY",
+        "CARGO_TARGET_DIR=/tmp/work/target",
+        'CLUD_TEST_BIN_DIR="$BIN_DIR"',
+        'CLUD_TEST_BINARY="$BIN_DIR/clud"',
+        'CLUD_TEST_BLOCK_BAD_CMD_BINARY="$BIN_DIR/clud-block-bad-cmd"',
+        'CLUD_TEST_MOCK_AGENT_BINARY="$BIN_DIR/mock-agent"',
+        "CLUD_TEST_TIMEOUT_SCALE=4",
+        "CLUD_TEST_NO_SECRET_UI=1",
+        'PATH="$BIN_DIR:$PATH"',
+        "export CARGO_TARGET_DIR CLUD_TEST_BIN_DIR CLUD_TEST_BINARY",
+        "export CLUD_TEST_BLOCK_BAD_CMD_BINARY CLUD_TEST_MOCK_AGENT_BINARY",
+        "export CLUD_TEST_TIMEOUT_SCALE CLUD_TEST_NO_SECRET_UI PATH",
         "",
         "TIER2_OK=0",
     ]
     for name in tier2_only_names:
-        lines.extend(
-            [
-                f'if curl -fsS -o "/tmp/work/tests/{name}" "{GUEST_HTTP_BASE}/{name}"; then',
-                f'  chmod +x "/tmp/work/tests/{name}"',
-                f'  "/tmp/work/tests/{name}" --test-threads=1 \\',
-                f'    > "/tmp/results/{name}.log" 2>&1 || TIER2_OK=1',
-                "else",
-                "  TIER2_OK=1",
-                "fi",
-            ]
-        )
+        lines.extend(_kvm_tier2_only_lines(name))
     for name in harness_names:
+        bin_path = f"/tmp/work/target/debug/deps/{name}"
         lines.extend(
             [
-                f'if curl -fsS -o "/tmp/work/tests/{name}" "{GUEST_HTTP_BASE}/{name}"; then',
-                f'  chmod +x "/tmp/work/tests/{name}"',
-                f'  "/tmp/work/tests/{name}" --list --format terse 2>/dev/null \\',
+                f'if curl -fsS -o "{bin_path}" "{GUEST_HTTP_BASE}/{name}"; then',
+                f'  chmod +x "{bin_path}"',
+                f'  "{bin_path}" --list --format terse 2>/dev/null \\',
                 f'    | sed -n "s/: test$//p" > "/tmp/work/{name}.list"',
                 f'  grep -F -f /tmp/work/tier2-patterns.txt "/tmp/work/{name}.list" \\',
                 f'    > "/tmp/work/{name}.tier2" || true',
                 f'  if [ -s "/tmp/work/{name}.tier2" ]; then',
-                f'    xargs -n 50 "/tmp/work/tests/{name}" --test-threads=1 --exact \\',
+                f'    xargs -n 50 "{bin_path}" --test-threads=1 --exact \\',
                 f'      < "/tmp/work/{name}.tier2" > "/tmp/results/{name}.log" 2>&1 || TIER2_OK=1',
                 "  fi",
                 "else",
@@ -619,8 +696,65 @@ def prepare_kvm_tier2(
     return script_out
 
 
-def verify_kvm_tier2(collected_dir: Path, guest_exit_code: int) -> dict[str, str]:
-    """Verify the Tier 2 KVM guest `summary.txt` and exit code."""
+def _archive_kvm_logs(collected_dir: Path, logs_dir: Path) -> list[Path]:
+    """Copy every collected KVM guest artifact into `logs_dir/macos-kvm`."""
+    if not collected_dir.is_dir():
+        return []
+    dest = logs_dir / "macos-kvm"
+    dest.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for item in sorted(collected_dir.iterdir()):
+        if item.is_file():
+            target = dest / item.name
+            shutil.copy2(item, target)
+            copied.append(target)
+    return copied
+
+
+def _extract_failed_excerpt(text: str) -> tuple[list[str], list[str]]:
+    lines = text.splitlines()
+    failed = [m.group(1) for line in lines if (m := _RUST_TEST_FAILED.match(line))]
+    excerpt_start: int | None = None
+    for idx, line in enumerate(lines):
+        if line == "failures:" or "panicked at" in line or "... FAILED" in line:
+            excerpt_start = idx
+            break
+    if excerpt_start is None:
+        return failed, []
+    return failed, lines[excerpt_start : excerpt_start + KVM_MAX_FAILURE_LOG_LINES]
+
+
+def _print_kvm_diagnostics(collected_dir: Path, *, show_failures: bool) -> None:
+    if not collected_dir.is_dir():
+        print(f"[tier2-kvm] collected dir missing: {collected_dir}", flush=True)
+        return
+    summary_path = collected_dir / "summary.txt"
+    if summary_path.is_file():
+        print("[tier2-kvm] === summary.txt ===", flush=True)
+        print(summary_path.read_text(encoding="utf-8", errors="replace").rstrip(), flush=True)
+    for log_path in sorted(collected_dir.glob("*.log")):
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        result_lines = [line for line in text.splitlines() if line.startswith("test result:")]
+        failed, excerpt = _extract_failed_excerpt(text)
+        summary = " | ".join(result_lines) if result_lines else f"{len(text.splitlines())} lines"
+        print(f"[tier2-kvm] {log_path.name}: {summary}", flush=True)
+        if not (show_failures or failed):
+            continue
+        if failed:
+            print(f"[tier2-kvm] FAILED in {log_path.name}: {', '.join(failed)}", flush=True)
+        if excerpt:
+            print(f"::group::[tier2-kvm] failure excerpt: {log_path.name}", flush=True)
+            print("\n".join(excerpt), flush=True)
+            print("::endgroup::", flush=True)
+
+
+def verify_kvm_tier2(
+    collected_dir: Path, guest_exit_code: int, *, logs_dir: Path | None = None
+) -> dict[str, str]:
+    """Archive guest logs, print diagnostics, and verify KVM `summary.txt` + exit code."""
+    _archive_kvm_logs(collected_dir, logs_dir or LOG_DIR)
+    _print_kvm_diagnostics(collected_dir, show_failures=(guest_exit_code != 0))
+
     summary_path = collected_dir / "summary.txt"
     if not summary_path.is_file():
         raise RuntimeError(f"missing KVM guest summary at {summary_path}")
@@ -663,6 +797,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_p = sub.add_parser("verify-kvm")
     verify_p.add_argument("--collected", type=Path, required=True)
     verify_p.add_argument("--guest-exit-code", type=int, required=True)
+    verify_p.add_argument("--logs-dir", type=Path, default=LOG_DIR)
 
     args = parser.parse_args(argv)
     if args.command == "run-darling":
@@ -671,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
         prepare_kvm_tier2(args.bundle, args.share_dir, args.script_out, args.github_output)
         return 0
     try:
-        verify_kvm_tier2(args.collected, args.guest_exit_code)
+        verify_kvm_tier2(args.collected, args.guest_exit_code, logs_dir=args.logs_dir)
     except RuntimeError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

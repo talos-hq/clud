@@ -224,8 +224,9 @@ jobs:
 
       # TEST-006 Tier 1 (#3423): pure x86_64-apple-darwin Rust unit tests under
       # Darling on Linux — NO Docker/VM boot. Preinstalled on forge-darling Dell
-      # runners (#3424); falls back to pinned Darling v0.1.20260608 .deb install
-      # on ubuntu-24.04. Runs single-threaded (--test-threads=1) with HOME on tmpfs.
+      # runners (#3424); falls back to pinned Darling v0.1.20260608 debs zip
+      # (matching forge-ci/gh-runner#1801) on ubuntu-24.04. Runs single-threaded
+      # (--test-threads=1) with HOME/DPREFIX on tmpfs.
       - name: Ensure pinned Darling runtime (Tier 1 macOS unit lane)
         if: inputs.suite == 'darling-unit'
         shell: bash
@@ -236,13 +237,25 @@ jobs:
             exit 0
           fi
           darling_tag="v0.1.20260608"
+          darling_url="https://github.com/darlinghq/darling/releases/download/${darling_tag}/debs_20260608.zip"
+          darling_sha256="27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd"
           deb_dir="$RUNNER_TEMP/darling-debs"
+          zip_path="$RUNNER_TEMP/darling-debs.zip"
+          rm -rf "$deb_dir" "$zip_path"
           mkdir -p "$deb_dir"
-          url="https://github.com/darlinghq/darling/releases/download/${darling_tag}/darling_0.1.20260608.noble_amd64.deb"
-          echo "Installing pinned Darling ${darling_tag} from ${url}"
-          curl -fsSL --retry 3 --retry-delay 5 -o "$deb_dir/darling.deb" "$url"
+          echo "Installing pinned Darling ${darling_tag} from ${darling_url}"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$zip_path" "$darling_url"
+          printf '%s  %s\n' "$darling_sha256" "$zip_path" | sha256sum -c -
+          unzip -q "$zip_path" -d "$deb_dir"
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends "$deb_dir/darling.deb"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            "$deb_dir"/debs_*/darling-core_*.deb \
+            "$deb_dir"/debs_*/darling-system_*.deb \
+            "$deb_dir"/debs_*/darling-cli-gui-common_*.deb \
+            "$deb_dir"/debs_*/darling-cli-devenv-gui-stubs-common_*.deb \
+            "$deb_dir"/debs_*/darling-gui-stubs_*.deb \
+            "$deb_dir"/debs_*/darling-cli_*.deb
+          rm -rf "$deb_dir" "$zip_path"
           command -v darling
 
       - name: Run Tier 1 macOS unit tests under Darling
@@ -264,9 +277,13 @@ jobs:
           --script-out "$RUNNER_TEMP/macos-kvm-guest.sh"
           --github-output "$GITHUB_OUTPUT"
 
+      # continue-on-error so Verify Tier 2 KVM macOS results always prints
+      # summary.txt + failing guest test logs and copies collected/* into logs/
+      # before failing the job (and triggering Upload failure logs).
       - name: Run Tier 2 Darwin kernel-surface tests in KVM macOS guest
         id: macos_kvm
         if: inputs.suite == 'kvm-kernel'
+        continue-on-error: true
         uses: zackees/docker-mac-x64@0769c0bcc9367c6516da39c0a3aa4cb55988ec79 # main
         with:
           share-dir: ${{ runner.temp }}/macos-kvm-share
@@ -280,12 +297,13 @@ jobs:
           run: ${{ steps.kvm_prep.outputs.script }}
 
       - name: Verify Tier 2 KVM macOS results
-        if: inputs.suite == 'kvm-kernel'
+        if: ${{ always() && !cancelled() && inputs.suite == 'kvm-kernel' && steps.kvm_prep.outcome == 'success' }}
         shell: bash
         run: >-
           "$VENV_PY" -m ci.macos_test_tiers verify-kvm
           --collected '${{ steps.macos_kvm.outputs.workdir }}/collected'
-          --guest-exit-code '${{ steps.macos_kvm.outputs.exit-code }}'
+          --guest-exit-code '${{ steps.macos_kvm.outputs.exit-code || 1 }}'
+          --logs-dir logs
 
       - name: Diagnose Linux failure
         if: ${{ failure() && runner.os == 'Linux' }}

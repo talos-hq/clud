@@ -120,10 +120,17 @@ def test_darling_argv_enforces_single_threaded_exact_execution() -> None:
 def test_darling_env_places_home_and_prefix_on_tmpfs(tmp_path: Path) -> None:
     env = tiers.darling_env({"PATH": "/usr/bin", "USER": "ci"}, tmp_path)
     assert env["HOME"] == str(tmp_path / "home")
-    assert env["TMPDIR"] == str(tmp_path / "tmp")
+    assert env["TMPDIR"] == "/tmp"
     assert env["DPREFIX"] == str(tmp_path / "dprefix")
     assert env["CLUD_DARLING_TIER1"] == "1"
     assert env["RUST_BACKTRACE"] == "1"
+
+
+def test_darling_guest_path_prefixes_volumes_system_root(tmp_path: Path) -> None:
+    harness = tmp_path / "clud-1234"
+    guest = tiers.darling_guest_path(harness)
+    assert guest.as_posix().startswith("/Volumes/SystemRoot/")
+    assert guest.as_posix().endswith("/clud-1234")
 
 
 def test_batch_exact_filters_splits_large_lists_without_dropping_tests() -> None:
@@ -172,24 +179,41 @@ def test_kvm_tier2_prepare_and_verify_roundtrip(tmp_path: Path) -> None:
     assert "--version" in script
     assert "--help" in script
     assert "tier2-patterns.txt" in script
+    assert "CARGO_TARGET_DIR=/tmp/work/target" in script
+    assert "CLUD_TEST_BLOCK_BAD_CMD_BINARY=" in script
+    assert "clud-block-bad-cmd" in script
+    assert "/tmp/work/target/debug/deps/integration-2222" in script
     assert "script<<" in gh_out.read_text(encoding="utf-8")
 
-    # Verify collected results: happy path
+    # Verify collected results: happy path archives logs too
     collected = tmp_path / "collected"
     collected.mkdir()
+    logs_dir = tmp_path / "logs"
     (collected / "summary.txt").write_text(
         "\n".join(f"{name}=pass" for name in tiers.KVM_REQUIRED_CHECKS) + "\n",
         encoding="utf-8",
     )
-    tiers.verify_kvm_tier2(collected, guest_exit_code=0)
+    (collected / "clud-1111.log").write_text(
+        "test result: ok. 5 passed; 0 failed; 0 ignored\n",
+        encoding="utf-8",
+    )
+    tiers.verify_kvm_tier2(collected, guest_exit_code=0, logs_dir=logs_dir)
+    assert (logs_dir / "macos-kvm" / "summary.txt").is_file()
+    assert (logs_dir / "macos-kvm" / "clud-1111.log").is_file()
 
-    # Verify rejects failed check
+    # Verify rejects failed check AND archives + prints failing test diagnostics
     (collected / "summary.txt").write_text(
-        "arch=pass\nfetch_clud=pass\nversion=fail:bad\nhelp=pass\ntier2_tests=pass\n",
+        "arch=pass\nfetch_clud=pass\nversion=fail:bad\nhelp=pass\ntier2_tests=fail:1\n",
+        encoding="utf-8",
+    )
+    (collected / "integration-2222-pty.log").write_text(
+        "test pty::pty_pump::echoes ... FAILED\nfailures:\n    pty::pty_pump::echoes\n"
+        "test result: FAILED. 0 passed; 1 failed\n",
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="version"):
-        tiers.verify_kvm_tier2(collected, guest_exit_code=1)
+        tiers.verify_kvm_tier2(collected, guest_exit_code=1, logs_dir=logs_dir)
+    assert (logs_dir / "macos-kvm" / "integration-2222-pty.log").is_file()
 
 
 # ---------------------------------- Zero-step provisioning cancellation retry --
@@ -460,7 +484,14 @@ def test_ci_wires_tier1_darling_and_tier2_kvm_for_macos_x64_without_hosted_macos
     assert "ci.macos_test_tiers run-darling" in run_tests_text
     assert "ci.macos_test_tiers prepare-kvm" in run_tests_text
     assert "ci.macos_test_tiers verify-kvm" in run_tests_text
+    assert "debs_20260608.zip" in run_tests_text
+    assert tiers.DARLING_DEBS_SHA256 in run_tests_text
     assert "zackees/docker-mac-x64@" in run_tests_text
+    run_tests_doc = _load_yaml("_run-tests.yml")
+    steps_by_id = {
+        step["id"]: step for step in run_tests_doc["jobs"]["test"]["steps"] if "id" in step
+    }
+    assert steps_by_id["macos_kvm"].get("continue-on-error") is True
 
 
 def test_auto_release_retries_zero_step_provisioning_before_rollback() -> None:
