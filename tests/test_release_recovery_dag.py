@@ -226,12 +226,17 @@ CROSS_BUILD_JOBS = (
 
 @pytest.mark.parametrize("name", CROSS_BUILD_JOBS)
 def test_ci_cross_builds_survive_skipped_pool_builds(name):
-    """#3400 (WF-004): cross-build jobs need an explicit status guard so a skipped
-    `pool-builds` falls back cleanly instead of triggering a skip cascade."""
+    """#3400 (WF-004) + #3416 (GEN-036): cross-build jobs gate on fast `static-checks`
+    and carry an explicit status guard so a skipped `pool-builds` (or reused
+    `static-checks`) falls back cleanly instead of triggering a skip cascade."""
     dependencies, condition = job("ci.yml", name)
-    assert dependencies == ["static", "pool-builds"]
+    assert dependencies == ["static", "static-checks", "pool-builds"]
     assert "!cancelled()" in condition, (name, condition)
     assert "needs.static.result == 'success'" in condition, (name, condition)
+    assert (
+        "(needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')"
+        in condition
+    ), (name, condition)
 
 
 def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollback():
