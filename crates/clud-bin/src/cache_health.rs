@@ -66,6 +66,7 @@ struct Window {
     health: CacheHealth,
     totals: UsageTotals,
     last_recorded: Option<Instant>,
+    boundary_epoch: Option<u64>,
 }
 
 impl Default for Window {
@@ -76,6 +77,7 @@ impl Default for Window {
             health: CacheHealth::Cold,
             totals: UsageTotals::default(),
             last_recorded: None,
+            boundary_epoch: None,
         }
     }
 }
@@ -180,6 +182,37 @@ impl CacheHealthTracker {
         self.touch(conversation);
         self.windows
             .insert(conversation.to_string(), Window::default());
+    }
+
+    /// Synchronize `conversation`'s cache-health window with its
+    /// `ConversationHistory::boundary_epoch()` (#3396). Returns `true` when an
+    /// observed epoch advance reset an active window to a fresh `Cold` state.
+    pub fn sync_boundary_epoch(&mut self, conversation: &str, epoch: u64) -> bool {
+        self.touch(conversation);
+        let window = self.windows.entry(conversation.to_string()).or_default();
+        match window.boundary_epoch {
+            Some(previous) if epoch <= previous => false,
+            Some(_) => {
+                *window = Window {
+                    boundary_epoch: Some(epoch),
+                    ..Window::default()
+                };
+                true
+            }
+            None => {
+                let had_activity = !window.cold_turn_pending || window.health != CacheHealth::Cold;
+                if had_activity {
+                    *window = Window {
+                        boundary_epoch: Some(epoch),
+                        ..Window::default()
+                    };
+                    true
+                } else {
+                    window.boundary_epoch = Some(epoch);
+                    false
+                }
+            }
+        }
     }
 
     /// A clear applies to every main/agent conversation below its session
@@ -435,5 +468,83 @@ mod tests {
             tracker.record_at("sess-loop", LARGE, t0 + Duration::from_secs(390)),
             CacheHealth::Degraded
         );
+    }
+
+    #[test]
+    fn state_machine_idle_subagents_and_compaction_epochs_3396() {
+        let mut tracker = CacheHealthTracker::default();
+        let t0 = Instant::now();
+        let small = TokenUsage {
+            input_tokens: 8_000,
+            cached_input_tokens: 0,
+            output_tokens: 50,
+        };
+        let main = "session-sm-main";
+
+        // 1. Cold seed + healthy turns on epoch 1, then small turns across >5m idle gap.
+        let step = |tracker: &mut CacheHealthTracker, usage, secs| {
+            tracker.record_at(main, usage, t0 + Duration::from_secs(secs))
+        };
+        assert!(!tracker.sync_boundary_epoch(main, 1));
+        assert_eq!(step(&mut tracker, LARGE, 0), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, HEALTHY, 10), CacheHealth::Healthy);
+        assert_eq!(step(&mut tracker, small, 150), CacheHealth::Healthy);
+        assert_eq!(step(&mut tracker, LARGE, 360), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, LARGE, 370), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, LARGE, 380), CacheHealth::Degraded);
+
+        // 2. >=33 subagent burst must not evict or perturb main's tracker window.
+        for idx in 0..35 {
+            let agent = format!("session-sm-agent-{idx}");
+            assert!(!tracker.sync_boundary_epoch(&agent, 100 + idx as u64));
+            assert_eq!(
+                tracker.record_at(&agent, LARGE, t0 + Duration::from_secs(385)),
+                CacheHealth::Cold
+            );
+        }
+        assert_eq!(tracker.health(main), CacheHealth::Degraded);
+
+        // 3. PreCompact (epoch 2) -> summary -> SessionStart(compact) (epoch 3).
+        assert!(tracker.sync_boundary_epoch(main, 2));
+        assert_eq!(step(&mut tracker, LARGE, 390), CacheHealth::Cold);
+        assert!(tracker.sync_boundary_epoch(main, 3));
+        assert_eq!(step(&mut tracker, LARGE, 395), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, HEALTHY, 400), CacheHealth::Healthy);
+    }
+
+    #[test]
+    fn state_machine_append_rejection_route_bounce_and_monotonic_epochs_3396() {
+        let mut tracker = CacheHealthTracker::default();
+        let t0 = Instant::now();
+        let main = "session-sm-main";
+        let step = |tracker: &mut CacheHealthTracker, usage, secs| {
+            tracker.record_at(main, usage, t0 + Duration::from_secs(secs))
+        };
+
+        assert!(!tracker.sync_boundary_epoch(main, 1));
+        assert_eq!(step(&mut tracker, LARGE, 0), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, HEALTHY, 5), CacheHealth::Healthy);
+
+        // In-pipeline context_length_exceeded retry failure (epoch 4) starts Cold.
+        assert!(tracker.sync_boundary_epoch(main, 4));
+        assert_eq!(step(&mut tracker, LARGE, 10), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, HEALTHY, 15), CacheHealth::Healthy);
+
+        // History append rejection clear (epoch 5) resets Healthy -> Cold.
+        assert!(tracker.sync_boundary_epoch(main, 5));
+        assert_eq!(step(&mut tracker, LARGE, 20), CacheHealth::Cold);
+
+        // Fuse trips on 3 consecutive misses, then route switch (epoch 6) clears and recovers.
+        assert_eq!(step(&mut tracker, LARGE, 25), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, LARGE, 30), CacheHealth::Degraded);
+        assert_eq!(step(&mut tracker, LARGE, 35), CacheHealth::FuseTripped);
+        assert!(tracker.sync_boundary_epoch(main, 6));
+        assert_eq!(step(&mut tracker, LARGE, 40), CacheHealth::Cold);
+        assert_eq!(step(&mut tracker, HEALTHY, 45), CacheHealth::Healthy);
+
+        // Stale / older epochs are ignored and never regress live health.
+        assert!(!tracker.sync_boundary_epoch(main, 3));
+        assert!(!tracker.sync_boundary_epoch(main, 6));
+        assert_eq!(tracker.health(main), CacheHealth::Healthy);
     }
 }

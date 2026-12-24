@@ -9,6 +9,7 @@
 //! compaction replacement.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,6 +127,25 @@ impl ConversationKey {
     }
 }
 
+/// Fixed, non-sensitive scope label derived from a hashed conversation key
+/// (`"side"`, `"agent"`, `"fallback"`, or `"main"`), safe for forensic logs
+/// without exposing raw session identifiers (#3396).
+pub fn scope_for_key(key: &str) -> &'static str {
+    if key.contains("-side-") {
+        "side"
+    } else if key.contains("-agent-") {
+        "agent"
+    } else if key == BRIDGE_SESSION_CONVERSATION || key.starts_with("bridge-") {
+        "fallback"
+    } else {
+        "main"
+    }
+}
+
+fn is_auxiliary_key(key: &str) -> bool {
+    key.contains("-side-") || key.contains("-agent-")
+}
+
 fn digest(value: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
@@ -195,6 +215,10 @@ struct StoreInner {
 pub struct ConversationStore {
     limits: HistoryLimits,
     conversations: Arc<Mutex<StoreInner>>,
+    /// Store-wide monotonic epoch counter shared with every
+    /// [`ConversationHistory`] so creations, mutations, and post-eviction
+    /// recreations never reuse an older `boundary_epoch` (#3396).
+    epoch_counter: Arc<AtomicU64>,
 }
 
 impl Default for ConversationStore {
@@ -208,6 +232,7 @@ impl ConversationStore {
         Self {
             limits,
             conversations: Arc::new(Mutex::new(StoreInner::default())),
+            epoch_counter: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -222,9 +247,25 @@ impl ConversationStore {
         conversation_id: &str,
         operation: impl FnOnce(&mut ConversationHistory) -> Result<T, HistoryError>,
     ) -> Result<T, HistoryError> {
+        self.with_history_on_evict(conversation_id, |_| {}, operation)
+    }
+
+    /// Like [`Self::with_history`], invoking `on_evict` immediately after the
+    /// index lock is released and *before* acquiring the per-conversation lock
+    /// or running `operation` (#3396). Each evicted key is paired with a
+    /// freshly allocated monotonic `eviction_epoch` guaranteed `<` any later
+    /// recreation's epoch, so concurrent resumptions can never be clobbered
+    /// and errors in `operation` never drop eviction notifications.
+    pub fn with_history_on_evict<T>(
+        &self,
+        conversation_id: &str,
+        on_evict: impl FnOnce(&[(String, u64)]),
+        operation: impl FnOnce(&mut ConversationHistory) -> Result<T, HistoryError>,
+    ) -> Result<T, HistoryError> {
         self.with_history_until(
             conversation_id,
             Deadline::after(TURN_LOCK_BUDGET),
+            on_evict,
             operation,
         )
     }
@@ -233,12 +274,14 @@ impl ConversationStore {
         &self,
         conversation_id: &str,
         deadline: Deadline,
+        on_evict: impl FnOnce(&[(String, u64)]),
         operation: impl FnOnce(&mut ConversationHistory) -> Result<T, HistoryError>,
     ) -> Result<T, HistoryError> {
         validate_conversation_id(conversation_id)?;
-        let conversation = {
+        let (conversation, evicted) = {
             let mut store = self.lock_index()?;
-            if let Some(conversation) = store.map.get(conversation_id).cloned() {
+            let mut evicted = Vec::new();
+            let conversation = if let Some(conversation) = store.map.get(conversation_id).cloned() {
                 touch_recency(&mut store.recency, conversation_id);
                 conversation
             } else {
@@ -246,18 +289,27 @@ impl ConversationStore {
                     return Err(HistoryError::ConversationLimit);
                 }
                 while store.map.len() >= self.limits.max_conversations {
-                    if !evict_lru_idle(&mut store) {
+                    let Some(evicted_key) = evict_lru_idle(&mut store) else {
                         return Err(HistoryError::ConversationLimit);
-                    }
+                    };
+                    let eviction_epoch = self.epoch_counter.fetch_add(1, Ordering::Relaxed);
+                    evicted.push((evicted_key, eviction_epoch));
                 }
-                let conversation = Arc::new(Mutex::new(ConversationHistory::new(self.limits)));
+                let conversation = Arc::new(Mutex::new(ConversationHistory::new_with_counter(
+                    self.limits,
+                    Arc::clone(&self.epoch_counter),
+                )));
                 store
                     .map
                     .insert(conversation_id.to_string(), Arc::clone(&conversation));
                 store.recency.push_back(conversation_id.to_string());
                 conversation
-            }
+            };
+            (conversation, evicted)
         };
+        if !evicted.is_empty() {
+            on_evict(&evicted);
+        }
         let mut history = conversation
             .lock_for(deadline, TURN_HOLD_BUDGET)
             .map_err(HistoryError::Synchronization)?;
@@ -300,22 +352,23 @@ fn touch_recency(recency: &mut VecDeque<String>, conversation_id: &str) {
     recency.push_back(conversation_id.to_string());
 }
 
-fn evict_lru_idle(store: &mut StoreInner) -> bool {
-    let victim_pos = store.recency.iter().position(|key| {
+fn evict_lru_idle(store: &mut StoreInner) -> Option<String> {
+    let is_idle = |key: &String| {
         store
             .map
             .get(key)
             .is_some_and(|entry| Arc::strong_count(entry) == 1)
-    });
-    let Some(pos) = victim_pos else {
-        return false;
     };
-    if let Some(key) = store.recency.remove(pos) {
-        store.map.remove(&key);
-        true
-    } else {
-        false
-    }
+    // Prefer evicting idle side/agent conversations before `main` so a burst
+    // of >=32 subagents never silently drops `main`'s canonical history (#3396).
+    let victim_pos = store
+        .recency
+        .iter()
+        .position(|key| is_auxiliary_key(key) && is_idle(key))
+        .or_else(|| store.recency.iter().position(is_idle))?;
+    let key = store.recency.remove(victim_pos)?;
+    store.map.remove(&key);
+    Some(key)
 }
 
 /// One ordered canonical Responses transcript.
@@ -332,10 +385,14 @@ pub struct ConversationHistory {
     /// Maps sanitized or provisional downstream `tool_use_id`s back to the
     /// raw upstream `function_call.call_id` stored in canonical history (#3277).
     sanitized_call_ids: HashMap<String, String>,
-    /// Set by `replace_history` (in-pipeline `context_length_exceeded`
-    /// compaction) so the bridge marks a cache boundary even if the immediate
-    /// retry fails (#3384).
-    compacted_boundary_pending: bool,
+    /// Monotonic boundary epoch advanced automatically by every
+    /// history-invalidating mutation (`clear`, `enter_route` switch,
+    /// `replace_history`, `install_provider_compaction`, `finish_compaction`,
+    /// `begin_harness_compaction_fallback`, `finish_harness_compaction_fallback`)
+    /// so `CacheHealthTracker` synchronizes automatically without manual
+    /// boundary drift (#3396).
+    boundary_epoch: u64,
+    epoch_counter: Arc<AtomicU64>,
 }
 
 /// Positions in the harness replay, independent of assistant message text.
@@ -352,7 +409,13 @@ struct StoredItem {
 }
 
 impl ConversationHistory {
+    #[cfg(test)]
     fn new(limits: HistoryLimits) -> Self {
+        Self::new_with_counter(limits, Arc::new(AtomicU64::new(1)))
+    }
+
+    fn new_with_counter(limits: HistoryLimits, epoch_counter: Arc<AtomicU64>) -> Self {
+        let boundary_epoch = epoch_counter.fetch_add(1, Ordering::Relaxed);
         Self {
             limits,
             items: Vec::new(),
@@ -363,8 +426,22 @@ impl ConversationHistory {
             failed_turn: None,
             proxy_replay_start: None,
             sanitized_call_ids: HashMap::new(),
-            compacted_boundary_pending: false,
+            boundary_epoch,
+            epoch_counter,
         }
+    }
+
+    /// Current monotonic cache-boundary epoch for this conversation (#3396).
+    pub fn boundary_epoch(&self) -> u64 {
+        self.boundary_epoch
+    }
+
+    /// Advance the cache-boundary epoch explicitly (for example, on an
+    /// external `SessionStart(compact)` hook that arrives without a prior
+    /// `PreCompact`).
+    pub fn advance_boundary_epoch(&mut self) -> u64 {
+        self.boundary_epoch = self.epoch_counter.fetch_add(1, Ordering::Relaxed);
+        self.boundary_epoch
     }
 
     /// Enter one provider route while the conversation lock is held.
@@ -390,7 +467,7 @@ impl ConversationHistory {
         self.clear_items();
         self.reset_after_harness_compaction = false;
         self.provider_compaction_len = None;
-        self.compacted_boundary_pending = false;
+        self.advance_boundary_epoch();
     }
 
     /// Fall back from provider-side compaction to Claude's own compaction.
@@ -407,6 +484,7 @@ impl ConversationHistory {
         }
         self.reset_after_harness_compaction = true;
         self.provider_compaction_len = None;
+        self.advance_boundary_epoch();
     }
 
     /// Complete a pending harness-compaction fallback.
@@ -419,6 +497,7 @@ impl ConversationHistory {
         }
         self.clear_items();
         self.reset_after_harness_compaction = false;
+        self.advance_boundary_epoch();
         true
     }
 
@@ -430,6 +509,7 @@ impl ConversationHistory {
             self.proxy_replay_start = None;
             self.items.truncate(len);
             self.bytes = self.items.iter().map(|item| item.bytes).sum();
+            self.advance_boundary_epoch();
             return true;
         }
         self.finish_harness_compaction_fallback()
@@ -579,14 +659,8 @@ impl ConversationHistory {
         self.sanitized_call_ids.clear();
         self.record_call_id_aliases(compact_output);
         self.provider_compaction_len = None;
-        self.compacted_boundary_pending = true;
+        self.advance_boundary_epoch();
         Ok(())
-    }
-
-    /// Consume the pending compaction-boundary marker set by
-    /// [`Self::replace_history`] (#3384).
-    pub fn take_compacted_boundary(&mut self) -> bool {
-        std::mem::take(&mut self.compacted_boundary_pending)
     }
 
     /// Install a provider-side lifecycle compaction and cancel any stale
@@ -597,7 +671,6 @@ impl ConversationHistory {
         compact_output: &[Value],
     ) -> Result<(), HistoryError> {
         self.replace_history(compact_output)?;
-        self.compacted_boundary_pending = false;
         self.reset_after_harness_compaction = false;
         self.provider_compaction_len = Some(self.items.len());
         Ok(())
@@ -694,6 +767,7 @@ mod tests {
                 let result = store.with_history_until(
                     "busy",
                     Deadline::after(Duration::from_millis(10)),
+                    |_| {},
                     |_| panic!("contending operation must not run"),
                 );
                 assert_eq!(
@@ -1205,5 +1279,129 @@ mod tests {
         assert!(store
             .with_history("b", |h| Ok(h.snapshot().is_empty()))
             .unwrap());
+    }
+
+    #[test]
+    fn subagent_burst_preserves_idle_main_over_idle_agents_3396() {
+        let store = ConversationStore::default();
+        store
+            .with_history("session-burst-main", |h| {
+                h.append_successful_turn(
+                    &[item("message", serde_json::json!({"id": "main-turn"}))],
+                    &[],
+                )
+            })
+            .unwrap();
+        for idx in 0..33 {
+            let key = format!("session-burst-agent-{idx}");
+            store
+                .with_history(&key, |h| {
+                    h.append_successful_turn(
+                        &[item("message", serde_json::json!({"id": idx}))],
+                        &[],
+                    )
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .with_history("session-burst-main", |h| Ok(h.snapshot().len()))
+                .unwrap(),
+            1,
+            "idle main conversation must not be evicted before idle subagents"
+        );
+    }
+
+    #[test]
+    fn evicting_main_when_all_idle_reports_evicted_key_and_advances_epoch_3396() {
+        let store = ConversationStore::new(HistoryLimits {
+            max_conversations: 2,
+            max_items_per_conversation: 8,
+            max_bytes_per_conversation: 4096,
+        });
+        let mut evicted0 = Vec::new();
+        let first_epoch = store
+            .with_history_on_evict(
+                "session-1-main",
+                |e| evicted0.extend_from_slice(e),
+                |h| Ok(h.boundary_epoch()),
+            )
+            .unwrap();
+        assert!(evicted0.is_empty());
+        let mut evicted1 = Vec::new();
+        let _e2 = store
+            .with_history_on_evict(
+                "session-2-main",
+                |e| evicted1.extend_from_slice(e),
+                |h| Ok(h.boundary_epoch()),
+            )
+            .unwrap();
+        assert!(evicted1.is_empty());
+        // Third main session must evict the oldest idle main session and report it
+        // with a strictly newer eviction_epoch before the operation runs.
+        let mut evicted2 = Vec::new();
+        let _e3 = store
+            .with_history_on_evict(
+                "session-3-main",
+                |e| evicted2.extend_from_slice(e),
+                |h| Ok(h.boundary_epoch()),
+            )
+            .unwrap();
+        assert_eq!(evicted2.len(), 1);
+        assert_eq!(evicted2[0].0, "session-1-main");
+        assert!(evicted2[0].1 > first_epoch);
+        // Recreating session-1-main assigns a strictly newer boundary_epoch than eviction_epoch.
+        let recreated_epoch = store
+            .with_history("session-1-main", |h| Ok(h.boundary_epoch()))
+            .unwrap();
+        assert!(recreated_epoch > evicted2[0].1);
+    }
+
+    #[test]
+    fn boundary_epoch_advances_on_every_history_invalidating_mutation_3396() {
+        let store = ConversationStore::default();
+        store
+            .with_history("session-ep-main", |h| {
+                let mut epoch = h.boundary_epoch();
+                assert!(epoch >= 1);
+
+                // Normal append must NOT bump boundary_epoch.
+                h.append_successful_turn(&[item("message", serde_json::json!({"id": 1}))], &[])?;
+                assert_eq!(h.boundary_epoch(), epoch);
+
+                // Entering initial route does not invalidate; switching routes does.
+                assert!(!h.enter_route(ConversationRoute::Codex));
+                assert_eq!(h.boundary_epoch(), epoch);
+                assert!(h.enter_route(ConversationRoute::Claude));
+                assert!(h.boundary_epoch() > epoch);
+                epoch = h.boundary_epoch();
+
+                // clear() advances epoch.
+                h.clear();
+                assert!(h.boundary_epoch() > epoch);
+                epoch = h.boundary_epoch();
+
+                // replace_history() advances epoch.
+                h.replace_history(&[item("message", serde_json::json!({"id": 2}))])?;
+                assert!(h.boundary_epoch() > epoch);
+                epoch = h.boundary_epoch();
+
+                // install_provider_compaction() and finish_compaction() each advance epoch.
+                h.install_provider_compaction(&[item("message", serde_json::json!({"id": 3}))])?;
+                assert!(h.boundary_epoch() > epoch);
+                epoch = h.boundary_epoch();
+                assert!(h.finish_compaction());
+                assert!(h.boundary_epoch() > epoch);
+                epoch = h.boundary_epoch();
+
+                // Harness compaction fallback begin + finish each advance epoch.
+                h.begin_harness_compaction_fallback(false);
+                assert!(h.boundary_epoch() > epoch);
+                epoch = h.boundary_epoch();
+                assert!(h.finish_harness_compaction_fallback());
+                assert!(h.boundary_epoch() > epoch);
+                Ok(())
+            })
+            .unwrap();
     }
 }

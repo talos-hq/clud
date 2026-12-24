@@ -3112,50 +3112,74 @@ fn serve_context_compact(
     conversation_key: ConversationKey,
     cache_health: &SharedCacheHealth,
 ) {
-    let operation = conversations.with_history(&conversation_key.id, |history| {
-        let snapshot = history.snapshot();
-        if snapshot.is_empty() {
-            history.begin_harness_compaction_fallback(false);
-            return Ok(Ok(()));
-        }
-        // Claude may start compaction while a tool batch is outstanding, and
-        // some credential routes may not expose `/responses/compact`. Neither
-        // condition may block Claude's own compaction lifecycle. Fall back to
-        // a two-phase clear: retain valid history for the summary inference,
-        // discard invalid history immediately, then clear the fallback when
-        // `SessionStart(compact)` confirms Claude installed its summary.
-        let validation = crate::codex_pipeline::validate_canonical_history(&snapshot);
-        let invalid_history = validation.is_err();
-        // The canonical log omits visible proxy turns until Codex resumes.
-        // Let the harness summarize its complete transcript instead.
-        if history.proxy_replay_start().is_some() {
-            history.begin_harness_compaction_fallback(invalid_history);
-            return Ok(Ok(()));
-        }
-        let result = validation
-            .and_then(|()| {
-                build_pipeline(config, log, &conversation_key, codex_redactor(config))
-                    .map_err(PipelineError::Upstream)
-            })
-            .and_then(|pipeline| pipeline.compact_canonical_history(snapshot, shutdown))
-            .and_then(|replacement| {
-                history
-                    .install_provider_compaction(&replacement)
-                    .map_err(|error| {
-                        PipelineError::Translate(crate::codex_translate::TranslateError::Invalid(
-                            error.to_string(),
-                        ))
-                    })
-            });
-        if let Err(error) = result {
-            log_context_compact_fallback(&error, &conversation_key, log);
-            history.begin_harness_compaction_fallback(invalid_history);
-        }
-        Ok(Ok(()))
-    });
+    let operation = with_conversation_history(
+        conversations,
+        cache_health,
+        &config.status_usage,
+        log,
+        &conversation_key.id,
+        |history| {
+            let snapshot = history.snapshot();
+            if snapshot.is_empty() {
+                history.begin_harness_compaction_fallback(false);
+                sync_cache_boundary(
+                    cache_health,
+                    &config.status_usage,
+                    &conversation_key.id,
+                    history.boundary_epoch(),
+                );
+                return Ok(Ok(()));
+            }
+            // Claude may start compaction while a tool batch is outstanding, and
+            // some credential routes may not expose `/responses/compact`. Neither
+            // condition may block Claude's own compaction lifecycle. Fall back to
+            // a two-phase clear: retain valid history for the summary inference,
+            // discard invalid history immediately, then clear the fallback when
+            // `SessionStart(compact)` confirms Claude installed its summary.
+            let validation = crate::codex_pipeline::validate_canonical_history(&snapshot);
+            let invalid_history = validation.is_err();
+            // The canonical log omits visible proxy turns until Codex resumes.
+            // Let the harness summarize its complete transcript instead.
+            if history.proxy_replay_start().is_some() {
+                history.begin_harness_compaction_fallback(invalid_history);
+                sync_cache_boundary(
+                    cache_health,
+                    &config.status_usage,
+                    &conversation_key.id,
+                    history.boundary_epoch(),
+                );
+                return Ok(Ok(()));
+            }
+            let result = validation
+                .and_then(|()| {
+                    build_pipeline(config, log, &conversation_key, codex_redactor(config))
+                        .map_err(PipelineError::Upstream)
+                })
+                .and_then(|pipeline| pipeline.compact_canonical_history(snapshot, shutdown))
+                .and_then(|replacement| {
+                    history
+                        .install_provider_compaction(&replacement)
+                        .map_err(|error| {
+                            PipelineError::Translate(
+                                crate::codex_translate::TranslateError::Invalid(error.to_string()),
+                            )
+                        })
+                });
+            if let Err(error) = result {
+                log_context_compact_fallback(&error, &conversation_key, log);
+                history.begin_harness_compaction_fallback(invalid_history);
+            }
+            sync_cache_boundary(
+                cache_health,
+                &config.status_usage,
+                &conversation_key.id,
+                history.boundary_epoch(),
+            );
+            Ok(Ok(()))
+        },
+    );
     match operation {
         Ok(Ok(())) => {
-            mark_cache_boundary(cache_health, &config.status_usage, &conversation_key.id);
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Ok(Err(error)) => {
@@ -3175,16 +3199,31 @@ fn serve_context_compact_finished(
     cache_health: &SharedCacheHealth,
     status_usage: &SharedStatusUsage,
 ) {
-    let operation = conversations.with_history(&conversation_key.id, |history| {
-        Ok(history.finish_compaction())
-    });
+    let operation = with_conversation_history(
+        conversations,
+        cache_health,
+        status_usage,
+        log,
+        &conversation_key.id,
+        |history| {
+            let reset = history.finish_compaction();
+            // Even when `PreCompact` did not precede `SessionStart(compact)`,
+            // advance the epoch so the first post-compaction turn on the new
+            // prefix starts Cold (#3384, #3396).
+            if !reset {
+                history.advance_boundary_epoch();
+            }
+            sync_cache_boundary(
+                cache_health,
+                status_usage,
+                &conversation_key.id,
+                history.boundary_epoch(),
+            );
+            Ok(reset)
+        },
+    );
     match operation {
         Ok(reset) => {
-            // The summary inference between PreCompact and SessionStart(compact)
-            // consumes PreCompact's cold slot; mark a fresh boundary here so
-            // the first post-compaction turn on the new prefix starts Cold
-            // rather than triggering Degraded (#3384).
-            mark_cache_boundary(cache_health, status_usage, &conversation_key.id);
             if reset {
                 if let Some(log) = log {
                     with_log(log, |log| {
@@ -4014,22 +4053,7 @@ fn serve_unified_anthropic_proxy(
 ) -> ProxyOutcome {
     let managed_headers = match standalone_claude_headers(config, route, headers) {
         Ok(headers) => headers,
-        Err(()) => {
-            // A served caller's credential problem is reported in the shape its
-            // client speaks; an OpenAI chat caller cannot parse the Anthropic
-            // envelope.
-            if let Some(chat) = chat {
-                return write_client_error(
-                    stream,
-                    chat.dialect,
-                    503,
-                    "the served backend has no usable upstream credential",
-                    idle_timeout,
-                );
-            }
-            let _ = write_bridge_error(stream, 503);
-            return ProxyOutcome::local(503);
-        }
+        Err(()) => return write_missing_upstream_credential_error(stream, chat, idle_timeout),
     };
     let headers = managed_headers.as_deref().unwrap_or(headers);
     let provider = match route {
@@ -4057,55 +4081,54 @@ fn serve_unified_anthropic_proxy(
         .then(crate::cache_heartbeat::shared)
         .flatten()
         .and_then(|beats| beats.begin(&conversation_key.id, Instant::now()).ok());
-    let routed = conversations.with_history(&conversation_key.id, |history| {
-        // Automatic descent and recovery retain the caller's route epoch.
-        let mut route_changed = false;
-        {
-            let mut health = lock_state(cache_health)
-                .map_err(crate::codex_history::HistoryError::Synchronization)?;
-            if history.enter_route(selected_route) {
-                route_changed = true;
-                health.mark_boundary(&conversation_key.id);
-            }
-        }
-        if route_changed {
-            emit_cache_health_notice(status_usage, &conversation_key.id, CacheHealth::Cold);
-            clear_terminal_failure_notice(status_usage);
-        }
-        let mut usage = StreamingUsage::new(provider);
-        outcome = serve_anthropic_proxy(
-            stream,
-            AnthropicProxyTarget {
-                base_url,
-                path,
-                injected_api_key,
-                redaction,
-                chat,
-                sanitize_errors: config.standalone_client_auth,
-                sockets: config
-                    .standalone_client_auth
-                    .then_some(&config.standalone_upstreams),
+    let routed = with_conversation_history(
+        conversations,
+        cache_health,
+        status_usage,
+        None,
+        &conversation_key.id,
+        |history| {
+            // Automatic descent and recovery retain the caller's route epoch.
+            let route_changed = history.enter_route(selected_route);
+            sync_cache_boundary(
+                cache_health,
                 status_usage,
-            },
-            body,
-            headers,
-            idle_timeout,
-            shutdown,
-            probe,
-            &mut usage,
-        );
-        if path == "/v1/messages" {
-            if let ProxyOutcome::Committed { status } = outcome {
-                if status < 400 {
-                    retain_proxy_replay(history, body);
-                    if let Some(usage) = usage.finish() {
-                        publish_status_usage(status_usage, provider, &model, usage, "unavailable");
-                    }
-                }
+                &conversation_key.id,
+                history.boundary_epoch(),
+            );
+            if route_changed {
+                clear_terminal_failure_notice(status_usage);
             }
-        }
-        Ok(())
-    });
+            let mut usage = StreamingUsage::new(provider);
+            outcome = serve_anthropic_proxy(
+                stream,
+                AnthropicProxyTarget {
+                    base_url,
+                    path,
+                    injected_api_key,
+                    redaction,
+                    chat,
+                    sanitize_errors: config.standalone_client_auth,
+                    sockets: config
+                        .standalone_client_auth
+                        .then_some(&config.standalone_upstreams),
+                    status_usage,
+                },
+                body,
+                headers,
+                idle_timeout,
+                shutdown,
+                probe,
+                &mut usage,
+            );
+            if path == "/v1/messages"
+                && matches!(outcome, ProxyOutcome::Committed { status } if status < 400)
+            {
+                record_proxy_commit_and_usage(history, status_usage, provider, &model, body, usage);
+            }
+            Ok(())
+        },
+    );
     if let Some(flight) = heartbeat {
         let succeeded = matches!(outcome, ProxyOutcome::Committed { status } if status < 400);
         let target = succeeded
@@ -4117,6 +4140,41 @@ fn serve_unified_anthropic_proxy(
         return ProxyOutcome::local(write_history_error(stream, error, None));
     }
     outcome
+}
+
+fn write_missing_upstream_credential_error(
+    stream: &mut BridgeSocket,
+    chat: Option<ChatTranslation<'_>>,
+    idle_timeout: Duration,
+) -> ProxyOutcome {
+    // A served caller's credential problem is reported in the shape its
+    // client speaks; an OpenAI chat caller cannot parse the Anthropic
+    // envelope.
+    if let Some(chat) = chat {
+        return write_client_error(
+            stream,
+            chat.dialect,
+            503,
+            "the served backend has no usable upstream credential",
+            idle_timeout,
+        );
+    }
+    let _ = write_bridge_error(stream, 503);
+    ProxyOutcome::local(503)
+}
+
+fn record_proxy_commit_and_usage(
+    history: &mut crate::codex_history::ConversationHistory,
+    status_usage: &SharedStatusUsage,
+    provider: AnthropicUsageProvider,
+    model: &str,
+    body: &[u8],
+    usage: StreamingUsage,
+) {
+    retain_proxy_replay(history, body);
+    if let Some(usage) = usage.finish() {
+        publish_status_usage(status_usage, provider, model, usage, "unavailable");
+    }
 }
 
 /// Remember visible proxy turns that are absent from the canonical Codex log.
@@ -5588,30 +5646,27 @@ fn cache_fuse_tripped_on_entry(
     turn: &MessagesTurn<'_>,
 ) -> Result<bool, crate::codex_history::HistoryError> {
     let conversation_id = &turn.conversation_key.id;
-    let mut route_changed = false;
+    let route_changed = turn
+        .unified_route
+        .is_some_and(|route| history.enter_route(route));
+    sync_cache_boundary(
+        turn.cache_health,
+        &turn.config.status_usage,
+        conversation_id,
+        history.boundary_epoch(),
+    );
+    if route_changed {
+        clear_terminal_failure_notice(&turn.config.status_usage);
+    }
     let tripped = {
-        let mut health = lock_state(turn.cache_health)
+        let health = lock_state(turn.cache_health)
             .map_err(crate::codex_history::HistoryError::Synchronization)?;
-        if let Some(route) = turn.unified_route {
-            if history.enter_route(route) {
-                route_changed = true;
-                health.mark_boundary(conversation_id);
-            }
-        }
         if std::env::var("CLUD_CACHE_HEALTH_FUSE").ok().as_deref() == Some("0") {
             false
         } else {
             health.health(conversation_id) == CacheHealth::FuseTripped
         }
     };
-    if route_changed {
-        emit_cache_health_notice(
-            &turn.config.status_usage,
-            conversation_id,
-            CacheHealth::Cold,
-        );
-        clear_terminal_failure_notice(&turn.config.status_usage);
-    }
     Ok(tripped)
 }
 
@@ -5664,29 +5719,30 @@ fn stream_with_redaction(
 fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -> ProxyOutcome {
     let (config, log, conversation_key) = (turn.config, turn.log, turn.conversation_key);
     let mut writer = EventStreamWriter::new(stream, config);
-    let streamed = turn
-        .conversations
-        .with_history(&conversation_key.id, |history| {
+    let streamed = with_conversation_history(
+        turn.conversations,
+        turn.cache_health,
+        &config.status_usage,
+        log,
+        &conversation_key.id,
+        |history| {
             if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
             let streamed = stream_with_redaction(turn, &mut writer, history);
-            // Mark a cache boundary whenever in-pipeline compaction replaced
-            // history — even if the immediate retry errored (#3384).
-            if history.take_compacted_boundary() {
-                mark_cache_boundary(
-                    turn.cache_health,
-                    &config.status_usage,
-                    &conversation_key.id,
-                );
-            }
+            // Synchronize any in-pipeline compaction boundary BEFORE recording
+            // usage — and even if the immediate retry errored (#3384, #3396).
+            sync_cache_boundary(
+                turn.cache_health,
+                &config.status_usage,
+                &conversation_key.id,
+                history.boundary_epoch(),
+            );
             if let Ok(summary) = &streamed {
-                if summary.history_append_rejected && writer.started() {
-                    let _ = writer.finish();
-                    summary.clear_history_after_client_commit(history);
-                }
-                // This remains inside the conversation lock: a queued sibling
-                // must observe a newly armed fuse before it can reach upstream.
+                // Account this turn's usage against the pre-clear epoch first,
+                // then clear rejected history so the NEXT turn re-seeding from
+                // scratch observes the advanced `boundary_epoch` as `Cold`
+                // (#3396). All inside the conversation lock.
                 record_cache_usage(
                     turn.cache_health,
                     &config.status_usage,
@@ -5696,9 +5752,20 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                     summary.usage,
                     log,
                 );
+                if summary.history_append_rejected && writer.started() {
+                    let _ = writer.finish();
+                    summary.clear_history_after_client_commit(history);
+                    sync_cache_boundary(
+                        turn.cache_health,
+                        &config.status_usage,
+                        &conversation_key.id,
+                        history.boundary_epoch(),
+                    );
+                }
             }
             Ok(Some(streamed))
-        });
+        },
+    );
     match streamed {
         Ok(Some(Ok(summary))) => {
             report_stream_summary(turn, &summary);
@@ -5798,9 +5865,13 @@ fn report_stream_summary(turn: &MessagesTurn<'_>, summary: &crate::codex_pipelin
 /// The non-streaming half of `serve_messages`: one complete JSON response.
 fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -> ProxyOutcome {
     let (config, log, conversation_key) = (turn.config, turn.log, turn.conversation_key);
-    match turn
-        .conversations
-        .with_history(&conversation_key.id, |history| {
+    match with_conversation_history(
+        turn.conversations,
+        turn.cache_health,
+        &config.status_usage,
+        log,
+        &conversation_key.id,
+        |history| {
             if cache_fuse_tripped_on_entry(history, turn)? {
                 return Ok(None);
             }
@@ -5810,13 +5881,12 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
                 turn.shutdown,
                 history,
             );
-            if history.take_compacted_boundary() {
-                mark_cache_boundary(
-                    turn.cache_health,
-                    &config.status_usage,
-                    &conversation_key.id,
-                );
-            }
+            sync_cache_boundary(
+                turn.cache_health,
+                &config.status_usage,
+                &conversation_key.id,
+                history.boundary_epoch(),
+            );
             let completed = completed.and_then(|completion| {
                 if completion.pending_outputs_recovered > 0 {
                     log_pending_outputs_recovered(
@@ -5835,11 +5905,12 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
                 } else {
                     rendered
                 };
-                if write_response(stream, 200, "application/json", &rendered, false).is_ok() {
-                    completion.clear_history_after_client_commit(history);
-                }
-                // Keep health accounting ordered with the history mutation so a
-                // queued sibling rechecks the fuse after this turn completes.
+                let committed =
+                    write_response(stream, 200, "application/json", &rendered, false).is_ok();
+                // Account this turn's usage against the pre-clear epoch first,
+                // then clear rejected history so the NEXT turn re-seeding from
+                // scratch observes the advanced `boundary_epoch` as `Cold`
+                // (#3396).
                 record_cache_usage(
                     turn.cache_health,
                     &config.status_usage,
@@ -5849,10 +5920,20 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
                     completion.usage,
                     log,
                 );
+                if committed {
+                    completion.clear_history_after_client_commit(history);
+                    sync_cache_boundary(
+                        turn.cache_health,
+                        &config.status_usage,
+                        &conversation_key.id,
+                        history.boundary_epoch(),
+                    );
+                }
                 Ok(())
             });
             Ok(Some(completed))
-        }) {
+        },
+    ) {
         Ok(Some(Ok(()))) => ProxyOutcome::local(200),
         Ok(Some(Err(error))) => {
             log_continuation_invariant(&error, conversation_key, log);
@@ -6421,15 +6502,48 @@ fn record_cache_usage(
 const CACHE_HEALTH_TOAST_KEY: &str = "codex_cache_health";
 const TERMINAL_FAILURE_TOAST_KEY: &str = "codex_terminal_failure";
 
-fn mark_cache_boundary(
+fn sync_cache_boundary(
     cache_health: &SharedCacheHealth,
     status_usage: &SharedStatusUsage,
     conversation_id: &str,
+    boundary_epoch: u64,
 ) {
-    if let Ok(mut health) = lock_state(cache_health) {
-        health.mark_boundary(conversation_id);
+    let advanced = lock_state(cache_health)
+        .map(|mut health| health.sync_boundary_epoch(conversation_id, boundary_epoch))
+        .unwrap_or(false);
+    if advanced {
+        emit_cache_health_notice(status_usage, conversation_id, CacheHealth::Cold);
     }
-    emit_cache_health_notice(status_usage, conversation_id, CacheHealth::Cold);
+}
+
+fn with_conversation_history<T>(
+    conversations: &ConversationStore,
+    cache_health: &SharedCacheHealth,
+    status_usage: &SharedStatusUsage,
+    log: Option<&SharedBridgeLog>,
+    conversation_id: &str,
+    operation: impl FnOnce(
+        &mut crate::codex_history::ConversationHistory,
+    ) -> Result<T, crate::codex_history::HistoryError>,
+) -> Result<T, crate::codex_history::HistoryError> {
+    conversations.with_history_on_evict(
+        conversation_id,
+        |evicted| {
+            for (evicted_key, eviction_epoch) in evicted {
+                sync_cache_boundary(cache_health, status_usage, evicted_key, *eviction_epoch);
+                if let Some(log) = log {
+                    with_log(log, |log| {
+                        log.record(serde_json::json!({
+                            "ts_ms": unix_ms(),
+                            "event": "history_lru_evicted",
+                            "conversation_scope": crate::codex_history::scope_for_key(evicted_key),
+                        }))
+                    });
+                }
+            }
+        },
+        operation,
+    )
 }
 
 fn bridge_toast_sink(status_usage: Option<&SharedStatusUsage>) -> crate::toast::ToastSink {
@@ -9055,6 +9169,7 @@ Connection: close
         lock_state(&status_usage).unwrap().toast_sink =
             crate::toast::ToastSink::Hub(Arc::clone(&hub));
         let cache_health: SharedCacheHealth = Arc::new(Mutex::new(CacheHealthTracker::default()));
+        sync_cache_boundary(&cache_health, &status_usage, "sess:main", 1);
 
         emit_cache_health_notice(&status_usage, "sess:main", CacheHealth::FuseTripped);
         emit_cache_health_notice(&status_usage, "sess:agent:a1", CacheHealth::Degraded);
@@ -9067,8 +9182,8 @@ Connection: close
             crate::toast::Severity::Alert
         );
 
-        // Clearing main's boundary downgrades the visible toast to agent's expiring Warn.
-        mark_cache_boundary(&cache_health, &status_usage, "sess:main");
+        // Advancing main's boundary_epoch downgrades the visible toast to agent's expiring Warn.
+        sync_cache_boundary(&cache_health, &status_usage, "sess:main", 2);
         let downgraded = hub
             .snapshot(Instant::now())
             .unwrap()
@@ -9085,6 +9200,119 @@ Connection: close
         assert!(
             events.lock().unwrap().is_empty(),
             "unrelated session /clear must not republish active alerts"
+        );
+    }
+
+    #[test]
+    fn history_append_rejected_resets_cache_health_to_cold_for_next_turn_3396() {
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_cached_response()),   // 1: Cold (1/2 items)
+            Some(large_cached_response()),   // 2: Healthy (2/2 items)
+            Some(large_cached_response()), // 3: Healthy, 3 > 2 -> append rejected -> history.clear()
+            Some(large_uncached_response()), // 4: re-seed after clear -> MUST be Cold
+            Some(large_uncached_response()), // 5: 1st miss after Cold -> still Cold (no Degraded)
+        ]);
+        let limits = HistoryLimits {
+            max_conversations: 4,
+            max_items_per_conversation: 2,
+            max_bytes_per_conversation: 64 * 1024,
+        };
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut bridge =
+            BridgeHandle::start(bridged_config(&upstream).with_history_limits(limits)).unwrap();
+        bridge.set_toast_sink(crate::toast::ToastSink::Recorder(Arc::clone(&events)));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [("X-Claude-Code-Session-Id", "session-append-3396")];
+
+        for turn in 1..=5 {
+            let body = format!(
+                r#"{{"model":"clud-claude-codex-astra","messages":[{{"role":"user","content":"turn-{turn}"}}],"stream":false}}"#
+            );
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, &body, &headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        bridge.shutdown().unwrap();
+
+        // Confirm turn 3 genuinely cleared canonical history so turn 4 re-seeded.
+        let requests = upstream.requests();
+        let turn4_body: serde_json::Value = serde_json::from_str(
+            requests[3]
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("turn 4 upstream body"),
+        )
+        .expect("turn 4 JSON");
+        assert_eq!(
+            turn4_body["input"].as_array().unwrap().len(),
+            1,
+            "turn 4 must re-seed fresh history after turn 3 append rejection"
+        );
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "turn after history_append_rejected clear must start Cold, got toasts: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn lru_eviction_of_main_marks_cold_boundary_and_logs_history_lru_evicted_3396() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = dir.path().join("bridge.jsonl");
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_cached_response()),   // sess-1: Cold
+            Some(large_cached_response()),   // sess-1: Healthy
+            Some(large_cached_response()),   // sess-2: Cold (slots 2/2)
+            Some(large_cached_response()),   // sess-3: evicts sess-1!
+            Some(large_uncached_response()), // sess-1 resumes: MUST be Cold
+            Some(large_uncached_response()), // sess-1 1st miss after Cold -> still Cold
+        ]);
+        let limits = HistoryLimits {
+            max_conversations: 2,
+            max_items_per_conversation: 16,
+            max_bytes_per_conversation: 64 * 1024,
+        };
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut bridge = BridgeHandle::start(
+            bridged_config(&upstream)
+                .with_history_limits(limits)
+                .with_log_path(log_path.clone()),
+        )
+        .unwrap();
+        bridge.set_toast_sink(crate::toast::ToastSink::Recorder(Arc::clone(&events)));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let body = r#"{"model":"clud-claude-codex-astra","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+
+        for session in ["s1", "s1", "s2", "s3", "s1", "s1"] {
+            let reply = request(
+                addr,
+                &authorized_with_headers(
+                    "POST",
+                    "/v1/messages",
+                    &token,
+                    body,
+                    &[("X-Claude-Code-Session-Id", session)],
+                ),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        bridge.shutdown().unwrap();
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "evicted main resuming must start Cold without Degraded toast: {recorded:?}"
+        );
+        let log_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_contents.contains("\"event\":\"history_lru_evicted\"")
+                && log_contents.contains("\"conversation_scope\":\"main\""),
+            "expected history_lru_evicted log event, got: {log_contents}"
         );
     }
 
