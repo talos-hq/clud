@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: rm-protection-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -33,17 +37,10 @@ jobs:
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
 
-      - name: Ensure the native linker is installed
-        run: |
-          if ! command -v clang >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y clang
-          fi
-
       - name: Build clud and link its argv[0] aliases (#1551)
         run: |
           set -euo pipefail
-          soldr cargo build -p clud --bin clud
+          soldr cargo build --locked -p clud --bin clud
           for dir in target/debug target/x86_64-unknown-linux-gnu/debug; do
             if [ -x "$dir/clud" ]; then
               "$dir/clud" __link-aliases "$dir"

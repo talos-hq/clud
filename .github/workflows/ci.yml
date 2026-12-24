@@ -608,7 +608,7 @@ jobs:
           test -f "$DYLINT_DRIVER_PATH/nightly-2026-11-13/dylint-driver"
           ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-11-13"
           for manifest in dylints/*/Cargo.toml; do
-            (cd "$(dirname "$manifest")" && soldr cargo test)
+            soldr cargo test --locked --manifest-path "$manifest"
           done
       - name: Diagnose Linux lint failure
         if: ${{ failure() && runner.os == 'Linux' }}
@@ -617,14 +617,13 @@ jobs:
           echo "::group::Memory snapshot"; free -h || true; echo "::endgroup::"
       - name: Release Forge node cache
         if: always()
-        continue-on-error: true
         env:
           FORGE_JOB_STATUS: ${{ job.status }}
         run: |
           if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
             soldr daemon stop || true
           fi
-          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}"
+          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}" || true
 
   # ----------------------------------------------------------------- core ---
   # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost
@@ -1307,23 +1306,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      # Reconcile remote state first and retry once on an interrupted
+      # tag-created/dispatch-failed attempt without blind POST retries.
       - name: Reconcile tag and release handoff
         id: handoff
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           CI_VERIFIED: ${{ needs.ci-ok.outputs.verified }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: python -m ci.auto_tag
-      # Recover a tag-created/dispatch-failed attempt automatically. Reconcile
-      # remote state first: never blindly retry a potentially accepted POST.
-      - name: Recover interrupted release handoff
-        if: steps.handoff.outcome == 'failure'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_VERIFIED: ${{ needs.ci-ok.outputs.verified }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: python -m ci.auto_tag
+        run: |
+          if ! python -m ci.auto_tag; then
+            echo "Retrying interrupted release handoff after remote state reconciliation..."
+            python -m ci.auto_tag
+          fi
 
   # ---------------------------------------------------------- nightly-report --
   # Turns the nightly run's verdict into one tracking issue (#1849): opened

@@ -68,10 +68,8 @@ def test_bursts_retain_main_runs_and_retry_without_blind_post_retries():
         "cancel-in-progress": False,
     }
     first = next(s for s in job["steps"] if s.get("id") == "handoff")
-    recovery = job["steps"][-1]
-    assert first["continue-on-error"] is True
-    assert recovery["if"] == "steps.handoff.outcome == 'failure'"
-    assert recovery["run"] == first["run"]
+    assert "continue-on-error" not in first
+    assert first["run"].count("python -m ci.auto_tag") == 2
     preflight = workflow("auto-release.yml")["jobs"]["preflight"]
     assert preflight["steps"][0]["with"]["ref"] == "${{ github.sha }}"
 

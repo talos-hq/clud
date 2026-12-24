@@ -202,7 +202,7 @@ def test_auto_release_emits_channel_agnostic_stable_release_dispatch():
     release = load(WORKFLOWS / "auto-release.yml")
     job = release["jobs"]["notify-stable-release"]
     assert job["needs"] == ["preflight", "released-acceptance-gate"]
-    assert job["continue-on-error"] is True
+    assert "continue-on-error" not in job
     assert not channel_hits(job), "dispatch job must remain channel-agnostic (DD-223)"
     token_step = next(s for s in job["steps"] if s.get("id") == "dispatch-app")
     assert token_step["uses"].startswith("actions/create-github-app-token@")
@@ -307,7 +307,7 @@ def test_homebrew_tap_noop_needs_no_credential_and_missing_app_is_named():
     steps = load(WORKFLOWS / "homebrew-tap.yml")["jobs"]["update-tap"]["steps"]
     token = tap_step("tap-app")
     assert token["if"] == "steps.diff.outputs.changed == 'true'"
-    assert token["continue-on-error"] is True
+    assert "continue-on-error" not in token
     explain = next(s for s in steps if s.get("name") == "Explain a missing tap credential")
     assert "Install the clud-refresh GitHub App on talos-hq/homebrew-tap" in explain["run"]
     assert "exit 1" in explain["run"]

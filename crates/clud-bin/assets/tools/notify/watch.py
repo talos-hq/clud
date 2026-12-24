@@ -576,7 +576,7 @@ def cmd_poll(args: argparse.Namespace) -> int:
 
 def cmd_loop(args: argparse.Namespace) -> int:
     creds = telegram_creds(args.telegram_env)
-    while True:
+    while True:  # ci-lint: allow GHAPI-001 exits when active==0 (terminal PRs removed)
         active, _ = poll_once(args)
         if active == 0:
             return 0

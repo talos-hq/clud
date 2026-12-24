@@ -2,4 +2,12 @@
 set -euo pipefail
 
 uv sync --frozen --group dev --no-install-project 2>/dev/null || uv sync --group dev --no-install-project
-exec uv run --no-editable -m ci.build_wheel --dev "$@"
+if [[ -x .venv/Scripts/python.exe ]]; then
+    VENV_PY=.venv/Scripts/python.exe
+elif [[ -x .venv/bin/python ]]; then
+    VENV_PY=.venv/bin/python
+else
+    echo "build: could not find .venv/{Scripts,bin}/python after uv sync" >&2
+    exit 1
+fi
+exec "$VENV_PY" -m ci.build_wheel --dev "$@"

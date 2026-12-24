@@ -152,8 +152,10 @@ def test_unchanged_public_prerelease_is_accepted():
 
 def test_workflow_resume_still_runs_full_ci_and_public_acceptance():
     text = Path(".github/workflows/auto-release.yml").read_text()
+    preflight = Path("ci/release_preflight.py").read_text()
     assert "resume_run_id:" in text
-    assert "release_resume.validate_run" in text
+    assert "python -m ci.release_preflight" in text
+    assert "release_resume.validate_run" in preflight
     assert "python -m ci.release_resume" in text
     assert "artifact_run: ${{ steps.meta.outputs.artifact_run }}" in text
     assert "candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}" in text

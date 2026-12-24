@@ -41,7 +41,8 @@ permissions:
 jobs:
   preflight:
     name: Preflight
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       candidate_sha: ${{ steps.meta.outputs.candidate_sha }}
@@ -68,119 +69,8 @@ jobs:
           RESUME_RUN_ID: ${{ inputs.resume_run_id }}
           NOTARIZE_ONLY: ${{ inputs.notarize_only }}
         run: |
-          python - <<'PY'
-          import json
-          import os
-          import subprocess
-          import sys
-          import tomllib
-          from pathlib import Path
-
-          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
-          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          workspace_version = cargo["workspace"]["package"]["version"]
-          project_version = pyproject["project"]["version"]
-
-          if workspace_version != project_version:
-              sys.exit(
-                  f"Version mismatch: Cargo.toml workspace={workspace_version}, "
-                  f"pyproject.toml project={project_version}"
-              )
-          version = workspace_version
-
-          event_name = os.environ["GITHUB_EVENT_NAME"]
-          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-          if event_name == "push" and ref_type == "tag":
-              raw_tag = os.environ["GITHUB_REF_NAME"]
-              checkout_ref = raw_tag
-          else:
-              raw_tag = os.environ.get("RAW_TAG", "").strip() or version
-              checkout_ref = os.environ.get("GITHUB_SHA", "")
-
-          if event_name == "workflow_dispatch" and ref_type == "tag":
-              if raw_tag != os.environ["GITHUB_REF_NAME"]:
-                  sys.exit("Dispatch tag input must equal the selected tag ref")
-              checkout_ref = raw_tag
-
-          candidate_sha = subprocess.check_output(
-              ["git", "rev-parse", "HEAD"], text=True
-          ).strip()
-          if os.environ.get("NOTARIZE_ONLY") == "true":
-              # Proof run: no tag, release or recovery state is consulted
-              # because nothing downstream of it publishes.
-              if os.environ.get("RAW_TAG", "").strip() or os.environ.get("RESUME_RUN_ID", "").strip():
-                  sys.exit("notarize_only takes no tag or resume_run_id")
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-                  fh.write(f"checkout_ref={candidate_sha}\n")
-                  fh.write(f"candidate_sha={candidate_sha}\n")
-                  fh.write(f"release_tag=notarize-proof-{version}\n")
-                  fh.write(f"version={version}\n")
-                  fh.write(f"artifact_run={os.environ['GITHUB_RUN_ID']}\n")
-              print(f"notarize_only proof run of {candidate_sha} (version {version})")
-              sys.exit(0)
-          existing_tag = subprocess.run(
-              ["git", "rev-parse", "--verify", f"refs/tags/{raw_tag}^{{commit}}"],
-              capture_output=True,
-              text=True,
-          )
-          resume_run_id = os.environ.get("RESUME_RUN_ID", "").strip()
-          artifact_run = os.environ["GITHUB_RUN_ID"]
-          if resume_run_id:
-              from ci import release_resume
-              if existing_tag.returncode != 0:
-                  sys.exit("Recovery requires the unchanged original tag")
-              tagged_sha = existing_tag.stdout.strip()
-              release_resume.validate_run(resume_run_id, raw_tag, tagged_sha)
-              release_resume.validate_harness(tagged_sha, candidate_sha)
-              candidate_sha = tagged_sha
-              checkout_ref = tagged_sha
-              artifact_run = resume_run_id
-
-          if existing_tag.returncode == 0 and existing_tag.stdout.strip() != candidate_sha and not resume_run_id:
-              sys.exit(f"Tag {raw_tag!r} points to a different candidate SHA")
-
-          normalized = raw_tag[1:] if raw_tag.startswith("v") else raw_tag
-          if normalized != version:
-              sys.exit(
-                  f"Tag {raw_tag!r} does not match workspace version {version!r}. "
-                  "Bump Cargo.toml [workspace.package].version and pyproject.toml "
-                  "[project].version, commit, and re-tag."
-              )
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          seen = set()
-          for candidate in (raw_tag, normalized, f"v{normalized}"):
-              if not candidate or candidate in seen:
-                  continue
-              seen.add(candidate)
-              result = subprocess.run(
-                  ["gh", "api", f"repos/{repo}/releases/tags/{candidate}"],
-                  capture_output=True,
-                  text=True,
-              )
-              if result.returncode == 0 and result.stdout.strip():
-                  data = json.loads(result.stdout)
-                  if data.get("published_at"):
-                      if resume_run_id and candidate == raw_tag and data.get("prerelease") is True and not data.get("draft"):
-                          continue
-                      sys.exit(
-                          f"Release {candidate} is already published at "
-                          f"{data['published_at']} -- refusing to re-publish."
-                      )
-
-          out_path = os.environ["GITHUB_OUTPUT"]
-          with open(out_path, "a", encoding="utf-8") as fh:
-              fh.write(f"checkout_ref={checkout_ref}\n")
-              fh.write(f"candidate_sha={candidate_sha}\n")
-              fh.write(f"release_tag={raw_tag}\n")
-              fh.write(f"version={version}\n")
-              fh.write(f"artifact_run={artifact_run}\n")
-
-          print(
-              f"Resolved release tag={raw_tag} version={version} "
-              f"ref={checkout_ref}"
-          )
-          PY
+          python -m pip install --quiet running-process==4.10.1
+          python -m ci.release_preflight
 
       - name: Download original immutable public state for recovery
         if: inputs.resume_run_id != ''
@@ -233,6 +123,7 @@ jobs:
     name: Snapshot prior public stable release and Pages pointer
     needs: [preflight, full-ci-gate]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -276,6 +167,7 @@ jobs:
       always() && !cancelled() && needs.preflight.result == 'success' &&
       (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       build: ${{ steps.matrix.outputs.build }}
       static_musl: ${{ steps.matrix.outputs.static_musl }}
@@ -647,6 +539,7 @@ jobs:
     name: Execute release static musl ARM64
     needs: [preflight, build-static-musl]
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -673,7 +566,8 @@ jobs:
       (inputs.resume_run_id || (needs.build.result == 'success' && needs.wheel-smoke.result == 'success' && needs.windows-signature-smoke.result == 'success' &&
       needs.sign-macos.result == 'success' && needs.notarize-macos.result == 'success' && needs.macos-signature-smoke.result == 'success' &&
       needs.package-macos.result == 'success' && needs.macos-installer-gate.result == 'success'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: pypi
     permissions:
       contents: read
@@ -729,7 +623,8 @@ jobs:
       needs.sign-macos.result == 'success' && needs.notarize-macos.result == 'success' && needs.macos-signature-smoke.result == 'success' &&
       needs.package-macos.result == 'success' && needs.macos-installer-gate.result == 'success' &&
       needs.build-static-musl.result == 'success' && needs.verify-static-musl-arm64.result == 'success'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
       actions: read
@@ -906,6 +801,7 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.publish-release.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -938,6 +834,7 @@ jobs:
       needs.snapshot-public.result == 'success' &&
       needs.publish-candidate-catalog.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
@@ -1026,6 +923,7 @@ jobs:
     if: ${{ always() && !inputs.notarize_only }}
     needs: verify-candidate-installer
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Reject a failed or skipped reusable matrix
         env:
@@ -1040,6 +938,7 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.candidate-acceptance-gate.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -1064,6 +963,7 @@ jobs:
       needs.publish-pypi.result == 'success' &&
       needs.verify-prior-public.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -1130,6 +1030,7 @@ jobs:
       always() && !cancelled() && !inputs.notarize_only &&
       needs.build-install-site.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       pages: write
       id-token: write
@@ -1143,27 +1044,10 @@ jobs:
         with:
           artifact_name: ${{ needs.build-install-site.outputs.pages_artifact }}
       - name: Confirm public Pages are visible
-        run: |
-          mkdir -p public-site/install public-site/releases
-          expected='${{ needs.build-install-site.outputs.public_digest }}'
-          for attempt in $(seq 1 12); do
-            actual=fetch-failed
-            if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/index.html -o public-site/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/index.html -o public-site/install/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/install/manifest.json -o public-site/install/manifest.json &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/releases/index.html -o public-site/releases/index.html &&
-               curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 https://talos-hq.github.io/clud/releases/manifest.json -o public-site/releases/manifest.json; then
-              actual=$(sha256sum public-site/index.html public-site/install/index.html public-site/install/manifest.json public-site/releases/index.html public-site/releases/manifest.json | cut -d ' ' -f 1 | sha256sum | cut -d ' ' -f 1)
-              if [ "$actual" = "$expected" ]; then
-                python -m installer.verify_site public-site
-                exit 0
-              fi
-            fi
-            echo "Waiting for Pages propagation ($attempt/12): $actual"
-            sleep 5
-          done
-          echo '::error::Public installer Pages never matched the staged artifact' >&2
-          exit 1
+        run: >-
+          python -m ci.verify_pages_propagation
+          --mode install
+          --expected-digest '${{ needs.build-install-site.outputs.public_digest }}'
       - name: Let cached installer catalogs expire across regions
         # Pages serves the catalog with max-age=600. The deployment runner can
         # see the new bytes while a native acceptance runner still sees the old
@@ -1178,6 +1062,7 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.deploy-install-site.result == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -1213,6 +1098,7 @@ jobs:
     if: ${{ always() && !inputs.notarize_only }}
     needs: verify-published-installer
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Reject a failed or skipped reusable matrix
         env:
@@ -1229,7 +1115,6 @@ jobs:
       always() && !cancelled() && !inputs.notarize_only &&
       needs.preflight.result == 'success' &&
       needs.released-acceptance-gate.result == 'success'
-    continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1237,6 +1122,7 @@ jobs:
     steps:
       - name: Mint repository-dispatch App token
         id: dispatch-app
+        if: vars.CLUD_REFRESH_APP_ID != ''
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
         with:
           app-id: ${{ vars.CLUD_REFRESH_APP_ID }}
@@ -1244,19 +1130,23 @@ jobs:
           owner: talos-hq
           repositories: clud
       - name: Dispatch stable-release-accepted event
+        if: steps.dispatch-app.outputs.token != ''
         env:
           GH_TOKEN: ${{ steps.dispatch-app.outputs.token }}
           RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
-          jq -n --arg tag "$RELEASE_TAG" \
+          if ! jq -n --arg tag "$RELEASE_TAG" \
             '{event_type: "stable-release-accepted", client_payload: {tag: $tag}}' \
-            | gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input -
+            | gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input -; then
+            echo "::warning::Failed to emit stable-release-accepted dispatch for $RELEASE_TAG; release itself succeeded"
+          fi
 
   rollback-public:
     name: Restore previous public stable after post-promotion failure
     if: always() && !inputs.notarize_only && needs.publish-pypi.result == 'success' && needs.released-acceptance-gate.result != 'success'
     needs: [preflight, publish-pypi, promote-release, deploy-install-site, verify-promoted-public, verify-published-installer, released-acceptance-gate]
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: write
       pages: write
@@ -1294,11 +1184,12 @@ jobs:
           name: github-pages-rollback-${{ github.run_attempt }}
           path: site
       - id: rollback-pages
-        continue-on-error: true
         uses: actions/deploy-pages@v4
         with:
           artifact_name: github-pages-rollback-${{ github.run_attempt }}
-      - name: Demote exact failed release and restore prior latest release
+      - id: demote-release
+        name: Demote exact failed release and restore prior latest release
+        if: steps.rollback-pages.outcome == 'success' || steps.rollback-pages.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
@@ -1306,6 +1197,7 @@ jobs:
           release-state/candidate-public-state.json
           --pages-deploy-outcome "${{ steps.rollback-pages.outcome }}"
       - name: Prove public prior pointer is restored
+        if: steps.demote-release.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
