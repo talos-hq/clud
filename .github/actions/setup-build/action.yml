@@ -110,12 +110,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       if: inputs.sync-python == 'true'
       with:
         python-version: "3.11"
 
-    - uses: astral-sh/setup-uv@v5
+    - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       with:
         version: "0.12.19"
         enable-cache: false
@@ -241,7 +241,7 @@ runs:
       run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
 
     - name: Setup soldr
-      uses: forge-ci/setup-soldr@8c656d965ab303ec48d99d1c57bc00c9e7ad453a # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
+      uses: forge-ci/setup-soldr@4e36f66d57768af8bb8ad83add80fd092fee4ef3 # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
       env:
         # Must be exported for THIS step, not just declared as an input:
         # setup-soldr's managed-tool lookups read it from the environment. A

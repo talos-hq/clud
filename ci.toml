@@ -96,8 +96,43 @@ workflows         = { "ci.yml" = ["pull_request", "push:main", "merge_group", "s
 # main`, in ci.yml). It is granted here per job rather than relying on ci.yml's
 # top-level `actions: write`, so the grant does not reach the `static` job,
 # which checks out untrusted pull-request heads.
-permissions        = { "actions: write" = ["cache-maint", "cancel-superseded", "queue-cache-janitor"], "id-token: write" = ["lint-pool"] }
-actions           = ["actions/checkout", "actions/upload-artifact", "actions/download-artifact", "forge-ci/setup-soldr", "forge-ci/ci.yml", "astral-sh/setup-uv"]
+secrets = [
+  "APPLE_NOTARY_PASSWORD",
+  "APPLE_NOTARY_USER",
+  "APPLE_TEAM_ID",
+  "AZURE_CLIENT_ID",
+  "AZURE_SIGNING_ACCOUNT",
+  "AZURE_SIGNING_ENDPOINT",
+  "AZURE_SIGNING_PROFILE",
+  "AZURE_SIGN_PUBLISHER",
+  "AZURE_TENANT_ID",
+  "CLUD_REFRESH_APP_PRIVATE_KEY",
+  "MACOS_SIGNING_CERT",
+  "MACOS_SIGNING_CERT_PASSWORD",
+  "MACOS_SIGNING_IDENTITY",
+  "SOLDR_S3_CACHE_ACCESS_KEY",
+  "SOLDR_S3_CACHE_SECRET_KEY",
+]
+actions = [
+  "actions/cache",
+  "actions/checkout",
+  "actions/configure-pages",
+  "actions/create-github-app-token",
+  "actions/deploy-pages",
+  "actions/download-artifact",
+  "actions/github-script",
+  "actions/setup-node",
+  "actions/setup-python",
+  "actions/upload-artifact",
+  "actions/upload-pages-artifact",
+  "astral-sh/setup-uv",
+  "azure/login",
+  "cachix/install-nix-action",
+  "forge-ci/ci.yml",
+  "forge-ci/setup-soldr",
+  "pypa/gh-action-pypi-publish",
+  "softprops/action-gh-release",
+]
 # The unversioned interpreter only: ci/banned_python3.py bans the
 # version-suffixed spelling in every tracked file (including this one), and
 # clud's workflows invoke the unversioned form throughout.
@@ -106,6 +141,73 @@ setup-soldr       = { only-in = ".github/actions/setup-build", require = { save-
 setup-uv          = { require = { save-cache = "plan" } }
 platform-selector = "ci/ci_matrix.py"
 platform-code     = ["ci/platform/**"]
+
+[allow.permissions]
+"actions: write" = [
+  "auto-tag",
+  "build",
+  "build-linux-arm",
+  "build-linux-x64",
+  "build-macos-arm",
+  "build-macos-x64",
+  "build-site",
+  "build-static-musl",
+  "build-windows-arm",
+  "build-windows-x64",
+  "cache-maint",
+  "cancel-superseded",
+  "candidate-build",
+  "full-ci-gate",
+  "lint",
+  "queue-cache-janitor",
+  "resolver-unit",
+  "rm-protection",
+  "verify-candidate-installer",
+  "verify-published-installer",
+]
+"contents: write" = [
+  "auto-tag",
+  "full-ci-gate",
+  "promote-release",
+  "publish-candidate-catalog",
+  "publish-release",
+  "publish-release-fallback",
+  "rollback-public",
+]
+"id-token: write" = [
+  "build",
+  "build-linux-arm",
+  "build-linux-x64",
+  "build-macos-arm",
+  "build-macos-x64",
+  "build-static-musl",
+  "build-windows-arm",
+  "build-windows-x64",
+  "candidate-build",
+  "deploy-install-site",
+  "deploy-site",
+  "full-ci-gate",
+  "lint-pool",
+  "pool-builds",
+  "pool-release",
+  "publish-pypi",
+  "rollback-public",
+  "test",
+  "test-linux-arm",
+  "test-linux-x64-harness",
+  "test-linux-x64-integration",
+  "test-linux-x64-unit",
+  "test-macos-arm",
+  "test-macos-x64",
+  "test-windows-arm",
+  "test-windows-x64",
+  "verify-candidate-installer",
+  "verify-published-installer",
+  "wheel-smoke",
+]
+"issues: write" = ["full-ci-gate", "nightly-report"]
+"pages: write" = ["build-install-site", "build-site", "deploy-install-site", "deploy-site", "rollback-public"]
+"pull-requests: read" = ["full-ci-gate", "static"]
 
 [publish]
 pypi = { auth = "oidc", environment = "pypi", mode = "mock" }
@@ -122,3 +224,49 @@ pypi = { auth = "oidc", environment = "pypi", mode = "mock" }
 extends   = "minimal"
 cache     = "write"
 pre-prune = true
+
+# Scoped per-job `id-token: write` OIDC consumers not yet recognized natively by
+# ci-lint's SEC-002 publisher predicate (Signal pool-select, Forge artifact
+# transfer, GitHub Pages deploy-pages, Azure Trusted Signing, and `publish-pypi`).
+# Top-level permissions in every workflow remain <= { contents: read, actions: read }.
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/_run-tests.yml"
+reason  = "jobs.test mints scoped GitHub OIDC tokens for ephemeral artifacts.forge-ci.com bundle fetches"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/auto-release.yml"
+reason  = "Release jobs mint scoped OIDC tokens for PyPI (publish-pypi), GitHub Pages (deploy-install-site, rollback-public), Azure Trusted Signing (build), and reusable workflow callers"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/ci.yml"
+reason  = "Per-job OIDC grants strictly for Signal pool-select (lint-pool, pool-builds) and Forge artifact transfer on build-*/test-* reusable workflow callers; top-level permissions are read-only"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/install-pages.yml"
+reason  = "jobs.deploy-site requires id-token: write for actions/deploy-pages inside environment: github-pages"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/installer-check.yml"
+reason  = "jobs.candidate-build forwards scoped id-token: write to _build-target.yml on ci-full PRs"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/model-pages.yml"
+reason  = "jobs.deploy-site requires id-token: write for actions/deploy-pages inside environment: github-pages"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"

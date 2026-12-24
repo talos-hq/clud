@@ -730,11 +730,18 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
         encoding="utf-8"
     )
 
-    # Top-level CI permissions grant OIDC without dropping existing scopes.
+    # Top-level CI permissions are least-privilege (SEC-002); OIDC id-token: write
+    # is scoped per job on the build/test reusable workflows and callers.
     top_perms = ci_yml.split("permissions:\n", 1)[1].split("\njobs:\n", 1)[0]
     assert "contents: read" in top_perms
-    assert "actions: write" in top_perms
-    assert "id-token: write" in top_perms
+    assert "actions: read" in top_perms
+    assert "actions: write" not in top_perms
+    assert "id-token: write" not in top_perms
+    assert "id-token: write" in build_yml.split("\njobs:\n", 1)[1]
+    run_tests_yml = (repo_root / ".github" / "workflows" / "_run-tests.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "id-token: write" in run_tests_yml.split("\njobs:\n", 1)[1]
 
     # Producer: _build-target.yml uploads via OIDC with fail-open GitHub Artifacts fallback.
     upload_section = build_yml.split("- name: Upload bundle\n", 1)[1].split(
@@ -750,7 +757,7 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
     assert "--ttl-secs 21600" in upload_section
     assert "--fallback-direct" in upload_section
     assert "steps.forge-bundle-upload.outputs.uploaded != 'true'" in upload_section
-    assert "uses: actions/upload-artifact@v4" in upload_section
+    assert "uses: actions/upload-artifact@" in upload_section
 
     # Consumer: setup-exec fetches via OIDC with fail-open GitHub Artifacts fallback.
     fetch_section = setup_exec.split("- name: Download bundle from Forge artifact cache\n", 1)[
@@ -766,7 +773,7 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
     assert "--out bundle-archive" in fetch_section
     assert "--extract" in fetch_section
     assert "steps.forge-bundle-fetch.outputs.fetched != 'true'" in fetch_section
-    assert "uses: actions/download-artifact@v4" in fetch_section
+    assert "uses: actions/download-artifact@" in fetch_section
 
 
 def test_native_compress_forwarding_and_v04_fallback(

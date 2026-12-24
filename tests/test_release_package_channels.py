@@ -180,16 +180,14 @@ def test_homebrew_tap_triggers_only_after_a_stable_release_or_by_dispatch():
     tap = load(WORKFLOWS / "homebrew-tap.yml")
     triggers = tap[True]  # PyYAML reads the bare `on` key as boolean true.
     assert set(triggers) == {
-        "workflow_run",
         "repository_dispatch",
         "release",
         "workflow_dispatch",
     }
-    # Auto Release promotes with GITHUB_TOKEN, which starts no `release` run,
-    # and workflow_run does not fire across all release dispatch paths (e.g.
-    # tag-ref workflow_dispatch); Auto Release emits a channel-agnostic
-    # `stable-release-accepted` repository_dispatch after acceptance passes.
-    assert triggers["workflow_run"] == {"workflows": ["Auto Release"], "types": ["completed"]}
+    # Auto Release promotes with GITHUB_TOKEN, which starts no `release` run;
+    # Auto Release emits a channel-agnostic `stable-release-accepted`
+    # repository_dispatch after acceptance passes (no SEC-003 workflow_run).
+    assert "workflow_run" not in triggers
     assert triggers["repository_dispatch"] == {"types": ["stable-release-accepted"]}
     # `released` fires only for stable releases, never a prerelease.
     assert triggers["release"] == {"types": ["released"]}
@@ -225,20 +223,11 @@ def test_homebrew_tap_publishes_only_a_stable_release():
     assert '"false false"' in resolve, "drafts and prereleases must be refused"
 
 
-def test_homebrew_tap_workflow_run_publishes_the_runs_own_tag():
-    # Auto Release 44677702052 (2.8.69) has head_branch "2.8.69", but the tap
-    # run it started read releases/latest a few minutes after promotion, got
-    # 2.8.68 and pushed nothing. The tag comes from the run, never from latest.
+def test_homebrew_tap_dispatched_publishes_the_runs_own_tag():
     step = tap_step("tag")
-    assert step["env"]["RUN_TAG"] == "${{ github.event.workflow_run.head_branch }}"
-    assert step["env"]["RUN_CONCLUSION"] == "${{ github.event.workflow_run.conclusion }}"
     assert step["env"]["REPO_DISPATCH_TAG"] == "${{ github.event.client_payload.tag }}"
     assert "releases/latest" not in step["run"]
-    assert 'tag="$RUN_TAG"' in step["run"]
     assert 'tag="$REPO_DISPATCH_TAG"' in step["run"]
-    assert '[ "$RUN_CONCLUSION" = success ] || skip' in step["run"], (
-        "a failed or rolled-back release run must leave the tap alone"
-    )
     assert 'tag="$EVENT_TAG"' in step["run"]
     assert 'tag="$DISPATCH_TAG"' in step["run"]
 
@@ -247,7 +236,7 @@ def formula(tag):
     return f'url "https://github.com/talos-hq/clud/releases/download/{tag}/clud-{tag}-x"\n'
 
 
-def run_compare(tmp_path, monkeypatch, tag, published, event="workflow_run"):
+def run_compare(tmp_path, monkeypatch, tag, published, event="repository_dispatch"):
     script = tap_step("diff")["run"]
     body = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     (tmp_path / "clud.rb").write_text(formula(tag))
@@ -267,7 +256,7 @@ def run_compare(tmp_path, monkeypatch, tag, published, event="workflow_run"):
     return out.read_text()
 
 
-@pytest.mark.parametrize("event", ["workflow_run", "repository_dispatch"])
+@pytest.mark.parametrize("event", ["release", "repository_dispatch"])
 @pytest.mark.parametrize(
     ("tag", "published", "changed"),
     [
@@ -293,7 +282,7 @@ def test_homebrew_tap_dispatched_downgrade_fails(tmp_path, monkeypatch):
 
 def test_homebrew_tap_renders_from_the_tags_own_sha256sums_and_generator():
     steps = load(WORKFLOWS / "homebrew-tap.yml")["jobs"]["update-tap"]["steps"]
-    checkout = next(s for s in steps if s.get("uses") == "actions/checkout@v4")
+    checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["ref"] == "refs/tags/${{ steps.tag.outputs.tag }}"
     render = next(s for s in steps if s.get("name", "").startswith("Render Formula/clud.rb"))
     assert render["env"]["RELEASE_TAG"] == "${{ steps.tag.outputs.tag }}"

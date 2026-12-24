@@ -19,8 +19,10 @@ def test_pages_deployment_selects_one_artifact_after_a_rerun(
 ) -> None:
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
     jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)", text))
-    upload = jobs[upload_job].split("uses: actions/upload-pages-artifact@v3\n", 1)[1]
-    deploy = jobs[deploy_job].split("uses: actions/deploy-pages@v4\n", 1)[1]
+    upload = re.split(
+        r"uses: actions/upload-pages-artifact@[^\n]+\n", jobs[upload_job], maxsplit=1
+    )[1]
+    deploy = re.split(r"uses: actions/deploy-pages@[^\n]+\n", jobs[deploy_job], maxsplit=1)[1]
     upload_inputs = upload.split("\n      - ", 1)[0]
     deploy_inputs = deploy.split("\n      - ", 1)[0]
     upload_name = re.search(r"(?m)^          name: (.+)$", upload_inputs)
@@ -156,9 +158,9 @@ def test_release_workflow_gates_every_publish_path() -> None:
     # #3116: Pages rollback must stage & deploy BEFORE demoting GitHub Releases,
     # pass the deploy outcome to rollback, and always report channel sync state.
     assert "--exclude-tag" in rollback_block
-    assert rollback_block.index("uses: actions/deploy-pages@v4") < rollback_block.index(
-        "python -m ci.public_release rollback"
-    )
+    assert rollback_block.index(
+        "uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e"
+    ) < rollback_block.index("python -m ci.public_release rollback")
     assert "--pages-deploy-outcome" in rollback_block
     assert "python -m ci.public_release report-channels" in rollback_block
     assert "name: Execute release static musl ARM64" in text
