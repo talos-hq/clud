@@ -1250,6 +1250,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         "#!/bin/sh",
         "set +e",
         "mkdir -p /tmp/results /tmp/work/target/debug/deps /tmp/work/home /tmp/work/tmp",
+        "mkdir -p /tmp/work/secret-store && chmod 700 /tmp/work/secret-store",
         "SUMMARY=/tmp/results/summary.txt",
         ': > "$SUMMARY"',
         "FAIL=0",
@@ -1347,6 +1348,16 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
     ]
     for name in tier2_only_names:
         lines.extend(_kvm_tier2_only_lines(name))
+    # Route unit-harness NativeSecretStore probes to a temp test vault so
+    # `foreground_runtime` tests never invoke macOS Recovery's uninitialized
+    # Security.framework Keychain (which can block on a GUI unlock modal).
+    lines.extend(
+        [
+            "CLUD_INTEGRATION_TESTS=1",
+            "CLUD_TEST_SECRET_STORE_DIR=/tmp/work/secret-store",
+            "export CLUD_INTEGRATION_TESTS CLUD_TEST_SECRET_STORE_DIR",
+        ]
+    )
     for name in harness_names:
         bin_path = f"/tmp/work/target/debug/deps/{name}"
         lines.extend(
