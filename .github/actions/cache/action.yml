@@ -1,0 +1,56 @@
+name: Scoped GitHub Actions cache wrapper
+description: >-
+  Single sanctioned wrapper for actions/cache/{restore,save} (CACHE-001).
+  Skips GitHub Actions cache I/O on self-hosted Forge-CI Dell runners
+  (CACHE-042), where persistent node caches and preinstalled images replace
+  GHA cache transfers over the site WAN.
+
+inputs:
+  mode:
+    description: "restore | save"
+    required: true
+  path:
+    description: Path(s) to restore or save.
+    required: true
+  key:
+    description: Exact cache key (caller-computed expression).
+    required: true
+  restore-keys:
+    description: Optional fallback restore keys (newline-delimited).
+    required: false
+    default: ""
+  skip-on-self-hosted:
+    description: Skip GHA cache on self-hosted runners (default true, CACHE-042).
+    required: false
+    default: "true"
+  lookup-only:
+    description: Pass lookup-only to actions/cache/restore.
+    required: false
+    default: "false"
+
+outputs:
+  cache-hit:
+    description: "'true' on exact restore hit."
+    value: ${{ steps.restore.outputs.cache-hit || '' }}
+  cache-primary-key:
+    description: Primary cache key evaluated by restore.
+    value: ${{ steps.restore.outputs.cache-primary-key || inputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Restore cache
+      id: restore
+      if: inputs.mode == 'restore' && (inputs.skip-on-self-hosted != 'true' || runner.environment != 'self-hosted')
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+        restore-keys: ${{ inputs.restore-keys }}
+        lookup-only: ${{ inputs.lookup-only == 'true' }}
+    - name: Save cache
+      if: inputs.mode == 'save' && (inputs.skip-on-self-hosted != 'true' || runner.environment != 'self-hosted')
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}

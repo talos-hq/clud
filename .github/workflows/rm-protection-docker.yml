@@ -27,6 +27,8 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           strategy: native
+          save-cache: "false"
+          save-cache-remote: "false"
           soldr-token: ${{ secrets.GITHUB_TOKEN }}
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}

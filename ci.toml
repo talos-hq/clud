@@ -51,60 +51,38 @@ ci-full    = { flow = "full" }
 # entry count. `evict = "lru"` is what does (CACHE-029), and
 # `ci-lint cache janitor` then keeps each family at `max x cardinality`.
 [cache]
-budget   = "9.5GB"
-write-on = ["main"]
-never    = []
-retired  = []
-pr       = { mode = "none", families = [], max-per-pr = "0MB", budget = "0MB", trim = "on-close" }
+budget       = "9.5GB"
+forge-budget = "50GB"
+write-on     = ["main"]
+never        = []
+retired      = ["toolchain", "cargoregistry"]
+pr           = { mode = "none", families = [], max-per-pr = "0MB", budget = "0MB", trim = "on-close" }
 
 [cache.family]
-# 1.17-1.38 GiB observed per entry; keyed per build target (build-<target>,
-# dylint-zccache-<pass> x3 (#2061), static), so `per = "platform"` is the
-# honest shape.
-compile    = { via = "setup-soldr:build-cache",    max = "1400MB", lockfile = true, per = "platform", evict = "lru", promote = "ancestor" }
-deps       = { via = "setup-soldr:cook",          max = "250MB",  lockfile = true, per = "none",     evict = "lru", promote = "ancestor" }
-toolchain  = { via = "setup-soldr:solo-toolchain", max = "210MB",  per = "none",                evict = "lru" }
-soldr-mini = { via = "setup-soldr:soldr-mini",    max = "15MB",   per = "none" }
-uv         = { via = "setup-uv",                  max = "5MB",    per = "platform" }
-# `cargoregistry` is a real `setup-soldr:*` shape (resolve-setup.ts:1055).
-cargoregistry = { via = "setup-soldr:cargo-registry", max = "250MB", lockfile = true, per = "none", evict = "lru", promote = "ancestor" }
+# Observed per-target build cache (build-<target> + lint); `per = "platform"`
+# across all 6 shipped targets fits within the 9.5 GiB hosted GHA cap.
+compile    = { via = "setup-soldr:build-cache", max = "1300MB", lockfile = true, per = "platform", evict = "lru" }
+deps       = { via = "setup-soldr:cook",        max = "250MB",  lockfile = true, per = "none",     evict = "lru" }
+soldr-mini = { via = "setup-soldr:soldr-mini",  max = "15MB",   per = "none" }
+uv         = { via = "setup-uv",                max = "5MB",    per = "platform" }
 
 # This repository's own venv caches (.github/actions/setup-build and
-# setup-exec), declared by literal prefix (zackees/ci.yml#347). Undeclared,
-# the janitor would sweep them as CACHE-001 and every run would rebuild them.
+# setup-exec), declared by literal prefix (zackees/ci.yml#347). Every build
+# runs on Linux (`per = "none"`), while exec runners span all 6 platforms.
 # Only `main` pushes save them; every other run restores read-only.
-venv-build = { prefix = "venv-build-", max = "80MB",  lockfile = true, per = "platform", evict = "lru" }
+venv-build = { prefix = "venv-build-", max = "80MB",  lockfile = true, per = "none",     evict = "lru" }
 venv-exec  = { prefix = "venv-exec-",  max = "120MB", lockfile = true, per = "platform", evict = "lru" }
 # Pass markers (#2078): empty entries keyed by a lane's input digest; the
 # key is the only metadata. One per lane per passing tree, LRU-trimmed.
 pass-v1    = { prefix = "pass-v1-",    max = "1MB",   min = "0B", per = "platform", evict = "lru" }
 # setup-soldr's verdict ledger (zackees/soldr#3894, #2083): ~230 B pass
-# records and per-job key manifests. setup-soldr's own janitor trims them
-# (256 verdicts, 2 manifests per job scope); declared so CACHE-001 keeps them,
-# and `min = "0B"` so CACHE-005 does not sweep them as poisoned (ci.yml#417).
+# records and per-job key manifests.
 soldr-verdict          = { prefix = "soldr-verdict-v1-",          max = "1MB", min = "0B", per = "none", evict = "lru" }
 soldr-verdict-manifest = { prefix = "soldr-verdict-manifest-v1-", max = "1MB", min = "0B", per = "none", evict = "lru" }
-# GUI runtime packages for the Linux unit shards (#2073), keyed per runner image.
-gui-debs   = { prefix = "gui-debs-",   max = "200MB", per = "platform", evict = "lru" }
-
-# Promotion (CACHE-024, #185, zackees/ci.yml#335). zackees/ci.yml standardizes
-# promotion on setup-soldr's ancestor encoding -- shortest parent-edge distance
-# from a live git DAG walk -- rather than this repository's `m<n>` first-parent
-# ordinal, which inverts on wide merges (a 50-commit branch tip reports ordinal
-# 53 while the merge commit containing it reports 4, so a cache saved at the
-# merge looks older than one saved 50 commits before it). #335 keeps the
-# `m<n>` label for offline audit only.
-#
-# Declaring `mode = "ancestor"` opts each family below into the LINEAGE LABEL
-# that makes a nearest-ancestor search decidable -- a key ending in a bare
-# content hash destroys the ancestry at save time (CACHE-031). This is still a
-# declaration only: the setup-soldr pilot (#566) is merged but unreleased, so
-# CACHE-030/032 report `needs_review` and the opt-in is silently inert until a
-# release carries it. Recording it now is deliberate -- it is the policy this
-# repository intends to adopt, and it is provably ready the day the tag lands.
-[cache.promote]
-mode          = "ancestor"
-max-age-hours = 168
+# GUI runtime packages for Linux unit shards (#2073): Linux-only (`per = "none"`).
+gui-debs     = { prefix = "gui-debs-",        max = "200MB", per = "none", evict = "lru" }
+# Content-hashed clud-webterm companion binary cache (#3179), hosted fallback.
+clud-webterm = { prefix = "clud-webterm-v1-", max = "80MB",  per = "none", evict = "lru" }
 
 [local]
 runner = "bosn-act"

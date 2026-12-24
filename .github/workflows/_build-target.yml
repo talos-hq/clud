@@ -215,11 +215,12 @@ jobs:
       - name: Look up pass marker
         id: pass
         if: ${{ github.event_name != 'merge_group' && steps.attested.outputs.proven != 'true' }}
-        uses: actions/cache/restore@v4
+        uses: ./.github/actions/cache
         with:
+          mode: restore
           path: .pass-marker
           key: ${{ steps.pass-key.outputs.key }}
-          lookup-only: true
+          lookup-only: "true"
 
       # Runs unconditionally and branches inside: the one decision every
       # later step reads. A pass-marker hit or the attestation above
@@ -251,7 +252,8 @@ jobs:
           soldr-token: ${{ secrets.GITHUB_TOKEN }}
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
-          save-cache: ${{ inputs.save-cache }}
+          save-cache: ${{ runner.environment == 'self-hosted' && 'false' || inputs.save-cache }}
+          save-cache-remote: ${{ inputs.save-cache }}
           # Forge-ci first: a lint-only call skips the cook on GitHub-hosted
           # fallback only, where restoring the ~1 GB cook base costs more than
           # it saves (#2071). On a forge-ci Dell runner the persistent node
@@ -306,8 +308,8 @@ jobs:
           if ! grep -Fq 'lost the connection to the soldr daemon' "$log"; then
             exit 1
           fi
-          echo "::warning::Soldr disconnected on the Dell runner. Retrying compilation once with its compiler cache disabled."
-          export ZCCACHE_DISABLE=1
+          echo "::warning::Soldr disconnected on the Dell runner. Restarting soldr daemon and retrying compilation once."
+          "${SOLDR_BINARY:-soldr}" daemon stop || true
           exec "$VENV_PY" "${args[@]}"
 
       - name: Build static musl clud
@@ -360,8 +362,9 @@ jobs:
 
       - name: Save pass marker
         if: ${{ success() && steps.pass-key.outputs.eligible == 'true' && steps.skip.outputs.reduced != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/cache
         with:
+          mode: save
           path: .pass-marker
           key: ${{ steps.pass-key.outputs.key }}
 
@@ -413,8 +416,9 @@ jobs:
       - name: Restore clud-webterm cache
         id: webterm-cache-restore
         if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' }}
-        uses: actions/cache/restore@v4
+        uses: ./.github/actions/cache
         with:
+          mode: restore
           path: ${{ steps.webterm-cache.outputs.dir }}
           key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
@@ -434,8 +438,9 @@ jobs:
 
       - name: Save clud-webterm cache
         if: ${{ success() && (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/cache
         with:
+          mode: save
           path: ${{ steps.webterm-cache.outputs.dir }}
           key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
@@ -599,7 +604,7 @@ jobs:
           --target ${{ inputs.target }}
           --profile ${{ inputs.profile }}
           --dest bundle-archive
-          ${{ runner.environment == 'self-hosted' && '--prefer-zstd' || '' }}
+          --prefer-zstd
 
       - name: Upload bundle
         if: ${{ inputs.bundle && inputs.publish-bundle }}

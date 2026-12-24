@@ -813,8 +813,8 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     reusable = BUILD_YML.read_text(encoding="utf-8")
     assert "runs-on: ${{ fromJSON(inputs.runner-labels || toJSON(inputs.runs-on)) }}" in reusable
-    # Every self-hosted build prefers zstd; setup-exec ensures zstd on Linux, macOS, and Windows.
-    assert "${{ runner.environment == 'self-hosted' && '--prefer-zstd' || '' }}" in reusable
+    # Every Linux builder prefers zstd -9; setup-exec ensures zstd on Linux, macOS, and Windows.
+    assert "--prefer-zstd" in reusable
     # Full-history checkouts that only need commit/tree metadata avoid downloading historical blobs.
     for job_name in ("static-checks", "ci-ok"):
         job_block = _job_block(text, job_name)
@@ -918,19 +918,16 @@ def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
 
 
 def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
-    """#3177: probe before setup-soldr, select after setup-soldr, release on always()."""
+    """#3177/#3420: lint and builds route through setup-build (probe -> setup-soldr -> select)."""
     ci_text = CI_YML.read_text(encoding="utf-8")
     lint_job = _job_block(ci_text, "lint")
-    assert "uses: astral-sh/setup-uv@" in lint_job
     assert "actions/setup-python" not in lint_job
-    assert "uv run --no-project --python 3.13 python -m ci.forge_env probe" in lint_job
-    assert "uv run --no-project --python 3.13 python -m ci.forge_env select" in lint_job
+    assert "uses: ./.github/actions/setup-build" in lint_job
+    assert 'sync-python: "false"' in lint_job
     assert "uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint" in lint_job
     assert "uv run --no-project --python 3.13 python -m ci.forge_env release" in lint_job
     assert (
-        lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env probe")
-        < lint_job.index("uses: forge-ci/setup-soldr@")
-        < lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env select")
+        lint_job.index("uses: ./.github/actions/setup-build")
         < lint_job.index("soldr lint --check")
         < lint_job.index("Reclaim check target trees before dylint crate tests")
         < lint_job.index("Test dylint crates")

@@ -52,7 +52,7 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
     assert f"dylint-toolchain: {DYLINT_NIGHTLY}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
-    assert "dylint: true" in lint_job
+    assert 'dylint: "true"' in lint_job
     assert f"cargo-dylint-version: {DYLINT_VERSION}" in lint_job
     assert f"dylint-link-version: {DYLINT_VERSION}" in lint_job
     assert "soldr rustup component add --toolchain nightly-2026-11-13 rustfmt" in lint_job
@@ -105,11 +105,15 @@ def test_unified_lint_job_runs_soldr_lint_without_scaffolding() -> None:
 
 
 def test_dylint_dependency_checks_stay_cached() -> None:
-    """`lint` keeps zccache enabled so warm cross-target passes stay fast."""
+    """`lint` keeps zccache enabled via setup-build so warm cross-target passes stay fast."""
     lint_job = _lint_job_text()
+    setup_build = (ROOT / ".github" / "actions" / "setup-build" / "action.yml").read_text(
+        encoding="utf-8"
+    )
     assert "ZCCACHE_DISABLE" not in lint_job
     assert "soldr --no-cache" not in lint_job
-    assert "cache: true" in lint_job
+    assert "uses: ./.github/actions/setup-build" in lint_job
+    assert "cache: true" in setup_build
 
 
 def test_dylint_driver_builder_is_gone() -> None:

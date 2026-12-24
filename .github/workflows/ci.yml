@@ -378,7 +378,9 @@ jobs:
           # empties a local cache, and it has no runner-aware knob: exception
           # zackees/ci.yml#226. Separate key so the hosted entry stays pruned.
           prune-cache: ${{ !env.ACT }}
-          cache-suffix: ${{ env.ACT && 'act-unpruned' || '' }}
+          enable-cache: ${{ runner.environment != 'self-hosted' }}
+          save-cache: ${{ runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-suffix: ${{ env.ACT && 'act-unpruned' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '') }}
       - name: Sync
         run: uv sync --frozen --group dev --no-install-project --python 3.11
       # `.venv/bin/python` (or `uv run --no-sync`), not bare `uv run`: pyproject
@@ -527,14 +529,6 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          version: "0.12.19"
-          enable-cache: false
-      - name: Probe Forge node cache
-        id: forge
-        run: uv run --no-project --python 3.13 python -m ci.forge_env probe --target lint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Free runner disk
         if: runner.environment == 'github-hosted'
         run: |
@@ -543,56 +537,25 @@ jobs:
             [ -d "$dir" ] && { sudo -n rm -rf "$dir" || true; }
           done
           df -h / | tail -1
-      - name: Configure 50 GiB Forge-CI zccache budget
-        if: runner.environment == 'self-hosted'
-        run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
-      - name: Set up soldr
-        uses: forge-ci/setup-soldr@8c656d965ab303ec48d99d1c57bc00c9e7ad453a # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
-        env:
-          SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
-          SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
+      - name: Set up soldr lint toolchain
+        uses: ./.github/actions/setup-build
         with:
-          version: latest
-          s3-bucket: forge-ci-cache
-          s3-endpoint: sfo3.digitaloceanspaces.com
-          s3-region: sfo3
-          s3-cache-limit: 50G
-          cache: true
-          solo-toolchain-cache: false
-          job-status: ${{ job.status }}
-          toolchain: 1.98.1
-          dylint: true
-          dylint-cache: true
+          target: lint
+          strategy: native
+          soldr-token: ${{ secrets.GITHUB_TOKEN }}
+          s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
+          s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
+          cook: "false"
+          sync-python: "false"
+          save-cache: ${{ runner.environment == 'self-hosted' && 'false' || 'auto' }}
+          save-cache-remote: auto
+          cache-key-suffix: lint
+          dylint: "true"
+          dylint-cache: "true"
           dylint-toolchain: nightly-2026-11-13
           cargo-dylint-version: 6.6.0
           dylint-link-version: 6.6.0
-          cache-key-suffix: lint
-          build-cache-mode: ${{ runner.environment == 'self-hosted' && 'full' || 'thin' }}
-          cache-payload-max-bytes: ${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}
-          # Clippy/Dylint check dev targets rather than release binaries, and
-          # setup-soldr's cook defaults to --release; keep cook off on lint so
-          # zccache and persistent toolcache own the warm path (#2071).
-          prebuild-deps: none
-          linker: fast
           cache-payload-warn-bytes: 2GiB
-      - name: Select shared Forge node cache domain
-        run: |
-          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
-            soldr daemon stop || true
-          fi
-          uv run --no-project --python 3.13 python -m ci.forge_env select
-      # setup-soldr's cargo-registry cache can restore extracted crate sources
-      # without non-source `.tar` payloads (`dylint_internal`'s `template.tar`).
-      - name: Repair registry sources missing packaged files
-        run: |
-          for src in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/dylint_internal-*; do
-            [ -d "$src" ] || continue
-            if [ ! -f "$src/template.tar" ]; then
-              echo "::warning::re-extracting $(basename "$src"): template.tar missing from restored registry cache"
-              rm -rf "$src"
-            fi
-          done
       - name: Prepare verified Dylint prebuilts
         run: |
           env -u RUSTUP_TOOLCHAIN soldr dylint prepare 2>&1 | tee "$RUNNER_TEMP/dylint-prepare.log"
@@ -1275,6 +1238,7 @@ jobs:
         uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         with:
           enable-cache: false
+          save-cache: "false"
       - name: Default-branch reuse evidence
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
