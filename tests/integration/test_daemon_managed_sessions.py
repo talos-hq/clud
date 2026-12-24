@@ -673,7 +673,9 @@ class TestDaemonManagedSessionFlags:
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            # Fresh daemon startup on hosted macOS takes ~8-9s with scale=1;
+            # match the neighboring fresh-daemon launch timeout.
+            timeout=30,
             env=env,
             cwd=tmp_path,
         )

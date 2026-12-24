@@ -302,7 +302,10 @@ def test_test_daemon_exits_at_hard_max_without_another_request(
 ) -> None:
     state_dir = tmp_path / "daemon-state"
     env = daemon_env(mock_env, state_dir)
-    hard_max = max(6, min(12, round(4 * scale())))
+    # Cold daemon startup on hosted macOS takes ~8-9s with scale=1, and the
+    # daemon's max-lifetime clock starts at process entry; keep a 12s floor so
+    # bringup never trips daemon_test_max_lifetime_expired before accept.
+    hard_max = max(12, min(16, round(4 * scale())))
     env["CLUD_DAEMON_TEST_MAX_LIFETIME_SECS"] = str(hard_max)
     env["CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS"] = str(hard_max + 30)
     proc, session_id = launch_daemonized(
