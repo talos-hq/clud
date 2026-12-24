@@ -30,7 +30,7 @@ import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Literal
 
 from ci import harness_plan, process
@@ -359,9 +359,9 @@ def darling_env(base_env: dict[str, str], tmpfs_root: Path) -> dict[str, str]:
     return env
 
 
-def darling_test_argv(darling_bin: str, harness: Path, tests: tuple[str, ...]) -> list[str]:
+def darling_test_argv(darling_bin: str, harness: PurePath, tests: tuple[str, ...]) -> list[str]:
     """Build single-threaded Darling invocation for a batch of Tier 1 unit tests."""
-    return [darling_bin, "shell", str(harness), "--test-threads=1", "--exact", *tests]
+    return [darling_bin, "shell", harness.as_posix(), "--test-threads=1", "--exact", *tests]
 
 
 def _pick_tmpfs_base() -> Path:
@@ -371,9 +371,9 @@ def _pick_tmpfs_base() -> Path:
     return Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
 
 
-def _list_darling_tests(darling_bin: str, harness: Path, env: dict[str, str]) -> list[str]:
+def _list_darling_tests(darling_bin: str, harness: PurePath, env: dict[str, str]) -> list[str]:
     result = process.run(
-        [darling_bin, "shell", str(harness), "--list", "--format", "terse"],
+        [darling_bin, "shell", harness.as_posix(), "--list", "--format", "terse"],
         cwd=ROOT,
         env=env,
         capture_output=True,
