@@ -260,9 +260,9 @@ def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollb
     )[0]
     assert "runs-on: macos-15" in attest
     assert "timeout-minutes: 90" in attest
-    macos_probe = installer.split("\n  public-host-macos:\n", 1)[1].split(
-        "\n  public-nixos:\n", 1
-    )[0]
+    macos_probe = installer.split("\n  public-host-macos:\n", 1)[1].split("\n  public-nixos:\n", 1)[
+        0
+    ]
     assert "runs-on: macos-15" in macos_probe
     assert "timeout-minutes: 45" in macos_probe
     assert "inputs.mode == 'released'" in macos_probe

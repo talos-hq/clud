@@ -284,8 +284,7 @@ def test_zero_step_provisioning_cancellation_is_detected_precisely() -> None:
         {
             "annotation_level": "failure",
             "message": (
-                "The job was not acquired by Runner of type hosted "
-                "even after multiple attempts"
+                "The job was not acquired by Runner of type hosted even after multiple attempts"
             ),
         }
     ]
