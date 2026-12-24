@@ -231,7 +231,7 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "loopback HTTP/TCP upstream mock server",
     ),
     PartitionRule(
-        "cpu_banner_tests",
+        "cpu_banner",
         "macos_kernel",
         "Darwin libproc process subtree enumeration",
     ),
@@ -261,6 +261,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "daemon process detach and startup",
     ),
     PartitionRule(
+        "daemon::entry_tests",
+        "daemon",
+        "daemon process detach and startup tests",
+    ),
+    PartitionRule(
         "daemon::foreground_handoff",
         "daemon",
         "daemon foreground process handoff",
@@ -269,6 +274,16 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "daemon::http",
         "daemon",
         "live daemon HTTP and socket server tests",
+    ),
+    PartitionRule(
+        "daemon::http_proc_reap",
+        "process_fork",
+        "live daemon HTTP process-reap tests",
+    ),
+    PartitionRule(
+        "daemon::http_proc_reap_tests",
+        "process_fork",
+        "live daemon HTTP process-reap tests",
     ),
     PartitionRule(
         "daemon::login_env",
@@ -281,9 +296,44 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "real forked process-group orphan census",
     ),
     PartitionRule(
+        "daemon::proc_sampler",
+        "macos_kernel",
+        "Darwin libproc process sampler",
+    ),
+    PartitionRule(
+        "daemon::proc_sampler_tests",
+        "macos_kernel",
+        "Darwin libproc process sampler tests",
+    ),
+    PartitionRule(
+        "daemon::process_utils",
+        "macos_kernel",
+        "Darwin libproc PID identity and liveness probes",
+    ),
+    PartitionRule(
+        "daemon::registry_holder",
+        "daemon",
+        "daemon registry file locking and process identity",
+    ),
+    PartitionRule(
+        "daemon::rp_broker",
+        "daemon",
+        "running-process Unix broker socket server",
+    ),
+    PartitionRule(
         "daemon::session_flags",
         "daemon",
         "live daemon session-flag socket IPC",
+    ),
+    PartitionRule(
+        "daemon::sessions",
+        "daemon",
+        "live daemon session registry and liveness",
+    ),
+    PartitionRule(
+        "daemon::watch_service",
+        "daemon",
+        "live daemon watch service threads and IPC",
     ),
     PartitionRule(
         "daemon::worker",
@@ -341,6 +391,21 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "loopback HTTP/TCP mock server",
     ),
     PartitionRule(
+        "job_orphan_reaper",
+        "process_fork",
+        "live process-group orphan reaper",
+    ),
+    PartitionRule(
+        "orphan_reaper",
+        "process_fork",
+        "live process-group orphan reaper",
+    ),
+    PartitionRule(
+        "orphan_reaper_tests",
+        "process_fork",
+        "live process-group orphan reaper tests",
+    ),
+    PartitionRule(
         "platform::unix::managed_codex",
         "process_fork",
         "live managed-codex subprocess execution",
@@ -349,6 +414,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "platform::unix::nounset",
         "process_fork",
         "live bash nounset subprocess execution",
+    ),
+    PartitionRule(
+        "platform::unix::process_identity",
+        "macos_kernel",
+        "Darwin libproc process identity probe",
     ),
     PartitionRule(
         "platform::unix::self_install",
@@ -361,9 +431,29 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "Unix PTY session management",
     ),
     PartitionRule(
+        "platform::unix::session_registry",
+        "macos_kernel",
+        "Darwin libproc live session PID registry",
+    ),
+    PartitionRule(
         "platform::unix::test_capture",
         "macos_kernel",
         "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "process_identity",
+        "macos_kernel",
+        "Darwin libproc process identity probe",
+    ),
+    PartitionRule(
+        "process_scan",
+        "macos_kernel",
+        "Darwin libproc process table scan",
+    ),
+    PartitionRule(
+        "process_tree",
+        "process_fork",
+        "real forked descendant process-tree teardown",
     ),
     PartitionRule(
         "provider_auth",
@@ -374,6 +464,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "remote_connect::bridge",
         "socket",
         "loopback TCP/TLS bridge server",
+    ),
+    PartitionRule(
+        "remote_connect::leader",
+        "socket",
+        "loopback TCP/Unix socket leader coordination",
     ),
     PartitionRule(
         "remote_connect::resume",
@@ -396,6 +491,16 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live runner subprocess execution",
     ),
     PartitionRule(
+        "secret_prompt::lokr",
+        "daemon",
+        "Unix lokr secret-broker socket IPC",
+    ),
+    PartitionRule(
+        "secret_prompt::sudo",
+        "daemon",
+        "Unix sudo secret-broker socket IPC",
+    ),
+    PartitionRule(
         "serve_transport",
         "socket",
         "loopback HTTP/socket transport server",
@@ -404,6 +509,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "session::interrupt",
         "signals",
         "real signal interrupt delivery",
+    ),
+    PartitionRule(
+        "session_registry",
+        "macos_kernel",
+        "Darwin libproc live session PID registry",
     ),
     PartitionRule(
         "shell::completion_guard",
@@ -717,15 +827,20 @@ def _run_darling_batch(
             timeout=timeout,
             check=False,
         )
-    except (TimeoutExpired, TimeoutError) as exc:
+    except (TimeoutExpired, TimeoutError, RuntimeError) as exc:
+        # `darling` is setuid-root, so running-process's timeout kill() can
+        # raise RuntimeError(EPERM) when tearing down a wedged batch; `darling
+        # shutdown` runs setuid-root and tears down the container cleanly.
         out = _decode_stream(getattr(exc, "stdout", None))
         err = _decode_stream(getattr(exc, "stderr", None))
         with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"\n=== {batch_label} TIMED OUT ({timeout:.0f}s) ===\n{out}\n{err}\n")
+            handle.write(
+                f"\n=== {batch_label} TIMED OUT / ABORTED ({exc}) ===\n{out}\n{err}\n"
+            )
         tail = "\n".join((out + "\n" + err).splitlines()[-25:])
         print(
             f"::error::[tier1-darling] {batch_label} timed out after {timeout:.0f}s "
-            f"(tests {batch[0]} .. {batch[-1]})",
+            f"(tests {batch[0]} .. {batch[-1]}): {exc}",
             flush=True,
         )
         if tail.strip():
