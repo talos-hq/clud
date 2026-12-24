@@ -176,16 +176,6 @@ pub fn run_plan_pty(
     // compositor over it, so the banner thread safely outlives iterations.
     let toast_hub = crate::toast::ToastHub::new();
     let status_writer = crate::toast::launch::statusline_writer(plan, toast_cfg);
-    let banner_sink = if toast_cfg.enabled {
-        crate::toast::ToastSink::Hub(std::sync::Arc::clone(&toast_hub))
-    } else {
-        crate::toast::ToastSink::Discard
-    };
-    // Issue #466: CPU-burn banner. Same shape as the subprocess runner —
-    // background thread is stopped on drop at function exit, with a bounded
-    // wait (#1172). Inert when cfg.enabled = false.
-    crate::toast::launch::publish_demo_toast(&banner_sink);
-    let _cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink.clone());
 
     // Issue #79 / #65 / #66: register the console IDropTarget for PTY
     // launches. The injector writes into `dnd_rx` which the pump drains
@@ -259,29 +249,33 @@ pub fn run_plan_pty(
             reason: "toasts disabled".to_string(),
         }
     };
-    let toast_fallback = crate::toast::launch::fallback_after_injection(
-        plan,
-        status_writer.as_ref(),
-        toast_cfg.claude_statusline && statusline_injected,
-    );
-    // Only route bridge/watchdog notices through the toast hub when the
-    // compositor has an active surface to render them; otherwise keep the
-    // `eprint_diagnostic` fallback (deferred by `StderrGuard` until cooked
-    // mode) so alerts are never silently dropped (#3384).
-    let notice_sink = if toast_cfg.enabled
-        && toast_tier.tier != crate::toast::tier::ToastTier::Off
-        && !(toast_tier.tier == crate::toast::tier::ToastTier::Fallback
-            && matches!(toast_fallback, crate::toast::compositor::Fallback::None))
-    {
-        banner_sink.clone()
-    } else {
-        crate::toast::ToastSink::Discard
+    let resolve_pty_surfaces = |sixel_header: bool| {
+        crate::toast::launch::resolve_toast_surfaces(&crate::toast::launch::SurfaceInputs {
+            harness: plan.effective_harness(),
+            launch_mode: crate::backend::LaunchMode::Pty,
+            toast_cfg,
+            detected_tier: toast_tier.tier,
+            sixel_header,
+            alt_screen: false,
+            statusline_injected,
+            has_loop_console: false,
+            headless: plan.is_headless_print(),
+            interactive_tty: true,
+            hub: Some(&toast_hub),
+            status_writer: status_writer.as_ref(),
+        })
     };
-    runtime.set_toast_sink(notice_sink.clone());
+    let launch_surfaces = resolve_pty_surfaces(false);
+    // Issue #466 & #3395: publish demo toast and spawn CPU-burn banner on the
+    // resolver-owned banner sink (stopped on drop with a bounded wait, #1172).
+    crate::toast::launch::publish_demo_toast(&launch_surfaces.banner_sink);
+    let _cpu_banner =
+        cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, launch_surfaces.banner_sink.clone());
+    runtime.set_toast_sink(launch_surfaces.notice_sink.clone());
     if verbose {
         verbose_log::log(format_args!(
             "[clud] toasts: tier={:?} fallback={:?} ({})",
-            toast_tier.tier, toast_fallback, toast_tier.reason
+            launch_surfaces.compositor_tier, launch_surfaces.fallback, toast_tier.reason
         ));
     }
 
@@ -343,6 +337,12 @@ pub fn run_plan_pty(
             ));
         }
 
+        // #3395: derive this iteration's compositor tier, fallback, and
+        // bridge/watchdog notice sink before spawning the child so a Sixel
+        // header downgrade takes effect before any bridge request can arrive.
+        let iter_surfaces = resolve_pty_surfaces(header.is_some());
+        runtime.set_toast_sink(iter_surfaces.notice_sink.clone());
+
         let command = super::runner_loop_verification::worker_command(
             plan,
             verification_feedback.reason.as_deref(),
@@ -387,17 +387,10 @@ pub fn run_plan_pty(
         }
         // Issue #541: wedge watchdog. See the matching comment in
         // `run_plan_subprocess` — same per-iteration lifetime.
-        let iter_notice_sink = if header.is_some()
-            && matches!(toast_fallback, crate::toast::compositor::Fallback::None)
-        {
-            crate::toast::ToastSink::Discard
-        } else {
-            notice_sink.clone()
-        };
         let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
             process.pid().ok().flatten(),
             plan.backend.executable_name(),
-            iter_notice_sink,
+            iter_surfaces.notice_sink.clone(),
         );
 
         if let Some(header) = &header {
@@ -442,14 +435,8 @@ pub fn run_plan_pty(
             .enabled
             .then(|| crate::toast::compositor::ToastPumpOptions {
                 hub: std::sync::Arc::clone(&toast_hub),
-                // The Sixel header owns a scroll region the compositor does
-                // not model; keep toasts out of the grid while it is shown.
-                tier: if header.is_some() {
-                    crate::toast::tier::ToastTier::Fallback
-                } else {
-                    toast_tier.tier
-                },
-                fallback: toast_fallback.clone(),
+                tier: iter_surfaces.compositor_tier,
+                fallback: iter_surfaces.fallback,
                 usage: status_writer.clone(),
                 rows,
                 cols,

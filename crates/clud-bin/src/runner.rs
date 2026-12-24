@@ -546,6 +546,45 @@ mod tests {
     use kernal_api::platform::fs::TemporaryDirectory;
 
     #[test]
+    fn headless_claude_print_subprocess_discards_statusfile_notice_sink_3395() {
+        let dir = TemporaryDirectory::new().unwrap();
+        let writer = std::sync::Arc::new(crate::toast::statusline::StatusStateWriter::new(
+            crate::toast::statusline::state_path(dir.path(), 77),
+        ));
+        let mut plan = crate::foreground_runtime::tests::plan(
+            crate::backend::ModelProvider::Claude,
+            crate::backend::Backend::Claude,
+        );
+        plan.command = vec!["claude".into(), "-p".into(), "say hi".into()];
+        plan.stream_json_progress = false;
+        plan.prompt_summary = false;
+
+        let toast_cfg = crate::toast::ToastLaunchCfg {
+            enabled: true,
+            claude_statusline: true,
+        };
+        let sink = subprocess_toast_surfaces(&plan, toast_cfg, Some(&writer), true, false, true)
+            .notice_sink;
+        assert!(
+            sink.is_discard(),
+            "plain headless `claude -p` must discard StatusFile so alerts fall back to stderr"
+        );
+
+        // Non-TTY interactive launch also discards StatusFile.
+        plan.command = vec!["claude".into()];
+        let non_tty =
+            subprocess_toast_surfaces(&plan, toast_cfg, Some(&writer), true, false, false)
+                .notice_sink;
+        assert!(non_tty.is_discard());
+
+        // Interactive TTY Claude launch with injected statusline keeps StatusFile.
+        let interactive =
+            subprocess_toast_surfaces(&plan, toast_cfg, Some(&writer), true, false, true)
+                .notice_sink;
+        assert!(!interactive.is_discard());
+    }
+
+    #[test]
     fn child_env_provides_stable_deletion_session_identity() {
         let with_claude = apply_child_env_policy_with_nounset_opt_out(
             vec![(
@@ -809,26 +848,32 @@ pub fn summarize_loop_outcome(exit_code: i32) -> (&'static str, Option<String>) 
     }
 }
 
-/// Only route bridge/watchdog warnings to the status file when Claude's live
-/// interactive `statusLine` actually consumes it; headless `-p` / loop /
-/// non-Claude runs keep `eprint_diagnostic` so `LoopConsole` and stderr still
-/// surface them (#3384).
-fn subprocess_notice_sink(
+/// Resolve subprocess toast surfaces via the canonical toast surface resolver
+/// (#3384, #3395): only Claude interactive TTY runs with a live injected
+/// `statusLine` use `StatusFile`; headless `-p` / non-TTY / loop / non-Claude
+/// runs return `Discard` so notices fall back to `eprint_diagnostic`.
+fn subprocess_toast_surfaces(
     plan: &command::LaunchPlan,
+    toast_cfg: crate::toast::ToastLaunchCfg,
+    status_writer: Option<&std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
     statusline_injected: bool,
     has_loop_session: bool,
-    banner_sink: &crate::toast::ToastSink,
-) -> crate::toast::ToastSink {
-    if statusline_injected
-        && plan.effective_harness() == crate::backend::Backend::Claude
-        && !plan.stream_json_progress
-        && !plan.prompt_summary
-        && !has_loop_session
-    {
-        banner_sink.clone()
-    } else {
-        crate::toast::ToastSink::Discard
-    }
+    interactive_tty: bool,
+) -> crate::toast::launch::LaunchToastSurfaces {
+    crate::toast::launch::resolve_toast_surfaces(&crate::toast::launch::SurfaceInputs {
+        harness: plan.effective_harness(),
+        launch_mode: crate::backend::LaunchMode::Subprocess,
+        toast_cfg,
+        detected_tier: crate::toast::tier::ToastTier::Off,
+        sixel_header: false,
+        alt_screen: false,
+        statusline_injected,
+        has_loop_console: has_loop_session,
+        headless: plan.is_headless_print(),
+        interactive_tty,
+        hub: None,
+        status_writer,
+    })
 }
 
 #[expect(
@@ -851,17 +896,11 @@ pub fn run_plan_subprocess(
     // the normal exit path; the early returns rely on `Drop`, which performs
     // the same bounded stop (#1172).
     //
-    // #1189: subprocess mode cannot draw into the terminal the child owns.
-    // Claude's injected status line shows the toast instead, fed by this
-    // session's state file; other harnesses get no toast surface.
+    // #1189 & #3395: subprocess mode cannot draw into the terminal the child
+    // owns. Interactive Claude launches with an injected status line route
+    // toasts to the status file via `resolve_toast_surfaces`; headless/other
+    // launches discard toasts so bridge/watchdog alerts stay on stderr.
     let status_writer = crate::toast::launch::statusline_writer(plan, toast_cfg);
-    let banner_sink = status_writer
-        .clone()
-        .map(crate::toast::ToastSink::StatusFile)
-        .unwrap_or_default();
-    crate::toast::launch::publish_demo_toast(&banner_sink);
-    let mut cpu_banner = cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, banner_sink.clone());
-
     let (runtime, statusline_injected) =
         match runner_execution::start_subprocess_runtime(plan, toast_cfg, status_writer.as_ref()) {
             Ok(started) => started,
@@ -873,12 +912,18 @@ pub fn run_plan_subprocess(
                 return 1;
             }
         };
-    let notice_sink = subprocess_notice_sink(
+    let surfaces = subprocess_toast_surfaces(
         plan,
+        toast_cfg,
+        status_writer.as_ref(),
         statusline_injected,
         loop_session.is_some(),
-        &banner_sink,
+        crate::session::terminals_are_interactive(),
     );
+    crate::toast::launch::publish_demo_toast(&surfaces.banner_sink);
+    let mut cpu_banner =
+        cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, surfaces.banner_sink.clone());
+    let notice_sink = surfaces.notice_sink;
     runtime.set_toast_sink(notice_sink.clone());
     let mut last_exit = 0i32;
     let mut verification_feedback = runner_loop_verification::VerificationFeedback::default();

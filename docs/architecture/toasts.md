@@ -34,10 +34,11 @@ and the child's footer repaint cleared the wrong rows.
 - **`ToastSink`** is what producers hold: `Hub` (PTY mode), `StatusFile`
   (subprocess mode), `Discard`, or `Recorder` (tests).
 
-The CPU banner is the only producer today. `cpu_banner::toast_events` maps its
-state machine to events: a live `cpu` toast refreshed every tick while an
-episode runs, "cpu back to normal" expiring after 10 s, and a close when an
-episode ends below the clear threshold.
+Producers include the CPU banner (`cpu_banner::toast_events`: live `cpu` toast
+refreshed every tick while an episode runs, "cpu back to normal" expiring after
+10 s, and close when cleared), `codex_bridge` cache-health / terminal-failure
+notices, and `wedge_watchdog` stall alerts. All runners derive compositor tier,
+fallback, and sink reachability through `toast::launch::resolve_toast_surfaces`.
 
 ## Surfaces
 
@@ -247,8 +248,10 @@ runtime-cache or launch work, because Claude runs it every couple of seconds.
 - `enabled = false`: no compositor, no status-line injection.
 - `claude_statusline = false`: keep in-grid toasts, never compose a
   `statusLine` (restores the pre-#1189 Claude argv).
-- Toasts are off whenever the CPU banner is off (`--no-cpu-banner`,
-  `[foreground.cpu_banner] enabled = false`, `--dry-run`, detached launches).
+- `--no-cpu-banner` and `[foreground.cpu_banner] enabled = false` silence only
+  `BannerWatcher`; `[foreground.toasts]` governs the compositor and
+  bridge/watchdog notices independently (still off for `--dry-run`, detached,
+  and `--repeat` launches).
 - `CLUD_TOAST_TIER` forces a tier; `CLUD_TOAST_DEMO=<text>` (with optional
   `CLUD_TOAST_DEMO_SECS`) shows a toast at launch for manual validation.
 

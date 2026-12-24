@@ -2619,8 +2619,9 @@ fn launch_and_clean_up(
     // `[foreground.cpu_banner] enabled = false` settings toggle. Builds an
     // inert cfg in any of those cases so `BannerWatcher::spawn` is a no-op.
     let cpu_banner_cfg = build_cpu_banner_cfg(args, plan);
-    // #1189: where the banner's toasts render; off whenever the banner is.
-    let toast_cfg = build_toast_launch_cfg(&cpu_banner_cfg);
+    // #1189 & #3395: toast surfaces are governed by `[foreground.toasts]`
+    // independently of the CPU banner kill switch.
+    let toast_cfg = build_toast_launch_cfg(args, plan);
 
     // Issue #1102: say once, here, that the harness has no trust decision for
     // this workspace and will therefore ignore its `.claude/settings*.json`.

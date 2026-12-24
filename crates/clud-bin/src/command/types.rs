@@ -164,6 +164,119 @@ impl LaunchPlan {
     pub fn effective_harness(&self) -> Backend {
         self.effective_harness.unwrap_or(self.backend)
     }
+
+    /// Whether this launch runs a non-interactive print/exec turn where an
+    /// interactive TUI status line is never rendered (#3395).
+    pub fn is_headless_print(&self) -> bool {
+        if self.stream_json_progress || self.prompt_summary {
+            return true;
+        }
+        let args = self.command.get(1..).unwrap_or(&[]);
+        let pre_dash = args.split(|a| a == "--").next().unwrap_or(&[]);
+        match self.effective_harness() {
+            Backend::Claude | Backend::Antigravity => has_claude_print_flag(pre_dash),
+            Backend::Codex => first_codex_subcommand(pre_dash) == Some("exec"),
+            Backend::DeepSeek => has_deepseek_headless_profile(pre_dash),
+            Backend::OpenCode => first_opencode_subcommand(pre_dash) == Some("run"),
+        }
+    }
+}
+
+fn has_claude_print_flag(args: &[String]) -> bool {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "-p" || arg == "--print" {
+            return true;
+        }
+        if matches!(
+            arg.as_str(),
+            "-m" | "--model"
+                | "--settings"
+                | "--append-system-prompt"
+                | "--system-prompt"
+                | "--mcp-config"
+                | "--resume"
+                | "-r"
+                | "--session-id"
+                | "--output-format"
+                | "--input-format"
+                | "--max-turns"
+                | "--permission-mode"
+                | "--add-dir"
+                | "--allowedTools"
+                | "--disallowedTools"
+        ) {
+            skip_next = true;
+        }
+    }
+    false
+}
+
+fn first_codex_subcommand(args: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-c" | "--config"
+                | "-m"
+                | "--model"
+                | "-C"
+                | "--cd"
+                | "-s"
+                | "--sandbox"
+                | "-a"
+                | "--ask-for-approval"
+                | "--profile"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
+fn first_opencode_subcommand(args: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "-m" | "--model" | "--agent") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
+fn has_deepseek_headless_profile(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--profile=headless" {
+            return true;
+        }
+        if arg == "--profile" && iter.next().is_some_and(|v| v == "headless") {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -350,6 +463,40 @@ mod tests {
             decoded.session_recovery_file.as_deref(),
             Some(path.as_path())
         );
+    }
+
+    #[test]
+    fn is_headless_print_respects_flags_dashdash_and_backend_subcommands_3395() {
+        let mk = |backend: Backend, argv: &[&str]| {
+            let mut p = plan_with_metadata(
+                backend.as_model_provider(),
+                HarnessSelection::Default,
+                backend,
+                PreferenceSource::BuiltInDefault,
+                PreferenceSource::BuiltInDefault,
+            );
+            p.command = argv.iter().map(|s| (*s).to_string()).collect();
+            p
+        };
+
+        assert!(mk(Backend::Claude, &["claude", "-p", "hi"]).is_headless_print());
+        assert!(mk(Backend::Claude, &["claude", "--print", "hi"]).is_headless_print());
+        assert!(!mk(Backend::Claude, &["claude", "--", "-p"]).is_headless_print());
+        assert!(!mk(Backend::Claude, &["claude", "-m", "-p"]).is_headless_print());
+        assert!(!mk(Backend::Claude, &["claude"]).is_headless_print());
+
+        assert!(mk(Backend::Codex, &["codex", "exec", "hi"]).is_headless_print());
+        assert!(mk(Backend::Codex, &["codex", "-m", "gpt", "exec", "hi"]).is_headless_print());
+        assert!(!mk(Backend::Codex, &["codex", "tell me about exec"]).is_headless_print());
+
+        assert!(mk(Backend::DeepSeek, &["dsh", "--profile", "headless", "hi"]).is_headless_print());
+        assert!(mk(Backend::DeepSeek, &["dsh", "--profile=headless", "hi"]).is_headless_print());
+        assert!(
+            !mk(Backend::DeepSeek, &["dsh", "--", "--profile", "headless"]).is_headless_print()
+        );
+
+        assert!(mk(Backend::OpenCode, &["opencode", "run", "hi"]).is_headless_print());
+        assert!(!mk(Backend::OpenCode, &["opencode", "--", "run"]).is_headless_print());
     }
 }
 

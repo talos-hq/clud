@@ -4,12 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::backend::Backend;
+use crate::args::Args;
+use crate::backend::{Backend, LaunchMode};
+use crate::clud_settings::ToastSettings;
 use crate::command::LaunchPlan;
 
 use super::compositor::Fallback;
 use super::statusline::{state_path, StatusStateWriter};
-use super::{Severity, Toast, ToastEvent, ToastLaunchCfg, ToastSink};
+use super::tier::ToastTier;
+use super::{Severity, Toast, ToastEvent, ToastHub, ToastLaunchCfg, ToastSink};
 
 /// Manual-validation hook: `CLUD_TOAST_DEMO=<text>` shows a toast at launch,
 /// so a tier can be checked in a real terminal without provoking a CPU
@@ -84,22 +87,132 @@ fn injection_for_exe(writer: &StatusStateWriter, exe: PathBuf) -> Option<Statusl
     })
 }
 
-/// The surface a PTY session uses when no in-grid tier applies: Claude's
-/// status line when it was injected, the terminal title for every other
-/// harness (clud strips the child's own titles in PTY mode, so it owns them).
-pub fn fallback_for(plan: &LaunchPlan, writer: Option<&Arc<StatusStateWriter>>) -> Fallback {
-    fallback_for_harness(plan.effective_harness(), writer)
+/// Resolve `[foreground.toasts]` independently of `[foreground.cpu_banner]`
+/// (#3395): `--no-cpu-banner` and `cpu_banner.enabled = false` only silence the
+/// CPU watcher, leaving bridge and watchdog toasts controlled by
+/// `[foreground.toasts]` and non-foreground launch flags.
+pub fn resolve_toast_launch_cfg(
+    args: &Args,
+    plan: &LaunchPlan,
+    settings: ToastSettings,
+) -> ToastLaunchCfg {
+    if args.dry_run || args.detach || args.detachable || plan.repeat_schedule.is_some() {
+        return ToastLaunchCfg::disabled();
+    }
+    ToastLaunchCfg {
+        enabled: settings.enabled,
+        claude_statusline: settings.enabled && settings.claude_statusline,
+    }
 }
 
-/// [`fallback_for`] gated on the injection having really happened (#2395):
-/// the status file is only read by a `clud statusline` Claude was told to run,
-/// so when composing it failed the grid HUD must keep the CPU reading.
-pub fn fallback_after_injection(
-    plan: &LaunchPlan,
-    writer: Option<&Arc<StatusStateWriter>>,
-    injected: bool,
-) -> Fallback {
-    fallback_for_harness(plan.effective_harness(), writer.filter(|_| injected))
+/// Inputs to the canonical toast surface resolver shared by PTY and subprocess
+/// runners (#3395).
+#[derive(Debug, Clone)]
+pub struct SurfaceInputs<'a> {
+    pub harness: Backend,
+    pub launch_mode: LaunchMode,
+    pub toast_cfg: ToastLaunchCfg,
+    pub detected_tier: ToastTier,
+    pub sixel_header: bool,
+    pub alt_screen: bool,
+    pub statusline_injected: bool,
+    pub has_loop_console: bool,
+    pub headless: bool,
+    pub interactive_tty: bool,
+    pub hub: Option<&'a Arc<ToastHub>>,
+    pub status_writer: Option<&'a Arc<StatusStateWriter>>,
+}
+
+/// Resolved toast surfaces and sinks for a launch or PTY iteration (#3395).
+#[derive(Debug, Clone)]
+pub struct LaunchToastSurfaces {
+    pub compositor_tier: ToastTier,
+    pub fallback: Fallback,
+    pub banner_sink: ToastSink,
+    pub notice_sink: ToastSink,
+}
+
+/// Canonical single source of truth deriving `compositor_tier`, `fallback`,
+/// `banner_sink`, and `notice_sink` together (#3395).
+///
+/// Invariant: `!notice_sink.is_discard()` iff the active renderer for this
+/// launch/iteration can actually display a toast (never silently dropping
+/// bridge or watchdog alerts).
+pub fn resolve_toast_surfaces(inputs: &SurfaceInputs<'_>) -> LaunchToastSurfaces {
+    if !inputs.toast_cfg.enabled {
+        return LaunchToastSurfaces {
+            compositor_tier: ToastTier::Off,
+            fallback: Fallback::None,
+            banner_sink: ToastSink::Discard,
+            notice_sink: ToastSink::Discard,
+        };
+    }
+    match inputs.launch_mode {
+        LaunchMode::Pty => {
+            let compositor_tier = match inputs.detected_tier {
+                ToastTier::Off => ToastTier::Off,
+                _ if inputs.sixel_header => ToastTier::Fallback,
+                other => other,
+            };
+            let fallback = fallback_for_harness(
+                inputs.harness,
+                inputs
+                    .status_writer
+                    .filter(|_| inputs.toast_cfg.claude_statusline && inputs.statusline_injected),
+            );
+            let banner_sink = inputs.hub.cloned().map(ToastSink::Hub).unwrap_or_default();
+            let can_render = match compositor_tier {
+                ToastTier::Off => false,
+                ToastTier::Kitty => true,
+                ToastTier::TextCells => inputs.alt_screen || !matches!(fallback, Fallback::None),
+                ToastTier::Fallback => !matches!(fallback, Fallback::None),
+            };
+            let notice_sink = if can_render {
+                banner_sink.clone()
+            } else {
+                ToastSink::Discard
+            };
+            LaunchToastSurfaces {
+                compositor_tier,
+                fallback,
+                banner_sink,
+                notice_sink,
+            }
+        }
+        LaunchMode::Subprocess => {
+            let statusline_live = inputs.harness == Backend::Claude
+                && inputs.toast_cfg.claude_statusline
+                && inputs.statusline_injected
+                && !inputs.headless
+                && !inputs.has_loop_console
+                && inputs.interactive_tty;
+            let fallback = if statusline_live {
+                inputs
+                    .status_writer
+                    .cloned()
+                    .map(Fallback::StatusFile)
+                    .unwrap_or(Fallback::None)
+            } else {
+                Fallback::None
+            };
+            let banner_sink = if statusline_live {
+                inputs
+                    .status_writer
+                    .cloned()
+                    .map(ToastSink::StatusFile)
+                    .unwrap_or_default()
+            } else {
+                ToastSink::Discard
+            };
+            let notice_sink = banner_sink.clone();
+            LaunchToastSurfaces {
+                compositor_tier: ToastTier::Off,
+                fallback,
+                banner_sink,
+                notice_sink,
+            }
+        }
+    }
 }
 
 fn fallback_for_harness(harness: Backend, writer: Option<&Arc<StatusStateWriter>>) -> Fallback {
@@ -159,18 +272,43 @@ mod tests {
     fn a_failed_injection_drops_the_status_file_fallback() {
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let writer = Arc::new(StatusStateWriter::new(state_path(dir.path(), 1)));
-        let plan = crate::foreground_runtime::tests::plan(
-            crate::backend::ModelProvider::Claude,
-            Backend::Claude,
-        );
-        assert!(matches!(
-            fallback_after_injection(&plan, Some(&writer), true),
-            Fallback::StatusFile(_)
-        ));
-        assert!(matches!(
-            fallback_after_injection(&plan, Some(&writer), false),
-            Fallback::None
-        ));
+        let hub = ToastHub::new();
+        let enabled = ToastLaunchCfg {
+            enabled: true,
+            claude_statusline: true,
+        };
+        let injected = resolve_toast_surfaces(&SurfaceInputs {
+            harness: Backend::Claude,
+            launch_mode: LaunchMode::Pty,
+            toast_cfg: enabled,
+            detected_tier: ToastTier::Fallback,
+            sixel_header: false,
+            alt_screen: false,
+            statusline_injected: true,
+            has_loop_console: false,
+            headless: false,
+            interactive_tty: true,
+            hub: Some(&hub),
+            status_writer: Some(&writer),
+        });
+        let failed = resolve_toast_surfaces(&SurfaceInputs {
+            harness: Backend::Claude,
+            launch_mode: LaunchMode::Pty,
+            toast_cfg: enabled,
+            detected_tier: ToastTier::Fallback,
+            sixel_header: false,
+            alt_screen: false,
+            statusline_injected: false,
+            has_loop_console: false,
+            headless: false,
+            interactive_tty: true,
+            hub: Some(&hub),
+            status_writer: Some(&writer),
+        });
+        assert!(matches!(injected.fallback, Fallback::StatusFile(_)));
+        assert!(!injected.notice_sink.is_discard());
+        assert!(matches!(failed.fallback, Fallback::None));
+        assert!(failed.notice_sink.is_discard());
     }
 
     #[test]
@@ -228,5 +366,264 @@ mod tests {
             args.passthrough.is_empty(),
             "no statusline flag may leak to the backend"
         );
+    }
+
+    #[test]
+    fn sixel_header_and_main_screen_textcells_without_fallback_discard_notices_3395() {
+        let hub = ToastHub::new();
+        let enabled = ToastLaunchCfg {
+            enabled: true,
+            claude_statusline: true,
+        };
+        // Sixel header downgrades Kitty -> Fallback; with Claude + no injected
+        // statusline (Fallback::None), notice_sink MUST be Discard.
+        let sixel = resolve_toast_surfaces(&SurfaceInputs {
+            harness: Backend::Claude,
+            launch_mode: LaunchMode::Pty,
+            toast_cfg: enabled,
+            detected_tier: ToastTier::Kitty,
+            sixel_header: true,
+            alt_screen: false,
+            statusline_injected: false,
+            has_loop_console: false,
+            headless: false,
+            interactive_tty: true,
+            hub: Some(&hub),
+            status_writer: None,
+        });
+        assert_eq!(sixel.compositor_tier, ToastTier::Fallback);
+        assert!(matches!(sixel.fallback, Fallback::None));
+        assert!(sixel.notice_sink.is_discard());
+
+        // TextCells on a main-screen TUI with Fallback::None also cannot render.
+        let main_screen_cells = resolve_toast_surfaces(&SurfaceInputs {
+            harness: Backend::Claude,
+            launch_mode: LaunchMode::Pty,
+            toast_cfg: enabled,
+            detected_tier: ToastTier::TextCells,
+            sixel_header: false,
+            alt_screen: false,
+            statusline_injected: false,
+            has_loop_console: false,
+            headless: false,
+            interactive_tty: true,
+            hub: Some(&hub),
+            status_writer: None,
+        });
+        assert_eq!(main_screen_cells.compositor_tier, ToastTier::TextCells);
+        assert!(main_screen_cells.notice_sink.is_discard());
+    }
+
+    #[test]
+    fn no_cpu_banner_keeps_toasts_enabled_when_toast_settings_enabled_3395() {
+        let args = Args::parse_from_raw(vec!["clud".to_string(), "--no-cpu-banner".to_string()]);
+        let plan = crate::command::build_launch_plan(&args, Backend::Claude, "claude");
+        let cfg = resolve_toast_launch_cfg(
+            &args,
+            &plan,
+            ToastSettings {
+                enabled: true,
+                claude_statusline: true,
+            },
+        );
+        assert!(cfg.enabled);
+        assert!(cfg.claude_statusline);
+
+        let dry_args = Args::parse_from_raw(vec!["clud".to_string(), "--dry-run".to_string()]);
+        let dry_plan = crate::command::build_launch_plan(&dry_args, Backend::Claude, "claude");
+        let dry_cfg = resolve_toast_launch_cfg(&dry_args, &dry_plan, ToastSettings::default());
+        assert!(!dry_cfg.enabled);
+    }
+
+    fn assert_pty_surface_matches_compositor(
+        inputs: &SurfaceInputs<'_>,
+        now: Instant,
+        hub: &Arc<ToastHub>,
+    ) {
+        let surfaces = resolve_toast_surfaces(inputs);
+        let mut compositor =
+            super::super::compositor::Compositor::new(super::super::compositor::ToastPumpOptions {
+                hub: Arc::clone(hub),
+                tier: surfaces.compositor_tier,
+                fallback: surfaces.fallback.clone(),
+                usage: None,
+                rows: 24,
+                cols: 80,
+                image_id: 1,
+                process_gear: false,
+                resting_title: None,
+            });
+        if inputs.alt_screen {
+            let _ = compositor.on_child(b"\x1b[?1049h", now);
+        }
+        hub.publish(ToastEvent::Show(Toast::expiring(
+            "probe",
+            "probe",
+            Severity::Warn,
+            now,
+            Duration::from_secs(10),
+        )));
+        let _ = compositor.on_tick(now);
+        let expected_live = inputs.hub.is_some() && compositor.active_target_is_visible();
+        assert_eq!(
+            !surfaces.notice_sink.is_discard(),
+            expected_live,
+            "PTY mismatch for {inputs:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_toast_surfaces_pty_matrix_matches_compositor_3395() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let writer = Arc::new(StatusStateWriter::new(state_path(dir.path(), 99)));
+        let now = Instant::now();
+        let harnesses = [
+            Backend::Claude,
+            Backend::Codex,
+            Backend::DeepSeek,
+            Backend::OpenCode,
+            Backend::Antigravity,
+        ];
+        let tiers = [
+            ToastTier::Off,
+            ToastTier::Fallback,
+            ToastTier::TextCells,
+            ToastTier::Kitty,
+        ];
+        let cfgs = [
+            ToastLaunchCfg::disabled(),
+            ToastLaunchCfg {
+                enabled: true,
+                claude_statusline: false,
+            },
+            ToastLaunchCfg {
+                enabled: true,
+                claude_statusline: true,
+            },
+        ];
+
+        for harness in harnesses {
+            for toast_cfg in cfgs {
+                for detected_tier in tiers {
+                    for bits in 0u8..8 {
+                        let hub = ToastHub::new();
+                        let inputs = SurfaceInputs {
+                            harness,
+                            launch_mode: LaunchMode::Pty,
+                            toast_cfg,
+                            detected_tier,
+                            sixel_header: (bits & 1) != 0,
+                            alt_screen: (bits & 2) != 0,
+                            statusline_injected: (bits & 4) != 0,
+                            has_loop_console: false,
+                            headless: false,
+                            interactive_tty: true,
+                            hub: Some(&hub),
+                            status_writer: toast_cfg.enabled.then_some(&writer),
+                        };
+                        assert_pty_surface_matches_compositor(&inputs, now, &hub);
+                    }
+                }
+            }
+        }
+
+        // Missing hub or status_writer degrades cleanly to Discard when enabled.
+        let hub = ToastHub::new();
+        let enabled = ToastLaunchCfg {
+            enabled: true,
+            claude_statusline: true,
+        };
+        let no_hub = SurfaceInputs {
+            harness: Backend::Claude,
+            launch_mode: LaunchMode::Pty,
+            toast_cfg: enabled,
+            detected_tier: ToastTier::Kitty,
+            sixel_header: false,
+            alt_screen: false,
+            statusline_injected: true,
+            has_loop_console: false,
+            headless: false,
+            interactive_tty: true,
+            hub: None,
+            status_writer: Some(&writer),
+        };
+        assert!(resolve_toast_surfaces(&no_hub).notice_sink.is_discard());
+        let no_writer = SurfaceInputs {
+            hub: Some(&hub),
+            detected_tier: ToastTier::Fallback,
+            status_writer: None,
+            ..no_hub
+        };
+        assert_pty_surface_matches_compositor(&no_writer, now, &hub);
+    }
+
+    #[test]
+    fn resolve_toast_surfaces_subprocess_matrix_3395() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let writer = Arc::new(StatusStateWriter::new(state_path(dir.path(), 100)));
+        let harnesses = [
+            Backend::Claude,
+            Backend::Codex,
+            Backend::DeepSeek,
+            Backend::OpenCode,
+            Backend::Antigravity,
+        ];
+        let cfgs = [
+            ToastLaunchCfg::disabled(),
+            ToastLaunchCfg {
+                enabled: true,
+                claude_statusline: false,
+            },
+            ToastLaunchCfg {
+                enabled: true,
+                claude_statusline: true,
+            },
+        ];
+
+        for harness in harnesses {
+            for toast_cfg in cfgs {
+                for bits in 0u8..32 {
+                    let statusline_injected = (bits & 1) != 0;
+                    let has_loop_console = (bits & 2) != 0;
+                    let headless = (bits & 4) != 0;
+                    let interactive_tty = (bits & 8) != 0;
+                    let has_writer = (bits & 16) != 0;
+                    let inputs = SurfaceInputs {
+                        harness,
+                        launch_mode: LaunchMode::Subprocess,
+                        toast_cfg,
+                        detected_tier: ToastTier::Off,
+                        sixel_header: false,
+                        alt_screen: false,
+                        statusline_injected,
+                        has_loop_console,
+                        headless,
+                        interactive_tty,
+                        hub: None,
+                        status_writer: has_writer.then_some(&writer),
+                    };
+                    let surfaces = resolve_toast_surfaces(&inputs);
+                    let expected_live = toast_cfg.enabled
+                        && toast_cfg.claude_statusline
+                        && statusline_injected
+                        && harness == Backend::Claude
+                        && !headless
+                        && !has_loop_console
+                        && interactive_tty
+                        && has_writer;
+                    assert_eq!(
+                        !surfaces.notice_sink.is_discard(),
+                        expected_live,
+                        "{inputs:?}"
+                    );
+                    assert_eq!(
+                        !surfaces.banner_sink.is_discard(),
+                        expected_live,
+                        "{inputs:?}"
+                    );
+                    assert_eq!(surfaces.compositor_tier, ToastTier::Off);
+                }
+            }
+        }
     }
 }
