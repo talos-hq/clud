@@ -1,7 +1,9 @@
 # dylints/
 
-Custom Dylint lints for clud. Dylint crates are excluded from the stable
-workspace build because they use rustc internals and pin their own nightly.
+Custom Dylint lints for clud. Dylint crates are excluded from the workspace
+build because they use rustc internals (`rustc_private`). They pin the same
+nightly as the root `rust-toolchain.toml`, so Clippy and Dylint share compiler
+artifacts ([DD-254](../docs/DESIGN_DECISIONS.md#dd-254-one-pinned-nightly-builds-lints-tests-and-releases-clud)).
 
 - `ban_live_tui_stderr` denies raw `eprint!`/`eprintln!`/`io::stderr()` inside
   live-TUI, PTY pump, provider bridge, toast, voice, and background worker

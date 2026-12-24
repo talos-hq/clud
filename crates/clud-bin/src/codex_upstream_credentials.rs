@@ -531,6 +531,55 @@ impl CredentialSource for ResolvedCredentials {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UpstreamConfig {
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    /// Maximum time to the first upstream byte, while downstream can still
+    /// choose a non-200 status and retry safely. `None` preserves the idle
+    /// read timeout for callers that deliberately do not impose this budget.
+    pub first_frame_timeout: Option<Duration>,
+    pub overall_timeout: Duration,
+    pub max_response_bytes: usize,
+    /// Attempt budget for a recognised transient failure.
+    pub max_attempts: u32,
+    /// Attempt budget for an unrecognised 5xx.
+    pub unknown_max_attempts: u32,
+    /// Base of the exponential backoff.
+    pub retry_delay: Duration,
+    /// Ceiling on one sleep, including a `Retry-After`-derived one.
+    pub max_retry_delay: Duration,
+    /// Ceiling on total time spent sleeping between attempts.
+    pub max_retry_elapsed: Duration,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            first_frame_timeout: None,
+            overall_timeout: DEFAULT_OVERALL_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            unknown_max_attempts: DEFAULT_UNKNOWN_MAX_ATTEMPTS,
+            retry_delay: DEFAULT_RETRY_DELAY,
+            max_retry_delay: DEFAULT_MAX_RETRY_DELAY,
+            max_retry_elapsed: DEFAULT_MAX_RETRY_ELAPSED,
+        }
+    }
+}
+
+/// Outcome of one completed stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamOutcome {
+    pub attempts: u32,
+    pub bytes: usize,
+}
+
+pub(super) type RetryObserver =
+    std::sync::Arc<dyn Fn(&UpstreamError, u32, u32, Option<Duration>) + Send + Sync>;
+
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
@@ -666,52 +715,3 @@ mod preflight_tests {
         assert_eq!(credentials.email.as_deref(), Some("id@example.test"));
     }
 }
-
-#[derive(Debug, Clone)]
-pub struct UpstreamConfig {
-    pub connect_timeout: Duration,
-    pub read_timeout: Duration,
-    /// Maximum time to the first upstream byte, while downstream can still
-    /// choose a non-200 status and retry safely. `None` preserves the idle
-    /// read timeout for callers that deliberately do not impose this budget.
-    pub first_frame_timeout: Option<Duration>,
-    pub overall_timeout: Duration,
-    pub max_response_bytes: usize,
-    /// Attempt budget for a recognised transient failure.
-    pub max_attempts: u32,
-    /// Attempt budget for an unrecognised 5xx.
-    pub unknown_max_attempts: u32,
-    /// Base of the exponential backoff.
-    pub retry_delay: Duration,
-    /// Ceiling on one sleep, including a `Retry-After`-derived one.
-    pub max_retry_delay: Duration,
-    /// Ceiling on total time spent sleeping between attempts.
-    pub max_retry_elapsed: Duration,
-}
-
-impl Default for UpstreamConfig {
-    fn default() -> Self {
-        Self {
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            read_timeout: DEFAULT_READ_TIMEOUT,
-            first_frame_timeout: None,
-            overall_timeout: DEFAULT_OVERALL_TIMEOUT,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            max_attempts: DEFAULT_MAX_ATTEMPTS,
-            unknown_max_attempts: DEFAULT_UNKNOWN_MAX_ATTEMPTS,
-            retry_delay: DEFAULT_RETRY_DELAY,
-            max_retry_delay: DEFAULT_MAX_RETRY_DELAY,
-            max_retry_elapsed: DEFAULT_MAX_RETRY_ELAPSED,
-        }
-    }
-}
-
-/// Outcome of one completed stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamOutcome {
-    pub attempts: u32,
-    pub bytes: usize,
-}
-
-pub(super) type RetryObserver =
-    std::sync::Arc<dyn Fn(&UpstreamError, u32, u32, Option<Duration>) + Send + Sync>;

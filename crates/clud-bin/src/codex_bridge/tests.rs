@@ -4161,7 +4161,6 @@ fn unified_message_request(
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
 )]
 fn unified_routes_all_six_ids_with_provider_credential_isolation() {
