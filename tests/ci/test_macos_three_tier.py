@@ -39,6 +39,7 @@ def test_harness_level_classification_routes_integration_to_tier2_kvm() -> None:
     assert tiers.classify_harness(Path("tap-deadbeef")) == "partitioned_lib"
     assert tiers.classify_harness(Path("integration-12345678")) == "tier2_only"
     assert tiers.classify_harness(Path("cli-abcdef01")) == "tier2_only"
+    assert tiers.classify_harness(Path("ready-feedface")) == "tier2_only"
 
 
 def test_partition_separates_pure_unit_tests_from_darwin_kernel_surface() -> None:

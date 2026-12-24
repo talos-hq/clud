@@ -61,8 +61,8 @@ KVM_MAX_FAILURE_LOG_LINES = 120
 _RUST_TEST_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED\s*$")
 
 #: Harnesses whose entire contents require a real Darwin kernel (real PTYs,
-#: daemons, signal delivery, orphan reaper, or CLI subprocess execution).
-TIER2_ONLY_HARNESSES: frozenset[str] = frozenset({"integration", "cli"})
+#: daemons, signal delivery, orphan reaper, mock-agent binary, or CLI subprocesses).
+TIER2_ONLY_HARNESSES: frozenset[str] = frozenset({"integration", "cli", "ready"})
 
 #: Maximum filter argv budget per test invocation.
 MAX_FILTER_CHARS = harness_plan.MAX_FILTER_CHARS
@@ -341,9 +341,29 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live daemon worker lifecycle",
     ),
     PartitionRule(
+        "daemon::worker_registry",
+        "daemon",
+        "live daemon worker registry and process identity",
+    ),
+    PartitionRule(
         "daemon::worker_tests",
         "daemon",
         "live daemon worker lifecycle tests",
+    ),
+    PartitionRule(
+        "daemon::worker_wire_io",
+        "daemon",
+        "live daemon worker wire pipe/socket I/O",
+    ),
+    PartitionRule(
+        "daemon_events",
+        "daemon",
+        "live daemon event stream and socket IPC",
+    ),
+    PartitionRule(
+        "doctor",
+        "daemon",
+        "live daemon version mismatch probe",
     ),
     PartitionRule(
         "foreground_runtime",
@@ -396,6 +416,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live process-group orphan reaper",
     ),
     PartitionRule(
+        "loop_artifacts::tests::working_copy_file_copies_to_loop_dir",
+        "macos_kernel",
+        "fclonefileat/copyfile syscall (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
         "orphan_reaper",
         "process_fork",
         "live process-group orphan reaper",
@@ -419,6 +444,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "platform::unix::process_identity",
         "macos_kernel",
         "Darwin libproc process identity probe",
+    ),
+    PartitionRule(
+        "platform::unix::rm_tool",
+        "macos_kernel",
+        "cross-volume copyfile syscall (ENOSYS on Darling overlayfs)",
     ),
     PartitionRule(
         "platform::unix::self_install",
@@ -476,6 +506,21 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "loopback TCP/TLS resume server",
     ),
     PartitionRule(
+        "remote_connect::tests::issue_3353_proxy_model_updates_from_hello_and_state_accepted",
+        "socket",
+        "loopback proxy socket server test",
+    ),
+    PartitionRule(
+        "remote_connect::tests::issue_3353_state_pending_and_control_revoked_and_prompt_mutex",
+        "socket",
+        "loopback proxy socket server test",
+    ),
+    PartitionRule(
+        "remote_connect::tls",
+        "socket",
+        "loopback TLS socket server tests",
+    ),
+    PartitionRule(
         "remote_connect::tls_tests",
         "socket",
         "loopback TLS socket server tests",
@@ -489,6 +534,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "runner_execution",
         "process_fork",
         "live runner subprocess execution",
+    ),
+    PartitionRule(
+        "runtime_cache",
+        "macos_kernel",
+        "fclonefileat/copyfile syscall (ENOSYS on Darling overlayfs)",
     ),
     PartitionRule(
         "secret_prompt::lokr",
@@ -526,9 +576,39 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "hardlink/mtime syscalls (ENOSYS on Darling overlayfs)",
     ),
     PartitionRule(
+        "soul::cache",
+        "macos_kernel",
+        "fclonefileat/copyfile syscall (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "soul::tests",
+        "macos_kernel",
+        "fclonefileat/copyfile syscall (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
         "sync::tests",
         "socket",
         "Unix local socket sync IPC tests",
+    ),
+    PartitionRule(
+        "toast::statusline",
+        "macos_kernel",
+        "Darwin libproc live owner PID liveness checks",
+    ),
+    PartitionRule(
+        "trash",
+        "macos_kernel",
+        "cross-volume copyfile syscall (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "version_dir",
+        "macos_kernel",
+        "copyfile executable alias syscall (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "voice::transcriber",
+        "signals",
+        "child abort()/SIGABRT crash reporting test",
     ),
     PartitionRule(
         "xai_auth",
@@ -633,9 +713,19 @@ TIER3_HOST_TOOL_RULES: tuple[PartitionRule, ...] = (
         "invokes real `git` CLI absent from Darling and macOS Recovery",
     ),
     PartitionRule(
+        "gate::tests",
+        "host_tool",
+        "invokes Python 3 fixture script absent from Darling (Python 2.7) and Recovery",
+    ),
+    PartitionRule(
         "gc::session_tmp_continuation::tests::fresh_direct_child_is_sized_and_reported_without_deletion",
         "host_tool",
         "allocates a multi-GiB sparse file exceeding macOS Recovery RAM disk",
+    ),
+    PartitionRule(
+        "gc::worktree_registrations",
+        "host_tool",
+        "invokes real `git init` CLI absent from Darling and macOS Recovery",
     ),
     PartitionRule(
         "platform::unix::self_install::tests::a_world_writable_ancestor_is_rejected_with_the_chmod_to_run",
@@ -651,6 +741,16 @@ TIER3_HOST_TOOL_RULES: tuple[PartitionRule, ...] = (
         "platform::unix::self_install::tests::owned_launcher_is_allowed_but_symlink_backup_is_rejected",
         "host_tool",
         "requires non-root uid and non-01777 home absent from macOS Recovery",
+    ),
+    PartitionRule(
+        "rm_tool::tests",
+        "host_tool",
+        "invokes real `git init` CLI absent from Darling and macOS Recovery",
+    ),
+    PartitionRule(
+        "worktrees::worktrees_verdict",
+        "host_tool",
+        "invokes real `git init` CLI absent from Darling and macOS Recovery",
     ),
 )
 
@@ -837,38 +937,51 @@ def _run_darling_batch(
     log_path: Path,
     timeout: float = DARLING_BATCH_TIMEOUT_SECS,
 ) -> int:
-    try:
-        res = process.run(
-            darling_test_argv(darling_bin, guest_harness, batch),
-            cwd=ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except (TimeoutExpired, TimeoutError, RuntimeError) as exc:
-        # `darling` is setuid-root, so running-process's timeout kill() can
-        # raise RuntimeError(EPERM) when tearing down a wedged batch; `darling
-        # shutdown` runs setuid-root and tears down the container cleanly.
-        out = _decode_stream(getattr(exc, "stdout", None))
-        err = _decode_stream(getattr(exc, "stderr", None))
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                f"\n=== {batch_label} TIMED OUT / ABORTED ({exc}) ===\n{out}\n{err}\n"
+    for attempt in range(2):
+        try:
+            res = process.run(
+                darling_test_argv(darling_bin, guest_harness, batch),
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
             )
-        tail = "\n".join((out + "\n" + err).splitlines()[-25:])
-        print(
-            f"::error::[tier1-darling] {batch_label} timed out after {timeout:.0f}s "
-            f"(tests {batch[0]} .. {batch[-1]}): {exc}",
-            flush=True,
-        )
-        if tail.strip():
-            print(tail, flush=True)
-        process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
-        return 124
+        except (TimeoutExpired, TimeoutError, RuntimeError) as exc:
+            # `darling` is setuid-root, so running-process's timeout kill() can
+            # raise RuntimeError(EPERM) when tearing down a wedged batch; `darling
+            # shutdown` runs setuid-root and tears down the container cleanly.
+            out = _decode_stream(getattr(exc, "stdout", None))
+            err = _decode_stream(getattr(exc, "stderr", None))
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    f"\n=== {batch_label} TIMED OUT / ABORTED ({exc}) ===\n{out}\n{err}\n"
+                )
+            tail = "\n".join((out + "\n" + err).splitlines()[-25:])
+            print(
+                f"::error::[tier1-darling] {batch_label} timed out after {timeout:.0f}s "
+                f"(tests {batch[0]} .. {batch[-1]}): {exc}",
+                flush=True,
+            )
+            if tail.strip():
+                print(tail, flush=True)
+            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+            return 124
 
-    combined = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
+        combined = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
+        if res.returncode != 0 and attempt == 0 and "Failed to allocate stack" in combined:
+            # Transient Darling Mach stack-slot collision (EEXIST) after 100+
+            # invocations against one container: recycle darlingserver and retry once.
+            print(
+                f"[tier1-darling] {batch_label}: transient Darling stack-slot collision; "
+                "recycling container and retrying once",
+                flush=True,
+            )
+            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+            continue
+        break
+
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(f"\n=== {batch_label} (rc={res.returncode}) ===\n{combined}\n")
     result_lines = [line for line in combined.splitlines() if line.startswith("test result:")]
