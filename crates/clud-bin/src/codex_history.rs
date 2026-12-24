@@ -115,15 +115,9 @@ impl ConversationKey {
         }
     }
 
-    /// Fixed, non-sensitive scope label for forensic diagnostics.
+    /// Fixed, non-sensitive scope label for forensic diagnostics (#3397).
     pub fn scope(&self) -> &'static str {
-        if self.id == BRIDGE_SESSION_CONVERSATION || self.id.starts_with("bridge-") {
-            "fallback"
-        } else if self.id.contains("-agent-") {
-            "agent"
-        } else {
-            "main"
-        }
+        scope_for_key(&self.id)
     }
 }
 
@@ -849,6 +843,20 @@ mod tests {
             assert!(!child.id.contains(raw));
         }
         assert!(child.id.len() <= 128);
+    }
+
+    #[test]
+    fn side_call_key_reports_side_scope_3397() {
+        let session_side = ConversationKey {
+            id: "session-12345678-main-side-abcdef01".to_string(),
+            session_prefix: "session-12345678-".to_string(),
+        };
+        let fallback_side = ConversationKey {
+            id: "bridge-12345678-main-side-abcdef01".to_string(),
+            session_prefix: "bridge-12345678-".to_string(),
+        };
+        assert_eq!(session_side.scope(), "side");
+        assert_eq!(fallback_side.scope(), "side");
     }
 
     #[test]

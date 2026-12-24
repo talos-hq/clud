@@ -136,6 +136,7 @@ fn provider_usage_is_persistent_distinct_and_stale_safe() {
         uncached_input_tokens: 67_890,
         output_tokens: 12,
         cache_health: "healthy".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     });
     let usage = read_live_usage(writer.path(), now_ms()).expect("live usage");
@@ -168,6 +169,7 @@ fn dead_owner_cannot_keep_bridge_usage_visible() {
         uncached_input_tokens: 3,
         output_tokens: 2,
         cache_health: "unavailable".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     });
     let mut state: StatusState =
@@ -228,6 +230,7 @@ fn exact_bridge_usage_wins_over_documented_claude_last_call() {
         uncached_input_tokens: 9,
         output_tokens: 10,
         cache_health: "healthy".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     });
     let args = RunArgs {
@@ -469,6 +472,7 @@ fn a_usage_reset_drops_the_snapshot_and_retires_older_generations() {
         uncached_input_tokens: request_count * 100,
         output_tokens: request_count,
         cache_health: "unavailable".into(),
+        auxiliary_cache_health: None,
         generation,
     };
     writer.publish_usage(snapshot(0, 5));
@@ -606,6 +610,7 @@ fn a_delayed_older_usage_snapshot_cannot_replace_newer_totals() {
         uncached_input_tokens,
         output_tokens: request_count,
         cache_health: "healthy".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     };
     writer.publish_usage(snapshot(2, 200));
@@ -634,6 +639,7 @@ fn a_usage_snapshot_survives_a_briefly_held_state_lock() {
         uncached_input_tokens: 10,
         output_tokens: 1,
         cache_health: "healthy".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     };
     let held = writer.lock_state().unwrap();
@@ -964,6 +970,7 @@ fn render_prints_usage_between_the_user_line_and_toast() {
         uncached_input_tokens: 6,
         output_tokens: 7,
         cache_health: "cold".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     });
     writer.publish(ToastEvent::Show(Toast::new(
@@ -982,6 +989,29 @@ fn render_prints_usage_between_the_user_line_and_toast() {
     let text = String::from_utf8_lossy(&out);
     assert!(text.find("user-line").unwrap() < text.find("gpt-5.6-terra").unwrap());
     assert!(text.find("gpt-5.6-terra").unwrap() < text.find("cpu 180 %").unwrap());
+}
+
+#[test]
+fn status_usage_serde_omits_none_auxiliary_cache_health_and_reads_legacy_json_3397() {
+    let legacy = r#"{"provider":"codex","model":"last m","request_count":2,"cached_input_tokens":10,"uncached_input_tokens":5,"output_tokens":3,"cache_health":"healthy","generation":1}"#;
+    let decoded: StatusUsage = serde_json::from_str(legacy).expect("legacy StatusUsage JSON");
+    assert_eq!(decoded.cache_health, "healthy");
+    assert_eq!(decoded.auxiliary_cache_health, None);
+
+    let encoded = serde_json::to_string(&decoded).unwrap();
+    assert!(
+        !encoded.contains("auxiliary_cache_health"),
+        "None auxiliary_cache_health must be omitted from JSON: {encoded}"
+    );
+
+    let mut with_aux = decoded;
+    with_aux.auxiliary_cache_health = Some("degraded".into());
+    let encoded_aux = serde_json::to_string(&with_aux).unwrap();
+    let round_trip: StatusUsage = serde_json::from_str(&encoded_aux).unwrap();
+    assert_eq!(
+        round_trip.auxiliary_cache_health.as_deref(),
+        Some("degraded")
+    );
 }
 
 #[test]
