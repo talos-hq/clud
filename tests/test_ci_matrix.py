@@ -203,6 +203,14 @@ def test_each_target_executes_both_test_suites_and_gate_checks_every_target():
             # TEST-006 (#3423): Linux-hosted Tier 1 Darling + Tier 2 KVM.
             assert "suite: darling-unit" in block
             assert "suite: kvm-kernel" in block
+        elif name == "linux-arm":
+            assert "suite: unit" in block
+            for shard in ("py1of3", "py2of3", "py3of3"):
+                assert f"shard: {shard}" in block, (name, shard)
+        elif name == "windows-arm":
+            assert "suite: unit" in block
+            for shard in ("py1of2", "py2of2"):
+                assert f"shard: {shard}" in block, (name, shard)
         else:
             assert "suite: [unit, integration]" in block, name
         assert f"- test-{name}" in gate, name

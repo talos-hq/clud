@@ -1142,7 +1142,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, integration]
+        include:
+          - suite: unit
+            shard: all
+          # Unsharded integration takes ~80m on 4-vCPU ubuntu-24.04-arm (54% at
+          # 45m with 0 failures on run 51607160978); 3 shards finish in ~27m.
+          - suite: integration
+            shard: py1of3
+          - suite: integration
+            shard: py2of3
+          - suite: integration
+            shard: py3of3
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
@@ -1152,6 +1162,7 @@ jobs:
       target: aarch64-unknown-linux-gnu
       runs-on: ubuntu-24.04-arm
       suite: ${{ matrix.suite }}
+      shard: ${{ matrix.shard }}
 
   build-windows-arm:
     name: Build windows-arm
@@ -1188,7 +1199,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, integration]
+        include:
+          - suite: unit
+            shard: all
+          # Unsharded integration takes ~47m on windows-11-arm (run 51607160978);
+          # 2 shards cut wall time in half (~24m).
+          - suite: integration
+            shard: py1of2
+          - suite: integration
+            shard: py2of2
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
@@ -1198,6 +1217,7 @@ jobs:
       target: aarch64-pc-windows-msvc
       runs-on: windows-11-arm
       suite: ${{ matrix.suite }}
+      shard: ${{ matrix.shard }}
 
   build-macos-x64:
     name: Build macos-x64
