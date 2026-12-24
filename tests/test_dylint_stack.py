@@ -84,6 +84,18 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert set(re.findall(r"nightly-\d{4}-\d{2}-\d{2}", readme)) == {DYLINT_NIGHTLY}
 
 
+def test_root_and_dylint_share_one_toolchain() -> None:
+    """One nightly everywhere (DD-254): a split pin silently ends artifact sharing."""
+    assert _toml(ROOT / "rust-toolchain.toml")["toolchain"]["channel"] == DYLINT_NIGHTLY
+    action = (ROOT / ".github" / "actions" / "setup-build" / "action.yml").read_text(
+        encoding="utf-8"
+    )
+    assert f'default: "{DYLINT_NIGHTLY}"' in action
+    # The nightly pin must not let workspace crates depend on unstable features.
+    metadata = _toml(ROOT / "Cargo.toml")["workspace"]["metadata"]["soldr"]
+    assert metadata["allow_features"] == []
+
+
 def test_full_local_lint_runs_the_custom_dylint() -> None:
     script = (ROOT / "lint").read_text(encoding="utf-8")
     assert "-m ci.lint" in script

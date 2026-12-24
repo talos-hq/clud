@@ -579,14 +579,10 @@ fn looks_secret(s: &str) -> bool {
         }
     }
     // Long runs of base64/url-safe chars look like a bearer token.
-    if s.len() >= 40
+    s.len() >= 40
         && s.chars().all(|c| {
             c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '+' || c == '='
         })
-    {
-        return true;
-    }
-    false
 }
 
 pub(crate) fn prune_old_reports(dir: &Path, keep: usize) -> std::io::Result<()> {
