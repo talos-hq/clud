@@ -247,14 +247,10 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 5 -o "$zip_path" "$darling_url"
           printf '%s  %s\n' "$darling_sha256" "$zip_path" | sha256sum -c -
           unzip -q "$zip_path" -d "$deb_dir"
+          rm -f "$deb_dir"/darling-cli-devenv_*.deb "$deb_dir"/debs_*/darling-cli-devenv_*.deb
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            "$deb_dir"/debs_*/darling-core_*.deb \
-            "$deb_dir"/debs_*/darling-system_*.deb \
-            "$deb_dir"/debs_*/darling-cli-gui-common_*.deb \
-            "$deb_dir"/debs_*/darling-cli-devenv-gui-stubs-common_*.deb \
-            "$deb_dir"/debs_*/darling-gui-stubs_*.deb \
-            "$deb_dir"/debs_*/darling-cli_*.deb
+            "$deb_dir"/debs_*/*.deb
           rm -rf "$deb_dir" "$zip_path"
           command -v darling
 
