@@ -158,9 +158,9 @@ def test_release_workflow_gates_every_publish_path() -> None:
     # #3116: Pages rollback must stage & deploy BEFORE demoting GitHub Releases,
     # pass the deploy outcome to rollback, and always report channel sync state.
     assert "--exclude-tag" in rollback_block
-    assert rollback_block.index("uses: actions/deploy-pages@v4") < rollback_block.index(
-        "python -m ci.public_release rollback"
-    )
+    assert rollback_block.index(
+        "uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e"
+    ) < rollback_block.index("python -m ci.public_release rollback")
     assert "--pages-deploy-outcome" in rollback_block
     assert "python -m ci.public_release report-channels" in rollback_block
     assert "name: Execute release static musl ARM64" in text
