@@ -407,7 +407,7 @@ jobs:
         with:
           name: wheels-macos-arm
           path: dist-arm
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: wheels-macos-x86
           path: dist-x86
@@ -1065,7 +1065,7 @@ jobs:
       retry_eligible: ${{ steps.inspect.outputs.retry_eligible }}
       reason: ${{ steps.inspect.outputs.reason }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.resume_run_id && github.sha || needs.preflight.outputs.candidate_sha }}
       - name: Classify failed/cancelled acceptance jobs
@@ -1090,7 +1090,9 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/installer-check.yml
-    secrets: inherit
+    secrets:
+      SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
+      SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
       release_tag: ${{ needs.preflight.outputs.release_tag }}
       mode: released
@@ -1102,7 +1104,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
       - name: Reject a failed or skipped reusable matrix after optional provisioning retry
