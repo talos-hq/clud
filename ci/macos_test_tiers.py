@@ -632,6 +632,26 @@ TIER3_HOST_TOOL_RULES: tuple[PartitionRule, ...] = (
         "host_tool",
         "invokes real `git` CLI absent from Darling and macOS Recovery",
     ),
+    PartitionRule(
+        "gc::session_tmp_continuation::tests::fresh_direct_child_is_sized_and_reported_without_deletion",
+        "host_tool",
+        "allocates a multi-GiB sparse file exceeding macOS Recovery RAM disk",
+    ),
+    PartitionRule(
+        "platform::unix::self_install::tests::a_world_writable_ancestor_is_rejected_with_the_chmod_to_run",
+        "host_tool",
+        "requires non-root uid and non-01777 home absent from macOS Recovery",
+    ),
+    PartitionRule(
+        "platform::unix::self_install::tests::launcher_link_rejects_missing_targets_and_writable_target_directories",
+        "host_tool",
+        "requires non-root uid and non-01777 home absent from macOS Recovery",
+    ),
+    PartitionRule(
+        "platform::unix::self_install::tests::owned_launcher_is_allowed_but_symlink_backup_is_rejected",
+        "host_tool",
+        "requires non-root uid and non-01777 home absent from macOS Recovery",
+    ),
 )
 
 
@@ -968,14 +988,25 @@ def run_darling_tier1(
     return 0
 
 
-def _tier2_pattern_lines() -> list[str]:
+def _rule_grep_lines(rules: tuple[PartitionRule, ...]) -> list[str]:
     lines: list[str] = []
-    for rule in TIER2_KERNEL_SURFACE_RULES:
+    for rule in rules:
         if rule.match_kind == "prefix":
-            lines.append(f"{rule.pattern.rstrip(':')}::")
+            # Exact test paths (containing `::tests::`) match themselves verbatim;
+            # module prefixes append `::` so sibling modules don't collide.
+            base = rule.pattern.rstrip(":")
+            lines.append(base if "::tests::" in base else f"{base}::")
         else:
             lines.append(rule.pattern)
     return lines
+
+
+def _tier2_pattern_lines() -> list[str]:
+    return _rule_grep_lines(TIER2_KERNEL_SURFACE_RULES)
+
+
+def _tier3_pattern_lines() -> list[str]:
+    return _rule_grep_lines(TIER3_HOST_TOOL_RULES)
 
 
 def _kvm_tier2_only_lines(name: str) -> list[str]:
@@ -1071,6 +1102,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         "fi",
         "",
         f'curl -fsS -o /tmp/work/tier2-patterns.txt "{GUEST_HTTP_BASE}/tier2-patterns.txt" || true',
+        f'curl -fsS -o /tmp/work/tier3-patterns.txt "{GUEST_HTTP_BASE}/tier3-patterns.txt" || true',
         "for helper in mock-agent daemon-stub clud-ctrlc-probe tap; do",
         f'  curl -fsS -o "$BIN_DIR/$helper" "{GUEST_HTTP_BASE}/$helper" \\',
         '    && chmod +x "$BIN_DIR/$helper" || true',
@@ -1100,6 +1132,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
                 f'  "{bin_path}" --list --format terse 2>/dev/null \\',
                 f'    | sed -n "s/: test$//p" > "/tmp/work/{name}.list"',
                 f'  grep -F -f /tmp/work/tier2-patterns.txt "/tmp/work/{name}.list" \\',
+                '    | grep -v -F -f /tmp/work/tier3-patterns.txt \\',
                 f'    > "/tmp/work/{name}.tier2" || true',
                 f'  if [ -s "/tmp/work/{name}.tier2" ]; then',
                 f'    xargs -n 50 "{bin_path}" --test-threads=1 --exact \\',
@@ -1150,6 +1183,9 @@ def prepare_kvm_tier2(
 
     (share_dir / "tier2-patterns.txt").write_text(
         "\n".join(_tier2_pattern_lines()) + "\n", encoding="utf-8"
+    )
+    (share_dir / "tier3-patterns.txt").write_text(
+        "\n".join(_tier3_pattern_lines()) + "\n", encoding="utf-8"
     )
     script = build_kvm_guest_script(partitioned_names, tier2_only_names)
     script_out.parent.mkdir(parents=True, exist_ok=True)
