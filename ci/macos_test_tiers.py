@@ -346,6 +346,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live daemon worker registry and process identity",
     ),
     PartitionRule(
+        "daemon::worker_shared",
+        "socket",
+        "loopback TcpListener and live daemon worker shared state",
+    ),
+    PartitionRule(
         "daemon::worker_tests",
         "daemon",
         "live daemon worker lifecycle tests",
