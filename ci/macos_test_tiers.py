@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Literal
 
+from running_process.compat import TimeoutExpired
+
 from ci import harness_plan, process
 from ci.aliases import TEST_ALIASES
 
@@ -48,6 +50,11 @@ DARLING_DEBS_URL = (
     "/debs_20260608.zip"
 )
 DARLING_DEBS_SHA256 = "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd"
+
+#: Per-batch argv budget and timeout for Tier 1 Darling runs so any wedged test
+#: surfaces its exact module/test name within 90s instead of hitting the job ceiling.
+DARLING_MAX_FILTER_CHARS = 3000
+DARLING_BATCH_TIMEOUT_SECS = 90.0
 
 #: Maximum lines printed per failing KVM guest log to keep CI output readable.
 KVM_MAX_FAILURE_LOG_LINES = 120
@@ -209,14 +216,84 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live daemon client IPC",
     ),
     PartitionRule(
+        "daemon::client_tests",
+        "daemon",
+        "live daemon client IPC tests",
+    ),
+    PartitionRule(
         "daemon::entry",
         "daemon",
         "daemon process detach and startup",
     ),
     PartitionRule(
+        "daemon::foreground_handoff",
+        "daemon",
+        "daemon foreground process handoff",
+    ),
+    PartitionRule(
+        "daemon::http",
+        "daemon",
+        "live daemon HTTP and socket server tests",
+    ),
+    PartitionRule(
+        "daemon::login_env",
+        "process_fork",
+        "login shell environment subprocess probe",
+    ),
+    PartitionRule(
+        "daemon::orphan_census_group_tests",
+        "process_fork",
+        "real forked process-group orphan census",
+    ),
+    PartitionRule(
         "daemon::worker",
         "daemon",
         "live daemon worker lifecycle",
+    ),
+    PartitionRule(
+        "daemon::worker_tests",
+        "daemon",
+        "live daemon worker lifecycle tests",
+    ),
+    PartitionRule(
+        "foreground_runtime",
+        "pty",
+        "live foreground PTY and signal runtime",
+    ),
+    PartitionRule(
+        "gh_broker::client",
+        "daemon",
+        "Unix gh broker client socket IPC",
+    ),
+    PartitionRule(
+        "platform::unix::nounset",
+        "process_fork",
+        "live bash nounset subprocess execution",
+    ),
+    PartitionRule(
+        "platform::unix::session",
+        "pty",
+        "Unix PTY session management",
+    ),
+    PartitionRule(
+        "runner_execution",
+        "process_fork",
+        "live runner subprocess execution",
+    ),
+    PartitionRule(
+        "session::interrupt",
+        "signals",
+        "real signal interrupt delivery",
+    ),
+    PartitionRule(
+        "shell::completion_guard",
+        "pty",
+        "PTY/terminal completion guard",
+    ),
+    PartitionRule(
+        "sync::tests",
+        "socket",
+        "Unix local socket sync IPC tests",
     ),
     PartitionRule(
         "wedge_watchdog",
@@ -426,8 +503,69 @@ def _list_darling_tests(darling_bin: str, harness: PurePath, env: dict[str, str]
     ]
 
 
+def _decode_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _run_darling_batch(
+    darling_bin: str,
+    guest_harness: PurePosixPath,
+    batch: tuple[str, ...],
+    env: dict[str, str],
+    *,
+    batch_label: str,
+    log_path: Path,
+    timeout: float = DARLING_BATCH_TIMEOUT_SECS,
+) -> int:
+    try:
+        res = process.run(
+            darling_test_argv(darling_bin, guest_harness, batch),
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except TimeoutExpired as exc:
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n=== {batch_label} TIMED OUT ({timeout:.0f}s) ===\n{out}\n{err}\n")
+        tail = "\n".join((out + "\n" + err).splitlines()[-25:])
+        print(
+            f"::error::[tier1-darling] {batch_label} timed out after {timeout:.0f}s "
+            f"(tests {batch[0]} .. {batch[-1]})",
+            flush=True,
+        )
+        if tail.strip():
+            print(tail, flush=True)
+        process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+        return 124
+
+    combined = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n=== {batch_label} (rc={res.returncode}) ===\n{combined}\n")
+    result_lines = [line for line in combined.splitlines() if line.startswith("test result:")]
+    summary = " | ".join(result_lines) if result_lines else f"rc={res.returncode}"
+    print(f"[tier1-darling] {batch_label} ({len(batch)} tests): {summary}", flush=True)
+    if res.returncode != 0:
+        failed, excerpt = _extract_failed_excerpt(combined)
+        if failed:
+            print(f"[tier1-darling] FAILED in {batch_label}: {', '.join(failed)}", flush=True)
+        if excerpt:
+            print(f"::group::[tier1-darling] failure excerpt: {batch_label}", flush=True)
+            print("\n".join(excerpt), flush=True)
+            print("::endgroup::", flush=True)
+    return res.returncode
+
+
 def _run_darling_harness(
-    darling_bin: str, harness: Path, env: dict[str, str]
+    darling_bin: str, harness: Path, env: dict[str, str], *, log_path: Path
 ) -> tuple[int, dict[str, object]]:
     name = harness_plan.harness_name(harness)
     if classify_harness(harness) == "tier2_only":
@@ -437,16 +575,24 @@ def _run_darling_harness(
     guest_harness = darling_guest_path(harness)
     names = _list_darling_tests(darling_bin, guest_harness, env)
     part = partition_tests(name, names)
+    batches = batch_exact_filters(part.tier1, max_chars=DARLING_MAX_FILTER_CHARS)
     print(
-        f"[tier1-darling] {harness.name}: {len(part.tier1)} Tier 1 unit tests, "
-        f"{len(part.tier2)} deferred to Tier 2 KVM",
+        f"[tier1-darling] {harness.name}: {len(part.tier1)} Tier 1 unit tests "
+        f"({len(batches)} batches), {len(part.tier2)} deferred to Tier 2 KVM",
         flush=True,
     )
     rc = 0
-    for batch in batch_exact_filters(part.tier1):
-        res = process.run(darling_test_argv(darling_bin, guest_harness, batch), cwd=ROOT, env=env)
-        if res.returncode != 0 and rc == 0:
-            rc = res.returncode
+    for idx, batch in enumerate(batches, start=1):
+        batch_rc = _run_darling_batch(
+            darling_bin,
+            guest_harness,
+            batch,
+            env,
+            batch_label=f"{harness.name} batch {idx}/{len(batches)}",
+            log_path=log_path,
+        )
+        if batch_rc != 0 and rc == 0:
+            rc = batch_rc
     summary = {
         "harness": harness.name,
         "classification": "partitioned_lib",
@@ -484,6 +630,10 @@ def run_darling_tier1(
         print("::error::bundle contains no test harnesses", file=sys.stderr)
         return 1
 
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / "macos-tier1-darling.log"
+    log_path.write_text("", encoding="utf-8")
+
     base = tmpfs_base or _pick_darling_base()
     report: list[dict[str, object]] = []
     total_tier1 = 0
@@ -492,7 +642,7 @@ def run_darling_tier1(
         env = darling_env(os.environ.copy(), Path(scratch))
         try:
             for harness in harnesses:
-                rc, entry = _run_darling_harness(resolved, harness, env)
+                rc, entry = _run_darling_harness(resolved, harness, env, log_path=log_path)
                 report.append(entry)
                 total_tier1 += int(entry["tier1"])
                 if rc != 0:
@@ -500,7 +650,6 @@ def run_darling_tier1(
         finally:
             process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False)
 
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     (LOG_DIR / "macos-tier1-darling-partition.json").write_text(
         json.dumps({"target": manifest["target"], "harnesses": report}, indent=2) + "\n",
         encoding="utf-8",
