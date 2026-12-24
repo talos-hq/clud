@@ -825,8 +825,78 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert (
-        "(inputs.runner-labels != '' && !contains(inputs.runner-labels, 'ubuntu-24.04') "
+        "(inputs.runner-labels != '' "
         "&& (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45" in run_tests
+    )
+    assert "!contains(inputs.runner-labels, 'ubuntu-24.04')" not in run_tests
+
+
+def test_run_tests_timeout_gives_ubuntu_fallback_integration_and_harness_45_minutes() -> None:
+    """When Dell pool-select falls back to ubuntu-24.04, unsharded Linux integration
+    and harness still need the 45-minute budget (4-vCPU ubuntu-24.04 hit 56% at 20m)."""
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    match = re.search(r"^\s*timeout-minutes:\s*\$\{\{\s*(.+?)\s*\}\}$", run_tests, re.M)
+    assert match is not None
+    expr = match.group(1)
+
+    def eval_timeout(*, runner_labels: str, target: str, suite: str) -> int:
+        py_expr = (
+            expr.replace("&&", " and ")
+            .replace("||", " or ")
+            .replace("!contains(", "not contains(")
+            .replace("inputs.runner-labels", "runner_labels")
+            .replace("inputs.target", "target")
+            .replace("inputs.suite", "suite")
+        )
+        ns = {
+            "runner_labels": runner_labels,
+            "target": target,
+            "suite": suite,
+            "contains": lambda haystack, needle: needle in haystack,
+        }
+        result = eval(py_expr, {"__builtins__": {}}, ns)
+        assert isinstance(result, int)
+        return result
+
+    assert (
+        eval_timeout(
+            runner_labels='["self-hosted","linux","x64"]',
+            target="x86_64-unknown-linux-gnu",
+            suite="integration",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels='"ubuntu-24.04"',
+            target="x86_64-unknown-linux-gnu",
+            suite="integration",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels='"ubuntu-24.04"',
+            target="x86_64-unknown-linux-gnu",
+            suite="harness",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="x86_64-apple-darwin",
+            suite="integration",
+        )
+        == 35
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="x86_64-unknown-linux-gnu",
+            suite="unit",
+        )
+        == 20
     )
 
 
