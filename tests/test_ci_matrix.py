@@ -236,13 +236,36 @@ def test_unknown_ci_label_fails_closed():
 
 def test_workflow_binds_dispatch_and_labels_to_mode():
     text = CI_YML.read_text(encoding="utf-8")
-    assert "types: [opened, synchronize, reopened, labeled, unlabeled]" in text
+    assert "types: [opened, synchronize, reopened, edited, labeled, unlabeled]" in text
     assert "candidate_sha:" in text
     assert "CANDIDATE_SHA: ${{ inputs.candidate_sha }}" in text
     assert "EVENT_SHA: ${{ github.sha }}" in text
     assert "run: python -m ci.ci_matrix" in text
     assert "mode: ${{ steps.mode.outputs.tier }}" in text
     assert "--workflow-plan ci.yml" in text
+
+
+def test_static_checks_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
+    import tomllib
+
+    text = CI_YML.read_text(encoding="utf-8")
+    static_checks = _job_block(text, "static-checks")
+    assert "repository: forge-ci/ci.yml" in static_checks
+    assert "ref: cae6f67e23729f03d56b5199558d807b27615612" in static_checks
+    assert "python -P -m ci_lint precheck --local --repo ." in static_checks
+    # Checkout .ci-lint only after ruff/shellcheck so .ci-lint/ is never scanned locally.
+    assert static_checks.index("ci/lint.py --static-only") < static_checks.index("path: .ci-lint")
+    janitor = _job_block(text, "queue-cache-janitor")
+    assert "auto-tag" in janitor
+    assert "release-drift-alarm" in janitor
+
+    ci_toml = tomllib.loads((CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8"))
+    assert ci_toml["schema"] == 3
+    assert ci_toml["profile"] == "rust-pypi-app"
+    assert ci_toml["linter"] == "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"
+    assert ci_toml["local"]["runner"] == "soldr-host"
+    binaries = set(ci_toml["rust"]["tests"]["binaries"])
+    assert {"clud:test:integration", "tap-gate:test:cli", "mock-agent:test:ready"} <= binaries
 
 
 def test_every_build_waits_for_mode_and_full_is_complete():
