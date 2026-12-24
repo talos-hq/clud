@@ -1184,11 +1184,12 @@ jobs:
           name: github-pages-rollback-${{ github.run_attempt }}
           path: site
       - id: rollback-pages
-        continue-on-error: true
         uses: actions/deploy-pages@v4
         with:
           artifact_name: github-pages-rollback-${{ github.run_attempt }}
-      - name: Demote exact failed release and restore prior latest release
+      - id: demote-release
+        name: Demote exact failed release and restore prior latest release
+        if: steps.rollback-pages.outcome == 'success' || steps.rollback-pages.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
@@ -1196,6 +1197,7 @@ jobs:
           release-state/candidate-public-state.json
           --pages-deploy-outcome "${{ steps.rollback-pages.outcome }}"
       - name: Prove public prior pointer is restored
+        if: steps.demote-release.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
