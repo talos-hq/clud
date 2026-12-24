@@ -43,7 +43,7 @@ fn fixture(install_mock_agy: bool) -> Fixture {
     }
     Fixture {
         _root: dir,
-        session_db: root.join("sessions.redb"),
+        session_db: root.join("sessions"),
         root,
         home,
         bin,
