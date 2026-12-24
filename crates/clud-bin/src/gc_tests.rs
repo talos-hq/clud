@@ -7,7 +7,7 @@ use super::*;
 
 fn fresh_db_path(tag: &str) -> PathBuf {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
-    let path = dir.path().join(format!("data-{tag}.redb"));
+    let path = dir.path().join(format!("data-{tag}.sqlite3"));
     std::mem::forget(dir);
     path
 }
@@ -643,4 +643,56 @@ fn watch_event_filter_rejects_unrelated_sibling_workspace_churn() {
         Some(&repo),
         &repo.join(".claude/worktrees/agent-a/.git"),
     ));
+}
+
+/// #3412 (RUST-040): opening two `Registry` handles on the same DB path
+/// concurrently must succeed without redb's exclusive `Database already open`
+/// lock failure.
+#[test]
+fn two_registries_open_same_db_concurrently_without_exclusive_lock_error() {
+    let path = fresh_db_path("two-handles");
+    let reg_a = Registry::open_at(&path).expect("open first registry");
+    let reg_b = Registry::open_at(&path).expect("open second registry concurrently");
+    insert(&reg_a, WORKTREE_KIND, "/tmp/wt-a", 100);
+    insert(&reg_b, WORKTREE_KIND, "/tmp/wt-b", 200);
+    assert_eq!(reg_a.count().unwrap(), 2);
+    assert_eq!(reg_b.count().unwrap(), 2);
+}
+
+/// #3412: an existing legacy non-SQLite file at an explicit `CLUD_DATA_DB`
+/// path is quarantined safely to `<path>.legacy-redb` without crashing, and
+/// obsolete `data.redb.lock` files are cleaned up on default open.
+#[test]
+fn legacy_data_redb_file_is_quarantined_and_lock_cleaned_up() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
+
+    // Case 1: explicit path containing legacy non-SQLite bytes.
+    let legacy_path = dir.path().join("legacy.redb");
+    let legacy_lock = dir.path().join("legacy.redb.lock");
+    std::fs::write(&legacy_path, b"not-sqlite-redb-payload").unwrap();
+    std::fs::write(&legacy_lock, b"").unwrap();
+    let reg = Registry::open_at(&legacy_path).expect("open over legacy redb file");
+    let backup = dir.path().join("legacy.redb.legacy-redb");
+    assert!(
+        backup.exists(),
+        "legacy redb bytes should be preserved as backup"
+    );
+    assert_eq!(std::fs::read(&backup).unwrap(), b"not-sqlite-redb-payload");
+    assert!(
+        !legacy_lock.exists(),
+        "obsolete .lock file should be removed"
+    );
+    assert_eq!(registry::schema_version(&reg).unwrap(), 1);
+    insert(&reg, WORKTREE_KIND, "/tmp/wt-quarantined", 300);
+    assert_eq!(reg.count().unwrap(), 1);
+
+    // Case 2: default data.sqlite3 removes sibling obsolete data.redb.lock.
+    let default_lock = dir.path().join("data.redb.lock");
+    std::fs::write(&default_lock, b"").unwrap();
+    let reg2 = Registry::open_at(&dir.path().join("data.sqlite3")).expect("open data.sqlite3");
+    assert!(
+        !default_lock.exists(),
+        "obsolete data.redb.lock should be removed"
+    );
+    assert_eq!(registry::schema_version(&reg2).unwrap(), 1);
 }

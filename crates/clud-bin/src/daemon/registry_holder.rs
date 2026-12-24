@@ -1,5 +1,5 @@
-//! #2142: a new daemon that cannot open `data.redb` because a stale clud
-//! daemon still holds its lock asks that daemon to stop, then retries the open
+//! #2142: a new daemon that cannot open `data.sqlite3` because a stale clud
+//! daemon still holds a lock asks that daemon to stop, then retries the open
 //! for a bounded time. Without this the new daemon ran with no GC until the
 //! operator killed the old pid by hand (#2095 only made it keep retrying).
 
@@ -35,6 +35,9 @@ pub(super) fn is_lock_error(err: &GcError) -> bool {
     text.contains("already open")
         || text.contains("cannot acquire lock")
         || text.contains("used by another process")
+        || text.contains("database is locked")
+        || text.contains("database is busy")
+        || text.contains("sqlite_busy")
 }
 
 /// Open the registry; on a lock failure evict the holder with `evict` and
@@ -109,7 +112,7 @@ fn evict_with(state_dir: &Path, ops: &EvictOps<'_>) {
     let recorded = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)).ok();
     let recorded_pid = recorded.as_ref().map(|info| info.pid);
     if recorded.is_some_and(|info| info.pid != own) {
-        eprintln!("[clud] data.redb is locked; asking the previous daemon to stop");
+        eprintln!("[clud] data.sqlite3 is locked; asking the previous daemon to stop");
         (ops.request_shutdown)(state_dir);
     }
     let Some(sidecar) = read_daemon_identity_file(&daemon_identity_path(state_dir)) else {
@@ -158,7 +161,7 @@ mod tests {
     #[test]
     fn lock_failure_evicts_then_retries_until_the_lock_clears() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let path = tmp.path().join("data.redb");
+        let path = tmp.path().join("data.sqlite3");
         let evicted = Cell::new(false);
         let calls = Cell::new(0u32);
         let result = open_after_eviction(

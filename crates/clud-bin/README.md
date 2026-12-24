@@ -47,10 +47,10 @@ soldr cargo test -p clud-bin     # crate-level Rust tests only
 - `crossterm` / `vt100` / `vte` — terminal I/O and PTY stream parsing
 - `running-process` terminal graphics capability metadata plus
   `icy_sixel` / `image` — conservative Sixel PTY header rendering
-- `redb` — embedded KV store for session and tracked-entry registries
-  (issues #73 / #110; replaced bundled `rusqlite`)
-- `fs4` — cross-platform advisory file lock serializing concurrent redb opens
-  (issue #138)
+- `rusqlite` — bundled SQLite WAL store for tracked-entry, resurrect, and
+  gh-broker caches (centralized via `sqlite_open`, RUST-036 / RUST-039, #3412)
+- `kernal-api` (`fs`) — cross-platform advisory file lock serializing
+  concurrent session-cap checks (issue #138)
 - `windows` / `windows-core` — Win32 console drag-and-drop (`IDropTarget`)
   and related shell integration (issue #79)
 - `cpal` + `rodio` (non-Linux) and `whisper-rs` (off on Windows ARM) —

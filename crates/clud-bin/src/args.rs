@@ -74,7 +74,7 @@ pub struct Args {
     pub resume_mode: crate::session_history::recover::ResumeMode,
 
     /// Bind or restore this terminal via a stable resurrect token stored in
-    /// `~/.clud/data.redb` (`terminal_sessions`), guaranteeing 1:1 session
+    /// `~/.clud/data.sqlite3` (`terminal_sessions`), guaranteeing 1:1 session
     /// restore across crashes and reboots (#3286).
     #[arg(long = "resurrect-token", value_name = "TOKEN")]
     pub resurrect_token: Option<String>,
@@ -1822,8 +1822,8 @@ pub enum Command {
     /// exited), mirroring `clud attach --last`. Read-only: never takes
     /// exclusive ownership of the session and never evicts attached clients.
     Logs(Box<LogsArgs>),
-    /// Issue #110: tracked-entry garbage collection (redb-backed
-    /// registry at `~/.clud/data.redb`).
+    /// Issue #110: tracked-entry garbage collection (SQLite WAL-backed
+    /// registry at `~/.clud/data.sqlite3`).
     ///
     /// Subcommands: `list`, `prune`, `purge`, `all`, `reconcile`. Running
     /// `clud gc` with no subcommand prints this help summary.
@@ -1915,7 +1915,7 @@ pub enum Command {
         subcommand: Option<SymbolsSubcommand>,
     },
     /// Inspect, restore, or prune token-addressed terminal session bindings in
-    /// `~/.clud/data.redb` (#3286).
+    /// `~/.clud/data.sqlite3` (#3286).
     Resurrect {
         #[command(subcommand)]
         subcommand: Option<ResurrectSubcommand>,

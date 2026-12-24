@@ -3,23 +3,22 @@
 //! Binds an opaque per-terminal token (`--resurrect-token <TOKEN>` /
 //! `CLUD_RESURRECT_TOKEN`) to the exact harness, provider, model, effort, safe
 //! mode, working directory, and backend conversation/session ID in
-//! `~/.clud/data.redb` (`terminal_sessions` table).
+//! `~/.clud/data.sqlite3` (`terminal_sessions` table).
 //!
 //! Writes and reads route through the always-on daemon's single-writer registry
-//! worker (`daemon/gc_service.rs`) when available, falling back to an
-//! advisory-locked direct `redb` open (`data.redb.lock`) when `--no-daemon`,
-//! the daemon is unavailable, or `CLUD_DATA_DB` overrides the DB path.
+//! worker (`daemon/gc_service.rs`) when available, falling back to a direct
+//! SQLite WAL open (with `busy_timeout` + `BEGIN IMMEDIATE` jittered retry via
+//! `crate::sqlite_open`) when `--no-daemon`, the daemon is unavailable, or
+//! `CLUD_DATA_DB` overrides the DB path.
 
-use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::args::{Args, Command, ResurrectSubcommand};
 use crate::backend::{Backend, HarnessSelection, ModelProvider, ResolvedLaunchTarget};
-use crate::file_lock::FileExt;
 use crate::gc::{
     default_data_db_path, GcError, Registry, TerminalHint, TerminalSessionBinding, ENV_DATA_DB,
 };
@@ -32,12 +31,11 @@ pub const ENV_RESURRECT_TOKEN: &str = "CLUD_RESURRECT_TOKEN";
 /// Default retention window for `clud resurrect gc` and periodic daemon expiry.
 pub const DEFAULT_GC_MAX_AGE_DAYS: u64 = 30;
 
-/// Maximum time the direct advisory-locked `redb` fallback waits for either the
-/// sibling lock file or a transient `DatabaseAlreadyOpen` error during a
-/// multi-terminal restore storm (20+ panes serializing redb fsync commits).
+/// Maximum time the direct SQLite WAL fallback waits on busy contention during
+/// a multi-terminal restore storm (20+ panes).
 const DIRECT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Tight timeout for direct `redb` fallback during hook observers so a hook
+/// Tight timeout for direct SQLite WAL fallback during hook observers so a hook
 /// never stalls a running agent turn.
 const HOOK_DIRECT_LOCK_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -73,35 +71,8 @@ fn resolve_data_db_path(override_path: Option<&Path>) -> Result<PathBuf, GcError
     }
 }
 
-fn lock_path_for_db(db_path: &Path) -> PathBuf {
-    let name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("data.redb");
-    db_path.with_file_name(format!("{name}.lock"))
-}
-
-fn acquire_exclusive_bounded(file: &std::fs::File, deadline: Instant) -> io::Result<()> {
-    let mut pause = Duration::from_millis(1);
-    loop {
-        if file.try_lock_exclusive()? {
-            return Ok(());
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for data.redb advisory lock",
-            ));
-        }
-        std::thread::sleep(pause.min(remaining));
-        pause = (pause * 2).min(Duration::from_millis(10));
-    }
-}
-
-/// Run `op` against `data.redb` under a bounded cross-process advisory file
-/// lock (`data.redb.lock`), retrying transient `DatabaseAlreadyOpen` errors
-/// until [`DIRECT_LOCK_TIMEOUT`] expires.
+/// Run `op` against `data.sqlite3` via a bounded SQLite WAL open (`RUST-036`
+/// `busy_timeout` + `BEGIN IMMEDIATE` jittered busy retry).
 pub fn with_locked_registry<T>(
     db_path_override: Option<&Path>,
     op: impl FnOnce(&Registry) -> Result<T, GcError>,
@@ -115,44 +86,8 @@ fn with_locked_registry_timeout<T>(
     op: impl FnOnce(&Registry) -> Result<T, GcError>,
 ) -> Result<T, GcError> {
     let db_path = resolve_data_db_path(db_path_override)?;
-    if let Some(parent) = db_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| GcError::Io(format!("create_dir_all({parent:?}): {e}")))?;
-        }
-    }
-    let lock_path = lock_path_for_db(&db_path);
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| GcError::Io(format!("open lock {lock_path:?}: {e}")))?;
-    let deadline = Instant::now() + timeout;
-    acquire_exclusive_bounded(&lock_file, deadline)
-        .map_err(|e| GcError::Io(format!("lock {lock_path:?}: {e}")))?;
-
-    let mut pause = Duration::from_millis(2);
-    let registry = loop {
-        match Registry::open_at(&db_path) {
-            Ok(reg) => break reg,
-            Err(err) => {
-                let text = err.to_string();
-                let busy = text.contains("already open") || text.contains("DatabaseAlreadyOpen");
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !busy || remaining.is_zero() {
-                    let _ = FileExt::unlock(&lock_file);
-                    return Err(err);
-                }
-                std::thread::sleep(pause.min(remaining));
-                pause = (pause * 2).min(Duration::from_millis(30));
-            }
-        }
-    };
-    let result = op(&registry);
-    drop(registry);
-    let _ = FileExt::unlock(&lock_file);
-    result
+    let registry = Registry::open_at_with_timeout(&db_path, timeout)?;
+    op(&registry)
 }
 
 fn should_use_daemon(no_daemon: bool) -> bool {
@@ -160,8 +95,8 @@ fn should_use_daemon(no_daemon: bool) -> bool {
 }
 
 /// True only when a daemon IPC failure means no daemon is listening (so a
-/// direct `redb` open can succeed without spinning against a live daemon that
-/// already holds `data.redb` exclusively).
+/// direct SQLite WAL fallback should run instead of surfacing a transient IPC
+/// error).
 fn is_daemon_unreachable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -180,8 +115,8 @@ fn state_dir_for(explicit: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| crate::daemon::default_state_dir().ok())
 }
 
-/// Upsert one terminal session binding (daemon first, advisory-locked direct
-/// `redb` fallback only when the daemon is unreachable).
+/// Upsert one terminal session binding (daemon first, direct SQLite WAL
+/// fallback only when the daemon is unreachable).
 pub fn upsert_binding(
     state_dir: Option<&Path>,
     no_daemon: bool,
@@ -647,7 +582,7 @@ pub fn export_early_token_env(args: &mut Args) {
 ///
 /// - `clud resurrect restore <TOKEN>` is normalized into a foreground restore
 ///   launch (entering the stored `cwd` when it exists).
-/// - `clud --resurrect-token <TOKEN>` looks up `<TOKEN>` in `data.redb` and
+/// - `clud --resurrect-token <TOKEN>` looks up `<TOKEN>` in `data.sqlite3` and
 ///   applies its stored harness, provider, model, effort, safe mode, and exact
 ///   conversation ID.
 pub fn prepare_launch_args(args: &mut Args) {
@@ -726,7 +661,7 @@ pub fn apply_token_env(env: &mut Vec<(String, String)>, token: Option<&str>) {
     env.push((ENV_RESURRECT_TOKEN.to_string(), token.to_string()));
 }
 
-/// Record the launch binding in `data.redb` right before spawning the backend
+/// Record the launch binding in `data.sqlite3` right before spawning the backend
 /// process so a crash or reboot immediately afterwards still knows the exact
 /// harness, provider, model, cwd, and any already-selected conversation ID.
 pub fn record_launch_binding(

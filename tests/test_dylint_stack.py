@@ -40,6 +40,7 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
         "ban_dirs_home_dir",
         "ban_live_tui_stderr",
         "ban_manual_slash_normalize",
+        "ban_sqlite_open_in_loop",
         "ban_untimed_blocking",
         "enforce_lokr_boundary",
         "enforce_platform_boundary",

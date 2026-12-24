@@ -8,7 +8,7 @@ use crate::gc::{EXTERN_REPO_KIND, SIBLING_CLONE_KIND, WORKTREE_KIND};
 use crate::worktrees;
 
 /// Literal value of `--kind` that routes to the filesystem-managed
-/// uv-cache handlers instead of the redb-tracked daemon path.
+/// uv-cache handlers instead of the registry-tracked daemon path.
 const UV_CACHE_KIND: &str = "uv-cache";
 const TRASH_KIND: &str = "trash";
 const TMP_KIND: &str = "tmp";
@@ -80,9 +80,9 @@ const MANAGED_KINDS: &[GcKindSpec] = &[
 
 // ---------- CLI handlers ----------
 //
-// Issue #135: the CLI no longer opens the redb directly. Every subcommand
+// Issue #135: the CLI no longer opens the data DB directly. Every subcommand
 // is a thin IPC client against the always-on session daemon, which now
-// owns the redb handle and serializes all reads/writes through a single
+// owns the SQLite handle and serializes all reads/writes through a single
 // registry worker thread (see `daemon/gc_service.rs`). `--no-daemon` on any
 // `clud gc` op is an error — there is no
 // read-only fallback.

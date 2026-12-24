@@ -320,7 +320,7 @@ clud [OPTIONS] [-- <BACKEND_ARGS>...] [COMMAND]
 | `-r`, `--resume` | `[=<RESUME>]` |  | Resume a session, or open the picker when no value is supplied. Use `--resume=<session>` when the session name matches a built-in verb. Conflicts with `-c`, `--continue`, `--last`. |
 | `--last` | switch |  | Continue the newest session in this directory without opening the `-c` picker (#922, #3373) Conflicts with `-c`, `--continue`, `-r`, `--resume`. |
 | `--resume-mode` | `auto|native|portable` | `auto` | How `-c`/`--last` resumes the selected session: `auto` (native when safe, portable recovery otherwise), `native` (Claude's own resume), or `portable` (a new session rebuilt from the transcript) |
-| `--resurrect-token` | `<TOKEN>` |  | Bind or restore this terminal via a stable resurrect token stored in `~/.clud/data.redb` (`terminal_sessions`), guaranteeing 1:1 session restore across crashes and reboots (#3286) |
+| `--resurrect-token` | `<TOKEN>` |  | Bind or restore this terminal via a stable resurrect token stored in `~/.clud/data.sqlite3` (`terminal_sessions`), guaranteeing 1:1 session restore across crashes and reboots (#3286) |
 | `--claude` | switch |  | Use Claude as the backend (the default) Conflicts with `--codex`, `--deepseek`, `--kimi`, `--openrouter`. |
 | `--codex` | switch |  | Use Codex as the backend. Conflicts with `--claude`, `--deepseek`, `--kimi`, `--openrouter`. |
 | `--antigravity`, `--agy` | switch |  | Use Google's Antigravity CLI with native sign-in and direct agy options. Conflicts with `--claude`, `--codex`, `--deepseek`, `--kimi`, `--openrouter`, `--provider`, `--unified`, `--mode`. |
@@ -1519,7 +1519,7 @@ clud logs [OPTIONS] [SESSION_ID]
 
 ### `clud gc`
 
-Issue #110: tracked-entry garbage collection (redb-backed registry at `~/.clud/data.redb`)
+Issue #110: tracked-entry garbage collection (SQLite WAL-backed registry at `~/.clud/data.sqlite3`)
 
 ```text
 clud gc [OPTIONS] [COMMAND]
@@ -2037,7 +2037,7 @@ clud symbols verify [OPTIONS]
 
 ### `clud resurrect`
 
-Inspect, restore, or prune token-addressed terminal session bindings in `~/.clud/data.redb` (#3286)
+Inspect, restore, or prune token-addressed terminal session bindings in `~/.clud/data.sqlite3` (#3286)
 
 ```text
 clud resurrect [OPTIONS] [COMMAND]
