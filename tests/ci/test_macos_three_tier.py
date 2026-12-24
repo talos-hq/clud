@@ -216,6 +216,10 @@ def test_kvm_tier2_prepare_and_verify_roundtrip(tmp_path: Path) -> None:
     assert "CLUD_TEST_BLOCK_BAD_CMD_BINARY=" in script
     assert "clud-block-bad-cmd" in script
     assert "/tmp/work/target/debug/deps/integration-2222" in script
+    assert "run_batch_list" in script
+    assert 'rm -f "/tmp/work/target/debug/deps/integration-2222"' in script
+    assert 'rm -f "/tmp/work/target/debug/deps/clud-1111"' in script
+    assert "[kvm]" in script
     assert "script<<" in gh_out.read_text(encoding="utf-8")
 
     # Verify collected results: happy path archives logs too

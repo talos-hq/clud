@@ -1131,6 +1131,7 @@ def _kvm_tier2_only_lines(name: str) -> list[str]:
     bin_path = f"/tmp/work/target/debug/deps/{name}"
     if harness_plan.is_split(Path(name)):
         return [
+            f'printf "[kvm] fetching %s\\n" "{name}"',
             f'if curl -fsS -o "{bin_path}" "{GUEST_HTTP_BASE}/{name}"; then',
             f'  chmod +x "{bin_path}"',
             f'  "{bin_path}" --list --format terse 2>/dev/null \\',
@@ -1138,20 +1139,27 @@ def _kvm_tier2_only_lines(name: str) -> list[str]:
             f'  for cat in $(awk -F:: \'{{print $1}}\' "/tmp/work/{name}.list" | sort -u); do',
             f'    grep "^${{cat}}::" "/tmp/work/{name}.list" > "/tmp/work/{name}.${{cat}}" || true',
             f'    if [ -s "/tmp/work/{name}.${{cat}}" ]; then',
-            f'      xargs -n 50 "{bin_path}" --test-threads=1 --exact \\',
-            f'        < "/tmp/work/{name}.${{cat}}" > "/tmp/results/{name}-${{cat}}.log" 2>&1 \\',
-            "        || TIER2_OK=1",
+            f'      run_batch_list "{bin_path}" "/tmp/work/{name}.${{cat}}" \\',
+            f'        "/tmp/results/{name}-${{cat}}.log" "{name}:${{cat}}"',
             "    fi",
             "  done",
+            f'  rm -f "{bin_path}" "/tmp/work/{name}.list" /tmp/work/{name}.*',
+            "  rm -rf /tmp/work/tmp/* 2>/dev/null || true",
+            f'  printf "[kvm] done %s (%s)\\n" "{name}" "$(df -h /tmp | tail -n 1)"',
             "else",
             "  TIER2_OK=1",
             "fi",
         ]
     return [
+        f'printf "[kvm] fetching %s\\n" "{name}"',
         f'if curl -fsS -o "{bin_path}" "{GUEST_HTTP_BASE}/{name}"; then',
         f'  chmod +x "{bin_path}"',
+        f'  printf "[kvm] running %s\\n" "{name}"',
         f'  "{bin_path}" --test-threads=1 \\',
         f'    > "/tmp/results/{name}.log" 2>&1 || TIER2_OK=1',
+        f'  rm -f "{bin_path}"',
+        "  rm -rf /tmp/work/tmp/* 2>/dev/null || true",
+        f'  printf "[kvm] done %s (%s)\\n" "{name}" "$(df -h /tmp | tail -n 1)"',
         "else",
         "  TIER2_OK=1",
         "fi",
@@ -1165,6 +1173,9 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
     `/tmp/work/target/debug/deps/` with `CARGO_TARGET_DIR=/tmp/work/target` and
     `clud`'s argv[0] alias symlinks so Rust integration helpers (like
     `mock_agent_path()`) resolve prebuilt binaries without invoking `cargo`.
+    Emits per-batch stdout progress for `docker-mac-x64`'s heartbeat monitor and
+    deletes each finished harness binary to preserve macOS Recovery `/tmp` RAM
+    disk headroom.
     """
     alias_list = " ".join(TEST_ALIASES)
     lines = [
@@ -1178,6 +1189,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         "TMPDIR=/tmp/work/tmp",
         "RUST_BACKTRACE=1",
         "export HOME TMPDIR RUST_BACKTRACE",
+        'printf "[kvm] start (%s)\\n" "$(df -h /tmp | tail -n 1)"',
         "",
         "record() {",
         '  if [ -n "$3" ]; then',
@@ -1187,6 +1199,31 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         '    printf \'%s=%s\\n\' "$1" "$2" >> "$SUMMARY"',
         "  fi",
         '  if [ "$2" = fail ]; then FAIL=1; fi',
+        "}",
+        "",
+        "run_batch_list() {",
+        '  _bin="$1"',
+        '  _list="$2"',
+        '  _log="$3"',
+        '  _label="$4"',
+        '  _total=$(wc -l < "$_list" | tr -d " ")',
+        "  _idx=0",
+        '  : > "$_log"',
+        '  printf "[kvm] %s: %s tests\\n" "$_label" "$_total"',
+        '  while [ "$_idx" -lt "$_total" ]; do',
+        "    _start=$((_idx + 1))",
+        "    _end=$((_idx + 50))",
+        '    if [ "$_end" -gt "$_total" ]; then _end="$_total"; fi',
+        '    sed -n "${_start},${_end}p" "$_list" > /tmp/work/_batch.txt',
+        "    _first=$(head -n 1 /tmp/work/_batch.txt)",
+        "    _last=$(tail -n 1 /tmp/work/_batch.txt)",
+        '    printf "[kvm] %s [%s..%s/%s] %s .. %s\\n" \\',
+        '      "$_label" "$_start" "$_end" "$_total" "$_first" "$_last"',
+        '    xargs -n 50 "$_bin" --test-threads=1 --exact \\',
+        '      < /tmp/work/_batch.txt >> "$_log" 2>&1 || TIER2_OK=1',
+        '    _idx="$_end"',
+        "  done",
+        "  rm -f /tmp/work/_batch.txt",
         "}",
         "",
         "ARCH=$(uname -m)",
@@ -1236,6 +1273,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         "export CARGO_TARGET_DIR CLUD_TEST_BIN_DIR CLUD_TEST_BINARY",
         "export CLUD_TEST_BLOCK_BAD_CMD_BINARY CLUD_TEST_MOCK_AGENT_BINARY",
         "export CLUD_TEST_TIMEOUT_SCALE CLUD_TEST_NO_SECRET_UI PATH",
+        'printf "[kvm] helpers staged (%s)\\n" "$(df -h /tmp | tail -n 1)"',
         "",
         "TIER2_OK=0",
     ]
@@ -1245,6 +1283,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
         bin_path = f"/tmp/work/target/debug/deps/{name}"
         lines.extend(
             [
+                f'printf "[kvm] fetching %s\\n" "{name}"',
                 f'if curl -fsS -o "{bin_path}" "{GUEST_HTTP_BASE}/{name}"; then',
                 f'  chmod +x "{bin_path}"',
                 f'  "{bin_path}" --list --format terse 2>/dev/null \\',
@@ -1253,9 +1292,12 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
                 '    | grep -v -F -f /tmp/work/tier3-patterns.txt \\',
                 f'    > "/tmp/work/{name}.tier2" || true',
                 f'  if [ -s "/tmp/work/{name}.tier2" ]; then',
-                f'    xargs -n 50 "{bin_path}" --test-threads=1 --exact \\',
-                f'      < "/tmp/work/{name}.tier2" > "/tmp/results/{name}.log" 2>&1 || TIER2_OK=1',
+                f'    run_batch_list "{bin_path}" "/tmp/work/{name}.tier2" \\',
+                f'      "/tmp/results/{name}.log" "{name}"',
                 "  fi",
+                f'  rm -f "{bin_path}" "/tmp/work/{name}.list" "/tmp/work/{name}.tier2"',
+                "  rm -rf /tmp/work/tmp/* 2>/dev/null || true",
+                f'  printf "[kvm] done %s (%s)\\n" "{name}" "$(df -h /tmp | tail -n 1)"',
                 "else",
                 "  TIER2_OK=1",
                 "fi",
@@ -1268,6 +1310,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
             "else",
             '  record tier2_tests fail "one or more Tier 2 Darwin kernel tests failed"',
             "fi",
+            'printf "[kvm] complete FAIL=%s (%s)\\n" "$FAIL" "$(df -h /tmp | tail -n 1)"',
             'exit "$FAIL"',
             "",
         ]
