@@ -3,6 +3,48 @@ use crate::orphan_reaper::{reap_orphans_from_scan, ReapOpts};
 use running_process::{CommandSpec, NativeProcess, ProcessConfig, StderrMode, StdinMode};
 use std::time::{Duration, Instant};
 
+fn scan_until_ready(
+    timeout: Duration,
+    interval: Duration,
+    mut scan: impl FnMut() -> EnvScan,
+    ready: impl Fn(&EnvScan) -> bool,
+) -> EnvScan {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let observed = scan();
+        if ready(&observed) || Instant::now() >= deadline {
+            return observed;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+#[test]
+fn scan_until_ready_retries_past_delayed_execve_visibility() {
+    let tagged_pid = 41001;
+    let peer_pid = 41002;
+    let mut attempts = 0usize;
+    let scan = scan_until_ready(
+        Duration::from_secs(1),
+        Duration::from_millis(5),
+        || {
+            attempts += 1;
+            let mut env = EnvScan::default();
+            if attempts >= 3 {
+                env.orphaned_children.insert(tagged_pid);
+                env.live
+                    .insert(tagged_pid, ProcessIdentity::new(tagged_pid, 1));
+                env.live.insert(peer_pid, ProcessIdentity::new(peer_pid, 1));
+            }
+            env
+        },
+        |scan| scan.orphaned_children.contains(&tagged_pid) && scan.live.contains_key(&peer_pid),
+    );
+    assert_eq!(attempts, 3);
+    assert!(scan.orphaned_children.contains(&tagged_pid));
+    assert!(scan.live.contains_key(&peer_pid));
+}
+
 #[test]
 fn sweep_reaps_group_peers_after_launcher_exits() {
     if crate::platform::process_identity::process_group(std::process::id()).is_none() {
@@ -15,7 +57,8 @@ fn sweep_reaps_group_peers_after_launcher_exits() {
             "sh".into(),
             "-c".into(),
             r#"unset RUNNING_PROCESS_IS_DAEMON CLUD_ORIGIN_START_TIME
-               RUNNING_PROCESS_ORIGINATOR="CLUD:$$" sleep 30 & tagged=$!
+               export RUNNING_PROCESS_ORIGINATOR="CLUD:$$"
+               sleep 30 & tagged=$!
                unset RUNNING_PROCESS_ORIGINATOR
                sleep 30 & peer=$!
                printf '%s %s' "$tagged" "$peer" > "$1""#
@@ -53,7 +96,14 @@ fn sweep_reaps_group_peers_after_launcher_exits() {
         }),
     )
     .unwrap();
-    let mut scan = scan_env("CLUD");
+    let mut scan = scan_until_ready(
+        crate::test_env::scaled(Duration::from_secs(5)),
+        Duration::from_millis(25),
+        || scan_env("CLUD"),
+        |scan| {
+            scan.orphaned_children.contains(&children[0]) && scan.live.contains_key(&children[1])
+        },
+    );
     assert!(scan.orphaned_children.contains(&children[0]));
     assert!(scan.tagged.iter().all(|child| child.pid != children[1]));
     let mut handover = Default::default();
