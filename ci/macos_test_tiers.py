@@ -384,6 +384,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live foreground PTY and signal runtime",
     ),
     PartitionRule(
+        "gc::registry",
+        "macos_kernel",
+        "multi-threaded SQLite WAL fcntl locking (flaky under Darling)",
+    ),
+    PartitionRule(
         "gc::session_tmp",
         "macos_kernel",
         "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
@@ -557,6 +562,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "remote_connect::transport",
         "socket",
         "loopback TCP/TLS transport tests",
+    ),
+    PartitionRule(
+        "resurrect",
+        "macos_kernel",
+        "multi-threaded SQLite WAL fcntl restore storm (flaky under Darling)",
     ),
     PartitionRule(
         "runner_execution",

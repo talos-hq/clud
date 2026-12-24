@@ -131,6 +131,18 @@ opt-level = 3
 [profile.test.package.kernal-api]
 opt-level = 3
 
+# RUST-031 (running-process#1232, #3423): narrow per-crate optimization for
+# `blake3`, which `version_dir::place` uses on every cold daemon startup to hash
+# the full debug executable (~700 MiB). At opt-level = 0 on aarch64-unknown-linux-gnu
+# (run 51617146346, job 159573764331), `dashboard_bind -> daemon_info_write`
+# burned 17,545 ms per cold daemon bringup, timing out 5 daemon integration tests
+# and inflating linux-arm/windows-arm suites to 45-80m.
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.test.package.blake3]
+opt-level = 3
+
 [profile.release]
 # REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as
 # a `<name>-v<version>-<triple>-symbols.tar.zst` sidecar instead of throwing

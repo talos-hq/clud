@@ -49,6 +49,8 @@ def test_dev_and_test_dependency_profiles_match_rust_035() -> None:
     canonical = {"debug": False, "opt-level": 0, "codegen-units": 256}
     assert profiles["dev"]["package"]["*"] == canonical
     assert profiles["test"]["package"]["*"] == canonical
+    assert profiles["dev"]["package"]["blake3"] == {"opt-level": 3}
+    assert profiles["test"]["package"]["blake3"] == {"opt-level": 3}
 
 
 def test_standalone_ci_attestations_replaces_retired_local_gate_toml() -> None:
