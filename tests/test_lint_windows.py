@@ -42,10 +42,12 @@ def test_soldr_lint_extra_runs_the_static_checks() -> None:
     assert _soldr_metadata()["lint"]["extra"] == [["bash", "lint", "--static-only"]]
 
 
-def test_dev_dependency_profile_stays_optimized_for_unit_tests() -> None:
-    """Keep `[profile.dev.package."*"]` at opt-level=1 so Windows unit tests stay <20m."""
+def test_dev_and_test_dependency_profiles_match_rust_035() -> None:
+    """Keep third-party dep profiles aligned with RUST-035 for cross-repo zccache sharing."""
     profiles = _cargo()["profile"]
-    assert profiles["dev"]["package"]["*"] == {"opt-level": 1}
+    canonical = {"debug": False, "opt-level": 0, "codegen-units": 256}
+    assert profiles["dev"]["package"]["*"] == canonical
+    assert profiles["test"]["package"]["*"] == canonical
 
 
 def test_standalone_ci_attestations_replaces_retired_local_gate_toml() -> None:
