@@ -466,8 +466,7 @@ def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> Non
 
     assert "ZCCACHE_CACHE_SIZE_BYTES=53687091200" in setup_build
     expected_max = (
-        "cache-payload-max-bytes: "
-        "${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}"
+        "cache-payload-max-bytes: ${{ runner.environment == 'self-hosted' && '50GiB' || '8GiB' }}"
     )
     assert expected_max in setup_build
     assert (

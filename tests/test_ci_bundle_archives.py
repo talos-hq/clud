@@ -69,9 +69,9 @@ def test_bundle_zstd_streams_via_gnu_tar_without_intermediate_tar(
 
     archive = bundle._write_archive(staging, archives, prefer_zstd=True)
     assert archive.name == bundle.ZSTD_ARCHIVE_NAME
-    assert any(
-        "-I" in cmd and bundle._ZSTD_COMPRESS_CMD in cmd for cmd in seen_commands
-    ), f"expected streaming GNU tar command, got {seen_commands!r}"
+    assert any("-I" in cmd and bundle._ZSTD_COMPRESS_CMD in cmd for cmd in seen_commands), (
+        f"expected streaming GNU tar command, got {seen_commands!r}"
+    )
 
     monkeypatch.undo()
     extracted = tmp_path / "extracted"
@@ -106,9 +106,9 @@ def test_bundle_zstd_falls_back_when_gnu_tar_unavailable(
 
     archive = bundle._write_archive(staging, archives, prefer_zstd=True)
     assert archive.name == bundle.ZSTD_ARCHIVE_NAME
-    assert any(
-        cmd[:5] == ["zstd", "-q", "-9", "--long=27", "-T0"] for cmd in seen_commands
-    ), f"expected zstd -9 --long=27 -T0 fallback, got {seen_commands!r}"
+    assert any(cmd[:5] == ["zstd", "-q", "-9", "--long=27", "-T0"] for cmd in seen_commands), (
+        f"expected zstd -9 --long=27 -T0 fallback, got {seen_commands!r}"
+    )
 
     extracted = tmp_path / "extracted"
     assert bundle.unpack(archives, extracted) == 0
