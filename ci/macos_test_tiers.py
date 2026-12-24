@@ -1080,7 +1080,9 @@ def run_darling_tier1(
     report: list[dict[str, object]] = []
     total_tier1 = 0
     failures: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="clud-darling-", dir=base) as scratch:
+    with tempfile.TemporaryDirectory(
+        prefix="clud-darling-", dir=base, ignore_cleanup_errors=True
+    ) as scratch:
         env = darling_env(os.environ.copy(), Path(scratch))
         try:
             for harness in harnesses:
