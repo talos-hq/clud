@@ -1,4 +1,4 @@
-//! `redb`-backed registry of live `clud` sessions.
+//! Atomic per-PID JSON registry of live `clud` sessions (#73, #138, #3412).
 //!
 //! Background — issue #73: while iterating on the test-popup work for #55,
 //! a regression spawned 100+ console windows from a single terminal. The
@@ -7,12 +7,12 @@
 //!
 //! ## Behavior
 //!
-//! On every `clud` startup the registry is opened, dead rows (PIDs that no
-//! longer name a live process) are GC'd, the live-sibling count is
-//! compared against the cap, and — assuming we're under the cap — a row
-//! is inserted for our own PID. On graceful exit the row is removed via
-//! `Drop`. Crashed processes leave stale rows; the next startup's GC pass
-//! cleans them up.
+//! On every `clud` startup the registry directory is scanned, dead rows (PIDs
+//! that no longer name a live process) are GC'd, the live-sibling count is
+//! compared against the cap, and — assuming we're under the cap — a small
+//! JSON file (`pid-<pid>.json`) is written atomically for our own PID. On
+//! graceful exit the file is removed. Crashed processes leave stale files;
+//! the next startup's GC pass cleans them up.
 //!
 //! ## Configuration
 //!
@@ -20,33 +20,22 @@
 //!   disables the cap entirely.
 //! - `CLUD_WARN_INSTANCES` — overrides the warn threshold (default
 //!   `cap / 2`).
-//! - `CLUD_SESSION_DB` — overrides the DB path (used by tests).
+//! - `CLUD_SESSION_DB` — overrides the registry path (used by tests). Legacy
+//!   `.redb` paths are mapped to a sibling `<path>.d` directory and any
+//!   leftover `.redb` file is cleaned up best-effort.
 //!
-//! ## Schema (v1)
+//! ## Storage & concurrency (#138, #3412)
 //!
-//! One `redb` `Table` keyed by PID (`u32`) → JSON-serialized `SessionRow`.
-//! A small `meta` table records `schema_version`.
+//! Each live session is one atomic JSON file (`pid-<pid>.json`) inside the
+//! registry directory, alongside `meta.json` (`schema_version`). Replacing
+//! the legacy `redb` file eliminates exclusive database-open lock errors
+//! (`Database already open`), fsync stalls on exit (#1660), and per-request
+//! database opens from the daemon dashboard (RUST-039).
 //!
-//! ## Concurrency (issue #138)
-//!
-//! `redb` takes an **exclusive per-process file lock** when it opens a
-//! database (`LockFileEx` on Windows, `flock` on POSIX) — only one
-//! process at a time can hold the redb file open. To serialize concurrent
-//! `clud` startups without failing the loser with `DatabaseAlreadyOpen`,
-//! every redb open is bracketed by an `fs4` advisory exclusive lock on a
-//! sibling lock file (`sessions.lock` next to `sessions.redb`):
-//!
-//!   1. Acquire `sessions.lock` (blocks if a sibling holds it).
-//!   2. Open `sessions.redb`.
-//!   3. GC dead siblings, check the cap, register-self (write txn).
-//!   4. Close redb (`Drop`).
-//!   5. Release `sessions.lock` (OS reclaims on fd drop).
-//!
-//! The lock is held only for the duration of the startup ops (a few ms),
-//! not for the lifetime of the `clud` session. Shutdown re-acquires the
-//! lock briefly to remove the row. This means N concurrent `clud` launches
-//! serialize on the *lock* — never on the redb file lock — and the cap
-//! check is consistent across all of them.
+//! Concurrent `clud` startups still serialize their `gc -> check_cap ->
+//! register_self` critical section on the sibling advisory lock file
+//! (`sessions.lock`), so the cap check stays atomic across simultaneous
+//! launches while holding the lock for microseconds.
 //!
 //! ## Liveness probe
 //!
@@ -57,14 +46,16 @@
 //! on POSIX `kill(pid, 0)` (which returns 0 / `ESRCH` without actually
 //! sending a signal).
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_lock::FileExt;
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 /// Default maximum live sessions before `clud` refuses to launch.
@@ -79,23 +70,29 @@ pub const ENV_MAX_INSTANCES: &str = "CLUD_MAX_INSTANCES";
 /// Environment variable: warn threshold override.
 pub const ENV_WARN_INSTANCES: &str = "CLUD_WARN_INSTANCES";
 
-/// Environment variable: DB path override (used by tests).
+/// Environment variable: registry path override (used by tests).
 pub const ENV_SESSION_DB: &str = "CLUD_SESSION_DB";
 
 /// Environment variable: lock-file path override. Defaults to the
-/// `sessions.redb` parent dir + `sessions.lock`. Tests can point this at
+/// registry parent dir + `sessions.lock`. Tests can point this at
 /// a tempdir to isolate from concurrent test runs.
 pub const ENV_SESSION_LOCK: &str = "CLUD_SESSION_LOCK";
 
 /// Filename used for the cross-process advisory lock when the path is
-/// derived from the DB path's parent dir.
+/// derived from the registry path's parent dir.
 const LOCK_FILE_NAME: &str = "sessions.lock";
 
-/// redb table: `pid -> serde_json::to_vec(&SessionRow)`.
-const SESSIONS: TableDefinition<u32, &[u8]> = TableDefinition::new("sessions");
+/// Default directory name for per-PID session JSON files.
+const DEFAULT_STORE_DIR: &str = "sessions";
+/// Legacy `redb` file name cleaned up best-effort on open (#3412).
+const LEGACY_REDB_FILE: &str = "sessions.redb";
+/// Metadata file recording `schema_version` inside the registry directory.
+const META_FILE_NAME: &str = "meta.json";
 
-/// redb table: `meta_key -> meta_value` (currently only `schema_version`).
-const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct RegistryMeta {
+    schema_version: u64,
+}
 
 /// On-disk representation of a row. Lives separately from the public
 /// `SessionInfo` to keep the disk format independent of any future API
@@ -116,25 +113,18 @@ struct SessionRow {
 /// and exit (for "cap exceeded"), so a rich error enum buys nothing here.
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
-    /// Could not figure out the default DB path (no `LOCALAPPDATA` /
+    /// Could not figure out the default registry path (no `LOCALAPPDATA` /
     /// `XDG_STATE_HOME` / `HOME`). Caller should log and skip the cap
     /// check rather than refusing to launch.
     #[error("no default session-db path could be resolved")]
     NoDefaultPath,
-    /// Filesystem or DB open/IO failure.
+    /// Filesystem or open/IO failure.
     #[error("session-db I/O error: {0}")]
     Io(String),
-    /// DB error (table open, transaction, query, commit, value
-    /// serialization).
+    /// Serialization or storage format error.
     #[error("session-db error: {0}")]
     Sql(String),
 }
-
-// `redb` errors come in several flavors depending on which phase of the
-// txn lifecycle they originate from. The umbrella `redb::Error` covers
-// all of them, but every concrete call site returns its own type. Map
-// each into `Sql(string)` so the public surface stays variant-light.
-impl_from_redb!(RegistryError);
 
 impl From<serde_json::Error> for RegistryError {
     fn from(e: serde_json::Error) -> Self {
@@ -279,11 +269,127 @@ impl LivenessProbe for MockLivenessProbe {
     }
 }
 
-/// Live-session registry. Holds an open `redb` Database handle. On `Drop`
-/// the row matching `own_pid` is deleted (best-effort), but only if
-/// `register_self` was called successfully.
+/// Resolve the directory holding per-PID JSON files for a configured
+/// `CLUD_SESSION_DB` / default path.
+///
+/// Legacy file paths ending in `.redb` (or an existing regular file at the
+/// configured path) map to a sibling `<path>.d` directory so callers and
+/// tests that still point `CLUD_SESSION_DB` at `.../sessions.redb` keep
+/// working without colliding with a regular file.
+fn storage_dir_for(path: &Path) -> PathBuf {
+    let is_redb_name = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("redb"));
+    if is_redb_name || path.is_file() {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".d");
+        PathBuf::from(os)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn cleanup_legacy_redb(requested_path: &Path) {
+    let is_redb_name = requested_path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("redb"));
+    if is_redb_name && requested_path.is_file() {
+        let _ = std::fs::remove_file(requested_path);
+        return;
+    }
+    if requested_path.file_name() == Some(OsStr::new(DEFAULT_STORE_DIR)) {
+        if let Some(parent) = requested_path.parent() {
+            let legacy = parent.join(LEGACY_REDB_FILE);
+            if legacy.is_file() {
+                let _ = std::fs::remove_file(legacy);
+            }
+        }
+    }
+}
+
+fn pid_file_name(pid: u32) -> String {
+    format!("pid-{pid}.json")
+}
+
+fn parse_pid_file_name(name: &str) -> Option<u32> {
+    let inner = name.strip_prefix("pid-")?.strip_suffix(".json")?;
+    inner.parse::<u32>().ok()
+}
+
+fn write_atomic_json(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), RegistryError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".tmp.{filename}.{}.{seq}", std::process::id());
+    let tmp_path = dir.join(tmp_name);
+    let dest_path = dir.join(filename);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RegistryError::Io(format!("write {:?}: {e}", tmp_path)));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RegistryError::Io(format!(
+            "rename {:?} -> {:?}: {e}",
+            tmp_path, dest_path
+        )));
+    }
+    Ok(())
+}
+
+fn remove_pid_file(dir: &Path, pid: u32) -> Result<(), RegistryError> {
+    let path = dir.join(pid_file_name(pid));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(RegistryError::Io(format!("remove {:?}: {e}", path))),
+    }
+}
+
+fn list_pid_entries(dir: &Path) -> Result<Vec<(u32, Option<SessionRow>)>, RegistryError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(RegistryError::Io(format!("read_dir({:?}): {e}", dir))),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_pid_file_name(name) else {
+            continue;
+        };
+        let bytes = match std::fs::read(entry.path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                out.push((pid, None));
+                continue;
+            }
+        };
+        let row = serde_json::from_slice::<SessionRow>(&bytes).ok();
+        out.push((pid, row));
+    }
+    Ok(out)
+}
+
+/// Live-session registry backed by one atomic JSON file per live PID inside
+/// `dir`. On `Drop`, the file matching `own_pid` is removed (best-effort),
+/// but only if `register_self` was called successfully.
 pub struct SessionRegistry {
-    db: Database,
+    dir: PathBuf,
     own_pid: u32,
     probe: Box<dyn LivenessProbe>,
     /// Set after `register_self` succeeds; controls whether `Drop`
@@ -294,18 +400,16 @@ pub struct SessionRegistry {
 impl std::fmt::Debug for SessionRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionRegistry")
+            .field("dir", &self.dir)
             .field("own_pid", &self.own_pid)
-            .field(
-                "registered",
-                &self.registered.load(std::sync::atomic::Ordering::Relaxed),
-            )
+            .field("registered", &self.registered.load(Ordering::Relaxed))
             .finish()
     }
 }
 
 impl SessionRegistry {
     /// Test-only: override the PID this registry treats as "self" (the
-    /// PID `Drop` removes from the table). Production code never needs
+    /// PID `Drop` removes from the directory). Production code never needs
     /// this — `open_at` initializes `own_pid` to `std::process::id()`.
     #[cfg(test)]
     pub(crate) fn set_own_pid_for_test(&mut self, pid: u32) {
@@ -313,9 +417,9 @@ impl SessionRegistry {
     }
 
     /// Open the registry at the OS-default path
-    /// (`%LOCALAPPDATA%/clud/sessions.redb` on Windows,
-    /// `$XDG_STATE_HOME/clud/sessions.redb` on POSIX). Honors
-    /// `CLUD_SESSION_DB` if set.
+    /// (`%LOCALAPPDATA%/clud/sessions` on Windows,
+    /// `$XDG_STATE_HOME/clud/sessions` on POSIX). Honors `CLUD_SESSION_DB`
+    /// if set.
     pub fn open_default() -> Result<Self, RegistryError> {
         let path = match std::env::var_os(ENV_SESSION_DB) {
             Some(v) => PathBuf::from(v),
@@ -324,8 +428,8 @@ impl SessionRegistry {
         Self::open_at(&path)
     }
 
-    /// Open (or create) the registry at `path`. Initializes the schema
-    /// if the DB is fresh.
+    /// Open (or create) the registry at `path`. Initializes `meta.json` if
+    /// the directory is fresh.
     pub fn open_at(path: &Path) -> Result<Self, RegistryError> {
         Self::open_at_with_probe(path, Box::new(OsLivenessProbe))
     }
@@ -336,36 +440,26 @@ impl SessionRegistry {
         path: &Path,
         probe: Box<dyn LivenessProbe>,
     ) -> Result<Self, RegistryError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| RegistryError::Io(format!("create_dir_all({:?}): {e}", parent)))?;
-            }
-        }
-        let db = Database::create(path)?;
-        Self::bootstrap_schema(&db)?;
+        let dir = storage_dir_for(path);
+        cleanup_legacy_redb(path);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| RegistryError::Io(format!("create_dir_all({:?}): {e}", dir)))?;
+        Self::bootstrap_schema(&dir)?;
         Ok(Self {
-            db,
+            dir,
             own_pid: std::process::id(),
             probe,
             registered: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    fn bootstrap_schema(db: &Database) -> Result<(), RegistryError> {
-        // Open both tables once so they materialize, then write a
-        // `schema_version` row if it's not already there. `redb` opens
-        // tables lazily on first reference, so this also acts as a
-        // light DB-integrity smoke test on first run.
-        let txn = db.begin_write()?;
-        {
-            let _ = txn.open_table(SESSIONS)?;
-            let mut meta = txn.open_table(META)?;
-            if meta.get("schema_version")?.is_none() {
-                meta.insert("schema_version", 1u64)?;
-            }
+    fn bootstrap_schema(dir: &Path) -> Result<(), RegistryError> {
+        let meta_path = dir.join(META_FILE_NAME);
+        if meta_path.is_file() {
+            return Ok(());
         }
-        txn.commit()?;
+        let bytes = serde_json::to_vec(&RegistryMeta { schema_version: 1 })?;
+        write_atomic_json(dir, META_FILE_NAME, &bytes)?;
         Ok(())
     }
 
@@ -393,48 +487,43 @@ impl SessionRegistry {
         cfg
     }
 
-    /// Garbage-collect rows whose PID is no longer alive. Returns the
-    /// number of rows removed.
+    /// Garbage-collect rows whose PID is no longer alive (or whose JSON
+    /// record is corrupt). Returns the number of rows removed.
     pub fn gc_dead_sessions(&self) -> Result<u64, RegistryError> {
-        // Read-snapshot first so we don't hold the writer lock while we
-        // probe the OS for liveness.
-        let identities = {
-            let rtxn = self.db.begin_read()?;
-            let table = rtxn.open_table(SESSIONS)?;
-            let mut out = Vec::new();
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                let start = serde_json::from_slice::<SessionRow>(v.value())
-                    .map_or(0, |row| row.process_start);
-                out.push((k.value(), start));
-            }
-            out
-        };
-        let dead: Vec<u32> = identities
-            .into_iter()
-            .filter(|(pid, start)| !self.registered_process_alive(*pid, *start))
-            .map(|(pid, _)| pid)
-            .collect();
-        if dead.is_empty() {
-            return Ok(0);
-        }
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(SESSIONS)?;
-            for pid in &dead {
-                table.remove(pid)?;
+        let entries = list_pid_entries(&self.dir)?;
+        let mut removed = 0u64;
+        for (pid, row) in entries {
+            let alive = row
+                .as_ref()
+                .is_some_and(|r| self.registered_process_alive(pid, r.process_start));
+            if !alive {
+                remove_pid_file(&self.dir, pid)?;
+                removed += 1;
             }
         }
-        wtxn.commit()?;
-        Ok(dead.len() as u64)
+        Ok(removed)
     }
 
-    /// Count rows currently in the DB. Does *not* run GC — call
-    /// `gc_dead_sessions` first if you want a live-only count.
+    /// Count rows currently in the registry directory. Does *not* run GC —
+    /// call `gc_dead_sessions` first if you want a live-only count.
     pub fn count_live(&self) -> Result<u64, RegistryError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(SESSIONS)?;
-        Ok(table.len()?)
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(RegistryError::Io(format!("read_dir({:?}): {e}", self.dir))),
+        };
+        let mut count = 0u64;
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(parse_pid_file_name)
+                .is_some()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     /// Decide whether this process may launch given the current row count
@@ -444,9 +533,9 @@ impl SessionRegistry {
         Ok(decide_cap(count, cfg))
     }
 
-    /// Insert this process's row. Idempotent: re-registering replaces the
-    /// existing row for our PID. Sets the `registered` flag so `Drop`
-    /// removes the row on graceful exit.
+    /// Insert this process's row. Idempotent: re-registering atomically
+    /// replaces the existing file for our PID. Sets the `registered` flag so
+    /// `Drop` removes the file on graceful exit.
     pub fn register_self(&self, info: SessionInfo) -> Result<(), RegistryError> {
         let row = SessionRow {
             process_start: if info.pid == std::process::id() {
@@ -464,32 +553,19 @@ impl SessionRegistry {
             cwd: info.cwd,
         };
         let bytes = serde_json::to_vec(&row)?;
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(SESSIONS)?;
-            table.insert(info.pid, bytes.as_slice())?;
-        }
-        wtxn.commit()?;
-        self.registered
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        write_atomic_json(&self.dir, &pid_file_name(info.pid), &bytes)?;
+        self.registered.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     /// Return every row whose PID is currently alive. Used by the
     /// dashboard (issue #190) to surface direct-runner sessions that
-    /// never get a `SessionSnapshot` JSON file written for them. Caller
-    /// should hold the cross-process advisory lock.
+    /// never get a `SessionSnapshot` JSON file written for them.
     pub fn list_live(&self) -> Result<Vec<LiveSession>, RegistryError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(SESSIONS)?;
         let mut out = Vec::new();
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            let pid = k.value();
-            let bytes = v.value();
-            let row: SessionRow = match serde_json::from_slice(bytes) {
-                Ok(r) => r,
-                Err(_) => continue,
+        for (pid, row) in list_pid_entries(&self.dir)? {
+            let Some(row) = row else {
+                continue;
             };
             if !self.registered_process_alive(pid, row.process_start) {
                 continue;
@@ -523,44 +599,26 @@ impl SessionRegistry {
     /// re-delete and clobber a sibling that happens to inherit our PID
     /// after we exit (POSIX PID reuse).
     pub fn unregister(&self) -> Result<(), RegistryError> {
-        let pid = self.own_pid;
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(SESSIONS)?;
-            let _ = table.remove(pid)?;
-        }
-        wtxn.commit()?;
-        self.registered
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        remove_pid_file(&self.dir, self.own_pid)?;
+        self.registered.store(false, Ordering::SeqCst);
         Ok(())
     }
 }
 
 impl Drop for SessionRegistry {
     fn drop(&mut self) {
-        // Best-effort: if the row was never inserted, skip the DELETE so
+        // Best-effort: if the row was never inserted, skip the delete so
         // we don't clobber a sibling that happens to share our PID
         // namespace via PID reuse.
-        if !self.registered.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.registered.load(Ordering::SeqCst) {
             return;
         }
-        let Ok(wtxn) = self.db.begin_write() else {
-            return;
-        };
-        let pid = self.own_pid;
-        let table_ok = wtxn.open_table(SESSIONS).is_ok_and(|mut table| {
-            // `remove` returns the prior value as Ok(Some(_)) or Ok(None);
-            // either way the row is gone if the call succeeded.
-            table.remove(pid).is_ok()
-        });
-        if table_ok {
-            let _ = wtxn.commit();
-        }
+        let _ = remove_pid_file(&self.dir, self.own_pid);
     }
 }
 
 /// Pure cap-decision function. Split out so unit tests can exercise the
-/// branches without needing a DB.
+/// branches without needing a directory on disk.
 fn decide_cap(count: u64, cfg: &CapConfig) -> CapDecision {
     if cfg.max == CAP_DISABLED {
         return CapDecision::Allow;
@@ -587,8 +645,8 @@ pub struct LockGuard {
 /// (missing parent dir we can't create, permission denied, etc.).
 ///
 /// The lock file path comes from `CLUD_SESSION_LOCK` if set, else from
-/// the DB path's parent dir + `sessions.lock`. Tests can point both env
-/// vars at a tempdir to fully isolate from the host's real registry.
+/// the registry path's parent dir + `sessions.lock`. Tests can point both
+/// env vars at a tempdir to fully isolate from the host's real registry.
 pub fn acquire_lock() -> Result<LockGuard, RegistryError> {
     let path = default_lock_path()?;
     acquire_lock_at(&path)
@@ -622,7 +680,7 @@ pub fn acquire_lock_at(path: &Path) -> Result<LockGuard, RegistryError> {
 
 /// Resolve the path used for the session-registry advisory lock.
 /// `CLUD_SESSION_LOCK` overrides; otherwise we derive it from the DB
-/// path's parent dir so both files live next to each other.
+/// path's parent dir so both live next to each other.
 pub fn default_lock_path() -> Result<PathBuf, RegistryError> {
     if let Some(v) = std::env::var_os(ENV_SESSION_LOCK) {
         return Ok(PathBuf::from(v));
@@ -649,10 +707,9 @@ pub struct StartupOutcome {
 }
 
 /// Run the full startup sequence (gc → cap-check → register) under the
-/// cross-process lock, then close the redb file. Returns the cap decision
-/// plus whether we registered ourselves. Caller (typically `main.rs`)
-/// decides what to do with the decision: print a warning, refuse to
-/// launch, or proceed.
+/// cross-process lock. Returns the cap decision plus whether we registered
+/// ourselves. Caller (typically `main.rs`) decides what to do with the
+/// decision: print a warning, refuse to launch, or proceed.
 ///
 /// On `Refuse(_)` the row is **not** inserted — the caller is supposed
 /// to exit, and inserting would inflate the count for the next sibling.
@@ -674,14 +731,9 @@ pub fn run_startup_under_lock(
         // sibling launches can see us in their cap count — cleanup
         // happens later in `run_shutdown_under_lock`. Clear the flag
         // here to disarm Drop.
-        registry
-            .registered
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        registry.registered.store(false, Ordering::SeqCst);
         registered = true;
     }
-    // Drop registry (closes redb) before dropping _lock so the redb file
-    // lock releases first; the next sibling can open redb as soon as our
-    // lock drops.
     drop(registry);
     drop(_lock);
     if let (true, Some(cwd)) = (registered, session_cwd) {
@@ -698,44 +750,39 @@ pub(crate) fn recorded_identities(
 ) -> Result<Vec<crate::process_identity::ProcessIdentity>, RegistryError> {
     let path =
         std::env::var_os(ENV_SESSION_DB).map_or_else(default_db_path, |v| Ok(PathBuf::from(v)))?;
-    if !path.exists() {
+    let dir = storage_dir_for(&path);
+    if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let _lock = acquire_lock()?;
-    let registry = SessionRegistry::open_default()?;
-    let read = registry.db.begin_read()?;
-    let table = read.open_table(SESSIONS)?;
     let mut identities = Vec::new();
-    for entry in table.iter()? {
-        let (pid, value) = entry?;
-        let Ok(row) = serde_json::from_slice::<SessionRow>(value.value()) else {
+    for (pid, row) in list_pid_entries(&dir)? {
+        let Some(row) = row else {
             continue;
         };
         identities.push(crate::process_identity::ProcessIdentity::new(
-            pid.value(),
+            pid,
             row.process_start,
         ));
     }
     Ok(identities)
 }
 
-/// List every live session row under the cross-process lock, then close
-/// the redb file. Used by the dashboard (issue #190) to surface direct-
-/// runner sessions alongside daemon-spawned ones. Performs a GC pass
-/// first so dead rows don't appear in the UI.
+/// List every live session row from the per-PID JSON registry. Used by the
+/// dashboard (issue #190) to surface direct-runner sessions alongside
+/// daemon-spawned ones. Performs a GC pass first so dead rows don't appear
+/// in the UI.
 ///
-/// Returns an empty `Vec` (not an error) when the registry DB file does
+/// Returns an empty `Vec` (not an error) when the registry directory does
 /// not yet exist — that just means no `clud` has ever started, so there
 /// can be no live sessions. Crucially, this also keeps unit-test calls
-/// from materializing a real registry file at the user's
-/// `%LOCALAPPDATA%\clud\sessions.redb` / `$XDG_STATE_HOME/clud/sessions.redb`
-/// path when they merely exercise the dashboard's state-aggregation code.
+/// from materializing files in the user's state dir when they merely
+/// exercise the dashboard's state-aggregation code.
 pub fn list_live_sessions_under_lock() -> Result<Vec<LiveSession>, RegistryError> {
     let db_path = match std::env::var_os(ENV_SESSION_DB) {
         Some(v) => PathBuf::from(v),
         None => default_db_path()?,
     };
-    if !db_path.exists() {
+    if !storage_dir_for(&db_path).is_dir() {
         return Ok(Vec::new());
     }
     let _lock = acquire_lock()?;
@@ -747,9 +794,9 @@ pub fn list_live_sessions_under_lock() -> Result<Vec<LiveSession>, RegistryError
     Ok(out)
 }
 
-/// Run the shutdown sequence (remove own row) under the cross-process
-/// lock, then close the redb file. Best-effort: if anything fails we
-/// return the error but the next startup's GC pass will clean the row.
+/// Run the shutdown sequence (remove own row) under the cross-process lock.
+/// Best-effort: if anything fails we return the error and the next startup's
+/// GC pass will clean the row.
 pub fn run_shutdown_under_lock() -> Result<(), RegistryError> {
     note_current_worktree_session();
     let (lock_path, db_path) = shutdown_paths()?;
@@ -758,19 +805,13 @@ pub fn run_shutdown_under_lock() -> Result<(), RegistryError> {
 
 /// How long process exit may wait on the best-effort row removal.
 ///
-/// Issue #1660: `clud fix` finished its payload on the Windows lane and then
-/// sat in `session_guard_drop` until the harness killed it 39 s later. That
-/// stage blocks on `lock_exclusive` (no timeout), then opens redb and commits
-/// with a sync. None of it is needed for correctness: the next startup's GC
-/// removes the row of a dead PID. So exit waits this long and then leaves.
+/// Issue #1660: exit waits at most this long and then leaves; the next
+/// startup's GC removes any leftover row of a dead PID.
 pub const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `run_shutdown_under_lock`, but returns after `budget` even if the lock or
-/// the redb write is still pending. The work continues on a detached thread
-/// and dies with the process; the OS drops the advisory lock, redb recovers
-/// an interrupted commit on the next open, and the next startup's GC reaps
-/// the row. Paths are resolved before the thread starts so an abandoned
-/// worker never re-reads the environment after the caller moved on.
+/// `run_shutdown_under_lock`, but returns after `budget` even if the lock
+/// is still contended. Paths are resolved before the thread starts so an
+/// abandoned worker never re-reads the environment after the caller moved on.
 pub fn run_shutdown_under_lock_bounded(budget: std::time::Duration) -> Result<(), RegistryError> {
     let (lock_path, db_path) = shutdown_paths()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -813,24 +854,24 @@ fn run_shutdown_under_lock_at(lock_path: &Path, db_path: &Path) -> Result<(), Re
     Ok(())
 }
 
-/// Resolve the OS-default DB path. `%LOCALAPPDATA%\clud\sessions.redb` on
-/// Windows; `$XDG_STATE_HOME/clud/sessions.redb` (or
-/// `~/.local/state/clud/sessions.redb`) on POSIX.
+/// Resolve the OS-default registry path. `%LOCALAPPDATA%\clud\sessions` on
+/// Windows; `$XDG_STATE_HOME/clud/sessions` (or
+/// `~/.local/state/clud/sessions`) on POSIX.
 fn default_db_path() -> Result<PathBuf, RegistryError> {
     if crate::platform::host::WINDOWS {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             let mut p = PathBuf::from(local);
             p.push("clud");
-            p.push("sessions.redb");
+            p.push(DEFAULT_STORE_DIR);
             return Ok(p);
         }
-        // Fallback: %USERPROFILE%\AppData\Local\clud\sessions.redb
+        // Fallback: %USERPROFILE%\AppData\Local\clud\sessions
         if let Some(home) = crate::home::user_home() {
             let mut p = home;
             p.push("AppData");
             p.push("Local");
             p.push("clud");
-            p.push("sessions.redb");
+            p.push(DEFAULT_STORE_DIR);
             return Ok(p);
         }
     } else {
@@ -838,7 +879,7 @@ fn default_db_path() -> Result<PathBuf, RegistryError> {
             if !state.is_empty() {
                 let mut p = PathBuf::from(state);
                 p.push("clud");
-                p.push("sessions.redb");
+                p.push(DEFAULT_STORE_DIR);
                 return Ok(p);
             }
         }
@@ -847,7 +888,7 @@ fn default_db_path() -> Result<PathBuf, RegistryError> {
             p.push(".local");
             p.push("state");
             p.push("clud");
-            p.push("sessions.redb");
+            p.push(DEFAULT_STORE_DIR);
             return Ok(p);
         }
     }

@@ -53,7 +53,7 @@ use http_response::{
 };
 
 /// Supplier of live session-registry rows. Injected at the dashboard
-/// boundary so production wires in the redb-backed reader while unit
+/// boundary so production wires in the live session-registry reader while unit
 /// tests pass a no-op stub. This avoids env-var coupling between
 /// parallel tests in `daemon::http::tests` (issue #190 follow-up: the
 /// initial implementation that read `CLUD_SESSION_DB` directly inside
@@ -88,7 +88,7 @@ pub fn spawn_dashboard_telemetry_only(
     )
 }
 
-/// Production provider: reads the redb session registry under the
+/// Production provider: reads the per-PID JSON session registry under the
 /// cross-process advisory lock. Errors are swallowed so a registry
 /// hiccup never blanks the dashboard for sessions that *do* have
 /// JSON snapshots.

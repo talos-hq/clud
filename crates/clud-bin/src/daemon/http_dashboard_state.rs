@@ -17,7 +17,7 @@ pub(super) fn build_dashboard_state(
     merge_api_sessions(&mut sessions, state_dir);
     merge_launch_records(&mut sessions, launch_log::read_recent(state_dir));
     // Issue #190: surface direct-runner sessions (default `clud` invocation
-    // path) by reading the redb session registry. The on-disk snapshot
+    // path) by reading the per-PID session registry. The on-disk snapshot
     // files are only written by the centralized daemon worker, so without
     // this merge the dashboard would render "no sessions recorded" even
     // while a foreground `clud` is clearly running. The caller — typically
@@ -209,10 +209,10 @@ fn merge_api_sessions(sessions: &mut Vec<SessionView>, state_dir: &Path) {
     sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at.unwrap_or(0)));
 }
 
-/// Merge live rows from the redb session registry into the dashboard's
+/// Merge live rows from the per-PID session registry into the dashboard's
 /// session list (issue #190). Direct-runner `clud` invocations never
 /// produce a `SessionSnapshot` JSON file but do register themselves in
-/// the redb registry for the fork-bomb cap, so the registry is the only
+/// the session registry for the fork-bomb cap, so the registry is the only
 /// place where they're visible. `live_sessions` is provided by the
 /// caller — production wires in the real registry reader; tests pass
 /// `Vec::new()` (or seeded data) to avoid env-var racing across the

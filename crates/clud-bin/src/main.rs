@@ -2588,13 +2588,11 @@ fn launch_and_clean_up(
 ) -> i32 {
     let dnd_subprocess_guard = register_subprocess_drop_target(args, plan);
 
-    // Issue #73 / #138: enforce the live-session cap. Opens the redb file
-    // inside a cross-process advisory lock, performs gc / cap-check /
-    // register-self, and **closes redb before returning**. The returned
-    // guard holds nothing but a "we registered" flag; on Drop it briefly
-    // re-acquires the lock to remove our row. Holding redb for the
-    // lifetime of `main` would race with concurrent `clud` launches and
-    // print spurious `Database already open` warnings (issue #138).
+    // Issue #73 / #138 / #3412: enforce the live-session cap. Scans the
+    // atomic per-PID JSON registry inside a cross-process advisory lock,
+    // performs gc / cap-check / register-self, and releases the lock before
+    // returning. On Drop the returned guard briefly re-acquires the lock to
+    // remove our PID file.
     if args.verbose {
         verbose_log::log("[clud] session registry: enforcing cap");
     }

@@ -1211,7 +1211,7 @@ fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
 }
 
 /// Issue #190: direct-runner `clud` invocations only show up in the
-/// redb session registry, not as JSON snapshots on disk. The dashboard
+/// per-PID JSON session registry, not as JSON snapshots on disk. The dashboard
 /// must merge those rows in so the Sessions tab isn't perpetually
 /// empty for users who never use `--detach` / `--experimental-daemon-centralized`.
 ///
