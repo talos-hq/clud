@@ -1,4 +1,4 @@
-"""Build clud Rust binary and package as a Python wheel via maturin."""
+"""Build clud Rust binary and package as a Python wheel via `soldr wheel`."""
 
 from __future__ import annotations
 
@@ -284,33 +284,27 @@ def build_local_kitty_paste_helper(*, mode: BuildMode, env: dict[str, str]) -> P
 
 
 def build_command(mode: BuildMode, env: dict[str, str] | None = None) -> list[str]:
-    from ci.env import maturin_argv
+    from ci.env import soldr_wheel_argv
 
-    subcommand = [
-        "build",
-        "--interpreter",
-        sys.executable,
-        "--out",
-        str(DIST),
-    ]
+    extra_args = ["--out", str(DIST)]
+    host_glibc = False
     if mode == "dev":
-        subcommand.extend(["--profile", "dev"])
-    else:
-        subcommand.append("--release")
         if platform.system() == "Linux":
-            # Local, non-shipping wheel: no zig (banned everywhere, soldr#2299).
-            # The manylinux_2_17 release wheel is produced by CI's blessed path
-            # (ci/xbuild.py: soldr's catalogue toolchain + static libstdc++);
-            # a bare local build cannot meet that floor, so tag it `linux` and
-            # skip the audit rather than claim a floor it did not enforce.
-            subcommand.extend(["--compatibility", "linux"])
-        else:
-            subcommand.extend(["--compatibility", "pypi"])
-    # Use the dev-venv maturin via `python -m maturin`. setup-soldr shims keep
-    # maturin-spawned cargo in the soldr/zccache path; routing maturin itself
-    # through soldr fails on Linux because PyO3/maturin only publishes musl
-    # Linux release assets.
-    return maturin_argv(subcommand, env=env)
+            extra_args.extend(["--compatibility", "linux"])
+    elif platform.system() == "Linux":
+        # Local, non-shipping release wheel: opt out of the catalogue glibc-2.17
+        # sysroot via `--host-glibc` and tag `linux` rather than claiming a
+        # CI-verified manylinux floor. Release CI wheels use `ci/xbuild.py`.
+        host_glibc = True
+        extra_args.extend(["--compatibility", "linux"])
+    else:
+        extra_args.extend(["--compatibility", "pypi"])
+    return soldr_wheel_argv(
+        release=mode == "release",
+        host_glibc=host_glibc,
+        maturin_args=extra_args,
+        env=env,
+    )
 
 
 def build_windows_wheel_from_binaries(
@@ -698,9 +692,10 @@ def run_build(mode: BuildMode) -> int:
     )
     DIST.mkdir(parents=True, exist_ok=True)
     before = wheel_snapshot()
-    cmd = build_command(mode, env=env)
+    wheel_env = {k: v for k, v in env.items() if k != "SOLDR_PORCELAIN"}
+    cmd = build_command(mode, env=wheel_env)
     print(f"build mode: {mode}", file=sys.stderr, flush=True)
-    result = process.run(cmd, cwd=ROOT, check=False, env=env)
+    result = process.run(cmd, cwd=ROOT, check=False, env=wheel_env)
     if result.returncode != 0:
         return result.returncode
     changed_wheels = wheels_changed_since(before)

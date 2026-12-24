@@ -215,12 +215,10 @@ def test_candidate_build_stages_exact_head_and_dev_binary(tmp_path, monkeypatch)
 
 
 def test_release_linux_wheel_builds_without_zig() -> None:
-    """The release GNU wheel links through soldr's blessed catalogue toolchain,
-    not the old zig path. The glibc-2.17 floor comes from `soldr prepare`'s
-    catalogue sysroot; maturin just tags the wheel manylinux2014. soldr#2299.
-    """
+    """The release GNU wheel links through `soldr wheel --release` (soldr#2299, #2139)."""
     source = (ROOT / "ci" / "xbuild.py").read_text(encoding="utf-8")
-    assert 'subcommand += ["--compatibility", "manylinux2014"]' in source
+    assert "soldr_wheel_argv" in source
+    assert "maturin_argv" not in source
     assert 'subcommand += ["--zig"' not in source  # cross-lint: allow
     assert 'subcommand.append("--zig")' not in source  # cross-lint: allow
     assert "CARGO_ZIGBUILD_PYTHON_PATH" not in source
@@ -251,9 +249,10 @@ def test_release_linux_wheel_env_sets_no_whisper_vars(monkeypatch) -> None:
     )
     assert xbuild.cmd_wheel(args) == 1
 
-    assert len(calls) == 1, "the GNU release wheel is a single maturin invocation"
+    assert len(calls) == 1, "the GNU release wheel is a single soldr wheel invocation"
     argv, env = calls[0]
-    assert "maturin" in argv
+    assert argv[1:4] == ["wheel", "--release", "--target"]
+    assert argv[4] == "x86_64-unknown-linux-gnu"
     assert "WHISPER_LINK_CXX_STATIC" not in env
     offenders = {key: value for key, value in env.items() if "static-libstdc++" in value}
     assert not offenders, f"static-libstdc++ RUSTFLAGS survived: {offenders}"

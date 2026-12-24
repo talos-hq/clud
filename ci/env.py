@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
-import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import tomllib
@@ -399,25 +399,31 @@ def cargo_argv(subcommand: list[str], env: dict[str, str] | None = None) -> list
     return ["cargo", *subcommand]
 
 
-def maturin_argv(subcommand: list[str], env: dict[str, str] | None = None) -> list[str]:
-    """Return the maturin argv, always using the dev-venv install.
+def soldr_wheel_argv(
+    *,
+    target: str | None = None,
+    release: bool = False,
+    host_glibc: bool = False,
+    maturin_args: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Return the `soldr wheel` argv for building a wheel (talos-hq/clud#2139).
 
-    Originally this routed through `soldr maturin` (issues #27, #68) on the
-    assumption that soldr would resolve maturin via the venv. In practice,
-    `soldr <tool>` always tries to fetch the tool from GitHub Releases,
-    and PyO3/maturin only publishes `x86_64-unknown-linux-musl.tar.gz` /
-    `aarch64-unknown-linux-musl.tar.gz` for Linux — there is no
-    `*-unknown-linux-gnu` asset. soldr's asset matcher rejects the musl
-    archives on GNU Linux runners (its musl→gnu fallback rule does not
-    fire here), producing `tool not found: no asset matches target
-    x86_64-unknown-linux-gnu` and breaking every Linux Build job.
-
-    maturin is already pinned in pyproject.toml dev deps and installed into
-    the uv-managed venv on every runner, so `python -m maturin` works uniformly
-    across platforms without any GitHub-Releases lookup. In CI, setup-soldr's
-    cargo shim remains first on PATH and `clean_env()` removes explicit
-    CARGO/RUSTC/RUSTC_WRAPPER overrides, so the cargo process spawned by
-    maturin still goes through soldr/zccache. The Windows MSVC pin is
-    preserved with RUSTUP_TOOLCHAIN and CARGO_BUILD_TARGET.
+    `soldr wheel` provisions its own pinned maturin, prepares the target
+    sysroot (including the catalogue glibc-2.17 toolchain for release
+    `*-unknown-linux-gnu` wheels), and stamps `Generator: soldr <version>` into
+    the wheel metadata.
     """
-    return [sys.executable, "-m", "maturin", *subcommand]
+    env_dict = dict(env) if env is not None else None
+    soldr = (env or {}).get("SOLDR_BINARY") or soldr_path(env_dict) or "soldr"
+    argv = [soldr, "wheel"]
+    if release:
+        argv.append("--release")
+    if host_glibc:
+        argv.append("--host-glibc")
+    if target:
+        argv.extend(["--target", target])
+    if maturin_args:
+        argv.append("--")
+        argv.extend(maturin_args)
+    return argv
