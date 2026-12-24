@@ -1,5 +1,5 @@
 schema = 3
-profile = "library"
+profile = "rust-pypi-app"
 linter  = "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"   # the exact ci-lint commit precheck runs
 
 # ── Platforms ─────────────────────────────────────────────────────────────
@@ -9,20 +9,49 @@ linter  = "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"   # the exa
 [platforms]
 linux-x64   = { target = "x86_64-unknown-linux-gnu",  runs-on = "ubuntu-24.04",    group = "linux",   wheel = "manylinux_2_17" }
 linux-arm   = { target = "aarch64-unknown-linux-gnu", runs-on = "ubuntu-24.04-arm", group = "linux",   wheel = "manylinux_2_17" }
-windows-x64 = { target = "x86_64-pc-windows-msvc",    runs-on = "windows-2025",     group = "windows" }
-windows-arm = { target = "aarch64-pc-windows-msvc",   runs-on = "windows-11-arm",   group = "windows" }
+windows-x64   = { target = "x86_64-pc-windows-msvc",    runs-on = "windows-2025",     group = "windows" }
+windows-arm64 = { target = "aarch64-pc-windows-msvc",   runs-on = "windows-11-arm",   group = "windows" }
 macos-arm   = { target = "aarch64-apple-darwin",      runs-on = "macos-15",         group = "macos" }
 macos-x64   = { target = "x86_64-apple-darwin",       runs-on = "ubuntu-24.04",     group = "macos" }
+
+[python]
+backend = "soldr"
+cli     = { name = "clud", crate = "clud", native = true }
+abi3    = "cp310"
+pythons = ["3.10", "3.11", "3.12", "3.13"]
+
+[rust]
+public  = "crates/clud-bin"
+private = "crates/tap"
+ship    = [[]]
+
+[rust.tests]
+max-binary = "120MB"
+max-total  = "400MB"
+binaries   = [
+  "clud:lib",
+  "clud:bin:clud_bench_gate_replay",
+  "clud:bin:clud_bench_proc_sampler",
+  "clud:bin:clud_ctrlc_probe",
+  "clud:bin:clud_kittyterm_paste",
+  "clud:test:integration",
+  "tap-gate:bin:tap",
+  "tap-gate:bin:tap-gate",
+  "tap-gate:test:cli",
+  "mock-agent:bin:mock-agent",
+  "mock-agent:test:ready",
+]
 
 [lint]
 job = "static-checks"
 
 [suites]
-static      = { run = "python -m ci.lint --static-only",      required = true }
-lint        = { run = "soldr lint rust --check --cross-dylint", required = true }
-unit        = { run = "python -m ci.test_unit",              required = true }
-integration = { run = "python -m ci.test_integration",       required = false }
-harness     = { run = "python -m ci.test_harness",           required = false }
+static      = { run = "python -m ci.lint --static-only",              required = true }
+lint        = { run = "soldr lint rust --check --cross-dylint",       required = true }
+unit        = { run = "python -m ci.test",                            required = true }
+smoke       = { run = "python -m ci.run_bundle --suite wheel-smoke",  required = true }
+integration = { run = "python -m ci.test --integration",              required = false }
+harness     = { run = "python -m ci.test --full",                     required = false }
 
 # `minimal` is what a main push runs: every Linux lane plus Static checks,
 # unified `soldr lint`, and the Linux unit/integration/harness legs. The cross
@@ -31,15 +60,15 @@ harness     = { run = "python -m ci.test_harness",           required = false }
 # before saving. That ordered step backs flow.main's lockfile-peak waiver.
 [flow.minimal]
 platforms  = ["linux-x64"]
-suites      = ["static", "lint", "unit", "integration", "harness"]
+suites      = ["static", "lint", "unit", "smoke", "integration", "harness"]
 
 [flow.windows]
 platforms  = ["linux-x64", "windows-x64"]
-suites      = ["static", "lint", "unit", "integration", "harness"]
+suites      = ["static", "lint", "unit", "smoke", "integration", "harness"]
 
 [flow.full]
 platforms  = "all"
-suites      = ["static", "lint", "unit", "integration", "harness"]
+suites      = ["static", "lint", "unit", "smoke", "integration", "harness"]
 
 [tags]
 ci-windows = { flow = "windows" }
@@ -88,12 +117,15 @@ gui-debs     = { prefix = "gui-debs-",        max = "200MB", per = "none", evict
 clud-webterm = { prefix = "clud-webterm-v1-", max = "80MB",  per = "none", evict = "lru" }
 
 [local]
-runner = "bosn-act"
-lanes  = ["precheck", "fast"]
+runner = "soldr-host"
+lanes  = ["precheck", "lint", "fast"]
 cache  = "machine"
 
 [allow]
-workflows         = { "ci.yml" = ["pull_request", "push:main", "merge_group", "schedule", "workflow_dispatch"], "_run-tests.yml" = ["pull_request", "push:main"], "auto-release.yml" = ["push:tag", "workflow_dispatch"] }
+# Every tracked workflow file and its exact GitHub Actions triggers (GEN-008).
+# Only `ci.yml` declares `pull_request:`; auxiliary workflows trigger on
+# default-branch pushes, schedules, tags, or explicit dispatch/workflow_call.
+workflows = { "_build-target.yml" = ["workflow_call"], "_run-tests.yml" = ["workflow_call"], "auto-release.yml" = ["push", "workflow_dispatch"], "ci.yml" = ["pull_request", "push:main", "merge_group", "schedule", "workflow_dispatch", "workflow_call"], "homebrew-tap.yml" = ["repository_dispatch", "release", "workflow_dispatch"], "install-pages.yml" = ["push:main", "workflow_dispatch"], "installer-check.yml" = ["workflow_dispatch", "workflow_call"], "model-pages.yml" = ["push:main", "workflow_dispatch", "schedule"], "refresh-model-contexts.yml" = ["schedule", "workflow_dispatch"], "refresh-openrouter-catalog.yml" = ["schedule", "workflow_dispatch"], "rm-protection-docker.yml" = ["workflow_dispatch", "workflow_call"] }
 # The cache-pre-prune job is the one job that deletes live cache entries, and
 # only ever on a default-branch push (`if: github.event_name == 'push' && ref ==
 # main`, in ci.yml). It is granted here per job rather than relying on ci.yml's
@@ -281,4 +313,274 @@ rule    = "SEC-002"
 path    = ".github/workflows/model-pages.yml"
 reason  = "jobs.deploy-site requires id-token: write for actions/deploy-pages inside environment: github-pages"
 issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+# Non-ci.yml release/installer workflows have no `precheck` job; their macOS
+# attestation/verification lanes are gated on release tags and inputs.
+[[exceptions]]
+rule    = "GEN-002"
+path    = ".github/workflows/auto-release.yml"
+reason  = "macos-release-attest runs inside the tag/dispatch Auto Release workflow (no precheck job) and is gated by preflight + macOS signing/packaging outputs"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-002"
+path    = ".github/workflows/installer-check.yml"
+reason  = "public-host-macos runs inside the reusable/dispatch installer acceptance workflow (no precheck job) and is gated by inputs.release_tag"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+# Static musl binaries (x86_64/aarch64-unknown-linux-musl) are built and
+# acceptance-tested in auto-release.yml (build-static-musl) and
+# installer-check.yml; [platforms] models the 6 PyPI wheel targets so CACHE-004
+# cardinality stays exact.
+[[exceptions]]
+rule    = "BIN-001"
+path    = "ci.toml#platforms"
+reason  = "Static x86_64/aarch64-unknown-linux-musl binaries ship via auto-release.yml (build-static-musl) and installer-check.yml; [platforms] tracks the 6 PyPI wheel targets for CACHE-004 budget accounting"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+# Packaging deviations governed by existing clud design decisions and unit tests.
+[[exceptions]]
+rule    = "PKG-003"
+path    = "pyproject.toml"
+reason  = "clud bundles its native CLI binary via soldr PEP 517 backend with [tool.maturin] bindings = 'bin' (no Python console_scripts shadowing)"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "PKG-004"
+path    = "pyproject.toml"
+reason  = "DD-120 rolling-latest soldr policy: [build-system].requires = ['soldr'] is intentionally unpinned and enforced by tests/test_packaging_metadata.py"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+# Intentionally retained user-facing shell installers, repo entry wrappers, and
+# guest container/VM verification scripts (tracked under #3417).
+[[exceptions]]
+rule    = "GEN-005"
+path    = "build"
+reason  = "User-facing POSIX build wrapper script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "install"
+reason  = "User-facing POSIX repo bootstrap wrapper script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "install.ps1"
+reason  = "Published Windows PowerShell installer entrypoint"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "install.sh"
+reason  = "Published POSIX shell installer entrypoint"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "installer/install.sh"
+reason  = "Canonical POSIX shell installer source template"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "lint"
+reason  = "User-facing POSIX lint wrapper script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "publish"
+reason  = "User-facing POSIX publish wrapper script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "push"
+reason  = "User-facing POSIX push/attestation wrapper script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "test"
+reason  = "User-facing POSIX test wrapper script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "contrib/agent-directives/install.sh"
+reason  = "User-facing contrib installer for agent directives"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/docker/rm_protection/busybox_check.sh"
+reason  = "Minimal BusyBox guest container probe script (no Python inside BusyBox image)"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/docker/rm_protection/recording_stub.sh"
+reason  = "Minimal POSIX recording stub binary inside BusyBox rm-protection container"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/installer_distro_guest.sh"
+reason  = "Minimal POSIX guest script for zero-Python distro containers (Alpine/Arch/Debian/Fedora/Ubuntu)"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/installer_public_distro_guest.sh"
+reason  = "Minimal POSIX guest script verifying public native installer in zero-Python distro containers"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/nixos/public-guest.sh"
+reason  = "Minimal POSIX guest script inside NixOS VM acceptance image"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/kitty_terminal_semantics.ps1"
+reason  = "Windows PowerShell GUI terminal semantics smoke script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/kitty_windows_smoke.ps1"
+reason  = "Windows PowerShell Kitty headless smoke script"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = "ci/sync_build_python.sh"
+reason  = "Bootstrap uv/Python venv sync helper invoked before .venv exists"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+# Legacy multiline YAML `run:` steps tracked for incremental Python extraction
+# burn-down under #3417 so ci-lint precheck gates all regressions immediately.
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/actions/setup-build/action.yml"
+reason  = "Legacy multiline shell steps in composite build setup action; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/actions/setup-exec/action.yml"
+reason  = "Legacy multiline shell steps in composite exec setup action; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/actions/setup-linux-gui-runtime/action.yml"
+reason  = "Legacy multiline shell steps in Linux GUI runtime action; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/_build-target.yml"
+reason  = "Legacy multiline shell steps in reusable target build workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/_run-tests.yml"
+reason  = "Legacy multiline shell steps in reusable test runner workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/auto-release.yml"
+reason  = "Legacy multiline shell steps in release workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/ci.yml"
+reason  = "Legacy multiline shell steps in main CI workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/homebrew-tap.yml"
+reason  = "Legacy multiline shell steps in Homebrew tap workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/install-pages.yml"
+reason  = "Legacy multiline shell steps in installer Pages workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/installer-check.yml"
+reason  = "Legacy multiline shell steps in installer acceptance workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/model-pages.yml"
+reason  = "Legacy multiline shell steps in model Pages workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/refresh-model-contexts.yml"
+reason  = "Legacy multiline shell steps in model context refresh workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/refresh-openrouter-catalog.yml"
+reason  = "Legacy multiline shell steps in OpenRouter catalog refresh workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "GEN-005"
+path    = ".github/workflows/rm-protection-docker.yml"
+reason  = "Legacy multiline shell steps in rm-protection Docker workflow; tracked for burn-down"
+issue   = "https://github.com/talos-hq/clud/issues/3417"
 expires = "2027-06-23"

@@ -22,7 +22,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI full {0}', 
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   push:
     branches: [main]
   # The main merge queue (#2048): a group runs the routine lanes a main push
@@ -411,7 +411,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Set up uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.19"
           # Local-runner signal (ACT=true; act2 keeps RUNNER_ENVIRONMENT
@@ -442,6 +442,21 @@ jobs:
         run: .venv/bin/python -m basedpyright
       - name: Static checks and shellcheck
         run: .venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools
+      # Checkout pinned forge-ci/ci.yml AFTER ruff/shellcheck so `.ci-lint/` is
+      # never scanned by local repo checks. Enforces ci.toml schema + policy
+      # rules on every PR/push (talos-hq/clud#3417).
+      - name: Checkout ci-lint (pinned to ci.toml linter SHA)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: forge-ci/ci.yml
+          ref: cae6f67e23729f03d56b5199558d807b27615612
+          path: .ci-lint
+          persist-credentials: false
+          sparse-checkout: ci_lint
+      - name: Policy precheck (ci-lint)
+        env:
+          PYTHONPATH: .ci-lint
+        run: .venv/bin/python -P -m ci_lint precheck --local --repo .
 
   # ------------------------------------------------------------ cache-maint --
   # zackees/ci.yml CACHE-004 / rule CACHE-034: `[flow.main]` declares
@@ -1429,7 +1444,7 @@ jobs:
           persist-credentials: false
       - name: Set up uv
         if: steps.superseded.outputs.superseded != 'true'
-        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
           save-cache: "false"
@@ -1596,7 +1611,7 @@ jobs:
   # The non-cancelling `cache-janitor` group keeps one sweep at a time.
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, static-checks, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, nightly-report]
+    needs: [cancel-superseded, static, static-checks, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
     if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10

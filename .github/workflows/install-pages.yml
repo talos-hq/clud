@@ -1,14 +1,6 @@
 name: Installer Pages
 
 on:
-  pull_request:
-    paths:
-      - installer/**
-      - tests/test_installer_catalog.py
-      - tests/test_installer_verify_site.py
-      - tests/test_installer_download_page.py
-      - tests/test_releases_manifest.py
-      - .github/workflows/install-pages.yml
   push:
     branches: [main]
     paths:

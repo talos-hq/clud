@@ -1,12 +1,6 @@
 name: Installer acceptance
 
 on:
-  # PR events are cheap when unlabeled: every job below gates on ci-full.
-  # Omit `synchronize` (GEN-031) so a sticky `ci-full` label does not re-run
-  # the ~20-job acceptance suite on every follow-up push; re-apply the label
-  # when a fresh full acceptance run is needed.
-  pull_request:
-    types: [opened, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -23,7 +17,8 @@ on:
     inputs:
       release_tag:
         description: Published tag whose installer should be tested.
-        required: true
+        required: false
+        default: ""
         type: string
       mode:
         description: Candidate prerelease or canonical released catalog.
