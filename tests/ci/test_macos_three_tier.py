@@ -166,6 +166,19 @@ def test_darling_guest_path_prefixes_volumes_system_root(tmp_path: Path) -> None
     assert guest.as_posix().endswith("/clud-1234")
 
 
+def test_darling_container_fault_classifier_never_retries_real_test_failures() -> None:
+    assert not tiers._is_darling_container_fault(0, "")
+    assert tiers._is_darling_container_fault(1, "")
+    assert tiers._is_darling_container_fault(
+        134, "Failed to allocate stack of 65536 bytes: 17 (File exists)"
+    )
+    # Real libtest failure prints `test result: FAILED.` and must NOT be retried.
+    assert not tiers._is_darling_container_fault(
+        101, "test foo::bar ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n"
+    )
+    assert tiers.DARLING_RECYCLE_EVERY_BATCHES <= 40
+
+
 def test_batch_exact_filters_splits_large_lists_without_dropping_tests() -> None:
     names = tuple(f"module_{i}::sub::test_case_name_{i:04d}" for i in range(400))
     batches = tiers.batch_exact_filters(names, max_chars=500)

@@ -55,6 +55,9 @@ DARLING_DEBS_SHA256 = "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af3
 #: surfaces its exact module/test name within 90s instead of hitting the job ceiling.
 DARLING_MAX_FILTER_CHARS = 3000
 DARLING_BATCH_TIMEOUT_SECS = 90.0
+#: Proactively recycle `darlingserver` every N batches (~1.3 s each) so long
+#: harnesses never hit Darling's ~115-spawn Mach stack/IPC slot exhaustion.
+DARLING_RECYCLE_EVERY_BATCHES = 32
 
 #: Maximum lines printed per failing KVM guest log to keep CI output readable.
 KVM_MAX_FAILURE_LOG_LINES = 120
@@ -947,6 +950,46 @@ def _decode_stream(data: str | bytes | None) -> str:
     return data
 
 
+def _is_darling_container_fault(returncode: int, combined: str) -> bool:
+    """True when a non-zero Darling run indicates a container/runtime fault.
+
+    Real Rust test failures always emit a `test result:` summary line and are
+    never retried; container-level faults (`Failed to allocate stack` or empty
+    launch failure with no `test result:` line) can recover on a fresh
+    `darlingserver`.
+    """
+    if returncode == 0:
+        return False
+    if "Failed to allocate stack" in combined:
+        return True
+    return not any(line.startswith("test result:") for line in combined.splitlines())
+
+
+def _log_darling_timeout(
+    log_path: Path,
+    batch_label: str,
+    batch: tuple[str, ...],
+    timeout: float,
+    exc: BaseException,
+    *,
+    will_retry: bool,
+) -> None:
+    out = _decode_stream(getattr(exc, "stdout", None))
+    err = _decode_stream(getattr(exc, "stderr", None))
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n=== {batch_label} TIMED OUT / ABORTED ({exc}) ===\n{out}\n{err}\n")
+    prefix = "[tier1-darling]" if will_retry else "::error::[tier1-darling]"
+    suffix = "; recycling container and retrying once" if will_retry else ""
+    print(
+        f"{prefix} {batch_label} timed out after {timeout:.0f}s "
+        f"(tests {batch[0]} .. {batch[-1]}): {exc}{suffix}",
+        flush=True,
+    )
+    tail = "\n".join((out + "\n" + err).splitlines()[-25:])
+    if tail.strip():
+        print(tail, flush=True)
+
+
 def _run_darling_batch(
     darling_bin: str,
     guest_harness: PurePosixPath,
@@ -972,30 +1015,18 @@ def _run_darling_batch(
             # `darling` is setuid-root, so running-process's timeout kill() can
             # raise RuntimeError(EPERM) when tearing down a wedged batch; `darling
             # shutdown` runs setuid-root and tears down the container cleanly.
-            out = _decode_stream(getattr(exc, "stdout", None))
-            err = _decode_stream(getattr(exc, "stderr", None))
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write(
-                    f"\n=== {batch_label} TIMED OUT / ABORTED ({exc}) ===\n{out}\n{err}\n"
-                )
-            tail = "\n".join((out + "\n" + err).splitlines()[-25:])
-            print(
-                f"::error::[tier1-darling] {batch_label} timed out after {timeout:.0f}s "
-                f"(tests {batch[0]} .. {batch[-1]}): {exc}",
-                flush=True,
-            )
-            if tail.strip():
-                print(tail, flush=True)
+            will_retry = attempt == 0
+            _log_darling_timeout(log_path, batch_label, batch, timeout, exc, will_retry=will_retry)
             process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+            if will_retry:
+                continue
             return 124
 
         combined = (res.stdout or "") + (f"\n{res.stderr}" if res.stderr else "")
-        if res.returncode != 0 and attempt == 0 and "Failed to allocate stack" in combined:
-            # Transient Darling Mach stack-slot collision (EEXIST) after 100+
-            # invocations against one container: recycle darlingserver and retry once.
+        if attempt == 0 and _is_darling_container_fault(res.returncode, combined):
             print(
-                f"[tier1-darling] {batch_label}: transient Darling stack-slot collision; "
-                "recycling container and retrying once",
+                f"[tier1-darling] {batch_label}: transient Darling container fault "
+                f"(rc={res.returncode}); recycling container and retrying once",
                 flush=True,
             )
             process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
@@ -1038,6 +1069,8 @@ def _run_darling_harness(
     )
     rc = 0
     for idx, batch in enumerate(batches, start=1):
+        if idx > 1 and (idx - 1) % DARLING_RECYCLE_EVERY_BATCHES == 0:
+            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
         batch_rc = _run_darling_batch(
             darling_bin,
             guest_harness,
