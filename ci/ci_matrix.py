@@ -146,6 +146,30 @@ def resolve_tier(  # noqa: C901
     return "minimal"
 
 
+def resolve_hosted_macos_arm(
+    event_name: str, pr_labels: str, *, skip_hosted_macos: bool = False
+) -> bool:
+    """TEST-006 (#3423): gate real GitHub-hosted `macos-15` test lanes.
+
+    Regular PRs (even `mode == 'full'` / `platform/unix/**`) already cross-build
+    both Apple targets and run 6,700+ real Mach-O tests via Tier 1 Darling +
+    Tier 2 KVM on Linux, avoiding hosted macOS capacity cancellations. Real
+    hosted `test-macos-arm` runs ONLY on:
+    - nightly `schedule`
+    - manual `workflow_dispatch` (when `skip_hosted_macos` is false; Auto Release
+      sets `skip_hosted_macos: true` and uses its consolidated Tier 3 job)
+    - `pull_request` explicitly opted in with the `ci-macos` label
+    """
+    if skip_hosted_macos:
+        return False
+    if event_name in ("schedule", "workflow_dispatch"):
+        return True
+    if event_name == "pull_request":
+        labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
+        return MACOS_TIER_LABEL in labels
+    return False
+
+
 def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     """Add the Windows x64 lanes a path-sensitive PR needs (DD-224).
 
@@ -376,6 +400,10 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("PROVENANCE_VERIFIED", "false"),
     )
     parser.add_argument(
+        "--skip-hosted-macos",
+        default=os.environ.get("SKIP_HOSTED_MACOS", "false"),
+    )
+    parser.add_argument(
         "--changed-files",
         default=os.environ.get("CHANGED_FILES", ""),
         help="File listing the PR's changed paths, one per line (pull_request only).",
@@ -417,6 +445,11 @@ def main(argv: list[str] | None = None) -> int:
     tier, run_linux_integration, run_linux_harness = apply_path_routing(
         tier, args.event_name, selection
     )
+    run_hosted_macos_arm = resolve_hosted_macos_arm(
+        args.event_name,
+        args.pr_labels,
+        skip_hosted_macos=(args.skip_hosted_macos == "true"),
+    )
     targets = selected(tier)
     emit(
         {
@@ -425,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
             "auto_macos": json.dumps(list(selection.macos), separators=(",", ":")),
             "run_linux_integration": "true" if run_linux_integration else "false",
             "run_linux_harness": "true" if run_linux_harness else "false",
+            "run_hosted_macos_arm": "true" if run_hosted_macos_arm else "false",
             "build": json.dumps(build_matrix(targets), separators=(",", ":")),
             "test": json.dumps(exec_matrix(targets), separators=(",", ":")),
         }

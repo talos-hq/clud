@@ -392,6 +392,9 @@ def test_macos_three_tier_ci_and_timeout_floors() -> None:
     assert "suite: kvm-kernel" in x64
     arm = _job_block(text, "test-macos-arm")
     assert "needs.static.outputs.run_hosted_macos_arm == 'true'" in arm
+    static_block = _job_block(text, "static")
+    assert "run_hosted_macos_arm: ${{ steps.mode.outputs.run_hosted_macos_arm }}" in static_block
+    assert "SKIP_HOSTED_MACOS:" in static_block
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert "inputs.suite == 'kvm-kernel' && 60" in run_tests
     assert "inputs.suite == 'darling-unit' && 45" in run_tests

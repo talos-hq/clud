@@ -161,8 +161,10 @@ jobs:
       # pushes, nightlies, and releases always run them.
       dylints_changed: ${{ steps.dylints_filter.outputs.changed }}
       # TEST-006 (#3423): Auto Release handles real macos-15 verification in its
-      # consolidated Tier 3 job; ci-macos PRs and nightlies keep test-macos-arm.
-      run_hosted_macos_arm: ${{ inputs.skip_hosted_macos && 'false' || 'true' }}
+      # consolidated Tier 3 job; only ci-macos PRs, nightlies, and non-release
+      # dispatches acquire real hosted macos-15 for test-macos-arm. Regular PRs
+      # run 6,700+ real Mach-O tests on Linux via Tier 1 Darling + Tier 2 KVM.
+      run_hosted_macos_arm: ${{ steps.mode.outputs.run_hosted_macos_arm }}
     steps:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -296,6 +298,7 @@ jobs:
           DISPATCH_TIER: full
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
+          SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
         run: python -m ci.ci_matrix
       # zackees/ci.yml#157 (GEN-021): byte-identical merged-tree reuse.
       # zackees/ci.yml#310 + owner directive 2026-10-04: promote immediately.

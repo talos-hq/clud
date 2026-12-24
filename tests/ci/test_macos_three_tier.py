@@ -564,3 +564,23 @@ def test_auto_release_retries_zero_step_provisioning_before_rollback() -> None:
     retry_job = jobs["retry-published-installer"]
     assert "retry_eligible == 'true'" in str(retry_job.get("if", ""))
     assert retry_job["uses"] == "./.github/workflows/installer-check.yml"
+
+
+def test_hosted_macos_arm_runs_only_on_ci_macos_pr_or_nightly_or_non_release_dispatch() -> None:
+    from ci.ci_matrix import resolve_hosted_macos_arm
+
+    # Regular PRs (even full / workflow / platform/unix changes) use Darling + KVM on Linux.
+    assert not resolve_hosted_macos_arm("pull_request", "")
+    assert not resolve_hosted_macos_arm("pull_request", "ci-full")
+    assert not resolve_hosted_macos_arm("pull_request", "ci-windows")
+    # Explicit ci-macos opt-in PR keeps hosted macos-15.
+    assert resolve_hosted_macos_arm("pull_request", "ci-macos")
+    assert resolve_hosted_macos_arm("pull_request", "ci-macos,ci-full")
+    assert not resolve_hosted_macos_arm("pull_request", "ci-macos", skip_hosted_macos=True)
+    # Nightly schedule & manual dispatch run hosted macos-15 unless skip_hosted_macos=True.
+    assert resolve_hosted_macos_arm("schedule", "")
+    assert resolve_hosted_macos_arm("workflow_dispatch", "")
+    assert not resolve_hosted_macos_arm("workflow_dispatch", "", skip_hosted_macos=True)
+    # Push / merge_group never acquire hosted macos-15.
+    assert not resolve_hosted_macos_arm("push", "")
+    assert not resolve_hosted_macos_arm("merge_group", "")
