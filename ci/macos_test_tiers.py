@@ -355,17 +355,17 @@ def batch_exact_filters(
     return batches
 
 
-def darling_env(base_env: dict[str, str], tmpfs_root: Path) -> dict[str, str]:
-    """Build Darling execution env with HOME and DPREFIX on tmpfs.
+def darling_env(base_env: dict[str, str], prefix_root: Path) -> dict[str, str]:
+    """Build Darling execution env with an isolated HOME and uncreated DPREFIX.
 
-    `TMPDIR` is pinned to `/tmp` (inside Darling's `$DPREFIX/tmp`, which is
-    already backed by tmpfs) rather than a host-only `/dev/shm/...` path that
-    does not exist inside Darling's mount namespace.
+    `DPREFIX` must NOT be pre-created as an empty directory: Darling v0.1's
+    `checkPrefixDir()` treats any existing directory as already initialized and
+    skips `setupPrefix()`. `TMPDIR` is pinned to `/tmp` (inside Darling's
+    `$DPREFIX/tmp`) rather than a host-only path outside Darling's namespace.
     """
-    home = tmpfs_root / "home"
-    dprefix = tmpfs_root / "dprefix"
-    for directory in (home, dprefix):
-        directory.mkdir(parents=True, exist_ok=True)
+    home = prefix_root / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    dprefix = prefix_root / "dprefix"
     env = dict(base_env)
     env["HOME"] = str(home)
     env["TMPDIR"] = "/tmp"
@@ -388,10 +388,20 @@ def darling_test_argv(darling_bin: str, harness: PurePath, tests: tuple[str, ...
     return [darling_bin, "shell", harness.as_posix(), "--test-threads=1", "--exact", *tests]
 
 
-def _pick_tmpfs_base() -> Path:
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK):
-        return shm
+def _pick_darling_base() -> Path:
+    """Choose a host base directory for Darling's prefix outside `/dev/shm`.
+
+    `darlingserver` unmounts `/dev/shm` and mounts a fresh empty `tmpfs` over it
+    before mounting the overlayfs prefix, so placing `DPREFIX` under `/dev/shm`
+    erases the prefix before `mount("overlay", ...)` runs. Prefer `DARLING_HOME`
+    (tmpfs mount on `forge-darling` Dell runners), falling back to `RUNNER_TEMP`
+    or the system temp dir (ext4 on hosted `ubuntu-24.04`).
+    """
+    darling_home = os.environ.get("DARLING_HOME")
+    if darling_home:
+        candidate = Path(darling_home)
+        if candidate.is_dir() and os.access(candidate, os.W_OK):
+            return candidate
     return Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
 
 
@@ -435,9 +445,8 @@ def _run_darling_harness(
     rc = 0
     for batch in batch_exact_filters(part.tier1):
         res = process.run(darling_test_argv(darling_bin, guest_harness, batch), cwd=ROOT, env=env)
-        if res.returncode != 0:
+        if res.returncode != 0 and rc == 0:
             rc = res.returncode
-            break
     summary = {
         "harness": harness.name,
         "classification": "partitioned_lib",
@@ -475,18 +484,21 @@ def run_darling_tier1(
         print("::error::bundle contains no test harnesses", file=sys.stderr)
         return 1
 
-    base = tmpfs_base or _pick_tmpfs_base()
+    base = tmpfs_base or _pick_darling_base()
     report: list[dict[str, object]] = []
     total_tier1 = 0
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="clud-darling-", dir=base) as scratch:
         env = darling_env(os.environ.copy(), Path(scratch))
-        for harness in harnesses:
-            rc, entry = _run_darling_harness(resolved, harness, env)
-            report.append(entry)
-            total_tier1 += int(entry["tier1"])
-            if rc != 0:
-                failures.append(f"{harness.name} (rc={rc})")
+        try:
+            for harness in harnesses:
+                rc, entry = _run_darling_harness(resolved, harness, env)
+                report.append(entry)
+                total_tier1 += int(entry["tier1"])
+                if rc != 0:
+                    failures.append(f"{harness.name} (rc={rc})")
+        finally:
+            process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False)
 
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     (LOG_DIR / "macos-tier1-darling-partition.json").write_text(

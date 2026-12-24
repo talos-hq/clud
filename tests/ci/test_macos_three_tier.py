@@ -117,13 +117,22 @@ def test_darling_argv_enforces_single_threaded_exact_execution() -> None:
     assert "command::b" in argv
 
 
-def test_darling_env_places_home_and_prefix_on_tmpfs(tmp_path: Path) -> None:
+def test_darling_env_places_home_and_uncreated_prefix_in_root(tmp_path: Path) -> None:
     env = tiers.darling_env({"PATH": "/usr/bin", "USER": "ci"}, tmp_path)
     assert env["HOME"] == str(tmp_path / "home")
+    assert (tmp_path / "home").is_dir()
     assert env["TMPDIR"] == "/tmp"
     assert env["DPREFIX"] == str(tmp_path / "dprefix")
+    # DPREFIX must remain uncreated so Darling's checkPrefixDir() runs setupPrefix().
+    assert not (tmp_path / "dprefix").exists()
     assert env["CLUD_DARLING_TIER1"] == "1"
     assert env["RUST_BACKTRACE"] == "1"
+
+
+def test_darling_base_never_uses_dev_shm() -> None:
+    base = tiers._pick_darling_base()
+    assert base.as_posix() != "/dev/shm"
+    assert not base.as_posix().startswith("/dev/shm/")
 
 
 def test_darling_guest_path_prefixes_volumes_system_root(tmp_path: Path) -> None:
@@ -491,7 +500,8 @@ def test_ci_wires_tier1_darling_and_tier2_kvm_for_macos_x64_without_hosted_macos
     steps_by_id = {
         step["id"]: step for step in run_tests_doc["jobs"]["test"]["steps"] if "id" in step
     }
-    assert steps_by_id["macos_kvm"].get("continue-on-error") is True
+    assert "always()" in str(steps_by_id["kvm_verify"].get("if", ""))
+    assert not steps_by_id["macos_kvm"].get("continue-on-error")
 
 
 def test_auto_release_retries_zero_step_provisioning_before_rollback() -> None:

@@ -273,13 +273,9 @@ jobs:
           --script-out "$RUNNER_TEMP/macos-kvm-guest.sh"
           --github-output "$GITHUB_OUTPUT"
 
-      # continue-on-error so Verify Tier 2 KVM macOS results always prints
-      # summary.txt + failing guest test logs and copies collected/* into logs/
-      # before failing the job (and triggering Upload failure logs).
       - name: Run Tier 2 Darwin kernel-surface tests in KVM macOS guest
         id: macos_kvm
         if: inputs.suite == 'kvm-kernel'
-        continue-on-error: true
         uses: zackees/docker-mac-x64@0769c0bcc9367c6516da39c0a3aa4cb55988ec79 # main
         with:
           share-dir: ${{ runner.temp }}/macos-kvm-share
@@ -292,7 +288,10 @@ jobs:
           no-progress-timeout: "900"
           run: ${{ steps.kvm_prep.outputs.script }}
 
+      # always() so summary.txt + failing guest test logs are always printed
+      # and copied into logs/macos-kvm/ even when macos_kvm exits non-zero.
       - name: Verify Tier 2 KVM macOS results
+        id: kvm_verify
         if: ${{ always() && !cancelled() && inputs.suite == 'kvm-kernel' && steps.kvm_prep.outcome == 'success' }}
         shell: bash
         run: >-
