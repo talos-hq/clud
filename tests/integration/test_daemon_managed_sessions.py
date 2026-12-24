@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled
 
 from . import _daemon_helpers
 from ._daemon_helpers import (
@@ -245,7 +246,7 @@ class TestDaemonManagedSessionFlags:
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=scaled(15),
             env=env,
         )
         assert result.returncode == 0, result.stderr
@@ -283,7 +284,7 @@ class TestDaemonManagedSessionFlags:
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=scaled(15),
             env=env,
         )
         assert result.returncode == 0, result.stderr

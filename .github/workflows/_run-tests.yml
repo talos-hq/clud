@@ -205,7 +205,8 @@ jobs:
         env:
           SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
           # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
-          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (runner.os == 'Windows' && '3' || '1') }}
+          # Hosted Linux ARM64 copies the ~700 MiB debug binary on cold daemon bringup; give it scale=4.
+          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (inputs.target == 'aarch64-unknown-linux-gnu' && '4' || (runner.os == 'Windows' && '3' || '1')) }}
           SUITE: ${{ inputs.suite }}
           SHARD: ${{ inputs.shard }}
         run: |
