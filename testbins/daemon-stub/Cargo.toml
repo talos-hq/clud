@@ -10,9 +10,6 @@ running-process = { version = "4.6.4", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Threading"] }
-
 [[bin]]
 name = "daemon-stub"
 path = "src/main.rs"

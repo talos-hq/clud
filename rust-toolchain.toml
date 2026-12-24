@@ -1,4 +1,7 @@
 [toolchain]
-channel = "1.98.1"
+# The one toolchain for build, Clippy, Dylint, tests and release (DD-254). It
+# must equal the channel in every dylints/*/rust-toolchain.toml, so all lanes
+# share compiler artifacts; tests/test_dylint_stack.py asserts it.
+channel = "nightly-2026-11-13"
 profile = "minimal"
 components = ["clippy", "rustfmt"]

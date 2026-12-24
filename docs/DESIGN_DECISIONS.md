@@ -9493,3 +9493,30 @@ stay with the user (the `standard` profile refuses them), as do elevated
 Windows windows. Screenshots cross the operator leg under TLS only until that
 leg is end-to-end encrypted. Video, when it comes, can feed the same click
 coordinates. See [Desktop control](architecture/remote-assistance.md#desktop-control).
+
+## DD-254: one pinned nightly builds, lints, tests and releases clud
+
+**Context:** The workspace built on stable 1.98.1 while every `dylints/*`
+library pinned `nightly-2026-11-13`. Two compilers never share dependency
+artifacts, so Dylint rebuilt what Clippy had just checked. Stable rustc also
+has no parallel frontend, and soldr's Forge code generator has no plugin for
+1.98.1, so builds fell back to LLVM.
+
+**Decision:** `rust-toolchain.toml` pins the same dated nightly the Dylint
+libraries use, and every lane (build, Clippy, Dylint, tests, release) runs on
+it. `[workspace.metadata.soldr] allow_features = []` makes soldr reject
+`#![feature(...)]` in workspace crates. `tests/test_dylint_stack.py` fails if
+the pins diverge or the feature guard is dropped.
+
+**Rationale:** This is the app half of soldr's fleet policy (forge-ci/soldr#4772):
+an app ships binaries it builds itself, so nobody needs its source to compile
+on stable. soldr adds the parallel-frontend flag when it spawns the compiler,
+after computing the cache key, so no `-Z` flag belongs in `.cargo/config.toml`
+or `RUSTFLAGS`. Stable 1.100.1, which soldr's own root uses today, gains Forge
+but neither the shared artifacts nor the parallel frontend.
+
+**Consequences:** A nightly bump moves the root pin, `setup-build`'s default,
+each `dylints/*/rust-toolchain.toml` and CI's `dylint-toolchain` together, and
+needs a published `dylint-driver` and Forge plugin for that date. soldr keeps
+Dylint's own compiles on a serial frontend (forge-ci/soldr#4967). New nightly
+Clippy lints arrive only with a deliberate bump, because the pin is dated.

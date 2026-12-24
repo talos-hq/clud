@@ -279,6 +279,29 @@ fn has_deepseek_headless_profile(args: &[String]) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoopMarkers {
+    pub done_path: String,
+    pub blocked_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_iterations: Option<u32>,
+    #[serde(skip)]
+    pub(crate) verification: Option<LoopVerification>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoopVerification {
+    pub task: String,
+    pub git_root: std::path::PathBuf,
+    pub worker_prompt_index: usize,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepeatSchedule {
+    pub interval_secs: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,27 +521,4 @@ mod tests {
         assert!(mk(Backend::OpenCode, &["opencode", "run", "hi"]).is_headless_print());
         assert!(!mk(Backend::OpenCode, &["opencode", "--", "run"]).is_headless_print());
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoopMarkers {
-    pub done_path: String,
-    pub blocked_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_iterations: Option<u32>,
-    #[serde(skip)]
-    pub(crate) verification: Option<LoopVerification>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LoopVerification {
-    pub task: String,
-    pub git_root: std::path::PathBuf,
-    pub worker_prompt_index: usize,
-    pub command: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RepeatSchedule {
-    pub interval_secs: u64,
 }
