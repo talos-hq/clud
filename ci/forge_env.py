@@ -47,6 +47,8 @@ DYLINT_ATTACHED = "forge-node-cache-dylint-attached"
 DYLINT_TREES = ("libraries", "target")
 CARGO_OK = ".cargo-ok"
 CORRUPT_CRATE_AGE_SECS = 120
+HOST_SCRUB_AGE_SECS = 300
+DELL_SHARED_CARGO_HOME = Path("/opt/forge-cache/cargo")
 
 RUNNER_CACHE_DIRS = (
     "SOLDR_CACHE_DIR",
@@ -299,8 +301,12 @@ def _heal_cargo_crate_dir(
     crate_dir: Path,
     now: float,
     registry_src_resolved: Path,
+    *,
+    min_age_secs: float = CORRUPT_CRATE_AGE_SECS,
 ) -> bool:
-    """Purge one stale half-extracted crate dir; return False if removal fails."""
+    """Purge or quarantine one stale half-extracted crate dir; return False if stuck."""
+    if crate_dir.name.startswith(".") and ".corrupt-" in crate_dir.name:
+        return True
     try:
         st = crate_dir.lstat()
     except OSError:
@@ -310,13 +316,22 @@ def _heal_cargo_crate_dir(
     if not _is_within_root(crate_dir, registry_src_resolved) or (crate_dir / CARGO_OK).exists():
         return True
     age = now - st.st_mtime
-    if age <= CORRUPT_CRATE_AGE_SECS:
+    if age <= min_age_secs:
         return True
     try:
         _rmtree_read_only_tolerant(crate_dir)
     except OSError as exc:
-        print(f"::warning::forge_env: could not remove corrupt crate dir {crate_dir}: {exc}")
-        return False
+        quarantine = crate_dir.with_name(f".{crate_dir.name}.corrupt-{uuid4().hex[:8]}")
+        try:
+            crate_dir.rename(quarantine)
+        except OSError:
+            print(f"::warning::forge_env: could not remove corrupt crate dir {crate_dir}: {exc}")
+            return False
+        print(
+            f"::warning::forge_env: quarantined stale half-extracted crate dir "
+            f"{crate_dir} -> {quarantine.name} (missing {CARGO_OK}, age {age:.0f}s)"
+        )
+        return True
     print(
         f"::warning::forge_env: removed stale half-extracted crate dir "
         f"{crate_dir} (missing {CARGO_OK}, age {age:.0f}s)"
@@ -328,6 +343,8 @@ def _heal_cargo_index_dir(
     index_dir: Path,
     now: float,
     registry_src_resolved: Path,
+    *,
+    min_age_secs: float = CORRUPT_CRATE_AGE_SECS,
 ) -> bool:
     """Purge stale half-extracted crate dirs missing .cargo-ok; return False if unwritable."""
     if index_dir.is_symlink() or not index_dir.is_dir():
@@ -340,10 +357,17 @@ def _heal_cargo_index_dir(
         entries = list(index_dir.iterdir())
     except OSError:
         return False
-    return all(_heal_cargo_crate_dir(c, now, registry_src_resolved) for c in entries)
+    return all(
+        _heal_cargo_crate_dir(c, now, registry_src_resolved, min_age_secs=min_age_secs)
+        for c in entries
+    )
 
 
-def _scan_cargo_registry_src(registry_src: Path) -> bool:
+def _scan_cargo_registry_src(
+    registry_src: Path,
+    *,
+    min_age_secs: float = CORRUPT_CRATE_AGE_SECS,
+) -> bool:
     """Return True if registry_src is writable and all index dirs healed cleanly."""
     if not os.access(registry_src, os.W_OK | os.X_OK):
         return False
@@ -353,33 +377,60 @@ def _scan_cargo_registry_src(registry_src: Path) -> bool:
         return False
     now = time.time()
     registry_src_resolved = registry_src.resolve()
-    return all(_heal_cargo_index_dir(d, now, registry_src_resolved) for d in index_dirs)
+    return all(
+        _heal_cargo_index_dir(d, now, registry_src_resolved, min_age_secs=min_age_secs)
+        for d in index_dirs
+    )
+
+
+def scrub_cargo_registry(
+    cargo_home: Path,
+    *,
+    min_age_secs: float = HOST_SCRUB_AGE_SECS,
+) -> bool:
+    """Scrub stale half-extracted crates missing .cargo-ok under ``cargo_home/registry/src``."""
+    registry_dir = cargo_home / "registry"
+    registry_src = registry_dir / "src"
+    if any(p.is_symlink() for p in (cargo_home, registry_dir, registry_src)):
+        return True
+    if not registry_src.is_dir():
+        return True
+    return _scan_cargo_registry_src(registry_src, min_age_secs=min_age_secs)
 
 
 def _heal_cargo_registry(
     env: Mapping[str, str],
     relocations: tuple[EnvEntry, ...],
 ) -> tuple[EnvEntry, ...]:
-    """Scan $CARGO_HOME/registry/src/*/* for corrupt half-extracted crates (CL-05)."""
+    """Scan Cargo registry/src dirs for corrupt half-extracted crates (#3291, CL-05)."""
     relocated_cargo = next(
         (entry.value for entry in relocations if entry.key == "CARGO_HOME"),
         None,
     )
-    raw_cargo = relocated_cargo or env.get("CARGO_HOME", "").strip()
-    if not raw_cargo:
-        return relocations
-    cargo_root = Path(raw_cargo)
-    registry_dir = cargo_root / "registry"
-    registry_src = registry_dir / "src"
-    if any(p.is_symlink() for p in (cargo_root, registry_dir, registry_src)):
-        return relocations
-    if not registry_src.is_dir() or _scan_cargo_registry_src(registry_src):
-        return relocations
-    if relocated_cargo is not None:
+    candidates: list[Path] = []
+    for raw in (
+        relocated_cargo,
+        env.get("CARGO_HOME", "").strip(),
+        env.get("FORGE_PERSISTENT_CARGO_HOME", "").strip(),
+    ):
+        if raw:
+            p = Path(raw)
+            if p not in candidates:
+                candidates.append(p)
+    if not candidates and DELL_SHARED_CARGO_HOME.is_dir():
+        candidates.append(DELL_SHARED_CARGO_HOME)
+
+    healthy = True
+    failed_src: Path | None = None
+    for cargo_root in candidates:
+        if not scrub_cargo_registry(cargo_root, min_age_secs=CORRUPT_CRATE_AGE_SECS):
+            healthy = False
+            failed_src = cargo_root / "registry" / "src"
+    if healthy or relocated_cargo is not None:
         return relocations
     fallback = _relocate_cargo_home_fallback(
         env,
-        f"CARGO_HOME registry at {registry_src} is unwritable",
+        f"CARGO_HOME registry at {failed_src} is unwritable",
     )
     if fallback is None:
         return relocations
@@ -1004,6 +1055,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_release = sub.add_parser("release")
     p_release.add_argument("--runner-temp", type=Path, required=True)
 
+    p_scrub = sub.add_parser("scrub-registry")
+    p_scrub.add_argument(
+        "--cargo-home",
+        type=Path,
+        default=None,
+        help="Cargo home to scrub (defaults to $CARGO_HOME or /opt/forge-cache/cargo)",
+    )
+    p_scrub.add_argument(
+        "--min-age-secs",
+        type=float,
+        default=float(HOST_SCRUB_AGE_SECS),
+        help="Minimum directory age in seconds before removing missing-.cargo-ok entries",
+    )
+
     args = parser.parse_args(argv)
     if args.cmd == "probe":
         probe(os.environ, args.target, args.runner_temp, args.workspace)
@@ -1023,6 +1088,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         success = os.environ.get("FORGE_JOB_STATUS", "").strip().lower() == "success"
         release(args.runner_temp, success=success)
         return 0
+    if args.cmd == "scrub-registry":
+        raw_home = args.cargo_home or (
+            Path(os.environ["CARGO_HOME"])
+            if os.environ.get("CARGO_HOME", "").strip()
+            else DELL_SHARED_CARGO_HOME
+        )
+        return 0 if scrub_cargo_registry(raw_home, min_age_secs=args.min_age_secs) else 1
     return 1
 
 

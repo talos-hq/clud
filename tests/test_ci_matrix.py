@@ -420,7 +420,11 @@ def test_ci_yml_covers_exactly_the_targets_table():
     # Every build job must have a matching test job that depends on it, or the
     # triple gets compiled and then never exercised.
     build_jobs = set(re.findall(r"^  build-([a-z0-9-]+):$", text, re.MULTILINE))
-    test_needs = set(re.findall(r"^    needs: \[static, build-([a-z0-9-]+)\]$", text, re.MULTILINE))
+    test_needs = set(
+        re.findall(
+            r"^    needs: \[static,(?: pool-builds,)? build-([a-z0-9-]+)\]$", text, re.MULTILINE
+        )
+    )
     assert build_jobs == test_needs
     assert len(build_jobs) == len(TARGETS)
 
@@ -720,44 +724,44 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
 def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     text = CI_YML.read_text(encoding="utf-8")
     static = _job_block(text, "static")
-    assert "vars.CLUD_LINUX_X64_BUILD_RUNNER != ''" in static
+    assert "vars.FORGE_POOL_LABELS != ''" in static
     assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in static
     assert "!github.event.repository.fork" in static
     assert "github.event_name != 'pull_request_target'" in static
     assert "github.event.pull_request.head.repo.full_name == github.repository" in static
-    routing = " ".join(
-        static.split("linux_x64_runner_labels: >-", 1)[1].split("reuse:", 1)[0].split()
-    )
-    assert (
-        "&& ((github.event_name == 'merge_group' "
-        "|| (github.event_name == 'push' && github.ref == 'refs/heads/main') "
-        "|| (github.event_name == 'pull_request' && github.event.pull_request.auto_merge != null)) "
-        """&& '["self-hosted","clud-linux-x64-mq"]' """
-        """|| '["self-hosted","clud-linux-x64"]') || '' }}"""
-    ) in routing
+    # No legacy unleased JIT Dell labels remain anywhere in ci.yml or auto-release.yml (#3006).
+    assert "clud-linux-x64" not in text
 
-    # Forge-ci first: `lint-pool` reserves a Signal lease and falls back to the
-    # Dell pool (`clud-linux-x64`), while forks and hosted mode stay hosted.
+    pool_action = "forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612"
+
+    # Forge-ci first (#3006): `lint-pool` uses Signal routing + merge-queue
+    # priority with `ubuntu-24.04` fail-open fallback.
     lint_pool = _job_block(text, "lint-pool")
-    pool_action = "forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7"
     assert pool_action in lint_pool
-    assert "source: lease" in lint_pool
-    assert "lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}" in lint_pool
+    assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in lint_pool
+    assert "source: merge-queue" in lint_pool
     assert "lease-job: lint" in lint_pool
-    assert "fallback: ${{ needs.static.outputs.linux_x64_runner_labels }}" in lint_pool
+    assert "fallback: ubuntu-24.04" in lint_pool
     lint = _job_block(text, "lint")
     assert (
-        "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels "
-        "|| needs.static.outputs.linux_x64_runner_labels || '\"ubuntu-24.04\"') }}"
-    ) in lint
+        'runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || \'"ubuntu-24.04"\') }}'
+        in lint
+    )
 
-    # #3181: `pool-builds` reserves an independent Signal lease per active build
-    # lane so parallel builds never collide on a single lease and every build
-    # lane receives per-ref repo-cache snapshots on Dell runners.
+    # #3006/#3181/#3424: `pool-builds` routes all Linux x64 compute jobs plus
+    # trusted-ref `forge-darling` / `forge-kvm` capability lanes via Signal
+    # `pool-select` with `ubuntu-24.04` fail-open fallback.
     build_pool = _job_block(text, "pool-builds")
     assert pool_action in build_pool
-    assert "source: lease" in build_pool
-    assert "lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}" in build_pool
+    assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in build_pool
+    assert "source: merge-queue" in build_pool
+    assert "fallback: ubuntu-24.04" in build_pool
+    assert 'labels: \'["forge-darling"]\'' in build_pool
+    assert "onboarded-labels: ${{ vars.FORGE_DARLING_LABELS }}" in build_pool
+    assert "lease-job: test-macos-x64-darling" in build_pool
+    assert 'labels: \'["forge-kvm"]\'' in build_pool
+    assert "onboarded-labels: ${{ vars.FORGE_KVM_LABELS }}" in build_pool
+    assert "lease-job: test-macos-x64-kvm" in build_pool
     build_lanes = {
         "build-linux-x64": "linux_x64",
         "build-windows-x64": "windows_x64",
@@ -769,25 +773,39 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     for job, output_key in build_lanes.items():
         assert f"lease-job: {job}" in build_pool, job
         block = _job_block(text, job)
-        expected = (
-            f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} "
-            "|| needs.static.outputs.linux_x64_runner_labels }}"
-        )
-        assert expected in block, job
-    selection = "needs.static.outputs.linux_x64_runner_labels"
-    for job in ("static-checks", "test-linux-x64-integration", "test-linux-x64-harness"):
+        assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
+
+    static_checks = _job_block(text, "static-checks")
+    assert (
+        'runs-on: ${{ fromJSON(needs.pool-builds.outputs.static_checks || \'"ubuntu-24.04"\') }}'
+        in static_checks
+    )
+    for job, output_key in (
+        ("test-linux-x64-integration", "linux_x64_integration"),
+        ("test-linux-x64-harness", "linux_x64_harness"),
+    ):
         block = _job_block(text, job)
-        if job == "static-checks":
-            assert f"runs-on: ${{{{ fromJSON({selection}" in block
-        else:
-            assert f"runner-labels: ${{{{ {selection} }}}}" in block, job
-    assert text.count(f"runner-labels: ${{{{ {selection} }}}}") == 2
+        assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
 
     # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
     # suite inline and test-linux-x64-unit stays hosted-only.
     unit_block = _job_block(text, "test-linux-x64-unit")
-    assert f"{selection} == ''" in unit_block
+    assert "needs.pool-builds.outputs.linux_x64_pool != 'true'" in unit_block
     assert "runner-labels:" not in unit_block
+
+    # Auto Release also routes build and build-static-musl through Signal pool-select (#3006).
+    release_text = (CI_YML.parent / "auto-release.yml").read_text(encoding="utf-8")
+    assert "clud-linux-x64" not in release_text
+    release_pool = _job_block(release_text, "pool-release")
+    assert pool_action in release_pool
+    assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in release_pool
+    assert "fallback: ubuntu-24.04" in release_pool
+    assert "runner-labels: ${{ needs.pool-release.outputs.build }}" in _job_block(
+        release_text, "build"
+    )
+    assert "runner-labels: ${{ needs.pool-release.outputs.static_musl }}" in _job_block(
+        release_text, "build-static-musl"
+    )
 
     assert not CI_YML.with_name("_dylint.yml").exists()
 
@@ -805,7 +823,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert (
-        "(inputs.runner-labels != '' "
+        "(inputs.runner-labels != '' && !contains(inputs.runner-labels, 'ubuntu-24.04') "
         "&& (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45" in run_tests
     )
 
@@ -824,11 +842,11 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
         text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:", 1)[0].split()
     )
     assert (
-        "run-unit-tests: >- ${{ needs.static.outputs.linux_x64_runner_labels != '' "
+        "run-unit-tests: >- ${{ needs.pool-builds.outputs.linux_x64_pool == 'true' "
         "&& needs.static.outputs.skip_test-linux-x64-unit != 'true' }}" in build
     )
     assert (
-        "publish-bundle: >- ${{ (needs.static.outputs.linux_x64_runner_labels == '' "
+        "publish-bundle: >- ${{ (needs.pool-builds.outputs.linux_x64_pool != 'true' "
         "&& needs.static.outputs.skip_test-linux-x64-unit != 'true') "
         "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' }}"
         in build

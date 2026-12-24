@@ -280,13 +280,6 @@ jobs:
       build: ${{ steps.matrix.outputs.build }}
       static_musl: ${{ steps.matrix.outputs.static_musl }}
       smoke: ${{ steps.matrix.outputs.smoke }}
-      # #3178: trusted releases run on Forge-CI Dell runners with full 50 GiB
-      # persistent + S3 caching unless the hosted kill switch is set.
-      linux_x64_runner_labels: >-
-        ${{ vars.CLUD_LINUX_X64_BUILD_RUNNER != ''
-            && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
-            && !github.event.repository.fork
-            && '["self-hosted","clud-linux-x64"]' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -297,9 +290,47 @@ jobs:
       - id: matrix
         run: python -m ci.ci_matrix --release ${{ inputs.notarize_only && '--macos-only' || '' }}
 
+  # #3006 (RUN-007): route release builds onto Dell Forge-CI runners via
+  # Signal pool-select with automatic ubuntu-24.04 fail-open fallback.
+  pool-release:
+    name: Select Release build runners
+    needs: [preflight, full-ci-gate, release-matrix]
+    if: >-
+      always() && !cancelled() && !inputs.resume_run_id &&
+      needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
+      (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
+    runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 pool-select@cae6f67e (#674) pending forge-quick allowlist rollout
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    outputs:
+      build: ${{ steps.build.outputs.runs-on || '"ubuntu-24.04"' }}
+      build_pool: ${{ steps.build.outputs.pool || 'false' }}
+      static_musl: ${{ steps.static-musl.outputs.runs-on || '"ubuntu-24.04"' }}
+      static_musl_pool: ${{ steps.static-musl.outputs.pool || 'false' }}
+    steps:
+      - name: Select release wheel builder
+        id: build
+        if: ${{ vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
+        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          lease-job: release-build
+          fallback: ubuntu-24.04
+      - name: Select release static musl builder
+        id: static-musl
+        if: ${{ !inputs.notarize_only && vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
+        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          lease-job: release-static-musl
+          fallback: ubuntu-24.04
+
   build:
     name: Build wheels
-    needs: [preflight, full-ci-gate, release-matrix]
+    needs: [preflight, full-ci-gate, release-matrix, pool-release]
     if: >-
       always() && !cancelled() && !inputs.resume_run_id &&
       needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
@@ -320,10 +351,10 @@ jobs:
       source_ref: ${{ needs.preflight.outputs.candidate_sha }}
       target: ${{ matrix.target }}
       runs-on: ${{ matrix.runs-on }}
-      runner-labels: ${{ needs.release-matrix.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-release.outputs.build }}
       strategy: ${{ matrix.strategy }}
       profile: release
-      save-cache: ${{ needs.release-matrix.outputs.linux_x64_runner_labels != '' && 'true' || 'auto' }}
+      save-cache: ${{ needs.pool-release.outputs.build_pool == 'true' && 'true' || 'auto' }}
       sign-windows: ${{ contains(matrix.target, 'windows') }}
       # Release builds ship artifacts; they do not need a test bundle, and
       # clippy already ran on this commit in CI.
@@ -593,7 +624,7 @@ jobs:
 
   build-static-musl:
     name: Build static musl clud
-    needs: [preflight, full-ci-gate, release-matrix]
+    needs: [preflight, full-ci-gate, release-matrix, pool-release]
     if: ${{ !inputs.resume_run_id }}
     strategy:
       fail-fast: false
@@ -604,10 +635,10 @@ jobs:
       source_ref: ${{ needs.preflight.outputs.candidate_sha }}
       target: ${{ matrix.target }}
       runs-on: ${{ matrix.runs-on }}
-      runner-labels: ${{ needs.release-matrix.outputs.linux_x64_runner_labels }}
+      runner-labels: ${{ needs.pool-release.outputs.static_musl }}
       strategy: ${{ matrix.strategy }}
       profile: release
-      save-cache: ${{ needs.release-matrix.outputs.linux_x64_runner_labels != '' && 'true' || 'auto' }}
+      save-cache: ${{ needs.pool-release.outputs.static_musl_pool == 'true' && 'true' || 'auto' }}
       bundle: false
       clippy: false
       standalone-artifact: ${{ matrix.artifact }}
