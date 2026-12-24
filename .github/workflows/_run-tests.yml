@@ -84,8 +84,10 @@ jobs:
     # it joins the 35-minute tier.
     # TEST-006 (#3423): every remaining macOS / Darwin job gets generous
     # execution headroom (45-60m: Tier 1 Darling = 45m, Tier 2 KVM = 60m,
-    # native macOS = 60m), replacing the old 20/35m ceilings.
-    timeout-minutes: ${{ inputs.suite == 'kvm-kernel' && 60 || inputs.suite == 'darling-unit' && 45 || contains(inputs.target, 'apple-darwin') && 60 || (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || (((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc') && (inputs.suite == 'unit' || inputs.suite == 'integration')) || (inputs.target == 'aarch64-unknown-linux-gnu' && inputs.suite == 'integration')) && 35 || 20 }}
+    # native macOS = 60m). Unsharded Linux ARM64 unit/integration (cancelled at
+    # 20m on #3443/#3454/#3457) and Windows x64/ARM64 unit/integration
+    # (cancelled at 35m on #3443/#3454) also step up to 45/60m.
+    timeout-minutes: ${{ inputs.suite == 'kvm-kernel' && 60 || inputs.suite == 'darling-unit' && 45 || contains(inputs.target, 'apple-darwin') && 60 || (inputs.target == 'aarch64-pc-windows-msvc' && inputs.suite == 'integration') && 60 || (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || ((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'aarch64-unknown-linux-gnu') && (inputs.suite == 'unit' || inputs.suite == 'integration')) && 45 || 20 }}
     env:
       RUST_BACKTRACE: "1"
       PYTHONUTF8: "1"

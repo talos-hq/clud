@@ -933,7 +933,47 @@ def test_run_tests_timeout_gives_ubuntu_fallback_integration_and_harness_45_minu
             target="x86_64-pc-windows-msvc",
             suite="integration",
         )
-        == 35
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="x86_64-pc-windows-msvc",
+            suite="unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-pc-windows-msvc",
+            suite="unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-pc-windows-msvc",
+            suite="integration",
+        )
+        == 60
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-unknown-linux-gnu",
+            suite="unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-unknown-linux-gnu",
+            suite="integration",
+        )
+        == 45
     )
     assert (
         eval_timeout(
