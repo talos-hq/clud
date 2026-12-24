@@ -87,29 +87,105 @@ fn require_digest(script: &[u8], expected: &str) -> Result<(), String> {
     }
 }
 
+const WINDOWS_ALLOWLIST_ENV: &[&str] = &[
+    "LOCALAPPDATA",
+    "APPDATA",
+    "TEMP",
+    "TMP",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "PSModulePath",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
+
+fn lookup_non_empty<'a>(parent_env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    parent_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn windows_arch_from_host(host_arch: &str) -> Option<&'static str> {
+    match host_arch {
+        "x86_64" => Some("AMD64"),
+        "aarch64" => Some("ARM64"),
+        _ => None,
+    }
+}
+
+fn trusted_windows_path(root: &str) -> String {
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    format!(r"{trimmed}\System32;{trimmed}\System32\WindowsPowerShell\v1.0;{trimmed}")
+}
+
+fn windows_powershell_exe(root: &str) -> String {
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    format!(r"{trimmed}\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+fn windows_installer_env(
+    home: &Path,
+    parent_env: &[(String, String)],
+    host_arch: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let root = lookup_non_empty(parent_env, "SystemRoot")
+        .ok_or_else(|| "SystemRoot environment variable is missing".to_string())?;
+    let windir = lookup_non_empty(parent_env, "WINDIR").unwrap_or(root);
+    let mut env = vec![
+        ("SystemRoot".into(), root.to_string()),
+        ("WINDIR".into(), windir.to_string()),
+        ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
+        ("PATH".into(), trusted_windows_path(root)),
+    ];
+    let arch = lookup_non_empty(parent_env, "PROCESSOR_ARCHITECTURE");
+    let wow64_arch = lookup_non_empty(parent_env, "PROCESSOR_ARCHITEW6432");
+    if let Some(value) = arch {
+        env.push(("PROCESSOR_ARCHITECTURE".into(), value.to_string()));
+    } else if wow64_arch.is_none() {
+        if let Some(derived) = windows_arch_from_host(host_arch) {
+            env.push(("PROCESSOR_ARCHITECTURE".into(), derived.to_string()));
+        }
+    }
+    if let Some(value) = wow64_arch {
+        env.push(("PROCESSOR_ARCHITEW6432".into(), value.to_string()));
+    }
+    for &key in WINDOWS_ALLOWLIST_ENV {
+        if let Some(value) = lookup_non_empty(parent_env, key) {
+            env.push((key.to_string(), value.to_string()));
+        }
+    }
+    Ok((windows_powershell_exe(root), env))
+}
+
 fn installer_config(
     platform: InstallPlatform,
     home: PathBuf,
     script: &Path,
 ) -> Result<ProcessConfig, String> {
+    let parent_env: Vec<(String, String)> = std::env::vars().collect();
+    installer_config_with_env(platform, home, script, &parent_env, std::env::consts::ARCH)
+}
+
+fn installer_config_with_env(
+    platform: InstallPlatform,
+    home: PathBuf,
+    script: &Path,
+    parent_env: &[(String, String)],
+    host_arch: &str,
+) -> Result<ProcessConfig, String> {
     let script = script.to_string_lossy().into_owned();
     let (argv, env) = if platform == InstallPlatform::Windows {
-        let root = std::env::var("SystemRoot").map_err(|error| error.to_string())?;
-        let system = Path::new(&root).join("System32");
-        let shell = system
-            .join("WindowsPowerShell/v1.0/powershell.exe")
-            .to_string_lossy()
-            .into_owned();
-        let mut env = vec![
-            ("SystemRoot".into(), root),
-            ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
-            ("PATH".into(), system.to_string_lossy().into_owned()),
-        ];
-        env.extend(["LOCALAPPDATA", "TEMP", "TMP"].iter().filter_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|value| (key.to_string(), value))
-        }));
+        let (shell, env) = windows_installer_env(&home, parent_env, host_arch)?;
         (
             vec![
                 shell,
@@ -122,9 +198,11 @@ fn installer_config(
             env,
         )
     } else {
-        let shell = std::env::var("SHELL").ok();
-        let mut env =
-            crate::backend_bootstrap::trusted_codex_update_env(&home, None, shell.as_deref());
+        let shell = parent_env
+            .iter()
+            .find(|(k, _)| k == "SHELL")
+            .map(|(_, v)| v.as_str());
+        let mut env = crate::backend_bootstrap::trusted_codex_update_env(&home, None, shell);
         env.retain(|(key, _)| key != "CODEX_NON_INTERACTIVE");
         let bash = if Path::new("/run/current-system/sw/bin/bash").is_file() {
             "/run/current-system/sw/bin/bash"
@@ -149,7 +227,15 @@ fn installer_config(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    fn env_val<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
 
     #[test]
     fn refuses_changed_bootstrap_bytes() {
@@ -157,5 +243,192 @@ mod tests {
         let digest = format!("{:x}", Sha256Hasher::digest(approved));
         assert!(require_digest(approved, &digest).is_ok());
         assert!(require_digest(b"changed script", &digest).is_err());
+    }
+
+    #[test]
+    fn windows_installer_env_preserves_processor_arch_and_allowlist_without_leaking_secrets() {
+        let parent = vec![
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("PROCESSOR_ARCHITECTURE".into(), "AMD64".into()),
+            (
+                "LOCALAPPDATA".into(),
+                r"C:\Users\david\AppData\Local".into(),
+            ),
+            ("APPDATA".into(), r"C:\Users\david\AppData\Roaming".into()),
+            ("TEMP".into(), r"C:\Users\david\AppData\Local\Temp".into()),
+            ("TMP".into(), r"C:\Users\david\AppData\Local\Temp".into()),
+            ("SystemDrive".into(), "C:".into()),
+            ("ComSpec".into(), r"C:\Windows\System32\cmd.exe".into()),
+            ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+            ("https_proxy".into(), "http://proxy.corp:8080".into()),
+            (
+                "PATH".into(),
+                r"C:\untrusted\bin;C:\Windows\System32".into(),
+            ),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-secret".into()),
+            ("GITHUB_TOKEN".into(), "ghp_secret".into()),
+        ];
+        let cfg = installer_config_with_env(
+            InstallPlatform::Windows,
+            PathBuf::from(r"C:\Users\david"),
+            Path::new(r"C:\Users\david\AppData\Local\Temp\install.ps1"),
+            &parent,
+            "x86_64",
+        )
+        .expect("windows installer config");
+        let CommandSpec::Argv(argv) = &cfg.command else {
+            panic!("expected Argv command");
+        };
+        assert_eq!(
+            argv[0],
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        let env = cfg.env.expect("explicit windows env");
+
+        assert_eq!(env_val(&env, "PROCESSOR_ARCHITECTURE"), Some("AMD64"));
+        assert_eq!(env_val(&env, "SystemRoot"), Some(r"C:\Windows"));
+        assert_eq!(env_val(&env, "WINDIR"), Some(r"C:\Windows"));
+        assert_eq!(env_val(&env, "USERPROFILE"), Some(r"C:\Users\david"));
+        assert_eq!(
+            env_val(&env, "LOCALAPPDATA"),
+            Some(r"C:\Users\david\AppData\Local")
+        );
+        assert_eq!(
+            env_val(&env, "APPDATA"),
+            Some(r"C:\Users\david\AppData\Roaming")
+        );
+        assert_eq!(env_val(&env, "SystemDrive"), Some("C:"));
+        assert_eq!(
+            env_val(&env, "COMSPEC"),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(env_val(&env, "PATHEXT"), Some(".COM;.EXE;.BAT;.CMD"));
+        assert_eq!(env_val(&env, "HTTPS_PROXY"), Some("http://proxy.corp:8080"));
+        assert_eq!(
+            env_val(&env, "PATH"),
+            Some(r"C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Windows")
+        );
+        assert_eq!(env_val(&env, "ANTHROPIC_API_KEY"), None);
+        assert_eq!(env_val(&env, "GITHUB_TOKEN"), None);
+    }
+
+    #[test]
+    fn windows_installer_env_forwards_wow64_arch_and_derives_fallback_when_missing() {
+        let wow64_parent = vec![
+            ("SystemRoot".into(), r"C:\Windows\".into()),
+            ("PROCESSOR_ARCHITECTURE".into(), "x86".into()),
+            ("PROCESSOR_ARCHITEW6432".into(), "AMD64".into()),
+        ];
+        let wow64_cfg = installer_config_with_env(
+            InstallPlatform::Windows,
+            PathBuf::from(r"C:\Users\david"),
+            Path::new(r"C:\Temp\install.ps1"),
+            &wow64_parent,
+            "x86_64",
+        )
+        .expect("wow64 config");
+        let wow64_env = wow64_cfg.env.expect("wow64 env");
+        assert_eq!(env_val(&wow64_env, "PROCESSOR_ARCHITECTURE"), Some("x86"));
+        assert_eq!(env_val(&wow64_env, "PROCESSOR_ARCHITEW6432"), Some("AMD64"));
+        assert_eq!(
+            env_val(&wow64_env, "PATH"),
+            Some(r"C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Windows")
+        );
+
+        let empty_arch_parent = vec![
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("PROCESSOR_ARCHITECTURE".into(), "   ".into()),
+        ];
+        let fallback_x64 = installer_config_with_env(
+            InstallPlatform::Windows,
+            PathBuf::from(r"C:\Users\david"),
+            Path::new(r"C:\Temp\install.ps1"),
+            &empty_arch_parent,
+            "x86_64",
+        )
+        .expect("fallback x64");
+        assert_eq!(
+            env_val(
+                fallback_x64.env.as_deref().unwrap(),
+                "PROCESSOR_ARCHITECTURE"
+            ),
+            Some("AMD64")
+        );
+
+        let fallback_arm = installer_config_with_env(
+            InstallPlatform::Windows,
+            PathBuf::from(r"C:\Users\david"),
+            Path::new(r"C:\Temp\install.ps1"),
+            &empty_arch_parent,
+            "aarch64",
+        )
+        .expect("fallback arm64");
+        assert_eq!(
+            env_val(
+                fallback_arm.env.as_deref().unwrap(),
+                "PROCESSOR_ARCHITECTURE"
+            ),
+            Some("ARM64")
+        );
+    }
+
+    #[test]
+    fn windows_installer_env_rejects_missing_or_blank_system_root() {
+        let missing = installer_config_with_env(
+            InstallPlatform::Windows,
+            PathBuf::from(r"C:\Users\david"),
+            Path::new(r"C:\Temp\install.ps1"),
+            &[("SystemRoot".into(), "  ".into())],
+            "x86_64",
+        );
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn windows_powershell_sees_supported_cpu_arch_in_installer_env() {
+        if !crate::platform::host::WINDOWS {
+            return;
+        }
+        let home = TemporaryDirectory::new().expect("temp home");
+        let script_dir = TemporaryDirectory::new().expect("temp script dir");
+        let script = script_dir.path().join("check-arch.ps1");
+        std::fs::write(
+            &script,
+            r#"$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+if ($arch -eq "AMD64" -or $arch -eq "ARM64") {
+    Write-Output $arch
+    exit 0
+}
+Write-Error "Fatal: Unsupported CPU architecture." -ErrorAction Continue
+exit 1
+"#,
+        )
+        .expect("write script");
+
+        let cfg = installer_config(InstallPlatform::Windows, home.path().to_path_buf(), &script)
+            .expect("windows installer config");
+        let CommandSpec::Argv(argv) = cfg.command else {
+            panic!("expected Argv command");
+        };
+        let out =
+            crate::subprocess::capture_separate_with_env(argv, Duration::from_secs(30), cfg.env)
+                .expect("spawn powershell");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.error.is_none(),
+            "powershell timed out or errored: {:?}; stderr={stderr}",
+            out.error
+        );
+        assert_eq!(
+            out.exit, 0,
+            "powershell failed: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            matches!(stdout.trim(), "AMD64" | "ARM64"),
+            "unexpected arch output: {stdout:?}"
+        );
     }
 }
