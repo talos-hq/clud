@@ -189,6 +189,7 @@ platform-code     = ["ci/platform/**"]
   "full-ci-gate",
   "lint-pool",
   "pool-builds",
+  "pool-release",
   "publish-pypi",
   "rollback-public",
   "test",
