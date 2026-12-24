@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
 
 # `zigbuild` is gone: the strategy was retired when soldr took ownership of
@@ -159,17 +160,54 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     return tier
 
 
+def apply_path_routing(
+    tier: Mode, event_name: str, selection: RouteSelection
+) -> tuple[Mode, bool, bool]:
+    """Apply TEST-004 path-sensitive OS and Linux-suite routing (#3402).
+
+    - Pull requests upgrade OS tiers when `selection.windows` or `selection.macos`
+      matched, and also enable cheap Dell Linux `integration`/`harness` suites.
+    - Merge groups preserve `minimal` (no native macOS/Windows upgrade; the PR
+      head already proved those) while honoring path-sensitive Linux integration
+      and harness selection from the queue commit diff.
+    - Other events (`push`, `schedule`, `workflow_dispatch`) follow their tier.
+    """
+    effective = tier
+    if event_name == "pull_request":
+        if selection.windows:
+            effective = with_auto_windows(effective, event_name, list(selection.windows))
+        if selection.macos:
+            if effective == "minimal":
+                effective = "macos"
+            elif effective in ("windows", "extended"):
+                effective = "full"
+
+    run_integration = effective in ("extended", "full")
+    run_harness = effective in ("extended", "full")
+    if event_name in ("pull_request", "merge_group"):
+        run_integration = run_integration or bool(selection.integration)
+        run_harness = run_harness or bool(selection.harness)
+
+    return effective, run_integration, run_harness
+
+
+def _read_checkout_file(path: str) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+
+
 def changed_file_reasons(changed_files: str) -> list[str]:
     """Read the workflow's changed-file list and classify it from the checkout."""
     listed = Path(changed_files).read_text(encoding="utf-8").splitlines()
+    return windows_reasons([line for line in listed if line.strip()], _read_checkout_file)
 
-    def read(path: str) -> str | None:
-        try:
-            return Path(path).read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            return None
 
-    return windows_reasons([line for line in listed if line.strip()], read)
+def changed_file_routing(changed_files: str) -> RouteSelection:
+    """Read the workflow's changed-file list and compute TEST-004 routing."""
+    listed = Path(changed_files).read_text(encoding="utf-8").splitlines()
+    return route_changed_files([line for line in listed if line.strip()], _read_checkout_file)
 
 
 def selected(tier: Mode | TargetTier) -> list[Target]:
@@ -293,16 +331,23 @@ def macos_only(matrix: dict[str, list[dict]]) -> dict[str, list[dict]]:
     }
 
 
-def auto_windows_reasons(event_name: str, changed_files: str) -> list[str]:
-    """Classify a pull request's diff; fail closed when the list is missing."""
-    if event_name != "pull_request":
-        return []
+def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
+    """Classify a pull_request or merge_group diff; fail closed if missing."""
+    if event_name not in ("pull_request", "merge_group"):
+        return RouteSelection()
     if not changed_files:
-        raise ValueError("a pull_request run needs --changed-files (CHANGED_FILES)")
-    reasons = changed_file_reasons(changed_files)
-    for reason in reasons:
-        print(f"::notice title=Windows lanes auto-selected::{reason}")
-    return reasons
+        raise ValueError(f"a {event_name} run needs --changed-files (CHANGED_FILES)")
+    selection = changed_file_routing(changed_files)
+    if event_name == "pull_request":
+        for reason in selection.windows:
+            print(f"::notice title=Windows lanes auto-selected::{reason}")
+        for reason in selection.macos:
+            print(f"::notice title=macOS lanes auto-selected::{reason}")
+    for reason in selection.integration:
+        print(f"::notice title=Linux integration auto-selected::{reason}")
+    for reason in selection.harness:
+        print(f"::notice title=Linux harness auto-selected::{reason}")
+    return selection
 
 
 def emit(outputs: dict[str, str]) -> None:
@@ -364,13 +409,18 @@ def main(argv: list[str] | None = None) -> int:
         args.event_sha,
         args.provenance_verified == "true",
     )
-    reasons = auto_windows_reasons(args.event_name, args.changed_files)
-    tier = with_auto_windows(tier, args.event_name, reasons)
+    selection = auto_routing(args.event_name, args.changed_files)
+    tier, run_linux_integration, run_linux_harness = apply_path_routing(
+        tier, args.event_name, selection
+    )
     targets = selected(tier)
     emit(
         {
             "tier": tier,
-            "auto_windows": json.dumps(reasons, separators=(",", ":")),
+            "auto_windows": json.dumps(list(selection.windows), separators=(",", ":")),
+            "auto_macos": json.dumps(list(selection.macos), separators=(",", ":")),
+            "run_linux_integration": "true" if run_linux_integration else "false",
+            "run_linux_harness": "true" if run_linux_harness else "false",
             "build": json.dumps(build_matrix(targets), separators=(",", ":")),
             "test": json.dumps(exec_matrix(targets), separators=(",", ":")),
         }

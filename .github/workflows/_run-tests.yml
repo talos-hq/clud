@@ -199,6 +199,14 @@ jobs:
           fi
           "$VENV_PY" -m ci.run_bundle --bundle bundle --suite "$SUITE" --shard "$SHARD"
 
+      - name: Verify suite executed tests (TEST-001 / TEST-002)
+        if: inputs.suite != 'wheel-smoke'
+        shell: bash
+        env:
+          SUITE: ${{ inputs.suite }}
+          SHARD: ${{ inputs.shard }}
+        run: '"$VENV_PY" -m ci.suite_check --suite "$SUITE" --shard "$SHARD" --logs-dir logs'
+
       - name: Diagnose Linux failure
         if: ${{ failure() && runner.os == 'Linux' }}
         shell: bash

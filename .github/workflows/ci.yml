@@ -118,6 +118,8 @@ jobs:
       pull-requests: read
     outputs:
       mode: ${{ steps.mode.outputs.tier }}
+      run_linux_integration: ${{ steps.mode.outputs.run_linux_integration }}
+      run_linux_harness: ${{ steps.mode.outputs.run_linux_harness }}
       source_ref: ${{ steps.source.outputs.ref }}
       # #3006 (RUN-007): trusted non-fork refs route onto the Forge-CI Dell pool
       # strictly via Signal `actions/pool-select` with `ubuntu-24.04` fail-open
@@ -189,16 +191,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      # DD-224: a PR whose diff touches a path-sensitive area runs the
-      # Windows x64 lanes without a label (ci/windows_sensitive.py). The
-      # three-dot diff is the PR's own change against its base; a fork's
+      # TEST-004 (#3402, DD-224): classify changed files on pull_request (OS +
+      # Linux integration/harness suites) and merge_group (cheap Dell Linux
+      # integration/harness suites so merge-skew regressions cannot land on main).
+      # The three-dot diff is the branch/queue change against its base; a fork's
       # checkout may lack the base commit, so fetch it from this repository.
-      # Merge groups and main pushes never list files: they stay minimal.
       - name: List the pull request's changed files
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
           if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
@@ -855,12 +857,14 @@ jobs:
             && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
       # Keep warming the build cache when unit tests reuse the queue proof.
       # Only pack and upload the bundle when downstream jobs consume it:
-      # hosted unit shards, or extended/full integration and harness suites.
+      # hosted unit shards, or extended/full/path-routed integration and harness suites.
       publish-bundle: >-
         ${{ (needs.pool-builds.outputs.linux_x64_pool != 'true'
               && needs.static.outputs.skip_test-linux-x64-unit != 'true')
             || needs.static.outputs.mode == 'extended'
-            || needs.static.outputs.mode == 'full' }}
+            || needs.static.outputs.mode == 'full'
+            || needs.static.outputs.run_linux_integration == 'true'
+            || needs.static.outputs.run_linux_harness == 'true' }}
       # Clippy across all shipped targets runs in the unified `lint` job;
       # Rust doc-tests are retired (policy is Clippy + Dylint only).
       clippy: false
@@ -904,7 +908,9 @@ jobs:
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
           && needs.build-linux-x64.result == 'success'
-          && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full') }}
+          && (needs.static.outputs.mode == 'extended'
+              || needs.static.outputs.mode == 'full'
+              || needs.static.outputs.run_linux_integration == 'true') }}
     uses: ./.github/workflows/_run-tests.yml
     with:
       source_ref: ${{ needs.static.outputs.source_ref }}
@@ -924,7 +930,9 @@ jobs:
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
           && needs.build-linux-x64.result == 'success'
-          && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full') }}
+          && (needs.static.outputs.mode == 'extended'
+              || needs.static.outputs.mode == 'full'
+              || needs.static.outputs.run_linux_harness == 'true') }}
     uses: ./.github/workflows/_run-tests.yml
     with:
       source_ref: ${{ needs.static.outputs.source_ref }}

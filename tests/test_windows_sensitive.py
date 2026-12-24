@@ -87,6 +87,8 @@ def test_path_sensitive_areas_match(path: str) -> None:
         "README.md",
         "crates/clud-bin/src/args.rs",
         "crates/clud-bin/src/command/builder.rs",
+        "crates/clud-bin/src/platform/unix/host.rs",
+        "crates/tap/src/platform/unix/mod.rs",
         "crates/clud-bin/assets/tools/github/pr_status.py",
         "ci/ci_matrix.py",
         # A doc that merely names an area is not the area.
@@ -223,12 +225,12 @@ def test_a_pull_request_without_a_file_list_fails_closed(monkeypatch) -> None:
         ci_matrix.main(["--event-name", "pull_request"])
 
 
-def test_workflow_lists_changed_files_only_for_pull_requests() -> None:
+def test_workflow_lists_changed_files_for_pull_requests_and_merge_groups() -> None:
     text = CI_YML.read_text(encoding="utf-8")
     static = text.split("\n  static:\n", 1)[1].split("\n  static-checks:\n", 1)[0]
     step = static.split("- name: List the pull request's changed files", 1)[1]
     step = step.split("- name:", 1)[0]
-    assert "if: github.event_name == 'pull_request'" in step
+    assert "if: github.event_name == 'pull_request' || github.event_name == 'merge_group'" in step
     assert '"$BASE_SHA...$HEAD_SHA"' in step
     assert 'CHANGED_FILES=' in step
     # The list must exist before the mode resolves.
