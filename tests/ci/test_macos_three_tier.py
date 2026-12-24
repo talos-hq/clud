@@ -67,8 +67,11 @@ def test_partition_separates_pure_unit_tests_from_darwin_kernel_surface() -> Non
         "daemon::server::tests::accepts_client_connection",
         "daemon::client_tests::reconnects_over_unix_socket",
         "daemon::http::tests::serves_request",
-        "daemon::orphan_census_group_tests::tracks_group_pids",
+        "daemon::orphan_census::group_tests::tracks_group_pids",
         "daemon::worker::lifecycle::tests::spawns_and_reaps_worker",
+        "alias_link::tests::copy_is_the_last_resort_and_carries_source_mtime",
+        "codex_bridge::tests::routes_request",
+        "cpu_banner_tests::subtree_includes_self",
         "sync::tests::roundtrips_local_socket",
         "gh_broker::client::tests::connects_to_broker_socket",
         "wedge_watchdog::tests::kills_hung_child",
@@ -77,12 +80,19 @@ def test_partition_separates_pure_unit_tests_from_darwin_kernel_surface() -> Non
         "some_module::tests::verifies_codesign_signature",
         "some_module::tests::starts_launchd_service",
         "some_module::tests::watches_kqueue_events",
+        # External host CLI tools (git / Python 3) -> Tier 3 native macos-arm
+        "block_bad_cmd::block_bad_cmd_stale_upstream::tests::detects_behind",
+        "daemon::gc_service::extern_repo::tests::bare_repo_is_spared",
+        "clud_hooks_run::clud_hooks_run_tests::runs_python_hook",
     ]
     result = tiers.partition_tests("clud", sample_tests)
 
-    # Disjoint and complete.
-    assert set(result.tier1) | set(result.tier2) == set(sample_tests)
-    assert not (set(result.tier1) & set(result.tier2))
+    # Disjoint and complete 3-way partition.
+    t1, t2, t3 = set(result.tier1), set(result.tier2), set(result.tier3_host_tools)
+    assert t1 | t2 | t3 == set(sample_tests)
+    assert not (t1 & t2)
+    assert not (t1 & t3)
+    assert not (t2 & t3)
 
     # Pure unit tests stay in Tier 1 Darling.
     expected_tier1 = {
@@ -97,10 +107,16 @@ def test_partition_separates_pure_unit_tests_from_darwin_kernel_surface() -> Non
         "self_install::tests::plans_install_destination",
         "skills::tests::bundled_skills_parse_yaml",
     }
-    assert set(result.tier1) == expected_tier1
-    assert set(result.tier2) == set(sample_tests) - expected_tier1
-    # Every Tier 2 test carries a documented reason.
-    for name in result.tier2:
+    expected_tier3 = {
+        "block_bad_cmd::block_bad_cmd_stale_upstream::tests::detects_behind",
+        "daemon::gc_service::extern_repo::tests::bare_repo_is_spared",
+        "clud_hooks_run::clud_hooks_run_tests::runs_python_hook",
+    }
+    assert t1 == expected_tier1
+    assert t3 == expected_tier3
+    assert t2 == set(sample_tests) - expected_tier1 - expected_tier3
+    # Every deferred Tier 2 / Tier 3 test carries a documented reason.
+    for name in t2 | t3:
         assert result.reasons[name], name
 
 

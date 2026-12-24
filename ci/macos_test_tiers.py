@@ -206,9 +206,44 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live daemon server readiness and IPC",
     ),
     PartitionRule(
+        "alias_link",
+        "macos_kernel",
+        "hardlink/mtime syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "codex_auth",
+        "socket",
+        "loopback TCP listener and Darwin socket options",
+    ),
+    PartitionRule(
+        "codex_bridge",
+        "socket",
+        "loopback HTTP/TCP proxy server and Darwin socket options",
+    ),
+    PartitionRule(
+        "codex_pipeline",
+        "socket",
+        "loopback HTTP/TCP pipeline server",
+    ),
+    PartitionRule(
+        "codex_upstream",
+        "socket",
+        "loopback HTTP/TCP upstream mock server",
+    ),
+    PartitionRule(
+        "cpu_banner_tests",
+        "macos_kernel",
+        "Darwin libproc process subtree enumeration",
+    ),
+    PartitionRule(
         "daemon::attach",
         "pty",
         "live daemon PTY attach",
+    ),
+    PartitionRule(
+        "daemon::checkout_claims",
+        "daemon",
+        "live daemon presence/checkout-claim coordination",
     ),
     PartitionRule(
         "daemon::client",
@@ -241,9 +276,14 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "login shell environment subprocess probe",
     ),
     PartitionRule(
-        "daemon::orphan_census_group_tests",
+        "daemon::orphan_census",
         "process_fork",
         "real forked process-group orphan census",
+    ),
+    PartitionRule(
+        "daemon::session_flags",
+        "daemon",
+        "live daemon session-flag socket IPC",
     ),
     PartitionRule(
         "daemon::worker",
@@ -261,9 +301,49 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live foreground PTY and signal runtime",
     ),
     PartitionRule(
+        "gc::session_tmp",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "gc::session_tmp_cap",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "gc::session_tmp_cap_tests",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "gc::session_tmp_ceiling_tests",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "gc::session_tmp_continuation",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
         "gh_broker::client",
         "daemon",
         "Unix gh broker client socket IPC",
+    ),
+    PartitionRule(
+        "grind_facts",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "http_client",
+        "socket",
+        "loopback HTTP/TCP mock server",
+    ),
+    PartitionRule(
+        "platform::unix::managed_codex",
+        "process_fork",
+        "live managed-codex subprocess execution",
     ),
     PartitionRule(
         "platform::unix::nounset",
@@ -271,14 +351,54 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live bash nounset subprocess execution",
     ),
     PartitionRule(
+        "platform::unix::self_install",
+        "macos_kernel",
+        "hardlink/mtime syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
         "platform::unix::session",
         "pty",
         "Unix PTY session management",
     ),
     PartitionRule(
+        "platform::unix::test_capture",
+        "macos_kernel",
+        "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "provider_auth",
+        "socket",
+        "loopback HTTP/TCP auth server",
+    ),
+    PartitionRule(
+        "remote_connect::bridge",
+        "socket",
+        "loopback TCP/TLS bridge server",
+    ),
+    PartitionRule(
+        "remote_connect::resume",
+        "socket",
+        "loopback TCP/TLS resume server",
+    ),
+    PartitionRule(
+        "remote_connect::tls_tests",
+        "socket",
+        "loopback TLS socket server tests",
+    ),
+    PartitionRule(
+        "remote_connect::transport",
+        "socket",
+        "loopback TCP/TLS transport tests",
+    ),
+    PartitionRule(
         "runner_execution",
         "process_fork",
         "live runner subprocess execution",
+    ),
+    PartitionRule(
+        "serve_transport",
+        "socket",
+        "loopback HTTP/socket transport server",
     ),
     PartitionRule(
         "session::interrupt",
@@ -291,9 +411,19 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "PTY/terminal completion guard",
     ),
     PartitionRule(
+        "shim_install",
+        "macos_kernel",
+        "hardlink/mtime syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
         "sync::tests",
         "socket",
         "Unix local socket sync IPC tests",
+    ),
+    PartitionRule(
+        "xai_auth",
+        "socket",
+        "loopback HTTP/TCP auth server",
     ),
     PartitionRule(
         "wedge_watchdog",
@@ -352,9 +482,52 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
 )
 
 
+#: Explicit, documented boundary for tests requiring external host CLI tools
+#: (`git`, Python 3) that exist neither in Darling (stub `xcrun` + Python 2.7)
+#: nor in minimal macOS Recovery. These run natively on `test-macos-arm`
+#: (`macos-15`) plus all Linux and Windows CI lanes.
+TIER3_HOST_TOOL_RULES: tuple[PartitionRule, ...] = (
+    PartitionRule(
+        "antigravity_cli::mcp::tests::apply_soul_materializes_rules_and_session_skills_in_temp_overlay",
+        "host_tool",
+        "soul bundle resolution requiring native macOS host tooling",
+    ),
+    PartitionRule(
+        "antigravity_cli::mcp::tests::external_soul_skill_cannot_overwrite_bundled_skill_case_insensitively",
+        "host_tool",
+        "soul bundle resolution requiring native macOS host tooling",
+    ),
+    PartitionRule(
+        "block_bad_cmd::block_bad_cmd_stale_upstream",
+        "host_tool",
+        "invokes real `git init` CLI absent from Darling and macOS Recovery",
+    ),
+    PartitionRule(
+        "block_bad_cmd::tests::antigravity_scanner_enforces_pre_and_post_tool_use_contracts",
+        "host_tool",
+        "invokes real `git init` CLI absent from Darling and macOS Recovery",
+    ),
+    PartitionRule(
+        "claude_worktree_hook",
+        "host_tool",
+        "invokes real `git init` CLI absent from Darling and macOS Recovery",
+    ),
+    PartitionRule(
+        "clud_hooks_run",
+        "host_tool",
+        "invokes Python 3 hook script absent from Darling (Python 2.7) and Recovery",
+    ),
+    PartitionRule(
+        "daemon::gc_service",
+        "host_tool",
+        "invokes real `git` CLI absent from Darling and macOS Recovery",
+    ),
+)
+
+
 @dataclass(frozen=True)
 class TestTierAssignment:
-    tier: Literal["tier1_darling", "tier2_kvm"]
+    tier: Literal["tier1_darling", "tier2_kvm", "tier3_host_tools"]
     reason: str
     rule: str | None = None
 
@@ -365,6 +538,7 @@ class PartitionResult:
     tier1: tuple[str, ...]
     tier2: tuple[str, ...]
     reasons: dict[str, str]
+    tier3_host_tools: tuple[str, ...] = ()
 
 
 def classify_harness(harness_path: Path) -> Literal["partitioned_lib", "tier2_only"]:
@@ -376,13 +550,20 @@ def classify_harness(harness_path: Path) -> Literal["partitioned_lib", "tier2_on
 
 
 def classify_test(harness_name: str, test_name: str) -> TestTierAssignment:
-    """Assign a single Rust test to Tier 1 (Darling) or Tier 2 (KVM)."""
+    """Assign a single Rust test to Tier 1 (Darling), Tier 2 (KVM), or Tier 3 (host tools)."""
     if harness_name in TIER2_ONLY_HARNESSES:
         return TestTierAssignment(
             tier="tier2_kvm",
             reason=f"harness {harness_name!r} exercises Darwin kernel/PTY/daemon surface",
             rule=f"harness:{harness_name}",
         )
+    for rule in TIER3_HOST_TOOL_RULES:
+        if rule.matches(test_name):
+            return TestTierAssignment(
+                tier="tier3_host_tools",
+                reason=f"{rule.category}: {rule.reason}",
+                rule=rule.pattern,
+            )
     for rule in TIER2_KERNEL_SURFACE_RULES:
         if rule.matches(test_name):
             return TestTierAssignment(
@@ -394,22 +575,27 @@ def classify_test(harness_name: str, test_name: str) -> TestTierAssignment:
 
 
 def partition_tests(harness_name: str, test_names: list[str]) -> PartitionResult:
-    """Split a harness's `--list` tests into disjoint Tier 1 and Tier 2 sets."""
+    """Split a harness's `--list` tests into disjoint Tier 1, Tier 2, and Tier 3 sets."""
     tier1: list[str] = []
     tier2: list[str] = []
+    tier3: list[str] = []
     reasons: dict[str, str] = {}
     for name in test_names:
         assignment = classify_test(harness_name, name)
         if assignment.tier == "tier1_darling":
             tier1.append(name)
-        else:
+        elif assignment.tier == "tier2_kvm":
             tier2.append(name)
+            reasons[name] = assignment.reason
+        else:
+            tier3.append(name)
             reasons[name] = assignment.reason
     return PartitionResult(
         harness=harness_name,
         tier1=tuple(tier1),
         tier2=tuple(tier2),
         reasons=reasons,
+        tier3_host_tools=tuple(tier3),
     )
 
 
@@ -531,9 +717,9 @@ def _run_darling_batch(
             timeout=timeout,
             check=False,
         )
-    except TimeoutExpired as exc:
-        out = _decode_stream(exc.stdout)
-        err = _decode_stream(exc.stderr)
+    except (TimeoutExpired, TimeoutError) as exc:
+        out = _decode_stream(getattr(exc, "stdout", None))
+        err = _decode_stream(getattr(exc, "stderr", None))
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n=== {batch_label} TIMED OUT ({timeout:.0f}s) ===\n{out}\n{err}\n")
         tail = "\n".join((out + "\n" + err).splitlines()[-25:])
@@ -578,7 +764,8 @@ def _run_darling_harness(
     batches = batch_exact_filters(part.tier1, max_chars=DARLING_MAX_FILTER_CHARS)
     print(
         f"[tier1-darling] {harness.name}: {len(part.tier1)} Tier 1 unit tests "
-        f"({len(batches)} batches), {len(part.tier2)} deferred to Tier 2 KVM",
+        f"({len(batches)} batches), {len(part.tier2)} deferred to Tier 2 KVM, "
+        f"{len(part.tier3_host_tools)} native-host-tool (macos-arm)",
         flush=True,
     )
     rc = 0
@@ -598,7 +785,9 @@ def _run_darling_harness(
         "classification": "partitioned_lib",
         "tier1": len(part.tier1),
         "tier2": len(part.tier2),
+        "tier3_host_tools": len(part.tier3_host_tools),
         "tier2_deferred": sorted(part.tier2),
+        "tier3_deferred": sorted(part.tier3_host_tools),
     }
     return rc, summary
 
