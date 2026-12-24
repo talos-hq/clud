@@ -15,6 +15,8 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+import tomllib
+import yaml
 
 from ci import process
 from ci.ci_matrix import (
@@ -155,8 +157,8 @@ def test_pr_and_dispatch_source_ref_is_pinned_in_every_job():
         assert "ref: ${{ inputs.source_ref || github.sha }}" in reusable, name
     # 13 build/test jobs + the #1323 real-harness job.
     assert text.count("source_ref: ${{ needs.static.outputs.source_ref }}") == 14
-    # The static-checks, unified lint, and dylint crate test jobs check out the same pinned SHA.
-    for direct in ("static-checks", "lint", "dylint-crates"):
+    # The one lint job and the dylint crate test job check out the same pinned SHA.
+    for direct in ("lint", "dylint-crates"):
         block = _job_block(text, direct)
         assert "ref: ${{ needs.static.outputs.source_ref }}" in block, direct
 
@@ -245,16 +247,15 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
     assert "--workflow-plan ci.yml" in text
 
 
-def test_static_checks_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
+def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     import tomllib
 
     text = CI_YML.read_text(encoding="utf-8")
-    static_checks = _job_block(text, "static-checks")
-    assert "repository: forge-ci/ci.yml" in static_checks
-    assert "ref: cae6f67e23729f03d56b5199558d807b27615612" in static_checks
-    assert "python -P -m ci_lint precheck --local --repo ." in static_checks
-    # Checkout .ci-lint only after ruff/shellcheck so .ci-lint/ is never scanned locally.
-    assert static_checks.index("ci/lint.py --static-only") < static_checks.index("path: .ci-lint")
+    pin = "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"
+    precheck = f"uvx --from git+https://github.com/{pin} ci-lint precheck --local --repo ."
+    # `CI OK` always runs; an attested PR skips `lint`, so the check cannot live there.
+    assert precheck in _job_block(text, "ci-ok")
+    assert "ci-lint precheck" not in _job_block(text, "lint")
     janitor = _job_block(text, "queue-cache-janitor")
     assert "auto-tag" in janitor
     assert "release-drift-alarm" in janitor
@@ -644,6 +645,68 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
     assert "save-cache: ${{ inputs.save-cache }}" in setup
 
 
+#: Commands that make a job a lint job. `dylint-crates` runs `cargo test` only.
+_LINT_COMMANDS = re.compile(
+    r"soldr lint|ruff|basedpyright|shellcheck|ci/lint\.py|ci\.lint|cargo fmt|cargo clippy|bash lint"
+)
+
+#: The static half of `lint`, in order. Each command runs exactly once.
+STATIC_LINT_COMMANDS = (
+    ".venv/bin/python -m ruff check src tests ci",
+    ".venv/bin/python -m ruff check --select C901 .",
+    ".venv/bin/python -m ruff format --check src tests ci",
+    ".venv/bin/python -m basedpyright",
+    ".venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools",
+)
+
+
+def _ci_jobs() -> dict:
+    return yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]
+
+
+def test_lint_is_the_only_lint_job() -> None:
+    """Every lint command lives in `lint`, the one job lint attestations map to."""
+    jobs = _ci_jobs()
+    offenders = [
+        (name, step.get("name"))
+        for name, job in jobs.items()
+        for step in job.get("steps", [])
+        if _LINT_COMMANDS.search(str(step.get("run", "")))
+    ]
+    assert offenders
+    assert {name for name, _ in offenders} == {"lint"}, offenders
+    root = CI_YML.parent.parent.parent
+    ci_toml = tomllib.loads((root / "ci.toml").read_text(encoding="utf-8"))
+    assert ci_toml["lint"]["job"] == "lint"
+    # No build waits for the long Rust lint; `CI OK` still requires it.
+    for name, job in jobs.items():
+        if name.startswith("build-"):
+            assert "lint" not in job["needs"], name
+    assert "lint" in jobs["ci-ok"]["needs"]
+    assert "lint" in jobs["queue-cache-janitor"]["needs"]
+
+
+def test_static_checks_precede_the_rust_half_of_lint() -> None:
+    """GEN-036: a Python, shell or guard failure stops the job before any toolchain."""
+    steps = _ci_jobs()["lint"]["steps"]
+    runs = [str(step.get("run", "")) for step in steps]
+    positions = []
+    for command in STATIC_LINT_COMMANDS:
+        assert runs.count(command) == 1, command
+        positions.append(runs.index(command))
+    assert positions == sorted(positions)
+    toolchain = next(
+        index for index, step in enumerate(steps) if "setup-build" in str(step.get("uses", ""))
+    )
+    rust = next(index for index, run in enumerate(runs) if "soldr lint rust" in run)
+    assert positions[-1] < toolchain < rust
+    for step in steps[: rust + 1]:
+        assert "continue-on-error" not in step, step.get("name")
+        assert "if" not in step, step.get("name")
+    # `soldr lint`'s repo extra is the static half again; the marker skips it.
+    assert steps[rust]["env"]["CLUD_LINT_STATIC_DONE"] == "1"
+
+
 def test_workflows_use_the_local_runner_signal_only_under_an_exception() -> None:
     """zackees/ci.yml ACT-003: stock actions work under bosn ci -> act2 as
     written. `ACT=true` is the local-runner signal for tuning a cache (size,
@@ -664,7 +727,6 @@ def test_workflows_use_the_local_runner_signal_only_under_an_exception() -> None
 
 
 ROUTINE_PR_JOBS = (
-    "static-checks",
     "lint",
     "build-linux-x64",
     "test-linux-x64-unit",
@@ -675,10 +737,7 @@ ROUTINE_PR_JOBS = (
 # Build linux-x64 refresh the default-branch caches every PR restores from,
 # so they run on every main push regardless of the reuse decision. This
 # split is the load-bearing part of the wiring and is asserted, not assumed.
-REUSE_SKIP_JOBS = (
-    "static-checks",
-    "test-linux-x64-unit",
-)
+REUSE_SKIP_JOBS = ("test-linux-x64-unit",)
 WRITER_JOBS = ("lint", "build-linux-x64")
 
 
@@ -701,7 +760,7 @@ def test_hosted_pr_checks_use_client_optional_standalone_attestation() -> None:
     attestations = (root / "ci-attestations.yml").read_text(encoding="utf-8")
     assert "ci.yml:lint:" in attestations
     assert "rust/all/lint" in attestations
-    static = text.split("\n  static:\n", 1)[1].split("\n  static-checks:\n", 1)[0]
+    static = text.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
     assert "python -m ci_lint local-gate verify --repo . --trust --github-output" in static
     assert "skip_lint: ${{ steps.gate.outputs.skip_lint }}" in static
     gate = _job_block(text, "ci-ok")
@@ -738,9 +797,9 @@ def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> 
     the reuse-skip step -- rather than trusting the comment above it."""
 
     text = CI_YML.read_text(encoding="utf-8")
-    static = text.split("\n  static:\n", 1)[1].split("\n  static-checks:\n", 1)[0]
+    static = text.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
     step = static.split("- name: Select jobs to skip on a verified reuse", 1)[1]
-    step = step.split("\n  # Everything platform-independent", 1)[0]
+    step = step.split("\n      - name:", 1)[0]
 
     for job in REUSE_SKIP_JOBS:
         assert job in step.split("for job in", 1)[1].split("; do", 1)[0], job
@@ -767,8 +826,8 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     assert '"$VENV_PY" -m ci.cache_lockfile_changed' in maintenance
     assert "--lockfile-changed --max-deletes 50" in maintenance
     for job, expected_needs in (
-        ("lint", "needs: [static, static-checks, cache-maint, lint-pool]"),
-        ("build-linux-x64", "needs: [static, static-checks, cache-maint, pool-builds]"),
+        ("lint", "needs: [static, cache-maint, lint-pool]"),
+        ("build-linux-x64", "needs: [static, cache-maint, pool-builds]"),
     ):
         block = _job_block(text, job)
         assert expected_needs in block, job
@@ -832,11 +891,9 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         block = _job_block(text, job)
         assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
 
-    static_checks = _job_block(text, "static-checks")
-    assert (
-        "runs-on: ${{ fromJSON(needs.pool-builds.outputs.static_checks || '\"ubuntu-24.04\"') }}"
-        in static_checks
-    )
+    # The one lint job is routed by `lint-pool`, never by `pool-builds`.
+    assert "lease-job: lint" not in build_pool
+    assert "lease-job: static" not in build_pool
     for job, output_key in (
         ("test-linux-x64-integration", "linux_x64_integration"),
         ("test-linux-x64-harness", "linux_x64_harness"),
@@ -871,10 +928,11 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     # Every Linux builder prefers zstd -9; setup-exec ensures zstd on Linux, macOS, and Windows.
     assert "--prefer-zstd" in reusable
     # Full-history checkouts that only need commit/tree metadata avoid downloading historical blobs.
-    for job_name in ("static-checks", "ci-ok"):
-        job_block = _job_block(text, job_name)
-        assert "fetch-depth: 0" in job_block, job_name
-        assert "filter: blob:none" in job_block, job_name
+    ci_ok = _job_block(text, "ci-ok")
+    assert "fetch-depth: 0" in ci_ok
+    assert "filter: blob:none" in ci_ok
+    # No lint check reads history, so the one lint job stays a shallow checkout.
+    assert "fetch-depth:" not in lint
     # The reuse gate must resolve the Clippy caller to just the compiler job.
     assert re.findall(r"^  (\w[\w-]*):$", reusable.split("\njobs:\n", 1)[1], re.M) == ["build"]
 

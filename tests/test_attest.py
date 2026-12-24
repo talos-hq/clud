@@ -3,8 +3,8 @@
 Three layers, each with its own failure mode:
 
 - the policy (`ci-attestations.yml`) and the local producer (`ci/attest.py`)
-  agree on the single `rust` lane (`run: [soldr, lint, --check, --cross-dylint]`),
-  matching `ci.yml:lint`;
+  agree on the `py-static` and `rust` lanes, which together run everything
+  `ci.yml:lint` runs;
 - prooft, driven through clud's real policy in a scratch repository, stamps
   only a passing lane and rejects a changed tree, a rebase with changed
   inputs, an edited trailer, stale evidence and untrusted heads (fallback: CI runs it);
@@ -43,7 +43,9 @@ PY_GATES = (
     "python/all/ruff-check",
     "python/all/ruff-format",
 )
-ALL_LINT_GATES = (LINT_GATE, *PY_GATES)
+# The rest of the static half: shellcheck and `ci/lint.py`'s repo guards.
+STATIC_GATES = ("general/all/shellcheck", "general/all/repo-guards")
+ALL_LINT_GATES = (LINT_GATE, *PY_GATES, *STATIC_GATES)
 
 
 def _policy() -> Policy:
@@ -78,7 +80,7 @@ def test_policy_covers_only_the_unified_lint_job() -> None:
 
 def test_rust_lane_matches_the_hosted_lint_job() -> None:
     steps = attest.lanes()["rust"]
-    assert [step.argv for step in steps] == [EXPECTED_LINT_ARGV]
+    assert steps[0].argv == EXPECTED_LINT_ARGV
     assert steps[0].dylint_guard
     lint_job = CI_YML.split("\n  lint:\n", 1)[1].split("\n  dylint-crates:\n", 1)[0]
     assert " ".join(EXPECTED_LINT_ARGV) in lint_job
@@ -86,6 +88,67 @@ def test_rust_lane_matches_the_hosted_lint_job() -> None:
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
     assert "needs.static.outputs.skip_lint != 'true'" in lint_job
+
+
+def _hosted_lint_job() -> str:
+    return CI_YML.split("\n  lint:\n", 1)[1].split("\n  dylint-crates:\n", 1)[0]
+
+
+def test_rust_lane_formats_the_dylint_crates_the_hosted_job_formats() -> None:
+    """`dylints/*` is outside the workspace, so `soldr lint`'s fmt never sees it."""
+    lint_job = _hosted_lint_job()
+    add, *fmt = attest.lanes()["rust"][1:]
+    assert " ".join(add.argv) in lint_job
+    assert "for manifest in dylints/*/Cargo.toml; do" in lint_job
+    assert {step.cwd for step in fmt} == {f"dylints/{name}" for name in attest.dylint_libraries()}
+    for step in fmt:
+        assert " ".join(step.argv) in lint_job
+        # Each crate's rust-toolchain.toml picks the nightly.
+        assert "RUSTUP_TOOLCHAIN" in step.unset
+
+
+@pytest.mark.parametrize("fmt_code", [0, 1])
+def test_a_paired_remote_lint_still_checks_dylint_formatting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fmt_code: int
+) -> None:
+    class Remote:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        def line_iter(self, timeout: float | None) -> list[str]:
+            return ["Forge CI lint attestation: ok"]
+
+        def wait(self) -> int:
+            return 0
+
+    ran: list[tuple[attest.Step, ...]] = []
+
+    def finish(_name: str, steps: tuple[attest.Step, ...]) -> int:
+        ran.append(steps)
+        return fmt_code
+
+    monkeypatch.setattr(attest, "RunningProcess", Remote)
+    monkeypatch.setattr(attest, "exec_lane", finish)
+    batch = attest.run_remote_soldr_host_lint(["rust"], tmp_path)
+    assert batch.remaining == []
+    assert [result.code for result in batch.results] == [fmt_code]
+    assert ran == [attest.lanes()["rust"][1:]]
+
+
+def test_py_static_lane_runs_every_static_check_the_hosted_lint_job_runs() -> None:
+    """An attested skip is honest only if the lane covers the whole static half."""
+    (step,) = attest.lanes("python")["py-static"]
+    assert step.argv == ("python", "ci/lint.py", "--static-only", "--attested-rustfmt")
+    # The hosted job splits the Python tools into their own steps and passes
+    # `--skip-python-tools`; the lane must not, or nothing local proves them.
+    assert "--skip-python-tools" not in step.argv
+    lint_job = _hosted_lint_job()
+    assert "ci/lint.py --static-only --attested-rustfmt --skip-python-tools" in lint_job
+    source = (ROOT / "ci" / "lint.py").read_text(encoding="utf-8")
+    hosted = re.findall(r"\.venv/bin/python -m ((?:ruff|basedpyright).*)", lint_job)
+    assert len(hosted) == 4
+    for command in hosted:
+        argv = ", ".join(f'"{word}"' for word in command.split())
+        assert f'run([sys.executable, "-m", {argv}])' in source, command
 
 
 def test_driver_path_follows_soldr_precedence(tmp_path: Path) -> None:
@@ -481,6 +544,35 @@ def test_every_lane_input_list_covers_the_files_the_crates_include() -> None:
     assert matches("dylints/x/src/lib.rs", policy.inputs["rust"])
 
 
+def test_py_static_inputs_cover_every_tracked_file() -> None:
+    """`ci/banned_python3.py` scans the whole tree, so any edit can break the lane."""
+    from prooft.keys import matches
+
+    inputs = _policy().inputs["py-static"]
+    tracked = process.run(
+        ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    missed = [path for path in tracked.split("\0") if path and not matches(path, inputs)]
+    assert not missed, missed
+
+
+@pytestmark_git
+def test_an_edit_only_a_repo_guard_reads_reruns_the_static_lane(repo: Path) -> None:
+    ledger = repo / "ledger"
+    assert attest.attest(["py-static"], root=repo, run=_Counting(), ledger_root=ledger) == 0
+    _commit(repo, ".github/workflows/x.yml", "run: cargo xwin\n", "workflow")  # cross-lint: allow
+    again = _Counting()
+    assert attest.attest(["py-static"], root=repo, run=again, ledger_root=ledger) == 0
+    assert again.ran == ["py-static"]
+
+
+@pytestmark_git
+@pytest.mark.parametrize("lane", ["py-static", "rust"])
+def test_one_attested_lane_alone_never_skips_the_lint_job(repo: Path, lane: str) -> None:
+    Repo(repo).lane(lane).run(list(PASS))
+    assert _plan(repo)[LINT_JOB] is False
+
+
 @pytestmark_git
 def test_an_edited_trailer_is_rejected(repo: Path) -> None:
     Repo(repo).lane("rust").run(list(PASS))
@@ -542,7 +634,7 @@ def test_the_base_policy_judges_not_the_head(repo: Path) -> None:
 
 
 def _static_block() -> str:
-    return CI_YML.split("\n  static:\n", 1)[1].split("\n  static-checks:\n", 1)[0]
+    return CI_YML.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
 
 
 def test_ci_consumes_every_policy_job_output() -> None:

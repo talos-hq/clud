@@ -43,9 +43,10 @@ binaries   = [
 ]
 
 [lint]
-job = "static-checks"
+job = "lint"
 
 [suites]
+# `static` then `lint`: both halves of the one `lint` job.
 static      = { run = "python -m ci.lint --static-only",              required = true }
 lint        = { run = "soldr lint rust --check --cross-dylint",       required = true }
 unit        = { run = "python -m ci.test",                            required = true }
@@ -53,8 +54,8 @@ smoke       = { run = "python -m ci.run_bundle --suite wheel-smoke",  required =
 integration = { run = "python -m ci.test --integration",              required = false }
 harness     = { run = "python -m ci.test --full",                     required = false }
 
-# `minimal` is what a main push runs: every Linux lane plus Static checks,
-# unified `soldr lint`, and the Linux unit/integration/harness legs. The cross
+# `minimal` is what a main push runs: every Linux lane plus the one `lint` job
+# (static checks, then unified `soldr lint`), and the Linux unit/integration/harness legs. The cross
 # targets are added by label, exactly as ci.yml's `ci_matrix` resolves them.
 # The default-branch cache writers wait for cache-maint's real pre-prune
 # before saving. That ordered step backs flow.main's lockfile-peak waiver.

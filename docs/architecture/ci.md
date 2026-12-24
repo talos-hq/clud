@@ -6,7 +6,7 @@ Status: implemented (supersedes the 24 per-platform leaf workflows + `_lint.yml`
 ## Current CI selection
 
 The sole push/PR workflow is `.github/workflows/ci.yml`. Ordinary PRs and
-`main` pushes run static checks plus the Linux x64 build and unit suite.
+`main` pushes run the one `Lint` job plus the Linux x64 build and unit suite.
 The literal `ci-test` PR label adds Linux x64 integration, the real-harness suite and Windows x64.
 Linux integration stays in `ci-full` and release validation too;
 it was moved out of ordinary runs after the measured minimal lane exceeded
@@ -25,10 +25,15 @@ reruns selection on the PR head SHA. An unlabeled PR whose diff touches a
 path-sensitive area also runs the `windows` mode; see
 [Automatic Windows lanes](#automatic-windows-lanes-for-path-sensitive-changes-dd-224).
 
-All Rust linting (formatting, parallel cross-target Clippy, and Dylint across
-every triple in `[workspace.metadata.soldr].targets`, plus `dylints/*` crate
-tests) runs in one unified `lint` job beside the builds (`soldr lint --check
---cross-dylint`), never inside `_build-target.yml`. `lint-pool` reserves a
+All linting runs in one `lint` job beside the builds, never inside
+`_build-target.yml`. Its static half (Ruff, basedpyright, shellcheck, repo
+guards) comes first, before any Rust toolchain is installed, so a Python or
+shell failure costs no compile. Then one `soldr lint rust --check
+--cross-dylint` runs formatting, parallel cross-target Clippy, and Dylint across
+every triple in `[workspace.metadata.soldr].targets`, and a last step checks
+`dylints/*` formatting. No build waits for `lint`; `CI OK` requires it. The
+path-filtered `dylint-crates` job tests the lint libraries and is not a lint
+job. `lint-pool` reserves a
 Signal-leased Dell runner (`source: lease`, falling back to `clud-linux-x64`)
 so the unified pass benefits from persistent node caches and `soldr-cook`.
 Rust doc-tests are retired; CI lint policy is Clippy + Dylint only.
@@ -287,15 +292,16 @@ test`/`full` select the `ci-test`/`ci-full` job sets; combine them with `--job`
 `unsupported`, not run.
 
 Lint never runs under Bosn; `soldr lint` on the host (or Dell `remote-gate.py --prooft`)
-only. Never replay the `static-checks` or `lint` jobs through `bosn ci run --job`,
+only. Never replay the `lint` job through `bosn ci run --job`,
 and never run the bare plan (`bosn ci run --trigger pr` without `--job`, or with
-only `--mode`), which includes them: their cached container state misbehaves on
+only `--mode`), which includes it: its cached container state misbehaves on
 the build hosts. `--job` takes one job, and bosn runs that job's `needs:` closure
 with it.
 
 `local-gate.toml` is retired in favor of standalone `ci-attestations.yml`
-(`forge-ci/ci.yml#613`, `#621`, `#623`). It defines one `rust` lane running
-`soldr lint --check --cross-dylint` (`rust/all/lint` -> `ci.yml:lint`). When
+(`forge-ci/ci.yml#613`, `#621`, `#623`). Two lanes, `py-static` and `rust`,
+prove every gate of the one mapped job, `ci.yml:lint`
+([below](#attested-clippy-and-dylint-prooft-dd-225)). When
 `./push` runs with `forge-ci/gh-runner`'s `scripts/remote-gate.py` available, it
 offloads attestation directly to the warm Dell cluster via `--prooft` and
 restores the attested commit with `Ci-Attestation:` trailers.
@@ -411,40 +417,43 @@ Do not auto-install tools or prune Docker resources. See the bundled `clud-bosn`
 
 ### Attested Clippy and Dylint (prooft, DD-225)
 
-A same-repo PR may prove Clippy, workspace rustfmt, and any of the three
-Dylint legs locally with [forge-ci/prooft](https://github.com/forge-ci/prooft). Design and trust model:
+A same-repo PR may prove the whole `lint` job locally with [forge-ci/prooft](https://github.com/forge-ci/prooft). Design and trust model:
 [DD-225](../DESIGN_DECISIONS.md#dd-225-prooft-attestations-reduce-pr-clippy-and-dylint-in-place-the-merge-queue-still-runs-them).
 
 ```bash
 git commit ...                # prooft attests commits, never a dirty tree
-.venv/bin/python -m ci.attest # or: ci.attest clippy dylint-aarch64-apple-darwin
+.venv/bin/python -m ci.attest # both lanes; or name one: ci.attest py-static
 git push                      # after a pushed head: git push --force-with-lease
 ```
 
 `./push` (`ci/push.py`, #2873) does all three for a committed feature
-branch: it attests the host lanes (`clippy`, `dylint`, `rustfmt`; `--cross` adds the
-cross Dylint legs, `--test` runs `bash test --host` after they pass), pushes with
+branch: it attests both lanes (`py-static`, then `rust`; `--test` runs
+`bash test --host` after they pass), pushes with
 `--force-with-lease`, and opens or reuses the PR. A failing lane stops the
 push. It refuses `main`, a detached HEAD and a dirty tree. `/grind` uses a
 repository's `./push` as its whole local gate
 ([grind.md](grind.md#coordinator-workflow-sequential-mode-2873)).
 
 `ci/attest.py` runs each lane in `ci-attestations.yml` with the hosted
-commands (`--list` prints them). The host `dylint` lane runs only
-`soldr dylint prepare` and the guarded
-`soldr dylint --all -- --workspace --all-targets` pass. It proves workspace
-linting, including loading all lint libraries. Formatting and unit/UI tests
-for every `dylints/*` crate run in the separate hosted-only `crates` matrix
-leg, which no attestation can reduce. That leg shares `target/dylint-tests`
-with soldr caching enabled; its result contributes to the reusable workflow
-result required by `CI OK`. Each lane that passes adds one
+commands (`--list` prints them), so everything the hosted `lint` job checks has a
+lane behind it:
+
+| Lane | Runs | Gates |
+| --- | --- | --- |
+| `py-static` | `ci/lint.py --static-only --attested-rustfmt` | `python/all/{basedpyright,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
+| `rust` | `soldr lint rust --check --cross-dylint`, then `cargo fmt --check` in each `dylints/*` crate | `rust/all/lint` |
+
+`py-static` declares every tracked file as input, because the repo guards scan
+the whole tree. Its pass is therefore reused only on an identical tree. Unit/UI
+tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job, which
+no attestation can skip. Each lane that passes adds one
 `Ci-Attestation:` trailer per gate, bound to the tree and parents. The
 `CI mode` job's "Verify lint attestations" step runs `ci-lint local-gate verify
 --repo . --trust --github-output` against the base's standalone
 `ci-attestations.yml`. When a same-repo PR head (or single-PR tree-identical
-merge group) carries a valid `Ci-Attestation:` trailer for `rust/all/lint`,
-`skip_lint` is set to `true` and both `lint-pool` and `lint` are skipped; `CI OK`
-independently re-verifies the trailer via `--attested-workflow ci.yml`.
+merge group) carries a valid `Ci-Attestation:` trailer for every gate mapped to
+`ci.yml:lint`, `skip_lint` is set to `true` and both `lint-pool` and `lint` are skipped; `CI OK`
+independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
 Missing or stale proof exits 0 with `skip_lint=false` so CI cleanly runs `lint`
 in full on the Dell self-hosted pool; malformed or tampered trailers fail closed.
@@ -453,9 +462,8 @@ Forks, `[ci-full]`/`[no-attest]` titles, and PRs touching `.github/`,
 runs never skip `lint`.
 
 `./push` offloads attestation to the Dell cluster through `remote-gate.py --prooft`
-when available, falling back to `python -m ci.attest` (`soldr lint --check
---cross-dylint`) locally. `ci/attest.py` records the single `rust` lane into
-HEAD's `Ci-Attestation:` trailer and shares a local key-indexed ledger so
+when available, falling back to `python -m ci.attest` locally. `ci/attest.py`
+records each passing lane into HEAD's `Ci-Attestation:` trailers and shares a local key-indexed ledger so
 unchanged inputs reuse cleanly. Bosn `local-gate.toml` receipts are retired and
 deleted.
 
@@ -492,15 +500,13 @@ executed. Require each actual shard and `CI OK` to pass.
 The `CI mode` job probes `main` pushes with the pinned checker's
 `ci-lint reuse-check --mode enforce`. It compares the merged tree with its
 associated PR head and requires a successful PR run no older than 12 hours
-containing all ten routine check cells: static checks, three Dylint passes,
-Clippy, build, and four unit shards. A green `merge_group` run on the pushed
+containing the routine jobs: `Lint`, the Linux x64 build, `CI OK`, and on hosted
+runners the four unit shards. A green `merge_group` run on the pushed
 commit itself can also prove reuse when the queue's merged tree differs from
-the PR head. A PR Clippy job reduced by a prooft attestation (DD-225)
-reports success; the merge group's own Clippy run covers the merged
-tree.
+the PR head.
 
-A verified decision skips only Static checks, Clippy and the Linux unit
-caller. Dylint and Build linux-x64 still run as default-branch cache writers.
+A verified decision skips only the Linux unit caller. `Lint` (both halves) and
+Build linux-x64 still run as default-branch cache writers.
 API errors or missing proof produce no reuse. PR and release events do not
 run the probe.
 
@@ -652,8 +658,8 @@ the YAML drifts from it.
 There is deliberately no separate `plan` job. The `static` job (`CI mode`)
 resolves the mode before builds begin, so invalid labels or a mismatched
 dispatch SHA fail before allocating cross-build runners. It installs nothing
-and runs no lint, so it does not delay them either; the lint is the parallel
-`Static checks` job.
+and runs no lint, so it does not delay them either; all lint is the parallel
+`Lint` job.
 
 Three structural claims, in the order they matter:
 
@@ -673,9 +679,9 @@ Three structural claims, in the order they matter:
 ## Target tiers — using scarce runners sparingly
 
 The `ci-windows` label is an iteration mode for Windows-only work (#1310): it
-runs static checks plus the Windows x64 build and both Windows suites, plus
-every routine (`minimal`) Linux x64 lane: Dylint with its Windows and macOS
-cross-target passes, clippy, build and the unit shards (#1652). It skips Linux
+runs the Windows x64 build and both Windows suites, plus
+every routine (`minimal`) Linux x64 lane: `Lint` on all six targets, build and
+the unit shards (#1652). It skips Linux
 integration, harness and the other targets. `CI OK` passes only when all of
 those lanes pass; `ci-test`/`ci-full` take
 precedence. The merge queue runs only the `minimal` lanes; see
@@ -1008,7 +1014,7 @@ Three things enforce it, because no one of them is sufficient:
 
 | Guard | Catches | Blind to |
 | --- | --- | --- |
-| `ci/banned_cross_tools.py` (runs in `bash lint` and CI's `Static checks` job) | a literal command in YAML, Python, shell, PowerShell, TOML, Rust or a Dockerfile — including the argv-list form `["cargo", "xwin", ...]` and multi-line install steps | a *conditional* tool at a target held in a variable |
+| `ci/banned_cross_tools.py` (runs in `bash lint` and CI's `Lint` job) | a literal command in YAML, Python, shell, PowerShell, TOML, Rust or a Dockerfile — including the argv-list form `["cargo", "xwin", ...]` and multi-line install steps | a *conditional* tool at a target held in a variable |
 | `ci/xbuild.py::cargo_argv` raises on `zigbuild` + an Apple/MSVC triple | the dispatch itself, whatever the target's provenance | a caller that bypasses `cargo_argv` |
 | `tests/test_ci_matrix.py` | every matrix triple's `strategy`, and the argv `cargo_argv` actually returns for it | a command path outside the matrix |
 
@@ -1204,10 +1210,8 @@ redesign requires; everything else is CI plumbing.
 
 ## Self-hosted Linux x64 CI pool
 
-Static checks, Clippy, all six Linux-hosted build jobs (Linux x64 plus the five
-cross-target builds), the Linux x64 integration/harness test suites, and all
-unproven Dylint matrix legs (`host`, `x86_64-pc-windows-msvc`,
-`aarch64-apple-darwin`, and `crates`) queue on the `self-hosted` and
+`Lint`, `dylint-crates`, all six Linux-hosted build jobs (Linux x64 plus the five
+cross-target builds), and the Linux x64 integration/harness test suites queue on the `self-hosted` and
 `clud-linux-x64` labels. GitHub assigns a matching Dell runner as capacity
 becomes available. On the Dell pool, `Build linux-x64` runs the full unsharded
 Linux x64 unit suite inline (`run-unit-tests: true`, staging `bundle/` locally
@@ -1221,8 +1225,7 @@ hosted shards). Unset `CLUD_LINUX_X64_BUILD_RUNNER` or set
 `CLUD_LINUX_X64_POOL_MODE=hosted` to use hosted runners.
 
 The native non-x64-Linux test jobs, tag publication, and CI control jobs use
-GitHub-hosted runners. Any Dylint pass already proven by an attestation uses a
-hosted runner to report its result. Merge groups can use Dylint proofs from a
+GitHub-hosted runners. An attested `Lint` is skipped and takes no runner. Merge groups can use Dylint proofs from a
 GitHub-verified, allowlisted signer when the head and queue trees match and the
 base-owned policy permits forwarding
 ([DD-227](../DESIGN_DECISIONS.md#dd-227-a-merge-queue-entry-may-inherit-its-pr-heads-attestations-behind-a-base-owned-switch-that-ships-off)).
@@ -1682,18 +1685,19 @@ environment has no deployment-branch policy.
 
 | Check | Before | After |
 | --- | --- | --- |
-| `ruff` | 6x | 1x (`static`) |
-| `cargo fmt --check` | 6x | 1x (`static`) |
-| `ci/banned_imports.py` | 6x | 1x (`static`) |
-| `ci/banned_cross_tools.py` | — (#637; new) | 1x (`static`) |
+| `ruff` | 6x | 1x (`lint`) |
+| `cargo fmt --check` | 6x | 1x (`lint`) |
+| `ci/banned_imports.py` | 6x | 1x (`lint`) |
+| `ci/banned_cross_tools.py` | — (#637; new) | 1x (`lint`) |
 | `cargo clippy --workspace --all-targets` | 6x native | 2x, both on Linux |
 | dylint | 2x per PR (`push` + `pull_request` both fire) | 1 Linux job per PR: host + Windows/macOS cross-target passes |
 | Rust doc-tests | 6x | 0x (retired; Clippy + Dylint only) |
 
 `ci/lint.py` has `--static-only`, and the checks inside it are ordered
-cheapest-first (ruff → banned imports → banned cross tools → `cargo fmt`) so
+cheapest-first (ruff → basedpyright → shellcheck → repo guards → `cargo fmt`) so
 the most common failure
-reds out in seconds instead of behind a cargo subprocess. `bash lint` with no
+reds out in seconds instead of behind a cargo subprocess. The hosted `lint` job
+runs them before it installs a Rust toolchain. `bash lint` with no
 flags runs the whole suite including host Dylint after Clippy.
 
 **Clippy runs on two triples, not six.** It is worth stating why, because the
@@ -1713,8 +1717,8 @@ and per-target build `clippy: true` passes are replaced by one `lint` job on
 Signal-leased Dell runners (`lint-pool` -> `clud-linux-x64`). Soldr (>= 0.9.66)
 runs rustfmt, Clippy, and Dylint in parallel across host and all six shipped
 targets declared in `[workspace.metadata.soldr].targets`, sharing one embedded
-`soldr-daemon` and zccache instance, followed by `dylints/*` formatting and
-crate tests on the warm nightly runner.
+`soldr-daemon` and zccache instance, followed by `dylints/*` formatting. The
+crate tests run in the separate `dylint-crates` job.
 
 **Doc-tests are retired.** CI lint policy is Clippy + Dylint only; no workflow
 runs `cargo test --doc`.
@@ -1730,7 +1734,7 @@ currently copy-pasted four times in exactly one place.
 | `.github/actions/setup-exec/action.yml` | composite: python + uv + `uv sync --group test`, then **deletes** the Rust toolchain. Used by exec jobs. |
 | `.github/workflows/_build-target.yml` | reusable: one triple → one bundle (+ optional wheel/sdist artifact). Called by `ci.yml` and `auto-release.yml`. |
 | `.github/workflows/_run-tests.yml` | reusable: one triple × one suite → test execution. |
-| `ci-attestations.yml` | standalone client-optional lint attestation policy (`rust/all/lint` -> `ci.yml:lint`). |
+| `ci-attestations.yml` | standalone client-optional lint attestation policy (lanes `py-static` and `rust` -> `ci.yml:lint`). |
 | `.github/workflows/ci.yml` | push/PR/queue CI; main-only verified version-tag and release handoff. |
 | `.github/workflows/auto-release.yml` | tag push/tag-ref dispatch release entrypoint; sole caller allowed to pass `profile: release`. |
 | `ci/auto_tag.py` | exact push-range version comparison, immutable annotation and idempotent release dispatch. |

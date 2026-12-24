@@ -168,13 +168,11 @@ def clippy_argv(soldr: str, host_only: bool) -> list[str]:
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Run the lint suite.
 
-    `--static-only` skips clippy. CI splits the suite: the platform-independent
-    checks (banned imports, banned cross tools, cargo fmt, ruff) run once in
-    the `static` job, while
-    clippy runs once per target triple inside the build job, where that triple's
-    dependency graph is already compiled. Running the whole suite six times, as
-    the old per-platform workflows did, meant 6x ruff and 6x cargo fmt for
-    checks whose result cannot vary by platform.
+    `--static-only` skips clippy. CI's one `lint` job runs the suite in two
+    halves: these platform-independent checks (ruff, basedpyright, shellcheck,
+    repo guards) first, before any Rust toolchain exists, then a single
+    `soldr lint rust --check --cross-dylint` for fmt, Clippy and Dylint on every
+    declared target.
 
     `bash lint` (local, no flags) runs everything.
     Clippy runs on the host and then on every target `Cargo.toml` declares
@@ -227,8 +225,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     if check_banned_legacy_deletion() != 0:
         return 1
     # #637: soldr owns Apple/MSVC cross builds. Static-only by nature (it reads
-    # .github/ and ci/), so it belongs in the platform-independent half that CI
-    # runs once rather than per triple.
+    # .github/ and ci/), so it belongs in the platform-independent half that CI's
+    # `lint` job runs before its Rust half.
     if check_banned_cross_tools() != 0:
         return 1
     # #847: bundled skills have exactly one source of truth. Another source
@@ -288,9 +286,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
 
 
 # Cargo.toml's `[workspace.metadata.soldr.lint] extra` runs `bash lint
-# --static-only` so a bare host `soldr lint` (local-gate.toml's lint lanes)
-# covers the Static checks job. This run already did them, so its soldr child
-# tells that extra to stand down instead of repeating them.
+# --static-only` so a bare host `soldr lint` covers the static half of CI's
+# `lint` job. This run already did them, so its soldr child tells that extra to
+# stand down instead of repeating them; the hosted job sets the same marker.
 STATIC_DONE_ENV = "CLUD_LINT_STATIC_DONE"
 
 

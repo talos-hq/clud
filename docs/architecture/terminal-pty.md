@@ -166,16 +166,16 @@ in [testing-tiers.md](testing-tiers.md).
 
 ## Validation
 
-**Local (agents).** Run tests and lint only through `bosn ci`, which replays
-the workflow under act2 in an isolated engine
+**Local (agents).** Lint runs on the host, never under `bosn ci`; replay the
+Linux unit suite in an isolated engine
 ([ci.md § Local validation](ci.md#local-validation-before-remote-ci)):
 
 ```bash
-bosn ci run --workspace . --trigger pr --job static-checks --wait  # fmt, ruff, static guards
-bosn ci run --workspace . --trigger pr --wait               # adds Linux clippy, build, Rust + Python unit suites
+bash lint --host-only    # ruff, basedpyright, shellcheck, guards, then fmt, Clippy, Dylint
+bosn ci run --workspace . --trigger pr --job test-linux-x64-unit --wait  # build, Rust + Python unit suites
 ```
 
-Never run host `cargo`, `bash lint` or `bash test`. act cannot run Windows
+Never run bare host `cargo`. act cannot run Windows
 or macOS. Each run snapshots this checkout into its own engine, so it cannot
 test another checkout's tree, and the old act-only false failures are fixed:
 the wrapper's log test is gone with the wrapper, and the six
@@ -186,8 +186,8 @@ the rm guard (#1746).
 
 | PR label | Adds |
 |---|---|
-| *(none)* | Static checks, Linux x64 build + unit, and Dylint (which also compiles check-only for `x86_64-pc-windows-msvc` and `aarch64-apple-darwin`, so it catches macOS-only compile errors) |
-| `ci-windows` | Static checks plus the Windows x64 build, unit and integration lanes (fast Windows iteration) |
+| *(none)* | `Lint` (static checks, then fmt, Clippy and Dylint on all six targets, so it catches macOS-only compile errors) and Linux x64 build + unit |
+| `ci-windows` | Routine Linux x64 plus the Windows x64 build, unit and integration lanes (fast Windows iteration) |
 | `ci-macos` | Routine Linux x64 plus the macOS arm64 and x64 build, unit and integration lanes (fast macOS iteration) |
 | `ci-test` | Linux x64 integration plus Windows x64 |
 | `ci-full` | All six targets, including hosted macOS arm64 and x64 |
