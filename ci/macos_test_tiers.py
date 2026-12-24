@@ -406,6 +406,16 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "Unix gh broker client socket IPC",
     ),
     PartitionRule(
+        "gh_broker::service",
+        "macos_kernel",
+        "multi-threaded SQLite WAL fcntl locking (flaky under Darling)",
+    ),
+    PartitionRule(
+        "gh_broker::store",
+        "macos_kernel",
+        "multi-threaded SQLite WAL fcntl locking (flaky under Darling)",
+    ),
+    PartitionRule(
         "grind_facts",
         "macos_kernel",
         "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
@@ -589,6 +599,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "soul::tests",
         "macos_kernel",
         "fclonefileat/copyfile syscall (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "sqlite_open",
+        "macos_kernel",
+        "multi-threaded SQLite WAL fcntl locking (flaky under Darling)",
     ),
     PartitionRule(
         "sync::tests",
