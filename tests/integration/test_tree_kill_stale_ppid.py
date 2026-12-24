@@ -11,12 +11,12 @@ went *up* into the runner and killed pytest itself (exit 1, no summary).
 from __future__ import annotations
 
 import os
-import sys
 import time
 
 import psutil
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 from ._daemon_helpers import kill_process
@@ -24,7 +24,7 @@ from ._daemon_helpers import kill_process
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        sys.platform != "win32",
+        not IS_WINDOWS,
         reason="POSIX re-parents orphans, so a parent PID cannot go stale",
     ),
 ]

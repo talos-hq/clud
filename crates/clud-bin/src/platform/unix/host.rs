@@ -1,10 +1,4 @@
-//! Compile-time facts about the host, as constants neutral code can branch on.
-
-pub const WINDOWS: bool = false;
-pub const UNIX: bool = true;
-pub const LINUX: bool = cfg!(target_os = "linux");
-pub const MACOS: bool = cfg!(target_os = "macos");
-pub const AARCH64: bool = cfg!(target_arch = "aarch64");
+//! Shared POSIX CPU-feature probe used by `linux::host` and `macos::host`.
 
 /// x86_64 instruction set features commonly required by precompiled native
 /// runtimes (x86-64-v2/Bun baseline plus AVX/AVX2) that are absent on this
@@ -40,13 +34,4 @@ pub fn missing_x86_features() -> Vec<&'static str> {
     {
         Vec::new()
     }
-}
-
-/// Open file descriptors of this process (#3206), or `None` where there is no
-/// cheap view of them (everything but Linux).
-pub fn open_fd_count() -> Option<usize> {
-    if !LINUX {
-        return None;
-    }
-    std::fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
 }

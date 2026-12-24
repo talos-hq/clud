@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_LINUX
 from tests import process
 from tests.test_settings_authorization import _world
 
@@ -16,7 +17,7 @@ from tests.test_settings_authorization import _world
 pytestmark = pytest.mark.daemon
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="X11 native approval acceptance")
+@pytest.mark.skipif(not IS_LINUX, reason="X11 native approval acceptance")
 @pytest.mark.parametrize("action", ["approve", "cancel", "enter", "roots", "changed", "target"])
 def test_settings_authorization_native_window(tmp_path: Path, action: str) -> None:
     binary, env, repo, settings = _world(tmp_path)

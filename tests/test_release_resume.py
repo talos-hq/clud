@@ -9,6 +9,7 @@ import pytest
 from running_process import PIPE, RunningProcess
 
 from ci import release_resume
+from ci.platforms import IS_POSIX
 
 TAG = "v2.8.65"
 SHA = "a" * 40
@@ -280,7 +281,7 @@ def provenance_repo(tmp_path):
     return tmp_path, env, script, {"production": production, "model-data": model_data}
 
 
-@pytest.mark.skipif(os.name != "posix", reason="CI provenance executes on an Ubuntu runner")
+@pytest.mark.skipif(not IS_POSIX, reason="CI provenance executes on an Ubuntu runner")
 @pytest.mark.parametrize(
     ("field", "value", "success"),
     [

@@ -2,8 +2,8 @@
 //! `tests/integration/diagnostics/` that selects a host. Host-only test modules
 //! live in the concrete trees below.
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 mod windows;

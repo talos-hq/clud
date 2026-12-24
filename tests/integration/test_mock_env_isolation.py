@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import os
 import stat
-import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.integration._daemon_helpers import copy_launcher
 
@@ -38,7 +38,7 @@ def test_mock_env_launch_never_runs_mcp_venv_install_or_manifest_fetch(
     trap_dir.mkdir()
     marker = tmp_path / "uv-invocations.log"
 
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         trap_uv = trap_dir / "uv.cmd"
         trap_uv.write_text(
             f'@echo off\r\necho %* >> "{marker}"\r\nexit /b 99\r\n',

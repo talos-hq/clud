@@ -9,9 +9,17 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci.process import check_output
+
+
+@dataclass(frozen=True)
+class LegacyDeletionHit:
+    line: int
+    text: str
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PATTERN = re.compile(r"rm-(?:file|dir)|Bash\(rm\b")
@@ -19,9 +27,9 @@ PURGE_MARKER = "legacy-deletion-purge: allow"
 SKIP_SUFFIXES = (".lock", ".png", ".jpg", ".gif", ".ico", ".wasm", ".bin", ".b64")
 
 
-def scan(contents: str) -> list[tuple[int, str]]:
+def scan(contents: str) -> list[LegacyDeletionHit]:
     return [
-        (number, line.strip())
+        LegacyDeletionHit(number, line.strip())
         for number, line in enumerate(contents.splitlines(), start=1)
         if PATTERN.search(line) and PURGE_MARKER not in line
     ]
@@ -51,8 +59,8 @@ def main() -> int:
             contents = (ROOT / relative).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for number, line in scan(contents):
-            print(f"{relative}:{number}: retired deletion policy: {line}", file=sys.stderr)
+        for hit in scan(contents):
+            print(f"{relative}:{hit.line}: retired deletion policy: {hit.text}", file=sys.stderr)
             count += 1
     if count:
         print(f"{count} retired deletion-policy reference(s) found.", file=sys.stderr)

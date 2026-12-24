@@ -41,7 +41,7 @@ def test_selects_only_the_verified_executable(kind: str, binary: str) -> None:
     payload = archive_bytes(kind, [f"bin/{binary}", "../../unrelated"])
     name = "fixture.zip" if kind == "zip" else "fixture.tar.gz"
     result = install_glab.verified_binary(payload, name, hashlib.sha256(payload).hexdigest())
-    assert result == (binary, b"binary")
+    assert result == install_glab.VerifiedBinary(name=binary, data=b"binary")
 
 
 @pytest.mark.parametrize(("kind", "binary"), [("tar", "glab"), ("zip", "glab.exe")])

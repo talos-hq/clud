@@ -24,6 +24,13 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from ci.ci_types import JsonValue
+
+
+class JobAnnotations(dict[int, list[dict[str, JsonValue]]]):
+    """Mapping from GitHub check-run ID to its annotation objects."""
+
+
 PROVISIONING_ANNOTATION_NEEDLES: tuple[str, ...] = (
     "was not acquired by runner of type hosted",
     "due to capacity constraints",
@@ -164,8 +171,8 @@ def _fetch_attempt_jobs(repo: str, run_id: str, attempt: int, token: str) -> lis
     return jobs
 
 
-def _fetch_annotations(repo: str, jobs: list[dict], token: str) -> dict[int, list[dict]]:
-    result: dict[int, list[dict]] = {}
+def _fetch_annotations(repo: str, jobs: list[dict], token: str) -> JobAnnotations:
+    result = JobAnnotations()
     for job in jobs:
         job_id = job.get("id")
         if not isinstance(job_id, int) or not is_zero_step_provisioning_cancellation(job):

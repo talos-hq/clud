@@ -45,7 +45,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
+from ci.ci_types import StrBytesMap
 from ci.wheel_rewrite import rewrite_wheel
+
+
+@dataclass(frozen=True)
+class AuthenticodeStatus:
+    status: str
+    subject: str
+
 
 JSIGN_VERSION = "7.6"
 JSIGN_URL = (
@@ -254,9 +262,9 @@ def signature_problem(data: bytes, publisher: str | None) -> str | None:
     return None
 
 
-def wheel_pes(wheel: Path) -> dict[str, bytes]:
+def wheel_pes(wheel: Path) -> StrBytesMap:
     with zipfile.ZipFile(wheel) as archive:
-        return {n: archive.read(n) for n in archive.namelist() if is_pe_name(n)}
+        return StrBytesMap({n: archive.read(n) for n in archive.namelist() if is_pe_name(n)})
 
 
 def unsigned_members(pes: dict[str, bytes]) -> list[str]:
@@ -340,7 +348,7 @@ AUTHENTICODE_PS = (
 )
 
 
-def authenticode_status(path: Path) -> tuple[str, str]:
+def authenticode_status(path: Path) -> AuthenticodeStatus:
     """Windows' own verdict (chain, timestamp, hash) via Get-AuthenticodeSignature."""
     completed = process.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", AUTHENTICODE_PS],
@@ -350,7 +358,7 @@ def authenticode_status(path: Path) -> tuple[str, str]:
         check=True,
     )
     status, _, subject = completed.stdout.strip().partition("|")
-    return status, subject
+    return AuthenticodeStatus(status=status, subject=subject)
 
 
 def smoke_dist(dist_dir: Path, version: str | None) -> None:
@@ -363,7 +371,8 @@ def smoke_dist(dist_dir: Path, version: str | None) -> None:
                 path = Path(scratch) / str(index) / Path(name).name
                 path.parent.mkdir()
                 path.write_bytes(data)
-                status, subject = authenticode_status(path)
+                res = authenticode_status(path)
+                status, subject = res.status, res.subject
                 print(f"{status}: {wheel.name}:{name} [{subject}]")
                 if status != "Valid":
                     bad.append(f"  {wheel.name}:{name}: {status}")

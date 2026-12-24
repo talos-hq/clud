@@ -49,9 +49,11 @@ import socket
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
+from ci.ci_types import EnvDict, StrBytesMap
 from ci.sign_macos_release import (
     NOTARIZED_SOURCE,
     NotaryConfig,
@@ -65,6 +67,20 @@ from ci.sign_macos_release import (
     submit_for_notarization,
     wheel_machos,
 )
+
+
+@dataclass(frozen=True)
+class QuietOutput:
+    returncode: int
+    output: str
+
+
+@dataclass(frozen=True)
+class QuietNotaryOutput:
+    returncode: int
+    stdout: str
+    stderr: str
+
 
 APP_NAME = "Install clud.app"
 BUNDLE_ID = "com.talos-hq.clud.installer"
@@ -125,27 +141,27 @@ def info_plist(version: str) -> bytes:
     )
 
 
-def _quiet(command: list[str], **kwargs) -> tuple[int, str]:
+def _quiet(command: list[str], **kwargs) -> QuietOutput:
     """Run without echoing ``command`` (argv may hold a password)."""
     completed = process.run(command, capture_output=True, text=True, check=False, **kwargs)
-    return completed.returncode, f"{completed.stdout or ''}{completed.stderr or ''}"
+    return QuietOutput(completed.returncode, f"{completed.stdout or ''}{completed.stderr or ''}")
 
 
-def _quiet_notary(command: list[str]) -> tuple[int, str, str]:
+def _quiet_notary(command: list[str]) -> QuietNotaryOutput:
     completed = process.run(command, capture_output=True, text=True, check=False)
-    return completed.returncode, completed.stdout or "", completed.stderr or ""
+    return QuietNotaryOutput(completed.returncode, completed.stdout or "", completed.stderr or "")
 
 
 def _require(command: list[str], what: str, **kwargs) -> str:
-    code, output = _quiet(command, **kwargs)
-    if code != 0:
-        raise SigningError(f"{what} failed (exit {code}): {output.strip()}")
-    return output
+    res = _quiet(command, **kwargs)
+    if res.returncode != 0:
+        raise SigningError(f"{what} failed (exit {res.returncode}): {res.output.strip()}")
+    return res.output
 
 
-def thin_executables(dist_dir: Path) -> dict[str, bytes]:
+def thin_executables(dist_dir: Path) -> StrBytesMap:
     """The signed ``clud`` of each macOS wheel, keyed by its Mach-O arch."""
-    found: dict[str, bytes] = {}
+    found = StrBytesMap()
     for wheel in macos_wheels(dist_dir):
         clud = [
             data
@@ -192,7 +208,8 @@ def signing_keychain(config: SigningConfig, scratch: Path):
     password = secrets.token_hex(24)
     keychain = scratch / "clud-release.keychain-db"
     p12 = _private_file(scratch / "developer-id.p12", config.cert_p12)
-    code, listed = _quiet(["security", "list-keychains", "-d", "user"])
+    listed_res = _quiet(["security", "list-keychains", "-d", "user"])
+    code, listed = listed_res.returncode, listed_res.output
     previous = [line.strip().strip('"') for line in listed.splitlines() if line.strip()]
     _require(["security", "create-keychain", "-p", password, str(keychain)], "create-keychain")
     try:
@@ -304,7 +321,8 @@ def build_dmg(app: Path, output: Path, version: str, scratch: Path) -> None:
 
 
 def assess(target: Path, *args: str) -> str:
-    code, verdict = _quiet(["spctl", "--assess", *args, "-vv", str(target)], timeout=300)
+    spctl_res = _quiet(["spctl", "--assess", *args, "-vv", str(target)], timeout=300)
+    code, verdict = spctl_res.returncode, spctl_res.output
     print(f"spctl {target.name}: {verdict.strip()}")
     return verdict if code == 0 else ""
 
@@ -380,14 +398,16 @@ def ticket_service_blocked():
         _quiet(["sudo", "dscacheutil", "-flushcache"])
 
 
-def installer_env(home: Path) -> dict[str, str]:
-    return {
-        "HOME": str(home),
-        "SHELL": "/bin/zsh",
-        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-        "LANG": "en_US.UTF-8",
-    }
+def installer_env(home: Path) -> EnvDict:
+    return EnvDict(
+        {
+            "HOME": str(home),
+            "SHELL": "/bin/zsh",
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+            "LANG": "en_US.UTF-8",
+        }
+    )
 
 
 RESULT_SCHEMA = "clud-installer-result/v1"

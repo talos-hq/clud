@@ -18,6 +18,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ci.ci_types import JsonValue, StrIntMap
+
 DATASHEET_URL = "https://openrouter.ai/api/v1/models"
 ASSET_PATH = Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/server-settings.json"
 SECTION_KEY = "model_contexts"
@@ -37,7 +39,7 @@ class RefreshError(RuntimeError):
     """A datasheet row or response that must not be published."""
 
 
-def fetch_rows(timeout: float = 30.0) -> list[dict[str, Any]]:
+def fetch_rows(timeout: float = 30.0) -> list[dict[str, JsonValue]]:
     with urllib.request.urlopen(DATASHEET_URL, timeout=timeout) as response:
         document = json.load(response)
     if not isinstance(document, dict):
@@ -86,7 +88,7 @@ def _served_window(model_id: str, top_provider: Any) -> int | None:
     return served
 
 
-def normalize(rows: list[Any]) -> dict[str, int]:
+def normalize(rows: list[Any]) -> StrIntMap:
     """``{wire id: served window}`` sorted by wire id (deterministic diffs).
 
     The served window is ``min(context_length, top_provider.context_length)``
@@ -121,7 +123,7 @@ def normalize(rows: list[Any]) -> dict[str, int]:
         windows[model_id] = context
     if not windows:
         raise RefreshError("datasheet produced no context windows")
-    return dict(sorted(windows.items()))
+    return StrIntMap(sorted(windows.items()))
 
 
 def rewrite(document_text: str, windows: dict[str, int]) -> str:

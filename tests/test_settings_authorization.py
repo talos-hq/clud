@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_LINUX, IS_WINDOWS
 from tests import process
 
 
@@ -88,7 +88,7 @@ def test_harmless_settings_mentions_do_not_need_authority(tmp_path: Path, comman
     assert world[3].read_bytes() == original
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux missing-desktop refusal")
+@pytest.mark.skipif(not IS_LINUX, reason="Linux missing-desktop refusal")
 def test_controlled_settings_change_refuses_without_a_user_approval_surface(tmp_path: Path) -> None:
     binary, env, repo, settings = _world(tmp_path)
     original = settings.read_bytes()
@@ -271,7 +271,7 @@ def test_relative_settings_mutators_are_refused_from_home(tmp_path: Path, comman
     assert settings.read_bytes() == original
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX parent alias fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX parent alias fixture")
 def test_native_first_creation_through_parent_alias_is_refused(tmp_path: Path) -> None:
     binary, env, repo, _settings = _world(tmp_path)
     # A separate empty home models first creation without deleting any fixture.

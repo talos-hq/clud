@@ -27,9 +27,17 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci.banned_cross_tools import _strip_rust_comments
+
+
+@dataclass(frozen=True)
+class SkillSourceHit:
+    line: int
+    text: str
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,9 +81,9 @@ def _rs_files() -> list[Path]:
     return [p for p in sorted(crates.rglob("*.rs")) if p.is_file()]
 
 
-def scan_skill_includes(text: str) -> list[tuple[int, str]]:
+def scan_skill_includes(text: str) -> list[SkillSourceHit]:
     """Skill bodies embedded from anywhere but the canonical assets tree."""
-    violations: list[tuple[int, str]] = []
+    violations: list[SkillSourceHit] = []
     stripped = _strip_rust_comments(text)
     for number, (raw, line) in enumerate(
         # strict=True: `_strip_rust_comments` blanks comments character for
@@ -93,15 +101,15 @@ def scan_skill_includes(text: str) -> list[tuple[int, str]]:
             # the canonical prefix — a false positive on a legitimate path.
             normalized = re.sub(r"[\\/]+", "/", included)
             if CANONICAL_SKILL_DIR not in normalized:
-                violations.append((number, raw.strip()))
+                violations.append(SkillSourceHit(number, raw.strip()))
     return violations
 
 
-def scan_skill_writers(path: Path, text: str) -> list[tuple[int, str]]:
+def scan_skill_writers(path: Path, text: str) -> list[SkillSourceHit]:
     """Backend skills-dir paths built outside the allowlisted modules."""
     if path.name in SKILL_WRITER_ALLOWLIST:
         return []
-    violations: list[tuple[int, str]] = []
+    violations: list[SkillSourceHit] = []
     stripped = _strip_rust_comments(text)
     for number, (raw, line) in enumerate(
         # strict=True: `_strip_rust_comments` blanks comments character for
@@ -113,7 +121,7 @@ def scan_skill_writers(path: Path, text: str) -> list[tuple[int, str]]:
         if ALLOW_MARKER in raw:
             continue
         if SKILLS_PATH_RE.search(line):
-            violations.append((number, raw.strip()))
+            violations.append(SkillSourceHit(number, raw.strip()))
     return violations
 
 
@@ -138,24 +146,24 @@ def main() -> int:
             continue
         rel = path.relative_to(ROOT)
 
-        for number, line in scan_skill_includes(text):
+        for hit in scan_skill_includes(text):
             print(
-                f"{rel}:{number}: BANNED — embed skill bodies from "
+                f"{rel}:{hit.line}: BANNED — embed skill bodies from "
                 f"crates/clud-bin/{CANONICAL_SKILL_DIR} only (one source of "
                 f"truth, DD-039)",
                 file=sys.stderr,
             )
-            print(f"  {line}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total += 1
 
-        for number, line in scan_skill_writers(path, text):
+        for hit in scan_skill_writers(path, text):
             allowed = ", ".join(sorted(SKILL_WRITER_ALLOWLIST))
             print(
-                f"{rel}:{number}: BANNED — only {allowed} may build a backend "
+                f"{rel}:{hit.line}: BANNED — only {allowed} may build a backend "
                 f"skills path; a second installer is what #847 removed",
                 file=sys.stderr,
             )
-            print(f"  {line}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total += 1
 
     for found in scan_second_source_tree():

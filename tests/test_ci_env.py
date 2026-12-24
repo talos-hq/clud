@@ -92,8 +92,10 @@ def test_cargo_argv_falls_back_to_bare_cargo(monkeypatch) -> None:
 
 
 def test_clean_env_never_auto_configures_sccache(monkeypatch) -> None:
+    from ci import platforms as ci_platform
+
     monkeypatch.setattr(ci_env, "activate", lambda: None)
-    monkeypatch.setattr(ci_env.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     monkeypatch.setattr(ci_env, "toolchain_name", lambda: "1.94.1")
     monkeypatch.delenv("RUSTC_WRAPPER", raising=False)
     monkeypatch.setattr(

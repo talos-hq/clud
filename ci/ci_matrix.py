@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ci.ci_types import JsonValue
 from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
 
@@ -188,9 +189,14 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     return tier
 
 
-def apply_path_routing(
-    tier: Mode, event_name: str, selection: RouteSelection
-) -> tuple[Mode, bool, bool]:
+@dataclass(frozen=True)
+class PathRoutingResult:
+    tier: Mode
+    run_integration: bool
+    run_harness: bool
+
+
+def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -> PathRoutingResult:
     """Apply TEST-004 path-sensitive OS and Linux-suite routing (#3402).
 
     - Pull requests upgrade OS tiers when `selection.windows` or `selection.macos`
@@ -216,7 +222,7 @@ def apply_path_routing(
         run_integration = run_integration or bool(selection.integration)
         run_harness = run_harness or bool(selection.harness)
 
-    return effective, run_integration, run_harness
+    return PathRoutingResult(effective, run_integration, run_harness)
 
 
 def _read_checkout_file(path: str) -> str | None:
@@ -253,7 +259,7 @@ def selected(tier: Mode | TargetTier) -> list[Target]:
     raise ValueError(f"unsupported CI tier: {tier}")
 
 
-def build_matrix(targets: list[Target]) -> dict[str, list[dict[str, str]]]:
+def build_matrix(targets: list[Target]) -> dict[str, JsonValue]:
     """Build-side matrix: one entry per triple, all on the same Linux builder.
 
     Darwin used to need a fallback here: `vendor/whisper-rs-sys/build.rs:27-28`
@@ -275,7 +281,7 @@ def build_matrix(targets: list[Target]) -> dict[str, list[dict[str, str]]]:
     }
 
 
-def exec_matrix(targets: list[Target]) -> dict[str, list[dict[str, str]]]:
+def exec_matrix(targets: list[Target]) -> dict[str, JsonValue]:
     """Exec-side matrix: triple x suite, always on a native runner.
 
     Splitting unit and integration into separate jobs costs one extra bundle
@@ -290,7 +296,7 @@ def exec_matrix(targets: list[Target]) -> dict[str, list[dict[str, str]]]:
     }
 
 
-def release_matrix() -> dict[str, list[dict[str, object]]]:
+def release_matrix() -> dict[str, JsonValue]:
     """Release-side matrix: all six triples, wheel artifacts, no test bundle.
 
     Deliberately derived from the same TARGETS table -- and therefore the same
@@ -312,7 +318,7 @@ def release_matrix() -> dict[str, list[dict[str, object]]]:
     }
 
 
-def wheel_smoke_matrix() -> dict[str, list[dict[str, str]]]:
+def wheel_smoke_matrix() -> dict[str, JsonValue]:
     """Release-wheel install smoke (#1545): Linux native exec runners.
 
     Windows wheels skip the exec-bit contract (no Unix modes). macOS wheel
@@ -332,7 +338,7 @@ def wheel_smoke_matrix() -> dict[str, list[dict[str, str]]]:
     }
 
 
-def static_musl_matrix() -> dict[str, list[dict[str, str]]]:
+def static_musl_matrix() -> dict[str, JsonValue]:
     """Native Linux downloads built apart from the six PyPI wheel targets."""
     return {
         "include": [
@@ -350,11 +356,15 @@ def static_musl_matrix() -> dict[str, list[dict[str, str]]]:
     }
 
 
-def macos_only(matrix: dict[str, list[dict]]) -> dict[str, list[dict]]:
+def macos_only(matrix: dict[str, JsonValue]) -> dict[str, JsonValue]:
     """Keep the ``*-apple-darwin`` rows (the notarize_only proof run builds nothing else)."""
+    include = matrix["include"]
+    assert isinstance(include, list)
     return {
         "include": [
-            entry for entry in matrix["include"] if str(entry["target"]).endswith("-apple-darwin")
+            entry
+            for entry in include
+            if isinstance(entry, dict) and str(entry["target"]).endswith("-apple-darwin")
         ]
     }
 
@@ -442,9 +452,10 @@ def main(argv: list[str] | None = None) -> int:
         args.provenance_verified == "true",
     )
     selection = auto_routing(args.event_name, args.changed_files)
-    tier, run_linux_integration, run_linux_harness = apply_path_routing(
-        tier, args.event_name, selection
-    )
+    routed = apply_path_routing(tier, args.event_name, selection)
+    tier = routed.tier
+    run_linux_integration = routed.run_integration
+    run_linux_harness = routed.run_harness
     run_hosted_macos_arm = resolve_hosted_macos_arm(
         args.event_name,
         args.pr_labels,

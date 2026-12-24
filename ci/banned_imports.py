@@ -11,23 +11,44 @@ import ast
 import os
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+
+@dataclass(frozen=True)
+class BannedPattern:
+    pattern: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ImportViolation:
+    line: int
+    text: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class TreeKillViolation:
+    line: int
+    text: str
+
+
 # Patterns that indicate direct subprocess usage (banned in crates/)
-BANNED_PATTERNS: list[tuple[str, str]] = [
-    (r"\bstd::process::Command\b", "use running_process::NativeProcess instead"),
-    (r"\bprocess::Command\b", "use running_process::NativeProcess instead"),
-    (r"\bCommand::new\b", "use running_process::NativeProcess instead"),
-    (r"\bstd::process::Stdio\b", "use running_process StdinMode/StderrMode instead"),
-    (r"\bstd::process::Child\b", "use running_process::NativeProcess instead"),
-    (r"\bstd::process::Output\b", "use running_process::NativeProcess instead"),
-    (r"\buse std::process::\{", "use running_process instead of std::process"),
+BANNED_PATTERNS: list[BannedPattern] = [
+    BannedPattern(r"\bstd::process::Command\b", "use running_process::NativeProcess instead"),
+    BannedPattern(r"\bprocess::Command\b", "use running_process::NativeProcess instead"),
+    BannedPattern(r"\bCommand::new\b", "use running_process::NativeProcess instead"),
+    BannedPattern(r"\bstd::process::Stdio\b", "use running_process StdinMode/StderrMode instead"),
+    BannedPattern(r"\bstd::process::Child\b", "use running_process::NativeProcess instead"),
+    BannedPattern(r"\bstd::process::Output\b", "use running_process::NativeProcess instead"),
+    BannedPattern(r"\buse std::process::\{", "use running_process instead of std::process"),
     # Tokio's async process API is also banned — running-process is the
     # single chokepoint. If async is needed, extend running-process.
-    (r"\btokio::process\b", "use running_process::NativeProcess instead"),
-    (r"\buse tokio::process\b", "use running_process instead of tokio::process"),
+    BannedPattern(r"\btokio::process\b", "use running_process::NativeProcess instead"),
+    BannedPattern(r"\buse tokio::process\b", "use running_process instead of tokio::process"),
 ]
 
 # Only std::process::exit is allowed (it's not subprocess spawning)
@@ -141,9 +162,9 @@ def _rust_code_only(content: str) -> str:  # noqa: C901
     return "".join(out)
 
 
-def scan_file(path: Path) -> list[tuple[int, str, str]]:  # noqa: C901
-    """Scan a single file for banned patterns. Returns (line_num, line, reason)."""
-    violations: list[tuple[int, str, str]] = []
+def scan_file(path: Path) -> list[ImportViolation]:  # noqa: C901
+    """Scan a single file for banned patterns."""
+    violations: list[ImportViolation] = []
     try:
         content = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -163,9 +184,9 @@ def scan_file(path: Path) -> list[tuple[int, str, str]]:  # noqa: C901
                 command_builders.add(match.group("name"))
             previous_line = line
             continue
-        for pattern, reason in BANNED_PATTERNS:
-            if re.search(pattern, stripped):
-                violations.append((line_num, stripped, reason))
+        for rule in BANNED_PATTERNS:
+            if re.search(rule.pattern, stripped):
+                violations.append(ImportViolation(line_num, stripped, rule.reason))
                 break  # One violation per line is enough
         previous_line = line
 
@@ -179,12 +200,14 @@ def scan_file(path: Path) -> list[tuple[int, str, str]]:  # noqa: C901
             for match in raw_execution.finditer(code_only):
                 line_num = code_only.count("\n", 0, match.start()) + 1
                 line = content.splitlines()[line_num - 1].strip()
-                violations.append((line_num, line, "hand std::process::Command to running_process"))
+                violations.append(
+                    ImportViolation(line_num, line, "hand std::process::Command to running_process")
+                )
 
     return violations
 
 
-def scan_platform_tree_kills(path: Path) -> list[tuple[int, str]]:
+def scan_platform_tree_kills(path: Path) -> list[TreeKillViolation]:
     """Reject direct platform tree-kill command arguments, not prose mentions."""
     try:
         content = path.read_text(encoding="utf-8")
@@ -193,7 +216,7 @@ def scan_platform_tree_kills(path: Path) -> list[tuple[int, str]]:
         return []
 
     lines = content.splitlines()
-    violations: list[tuple[int, str]] = []
+    violations: list[TreeKillViolation] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -206,7 +229,7 @@ def scan_platform_tree_kills(path: Path) -> list[tuple[int, str]]:
             if BANNED_PLATFORM_TREE_KILL_RE.fullmatch(first.value):
                 line_num = first.lineno
                 line = lines[line_num - 1].strip()
-                violations.append((line_num, line))
+                violations.append(TreeKillViolation(line_num, line))
     return violations
 
 
@@ -247,7 +270,7 @@ def iter_python_files() -> list[Path]:
     return sorted(paths)
 
 
-def scan_python_file(path: Path) -> list[tuple[int, str, str]]:
+def scan_python_file(path: Path) -> list[ImportViolation]:
     """Reject Python's raw subprocess module in product tooling."""
     try:
         content = path.read_text(encoding="utf-8")
@@ -256,7 +279,7 @@ def scan_python_file(path: Path) -> list[tuple[int, str, str]]:
         return []
 
     lines = content.splitlines()
-    violations: list[tuple[int, str, str]] = []
+    violations: list[ImportViolation] = []
     seen: set[int] = set()
     for node in ast.walk(tree):
         lineno: int | None = None
@@ -273,7 +296,9 @@ def scan_python_file(path: Path) -> list[tuple[int, str, str]]:
             continue
         seen.add(lineno)
         line = lines[lineno - 1].strip() if lineno <= len(lines) else ""
-        violations.append((lineno, line, "use the Python running_process package instead"))
+        violations.append(
+            ImportViolation(lineno, line, "use the Python running_process package instead")
+        )
     return violations
 
 
@@ -385,26 +410,26 @@ def main() -> int:
         if path.name in exempt:
             continue
         violations = scan_file(path)
-        for line_num, line, reason in violations:
+        for hit in violations:
             rel = path.relative_to(ROOT)
-            print(f"{rel}:{line_num}: BANNED — {reason}", file=sys.stderr)
-            print(f"  {line}", file=sys.stderr)
+            print(f"{rel}:{hit.line}: BANNED — {hit.reason}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total_violations += 1
 
     python_files = iter_python_files()
     for path in python_files:
-        for line_num, line, reason in scan_python_file(path):
+        for hit in scan_python_file(path):
             rel = path.relative_to(ROOT)
-            print(f"{rel}:{line_num}: BANNED â€” {reason}", file=sys.stderr)
-            print(f"  {line}", file=sys.stderr)
+            print(f"{rel}:{hit.line}: BANNED â€” {hit.reason}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total_violations += 1
-        for line_num, line in scan_platform_tree_kills(path):
+        for kill_hit in scan_platform_tree_kills(path):
             rel = path.relative_to(ROOT)
             print(
-                f"{rel}:{line_num}: BANNED — use running-process cross-platform tree cleanup",
+                f"{rel}:{kill_hit.line}: BANNED — use running-process cross-platform tree cleanup",
                 file=sys.stderr,
             )
-            print(f"  {line}", file=sys.stderr)
+            print(f"  {kill_hit.text}", file=sys.stderr)
             total_violations += 1
 
     if total_violations > 0:

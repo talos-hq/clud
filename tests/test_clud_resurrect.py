@@ -5,11 +5,12 @@ import os
 import shutil
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
 def _clud_binary() -> str:
-    exe = "clud.exe" if os.name == "nt" else "clud"
+    exe = "clud.exe" if IS_WINDOWS else "clud"
     return os.environ.get("CLUD_TEST_BINARY") or str(
         Path(__file__).resolve().parents[1] / "target" / "debug" / exe
     )
@@ -115,7 +116,7 @@ def test_resurrect_codex_hook_capture_e2e(tmp_path: Path) -> None:
     db_path = tmp_path / "data.redb"
     proj_dir = tmp_path / "codex-proj"
     proj_dir.mkdir()
-    scan_name = "clud-cmd-scan.exe" if os.name == "nt" else "clud-cmd-scan"
+    scan_name = "clud-cmd-scan.exe" if IS_WINDOWS else "clud-cmd-scan"
     sibling_scan = Path(binary).with_name(scan_name)
     if sibling_scan.is_file():
         scan_bin = sibling_scan

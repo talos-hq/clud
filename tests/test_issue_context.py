@@ -1,10 +1,11 @@
 """Issue context stays bounded while retaining deliberate continuation (#2229)."""
 
 import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
+
+from ci.platforms import IS_MACOS, IS_WINDOWS
 
 TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/issue_context.py"
 
@@ -127,7 +128,7 @@ def test_comment_listing_cursor_and_missing_comment(issue_context):
         issue_context.render_snapshot(snapshot, "comment:999")
 
 
-@pytest.mark.skipif(sys.platform in {"win32", "darwin"}, reason="ACL checks pending")
+@pytest.mark.skipif((IS_WINDOWS or IS_MACOS), reason="ACL checks pending")
 def test_snapshot_roundtrip_refresh_and_failure(issue_context, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("CLUD_TOOL_OUTPUT_DIR", str(tmp_path))
     old = {
@@ -180,7 +181,7 @@ def test_snapshot_roundtrip_refresh_and_failure(issue_context, monkeypatch, tmp_
     assert "private old" not in captured.err
 
 
-@pytest.mark.skipif(sys.platform in {"win32", "darwin"}, reason="ACL checks pending")
+@pytest.mark.skipif((IS_WINDOWS or IS_MACOS), reason="ACL checks pending")
 def test_artifact_symlink_is_rejected(issue_context, monkeypatch, tmp_path):
     monkeypatch.setenv("CLUD_TOOL_OUTPUT_DIR", str(tmp_path))
     snapshot = {
@@ -355,7 +356,7 @@ def test_text_continuation_never_reuses_unchanged_offset(issue_context):
         issue_context.render_snapshot(snapshot, "comment:1", 0, 512)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only privacy gate")
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only privacy gate")
 def test_windows_fails_before_fetch(issue_context, monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(issue_context, "fetch_snapshot", lambda *args: calls.append(args))

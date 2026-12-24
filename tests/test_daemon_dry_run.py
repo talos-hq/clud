@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
@@ -31,7 +32,7 @@ def test_daemon_dry_run_reports_intent_without_state_changes(
         else Path(__file__).resolve().parents[1]
         / "target"
         / "debug"
-        / ("clud.exe" if os.name == "nt" else "clud")
+        / ("clud.exe" if IS_WINDOWS else "clud")
     ).resolve()
     assert binary.is_file(), "build the fixed binary or set CLUD_TEST_BINARY"
     state = tmp_path / "state"

@@ -1,27 +1,9 @@
-//! Unix half of `crate::rm_guard`: mount points are found from
-//! `/proc/self/mountinfo` on Linux and from device-number boundaries
-//! everywhere (the only signal on macOS).
+//! Shared POSIX helpers for `crate::rm_guard`: device-number mount-boundary
+//! detection used by both Linux (fallback) and macOS.
 
 use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
-pub fn is_mount_point(path: &Path) -> bool {
-    if std::fs::read_to_string("/proc/self/mountinfo")
-        .is_ok_and(|contents| mountinfo_has_path(path, &contents))
-    {
-        return true;
-    }
-    device_boundary(path)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn is_mount_point(path: &Path) -> bool {
-    device_boundary(path)
-}
-
-fn device_boundary(path: &Path) -> bool {
+pub(in crate::platform) fn device_boundary(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Ok(meta), Some(parent)) = (std::fs::metadata(path), path.parent()) else {
         return false;
@@ -29,47 +11,7 @@ fn device_boundary(path: &Path) -> bool {
     std::fs::metadata(parent).is_ok_and(|p| meta.dev() != p.dev())
 }
 
-#[cfg(target_os = "linux")]
-fn mountinfo_has_path(path: &Path, contents: &str) -> bool {
-    contents
-        .lines()
-        .filter_map(mountinfo_path)
-        .any(|mounted| mounted == path)
-}
-
-#[cfg(target_os = "linux")]
-fn mountinfo_has_descendant(path: &Path, contents: &str) -> bool {
-    contents
-        .lines()
-        .filter_map(mountinfo_path)
-        .any(|mounted| mounted != path && mounted.starts_with(path))
-}
-
-#[cfg(target_os = "linux")]
-fn mountinfo_path(line: &str) -> Option<PathBuf> {
-    let encoded = line.split_whitespace().nth(4)?;
-    let decoded = encoded
-        .replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\");
-    Some(PathBuf::from(decoded))
-}
-
-#[cfg(target_os = "linux")]
-pub fn contains_nested_mount(path: &Path) -> Result<bool, String> {
-    match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(contents) => Ok(mountinfo_has_descendant(path, &contents)),
-        Err(_) => device_boundary_within(path),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn contains_nested_mount(path: &Path) -> Result<bool, String> {
-    device_boundary_within(path)
-}
-
-fn device_boundary_within(path: &Path) -> Result<bool, String> {
+pub(in crate::platform) fn device_boundary_within(path: &Path) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt;
     let root_dev = std::fs::metadata(path)
         .map_err(|error| format!("cannot inspect deletion tree {path:?}: {error}"))?
@@ -96,40 +38,7 @@ fn device_boundary_within(path: &Path) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use super::{mountinfo_has_descendant, mountinfo_has_path};
     use crate::rm_guard::{find_handoff, find_handoff_with};
-    #[cfg(target_os = "linux")]
-    use std::path::Path;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn bind_mount_on_same_device_is_still_a_mount_point() {
-        let mountinfo = "36 25 8:1 /source /tmp/fixture/inner rw - ext4 /dev/sda1 rw\n";
-        assert!(mountinfo_has_path(
-            Path::new("/tmp/fixture/inner"),
-            mountinfo
-        ));
-        assert!(!mountinfo_has_path(Path::new("/tmp/fixture"), mountinfo));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_recursive_parent_detects_same_device_nested_bind_mounts() {
-        let mountinfo = "36 25 8:1 /source /tmp/fixture/inner rw - ext4 /dev/sda1 rw\n";
-        assert!(mountinfo_has_descendant(
-            Path::new("/tmp/fixture"),
-            mountinfo
-        ));
-        assert!(!mountinfo_has_descendant(
-            Path::new("/tmp/fixture/inner"),
-            mountinfo
-        ));
-        assert!(!mountinfo_has_descendant(
-            Path::new("/tmp/other"),
-            mountinfo
-        ));
-    }
 
     /// #1746: an alias that had to be a symlink (binary and session shim
     /// directory on different filesystems) runs as `clud`, so only the

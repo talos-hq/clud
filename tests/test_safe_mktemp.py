@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
@@ -40,7 +40,7 @@ def test_existing_path_fails_and_records_nothing(tmp_path: Path) -> None:
     result = _run(tmp_path, str(existing))
     assert result.returncode != 0, result
     assert result.stdout == ""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         assert "already exists" in result.stderr
     assert (existing / "keep.txt").read_text(encoding="utf-8") == "keep"
     # The daemon was never asked: no state directory was created.
@@ -60,7 +60,7 @@ def test_without_a_session_nothing_is_created(tmp_path: Path) -> None:
 
 
 def test_windows_refuses_plainly(tmp_path: Path) -> None:
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return
     result = _run(tmp_path, str(tmp_path / "scratch"))
     assert result.returncode == 2, result

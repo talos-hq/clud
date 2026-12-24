@@ -31,9 +31,9 @@ A crate's boundary is `src/platform/`, directly under `src`:
 ```
 src/platform/mod.rs        the only selector: cfg'd `mod` + `pub use`
 src/platform/windows/      concrete Windows tree
-src/platform/unix/         concrete Unix tree (Linux and macOS; may use
-                           cfg(target_os) internally)
-src/platform/linux/, macos/  reserved for trees selected separately
+src/platform/linux/        concrete Linux tree (re-exports shared POSIX from unix/)
+src/platform/macos/        concrete macOS tree (re-exports shared POSIX from unix/)
+src/platform/unix/         shared pure-POSIX helpers (no target_os branching)
 ```
 
 A test suite may hold a boundary at any depth under `tests/`, such as

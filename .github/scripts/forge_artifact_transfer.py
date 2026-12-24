@@ -32,9 +32,11 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
 
 from running_process import PIPE, STDOUT, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 CHUNK_SIZE = 64 * 1024
 VALID_PRIORITIES = ("high", "normal", "low")
@@ -248,7 +250,7 @@ def _optional_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _first_int(mapping: dict[object, object], *keys: str) -> int:
+def _first_int(mapping: dict[str, JsonValue], *keys: str) -> int:
     for key in keys:
         val = _optional_int(mapping.get(key))
         if val is not None:
@@ -393,7 +395,7 @@ def _init_direct_r2_session(
     file_digest: FileDigest,
     ttl_secs: int | None,
 ) -> DirectR2Session | None:
-    payload: dict[str, object] = {
+    payload: dict[str, JsonValue] = {
         "size_bytes": file_digest.size_bytes,
         "sha256": file_digest.sha256,
         "content_type": "application/octet-stream",
@@ -430,7 +432,20 @@ def _init_direct_r2_session(
     )
 
 
-def _put_direct_r2_part_once(tar_path: Path, part: DirectR2Part) -> tuple[int, str | None, str]:
+@dataclass(frozen=True)
+class DirectR2PutResponse:
+    status: int
+    etag: str | None
+    body: str
+
+
+@dataclass(frozen=True)
+class DirectR2PutAttempt:
+    completed: DirectR2CompletedPart | None
+    error: str | None
+
+
+def _put_direct_r2_part_once(tar_path: Path, part: DirectR2Part) -> DirectR2PutResponse:
     parsed = urllib.parse.urlparse(part.url)
     conn = _open_http_conn(parsed, timeout=300.0)
     path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
@@ -452,25 +467,26 @@ def _put_direct_r2_part_once(tar_path: Path, part: DirectR2Part) -> tuple[int, s
         body = resp.read().decode("utf-8", "replace")
         raw_etag = resp.getheader("ETag")
         etag = raw_etag.strip() if isinstance(raw_etag, str) and raw_etag.strip() else None
-        return resp.status, etag, body
+        return DirectR2PutResponse(status=resp.status, etag=etag, body=body)
     finally:
         conn.close()
 
 
-def _attempt_direct_r2_part_put(
-    tar_path: Path, part: DirectR2Part
-) -> tuple[DirectR2CompletedPart | None, str | None]:
+def _attempt_direct_r2_part_put(tar_path: Path, part: DirectR2Part) -> DirectR2PutAttempt:
     try:
-        status, etag, body = _put_direct_r2_part_once(tar_path, part)
+        resp = _put_direct_r2_part_once(tar_path, part)
     except (OSError, http.client.HTTPException) as exc:
-        return None, f"network error: {exc}"
-    if 200 <= status < 300:
-        if etag:
-            return DirectR2CompletedPart(part_number=part.part_number, etag=etag), None
-        return None, "missing ETag header"
-    if status in (400, 403, 404, 413):
-        raise RuntimeError(f"direct-r2 part {part.part_number} HTTP {status}: {body}")
-    return None, f"HTTP {status}: {body}"
+        return DirectR2PutAttempt(completed=None, error=f"network error: {exc}")
+    if 200 <= resp.status < 300:
+        if resp.etag:
+            return DirectR2PutAttempt(
+                completed=DirectR2CompletedPart(part_number=part.part_number, etag=resp.etag),
+                error=None,
+            )
+        return DirectR2PutAttempt(completed=None, error="missing ETag header")
+    if resp.status in (400, 403, 404, 413):
+        raise RuntimeError(f"direct-r2 part {part.part_number} HTTP {resp.status}: {resp.body}")
+    return DirectR2PutAttempt(completed=None, error=f"HTTP {resp.status}: {resp.body}")
 
 
 def _upload_direct_r2_part(
@@ -484,10 +500,10 @@ def _upload_direct_r2_part(
     backoff = DIRECT_R2_INITIAL_BACKOFF_SECS if initial_backoff is None else initial_backoff
     last_err = "unknown error"
     for attempt in range(retries + 1):
-        done, err = _attempt_direct_r2_part_put(tar_path, part)
-        if done is not None:
-            return done
-        last_err = err or last_err
+        outcome = _attempt_direct_r2_part_put(tar_path, part)
+        if outcome.completed is not None:
+            return outcome.completed
+        last_err = outcome.error or last_err
         if attempt < retries:
             time.sleep(backoff)
             backoff = min(backoff * 2.0, DIRECT_R2_MAX_BACKOFF_SECS)
@@ -526,7 +542,7 @@ def _complete_direct_r2_upload(
     completed_parts: list[DirectR2CompletedPart],
     file_digest: FileDigest,
 ) -> UploadResult:
-    payload: dict[str, object] = {
+    payload: dict[str, JsonValue] = {
         "upload_id": session.upload_id,
         "r2_upload_id": session.r2_upload_id,
         "parts": [{"part_number": p.part_number, "etag": p.etag} for p in completed_parts],

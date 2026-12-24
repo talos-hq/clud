@@ -35,6 +35,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 WIRE_MODEL = "xiaomi/mimo-v2.6-flash"
@@ -203,7 +204,7 @@ def _claude_command() -> str | None:
     if override:
         return override
     resolved = shutil.which("claude")
-    if resolved is None or os.name != "nt":
+    if resolved is None or not IS_WINDOWS:
         return resolved
     # npm exposes a .cmd wrapper, while running-process deliberately launches
     # executables without an implicit shell. Prefer Claude Code's adjacent

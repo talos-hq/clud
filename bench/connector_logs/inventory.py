@@ -17,6 +17,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ci.ci_types import JsonValue, StrIntMap
+
+
+@dataclass(frozen=True)
+class TranscriptCandidate:
+    delta_seconds: float
+    transcript: TranscriptInventory
+
+
 CONNECTOR_MODEL_PREFIXES = {
     "codex": ("gpt-", "codex"),
     "deepseek": ("deepseek-",),
@@ -55,9 +64,9 @@ class TranscriptInventory:
     providers: list[str] = field(default_factory=list)
     models: list[str] = field(default_factory=list)
     assistant_records: int = 0
-    api_error_statuses: dict[str, int] = field(default_factory=dict)
-    error_labels: dict[str, int] = field(default_factory=dict)
-    stop_reasons: dict[str, int] = field(default_factory=dict)
+    api_error_statuses: StrIntMap = field(default_factory=StrIntMap)
+    error_labels: StrIntMap = field(default_factory=StrIntMap)
+    stop_reasons: StrIntMap = field(default_factory=StrIntMap)
     malformed_lines: int = 0
 
     @property
@@ -72,13 +81,13 @@ class BridgeInventory:
     start: datetime | None
     records: int = 0
     malformed_lines: int = 0
-    events: dict[str, int] = field(default_factory=dict)
-    reasons: dict[str, int] = field(default_factory=dict)
-    kinds: dict[str, int] = field(default_factory=dict)
-    downstream_statuses: dict[str, int] = field(default_factory=dict)
-    upstream_statuses: dict[str, int] = field(default_factory=dict)
-    classes: dict[str, int] = field(default_factory=dict)
-    codes: dict[str, int] = field(default_factory=dict)
+    events: StrIntMap = field(default_factory=StrIntMap)
+    reasons: StrIntMap = field(default_factory=StrIntMap)
+    kinds: StrIntMap = field(default_factory=StrIntMap)
+    downstream_statuses: StrIntMap = field(default_factory=StrIntMap)
+    upstream_statuses: StrIntMap = field(default_factory=StrIntMap)
+    classes: StrIntMap = field(default_factory=StrIntMap)
+    codes: StrIntMap = field(default_factory=StrIntMap)
     contamination_reasons: list[str] = field(default_factory=list)
     attribution: str = "unattributed"
     providers: list[str] = field(default_factory=list)
@@ -141,8 +150,8 @@ def safe_http_status(value: Any) -> str | None:
     return text
 
 
-def _counter_dict(counter: Counter[str]) -> dict[str, int]:
-    return dict(sorted(counter.items()))
+def _counter_dict(counter: Counter[str]) -> StrIntMap:
+    return StrIntMap(sorted(counter.items()))
 
 
 def inventory_transcript(path: Path, project: Path) -> TranscriptInventory:  # noqa: C901
@@ -322,22 +331,22 @@ def attribute_bridge(
     if bridge.start is None:
         bridge.attribution = "invalid_start"
         return
-    candidates: list[tuple[float, TranscriptInventory]] = []
+    candidates: list[TranscriptCandidate] = []
     for transcript in transcripts:
         if not transcript.usable or transcript.start is None:
             continue
         delta = abs((bridge.start - transcript.start).total_seconds())
         if delta <= window_seconds:
-            candidates.append((delta, transcript))
+            candidates.append(TranscriptCandidate(delta, transcript))
     if not candidates:
         bridge.attribution = "unattributed"
         return
 
-    best_delta = min(delta for delta, _ in candidates)
+    best_delta = min(item.delta_seconds for item in candidates)
     # Several transcript files can be created by the same harness launch. Keep
     # candidates in the same one-second start cluster, not every loose match in
     # the caller's correlation window.
-    nearest = [item for delta, item in candidates if delta <= best_delta + 1.0]
+    nearest = [item.transcript for item in candidates if item.delta_seconds <= best_delta + 1.0]
     bridge.providers = sorted({provider for item in nearest for provider in item.providers})
     bridge.transcript_ids = sorted(item.session_id for item in nearest)
     bridge.start_delta_seconds = round(best_delta, 3)
@@ -364,7 +373,7 @@ def iso(value: datetime | None) -> str | None:
     return value.isoformat().replace("+00:00", "Z") if value is not None else None
 
 
-def json_ready(value: TranscriptInventory | BridgeInventory) -> dict[str, Any]:
+def json_ready(value: TranscriptInventory | BridgeInventory) -> dict[str, JsonValue]:
     result = asdict(value)
     result["start"] = iso(value.start)
     if isinstance(value, TranscriptInventory):
@@ -450,11 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     project = args.project.resolve()
-    cutoff = (
-        datetime.now(tz=UTC) - timedelta(days=args.since_days)
-        if args.since_days > 0
-        else None
-    )
+    cutoff = datetime.now(tz=UTC) - timedelta(days=args.since_days) if args.since_days > 0 else None
 
     transcript_paths = discover_transcripts(args.claude_root, project)
     transcripts = [inventory_transcript(path, project) for path in transcript_paths]

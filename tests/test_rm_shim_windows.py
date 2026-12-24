@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import session_env
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only shim cases")
+pytestmark = pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only shim cases")
 
 
 def test_catastrophe_floor_never_reaches_the_recording_handoff(tmp_path: Path) -> None:

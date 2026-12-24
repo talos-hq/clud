@@ -46,6 +46,7 @@ from pathlib import Path
 
 from ci import process
 from ci.attest import OutcomeKind, classify_outcome
+from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_SLUG = "talos-hq/clud"
@@ -132,9 +133,9 @@ def remote_gate_argv(remote_gate: Path, repo_root: Path, env: Mapping[str, str])
     ]
 
 
-def attest_environment(env: Mapping[str, str], *, use_remote_soldr: bool) -> dict[str, str]:
+def attest_environment(env: Mapping[str, str], *, use_remote_soldr: bool) -> EnvDict:
     """Environment for child steps: enable paired soldr remote builds when requested."""
-    out = dict(env)
+    out = EnvDict(env)
     if use_remote_soldr:
         out.setdefault("SOLDR_REMOTE_BUILD", "1")
         out["CLUD_ATTEST_SOLDR_REMOTE"] = "1"
@@ -191,9 +192,15 @@ def refusal(branch: str, dirty: bool) -> str | None:
     return None
 
 
-def _out(argv: Sequence[str]) -> tuple[int, str]:
+@dataclass(frozen=True)
+class CommandOutput:
+    returncode: int
+    stdout: str
+
+
+def _out(argv: Sequence[str]) -> CommandOutput:
     res = process.run(list(argv), cwd=ROOT, capture_output=True, text=True, check=False)
-    return res.returncode, (res.stdout or "").strip()
+    return CommandOutput(returncode=res.returncode, stdout=(res.stdout or "").strip())
 
 
 def _step(argv: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
@@ -260,8 +267,8 @@ def main(
         return 2
     environ = os.environ if env is None else env
     root = ROOT if repo_root is None else repo_root
-    _, branch = _out(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-    _, status = _out(["git", "status", "--porcelain", "--untracked-files=no"])
+    branch = _out(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout
+    status = _out(["git", "status", "--porcelain", "--untracked-files=no"]).stdout
     why = refusal(branch, bool(status))
     if why:
         print(f"./push: {why}", file=sys.stderr)
@@ -305,9 +312,9 @@ def _execute_steps(
             print(f"./push: would run {step.name}: {' '.join(step.argv)}")
             continue
         if step.name == "pr":
-            code, url = _out(["gh", "pr", "view", branch, "--json", "url", "-q", ".url"])
-            if code == 0 and url:
-                print(f"./push: PR {url}")
+            res = _out(["gh", "pr", "view", branch, "--json", "url", "-q", ".url"])
+            if res.returncode == 0 and res.stdout:
+                print(f"./push: PR {res.stdout}")
                 continue
         code = run(step.argv)
         if code != 0:

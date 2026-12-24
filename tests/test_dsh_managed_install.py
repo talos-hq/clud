@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +20,7 @@ from typing import ClassVar
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests.process import run as run_process
 
 DSH_VERSION = "0.2.0-rc.2"
@@ -53,7 +53,7 @@ def installed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
     for name in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY"):
         env.pop(name, None)
     env["HOME"] = str(home)
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         env["USERPROFILE"] = str(home)
         env.pop("LOCALAPPDATA", None)
     env["CLUD_INTEGRATION_TESTS"] = "1"
@@ -88,7 +88,7 @@ def _prefix(env: dict[str, str]) -> Path:
 
 def test_install_is_private_pinned_and_idempotent(installed: dict[str, str]) -> None:
     prefix = _prefix(installed)
-    launcher = prefix / "node_modules" / ".bin" / ("dsh.cmd" if sys.platform == "win32" else "dsh")
+    launcher = prefix / "node_modules" / ".bin" / ("dsh.cmd" if IS_WINDOWS else "dsh")
     assert launcher.is_file()
     assert (prefix / "node_modules" / "node").is_dir(), "private Node runtime"
     staging = [p.name for p in prefix.parent.iterdir() if ".staging-" in p.name]

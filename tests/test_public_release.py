@@ -173,27 +173,33 @@ def test_verify_rollback_waits_out_fastly_cdn_ttl_after_origin_converges(monkeyp
     ):
         # Cache-busted origin already reflects restored 2.8.78 immediately.
         if cache_bust is not None:
-            return (
-                {"channels": {"latest-stable": "2.8.78"}},
-                "origin-sha",
-                {"url": f"{url}?_cb={cache_bust}", "age": "0", "x-cache": "MISS"},
+            return public_release.PublicCatalog(
+                document={"channels": {"latest-stable": "2.8.78"}},
+                sha256="origin-sha",
+                meta=public_release.StrMap(
+                    {"url": f"{url}?_cb={cache_bust}", "age": "0", "x-cache": "MISS"}
+                ),
             )
         # Canonical CDN URL serves stale 2.8.86 for 180s (Fastly max-age=600), then flips.
         if now[0] < 180.0:
-            return (
-                {"channels": {"latest-stable": "2.8.86"}},
-                "stale-sha",
-                {
-                    "url": url,
-                    "age": str(int(420 + now[0])),
-                    "x-cache": "HIT",
-                    "cache-control": "max-age=600",
-                },
+            return public_release.PublicCatalog(
+                document={"channels": {"latest-stable": "2.8.86"}},
+                sha256="stale-sha",
+                meta=public_release.StrMap(
+                    {
+                        "url": url,
+                        "age": str(int(420 + now[0])),
+                        "x-cache": "HIT",
+                        "cache-control": "max-age=600",
+                    }
+                ),
             )
-        return (
-            {"channels": {"latest-stable": "2.8.78"}},
-            "fresh-sha",
-            {"url": url, "age": "0", "x-cache": "MISS", "cache-control": "max-age=600"},
+        return public_release.PublicCatalog(
+            document={"channels": {"latest-stable": "2.8.78"}},
+            sha256="fresh-sha",
+            meta=public_release.StrMap(
+                {"url": url, "age": "0", "x-cache": "MISS", "cache-control": "max-age=600"}
+            ),
         )
 
     monkeypatch.setattr(public_release, "public_catalog_with_meta", fake_catalog_with_meta)
@@ -226,10 +232,10 @@ def test_verify_rollback_fails_fast_when_origin_itself_is_wrong(monkeypatch) -> 
     monkeypatch.setattr(
         public_release,
         "public_catalog_with_meta",
-        lambda *, url=public_release.ONLINE_URL, cache_bust=None: (
-            {"channels": {"latest-stable": "2.8.86"}},
-            "wrong-origin",
-            {"url": url, "age": "0", "x-cache": "MISS"},
+        lambda *, url=public_release.ONLINE_URL, cache_bust=None: public_release.PublicCatalog(
+            document={"channels": {"latest-stable": "2.8.86"}},
+            sha256="wrong-origin",
+            meta=public_release.StrMap({"url": url, "age": "0", "x-cache": "MISS"}),
         ),
     )
     snapshot = {"release_id": 42, "tag": "2.8.86", "prior_id": 11, "prior_tag": "2.8.78"}
@@ -261,10 +267,10 @@ def test_rollback_refuses_to_demote_github_when_pages_deploy_failed_and_pages_st
     monkeypatch.setattr(
         public_release,
         "public_catalog_with_meta",
-        lambda *, url=public_release.ONLINE_URL, cache_bust=None: (
-            {"channels": {"latest-stable": "2.8.77"}},
-            "sha",
-            {"url": url, "age": "0", "x-cache": "MISS"},
+        lambda *, url=public_release.ONLINE_URL, cache_bust=None: public_release.PublicCatalog(
+            document={"channels": {"latest-stable": "2.8.77"}},
+            sha256="sha",
+            meta=public_release.StrMap({"url": url, "age": "0", "x-cache": "MISS"}),
         ),
     )
     snapshot = {"release_id": 42, "tag": "2.8.77", "prior_id": 11, "prior_tag": "2.8.75"}
@@ -297,10 +303,10 @@ def test_rollback_demotes_github_when_pages_deploy_failed_but_pages_already_on_p
     monkeypatch.setattr(
         public_release,
         "public_catalog_with_meta",
-        lambda *, url=public_release.ONLINE_URL, cache_bust=None: (
-            {"channels": {"latest-stable": "2.8.75"}},
-            "sha",
-            {"url": url, "age": "0", "x-cache": "MISS"},
+        lambda *, url=public_release.ONLINE_URL, cache_bust=None: public_release.PublicCatalog(
+            document={"channels": {"latest-stable": "2.8.75"}},
+            sha256="sha",
+            meta=public_release.StrMap({"url": url, "age": "0", "x-cache": "MISS"}),
         ),
     )
     snapshot = {"release_id": 42, "tag": "2.8.77", "prior_id": 11, "prior_tag": "2.8.75"}
@@ -325,10 +331,10 @@ def test_report_channels_surfaces_disagreements_and_unyanked_pypi(monkeypatch, t
     monkeypatch.setattr(
         public_release,
         "public_catalog_with_meta",
-        lambda *, url=public_release.ONLINE_URL, cache_bust=None: (
-            {"channels": {"latest-stable": "2.8.77" if "install" in url else "2.8.75"}},
-            "sha",
-            {"url": url, "age": "10", "x-cache": "HIT"},
+        lambda *, url=public_release.ONLINE_URL, cache_bust=None: public_release.PublicCatalog(
+            document={"channels": {"latest-stable": "2.8.77" if "install" in url else "2.8.75"}},
+            sha256="sha",
+            meta=public_release.StrMap({"url": url, "age": "10", "x-cache": "HIT"}),
         ),
     )
     monkeypatch.setattr(

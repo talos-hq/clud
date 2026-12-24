@@ -11,10 +11,11 @@ from pathlib import Path
 import pytest
 from prooft import Repo
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.test_gh_shim import _alias, _no_session, _session
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording gh fixture")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording gh fixture")
 
 POLICY = """version: 1
 mode: shadow

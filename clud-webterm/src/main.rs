@@ -8,6 +8,8 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde::Serialize;
 use tauri::{Emitter, State};
 
+mod platform;
+
 const ENV_WEBTERM: &str = "CLUD_WEBTERM";
 
 struct PtyTab {
@@ -41,18 +43,10 @@ fn initial_command_argv() -> Vec<String> {
     args
 }
 
-fn default_shell_argv() -> Vec<String> {
-    if cfg!(windows) {
-        vec!["cmd.exe".to_string()]
-    } else {
-        vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())]
-    }
-}
-
 fn command_from_argv(argv: Vec<String>) -> Result<CommandBuilder, String> {
     let mut argv = argv;
     if argv.is_empty() {
-        argv = default_shell_argv();
+        argv = platform::default_shell_argv();
     }
     let program = argv.remove(0);
     let mut command = CommandBuilder::new(program);

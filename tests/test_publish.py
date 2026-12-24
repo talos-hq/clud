@@ -8,7 +8,7 @@ from ci import publish
 
 
 def test_dry_run_never_starts_a_workflow(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(publish, "read_project_meta", lambda: ("clud", "1.2.3"))
+    monkeypatch.setattr(publish, "read_project_meta", lambda: publish.ProjectMeta("clud", "1.2.3"))
     monkeypatch.setattr(
         publish,
         "trigger",

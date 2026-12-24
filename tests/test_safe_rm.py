@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
@@ -159,7 +159,7 @@ def test_tracked_path_needs_explicit_opt_in(tmp_path: Path) -> None:
     assert not target.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX symlink fixture")
 def test_root_home_git_metadata_and_escaping_parent_are_refused(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
@@ -210,7 +210,7 @@ def test_options_stop_at_first_path_and_double_dash_accepts_dash_name(tmp_path: 
     assert not (work / "-dash").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX find/xargs fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX find/xargs fixture")
 def test_find_exec_and_xargs_batches_use_the_safe_alias(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()

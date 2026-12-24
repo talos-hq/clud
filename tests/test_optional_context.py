@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
 @pytest.fixture
 def clud_binary() -> Path:
     configured = os.environ.get("CLUD_TEST_BINARY")
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     binary = (
         Path(configured)
         if configured

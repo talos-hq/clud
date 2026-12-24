@@ -20,10 +20,11 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import session_env
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 
 # Bytes a naive text round trip would corrupt: CRLF, non-UTF-8, no final LF.
 BODY = b'{"id":1,"name":"caf\\u00e9"}\r\n\xff tail-without-newline'

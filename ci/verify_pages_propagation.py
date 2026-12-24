@@ -14,19 +14,27 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 from installer import verify_site
 
+
+@dataclass(frozen=True)
+class PageFile:
+    rel_url: str
+    rel_dest: str
+
+
 BASE_URL = "https://talos-hq.github.io/clud"
 INSTALL_FILES = (
-    ("index.html", "public-site/index.html"),
-    ("install/index.html", "public-site/install/index.html"),
-    ("install/manifest.json", "public-site/install/manifest.json"),
-    ("releases/index.html", "public-site/releases/index.html"),
-    ("releases/manifest.json", "public-site/releases/manifest.json"),
+    PageFile("index.html", "public-site/index.html"),
+    PageFile("install/index.html", "public-site/install/index.html"),
+    PageFile("install/manifest.json", "public-site/install/manifest.json"),
+    PageFile("releases/index.html", "public-site/releases/index.html"),
+    PageFile("releases/manifest.json", "public-site/releases/manifest.json"),
 )
-MODEL_FILE = ("models/manifest.json", "models.json")
+MODEL_FILE = PageFile("models/manifest.json", "models.json")
 CODEX_MODEL_RE = re.compile(r"gpt-[1-9][0-9]*(?:\.[0-9]+)?-(?:astra|sol|luna|terra)")
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
@@ -53,7 +61,7 @@ def _combined_digest(paths: list[Path]) -> str:
 
 
 def _wait_for_digest(
-    files: tuple[tuple[str, str], ...],
+    files: tuple[PageFile, ...],
     expected: str,
     *,
     attempts: int = 12,
@@ -63,9 +71,9 @@ def _wait_for_digest(
         actual = "fetch-failed"
         fetched_paths: list[Path] = []
         ok = True
-        for rel_url, rel_dest in files:
-            dest = Path(rel_dest)
-            if not _fetch_url(f"{BASE_URL}/{rel_url}", dest):
+        for page in files:
+            dest = Path(page.rel_dest)
+            if not _fetch_url(f"{BASE_URL}/{page.rel_url}", dest):
                 ok = False
                 break
             fetched_paths.append(dest)

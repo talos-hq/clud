@@ -6,7 +6,6 @@ import argparse
 import contextlib
 import json
 import os
-import platform
 import shutil
 import sys
 import tempfile
@@ -14,7 +13,9 @@ import zipfile
 from pathlib import Path
 from typing import Literal
 
+from ci import platforms as host_platform
 from ci import process
+from ci.ci_types import StrIntMap
 from ci.kitty_wheel import (
     KITTY_BUNDLE_FILES,
     KITTY_PASTE_HELPER,
@@ -26,7 +27,7 @@ from ci.kitty_wheel import (
 )
 from ci.webterm_wheel import add_companion, companion_name, desktop_target
 from ci.wheel_repair import repair_windows_gnu_wheel
-from ci.wheel_rewrite import rewrite_wheel, write_wheel
+from ci.wheel_rewrite import WheelMember, rewrite_wheel, write_wheel
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
@@ -282,9 +283,9 @@ def build_command(mode: BuildMode, env: dict[str, str] | None = None) -> list[st
     extra_args = ["--out", str(DIST)]
     host_glibc = False
     if mode == "dev":
-        if platform.system() == "Linux":
+        if host_platform.host_system() == "Linux":
             extra_args.extend(["--compatibility", "linux"])
-    elif platform.system() == "Linux":
+    elif host_platform.host_system() == "Linux":
         # Local, non-shipping release wheel: opt out of the catalogue glibc-2.17
         # sysroot via `--host-glibc` and tag `linux` rather than claiming a
         # CI-verified manylinux floor. Release CI wheels use `ci/xbuild.py`.
@@ -342,12 +343,20 @@ def build_windows_wheel_from_binaries(
         "Root-Is-Purelib: false\n"
         f"Tag: py3-none-{platform_tag}\n"
     ).encode()
-    package_source = ROOT / "src" / "clud" / "__init__.py"
+    package_root = ROOT / "src" / "clud"
+    package_members = [
+        WheelMember(
+            f"clud/{path.relative_to(package_root).as_posix()}",
+            path.read_bytes(),
+            0o644,
+        )
+        for path in sorted(package_root.rglob("*.py"))
+    ]
     members = [
-        ("clud/__init__.py", package_source.read_bytes(), 0o644),
-        *((name, data, None) for name, data in scripts),
-        (f"{distribution}.dist-info/METADATA", metadata, 0o644),
-        (f"{distribution}.dist-info/WHEEL", wheel_metadata, 0o644),
+        *package_members,
+        *(WheelMember(name, data, None) for name, data in scripts),
+        WheelMember(f"{distribution}.dist-info/METADATA", metadata, 0o644),
+        WheelMember(f"{distribution}.dist-info/WHEEL", wheel_metadata, 0o644),
     ]
     dist_dir.mkdir(parents=True, exist_ok=True)
     write_wheel(wheel, members)
@@ -366,8 +375,8 @@ def built_wheels() -> list[Path]:
     return sorted(DIST.glob("clud-*.whl"), key=lambda path: path.stat().st_mtime)
 
 
-def wheel_snapshot() -> dict[str, int]:
-    return {path.name: path.stat().st_mtime_ns for path in built_wheels()}
+def wheel_snapshot() -> StrIntMap:
+    return StrIntMap({path.name: path.stat().st_mtime_ns for path in built_wheels()})
 
 
 def wheels_changed_since(snapshot: dict[str, int]) -> list[Path]:
@@ -407,7 +416,7 @@ def install_wheel(wheel: Path, *, env: dict[str, str]) -> int:
 
 
 def _script_name(name: str) -> str:
-    return f"{name}.exe" if platform.system() == "Windows" else name
+    return f"{name}.exe" if host_platform.host_system() == "Windows" else name
 
 
 def _wheel_script_name(wheel: Path, name: str) -> str:
@@ -451,7 +460,7 @@ def _verify_installed_scripts(*, env: dict[str, str]) -> int:
         return 1
     # #1544/#1545: `.is_file()` passed a pip-installed 0644 `clud`. What the
     # user needs is a script the OS will execute.
-    if os.name != "nt":
+    if host_platform.is_posix():
         not_executable = [
             name for name in required if not os.access(_installed_script(name), os.X_OK)
         ]
@@ -479,7 +488,7 @@ def _verify_installed_scripts(*, env: dict[str, str]) -> int:
         )
         return 1
     print(f"installed {version.stdout.strip()}", flush=True)
-    if platform.system() == "Windows" and platform.machine().lower() in {"amd64", "x86_64"}:
+    if host_platform.is_windows_x64():
         kitty_dir = _installed_script("clud").parent.parent / "clud-kittyterm"
         kitty_missing = [
             name
@@ -574,7 +583,7 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
             )
             return 1
 
-    if platform.system() == "Windows" and platform.machine().lower() in {"amd64", "x86_64"}:
+    if host_platform.is_windows_x64():
         wezterm = _installed_script("clud").parent.parent / "clud-kittyterm" / "wezterm.exe"
         version = process.run(
             [str(wezterm), "--version"],

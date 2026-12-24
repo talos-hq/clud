@@ -4,6 +4,7 @@ import zipfile
 import pytest
 
 from ci import build_wheel
+from ci import platforms as ci_platform
 from ci.kitty_wheel import KITTY_BUNDLE_FILES, KITTY_SOURCE_REVISION, add_kitty_bundle
 
 
@@ -18,8 +19,8 @@ from ci.kitty_wheel import KITTY_BUNDLE_FILES, KITTY_SOURCE_REVISION, add_kitty_
 def test_native_windows_installed_console_help_smoke(
     monkeypatch, tmp_path, help_returncode, help_output, expected
 ):
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(build_wheel.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Windows")
+    monkeypatch.setattr(ci_platform, "host_machine", lambda: "AMD64")
     monkeypatch.setattr(build_wheel, "_installed_script", lambda name: tmp_path / name)
     calls = []
 
@@ -597,7 +598,7 @@ def test_every_dispatch_alias_is_materialized_by_the_launcher() -> None:
 
 
 def test_verify_windows_wheel_scripts_uses_target_not_host(monkeypatch, tmp_path):
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     wheel = tmp_path / "clud-2.3.0-py3-none-win_amd64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in build_wheel.REQUIRED_SCRIPTS:
@@ -635,7 +636,7 @@ def test_verify_windows_wheel_scripts_uses_target_not_host(monkeypatch, tmp_path
 
 
 def test_verify_windows_wheel_scripts_requires_the_webterm_companion(monkeypatch, tmp_path):
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     wheel = tmp_path / "clud-2.3.0-py3-none-win_amd64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in build_wheel.REQUIRED_SCRIPTS:
@@ -645,7 +646,7 @@ def test_verify_windows_wheel_scripts_requires_the_webterm_companion(monkeypatch
 
 
 def test_verify_macos_wheel_scripts_requires_the_webterm_companion(monkeypatch, tmp_path):
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     wheel = tmp_path / "clud-2.3.0-py3-none-macosx_11_0_arm64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in build_wheel.REQUIRED_SCRIPTS:
@@ -656,7 +657,7 @@ def test_verify_macos_wheel_scripts_requires_the_webterm_companion(monkeypatch, 
 
 def test_verify_windows_wheel_scripts_rejects_a_second_helper_binary(monkeypatch, tmp_path):
     """A wheel carrying `clud-shim.exe` beside `clud.exe` is a #1551 regression."""
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     wheel = tmp_path / "clud-2.3.0-py3-none-win_amd64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("clud-2.3.0.data/scripts/clud.exe", b"")

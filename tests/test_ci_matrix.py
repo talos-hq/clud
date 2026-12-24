@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -29,6 +28,7 @@ from ci.ci_matrix import (
     selected,
     static_musl_matrix,
 )
+from ci.platforms import IS_LINUX
 
 CI_YML = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
 BUILD_YML = CI_YML.with_name("_build-target.yml")
@@ -1151,7 +1151,7 @@ def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Dell runner shell contract")
+@pytest.mark.skipif(not IS_LINUX, reason="Dell runner shell contract")
 @pytest.mark.parametrize(
     ("runner", "physical_runner", "peer"),
     [
@@ -1210,7 +1210,7 @@ def _extract_claude_install_shell() -> str:
     return dedent(step.split("run: |\n", 1)[1].split("\n\n", 1)[0])
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Dell runner shell contract")
+@pytest.mark.skipif(not IS_LINUX, reason="Dell runner shell contract")
 def test_harness_claude_install_falls_back_from_broken_npm_mirror(tmp_path: Path) -> None:
     """#3059: Dell Layer-B npm_config_registry returning 405 must fall back to npmjs.org."""
     shell = _extract_claude_install_shell()
@@ -1291,7 +1291,7 @@ def test_harness_claude_install_falls_back_from_broken_npm_mirror(tmp_path: Path
     assert str(runner_temp / "clud-npm-global" / "bin") in gh_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Dell runner shell contract")
+@pytest.mark.skipif(not IS_LINUX, reason="Dell runner shell contract")
 def test_harness_claude_install_fails_without_fallback_when_already_upstream(
     tmp_path: Path,
 ) -> None:

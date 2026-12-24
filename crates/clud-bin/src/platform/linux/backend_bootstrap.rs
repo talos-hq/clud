@@ -1,7 +1,7 @@
-//! Unix half of `crate::backend_bootstrap`: the Linux-only tests of the
-//! trusted Codex standalone updater, which runs only on Linux.
+//! Linux-only tests of `crate::backend_bootstrap`: the trusted Codex
+//! standalone updater runs only on Linux.
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::path::Path;
 

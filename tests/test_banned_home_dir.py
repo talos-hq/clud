@@ -8,7 +8,7 @@ SRC = "crates/clud-bin/src/example.rs"
 
 
 def rules(rel: str, text: str) -> list[str]:
-    return [rule for _number, rule, _line in scan(rel, text)]
+    return [hit.rule for hit in scan(rel, text)]
 
 
 def test_dirs_home_dir_is_banned_called_or_passed() -> None:

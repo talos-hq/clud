@@ -7,13 +7,13 @@ import json
 import os
 import re
 import select
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests._timeouts import scaled
 from tests.process import run as run_process
 from tests.test_installer_native_entry import (
@@ -23,10 +23,10 @@ from tests.test_installer_native_entry import (
     required_shell,
 )
 
-if sys.platform != "win32":
+if not IS_WINDOWS:
     import pty
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX startup files")
+pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX startup files")
 
 # The interactive success line, printed only after fresh-shell verification.
 INSTALLED = b"is installed and on your PATH"

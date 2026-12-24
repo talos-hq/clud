@@ -8,12 +8,12 @@ counterpart: same command, same exported variables, applied in-process.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from ci.xbuild import parse_github_env, prepare_toolchain_locally
 
 
@@ -58,9 +58,9 @@ def test_without_soldr_on_path_it_finds_the_repo_venv_install(
     calls = _fake_soldr(monkeypatch)
     monkeypatch.setattr("ci.env.shutil.which", lambda _name, path=None: None)
     monkeypatch.setattr("ci.env.repo_root", lambda: tmp_path)
-    venv_bin = tmp_path / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    venv_bin = tmp_path / ".venv" / ("Scripts" if IS_WINDOWS else "bin")
     venv_bin.mkdir(parents=True)
-    soldr = venv_bin / ("soldr.exe" if os.name == "nt" else "soldr")
+    soldr = venv_bin / ("soldr.exe" if IS_WINDOWS else "soldr")
     soldr.write_text("", encoding="utf-8")
 
     assert prepare_toolchain_locally("x86_64-unknown-linux-gnu", {"PATH": "/nowhere"})

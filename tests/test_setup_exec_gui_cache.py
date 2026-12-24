@@ -13,7 +13,6 @@ from __future__ import annotations
 import os
 import re
 import stat
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +20,7 @@ import pytest
 import yaml
 
 from ci import process
+from ci.platforms import IS_LINUX
 
 ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = ROOT / ".github" / "actions" / "setup-exec" / "action.yml"
@@ -202,7 +202,7 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     assert "Linux" in unpack_script
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux runner bash contract")
+@pytest.mark.skipif(not IS_LINUX, reason="Linux runner bash contract")
 def test_resolve_runner_image_emits_distinct_distro_and_id(tmp_path: Path) -> None:
     u24 = _run_resolve_image(
         tmp_path,
@@ -258,7 +258,7 @@ def test_resolve_runner_image_emits_distinct_distro_and_id(tmp_path: Path) -> No
     assert not any(u24_key.startswith(prefix) for prefix in u26_prefixes)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux bash")
+@pytest.mark.skipif(not IS_LINUX, reason="requires Linux bash")
 def test_all_bash_steps_pass_bash_syntax_check(tmp_path: Path) -> None:
     bash_steps = [step for step in _load_steps() if step.get("shell") == "bash"]
     assert bash_steps, "expected bash steps in setup-exec/action.yml"
@@ -305,7 +305,7 @@ def test_install_gui_runtime_has_preinstalled_fast_path_bounded_timeouts_and_pha
     assert 'rm -f "$debs"/*.deb' in script
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux runner bash contract")
+@pytest.mark.skipif(not IS_LINUX, reason="Linux runner bash contract")
 def test_install_gui_runtime_preinstalled_fast_path_skips_apt(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -348,7 +348,7 @@ def test_install_gui_runtime_preinstalled_fast_path_skips_apt(tmp_path: Path) ->
     assert out_file.read_text(encoding="utf-8") == ""
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux runner bash contract")
+@pytest.mark.skipif(not IS_LINUX, reason="Linux runner bash contract")
 def test_install_gui_runtime_purges_stale_debs_and_logs_all_fallback_phases(
     tmp_path: Path,
 ) -> None:

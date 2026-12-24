@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shutil
 import struct
-import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -20,6 +19,7 @@ from ci import (
     stage_release_binaries,
     symbols,
 )
+from ci.platforms import IS_LINUX
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -153,8 +153,7 @@ def test_pack_fails_if_any_required_target_sidecar_is_missing(
 
 
 @pytest.mark.skipif(
-    not sys.platform.startswith("linux")
-    or not all(shutil.which(tool) for tool in ("cc", "objcopy", "strip", "readelf")),
+    not IS_LINUX or not all(shutil.which(tool) for tool in ("cc", "objcopy", "strip", "readelf")),
     reason="needs native ELF toolchain",
 )
 def test_split_binary_splits_standalone_elf_and_keeps_debug_sidecar(tmp_path: Path) -> None:
@@ -296,7 +295,7 @@ def test_pkg_007_accepts_glibc_2_17_wheel_and_rejects_newer_symbols(tmp_path: Pa
             "clud-2.8.86.data/scripts/clud",
             _elf64_with_sections([".text"], verneed_glibc=["GLIBC_2.2.5", "GLIBC_2.17"]),
         )
-    assert check_wheel_glibc.check_wheel(good, (2, 17, 0)) == []
+    assert check_wheel_glibc.check_wheel(good, check_wheel_glibc.GlibcVersion(2, 17, 0)) == []
     assert check_wheel_glibc.main([str(good), "--max-glibc", "2.17"]) == 0
 
     bad_sym = tmp_path / "clud-2.8.86-py3-none-manylinux_2_17_aarch64.whl"
@@ -305,7 +304,7 @@ def test_pkg_007_accepts_glibc_2_17_wheel_and_rejects_newer_symbols(tmp_path: Pa
             [".text"], verneed_glibc=["GLIBC_2.17", "GLIBC_2.28", "GLIBC_2.34"]
         )
         archive.writestr("clud-2.8.86.data/scripts/clud", elf)
-    errors = check_wheel_glibc.check_wheel(bad_sym, (2, 17, 0))
+    errors = check_wheel_glibc.check_wheel(bad_sym, check_wheel_glibc.GlibcVersion(2, 17, 0))
     assert len(errors) == 1
     assert "GLIBC_2.28" in errors[0]
     assert "GLIBC_2.34" in errors[0]
@@ -317,12 +316,12 @@ def test_pkg_007_accepts_glibc_2_17_wheel_and_rejects_newer_symbols(tmp_path: Pa
             "clud-2.8.86.data/scripts/clud",
             _elf64_with_sections([".text"], verneed_glibc=["GLIBC_2.17"]),
         )
-    tag_errors = check_wheel_glibc.check_wheel(bad_tag, (2, 17, 0))
+    tag_errors = check_wheel_glibc.check_wheel(bad_tag, check_wheel_glibc.GlibcVersion(2, 17, 0))
     assert any("platform tag claims glibc" in err for err in tag_errors)
 
 
 @pytest.mark.skipif(
-    not sys.platform.startswith("linux") or shutil.which("cc") is None,
+    not IS_LINUX or shutil.which("cc") is None,
     reason="needs native Linux C compiler",
 )
 def test_pkg_007_parses_real_compiled_elf_verneed(tmp_path: Path) -> None:

@@ -14,7 +14,7 @@ def test_flags_every_spelling_of_the_versioned_name() -> None:
             "C:\\\\py\\\\python3.exe",
         ]
     )
-    assert [n for n, _ in lint.scan(text)] == [1, 2, 3, 4]
+    assert [hit.line for hit in lint.scan(text)] == [1, 2, 3, 4]
 
 
 def test_plain_python_and_lookalikes_pass() -> None:
@@ -31,7 +31,7 @@ def test_plain_python_and_lookalikes_pass() -> None:
 
 def test_marker_covers_its_own_line_only() -> None:
     text = "apt-get install python3  # python-name-lint: allow\npython3 -c 1"
-    assert [n for n, _ in lint.scan(text)] == [2]
+    assert [hit.line for hit in lint.scan(text)] == [2]
 
 
 def test_next_line_marker_covers_a_continued_line() -> None:
@@ -43,7 +43,7 @@ def test_next_line_marker_covers_a_continued_line() -> None:
         ]
     )
     # Only the line right after the marker is excused.
-    assert [n for n, _ in lint.scan(text)] == [3]
+    assert [hit.line for hit in lint.scan(text)] == [3]
 
 
 def test_shim_modules_are_exempt_and_vendor_is_skipped() -> None:

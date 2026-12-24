@@ -9,11 +9,11 @@ from ci import test as ci_test
 
 
 def test_select_suites_defaults_to_unit_only() -> None:
-    assert ci_test._select_suites([]) == (True, False, [])
+    assert ci_test._select_suites([]) == ci_test.SuiteSelection(True, False, [])
 
 
 def test_select_suites_integration_is_integration_only() -> None:
-    assert ci_test._select_suites(["--integration", "-k", "daemon"]) == (
+    assert ci_test._select_suites(["--integration", "-k", "daemon"]) == ci_test.SuiteSelection(
         False,
         True,
         ["-k", "daemon"],
@@ -21,15 +21,17 @@ def test_select_suites_integration_is_integration_only() -> None:
 
 
 def test_select_suites_full_runs_unit_and_integration() -> None:
-    assert ci_test._select_suites(["--full", "-x"]) == (True, True, ["-x"])
+    assert ci_test._select_suites(["--full", "-x"]) == ci_test.SuiteSelection(True, True, ["-x"])
 
 
 def test_select_suites_strips_the_installed_clud_flag() -> None:
     # It is ours, not pytest's — leaking it through would make pytest choke.
     assert ci_test._select_suites(["--integration", "--use-installed-clud", "-x"]) == (
-        False,
-        True,
-        ["-x"],
+        ci_test.SuiteSelection(
+            False,
+            True,
+            ["-x"],
+        )
     )
 
 

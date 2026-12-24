@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
+
 # Tier 1 (#2356): the test_report tool under test spawns the built clud.
 pytestmark = pytest.mark.daemon
 
@@ -506,7 +508,7 @@ def test_incomplete_evidence_preserves_observed_failure(
         "child_exited": True,
         "termination_requested": None,
     }
-    if report.os.name == "nt" and exit_code < 0:
+    if IS_WINDOWS and exit_code < 0:
         with pytest.raises(ValueError, match="invalid exit status"):
             report.render_capture(result, limit)
         return
@@ -637,7 +639,7 @@ def test_unreadable_artifact_keeps_incomplete_reason_and_status(
         "pipe_eof": True,
         "child_exited": True,
     }
-    if report.os.name == "nt" and exit_code < 0:
+    if IS_WINDOWS and exit_code < 0:
         with pytest.raises(ValueError, match="invalid exit status"):
             report.render_capture(result, 512)
         return
@@ -657,7 +659,7 @@ def test_tight_report_budget_preserves_status_with_quoted_path(
 ):
     import tempfile
 
-    exit_code = 7 if report.os.name == "nt" else -15
+    exit_code = 7 if IS_WINDOWS else -15
     root = Path("/tmp/" + "'" * 30 + "a" * 136)
     monkeypatch.setattr(report, "artifact_root", lambda: root)
     with tempfile.TemporaryFile() as stream:

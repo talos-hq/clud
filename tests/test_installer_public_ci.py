@@ -17,6 +17,7 @@ from running_process import PseudoTerminalProcess
 from ci.installer_candidate import TARGETS
 from ci.installer_public_catalog import executable_bytes, native_row
 from ci.installer_public_evidence import require_evidence, require_guest_evidence
+from ci.platforms import IS_MACOS, IS_WINDOWS
 from installer.catalog import (
     ONLINE_URL,
     verify_direct_executable,
@@ -535,9 +536,7 @@ def test_public_release_installs_by_name(installer_target, tmp_path: Path) -> No
     else:
         assert "candidate" not in catalog["channels"]
 
-    os_name = (
-        "windows" if sys.platform == "win32" else "darwin" if sys.platform == "darwin" else "linux"
-    )
+    os_name = "windows" if IS_WINDOWS else "darwin" if IS_MACOS else "linux"
     arch = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
     release = next(row for row in catalog["releases"] if row["version"] == version)

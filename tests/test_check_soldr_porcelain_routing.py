@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,7 +65,7 @@ def _run_hook(command: str, path: str) -> process.CompletedProcess[str]:
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stub binary fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stub binary fixture")
 def test_blocked_test_command_points_at_porcelain(tmp_path: Path) -> None:
     result = _run_hook("cargo test -p soldr-cli --lib porcelain", _path_with_soldr(tmp_path))
     assert result.returncode == 2, result.stderr
@@ -75,14 +76,14 @@ def test_blocked_test_command_points_at_porcelain(tmp_path: Path) -> None:
     assert "ignore the variable" in result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stub binary fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stub binary fixture")
 def test_hint_survives_a_global_option_before_the_verb(tmp_path: Path) -> None:
     result = _run_hook("cargo --locked build --workspace", _path_with_soldr(tmp_path))
     assert result.returncode == 2, result.stderr
     assert PORCELAIN_ENV in result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stub binary fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stub binary fixture")
 def test_non_validation_cargo_call_gets_no_porcelain_noise(tmp_path: Path) -> None:
     result = _run_hook("cargo fmt --all -- --check", _path_with_soldr(tmp_path))
     assert result.returncode == 2, result.stderr
@@ -90,14 +91,14 @@ def test_non_validation_cargo_call_gets_no_porcelain_noise(tmp_path: Path) -> No
     assert PORCELAIN_ENV not in result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stub binary fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stub binary fixture")
 def test_rustc_denial_has_no_cargo_porcelain_hint(tmp_path: Path) -> None:
     result = _run_hook("rustc --version", _path_with_soldr(tmp_path))
     assert result.returncode == 2, result.stderr
     assert PORCELAIN_ENV not in result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stub binary fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stub binary fixture")
 def test_missing_soldr_keeps_the_install_hint_only(tmp_path: Path) -> None:
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -108,7 +109,7 @@ def test_missing_soldr_keeps_the_install_hint_only(tmp_path: Path) -> None:
     assert PORCELAIN_ENV not in result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stub binary fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stub binary fixture")
 def test_routed_soldr_call_is_allowed_silently(tmp_path: Path) -> None:
     result = _run_hook(
         f"{PORCELAIN_ENV} soldr cargo test -p clud-bin --lib skills::",

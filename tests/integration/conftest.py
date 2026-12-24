@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -31,7 +31,7 @@ def _cargo_argv(subcommand: list[str]) -> list[str]:
     links against VCRUNTIME140.dll / MSVCP140.dll. The `soldr` branch below is
     only an emergency fallback if this file is run outside the repo.
     """
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         try:
             from ci.env import build_env, cargo_argv  # type: ignore[import-not-found]
 
@@ -50,7 +50,7 @@ def _cargo_build_env() -> dict[str, str]:
     On Windows, reuse ci.env.build_env() which pins RUSTUP_TOOLCHAIN and
     CARGO_BUILD_TARGET to the MSVC variants, matching the wheel build.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return os.environ.copy()
     try:
         from ci.env import build_env  # type: ignore[import-not-found]
@@ -107,7 +107,7 @@ def _suppress_windows_console_windows():
     request ``CREATE_NEW_PROCESS_GROUP`` are left visible because hidden
     process groups do not reliably receive Ctrl+Break on Windows runners.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         yield
         return
 
@@ -141,9 +141,9 @@ def _suppress_windows_console_windows():
 
 def _target_search_dirs() -> list[Path]:
     """Directories where a built binary might land, ordered by preference."""
-    ext = ".exe" if sys.platform == "win32" else ""
+    ext = ".exe" if IS_WINDOWS else ""
     dirs = []
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         dirs.extend(
             [
                 ROOT / "target" / "x86_64-pc-windows-msvc" / "debug",
@@ -155,7 +155,7 @@ def _target_search_dirs() -> list[Path]:
 
 
 def _find_built_binary(name: str) -> Path | None:
-    ext = ".exe" if sys.platform == "win32" else ""
+    ext = ".exe" if IS_WINDOWS else ""
     for d in _target_search_dirs():
         candidate = d / f"{name}{ext}"
         if candidate.is_file():
@@ -225,7 +225,7 @@ def mock_env(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
     Returns an environment dict with PATH set so that `claude` and `codex`
     resolve to the mock-agent binary.
     """
-    ext = ".exe" if platform.system() == "Windows" else ""
+    ext = ".exe" if IS_WINDOWS else ""
 
     # Copy mock-agent as both claude and codex
     claude_path = tmp_path / f"claude{ext}"
@@ -233,7 +233,7 @@ def mock_env(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
     copy_launcher(mock_agent_binary, claude_path)
     copy_launcher(mock_agent_binary, codex_path)
 
-    if platform.system() != "Windows":
+    if not IS_WINDOWS:
         claude_path.chmod(0o755)
         codex_path.chmod(0o755)
 
@@ -312,10 +312,10 @@ def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str
     Reproduces the npm-installed Codex layout: a `codex.cmd` launcher that
     shells out to a real executable with `%*`.
     """
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         pytest.skip("Windows-only codex.cmd wrapper fixture")
 
-    mock_agent_name = f"mock-agent{'.exe' if sys.platform == 'win32' else ''}"
+    mock_agent_name = f"mock-agent{'.exe' if IS_WINDOWS else ''}"
     mock_agent_path = tmp_path / mock_agent_name
     copy_launcher(mock_agent_binary, mock_agent_path)
 
@@ -339,7 +339,7 @@ def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str
 @pytest.fixture
 def mock_env_cmd_wrappers(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
     """Windows-only env where both backends resolve to `.cmd` wrappers."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         pytest.skip("Windows-only .cmd wrapper fixture")
 
     mock_agent_path = tmp_path / "mock-agent.exe"
@@ -380,7 +380,7 @@ def clud_binary() -> Path:
 
 def _scan_for_clud_zombies() -> list[dict]:
     """Scan the system for orphaned CLUD-spawned processes."""
-    ext = ".exe" if sys.platform == "win32" else ""
+    ext = ".exe" if IS_WINDOWS else ""
     candidates = [
         # MSVC-pinned builds put artifacts under target/<triple>/debug.
         ROOT / "target" / "x86_64-pc-windows-msvc" / "debug" / "examples" / f"scan_zombies{ext}",

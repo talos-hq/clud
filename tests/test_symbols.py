@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -12,6 +11,7 @@ import pytest
 import tomllib
 
 from ci import build_ids, process, symbols
+from ci.platforms import IS_LINUX
 from ci.symbols import ElfTools
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,8 +70,7 @@ def _sections(path: Path) -> str:
 
 
 @pytest.mark.skipif(
-    not sys.platform.startswith("linux")
-    or not all(shutil.which(tool) for tool in ("cc", "objcopy", "strip", "readelf")),
+    not IS_LINUX or not all(shutil.which(tool) for tool in ("cc", "objcopy", "strip", "readelf")),
     reason="needs a native ELF C compiler and GNU binutils (Windows cc writes built.exe, a PE)",
 )
 def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:

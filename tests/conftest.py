@@ -12,6 +12,7 @@ import pytest
 
 from ci import aliases, tracked_files
 from ci.env import scrub_clud_session_env, scrub_clud_session_path
+from ci.platforms import IS_WINDOWS
 from ci.pytest_tmp_retention import (  # noqa: F401  (pytest hooks, #1686)
     pytest_sessionfinish,
     pytest_terminal_summary,
@@ -48,7 +49,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     them themselves before the run. Missing or read-only builds are skipped,
     and so is the exact installer candidate artifact (#1718).
     """
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     value = os.environ.get("CLUD_TEST_BINARY")
     clud = Path(value) if value else _REPO_ROOT / "target" / "debug" / f"clud{suffix}"
     if clud.is_file() and aliases.links_allowed_beside(clud, os.environ):
@@ -189,7 +190,7 @@ def session_rm_path(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPa
     import shutil
 
     tmp_path = request.getfixturevalue("tmp_path")
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     clud = os.environ.get("CLUD_TEST_BINARY")
     hook = os.environ.get("CLUD_TEST_BLOCK_BAD_CMD_BINARY")
     sibling = (

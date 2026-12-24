@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ci.ci_types import JsonValue
+
 FIXTURE_SCHEMA_VERSION = "3361-fixtures-v1"
 
 
@@ -152,7 +154,7 @@ def trace_zero_on_start_only() -> TraceFixture:
     )
 
 
-def retention_seeded_facts() -> list[dict[str, object]]:
+def retention_seeded_facts() -> list[dict[str, JsonValue]]:
     """Deterministic seeded facts at early/middle/recent offsets for D1-D5."""
     return [
         {
@@ -224,7 +226,7 @@ def retention_seeded_facts() -> list[dict[str, object]]:
     ]
 
 
-def multi_step_workflow_fixture() -> dict[str, object]:
+def multi_step_workflow_fixture() -> dict[str, JsonValue]:
     """Synthetic 16-task workflow with 13/16 complete for D4 exact-once checks."""
     tasks = []
     for idx in range(1, 17):

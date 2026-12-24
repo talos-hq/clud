@@ -10,8 +10,12 @@
 //! system's setuid sudo.
 
 use super::*;
+use crate::remote_connect::leader::{self, Reply};
 use running_process::pty::NativePtyProcess;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const CHILD_ENV: &str = "CLUD_TEST_LEADER_CHILD";
 const SUDO_ENV: &str = "CLUD_TEST_LEADER_SUDO";
@@ -152,7 +156,7 @@ impl Session {
         let argv = vec![
             exe.to_string_lossy().into_owned(),
             "--exact".into(),
-            "platform::unix::remote_shell::tests::leader_child_entry".into(),
+            "platform::linux::remote_shell::tests::leader_child_entry".into(),
             "--nocapture".into(),
             "--test-threads=1".into(),
         ];

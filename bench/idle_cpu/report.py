@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+
+from ci.ci_types import JsonValue
 
 CPU_MARGIN = 0.20
 EVENT_LINE_SLACK = 1
+
+
+class ProcessSample(dict[str, float | int | None]):
+    """Per-process CPU and context-switch measurement."""
 
 
 def _delta(after: float | int | None, before: float | int | None) -> float | int | None:
@@ -22,14 +27,14 @@ def assemble_report(
     sessions: int,
     window_secs: float,
     roles: Mapping[int, str],
-    before: Mapping[int, Mapping[str, float | int | None]],
-    after: Mapping[int, Mapping[str, float | int | None]],
+    before: Mapping[int, ProcessSample],
+    after: Mapping[int, ProcessSample],
     event_lines_before: int,
     event_lines_after: int,
     mode: str = "daemon",
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Build a stable, JSON-ready report from two synthetic or real samples."""
-    per_process: list[dict[str, Any]] = []
+    per_process: list[JsonValue] = []
     client_cpu_seconds = 0.0
     daemon_cpu_seconds = 0.0
 
@@ -69,11 +74,13 @@ def assemble_report(
 
 
 def budget_violations(
-    report: Mapping[str, Any], baseline: Mapping[str, Any]
+    report: Mapping[str, JsonValue], baseline: Mapping[str, JsonValue]
 ) -> list[str]:
     """Return human-readable violations without doing I/O or exiting."""
     measured = report["totals"]
     expected = baseline["totals"]
+    assert isinstance(measured, Mapping)
+    assert isinstance(expected, Mapping)
     violations: list[str] = []
 
     for key in ("client_cpu_seconds", "daemon_cpu_seconds"):

@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import session_env, session_key_names
 
 
 def _binary(name: str) -> Path:
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     clud = os.environ.get("CLUD_TEST_BINARY")
     candidate = (
         Path(clud).with_name(name + suffix)
@@ -43,7 +44,7 @@ def _session(alias: Path) -> dict[str, str]:
     return session_env(_binary("clud-shim"), alias.parent)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 @pytest.mark.parametrize(
     ("args", "code", "body", "checks", "expected", "delegated"),
     [
@@ -178,7 +179,7 @@ exit {code}
         assert not log.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 def test_pr_checks_watch_routes_to_bundled_watcher_and_preserves_exit(tmp_path: Path) -> None:
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir()
@@ -244,7 +245,7 @@ def test_pr_checks_watch_routes_to_bundled_watcher_and_preserves_exit(tmp_path: 
     ]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 def test_non_watch_gh_relays_arguments_and_exit(tmp_path: Path) -> None:
     alias = _alias(tmp_path)
     real_gh = tmp_path / "real-gh"
@@ -264,7 +265,7 @@ def test_non_watch_gh_relays_arguments_and_exit(tmp_path: Path) -> None:
     assert result.stdout.splitlines() == ["api", "repos/zackees/clud", "--method", "GET"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 @pytest.mark.parametrize(
     "selector",
     ["", "my-branch", "pr", "checks", "https://github.com/zackees/clud/pull/9"],
@@ -320,7 +321,7 @@ def test_watch_hands_a_non_numeric_selector_to_the_watcher(
     assert watcher_log.read_text(encoding="utf-8").splitlines() == expected
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 @pytest.mark.parametrize("flag", ["--json", "--jq", "--template", "--web"])
 def test_incompatible_watch_flags_fail_closed(tmp_path: Path, flag: str) -> None:
     alias = _alias(tmp_path)
@@ -354,7 +355,7 @@ def _no_session(env: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if key not in names}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 def test_missing_target_passes_through_to_the_next_real_gh(tmp_path: Path) -> None:
     """#1546: the alias outside a session is the real gh, never exit 127."""
     alias = _alias(tmp_path)
@@ -374,7 +375,7 @@ def test_missing_target_passes_through_to_the_next_real_gh(tmp_path: Path) -> No
     assert result.stderr == ""
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 def test_missing_target_without_a_real_gh_is_command_not_found(tmp_path: Path) -> None:
     alias = _alias(tmp_path)
     env = _no_session(os.environ.copy())
@@ -391,7 +392,7 @@ def test_missing_target_without_a_real_gh_is_command_not_found(tmp_path: Path) -
     assert result.stderr.strip() == "gh: command not found"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable modes")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX executable modes")
 def test_unexecutable_target_is_stale_and_passes_through(tmp_path: Path) -> None:
     alias = _alias(tmp_path)
     stale = tmp_path / "stale-gh"
@@ -415,7 +416,7 @@ def test_unexecutable_target_is_stale_and_passes_through(tmp_path: Path) -> None
     assert result.stdout.strip() == "real pr view 123"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang semantics")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX shebang semantics")
 def test_valid_target_that_cannot_exec_reports_exec_failure(tmp_path: Path) -> None:
     alias = _alias(tmp_path)
     broken = tmp_path / "broken-gh"
@@ -435,7 +436,7 @@ def test_valid_target_that_cannot_exec_reports_exec_failure(tmp_path: Path) -> N
     assert "failed to exec" in result.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX shell fixture")
 def test_shim_reaches_real_bundled_watcher(tmp_path: Path) -> None:
     alias = _alias(tmp_path)
     real_gh = tmp_path / "real-gh"
@@ -471,7 +472,7 @@ def test_shim_reaches_real_bundled_watcher(tmp_path: Path) -> None:
     assert "cancel_on=[]" in result.stdout
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell fixture")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX shell fixture")
 @pytest.mark.parametrize(
     ("scenario", "exit_code", "should_cancel"),
     # #3008: plain `gh pr checks --watch` only watches and never cancels runs,
@@ -515,7 +516,7 @@ def test_shim_preserves_real_watcher_outcomes(
         assert cancel_log.read_text(encoding="utf-8") == "123 abc123\n"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-native alias dispatch")
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows-native alias dispatch")
 def test_windows_gh_alias_dispatches_watch_and_relay(tmp_path: Path) -> None:
     shim = _alias(tmp_path, "gh.exe")
     recorder = tmp_path / "real-gh.exe"
@@ -573,7 +574,7 @@ def _run_watch_world(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path]:
     return alias, env, real_gh_log, clud_log
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 @pytest.mark.parametrize("fail_fast", ["1", "0"])
 def test_run_watch_routes_to_the_bundled_run_watcher(tmp_path: Path, fail_fast: str) -> None:
     """`gh run watch` re-polls REST every 3 s for the whole run; the alias
@@ -603,7 +604,7 @@ def test_run_watch_routes_to_the_bundled_run_watcher(tmp_path: Path, fail_fast: 
     ]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 @pytest.mark.parametrize(
     "argv", [["run", "watch"], ["run", "watch", "4242", "--bogus"]], ids=["no-id", "unknown-flag"]
 )
@@ -619,7 +620,7 @@ def test_run_watch_that_cannot_be_upgraded_is_refused(tmp_path: Path, argv: list
     assert not clud_log.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 def test_run_watch_without_clud_exe_is_refused_not_relayed(tmp_path: Path) -> None:
     alias, env, real_gh_log, _ = _run_watch_world(tmp_path)
     del env["CLUD_EXE"]
@@ -679,7 +680,7 @@ class _FakeBroker:
         self.server.server_close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stdin semantics")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stdin semantics")
 @pytest.mark.parametrize("backend", ["gh", "ghd"])
 @pytest.mark.parametrize("broker", ["up", "down"])
 @pytest.mark.parametrize("stdin", ["dev-null", "closed"])
@@ -738,7 +739,7 @@ def test_gh_api_finishes_fast_with_stdin_closed(
     assert time.monotonic() - started < 10.0, result
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stdin semantics")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX stdin semantics")
 def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Path) -> None:
     """#3248: a daemon that answers its ping but never a read must not stall
     every `gh api` for the full read timeout; the first call falls back and

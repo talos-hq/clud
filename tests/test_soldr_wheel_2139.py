@@ -72,7 +72,7 @@ def test_build_wheel_command_routes_through_soldr_wheel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(ci_env, "soldr_path", lambda _env=None: "soldr")
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(build_wheel.host_platform, "host_system", lambda: "Linux")
 
     dev_cmd = build_wheel.build_command("dev")
     assert dev_cmd[:2] == ["soldr", "wheel"]
@@ -85,7 +85,7 @@ def test_build_wheel_command_routes_through_soldr_wheel(
     assert rel_cmd[:4] == ["soldr", "wheel", "--release", "--host-glibc"]
     assert "--compatibility" in rel_cmd
 
-    monkeypatch.setattr(build_wheel.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(build_wheel.host_platform, "host_system", lambda: "Darwin")
     mac_cmd = build_wheel.build_command("release")
     assert mac_cmd[:3] == ["soldr", "wheel", "--release"]
     assert "--host-glibc" not in mac_cmd

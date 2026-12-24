@@ -393,7 +393,7 @@ pub struct ScanContext {
 
 impl ScanContext {
     pub fn capture() -> Self {
-        if !super::host::LINUX {
+        if !crate::platform::host::LINUX {
             return Self::default();
         }
         let ancestors = collect_ancestors(std::process::id(), &read_ppid);
@@ -428,7 +428,7 @@ impl ScanContext {
     }
 
     pub fn is_foreign_namespace(&self, pid: u32) -> bool {
-        if !super::host::LINUX {
+        if !crate::platform::host::LINUX {
             return false;
         }
         if fs::read_to_string(format!("/proc/{pid}/uid_map"))
@@ -453,7 +453,7 @@ fn verified_group(
 }
 
 pub fn verified_desktop_service(pid: u32) -> bool {
-    let Some(uid) = super::rm_tool::effective_uid() else {
+    let Some(uid) = crate::platform::rm_tool::effective_uid() else {
         return false;
     };
     // Sysinfo includes tasks by default. Their kernel names need not match
@@ -497,7 +497,7 @@ fn full_proc_visibility(mountinfo: &str) -> bool {
 /// A disappeared task cannot own scratch. Only unrestricted Linux procfs
 /// plus an actual NotFound answer prove this; hidden/denied reads are unknown.
 pub fn task_has_exited(pid: u32) -> bool {
-    super::host::LINUX
+    crate::platform::host::LINUX
         && fs::metadata("/proc/self/status").is_ok()
         && fs::read_to_string("/proc/self/mountinfo").is_ok_and(|info| full_proc_visibility(&info))
         && fs::metadata(format!("/proc/{pid}"))
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn live_task_is_never_classified_as_exited() {
         assert!(!task_has_exited(std::process::id()));
-        let visible = super::super::host::LINUX
+        let visible = crate::platform::host::LINUX
             && fs::read_to_string("/proc/self/mountinfo")
                 .is_ok_and(|info| full_proc_visibility(&info));
         assert_eq!(task_has_exited(u32::MAX), visible);
@@ -869,7 +869,7 @@ mod tests {
 
         let live = ScanContext::capture();
         assert!(!live.is_own_ancestor(std::process::id()));
-        if super::super::host::LINUX {
+        if crate::platform::host::LINUX {
             if let Some(ppid) = read_ppid(std::process::id()).filter(|&p| p > 0) {
                 assert!(live.is_own_ancestor(ppid));
             }

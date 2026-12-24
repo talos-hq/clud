@@ -150,8 +150,10 @@ class GatewayManager:
         process = self._process
         try:
             if process is not None and process.returncode is None:
+                from clud.platforms import IS_WINDOWS
+
                 try:
-                    if os.name == "nt":
+                    if IS_WINDOWS:
                         process.terminate()
                     else:
                         process.send_signal(signal.SIGINT)

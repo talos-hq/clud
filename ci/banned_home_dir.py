@@ -29,9 +29,18 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci.process import check_output
+
+
+@dataclass(frozen=True)
+class HomeDirViolation:
+    line: int
+    rule: str
+    text: str
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -90,9 +99,9 @@ def strip_line_comment(line: str) -> str:
     return line
 
 
-def scan(rel: str, text: str) -> list[tuple[int, str, str]]:
-    """(line number, rule, line) for each violation in one file."""
-    violations = []
+def scan(rel: str, text: str) -> list[HomeDirViolation]:
+    """Violations found in one file."""
+    violations: list[HomeDirViolation] = []
     previous = ""
     for number, raw in enumerate(text.splitlines(), start=1):
         if TEST_MODULE.match(raw) and previous.strip() == "#[cfg(test)]":
@@ -103,9 +112,9 @@ def scan(rel: str, text: str) -> list[tuple[int, str, str]]:
             previous = raw
         line = strip_line_comment(raw)
         if rel != RESOLVER and HOME_DIR_CALL.search(line):
-            violations.append((number, "home_dir call", raw.strip()))
+            violations.append(HomeDirViolation(number, "home_dir call", raw.strip()))
         if rel not in ALLOWED_FILES and USERPROFILE_READ.search(line):
-            violations.append((number, "raw USERPROFILE read", raw.strip()))
+            violations.append(HomeDirViolation(number, "raw USERPROFILE read", raw.strip()))
     return violations
 
 
@@ -118,9 +127,9 @@ def main() -> int:
             text = (ROOT / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for number, rule, line in scan(rel, text):
-            print(f"{rel}:{number}: BANNED {rule} — {REASON}", file=sys.stderr)
-            print(f"  {line}", file=sys.stderr)
+        for hit in scan(rel, text):
+            print(f"{rel}:{hit.line}: BANNED {hit.rule} — {REASON}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total += 1
     if total:
         print(

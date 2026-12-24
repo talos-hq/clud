@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from ci import process as ci_process
+from ci.platforms import IS_WINDOWS
 from tests import process as test_process
 
 
@@ -54,7 +55,7 @@ def test_run_supports_devnull_streams() -> None:
     assert result.stderr is None
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows creation flag")
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows creation flag")
 def test_run_supports_creationflags() -> None:
     result = test_process.run(
         [sys.executable, "-c", "print('ok')"],

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import tomllib
@@ -36,7 +37,13 @@ def _read_workspace_version() -> str:
     return str(workspace_version)
 
 
-def _resolve_raw_tag(env: dict[str, str], version: str) -> tuple[str, str]:
+@dataclass(frozen=True)
+class ResolvedTag:
+    raw_tag: str
+    checkout_ref: str
+
+
+def _resolve_raw_tag(env: dict[str, str], version: str) -> ResolvedTag:
     event_name = env["GITHUB_EVENT_NAME"]
     ref_type = env.get("GITHUB_REF_TYPE", "")
     if event_name == "push" and ref_type == "tag":
@@ -50,7 +57,7 @@ def _resolve_raw_tag(env: dict[str, str], version: str) -> tuple[str, str]:
         if raw_tag != env["GITHUB_REF_NAME"]:
             sys.exit("Dispatch tag input must equal the selected tag ref")
         checkout_ref = raw_tag
-    return raw_tag, checkout_ref
+    return ResolvedTag(raw_tag=raw_tag, checkout_ref=checkout_ref)
 
 
 def _check_not_already_published(
@@ -86,7 +93,8 @@ def _check_not_already_published(
 def main() -> int:
     env = dict(os.environ)
     version = _read_workspace_version()
-    raw_tag, checkout_ref = _resolve_raw_tag(env, version)
+    resolved = _resolve_raw_tag(env, version)
+    raw_tag, checkout_ref = resolved.raw_tag, resolved.checkout_ref
     candidate_sha = _git_output(["git", "rev-parse", "HEAD"])
     out_path = env["GITHUB_OUTPUT"]
 

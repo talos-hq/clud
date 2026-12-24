@@ -13,20 +13,20 @@ import json
 import os
 import shutil
 import signal
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import session_env, session_key_names
 
-POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
+POSIX = pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 SENTINEL = "clud-telemetry-must-not-log-this-value"
 
 
 def _binary(name: str) -> Path:
-    suffix = ".exe" if sys.platform == "win32" else ""
+    suffix = ".exe" if IS_WINDOWS else ""
     clud = os.environ.get("CLUD_TEST_BINARY")
     candidate = (
         Path(clud).with_name(name + suffix)
@@ -217,7 +217,7 @@ def test_outside_a_session_git_is_the_real_git(tmp_path: Path) -> None:
 # ---- Windows ----
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-native alias dispatch")
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows-native alias dispatch")
 def test_windows_git_alias_relays_and_records(tmp_path: Path) -> None:
     shim = _alias(tmp_path, "git.exe")
     recorder = tmp_path / "real-git.exe"

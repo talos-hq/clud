@@ -30,9 +30,12 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from ci.ci_types import StrFloatMap, StrIntMap
 
 SHARD_OPTION = "--clud-shard"
 WEIGHTS_PATH = Path(__file__).with_name("unit_shard_weights.json")
@@ -49,36 +52,44 @@ DEFAULT_SECONDS_PER_TEST = 0.09
 _SPEC = re.compile(r"^(\d+)/(\d+)$")
 
 
-def parse_spec(spec: str) -> tuple[int, int]:
-    """`"2/3"` -> `(1, 3)`: a zero-based shard index and the shard count."""
+@dataclass(frozen=True)
+class ShardSpec:
+    index: int
+    count: int
+
+
+def parse_spec(spec: str) -> ShardSpec:
+    """`"2/3"` -> `ShardSpec(1, 3)`: a zero-based shard index and the shard count."""
     match = _SPEC.fullmatch(spec.strip())
     if match is None:
         raise ValueError(f"{SHARD_OPTION} must look like '<k>/<n>', got {spec!r}")
     number, count = int(match.group(1)), int(match.group(2))
     if count < 1 or not 1 <= number <= count:
         raise ValueError(f"{SHARD_OPTION} {spec!r}: need 1 <= k <= n")
-    return number - 1, count
+    return ShardSpec(index=number - 1, count=count)
 
 
-def load_weights(path: Path = WEIGHTS_PATH) -> dict[str, float]:
+def load_weights(path: Path = WEIGHTS_PATH) -> StrFloatMap:
     """Recorded seconds per test file; a missing or unreadable file means none."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        return StrFloatMap()
     # A parseable file of the wrong shape only costs balance, never the run.
     if not isinstance(raw, dict):
-        return {}
-    return {
-        str(name): float(seconds)
-        for name, seconds in raw.items()
-        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
-    }
+        return StrFloatMap()
+    return StrFloatMap(
+        {
+            str(name): float(seconds)
+            for name, seconds in raw.items()
+            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+        }
+    )
 
 
 def assign_files(
     counts: Mapping[str, int], weights: Mapping[str, float], shard_count: int
-) -> dict[str, int]:
+) -> StrIntMap:
     """Longest-processing-time assignment of files to `shard_count` shards.
 
     `NATIVE_WINDOW_FILES` go to shard 0 first; then heaviest file first, each
@@ -93,7 +104,7 @@ def assign_files(
         return recorded if recorded is not None else counts[name] * DEFAULT_SECONDS_PER_TEST
 
     loads = [0.0] * shard_count
-    assignment: dict[str, int] = {}
+    assignment = StrIntMap()
     for name in NATIVE_WINDOW_FILES:
         if name in counts:
             assignment[name] = 0
@@ -109,8 +120,8 @@ def assign_files(
 
 def applied_marker(spec: str) -> str:
     """The line the plugin prints once it has filtered a collection to `spec`."""
-    index, count = parse_spec(spec)
-    return f"pytest shard {index + 1}/{count}:"
+    parsed = parse_spec(spec)
+    return f"pytest shard {parsed.index + 1}/{parsed.count}:"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -127,14 +138,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     spec = config.getoption(SHARD_OPTION)
     if not spec:
         return
-    index, count = parse_spec(spec)
+    parsed = parse_spec(spec)
     counts: dict[str, int] = {}
     for item in items:
         name = item.nodeid.split("::", 1)[0]
         counts[name] = counts.get(name, 0) + 1
-    assignment = assign_files(counts, load_weights(), count)
-    kept = [item for item in items if assignment[item.nodeid.split("::", 1)[0]] == index]
-    dropped = [item for item in items if assignment[item.nodeid.split("::", 1)[0]] != index]
+    assignment = assign_files(counts, load_weights(), parsed.count)
+    kept = [item for item in items if assignment[item.nodeid.split("::", 1)[0]] == parsed.index]
+    dropped = [item for item in items if assignment[item.nodeid.split("::", 1)[0]] != parsed.index]
     if dropped:
         config.hook.pytest_deselected(items=dropped)
     items[:] = kept

@@ -20,9 +20,17 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci.process import check_output
+
+
+@dataclass(frozen=True)
+class StrayUrl:
+    line: int
+    text: str
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,12 +109,12 @@ def production_text(text: str) -> str:
     return text
 
 
-def stray_urls(rel: str, text: str) -> list[tuple[int, str]]:
-    """(line number, line) for each published URL outside a registry."""
+def stray_urls(rel: str, text: str) -> list[StrayUrl]:
+    """Each published URL outside a registry, with line number and line text."""
     if rel in REGISTRIES or rel in ALLOWED_FILES:
         return []
     return [
-        (number, raw.strip())
+        StrayUrl(line=number, text=raw.strip())
         for number, raw in enumerate(production_text(text).splitlines(), start=1)
         if PUBLISHED_URL.search(raw)
     ]
@@ -150,12 +158,12 @@ def main() -> int:
             text = (ROOT / rel).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for number, line in stray_urls(rel, text):
+        for hit in stray_urls(rel, text):
             print(
-                f"{rel}:{number}: BANNED published URL outside a fallback list — {REASON}",
+                f"{rel}:{hit.line}: BANNED published URL outside a fallback list — {REASON}",
                 file=sys.stderr,
             )
-            print(f"  {line}", file=sys.stderr)
+            print(f"  {hit.text}", file=sys.stderr)
             total += 1
         if rel in REGISTRIES:
             for problem in registry_problems(rel, text):

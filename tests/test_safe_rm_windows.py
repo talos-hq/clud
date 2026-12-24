@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only filesystem cases")
+pytestmark = pytest.mark.skipif(not IS_WINDOWS, reason="Windows-only filesystem cases")
 
 
 def _run(tmp_path: Path, *args: str):

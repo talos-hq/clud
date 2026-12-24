@@ -38,6 +38,7 @@ from running_process.compat import TimeoutExpired
 
 from ci import harness_plan, process
 from ci.aliases import TEST_ALIASES
+from ci.ci_types import EnvDict, JsonValue, StrMap
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "logs"
@@ -815,8 +816,20 @@ class PartitionResult:
     harness: str
     tier1: tuple[str, ...]
     tier2: tuple[str, ...]
-    reasons: dict[str, str]
+    reasons: StrMap
     tier3_host_tools: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DarlingHarnessRun:
+    returncode: int
+    summary: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class FailureExcerpt:
+    failed: list[str]
+    lines: list[str]
 
 
 def classify_harness(harness_path: Path) -> Literal["partitioned_lib", "tier2_only"]:
@@ -857,7 +870,7 @@ def partition_tests(harness_name: str, test_names: list[str]) -> PartitionResult
     tier1: list[str] = []
     tier2: list[str] = []
     tier3: list[str] = []
-    reasons: dict[str, str] = {}
+    reasons = StrMap()
     for name in test_names:
         assignment = classify_test(harness_name, name)
         if assignment.tier == "tier1_darling":
@@ -896,7 +909,7 @@ def batch_exact_filters(
     return batches
 
 
-def darling_env(base_env: dict[str, str], prefix_root: Path) -> dict[str, str]:
+def darling_env(base_env: dict[str, str], prefix_root: Path) -> EnvDict:
     """Build Darling execution env with an isolated HOME and uncreated DPREFIX.
 
     `DPREFIX` must NOT be pre-created as an empty directory: Darling v0.1's
@@ -907,7 +920,7 @@ def darling_env(base_env: dict[str, str], prefix_root: Path) -> dict[str, str]:
     home = prefix_root / "home"
     home.mkdir(parents=True, exist_ok=True)
     dprefix = prefix_root / "dprefix"
-    env = dict(base_env)
+    env = EnvDict(base_env)
     env["HOME"] = str(home)
     env["TMPDIR"] = "/tmp"
     env["DPREFIX"] = str(dprefix)
@@ -1064,23 +1077,29 @@ def _run_darling_batch(
     summary = " | ".join(result_lines) if result_lines else f"rc={res.returncode}"
     print(f"[tier1-darling] {batch_label} ({len(batch)} tests): {summary}", flush=True)
     if res.returncode != 0:
-        failed, excerpt = _extract_failed_excerpt(combined)
-        if failed:
-            print(f"[tier1-darling] FAILED in {batch_label}: {', '.join(failed)}", flush=True)
-        if excerpt:
+        extracted = _extract_failed_excerpt(combined)
+        if extracted.failed:
+            print(
+                f"[tier1-darling] FAILED in {batch_label}: {', '.join(extracted.failed)}",
+                flush=True,
+            )
+        if extracted.lines:
             print(f"::group::[tier1-darling] failure excerpt: {batch_label}", flush=True)
-            print("\n".join(excerpt), flush=True)
+            print("\n".join(extracted.lines), flush=True)
             print("::endgroup::", flush=True)
     return res.returncode
 
 
 def _run_darling_harness(
     darling_bin: str, harness: Path, env: dict[str, str], *, log_path: Path
-) -> tuple[int, dict[str, object]]:
+) -> DarlingHarnessRun:
     name = harness_plan.harness_name(harness)
     if classify_harness(harness) == "tier2_only":
         print(f"[tier1-darling] {harness.name}: deferred to Tier 2 KVM (tier2_only harness)")
-        return 0, {"harness": harness.name, "classification": "tier2_only", "tier1": 0, "tier2": -1}
+        return DarlingHarnessRun(
+            0,
+            {"harness": harness.name, "classification": "tier2_only", "tier1": 0, "tier2": -1},
+        )
 
     guest_harness = darling_guest_path(harness)
     names = _list_darling_tests(darling_bin, guest_harness, env)
@@ -1106,7 +1125,7 @@ def _run_darling_harness(
         )
         if batch_rc != 0 and rc == 0:
             rc = batch_rc
-    summary = {
+    summary: dict[str, JsonValue] = {
         "harness": harness.name,
         "classification": "partitioned_lib",
         "tier1": len(part.tier1),
@@ -1115,7 +1134,7 @@ def _run_darling_harness(
         "tier2_deferred": sorted(part.tier2),
         "tier3_deferred": sorted(part.tier3_host_tools),
     }
-    return rc, summary
+    return DarlingHarnessRun(rc, summary)
 
 
 def run_darling_tier1(
@@ -1150,20 +1169,20 @@ def run_darling_tier1(
     log_path.write_text("", encoding="utf-8")
 
     base = tmpfs_base or _pick_darling_base()
-    report: list[dict[str, object]] = []
+    report: list[dict[str, JsonValue]] = []
     total_tier1 = 0
     failures: list[str] = []
     scratch = Path(tempfile.mkdtemp(prefix="clud-darling-", dir=base))
     env = darling_env(os.environ.copy(), scratch)
     try:
         for harness in harnesses:
-            rc, entry = _run_darling_harness(resolved, harness, env, log_path=log_path)
-            report.append(entry)
-            tier1_count = entry["tier1"]
+            run = _run_darling_harness(resolved, harness, env, log_path=log_path)
+            report.append(run.summary)
+            tier1_count = run.summary["tier1"]
             if isinstance(tier1_count, int):
                 total_tier1 += tier1_count
-            if rc != 0:
-                failures.append(f"{harness.name} (rc={rc})")
+            if run.returncode != 0:
+                failures.append(f"{harness.name} (rc={run.returncode})")
     finally:
         process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False)
         # Setuid-root Darling leaves root-owned overlayfs workdirs
@@ -1471,7 +1490,7 @@ def _archive_kvm_logs(collected_dir: Path, logs_dir: Path) -> list[Path]:
     return copied
 
 
-def _extract_failed_excerpt(text: str) -> tuple[list[str], list[str]]:
+def _extract_failed_excerpt(text: str) -> FailureExcerpt:
     lines = text.splitlines()
     failed = [m.group(1) for line in lines if (m := _RUST_TEST_FAILED.match(line))]
     excerpt_start: int | None = None
@@ -1480,8 +1499,8 @@ def _extract_failed_excerpt(text: str) -> tuple[list[str], list[str]]:
             excerpt_start = idx
             break
     if excerpt_start is None:
-        return failed, []
-    return failed, lines[excerpt_start : excerpt_start + KVM_MAX_FAILURE_LOG_LINES]
+        return FailureExcerpt(failed, [])
+    return FailureExcerpt(failed, lines[excerpt_start : excerpt_start + KVM_MAX_FAILURE_LOG_LINES])
 
 
 def _print_kvm_diagnostics(collected_dir: Path, *, show_failures: bool) -> None:
@@ -1495,22 +1514,25 @@ def _print_kvm_diagnostics(collected_dir: Path, *, show_failures: bool) -> None:
     for log_path in sorted(collected_dir.glob("*.log")):
         text = log_path.read_text(encoding="utf-8", errors="replace")
         result_lines = [line for line in text.splitlines() if line.startswith("test result:")]
-        failed, excerpt = _extract_failed_excerpt(text)
+        extracted = _extract_failed_excerpt(text)
         summary = " | ".join(result_lines) if result_lines else f"{len(text.splitlines())} lines"
         print(f"[tier2-kvm] {log_path.name}: {summary}", flush=True)
-        if not (show_failures or failed):
+        if not (show_failures or extracted.failed):
             continue
-        if failed:
-            print(f"[tier2-kvm] FAILED in {log_path.name}: {', '.join(failed)}", flush=True)
-        if excerpt:
+        if extracted.failed:
+            print(
+                f"[tier2-kvm] FAILED in {log_path.name}: {', '.join(extracted.failed)}",
+                flush=True,
+            )
+        if extracted.lines:
             print(f"::group::[tier2-kvm] failure excerpt: {log_path.name}", flush=True)
-            print("\n".join(excerpt), flush=True)
+            print("\n".join(extracted.lines), flush=True)
             print("::endgroup::", flush=True)
 
 
 def verify_kvm_tier2(
     collected_dir: Path, guest_exit_code: int, *, logs_dir: Path | None = None
-) -> dict[str, str]:
+) -> StrMap:
     """Archive guest logs, print diagnostics, and verify KVM `summary.txt` + exit code."""
     _archive_kvm_logs(collected_dir, logs_dir or LOG_DIR)
     _print_kvm_diagnostics(collected_dir, show_failures=(guest_exit_code != 0))
@@ -1518,7 +1540,7 @@ def verify_kvm_tier2(
     summary_path = collected_dir / "summary.txt"
     if not summary_path.is_file():
         raise RuntimeError(f"missing KVM guest summary at {summary_path}")
-    results: dict[str, str] = {}
+    results = StrMap()
     for line in summary_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if "=" not in line:
             continue

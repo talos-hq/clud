@@ -123,7 +123,9 @@ def test_exec_lane_sets_and_unsets_environment(tmp_path: Path) -> None:
         "import json, os; "
         f"json.dump({{k: os.environ.get(k) for k in ('A', 'B')}}, open({str(out)!r}, 'w'))"
     )
-    step = attest.Step((sys.executable, "-c", probe), env=(("A", "set"),), unset=("B",))
+    step = attest.Step(
+        (sys.executable, "-c", probe), env=(attest.EnvVar("A", "set"),), unset=("B",)
+    )
     assert attest.exec_lane("t", (step,), environ={"B": "drop", "PATH": "/usr/bin:/bin"}) == 0
     assert json.loads(out.read_text(encoding="utf-8")) == {"A": "set", "B": None}
 

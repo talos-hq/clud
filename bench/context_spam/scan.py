@@ -108,18 +108,48 @@ def content_blocks(path: Path) -> Iterator[dict]:
                 yield from (b for b in blocks if isinstance(b, dict))
 
 
-def bash_calls(path: Path) -> Iterator[tuple[str, str, str]]:
-    """Yield ``(family, command, output)`` for each classified Bash call."""
-    pending: dict[str, tuple[str, str]] = {}
+@dataclass(frozen=True)
+class BashCall:
+    family: str
+    command: str
+    output: str
+
+
+@dataclass(frozen=True)
+class PendingCall:
+    family: str
+    command: str
+
+
+@dataclass(frozen=True)
+class RedundancyCounts:
+    repeated: int
+    redundant: int
+
+
+@dataclass(frozen=True)
+class PollKey:
+    transcript: str
+    family: str
+    normalized_command: str
+
+
+def bash_calls(path: Path) -> Iterator[BashCall]:
+    """Yield `BashCall` records for each classified Bash call."""
+    pending: dict[str, PendingCall] = {}
     for block in content_blocks(path):
         if block.get("type") == "tool_use" and block.get("name") == "Bash":
             command = (block.get("input") or {}).get("command", "")
             name = family(command)
             if name:
-                pending[block.get("id", "")] = (name, command)
+                pending[block.get("id", "")] = PendingCall(family=name, command=command)
         elif block.get("type") == "tool_result" and block.get("tool_use_id") in pending:
-            name, command = pending.pop(block["tool_use_id"])
-            yield name, command, ANSI.sub("", result_text(block.get("content")))
+            call = pending.pop(block["tool_use_id"])
+            yield BashCall(
+                family=call.family,
+                command=call.command,
+                output=ANSI.sub("", result_text(block.get("content"))),
+            )
 
 
 @dataclass
@@ -133,12 +163,12 @@ class FamilyStats:
 def report_families(paths: list[str]) -> dict[str, FamilyStats]:
     stats: dict[str, FamilyStats] = defaultdict(FamilyStats)
     for path in transcripts(paths):
-        for name, command, output in bash_calls(path):
-            entry = stats[name]
+        for call in bash_calls(path):
+            entry = stats[call.family]
             entry.calls += 1
-            entry.bytes += len(output)
-            if len(output) > entry.largest:
-                entry.largest, entry.example = len(output), command[:100]
+            entry.bytes += len(call.output)
+            if len(call.output) > entry.largest:
+                entry.largest, entry.example = len(call.output), call.command[:100]
     return stats
 
 
@@ -149,7 +179,7 @@ class PollGroup:
     command: str
     outputs: list[str] = field(default_factory=list)
 
-    def redundant_bytes(self) -> tuple[int, int]:
+    def redundant_bytes(self) -> RedundancyCounts:
         """Bytes of repeat results, and how many match the previous result's lines."""
         repeated = redundant = 0
         for previous, current in zip(self.outputs, self.outputs[1:], strict=False):
@@ -157,18 +187,18 @@ class PollGroup:
             for line in current.splitlines():
                 repeated += len(line) + 1
                 redundant += len(line) + 1 if line in seen else 0
-        return repeated, redundant
+        return RedundancyCounts(repeated=repeated, redundant=redundant)
 
 
 def poll_groups(paths: list[str], families: re.Pattern[str]) -> list[PollGroup]:
-    groups: dict[tuple[str, str, str], PollGroup] = {}
+    groups: dict[PollKey, PollGroup] = {}
     for path in transcripts(paths):
-        for name, command, output in bash_calls(path):
-            if not families.search(name):
+        for call in bash_calls(path):
+            if not families.search(call.family):
                 continue
-            key = (str(path), name, normalize(command)[:120])
-            group = groups.setdefault(key, PollGroup(str(path), name, command[:100]))
-            group.outputs.append(output)
+            key = PollKey(str(path), call.family, normalize(call.command)[:120])
+            group = groups.setdefault(key, PollGroup(str(path), call.family, call.command[:100]))
+            group.outputs.append(call.output)
     return list(groups.values())
 
 
@@ -187,9 +217,9 @@ def print_polls(groups: list[PollGroup], minimum: int, top: int) -> None:
         total["bytes"] += sum(map(len, group.outputs))
         if len(group.outputs) < minimum:
             continue
-        repeated, redundant = group.redundant_bytes()
-        total["redundant"] += redundant
-        rows.append((redundant, repeated, group))
+        counts = group.redundant_bytes()
+        total["redundant"] += counts.redundant
+        rows.append((counts.redundant, counts.repeated, group))
     print(f"{'family':16}{'calls':>8}{'KB':>9}{'redundant KB':>14}")
     for name, total in sorted(totals.items(), key=lambda kv: -kv[1]["bytes"]):
         kb, redundant_kb = total["bytes"] / 1e3, total["redundant"] / 1e3

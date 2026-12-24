@@ -7,7 +7,7 @@ use std::path::Path;
 /// Install and enable the gateway only when a product selects clud-codex.
 /// No system service, privilege escalation, or daemon settings are involved.
 pub fn install() -> Result<&'static str, String> {
-    if !super::host::LINUX || which::which("systemctl").is_err() {
+    if !crate::platform::host::LINUX || which::which("systemctl").is_err() {
         return Ok("automatic Codex gateway startup is unavailable on this host; run `clud serve --codex` manually before using clud-codex in Hermes; leave CLUD_SERVE_CLIENT_TOKEN unset to use the saved client token");
     }
     let home = crate::home::user_home().ok_or("cannot resolve the home directory")?;

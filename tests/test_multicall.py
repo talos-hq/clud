@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
-SUFFIX = ".exe" if sys.platform == "win32" else ""
+SUFFIX = ".exe" if IS_WINDOWS else ""
 DENY = json.dumps({"tool_name": "Bash", "tool_input": {"command": "bad" + " cmd"}})
 
 

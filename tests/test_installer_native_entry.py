@@ -7,11 +7,9 @@ import hashlib
 import http.server
 import json
 import os
-import platform
 import re
 import select
 import shutil
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -21,10 +19,11 @@ import pytest
 from running_process import PseudoTerminalProcess
 from running_process.compat import TimeoutExpired
 
+from ci.platforms import IS_MACOS, IS_WINDOWS, host_machine
 from tests._timeouts import scaled
 from tests.process import run as run_process
 
-if sys.platform != "win32":
+if not IS_WINDOWS:
     import fcntl
     import pty
     import termios
@@ -74,7 +73,7 @@ def isolated_env(home: Path) -> dict[str, str]:
     env["HOME"] = str(home)
     # A loaded runner can take longer than the 15 s default to start a login shell.
     env["CLUD_INSTALLER_SHELL_PROBE_SECS"] = "120"
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         env["USERPROFILE"] = str(home)
         env.pop("LOCALAPPDATA", None)
     return env
@@ -98,7 +97,7 @@ def installer_target(tmp_path: Path):
 
 def installer_target_scope(tmp_path: Path):  # noqa: C901
     """Set up one install target; a fixture of any scope may delegate here."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         home = tmp_path / "home"
         home.mkdir(mode=0o700)
         env = isolated_env(home)
@@ -256,7 +255,7 @@ def test_no_tty_refusal_preserves_existing_startup_file(tmp_path: Path) -> None:
     assert not (home / ".local").exists()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows User registry")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires Windows User registry")
 def test_no_tty_refusal_preserves_windows_user_path() -> None:
     import winreg
 
@@ -280,7 +279,7 @@ def test_no_tty_refusal_preserves_windows_user_path() -> None:
         assert after == before
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX launcher symlinks")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX launcher symlinks")
 def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Path) -> None:
     home = tmp_path / "home"
     target = home / ".local/share/uv/tools/clud/bin/clud"
@@ -313,7 +312,7 @@ def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Pat
     assert not destination.with_suffix(".clud-backup").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX startup files")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX startup files")
 def test_install_only_preserves_profiles_and_reports_activation(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
@@ -347,7 +346,7 @@ def test_install_only_preserves_profiles_and_reports_activation(tmp_path: Path) 
     assert b"verified fresh name-based lookup" not in result.stderr
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows User registry")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires Windows User registry")
 def test_install_only_preserves_windows_user_path(installer_target) -> None:
     import winreg
 
@@ -460,7 +459,7 @@ def test_explicit_current_installs_verified_copy_offline(installer_target) -> No
     assert not list(destination.parent.glob(".clud-install-*"))
     assert not destination.with_suffix(".clud-backup").exists()
     installed_lokr_path(env, destination)
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         for profile in (
             destination.parents[2] / ".bash_profile",
             destination.parents[2] / ".bashrc",
@@ -519,7 +518,7 @@ def test_interrupted_commit_restores_backup_before_reinstall(installer_target) -
     assert not backup.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX bash startup files")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX bash startup files")
 def test_bash_fresh_login_and_interactive_lookup(tmp_path: Path) -> None:
     shell = required_shell("bash")
     home = tmp_path / "home with spaces and 'quotes' $dollars"
@@ -558,7 +557,7 @@ def test_bash_fresh_login_and_interactive_lookup(tmp_path: Path) -> None:
         ]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX bash startup files")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX bash startup files")
 def test_existing_user_bin_and_first_bash_login_file(tmp_path: Path) -> None:
     shell = required_shell("bash")
     home = tmp_path / "home"
@@ -585,7 +584,7 @@ def test_existing_user_bin_and_first_bash_login_file(tmp_path: Path) -> None:
     assert not (home / ".bash_profile").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX fish startup files")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX fish startup files")
 def test_fish_custom_xdg_uses_nonuniversal_snippet(tmp_path: Path) -> None:
     shell = required_shell("fish")
     home = tmp_path / "home"
@@ -610,7 +609,7 @@ def test_fish_custom_xdg_uses_nonuniversal_snippet(tmp_path: Path) -> None:
     assert_fresh_shell_lookup(shell, env, home / ".local" / "bin" / "clud")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX zsh startup files")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires POSIX zsh startup files")
 def test_zsh_custom_zdotdir_activation(tmp_path: Path) -> None:
     shell = required_shell("zsh")
     home = tmp_path / "home"
@@ -634,10 +633,8 @@ def test_zsh_custom_zdotdir_activation(tmp_path: Path) -> None:
 
 
 def _host_os_arch() -> tuple[str, str]:
-    os_name = (
-        "windows" if sys.platform == "win32" else "darwin" if sys.platform == "darwin" else "linux"
-    )
-    arch_raw = platform.machine().lower()
+    os_name = "windows" if IS_WINDOWS else "darwin" if IS_MACOS else "linux"
+    arch_raw = host_machine().lower()
     arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(
         arch_raw, arch_raw
     )
@@ -858,7 +855,7 @@ def test_exact_older_release_downloads_selected_executable(installer_target) -> 
     assert selected.stdout.strip() == f"clud {prior_version}".encode()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires a running Windows executable")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires a running Windows executable")
 def test_running_windows_target_remains_valid(installer_target) -> None:
     env, destination = installer_target
     first = run_process(
@@ -906,7 +903,7 @@ def _spawn_posix_pty(argv: list[str], env: dict[str, str]) -> tuple[int, int, li
     return pid, master, original
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX PTY")
+@pytest.mark.skipif(IS_WINDOWS, reason="requires a POSIX PTY")
 def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
     home = tmp_path / "home"
     binary = str(clud_binary())
@@ -944,7 +941,7 @@ def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
         os.close(master)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows ConPTY")
+@pytest.mark.skipif(not IS_WINDOWS, reason="requires Windows ConPTY")
 def test_explicit_menu_escape_through_conpty(tmp_path: Path) -> None:
     from winpty import PtyProcess
 
@@ -1045,7 +1042,7 @@ def test_browser_menu_uses_canonical_url_without_installing(
 
 def browser_user_path_snapshot():
     """Windows HOME overrides do not isolate the real per-user registry."""
-    if sys.platform != "win32":
+    if not IS_WINDOWS:
         return None
     import winreg
 

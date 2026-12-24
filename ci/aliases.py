@@ -16,6 +16,11 @@ import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
+
+class AliasMap(dict[str, Path]):
+    """Mapping from multicall alias name to materialized executable path."""
+
+
 #: The aliases the test suites resolve by name.
 TEST_ALIASES = ("clud-cmd-scan", "clud-block-bad-cmd", "clud-shim")
 
@@ -65,7 +70,7 @@ def links_allowed_beside(clud: Path, env: Mapping[str, str]) -> bool:
         return True
 
 
-def materialize(clud: Path, names: tuple[str, ...] = TEST_ALIASES) -> dict[str, Path]:
+def materialize(clud: Path, names: tuple[str, ...] = TEST_ALIASES) -> AliasMap:
     """Link every alias in `names` beside `clud`; return name -> path.
 
     An alias that already resolves to `clud` is left alone, and a stale one
@@ -74,7 +79,7 @@ def materialize(clud: Path, names: tuple[str, ...] = TEST_ALIASES) -> dict[str, 
     """
     clud = clud.resolve()
     suffix = ".exe" if clud.suffix.lower() == ".exe" else ""
-    found: dict[str, Path] = {}
+    found = AliasMap()
     for name in names:
         target = clud.with_name(name + suffix)
         if not _is_fresh(clud, target):

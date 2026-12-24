@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
-import sys
 import time
 import urllib.request
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scale, scaled
 
@@ -339,7 +339,7 @@ def test_test_daemon_exits_after_safe_idle_window(
     tmp_path: Path,
     slow_login: bool,
 ) -> None:
-    if slow_login and sys.platform == "win32":
+    if slow_login and IS_WINDOWS:
         pytest.skip("POSIX login-shell startup regression")
     state_dir = tmp_path / "daemon-state"
     env = managed_env(mock_env, state_dir)
@@ -428,7 +428,7 @@ def test_dashboard_polling_blocks_configured_production_idle_timeout(
     tmp_path: Path,
     slow_login: bool,
 ) -> None:
-    if slow_login and sys.platform == "win32":
+    if slow_login and IS_WINDOWS:
         pytest.skip("POSIX login-shell startup regression")
     state_dir = tmp_path / "daemon-state"
     env = _production_idle_env(mock_env, state_dir, tmp_path / "home", 2)

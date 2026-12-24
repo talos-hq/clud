@@ -15,7 +15,6 @@ import os
 import re
 import shutil
 import signal
-import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -23,6 +22,7 @@ from pathlib import Path
 
 import psutil
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
 
@@ -568,7 +568,7 @@ def run_until(
 
 
 def kill_process(pid: int) -> None:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         process.terminate_process_tree(pid)
     else:
         os.kill(pid, signal.SIGKILL)
@@ -582,7 +582,7 @@ def kill_process_only(pid: int) -> None:
 
 
 def pid_is_alive(pid: int) -> bool:
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         result = process.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True,

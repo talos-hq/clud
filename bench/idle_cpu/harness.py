@@ -22,7 +22,6 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import psutil
 from running_process import (
@@ -31,6 +30,8 @@ from running_process import (
     RunningProcess,
     terminate_process_tree,
 )
+
+from ci.ci_types import EnvDict, JsonValue
 
 from .report import assemble_report, budget_violations
 
@@ -92,7 +93,25 @@ def _ensure_binary(name: str, env_name: str) -> Path:
     raise RuntimeError(f"{name} binary not found after build")
 
 
-def _read_json(path: Path, timeout: float = 10.0) -> dict[str, Any]:
+@dataclass(frozen=True)
+class LaunchedSession:
+    process: RunningProcess
+    session_id: str
+
+
+class PidRoleMap(dict[int, str]):
+    """Mapping from PID to benchmark process role."""
+
+
+class ProcessSample(dict[str, float | int | None]):
+    """Per-process CPU and context-switch measurement."""
+
+
+class SampleMap(dict[int, ProcessSample]):
+    """Mapping from PID to its `ProcessSample`."""
+
+
+def _read_json(path: Path, timeout: float = 10.0) -> dict[str, JsonValue]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if path.is_file():
@@ -120,9 +139,7 @@ def _read_session_id(proc: RunningProcess, timeout: float = 10.0) -> str:
     raise RuntimeError("timed out waiting for detached session id")
 
 
-def _start_daemon(
-    clud_binary: Path, env: dict[str, str], state_dir: Path, workdir: Path
-) -> int:
+def _start_daemon(clud_binary: Path, env: dict[str, str], state_dir: Path, workdir: Path) -> int:
     result = RunningProcess.run(
         [str(clud_binary), "daemon", "restart"],
         cwd=workdir,
@@ -139,7 +156,7 @@ def _start_daemon(
 
 def _launch_session(
     clud_binary: Path, env: dict[str, str], index: int, sleep_ms: int, workdir: Path
-) -> tuple[RunningProcess, str]:
+) -> LaunchedSession:
     proc = RunningProcess(
         [
             str(clud_binary),
@@ -157,7 +174,7 @@ def _launch_session(
         stderr=PIPE,
         text=True,
     )
-    return proc, _read_session_id(proc)
+    return LaunchedSession(process=proc, session_id=_read_session_id(proc))
 
 
 def _launch_pty_session(
@@ -211,7 +228,7 @@ def _pty_child_role(process: psutil.Process) -> str:
     return "pty-helper"
 
 
-def _pty_roles(pid: int, timeout: float = 20.0) -> dict[int, str]:
+def _pty_roles(pid: int, timeout: float = 20.0) -> PidRoleMap:
     """Map the foreground clud PID and its descendants to report roles.
 
     Waits until the backend child exists, so a session is only sampled once
@@ -224,7 +241,7 @@ def _pty_roles(pid: int, timeout: float = 20.0) -> dict[int, str]:
         except psutil.NoSuchProcess as error:
             raise RuntimeError(f"clud PID {pid} exited before its backend started") from error
         if any(_is_backend(child) for child in children):
-            roles = {pid: "pty-client"}
+            roles = PidRoleMap({pid: "pty-client"})
             for child in children:
                 roles[child.pid] = _pty_child_role(child)
             return roles
@@ -240,8 +257,8 @@ def _count_event_lines(state_dir: Path) -> int:
     )
 
 
-def _sample(pids: list[int]) -> dict[int, dict[str, float | int | None]]:
-    sample: dict[int, dict[str, float | int | None]] = {}
+def _sample(pids: list[int]) -> SampleMap:
+    sample = SampleMap()
     for pid in pids:
         try:
             proc = psutil.Process(pid)
@@ -251,11 +268,13 @@ def _sample(pids: list[int]) -> dict[int, dict[str, float | int | None]]:
                 context_switches: int | None = switches.voluntary + switches.involuntary
             except (psutil.AccessDenied, AttributeError):
                 context_switches = None
-            sample[pid] = {
-                "cpu_seconds": cpu.user + cpu.system,
-                "ctx_switches": context_switches,
-                "create_time": proc.create_time(),
-            }
+            sample[pid] = ProcessSample(
+                {
+                    "cpu_seconds": cpu.user + cpu.system,
+                    "ctx_switches": context_switches,
+                    "create_time": proc.create_time(),
+                }
+            )
         except (psutil.AccessDenied, psutil.NoSuchProcess):
             continue
     return sample
@@ -315,19 +334,18 @@ def _head() -> str:
     return result.stdout.strip()
 
 
-def _discard_reused_pids(
-    before: dict[int, dict[str, float | int | None]],
-    after: dict[int, dict[str, float | int | None]],
-) -> dict[int, dict[str, float | int | None]]:
+def _discard_reused_pids(before: SampleMap, after: SampleMap) -> SampleMap:
     """Drop a t1 PID when it belongs to a process created after t0."""
-    return {
-        pid: sample
-        for pid, sample in after.items()
-        if pid not in before or sample["create_time"] == before[pid]["create_time"]
-    }
+    return SampleMap(
+        {
+            pid: sample
+            for pid, sample in after.items()
+            if pid not in before or sample["create_time"] == before[pid]["create_time"]
+        }
+    )
 
 
-def _isolated_env(temp_dir: Path, mock_dir: Path, state_dir: Path) -> dict[str, str]:
+def _isolated_env(temp_dir: Path, mock_dir: Path, state_dir: Path) -> EnvDict:
     """Environment for benchmark launches, sandboxed away from the real HOME.
 
     A dev build of clud rewrites per-user state at launch -- skills, hooks and
@@ -339,7 +357,7 @@ def _isolated_env(temp_dir: Path, mock_dir: Path, state_dir: Path) -> dict[str, 
     """
     home = temp_dir / "home"
     home.mkdir()
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env["PATH"] = str(mock_dir) + os.pathsep + env.get("PATH", "")
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
@@ -356,7 +374,7 @@ def _isolated_env(temp_dir: Path, mock_dir: Path, state_dir: Path) -> dict[str, 
     return env
 
 
-def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict[str, Any]:  # noqa: C901
+def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict[str, JsonValue]:  # noqa: C901
     """Perform one fully cleaned-up benchmark sample and return its report."""
     if mode not in MODES:
         raise ValueError(f"--mode must be one of {', '.join(MODES)}")
@@ -411,11 +429,9 @@ def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict
                 tracked_processes.append(daemon_identity)
                 roles[daemon_pid] = "daemon"
                 for index in range(sessions):
-                    launcher, session_id = _launch_session(
-                        clud_binary, env, index + 1, sleep_ms, workdir
-                    )
-                    launchers.append(launcher)
-                    metadata = _read_json(state_dir / "sessions" / f"{session_id}.json")
+                    launched = _launch_session(clud_binary, env, index + 1, sleep_ms, workdir)
+                    launchers.append(launched.process)
+                    metadata = _read_json(state_dir / "sessions" / f"{launched.session_id}.json")
                     for key, role in (
                         ("root_pid", "client-root"),
                         ("worker_pid", "client-worker"),
@@ -489,9 +505,7 @@ def main() -> int:
     budget_enabled = args.budget or os.environ.get("CLUD_BENCH_BUDGET") == "1"
     if not budget_enabled:
         return 0
-    baseline_path = args.baseline or DEFAULT_BASELINE_DIR / _baseline_name(
-        args.mode, args.sessions
-    )
+    baseline_path = args.baseline or DEFAULT_BASELINE_DIR / _baseline_name(args.mode, args.sessions)
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     if violations := budget_violations(report, baseline):
         print("idle CPU budget failed:", *violations, sep="\n  ", file=sys.stderr)

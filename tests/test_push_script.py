@@ -65,7 +65,9 @@ def test_a_feature_branch_with_a_clean_tree_is_allowed() -> None:
 
 def test_a_failing_step_stops_everything_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
-    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, answers.get(tuple(argv[:2]), ""))
+    )
     monkeypatch.setattr(push, "find_remote_gate", lambda *_, **__: None)
     monkeypatch.setattr(push, "soldr_is_paired", lambda *_, **__: False)
     ran: list[str] = []
@@ -83,7 +85,9 @@ def test_an_existing_pr_is_reused(
 ) -> None:
     url = "https://github.com/talos-hq/clud/pull/1"
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): "", ("gh", "pr"): url}
-    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, answers.get(tuple(argv[:2]), ""))
+    )
     monkeypatch.setattr(push, "find_remote_gate", lambda *_, **__: None)
     monkeypatch.setattr(push, "soldr_is_paired", lambda *_, **__: False)
     ran: list[str] = []
@@ -93,7 +97,9 @@ def test_an_existing_pr_is_reused(
 
 
 def test_refused_branch_exits_3(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(push, "_out", lambda argv: (0, "main" if argv[1] == "rev-parse" else ""))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, "main" if argv[1] == "rev-parse" else "")
+    )
     assert push.main([], run=lambda argv: 0) == 3
 
 
@@ -134,7 +140,9 @@ def test_paired_soldr_enables_remote_attestation_unless_local(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
-    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, answers.get(tuple(argv[:2]), ""))
+    )
     monkeypatch.setattr(push, "soldr_is_paired", lambda env: True)
     monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
 
@@ -170,7 +178,9 @@ def test_remote_gate_offload_falls_back_on_tempfail_and_aborts_on_failure(
     worker.write_text('PROOFT_ADAPTERS = {"clud": {"repo": "talos-hq/clud"}}\n', encoding="utf-8")
 
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
-    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, answers.get(tuple(argv[:2]), ""))
+    )
     monkeypatch.setattr(push, "soldr_is_paired", lambda env: False)
 
     env = {"GH_RUNNER_ROOT": str(tmp_path / "gh-runner")}
@@ -227,7 +237,9 @@ def test_draft_and_replace_remote_head_flags_in_plan() -> None:
 
 def test_replace_remote_head_rejects_invalid_sha(monkeypatch: pytest.MonkeyPatch) -> None:
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
-    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, answers.get(tuple(argv[:2]), ""))
+    )
     assert push.main(["--replace-remote-head", "not-a-sha"], run=lambda argv: 0) == 2
     assert push.main(["--replace-remote-head", ""], run=lambda argv: 0) == 2
 
@@ -237,7 +249,9 @@ def test_main_forwards_draft_and_replace_remote_head(
 ) -> None:
     old_sha = "0123456789abcdef" * 2 + "01234567"
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
-    monkeypatch.setattr(push, "_out", lambda argv: (0, answers.get(tuple(argv[:2]), "")))
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, answers.get(tuple(argv[:2]), ""))
+    )
     monkeypatch.setattr(push, "soldr_is_paired", lambda env: False)
     monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
     seen: list[list[str]] = []

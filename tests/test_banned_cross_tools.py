@@ -461,10 +461,10 @@ def test_the_install_action_violation_points_at_the_action_line():
     # covers, or the `tool: cargo-xwin` line gets reported a second time by
     # the unconditional invocation rule — one mistake, counted twice.
     assert len(findings) == 1, f"expected exactly one finding, got {findings}"
-    (number, tool, reason) = findings[0]
-    assert number == 4, "must point at the install-action step, not the file head"
-    assert tool == "taiki-e/install-action: cargo-xwin"
-    assert "soldr prepare" in reason
+    hit = findings[0]
+    assert hit.line == 4, "must point at the install-action step, not the file head"
+    assert hit.tool == "taiki-e/install-action: cargo-xwin"
+    assert "soldr prepare" in hit.reason
 
 
 def test_the_install_window_does_not_pair_distant_lines():
@@ -486,7 +486,7 @@ def test_the_install_window_does_not_pair_distant_lines():
         ]
     )
     findings = scan_text(text, ".yml")
-    assert not any(tool.startswith("taiki-e/install-action") for _, tool, _ in findings), (
+    assert not any(hit.tool.startswith("taiki-e/install-action") for hit in findings), (
         f"install rule over-reached the window: {findings}"
     )
 
@@ -503,7 +503,7 @@ def test_an_install_line_reports_the_install_not_also_the_invocation():
     """
     findings = scan_text("cargo install cargo-xwin --locked", ".sh")
     assert len(findings) == 1, f"expected exactly one finding, got {findings}"
-    assert findings[0][1] == "cargo install cargo-xwin"
+    assert findings[0].tool == "cargo install cargo-xwin"
 
 
 @pytest.mark.parametrize(
@@ -566,10 +566,10 @@ def test_the_scanner_stays_in_sync_with_every_rust_file_in_the_tree():
         if path.suffix != ".rs":
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
-        stripped, ended_clean = _scan_rust(source)
-        assert ended_clean, f"{path}: scanner ended mid-string or mid-comment"
-        assert len(stripped) == len(source), f"{path} changed length"
-        assert stripped.count("\n") == source.count("\n"), f"{path} changed line count"
+        res = _scan_rust(source)
+        assert res.ended_clean, f"{path}: scanner ended mid-string or mid-comment"
+        assert len(res.stripped) == len(source), f"{path} changed length"
+        assert res.stripped.count("\n") == source.count("\n"), f"{path} changed line count"
         checked += 1
     assert checked > 50, f"expected the walk to reach the Rust sources, saw {checked}"
 
@@ -578,9 +578,9 @@ def test_the_sync_check_would_catch_a_desynced_scanner():
     """Guard for the guard: prove `ended_clean` can be false, so the test above
     is not another tautology. An unterminated string is the shape a raw-string
     misparse leaves behind."""
-    assert _scan_rust('let s = "never closed')[1] is False
-    assert _scan_rust("let s = /* never closed")[1] is False
-    assert _scan_rust('let ok = r"\\\\?\\"; let s = "closed";')[1] is True
+    assert _scan_rust('let s = "never closed').ended_clean is False
+    assert _scan_rust("let s = /* never closed").ended_clean is False
+    assert _scan_rust('let ok = r"\\\\?\\"; let s = "closed";').ended_clean is True
 
 
 def test_a_tool_written_as_a_yaml_block_sequence_is_caught():
@@ -652,8 +652,8 @@ def test_an_unterminated_raw_string_reports_a_lost_sync():
     """The raw-string branch is the one whose bug motivated `ended_clean`, so
     it must not be the one branch that cannot signal a problem: running to EOF
     without a terminator means the scan lost sync."""
-    assert _scan_rust('let s = r"never closed')[1] is False
-    assert _scan_rust('let s = r#"never closed')[1] is False
+    assert _scan_rust('let s = r"never closed').ended_clean is False
+    assert _scan_rust('let s = r#"never closed').ended_clean is False
 
 
 def test_a_tool_list_item_matches_on_a_crlf_file():
@@ -686,7 +686,7 @@ def test_an_install_step_does_not_silence_the_step_after_it():
             "      - run: cargo-xwin build --target x86_64-pc-windows-msvc",
         ]
     )
-    lines = {number for number, _, _ in scan_text(text, ".yml")}
+    lines = {hit.line for hit in scan_text(text, ".yml")}
     assert lines == {4, 5}, "both later steps are violations and must be reported"
 
 
@@ -702,7 +702,7 @@ def test_the_allow_marker_is_strictly_line_scoped():
         ]
     )
     assert scan_text(text, ".py"), "a marker on a later line must not suppress line 1"
-    assert scan_text(text, ".py")[0][0] == 1
+    assert scan_text(text, ".py")[0].line == 1
 
 
 def test_suppression_is_scoped_to_the_install_line():
@@ -714,7 +714,7 @@ def test_suppression_is_scoped_to_the_install_line():
             "xwin --accept-license splat --output /opt/xwin",
         ]
     )
-    lines = {number for number, _, _ in scan_text(text, ".sh")}
+    lines = {hit.line for hit in scan_text(text, ".sh")}
     assert lines == {1, 2}, "both lines are mistakes and both must be reported"
 
 
@@ -727,17 +727,17 @@ def test_a_violation_reports_file_line_tool_and_the_soldr_replacement():
             "  - run: cargo xwin build --target x86_64-pc-windows-msvc",
         ]
     )
-    (number, tool, reason) = scan_text(text, ".yml")[0]
-    assert number == 2, "line number must point at the offending line"
-    assert tool == "cargo xwin"
-    assert "x86_64-pc-windows-msvc" in reason
-    assert "soldr build --target" in reason, "must name the replacement"
-    assert "docs/architecture/ci.md" in reason, "must point at the invariant"
+    hit = scan_text(text, ".yml")[0]
+    assert hit.line == 2, "line number must point at the offending line"
+    assert hit.tool == "cargo xwin"
+    assert "x86_64-pc-windows-msvc" in hit.reason
+    assert "soldr build --target" in hit.reason, "must name the replacement"
+    assert "docs/architecture/ci.md" in hit.reason, "must point at the invariant"
 
 
 def test_every_rule_requires_a_prefilter_needle() -> None:
     """A new rule the prefilter cannot see would silently never fire."""
     rules = (*banned_cross_tools.BANNED_ALWAYS, *banned_cross_tools.BANNED_INSTALLS)
-    for tool, pattern in rules:
-        source = pattern.pattern.lower()
-        assert any(needle in source for needle in banned_cross_tools.PREFILTER_NEEDLES), tool
+    for rule in rules:
+        source = rule.pattern.pattern.lower()
+        assert any(needle in source for needle in banned_cross_tools.PREFILTER_NEEDLES), rule.tool

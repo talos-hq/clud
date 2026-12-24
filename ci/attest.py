@@ -35,6 +35,7 @@ from typing import Any, Literal
 from running_process import RunningProcess
 
 from ci import process
+from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "ci-attestations.yml"
@@ -50,14 +51,22 @@ DYLINT_TOOLCHAIN = "nightly-2026-11-13"
 # metadata` cargo-dylint runs through soldr's shim, so Dylint finds "No
 # libraries" and exits 0 without linting anything.
 HOST_ONLY_ENV = ("SOLDR_PORCELAIN",)
+
+
 # soldr's verdict ledger stays on (DD-228): a replay re-prints the recorded
 # output of a pass on byte-identical inputs, so a lane right after `bash lint`
 # (same host Dylint command) costs seconds. The ledger once recorded a hollow
 # porcelain Dylint run as a pass (forge-ci/soldr#4175); the Dylint guard below
 # reads replayed output too, and reruns a rejected replay with verdicts off.
-LANE_ENV: tuple[tuple[str, str], ...] = ()
+@dataclass(frozen=True)
+class EnvVar:
+    key: str
+    value: str
+
+
+LANE_ENV: tuple[EnvVar, ...] = ()
 _VERDICT_REPLAY = "inputs match a passing run"
-_DYLINT_ENV = (("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),)
+_DYLINT_ENV: tuple[EnvVar, ...] = (EnvVar("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),)
 
 
 # A Dylint pass that exits 0 proves nothing unless it loaded every library
@@ -100,19 +109,21 @@ class Step:
 
     argv: tuple[str, ...]
     cwd: str = "."
-    env: tuple[tuple[str, str], ...] = ()
+    env: tuple[EnvVar, ...] = ()
     unset: tuple[str, ...] = field(default=())
     dylint_guard: bool = False
 
-    def environment(self, base: dict[str, str]) -> dict[str, str]:
+    def environment(self, base: dict[str, str]) -> EnvDict:
         dropped = {*HOST_ONLY_ENV, *self.unset}
-        env = {key: value for key, value in base.items() if key not in dropped}
-        env.update(LANE_ENV)
-        env.update(self.env)
+        env = EnvDict({key: value for key, value in base.items() if key not in dropped})
+        for pair in LANE_ENV:
+            env[pair.key] = pair.value
+        for pair in self.env:
+            env[pair.key] = pair.value
         return env
 
 
-def _soldr_dylint(*args: str, env: tuple[tuple[str, str], ...] = ()) -> Step:
+def _soldr_dylint(*args: str, env: tuple[EnvVar, ...] = ()) -> Step:
     # `env -u RUSTUP_TOOLCHAIN` in the workflow: soldr selects the nightly.
     return Step(
         ("soldr", "dylint", *args),
@@ -182,7 +193,10 @@ def _dylint_cross_lane(target: str) -> tuple[Step, ...]:
     locks that directory's host layout, so lanes sharing it run one at a
     time. The hosted legs run on separate runners and never share one.
     """
-    env = (("RUSTFLAGS", "-D warnings"), ("CARGO_TARGET_DIR", str(CROSS_TARGET_ROOT / target)))
+    env = (
+        EnvVar("RUSTFLAGS", "-D warnings"),
+        EnvVar("CARGO_TARGET_DIR", str(CROSS_TARGET_ROOT / target)),
+    )
     return (
         _soldr_dylint("prepare", "--target", target, env=env),
         _soldr_dylint("--all", "--", "--workspace", "--all-targets", "--target", target, env=env),
@@ -220,43 +234,70 @@ def _py_static_lane(python: str) -> tuple[Step, ...]:
     return (Step((python, "ci/lint.py", "--static-only", "--attested-rustfmt")),)
 
 
-def lanes(python: str = sys.executable) -> dict[str, tuple[Step, ...]]:
+class LaneMap(dict[str, tuple[Step, ...]]):
+    """Mapping from attestation lane name to its ordered steps."""
+
+
+@dataclass(frozen=True)
+class StepRun:
+    returncode: int
+    lines: list[str]
+
+
+@dataclass(frozen=True)
+class GuardedStepRun:
+    returncode: int
+    problem: str | None
+
+
+@dataclass(frozen=True)
+class LaneBatch:
+    results: list[LaneResult]
+    remaining: list[str]
+
+
+def lanes(python: str = sys.executable) -> LaneMap:
     """Every lane in ci-attestations.yml, by name, ordered cheapest-first (GEN-036)."""
-    return {
-        "py-static": _py_static_lane(python),
-        "rust": _rust_lane(),
-    }
+    return LaneMap(
+        {
+            "py-static": _py_static_lane(python),
+            "rust": _rust_lane(),
+        }
+    )
 
 
-def _run_step(step: Step, env: dict[str, str]) -> tuple[int, list[str]]:
+def _run_step(step: Step, env: dict[str, str]) -> StepRun:
     """Run one step, streaming its merged output; keep the lines a guard reads."""
     if not step.dylint_guard:
-        return process.run(list(step.argv), cwd=ROOT / step.cwd, env=env).returncode, []
+        return StepRun(
+            returncode=process.run(list(step.argv), cwd=ROOT / step.cwd, env=env).returncode,
+            lines=[],
+        )
     proc = RunningProcess(list(step.argv), cwd=ROOT / step.cwd, env=env)
     lines: list[str] = []
     for line in proc.line_iter(timeout=None):
         print(line, flush=True)
         lines.append(line)
-    return _wait_rc(proc), lines
+    return StepRun(returncode=_wait_rc(proc), lines=lines)
 
 
 def _guarded_step(
     name: str, step: Step, env: dict[str, str], libraries: frozenset[str]
-) -> tuple[int, str | None]:
+) -> GuardedStepRun:
     """Run a step; for a Dylint pass, also return why its output is not evidence.
 
     A replayed verdict that the guard rejects is rerun once with the ledger
     off, so a poisoned record costs a real run instead of a failed lane.
     """
-    code, lines = _run_step(step, env)
-    if code != 0 or not step.dylint_guard:
-        return code, None
-    problem = dylint_pass_problem(lines, libraries)
-    if problem and any(_VERDICT_REPLAY in line for line in lines):
+    run_res = _run_step(step, env)
+    if run_res.returncode != 0 or not step.dylint_guard:
+        return GuardedStepRun(returncode=run_res.returncode, problem=None)
+    problem = dylint_pass_problem(run_res.lines, libraries)
+    if problem and any(_VERDICT_REPLAY in line for line in run_res.lines):
         print(f"attest: lane {name}: replayed verdict rejected ({problem}); rerunning", flush=True)
-        code, lines = _run_step(step, {**env, "SOLDR_VERDICTS": "off"})
-        problem = dylint_pass_problem(lines, libraries) if code == 0 else None
-    return code, problem
+        run_res = _run_step(step, {**env, "SOLDR_VERDICTS": "off"})
+        problem = dylint_pass_problem(run_res.lines, libraries) if run_res.returncode == 0 else None
+    return GuardedStepRun(returncode=run_res.returncode, problem=problem)
 
 
 def exec_lane(
@@ -271,13 +312,16 @@ def exec_lane(
     libs = dylint_libraries() if libraries is None else libraries
     for step in steps:
         print(f"+ [{name}] ({step.cwd}) {' '.join(step.argv)}", flush=True)
-        code, problem = _guarded_step(name, step, step.environment(base), libs)
-        if problem:
-            print(f"attest: lane {name}: {problem}; it stamps nothing", file=sys.stderr)
+        outcome = _guarded_step(name, step, step.environment(base), libs)
+        if outcome.problem:
+            print(f"attest: lane {name}: {outcome.problem}; it stamps nothing", file=sys.stderr)
             return 1
-        if code != 0:
-            print(f"attest: lane {name} failed (exit {code}); it stamps nothing", file=sys.stderr)
-            return code
+        if outcome.returncode != 0:
+            print(
+                f"attest: lane {name} failed (exit {outcome.returncode}); it stamps nothing",
+                file=sys.stderr,
+            )
+            return outcome.returncode
     return 0
 
 
@@ -308,25 +352,23 @@ _REMOTE_SOLDR_ENV = (
 )
 
 
-def _remote_soldr_env(base: Mapping[str, str]) -> dict[str, str]:
+def _remote_soldr_env(base: Mapping[str, str]) -> EnvDict:
     dropped = {*HOST_ONLY_ENV}
-    env = {key: value for key, value in base.items() if key not in dropped}
+    env = EnvDict({key: value for key, value in base.items() if key not in dropped})
     env.update(_REMOTE_SOLDR_ENV)
     return env
 
 
-def run_remote_soldr_host_lint(
-    todo: Sequence[str], log_dir: Path = LOG_DIR
-) -> tuple[list[LaneResult], list[str]]:
+def run_remote_soldr_host_lint(todo: Sequence[str], log_dir: Path = LOG_DIR) -> LaneBatch:
     """Run unified `soldr lint --check --cross-dylint` in one paired Forge CI soldr session.
 
-    Returns `(completed, remaining)` where `completed` holds passing or failed
+    Returns `LaneBatch(results, remaining)` where `results` holds passing or failed
     results for the covered rust lane and `remaining` holds lanes still to run
     individually (or falling back locally if the Dylint guard rejects a hollow pass).
     """
     covered = [name for name in todo if name in REMOTE_SOLDR_LANES]
     if not covered:
-        return [], list(todo)
+        return LaneBatch(results=[], remaining=list(todo))
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "remote-soldr.log"
     started = time.monotonic()
@@ -362,9 +404,10 @@ def run_remote_soldr_host_lint(
     )
     if code != 0:
         print("\n".join(f"  [remote-soldr] {line}" for line in lines[-40:]), flush=True)
-        return [LaneResult(name, code, secs, outcome_kind=outcome) for name in covered], [
-            name for name in todo if name not in REMOTE_SOLDR_LANES
-        ]
+        return LaneBatch(
+            results=[LaneResult(name, code, secs, outcome_kind=outcome) for name in covered],
+            remaining=[name for name in todo if name not in REMOTE_SOLDR_LANES],
+        )
     remaining = [name for name in todo if name not in REMOTE_SOLDR_LANES]
     completed: list[LaneResult] = []
     for name in covered:
@@ -381,7 +424,7 @@ def run_remote_soldr_host_lint(
                 remaining.append(name)
                 continue
         completed.append(LaneResult(name, 0, secs))
-    return completed, remaining
+    return LaneBatch(results=completed, remaining=remaining)
 
 
 def ledger_dir(root: Path = ROOT) -> Path:
@@ -444,7 +487,8 @@ def _run_todo_lanes(
     remote_results: list[LaneResult] = []
     remaining: Sequence[str] = heavy_lanes
     if remote_soldr and root == ROOT and heavy_lanes:
-        remote_results, remaining = run_remote_soldr_host_lint(heavy_lanes)
+        batch = run_remote_soldr_host_lint(heavy_lanes)
+        remote_results, remaining = batch.results, batch.remaining
         results.extend(remote_results)
         if fail_fast and any(r.code != 0 for r in remote_results):
             return results
@@ -472,7 +516,7 @@ def _partition_lanes(
     keys: Mapping[str, str],
     ledger: Any,
     now: float,
-) -> tuple[list[LaneResult], list[str]]:
+) -> LaneBatch:
     from prooft.verify import fresh
 
     reused: list[LaneResult] = []
@@ -491,7 +535,7 @@ def _partition_lanes(
             reused.append(LaneResult(name, 0, 0, reused=True))
         else:
             todo.append(name)
-    return reused, todo
+    return LaneBatch(results=reused, remaining=todo)
 
 
 def attest(
@@ -529,7 +573,8 @@ def attest(
     valid_gates = set(repo.verify(policy=policy).valid)
     keys = repo.keys(policy, before)
     ledger = DirLedger(ledger_dir(root) if ledger_root is None else ledger_root)
-    reused, todo = _partition_lanes(names, policy, valid_gates, keys, ledger, time.time())
+    partition = _partition_lanes(names, policy, valid_gates, keys, ledger, time.time())
+    reused, todo = partition.results, partition.remaining
     todo_results = _run_todo_lanes(
         todo,
         parallel=parallel,

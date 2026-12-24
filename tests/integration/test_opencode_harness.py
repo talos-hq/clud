@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.metered_consent import consent_for
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(
-        platform.system() == "Windows", reason="recording harness uses a POSIX script"
-    ),
+    pytest.mark.skipif(IS_WINDOWS, reason="recording harness uses a POSIX script"),
 ]
 
 FAKE = """#!/usr/bin/env python

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from ci.platforms import IS_WINDOWS
 from tests.test_hello import _run
 
 
@@ -25,7 +26,6 @@ def test_secret_prompt_exposes_explicit_sinks() -> None:
 
 
 def test_secret_prompt_file_sink_keeps_multiline_value_private(tmp_path: Path) -> None:
-    import os
     import stat
 
     source = tmp_path / "fixture"
@@ -50,7 +50,7 @@ def test_secret_prompt_file_sink_keeps_multiline_value_private(tmp_path: Path) -
     assert result.stdout.strip() == "stored"
     assert "FAKE_TEST_KEY" not in result.stdout + result.stderr
     assert destination.read_text() == sentinel
-    if os.name != "nt":
+    if not IS_WINDOWS:
         assert stat.S_IMODE(destination.stat().st_mode) == 0o600
 
 
@@ -149,13 +149,12 @@ def test_secret_prompt_refuses_missing_or_conflicting_sinks() -> None:
 
 
 def test_askpass_refuses_direct_agent_tool_invocation(tmp_path: Path) -> None:
-    import os
 
     from tests import process
 
     links = _run("__link-aliases", str(tmp_path))
     assert links.returncode == 0, links.stderr
-    alias = tmp_path / ("clud-askpass.exe" if os.name == "nt" else "clud-askpass")
+    alias = tmp_path / ("clud-askpass.exe" if IS_WINDOWS else "clud-askpass")
     result = process.run([str(alias), "Password"], capture_output=True, text=True, timeout=10)
     assert result.returncode == 2
     assert result.stdout == ""
@@ -177,7 +176,7 @@ def test_git_askpass_receives_secret_through_its_protocol(tmp_path: Path) -> Non
     assert links.returncode == 0, links.stderr
     source = tmp_path / "fixture"
     source.write_text("fake-askpass-token")
-    alias = tmp_path / ("clud-askpass.exe" if os.name == "nt" else "clud-askpass")
+    alias = tmp_path / ("clud-askpass.exe" if IS_WINDOWS else "clud-askpass")
     env = {
         **os.environ,
         "GIT_ASKPASS": str(alias),
@@ -245,7 +244,7 @@ def test_ssh_askpass_unlocks_a_fixture_key(tmp_path: Path) -> None:
     assert created.returncode == 0, created.stderr
     linked = _run("__link-aliases", str(tmp_path))
     assert linked.returncode == 0, linked.stderr
-    alias = tmp_path / ("clud-askpass.exe" if os.name == "nt" else "clud-askpass")
+    alias = tmp_path / ("clud-askpass.exe" if IS_WINDOWS else "clud-askpass")
     env = {
         **os.environ,
         "SSH_ASKPASS": str(alias),
@@ -460,12 +459,11 @@ def test_secret_dry_run_shows_context_without_acquiring_or_writing(tmp_path: Pat
 
 def test_secret_delegates_to_fake_lokr(tmp_path: Path) -> None:
     import json
-    import os
     import sys
 
     import pytest
 
-    if os.name == "nt":
+    if IS_WINDOWS:
         pytest.skip("executable script fixture requires Unix")
     fake = tmp_path / "lokr"
     record = tmp_path / "argv.json"
@@ -523,12 +521,11 @@ def test_secret_delegates_to_fake_lokr(tmp_path: Path) -> None:
 
 def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
     import json
-    import os
     import sys
 
     import pytest
 
-    if os.name == "nt":
+    if IS_WINDOWS:
         pytest.skip("executable script fixture requires Unix")
     fake = tmp_path / "lokr"
     record = tmp_path / "argv.json"
@@ -599,12 +596,11 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
 
 def test_secret_lokr_file_and_keyring_flag_mapping(tmp_path: Path) -> None:
     import json
-    import os
     import sys
 
     import pytest
 
-    if os.name == "nt":
+    if IS_WINDOWS:
         pytest.skip("executable script fixture requires Unix")
     fake = tmp_path / "lokr"
     record = tmp_path / "argv.json"
@@ -659,12 +655,11 @@ def test_secret_missing_lokr_fails_closed(tmp_path: Path) -> None:
 
 def test_secret_catalog_delegates_stdio_to_fake_lokr(tmp_path: Path) -> None:
     import json
-    import os
     import sys
 
     import pytest
 
-    if os.name == "nt":
+    if IS_WINDOWS:
         pytest.skip("executable script fixture requires Unix")
     fake = tmp_path / "lokr"
     record = tmp_path / "argv.json"

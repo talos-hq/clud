@@ -13,32 +13,56 @@ import re
 import struct
 import sys
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True, order=True)
+class GlibcVersion:
+    major: int
+    minor: int
+    patch: int = 0
+
+
+@dataclass(frozen=True)
+class ElfSectionHeader:
+    sh_type: int
+    sh_offset: int
+    sh_size: int
+    sh_link: int
+
+
+@dataclass(frozen=True)
+class ElfSections:
+    endian: str
+    sections: list[ElfSectionHeader]
+
 
 _ELF_MAGIC = b"\x7fELF"
 _SHT_GNU_VERNEED = 0x6FFFFFFE
 _GLIBC_RE = re.compile(r"^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$")
 _MANYLINUX_RE = re.compile(r"^manylinux_(\d+)_(\d+)_")
 _LEGACY_MANYLINUX = {
-    "manylinux1": (2, 5, 0),
-    "manylinux2010": (2, 12, 0),
-    "manylinux2014": (2, 17, 0),
+    "manylinux1": GlibcVersion(2, 5, 0),
+    "manylinux2010": GlibcVersion(2, 12, 0),
+    "manylinux2014": GlibcVersion(2, 17, 0),
 }
 
 
-def parse_glibc_version(raw: str) -> tuple[int, int, int]:
-    """Parse `'2.17'` or `'2.2.5'` into a comparable `(major, minor, patch)` tuple."""
+def parse_glibc_version(raw: str) -> GlibcVersion:
+    """Parse `'2.17'` or `'2.2.5'` into a comparable `GlibcVersion`."""
     parts = raw.strip().split(".")
     if len(parts) not in (2, 3) or not all(part.isdigit() for part in parts):
         raise ValueError(f"invalid glibc version: {raw!r}")
     major, minor = int(parts[0]), int(parts[1])
     patch = int(parts[2]) if len(parts) == 3 else 0
-    return (major, minor, patch)
+    return GlibcVersion(major, minor, patch)
 
 
-def format_glibc_version(version: tuple[int, int, int]) -> str:
-    major, minor, patch = version
-    return f"{major}.{minor}.{patch}" if patch else f"{major}.{minor}"
+def format_glibc_version(version: GlibcVersion) -> str:
+    if version.patch:
+        return f"{version.major}.{version.minor}.{version.patch}"
+    return f"{version.major}.{version.minor}"
 
 
 def _cstr(blob: bytes, offset: int) -> str:
@@ -49,8 +73,8 @@ def _cstr(blob: bytes, offset: int) -> str:
     return raw.decode("ascii", errors="replace")
 
 
-def _elf_sections(data: bytes) -> tuple[str, list[tuple[int, int, int, int]]]:
-    """Return `(endian, [(sh_type, sh_offset, sh_size, sh_link), ...])`."""
+def _elf_sections(data: bytes) -> ElfSections:
+    """Return parsed ELF endianness and section headers."""
     if len(data) < 64 or data[:4] != _ELF_MAGIC:
         raise ValueError("not an ELF binary")
     ei_class, ei_data = data[4], data[5]
@@ -66,8 +90,8 @@ def _elf_sections(data: bytes) -> tuple[str, list[tuple[int, int, int, int]]]:
     else:
         raise ValueError(f"unsupported ELF class: {ei_class}")
     if shoff == 0 or shnum == 0 or shentsize == 0:
-        return endian, []
-    rows: list[tuple[int, int, int, int]] = []
+        return ElfSections(endian, [])
+    rows: list[ElfSectionHeader] = []
     for index in range(shnum):
         hdr = shoff + index * shentsize
         (sh_type,) = struct.unpack_from(f"{endian}I", data, hdr + 4)
@@ -75,14 +99,14 @@ def _elf_sections(data: bytes) -> tuple[str, list[tuple[int, int, int, int]]]:
             sh_off, sh_size, sh_link = struct.unpack_from(f"{endian}QQI", data, hdr + 24)
         else:
             sh_off, sh_size, sh_link = struct.unpack_from(f"{endian}III", data, hdr + 16)
-        rows.append((sh_type, sh_off, sh_size, sh_link))
-    return endian, rows
+        rows.append(ElfSectionHeader(sh_type, sh_off, sh_size, sh_link))
+    return ElfSections(endian, rows)
 
 
 def _verneed_glibc_versions(
     data: bytes, endian: str, off: int, size: int, strtab: bytes
-) -> set[tuple[int, int, int]]:
-    versions: set[tuple[int, int, int]] = set()
+) -> set[GlibcVersion]:
+    versions: set[GlibcVersion] = set()
     end = off + size
     pos = off
     while pos + 16 <= end:
@@ -96,7 +120,9 @@ def _verneed_glibc_versions(
             )
             match = _GLIBC_RE.match(_cstr(strtab, vna_name))
             if match:
-                versions.add((int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)))
+                versions.add(
+                    GlibcVersion(int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+                )
             if vna_next == 0:
                 break
             aux += vna_next
@@ -106,31 +132,33 @@ def _verneed_glibc_versions(
     return versions
 
 
-def elf_glibc_versions(data: bytes) -> list[tuple[int, int, int]]:
+def elf_glibc_versions(data: bytes) -> list[GlibcVersion]:
     """Return sorted unique `GLIBC_*` symbol versions required by an ELF binary."""
-    endian, sections = _elf_sections(data)
-    versions: set[tuple[int, int, int]] = set()
-    for sh_type, sh_off, sh_size, sh_link in sections:
-        if sh_type != _SHT_GNU_VERNEED or sh_size == 0:
+    parsed = _elf_sections(data)
+    versions: set[GlibcVersion] = set()
+    for sec in parsed.sections:
+        if sec.sh_type != _SHT_GNU_VERNEED or sec.sh_size == 0:
             continue
-        if sh_link >= len(sections):
-            raise ValueError(f"SHT_GNU_VERNEED sh_link out of range: {sh_link}")
-        _, str_off, str_size, _ = sections[sh_link]
-        if str_off + str_size > len(data) or sh_off + sh_size > len(data):
+        if sec.sh_link >= len(parsed.sections):
+            raise ValueError(f"SHT_GNU_VERNEED sh_link out of range: {sec.sh_link}")
+        linked = parsed.sections[sec.sh_link]
+        if linked.sh_offset + linked.sh_size > len(data) or sec.sh_offset + sec.sh_size > len(data):
             raise ValueError("SHT_GNU_VERNEED or linked .dynstr out of bounds")
-        strtab = data[str_off : str_off + str_size]
-        versions.update(_verneed_glibc_versions(data, endian, sh_off, sh_size, strtab))
+        strtab = data[linked.sh_offset : linked.sh_offset + linked.sh_size]
+        versions.update(
+            _verneed_glibc_versions(data, parsed.endian, sec.sh_offset, sec.sh_size, strtab)
+        )
     return sorted(versions)
 
 
-def wheel_tag_glibc_versions(wheel: Path) -> list[tuple[int, int, int]]:
+def wheel_tag_glibc_versions(wheel: Path) -> list[GlibcVersion]:
     """Return glibc versions implied by a wheel filename's manylinux platform tags."""
     platform_tag = wheel.stem.rsplit("-", 1)[-1]
-    found: list[tuple[int, int, int]] = []
+    found: list[GlibcVersion] = []
     for tag in platform_tag.split("."):
         match = _MANYLINUX_RE.match(tag)
         if match:
-            found.append((int(match.group(1)), int(match.group(2)), 0))
+            found.append(GlibcVersion(int(match.group(1)), int(match.group(2)), 0))
             continue
         prefix = tag.split("_", 1)[0]
         if prefix in _LEGACY_MANYLINUX:
@@ -138,7 +166,7 @@ def wheel_tag_glibc_versions(wheel: Path) -> list[tuple[int, int, int]]:
     return found
 
 
-def check_wheel(wheel: Path, max_glibc: tuple[int, int, int]) -> list[str]:
+def check_wheel(wheel: Path, max_glibc: GlibcVersion) -> list[str]:
     """Return PKG-007 error messages for `wheel`; empty means compliant."""
     errors: list[str] = []
     limit_str = format_glibc_version(max_glibc)

@@ -62,8 +62,23 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
+from ci.ci_types import IntBytesMap, StrBytesMap, StrMap
 from ci.sign_windows_release import sha256_file
 from ci.wheel_rewrite import rewrite_wheel
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    returncode: int
+    output: str
+
+
+@dataclass(frozen=True)
+class QuietOutput:
+    returncode: int
+    stdout: str
+    stderr: str
+
 
 RCODESIGN_VERSION = "0.29.0"
 RCODESIGN_ASSET = f"apple-codesign-{RCODESIGN_VERSION}-x86_64-unknown-linux-musl"
@@ -270,7 +285,7 @@ def ditto_command(source_dir: Path, upload: Path) -> list[str]:
     return ["ditto", "-c", "-k", "--keepParent", str(source_dir), str(upload)]
 
 
-def notary_result(stdout: str) -> dict[str, str]:
+def notary_result(stdout: str) -> StrMap:
     """The final submission record notarytool prints with ``--output-format json``."""
     for line in reversed([stdout, *stdout.splitlines()]):
         text = line.strip()
@@ -281,7 +296,7 @@ def notary_result(stdout: str) -> dict[str, str]:
         except ValueError:
             continue
         if isinstance(record, dict) and "status" in record:
-            return {key: str(value) for key, value in record.items()}
+            return StrMap({key: str(value) for key, value in record.items()})
     raise SigningError("notarytool printed no JSON submission status")
 
 
@@ -296,10 +311,10 @@ def macos_wheels(dist_dir: Path) -> list[Path]:
     return wheels
 
 
-def wheel_machos(wheel: Path) -> dict[str, bytes]:
+def wheel_machos(wheel: Path) -> StrBytesMap:
     with zipfile.ZipFile(wheel) as archive:
         members = {n: archive.read(n) for n in archive.namelist() if not n.endswith("/")}
-    return {name: data for name, data in members.items() if is_macho(data)}
+    return StrBytesMap({name: data for name, data in members.items() if is_macho(data)})
 
 
 def code_signature(data: bytes) -> bytes | None:
@@ -319,11 +334,11 @@ def code_signature(data: bytes) -> bytes | None:
     return None
 
 
-def signature_blobs(superblob: bytes) -> dict[int, bytes]:
+def signature_blobs(superblob: bytes) -> IntBytesMap:
     magic, _length, count = struct.unpack_from(">III", superblob, 0)
     if magic != CSMAGIC_EMBEDDED_SIGNATURE:
         raise SigningError(f"unexpected code signature magic {magic:#x}")
-    blobs = {}
+    blobs = IntBytesMap()
     for index in range(count):
         slot, offset = struct.unpack_from(">II", superblob, 12 + 8 * index)
         _magic, length = struct.unpack_from(">II", superblob, offset)
@@ -419,10 +434,19 @@ def sign_dist(dist_dir: Path, config: SigningConfig, tool_dir: Path) -> None:
         raise SigningError("unsigned macOS release binaries:\n" + "\n".join(failures))
 
 
-def _quiet(command: list[str]) -> tuple[int, str, str]:
+def _quiet(command: list[str]) -> QuietOutput:
     """Run without ever echoing ``command``: notarytool's argv holds the password."""
     completed = process.run(command, capture_output=True, text=True, check=False)
-    return completed.returncode, completed.stdout or "", completed.stderr or ""
+    return QuietOutput(completed.returncode, completed.stdout or "", completed.stderr or "")
+
+
+def _unpack_run_result(raw: object) -> QuietOutput:
+    if isinstance(raw, QuietOutput):
+        return raw
+    if hasattr(raw, "returncode") and hasattr(raw, "stdout") and hasattr(raw, "stderr"):
+        return QuietOutput(raw.returncode, raw.stdout, raw.stderr)  # type: ignore[attr-defined]
+    code, out, err = raw  # type: ignore[misc]
+    return QuietOutput(code, out, err)
 
 
 def stage_machos(wheel: Path, dest: Path) -> list[str]:
@@ -445,9 +469,11 @@ def notarize_wheel(wheel: Path, config: NotaryConfig, run=_quiet) -> str:
         staged = Path(scratch) / wheel.stem
         names = stage_machos(wheel, staged)
         upload = Path(scratch) / f"{wheel.stem}-notary.zip"
-        code, out, err = run(ditto_command(staged, upload))
-        if code != 0:
-            raise SigningError(f"ditto failed for {wheel.name}: {(out + err).strip()}")
+        res = _unpack_run_result(run(ditto_command(staged, upload)))
+        if res.returncode != 0:
+            raise SigningError(
+                f"ditto failed for {wheel.name}: {(res.stdout + res.stderr).strip()}"
+            )
         print(f"notarytool: submitting {upload.name} ({len(names)} Mach-O file(s)); waiting")
         return submit_for_notarization(upload, config, wheel.name, run)
 
@@ -455,7 +481,8 @@ def notarize_wheel(wheel: Path, config: NotaryConfig, run=_quiet) -> str:
 def submit_for_notarization(upload: Path, config: NotaryConfig, label: str, run=_quiet) -> str:
     """``notarytool submit --wait`` ``upload`` (a zip, .dmg or .pkg); return the
     Accepted submission ID, or print ``notarytool log`` and raise."""
-    code, out, err = run(notary_submit_command(config, upload))
+    res = _unpack_run_result(run(notary_submit_command(config, upload)))
+    code, out, err = res.returncode, res.stdout, res.stderr
     print(err.strip())
     try:
         record = notary_result(out)
@@ -466,8 +493,8 @@ def submit_for_notarization(upload: Path, config: NotaryConfig, label: str, run=
     print(f"notarytool: {label}: submission {submission} status {status}")
     if code != 0 or status != NOTARY_ACCEPTED:
         if submission:
-            _code, log, log_err = run(notary_log_command(config, submission))
-            print(log.strip() or log_err.strip())
+            log_res = _unpack_run_result(run(notary_log_command(config, submission)))
+            print(log_res.stdout.strip() or log_res.stderr.strip())
         raise SigningError(
             f"notarization of {label} was not accepted: submission "
             f"{submission or '<none>'} status {status or '<none>'} "
@@ -476,9 +503,11 @@ def submit_for_notarization(upload: Path, config: NotaryConfig, label: str, run=
     return submission
 
 
-def notarize_dist(dist_dir: Path, config: NotaryConfig, run=_quiet) -> dict[str, str]:
+def notarize_dist(dist_dir: Path, config: NotaryConfig, run=_quiet) -> StrMap:
     verify_dist(dist_dir, config.identity)
-    accepted = {wheel.name: notarize_wheel(wheel, config, run) for wheel in macos_wheels(dist_dir)}
+    accepted = StrMap(
+        {wheel.name: notarize_wheel(wheel, config, run) for wheel in macos_wheels(dist_dir)}
+    )
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
@@ -495,25 +524,25 @@ def verify_dist(dist_dir: Path, identity: str) -> None:
         raise SigningError("unsigned macOS release binaries:\n" + "\n".join(failures))
 
 
-def _output(command: list[str]) -> tuple[int, str]:
+def _output(command: list[str]) -> CommandOutput:
     completed = process.run(command, capture_output=True, text=True, check=False)
-    return completed.returncode, f"{completed.stdout or ''}{completed.stderr or ''}"
+    return CommandOutput(completed.returncode, f"{completed.stdout or ''}{completed.stderr or ''}")
 
 
 def native_problems(path: Path, identity: str) -> list[str]:
     """macOS's own verdict: codesign chain/runtime/timestamp and Gatekeeper notarization."""
     problems = []
-    code, out = _output(["codesign", "--verify", "--strict", "--verbose=2", str(path)])
-    if code != 0:
-        problems.append(f"codesign --verify --strict failed: {out.strip()}")
-    _code, details = _output(["codesign", "--display", "--verbose=2", str(path)])
+    res = _output(["codesign", "--verify", "--strict", "--verbose=2", str(path)])
+    if res.returncode != 0:
+        problems.append(f"codesign --verify --strict failed: {res.output.strip()}")
+    details = _output(["codesign", "--display", "--verbose=2", str(path)]).output
     for needle in (f"Authority={identity}", "(runtime)", "Timestamp="):
         if needle not in details:
             problems.append(f"codesign --display lacks {needle!r}")
-    code, verdict = _output(["spctl", "--assess", "--type", "install", "-vv", str(path)])
-    print(verdict.strip())
-    if code != 0 or NOTARIZED_SOURCE not in verdict:
-        problems.append(f"spctl did not report {NOTARIZED_SOURCE!r}: {verdict.strip()}")
+    spctl = _output(["spctl", "--assess", "--type", "install", "-vv", str(path)])
+    print(spctl.output.strip())
+    if spctl.returncode != 0 or NOTARIZED_SOURCE not in spctl.output:
+        problems.append(f"spctl did not report {NOTARIZED_SOURCE!r}: {spctl.output.strip()}")
     return problems
 
 
@@ -528,8 +557,7 @@ def _can_execute_wheel(wheel_name: str) -> bool:
         if machine in ("x86_64", "amd64"):
             return True
         if machine in ("arm64", "aarch64"):
-            code, _out = _output(["arch", "-x86_64", "/usr/bin/true"])
-            return code == 0
+            return _output(["arch", "-x86_64", "/usr/bin/true"]).returncode == 0
     return True
 
 

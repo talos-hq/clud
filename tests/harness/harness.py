@@ -45,13 +45,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.metered_consent import consent_for
 from tests.shim_env import session_env
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-EXE = ".exe" if os.name == "nt" else ""
+EXE = ".exe" if IS_WINDOWS else ""
 ENABLED = os.environ.get("CLUD_REAL_CLAUDE_TESTS") == "1"
 # The AskUserQuestion answerer's MCP server and its permission-prompt tool
 # (``answer_mcp.py``; the names must match its SERVER and TOOL).

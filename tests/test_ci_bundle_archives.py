@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ci import build_wheel, bundle
+from ci.platforms import IS_LINUX, IS_WINDOWS
 
 
 @pytest.mark.parametrize("mode", ["gzip", "zstd", "fallback"])
@@ -139,7 +140,7 @@ def test_copy_prefers_reflink_and_falls_back_to_copy2(
     bundle._copy(src, dst_reflink)
     assert not copy2_calls
     assert dst_reflink.read_bytes() == b"binary-content"
-    if bundle.os.name != "nt":
+    if not IS_WINDOWS:
         assert dst_reflink.stat().st_mode & 0o111 == 0o111
 
     monkeypatch.setattr(bundle, "_try_reflink", lambda _src, _dst: False)
@@ -148,14 +149,14 @@ def test_copy_prefers_reflink_and_falls_back_to_copy2(
     dst_fallback = tmp_path / "out" / "copied"
     bundle._copy(src, dst_fallback)
     assert dst_fallback.read_bytes() == b"binary-content"
-    if bundle.os.name != "nt":
+    if not IS_WINDOWS:
         assert dst_fallback.stat().st_mode & 0o111 == 0o111
 
 
 def test_try_reflink_cleans_partial_destination_on_ioctl_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if bundle.sys.platform != "linux":
+    if not IS_LINUX:
         pytest.skip("Linux FICLONE ioctl path")
     import errno
     import fcntl

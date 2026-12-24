@@ -13,7 +13,7 @@ from ci import banned_wheel_writes, build_wheel, check_wheel_modes, wheel_repair
 from ci.ci_matrix import wheel_smoke_matrix
 from ci.kitty_wheel import add_kitty_bundle, check_kitty_wheel
 from ci.webterm_wheel import add_companion
-from ci.wheel_rewrite import new_entry, rewrite_wheel, write_wheel
+from ci.wheel_rewrite import WheelMember, new_entry, rewrite_wheel, write_wheel
 from tests.test_kitty_wheel import _bundle, _paste_helper
 
 DATE = (2024, 5, 6, 7, 8, 10)
@@ -94,7 +94,7 @@ def test_windows_gnu_repair_round_trip_keeps_modes(monkeypatch, tmp_path) -> Non
     wheel = _synthetic(tmp_path, "win_amd64")
     dll = tmp_path / "libstdc++-6.dll"
     dll.write_bytes(b"MZ")
-    monkeypatch.setattr(wheel_repair, "os", types.SimpleNamespace(name="nt"))
+    monkeypatch.setattr(wheel_repair, "is_posix", lambda: False)
     monkeypatch.setattr(wheel_repair, "find_windows_gnu_runtime_dlls", lambda: [dll])
     assert wheel_repair.repair_windows_gnu_wheel(wheel)
     assert "clud-2.8.20.data/scripts/libstdc++-6.dll" in _infos(wheel)
@@ -128,8 +128,8 @@ def test_write_wheel_creates_executable_scripts(tmp_path) -> None:
     write_wheel(
         wheel,
         [
-            ("clud-1.0.data/scripts/clud", b"bin", None),
-            ("clud-1.0.dist-info/WHEEL", b"", 0o644),
+            WheelMember("clud-1.0.data/scripts/clud", b"bin", None),
+            WheelMember("clud-1.0.dist-info/WHEEL", b"", 0o644),
         ],
     )
     assert check_wheel_modes.check_wheel(wheel) == []

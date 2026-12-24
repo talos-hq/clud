@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
-import os
 from pathlib import Path
+
+from ci.platforms import IS_WINDOWS
 
 
 def _load_shim():
@@ -26,9 +27,9 @@ def test_legacy_shim_runs_the_launching_clud_not_a_path_stub(tmp_path: Path, mon
     poison = tmp_path / "poison"
     install.mkdir()
     poison.mkdir()
-    launching = install / ("clud.exe" if os.name == "nt" else "clud")
+    launching = install / ("clud.exe" if IS_WINDOWS else "clud")
     launching.touch()
-    (poison / ("clud-cmd-scan.exe" if os.name == "nt" else "clud-cmd-scan")).touch()
+    (poison / ("clud-cmd-scan.exe" if IS_WINDOWS else "clud-cmd-scan")).touch()
     monkeypatch.setenv("CLUD_EXE", str(launching))
     monkeypatch.setenv("PATH", str(poison))
 
@@ -39,7 +40,7 @@ def test_legacy_shim_never_falls_back_to_path(tmp_path: Path, monkeypatch) -> No
     shim = _load_shim()
     poison = tmp_path / "poison"
     poison.mkdir()
-    (poison / ("clud-cmd-scan.exe" if os.name == "nt" else "clud-cmd-scan")).touch()
+    (poison / ("clud-cmd-scan.exe" if IS_WINDOWS else "clud-cmd-scan")).touch()
     monkeypatch.delenv("CLUD_EXE", raising=False)
     monkeypatch.setenv("PATH", str(poison))
 

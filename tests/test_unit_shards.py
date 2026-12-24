@@ -22,7 +22,14 @@ import pytest
 from ci import pytest_shard, run_bundle
 from ci.ci_matrix import LINUX_X64_UNIT_SHARDS, MACOS_X64_INTEGRATION_SHARDS, MACOS_X64_TIERS
 from ci.env import is_clud_session_var
-from ci.pytest_shard import SHARD_OPTION, applied_marker, assign_files, load_weights, parse_spec
+from ci.pytest_shard import (
+    SHARD_OPTION,
+    ShardSpec,
+    applied_marker,
+    assign_files,
+    load_weights,
+    parse_spec,
+)
 from ci.run_bundle import Shard, parse_shard, run_unit_suite, shard_was_applied
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,8 +59,11 @@ def test_unknown_shard_names_fail_closed(name: str) -> None:
         parse_shard(name)
 
 
-@pytest.mark.parametrize(("spec", "expected"), [("1/2", (0, 2)), ("2/2", (1, 2)), ("3/3", (2, 3))])
-def test_parse_spec(spec: str, expected: tuple[int, int]) -> None:
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [("1/2", ShardSpec(0, 2)), ("2/2", ShardSpec(1, 2)), ("3/3", ShardSpec(2, 3))],
+)
+def test_parse_spec(spec: str, expected: ShardSpec) -> None:
     assert parse_spec(spec) == expected
 
 

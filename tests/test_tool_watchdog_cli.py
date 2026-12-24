@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the uv fixture uses /bin/sh")
+@pytest.mark.skipif(IS_WINDOWS, reason="the uv fixture uses /bin/sh")
 @pytest.mark.parametrize(
     ("command_ms", "progress_ms", "reason"),
     [(100, None, "command_timeout"), (3000, 100, "progress_timeout")],

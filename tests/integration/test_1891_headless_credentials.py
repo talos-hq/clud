@@ -10,18 +10,19 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from ci.platforms import IS_LINUX
 
 from .test_mock_agents import _run
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(
-        not sys.platform.startswith("linux"),
+        not IS_LINUX,
         reason="macOS and Windows always have a native vault",
     ),
 ]

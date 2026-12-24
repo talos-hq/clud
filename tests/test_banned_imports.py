@@ -61,7 +61,7 @@ command
         encoding="utf-8",
     )
     violations = scan_file(source)
-    assert any("hand std::process::Command" in reason for _, _, reason in violations)
+    assert any("hand std::process::Command" in hit.reason for hit in violations)
 
 
 def test_marker_does_not_hide_another_banned_construct(tmp_path: Path) -> None:
@@ -112,7 +112,7 @@ command.spawn()?;
         encoding="utf-8",
     )
     violations = scan_file(source)
-    assert any("hand std::process::Command" in reason for _, _, reason in violations)
+    assert any("hand std::process::Command" in hit.reason for hit in violations)
 
 
 @pytest.mark.parametrize(
