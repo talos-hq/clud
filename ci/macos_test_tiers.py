@@ -1080,19 +1080,22 @@ def run_darling_tier1(
     report: list[dict[str, object]] = []
     total_tier1 = 0
     failures: list[str] = []
-    with tempfile.TemporaryDirectory(
-        prefix="clud-darling-", dir=base, ignore_cleanup_errors=True
-    ) as scratch:
-        env = darling_env(os.environ.copy(), Path(scratch))
-        try:
-            for harness in harnesses:
-                rc, entry = _run_darling_harness(resolved, harness, env, log_path=log_path)
-                report.append(entry)
-                total_tier1 += int(entry["tier1"])
-                if rc != 0:
-                    failures.append(f"{harness.name} (rc={rc})")
-        finally:
-            process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False)
+    scratch = Path(tempfile.mkdtemp(prefix="clud-darling-", dir=base))
+    env = darling_env(os.environ.copy(), scratch)
+    try:
+        for harness in harnesses:
+            rc, entry = _run_darling_harness(resolved, harness, env, log_path=log_path)
+            report.append(entry)
+            total_tier1 += int(entry["tier1"])
+            if rc != 0:
+                failures.append(f"{harness.name} (rc={rc})")
+    finally:
+        process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False)
+        # Setuid-root Darling leaves root-owned overlayfs workdirs
+        # (`dprefix.workdir/work`). Use `shutil.rmtree(..., ignore_errors=True)`
+        # instead of `TemporaryDirectory`, whose Python 3.11 `onerror` calls
+        # `os.chmod` on parent dirs even when `ignore_cleanup_errors=True`.
+        shutil.rmtree(scratch, ignore_errors=True)
 
     (LOG_DIR / "macos-tier1-darling-partition.json").write_text(
         json.dumps({"target": manifest["target"], "harnesses": report}, indent=2) + "\n",
