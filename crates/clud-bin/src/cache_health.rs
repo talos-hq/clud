@@ -53,11 +53,26 @@ const MAX_LOW_CACHE_PERCENT: u64 = 10;
 /// `Degraded` so a single transient cache eviction does not claim "repeated
 /// large requests" (#3384).
 const DEGRADED_LOW_CACHE_TURNS: u8 = 2;
-const CONSECUTIVE_LOW_CACHE_TURNS: u8 = 3;
+pub const CONSECUTIVE_LOW_CACHE_TURNS: u8 = 3;
 /// Provider prompt-cache entries expire after ~5 minutes of inactivity. A turn
 /// arriving past this idle window starts a fresh cold window instead of
 /// tripping the safety fuse (#3277).
 pub const IDLE_RESET_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Rich outcome returned by [`CacheHealthTracker::record_detailed_at`] so the
+/// bridge can log first-miss telemetry (`before`, `after`, `low_cache_turns`,
+/// `idle_gap_secs`, `boundary_reason`) and enrich user notices without
+/// duplicating cache-health state (#3397).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheRecordOutcome {
+    pub before: CacheHealth,
+    pub after: CacheHealth,
+    pub low_cache_turns: u8,
+    pub is_large_low_cache_miss: bool,
+    pub idle_gap_secs: Option<u64>,
+    pub boundary_reason: Option<&'static str>,
+    pub totals: UsageTotals,
+}
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -67,6 +82,7 @@ struct Window {
     totals: UsageTotals,
     last_recorded: Option<Instant>,
     boundary_epoch: Option<u64>,
+    pending_boundary_reason: Option<&'static str>,
 }
 
 impl Default for Window {
@@ -78,6 +94,7 @@ impl Default for Window {
             totals: UsageTotals::default(),
             last_recorded: None,
             boundary_epoch: None,
+            pending_boundary_reason: Some("cold_start"),
         }
     }
 }
@@ -111,7 +128,14 @@ impl CacheHealthTracker {
     /// ignored so malformed telemetry cannot trip, reset, or poison a later
     /// valid health window.
     pub fn record(&mut self, conversation: &str, usage: TokenUsage) -> CacheHealth {
-        self.record_at(conversation, usage, Instant::now())
+        self.record_detailed_at(conversation, usage, Instant::now())
+            .after
+    }
+
+    /// Record a terminal provider usage report and return transition / miss
+    /// metadata for forensic logging and toast enrichment (#3397).
+    pub fn record_detailed(&mut self, conversation: &str, usage: TokenUsage) -> CacheRecordOutcome {
+        self.record_detailed_at(conversation, usage, Instant::now())
     }
 
     /// Testable time-injected core of [`Self::record`].
@@ -121,67 +145,71 @@ impl CacheHealthTracker {
         usage: TokenUsage,
         now: Instant,
     ) -> CacheHealth {
+        self.record_detailed_at(conversation, usage, now).after
+    }
+
+    /// Testable time-injected core of [`Self::record_detailed`] (#3397).
+    pub fn record_detailed_at(
+        &mut self,
+        conversation: &str,
+        usage: TokenUsage,
+        now: Instant,
+    ) -> CacheRecordOutcome {
         if !usage.is_valid() {
-            return self.health(conversation);
+            return self.unchanged_outcome(conversation, None);
         }
         self.touch(conversation);
         let window = self.windows.entry(conversation.to_string()).or_default();
-        window.totals.request_count = window.totals.request_count.saturating_add(1);
-        window.totals.input_tokens = window
-            .totals
-            .input_tokens
-            .saturating_add(usage.input_tokens);
-        window.totals.cached_input_tokens = window
-            .totals
-            .cached_input_tokens
-            .saturating_add(usage.cached_input_tokens);
-        window.totals.output_tokens = window
-            .totals
-            .output_tokens
-            .saturating_add(usage.output_tokens);
-        if usage.input_tokens < LARGE_INPUT_TOKENS {
-            return window.health;
-        }
-        // Only large turns warm the large prompt prefix; updating
-        // `last_recorded` after the size guard ensures small turns during an
-        // idle loop cannot defeat `IDLE_RESET_WINDOW` (#3384).
-        if window
+        let before = window.health;
+        add_usage_totals(&mut window.totals, usage);
+        let idle_gap_secs = window
             .last_recorded
-            .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_WINDOW)
-        {
-            window.cold_turn_pending = true;
-            window.low_cache_turns = 0;
-            window.health = CacheHealth::Cold;
+            .map(|prev| now.saturating_duration_since(prev).as_secs());
+        if usage.input_tokens < LARGE_INPUT_TOKENS {
+            return CacheRecordOutcome {
+                before,
+                after: window.health,
+                low_cache_turns: window.low_cache_turns,
+                is_large_low_cache_miss: false,
+                idle_gap_secs,
+                boundary_reason: None,
+                totals: window.totals,
+            };
         }
-        window.last_recorded = Some(now);
-        if window.cold_turn_pending {
-            window.cold_turn_pending = false;
-            window.low_cache_turns = 0;
-            window.health = CacheHealth::Cold;
-            return window.health;
+        evaluate_large_turn(window, before, usage, now, idle_gap_secs)
+    }
+
+    fn unchanged_outcome(
+        &self,
+        conversation: &str,
+        idle_gap_secs: Option<u64>,
+    ) -> CacheRecordOutcome {
+        let health = self.health(conversation);
+        CacheRecordOutcome {
+            before: health,
+            after: health,
+            low_cache_turns: self
+                .windows
+                .get(conversation)
+                .map_or(0, |w| w.low_cache_turns),
+            is_large_low_cache_miss: false,
+            idle_gap_secs,
+            boundary_reason: None,
+            totals: self.totals(conversation),
         }
-        let low_cache = usage.cached_input_tokens.saturating_mul(100)
-            < usage.input_tokens.saturating_mul(MAX_LOW_CACHE_PERCENT);
-        if low_cache {
-            window.low_cache_turns = window.low_cache_turns.saturating_add(1);
-            if window.low_cache_turns >= CONSECUTIVE_LOW_CACHE_TURNS {
-                window.health = CacheHealth::FuseTripped;
-            } else if window.low_cache_turns >= DEGRADED_LOW_CACHE_TURNS {
-                window.health = CacheHealth::Degraded;
-            }
-        } else {
-            window.low_cache_turns = 0;
-            window.health = CacheHealth::Healthy;
-        }
-        window.health
     }
 
     /// An explicit compaction, clear, or provider boundary starts a new cold
     /// window. It does not inherit a prior miss streak into new history.
     pub fn mark_boundary(&mut self, conversation: &str) {
         self.touch(conversation);
-        self.windows
-            .insert(conversation.to_string(), Window::default());
+        self.windows.insert(
+            conversation.to_string(),
+            Window {
+                pending_boundary_reason: Some("boundary_reset"),
+                ..Window::default()
+            },
+        );
     }
 
     /// Synchronize `conversation`'s cache-health window with its
@@ -195,6 +223,7 @@ impl CacheHealthTracker {
             Some(_) => {
                 *window = Window {
                     boundary_epoch: Some(epoch),
+                    pending_boundary_reason: Some("boundary_epoch"),
                     ..Window::default()
                 };
                 true
@@ -204,6 +233,7 @@ impl CacheHealthTracker {
                 if had_activity {
                     *window = Window {
                         boundary_epoch: Some(epoch),
+                        pending_boundary_reason: Some("boundary_epoch"),
                         ..Window::default()
                     };
                     true
@@ -232,6 +262,74 @@ impl CacheHealthTracker {
                 self.windows.remove(&expired);
             }
         }
+    }
+}
+
+fn add_usage_totals(totals: &mut UsageTotals, usage: TokenUsage) {
+    totals.request_count = totals.request_count.saturating_add(1);
+    totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
+    totals.cached_input_tokens = totals
+        .cached_input_tokens
+        .saturating_add(usage.cached_input_tokens);
+    totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
+}
+
+fn evaluate_large_turn(
+    window: &mut Window,
+    before: CacheHealth,
+    usage: TokenUsage,
+    now: Instant,
+    idle_gap_secs: Option<u64>,
+) -> CacheRecordOutcome {
+    // Only large turns warm the large prompt prefix; updating `last_recorded`
+    // after the size guard ensures small turns during an idle loop cannot
+    // defeat `IDLE_RESET_WINDOW` (#3384).
+    if window
+        .last_recorded
+        .is_some_and(|prev| now.saturating_duration_since(prev) >= IDLE_RESET_WINDOW)
+    {
+        window.cold_turn_pending = true;
+        window.low_cache_turns = 0;
+        window.health = CacheHealth::Cold;
+        window.pending_boundary_reason = Some("idle_reset");
+    }
+    window.last_recorded = Some(now);
+    if window.cold_turn_pending {
+        window.cold_turn_pending = false;
+        window.low_cache_turns = 0;
+        window.health = CacheHealth::Cold;
+        let boundary_reason = window.pending_boundary_reason.take();
+        return CacheRecordOutcome {
+            before,
+            after: window.health,
+            low_cache_turns: 0,
+            is_large_low_cache_miss: false,
+            idle_gap_secs,
+            boundary_reason,
+            totals: window.totals,
+        };
+    }
+    let low_cache = usage.cached_input_tokens.saturating_mul(100)
+        < usage.input_tokens.saturating_mul(MAX_LOW_CACHE_PERCENT);
+    if low_cache {
+        window.low_cache_turns = window.low_cache_turns.saturating_add(1);
+        if window.low_cache_turns >= CONSECUTIVE_LOW_CACHE_TURNS {
+            window.health = CacheHealth::FuseTripped;
+        } else if window.low_cache_turns >= DEGRADED_LOW_CACHE_TURNS {
+            window.health = CacheHealth::Degraded;
+        }
+    } else {
+        window.low_cache_turns = 0;
+        window.health = CacheHealth::Healthy;
+    }
+    CacheRecordOutcome {
+        before,
+        after: window.health,
+        low_cache_turns: window.low_cache_turns,
+        is_large_low_cache_miss: low_cache,
+        idle_gap_secs,
+        boundary_reason: None,
+        totals: window.totals,
     }
 }
 

@@ -114,6 +114,11 @@ pub struct StatusUsage {
     pub uncached_input_tokens: u64,
     pub output_tokens: u64,
     pub cache_health: String,
+    /// Optional degradation indicator when an auxiliary (`agent`/`side`)
+    /// conversation is `degraded` or `fuse_tripped` while `cache_health`
+    /// remains scoped to `main` (#3397).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auxiliary_cache_health: Option<String>,
     /// Bumped when `/clear` resets the bridge totals (#2045); counts only
     /// increase within one generation.
     #[serde(default)]
@@ -577,7 +582,7 @@ fn safe_label(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).take(96).collect()
 }
 
-fn compact_tokens(value: u64) -> String {
+pub(crate) fn compact_tokens(value: u64) -> String {
     match value {
         0..=999 => value.to_string(),
         1_000..=999_999 => format_one_decimal(value, 1_000, "K"),

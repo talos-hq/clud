@@ -116,22 +116,51 @@ type SharedCacheHealth = Arc<Mutex<CacheHealthTracker>>;
 /// Launch-wide terminal usage is deliberately separate from the per-agent
 /// cache-health windows. Compaction and sibling conversations reset their
 /// safety-fuse state, but must never make a user's visible totals decrease.
+/// Aggregate, PII-free alert metadata tracked per conversation so toasts and
+/// fallback diagnostics carry triggering scope, per-turn input/cache%, and
+/// miss streak (#3393, #3397).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheHealthAlert {
+    level: CacheHealth,
+    scope: &'static str,
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    low_cache_turns: u8,
+}
+
+impl CacheHealthAlert {
+    fn from_level(level: CacheHealth, conversation_id: &str) -> Self {
+        Self {
+            level,
+            scope: crate::codex_history::scope_for_key(conversation_id),
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            low_cache_turns: match level {
+                CacheHealth::FuseTripped => crate::cache_health::CONSECUTIVE_LOW_CACHE_TURNS,
+                CacheHealth::Degraded => 2,
+                CacheHealth::Cold | CacheHealth::Healthy => 0,
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct StatusUsageState {
     writer: Option<Arc<crate::toast::statusline::StatusStateWriter>>,
     toast_sink: crate::toast::ToastSink,
     /// Per-conversation active cache-health alerts (`Degraded` / `FuseTripped`)
     /// so an auxiliary conversation recovering cannot clear `main`'s sticky
-    /// fuse alert (#3393).
-    active_cache_alerts: std::collections::HashMap<String, CacheHealth>,
+    /// fuse alert (#3393, #3397).
+    active_cache_alerts: std::collections::HashMap<String, CacheHealthAlert>,
     /// Tracks whether `TERMINAL_FAILURE_TOAST_KEY` is currently active for this
     /// bridge so `/clear`, route switches, or successful recovery clear it and
     /// re-arm the warn-once gate (#3393).
     terminal_failure_warned: bool,
     totals: UsageTotals,
     // Background requests contribute tokens but must not replace the last
-    // main turn's model when they finish after it.
+    // main turn's model or cache_health when they finish after it (#3397).
     main_codex_label: Option<String>,
+    main_cache_health: Option<CacheHealth>,
     /// Bumped by `/clear`; the status line shows one conversation (#2045).
     generation: u64,
 }
@@ -3285,6 +3314,7 @@ fn serve_context_clear(
         health.clear_session(&conversation_key.session_prefix);
         status.totals = UsageTotals::default();
         status.main_codex_label = None;
+        status.main_cache_health = None;
         status.generation = status.generation.saturating_add(1);
         Ok::<_, crate::codex_history::HistoryError>((status.writer.clone(), status.generation))
     })();
@@ -6380,6 +6410,15 @@ fn publish_status_usage(
             .output_tokens
             .saturating_add(usage.output_tokens);
         let totals = status.totals;
+        // Preserve `main`'s Codex cache_health across non-Codex proxy turns so
+        // auxiliary/proxied requests never clobber main's status (#3397).
+        let effective_cache_health = status
+            .main_cache_health
+            .map(cache_health_name)
+            .unwrap_or(cache_health)
+            .to_string();
+        let auxiliary_cache_health = highest_auxiliary_cache_alert(&status.active_cache_alerts)
+            .map(|level| cache_health_name(level).to_string());
         status.writer.clone().map(|writer| {
             (
                 writer,
@@ -6392,7 +6431,8 @@ fn publish_status_usage(
                         .input_tokens
                         .saturating_sub(totals.cached_input_tokens),
                     output_tokens: totals.output_tokens,
-                    cache_health: cache_health.to_string(),
+                    cache_health: effective_cache_health,
+                    auxiliary_cache_health,
                     generation: status.generation,
                 },
             )
@@ -6401,6 +6441,97 @@ fn publish_status_usage(
     if let Some((writer, status)) = published {
         writer.publish_usage(status);
     }
+}
+
+struct CodexStatusUpdate {
+    published: Option<(
+        Arc<crate::toast::statusline::StatusStateWriter>,
+        crate::toast::statusline::StatusUsage,
+    )>,
+    alert_action: CacheAlertAction,
+}
+
+fn apply_codex_status_and_alerts(
+    status_usage: &SharedStatusUsage,
+    conversation_key: &ConversationKey,
+    model: &str,
+    effort: Option<&str>,
+    usage: TokenUsage,
+    outcome: crate::cache_health::CacheRecordOutcome,
+) -> Option<CodexStatusUpdate> {
+    let Ok(mut status) = lock_state(status_usage) else {
+        return None;
+    };
+    status.totals.request_count = status.totals.request_count.saturating_add(1);
+    status.totals.input_tokens = status
+        .totals
+        .input_tokens
+        .saturating_add(usage.input_tokens);
+    status.totals.cached_input_tokens = status
+        .totals
+        .cached_input_tokens
+        .saturating_add(usage.cached_input_tokens);
+    status.totals.output_tokens = status
+        .totals
+        .output_tokens
+        .saturating_add(usage.output_tokens);
+    let selection = match effort {
+        Some(level) => format!("{model}@{level}"),
+        None => model.to_string(),
+    };
+    let label = match conversation_key.auxiliary_role() {
+        Some(role) => status
+            .main_codex_label
+            .clone()
+            .unwrap_or_else(|| format!("{role} {selection}")),
+        None => {
+            let main = format!("last {selection}");
+            status.main_codex_label = Some(main.clone());
+            status.main_cache_health = Some(outcome.after);
+            main
+        }
+    };
+    let alert_action = if outcome.after != outcome.before {
+        let alert = CacheHealthAlert {
+            level: outcome.after,
+            scope: conversation_key.scope(),
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            low_cache_turns: outcome.low_cache_turns,
+        };
+        reconcile_cache_alert(&mut status.active_cache_alerts, &conversation_key.id, alert)
+    } else {
+        CacheAlertAction::None
+    };
+    let aux_level = highest_auxiliary_cache_alert(&status.active_cache_alerts);
+    let main_health = status
+        .main_cache_health
+        .map(cache_health_name)
+        .unwrap_or("cold")
+        .to_string();
+    let totals = status.totals;
+    let published = status.writer.clone().map(|writer| {
+        (
+            writer,
+            crate::toast::statusline::StatusUsage {
+                provider: "codex".to_string(),
+                model: label,
+                request_count: totals.request_count,
+                cached_input_tokens: totals.cached_input_tokens,
+                uncached_input_tokens: totals
+                    .input_tokens
+                    .saturating_sub(totals.cached_input_tokens),
+                output_tokens: totals.output_tokens,
+                cache_health: main_health,
+                auxiliary_cache_health: aux_level.map(|h| cache_health_name(h).to_string()),
+                generation: status.generation,
+            },
+        )
+    });
+    Some(CodexStatusUpdate {
+        published,
+        alert_action,
+    })
 }
 
 fn record_cache_usage(
@@ -6418,87 +6549,68 @@ fn record_cache_usage(
     let Ok(mut health) = lock_state(health) else {
         return;
     };
-    let before = health.health(&conversation_key.id);
-    let after = health.record(&conversation_key.id, usage);
-    let totals = health.totals(&conversation_key.id);
+    let outcome = health.record_detailed(&conversation_key.id, usage);
     drop(health);
-    let published = {
-        let Ok(mut status) = lock_state(status_usage) else {
-            return;
-        };
-        status.totals.request_count = status.totals.request_count.saturating_add(1);
-        status.totals.input_tokens = status
-            .totals
-            .input_tokens
-            .saturating_add(usage.input_tokens);
-        status.totals.cached_input_tokens = status
-            .totals
-            .cached_input_tokens
-            .saturating_add(usage.cached_input_tokens);
-        status.totals.output_tokens = status
-            .totals
-            .output_tokens
-            .saturating_add(usage.output_tokens);
-        let selection = match effort {
-            Some(level) => format!("{model}@{level}"),
-            None => model.to_string(),
-        };
-        let label = match conversation_key.auxiliary_role() {
-            Some(role) => status
-                .main_codex_label
-                .clone()
-                .unwrap_or_else(|| format!("{role} {selection}")),
-            None => {
-                let main = format!("last {selection}");
-                status.main_codex_label = Some(main.clone());
-                main
-            }
-        };
-        let totals = status.totals;
-        status.writer.clone().map(|writer| {
-            (
-                writer,
-                crate::toast::statusline::StatusUsage {
-                    provider: "codex".to_string(),
-                    model: label,
-                    request_count: totals.request_count,
-                    cached_input_tokens: totals.cached_input_tokens,
-                    uncached_input_tokens: totals
-                        .input_tokens
-                        .saturating_sub(totals.cached_input_tokens),
-                    output_tokens: totals.output_tokens,
-                    cache_health: cache_health_name(after).to_string(),
-                    generation: status.generation,
-                },
-            )
-        })
+    let Some(update) = apply_codex_status_and_alerts(
+        status_usage,
+        conversation_key,
+        model,
+        effort,
+        usage,
+        outcome,
+    ) else {
+        return;
     };
-    if let Some((writer, status)) = published {
+    if let Some((writer, status)) = update.published {
         writer.publish_usage(status);
     }
     clear_terminal_failure_notice(status_usage);
-    if after == before {
+    if outcome.after != outcome.before
+        || outcome.is_large_low_cache_miss
+        || outcome.boundary_reason.is_some()
+    {
+        log_cache_health_event(log, conversation_key, usage, outcome);
+    }
+    apply_cache_alert_action(status_usage, update.alert_action);
+}
+
+fn log_cache_health_event(
+    log: Option<&SharedBridgeLog>,
+    conversation_key: &ConversationKey,
+    usage: TokenUsage,
+    outcome: crate::cache_health::CacheRecordOutcome,
+) {
+    let Some(log) = log else {
         return;
-    }
-    if let Some(log) = log {
-        with_log(log, |log| {
-            log.record(serde_json::json!({
-                "ts_ms": unix_ms(),
-                "event": "cache_health",
-                "conversation_scope": conversation_key.scope(),
-                "state": cache_health_name(after),
-                "input_tokens": usage.input_tokens,
-                "cached_input_tokens": usage.cached_input_tokens,
-                "uncached_input_tokens": usage.uncached_input_tokens(),
-                "output_tokens": usage.output_tokens,
-                "request_count": totals.request_count,
-                "total_input_tokens": totals.input_tokens,
-                "total_cached_input_tokens": totals.cached_input_tokens,
-                "total_output_tokens": totals.output_tokens,
-            }))
-        });
-    }
-    emit_cache_health_notice(status_usage, &conversation_key.id, after);
+    };
+    let event = if outcome.after != outcome.before {
+        "cache_health"
+    } else if outcome.is_large_low_cache_miss {
+        "cache_health_miss"
+    } else {
+        "cache_health_boundary"
+    };
+    with_log(log, |log| {
+        log.record(serde_json::json!({
+            "ts_ms": unix_ms(),
+            "event": event,
+            "conversation_scope": conversation_key.scope(),
+            "before": cache_health_name(outcome.before),
+            "after": cache_health_name(outcome.after),
+            "state": cache_health_name(outcome.after),
+            "low_cache_turns": outcome.low_cache_turns,
+            "idle_gap_secs": outcome.idle_gap_secs,
+            "boundary_reason": outcome.boundary_reason,
+            "input_tokens": usage.input_tokens,
+            "cached_input_tokens": usage.cached_input_tokens,
+            "uncached_input_tokens": usage.uncached_input_tokens(),
+            "output_tokens": usage.output_tokens,
+            "request_count": outcome.totals.request_count,
+            "total_input_tokens": outcome.totals.input_tokens,
+            "total_cached_input_tokens": outcome.totals.cached_input_tokens,
+            "total_output_tokens": outcome.totals.output_tokens,
+        }))
+    });
 }
 
 const CACHE_HEALTH_TOAST_KEY: &str = "codex_cache_health";
@@ -6514,6 +6626,16 @@ fn sync_cache_boundary(
         .map(|mut health| health.sync_boundary_epoch(conversation_id, boundary_epoch))
         .unwrap_or(false);
     if advanced {
+        if !matches!(
+            crate::codex_history::scope_for_key(conversation_id),
+            "agent" | "side"
+        ) {
+            if let Ok(mut status) = lock_state(status_usage) {
+                if status.main_cache_health.is_some() {
+                    status.main_cache_health = Some(CacheHealth::Cold);
+                }
+            }
+        }
         emit_cache_health_notice(status_usage, conversation_id, CacheHealth::Cold);
     }
 }
@@ -6585,18 +6707,88 @@ fn clear_bridge_notice(status_usage: &SharedStatusUsage, key: &str) {
     }
 }
 
+fn alert_rank(level: CacheHealth) -> u8 {
+    match level {
+        CacheHealth::FuseTripped => 2,
+        CacheHealth::Degraded => 1,
+        CacheHealth::Cold | CacheHealth::Healthy => 0,
+    }
+}
+
+fn scope_priority(scope: &'static str) -> u8 {
+    match scope {
+        "main" => 3,
+        "fallback" => 2,
+        "agent" => 1,
+        "side" => 0,
+        _ => 0,
+    }
+}
+
 fn highest_active_cache_alert(
-    alerts: &std::collections::HashMap<String, CacheHealth>,
+    alerts: &std::collections::HashMap<String, CacheHealthAlert>,
+) -> Option<CacheHealthAlert> {
+    alerts.values().copied().max_by_key(|alert| {
+        (
+            alert_rank(alert.level),
+            scope_priority(alert.scope),
+            alert.low_cache_turns,
+            alert.input_tokens,
+        )
+    })
+}
+
+fn highest_auxiliary_cache_alert(
+    alerts: &std::collections::HashMap<String, CacheHealthAlert>,
 ) -> Option<CacheHealth> {
-    if alerts
+    alerts
         .values()
-        .any(|state| *state == CacheHealth::FuseTripped)
-    {
-        Some(CacheHealth::FuseTripped)
-    } else if alerts.values().any(|state| *state == CacheHealth::Degraded) {
-        Some(CacheHealth::Degraded)
-    } else {
-        None
+        .filter(|alert| matches!(alert.scope, "agent" | "side"))
+        .map(|alert| alert.level)
+        .max_by_key(|level| alert_rank(*level))
+}
+
+enum CacheAlertAction {
+    None,
+    Show(CacheHealthAlert),
+    Clear,
+}
+
+fn reconcile_cache_alert(
+    alerts: &mut std::collections::HashMap<String, CacheHealthAlert>,
+    conversation_id: &str,
+    alert: CacheHealthAlert,
+) -> CacheAlertAction {
+    let after = alert.level;
+    let had_any = !alerts.is_empty();
+    let prev_highest = highest_active_cache_alert(alerts).map(|a| a.level);
+    match after {
+        CacheHealth::Degraded | CacheHealth::FuseTripped => {
+            alerts.insert(conversation_id.to_string(), alert);
+        }
+        CacheHealth::Cold | CacheHealth::Healthy => {
+            alerts.remove(conversation_id);
+        }
+    }
+    match highest_active_cache_alert(alerts) {
+        Some(highest)
+            if (matches!(after, CacheHealth::Degraded | CacheHealth::FuseTripped)
+                && highest.level == after)
+                || prev_highest != Some(highest.level) =>
+        {
+            CacheAlertAction::Show(highest)
+        }
+        Some(_) => CacheAlertAction::None,
+        None if had_any => CacheAlertAction::Clear,
+        None => CacheAlertAction::None,
+    }
+}
+
+fn apply_cache_alert_action(status_usage: &SharedStatusUsage, action: CacheAlertAction) {
+    match action {
+        CacheAlertAction::Show(highest) => publish_cache_health_alert(status_usage, highest),
+        CacheAlertAction::Clear => clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY),
+        CacheAlertAction::None => {}
     }
 }
 
@@ -6606,7 +6798,7 @@ fn clear_session_cache_alerts(status_usage: &SharedStatusUsage, session_prefix: 
             return;
         };
         let had_any = !status.active_cache_alerts.is_empty();
-        let prev_highest = highest_active_cache_alert(&status.active_cache_alerts);
+        let prev_highest = highest_active_cache_alert(&status.active_cache_alerts).map(|a| a.level);
         status
             .active_cache_alerts
             .retain(|id, _| !id.starts_with(session_prefix));
@@ -6617,31 +6809,55 @@ fn clear_session_cache_alerts(status_usage: &SharedStatusUsage, session_prefix: 
         )
     };
     match next_highest {
-        Some(highest) if prev_highest != Some(highest) => {
-            publish_cache_health_level(status_usage, highest);
+        Some(highest) if prev_highest != Some(highest.level) => {
+            publish_cache_health_alert(status_usage, highest);
         }
         None if had_any => clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY),
         _ => {}
     }
 }
 
-fn publish_cache_health_level(status_usage: &SharedStatusUsage, level: CacheHealth) {
-    match level {
+fn format_cache_alert_detail(alert: CacheHealthAlert) -> String {
+    if alert.input_tokens == 0 {
+        return alert.scope.to_string();
+    }
+    let hit_pct = alert
+        .cached_input_tokens
+        .saturating_mul(100)
+        .checked_div(alert.input_tokens)
+        .unwrap_or(0);
+    format!(
+        "{}: {} in, {}% cached, {}/{} misses",
+        alert.scope,
+        crate::toast::statusline::compact_tokens(alert.input_tokens),
+        hit_pct,
+        alert.low_cache_turns,
+        crate::cache_health::CONSECUTIVE_LOW_CACHE_TURNS,
+    )
+}
+
+fn publish_cache_health_alert(status_usage: &SharedStatusUsage, alert: CacheHealthAlert) {
+    let detail = format_cache_alert_detail(alert);
+    match alert.level {
         CacheHealth::Degraded => emit_bridge_notice(
             Some(status_usage),
             CACHE_HEALTH_TOAST_KEY,
-            "codex cache degraded: repeated large uncached requests",
+            &format!("codex cache degraded ({detail})"),
             crate::toast::Severity::Warn,
             Some(Duration::from_secs(15)),
-            "\x07[clud] codex bridge: repeated large requests have little cache credit; the next misses may be stopped before more plan usage is consumed",
+            &format!(
+                "\x07[clud] codex bridge: cache degraded ({detail}); the next misses may be stopped before more plan usage is consumed"
+            ),
         ),
         CacheHealth::FuseTripped => emit_bridge_notice(
             Some(status_usage),
             CACHE_HEALTH_TOAST_KEY,
-            "codex cache fuse armed: next uncached replay will be stopped",
+            &format!("codex cache fuse armed ({detail}); next uncached replay will be stopped"),
             crate::toast::Severity::Alert,
             None,
-            "\x07[clud] codex bridge: cache-health fuse armed; the next Codex request will be stopped before another large uncached replay",
+            &format!(
+                "\x07[clud] codex bridge: cache-health fuse armed ({detail}); the next Codex request will be stopped before another large uncached replay"
+            ),
         ),
         CacheHealth::Cold | CacheHealth::Healthy => {}
     }
@@ -6652,40 +6868,25 @@ fn emit_cache_health_notice(
     conversation_id: &str,
     after: CacheHealth,
 ) {
-    let (had_any, prev_highest, next_highest) = {
+    emit_cache_health_alert(
+        status_usage,
+        conversation_id,
+        CacheHealthAlert::from_level(after, conversation_id),
+    );
+}
+
+fn emit_cache_health_alert(
+    status_usage: &SharedStatusUsage,
+    conversation_id: &str,
+    alert: CacheHealthAlert,
+) {
+    let action = {
         let Ok(mut status) = lock_state(status_usage) else {
             return;
         };
-        let had_any = !status.active_cache_alerts.is_empty();
-        let prev_highest = highest_active_cache_alert(&status.active_cache_alerts);
-        match after {
-            CacheHealth::Degraded | CacheHealth::FuseTripped => {
-                status
-                    .active_cache_alerts
-                    .insert(conversation_id.to_string(), after);
-            }
-            CacheHealth::Cold | CacheHealth::Healthy => {
-                status.active_cache_alerts.remove(conversation_id);
-            }
-        }
-        (
-            had_any,
-            prev_highest,
-            highest_active_cache_alert(&status.active_cache_alerts),
-        )
+        reconcile_cache_alert(&mut status.active_cache_alerts, conversation_id, alert)
     };
-    match next_highest {
-        Some(highest)
-            if (matches!(after, CacheHealth::Degraded | CacheHealth::FuseTripped)
-                && highest == after)
-                || prev_highest != Some(highest) =>
-        {
-            publish_cache_health_level(status_usage, highest);
-        }
-        Some(_) => {}
-        None if had_any => clear_bridge_notice(status_usage, CACHE_HEALTH_TOAST_KEY),
-        None => {}
-    }
+    apply_cache_alert_action(status_usage, action);
 }
 
 fn record_cache_fuse_refusal(log: Option<&SharedBridgeLog>, conversation_key: &ConversationKey) {
@@ -9315,6 +9516,187 @@ Connection: close
             log_contents.contains("\"event\":\"history_lru_evicted\"")
                 && log_contents.contains("\"conversation_scope\":\"main\""),
             "expected history_lru_evicted log event, got: {log_contents}"
+        );
+    }
+
+    #[test]
+    fn auxiliary_degraded_does_not_clobber_main_status_usage_and_enriches_telemetry_3397() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = dir.path().join("bridge.jsonl");
+        let status_writer = Arc::new(crate::toast::statusline::StatusStateWriter::new(
+            crate::toast::statusline::state_path(dir.path(), 3397),
+        ));
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_cached_response()),   // main 1: Cold
+            Some(large_cached_response()),   // main 2: Healthy
+            Some(large_uncached_response()), // agent 1: Cold
+            Some(large_uncached_response()), // agent 2: 1st miss -> logged
+            Some(large_uncached_response()), // agent 3: 2nd miss -> Degraded toast
+            Some(large_cached_response()),   // agent 4: Healthy -> clears auxiliary_cache_health
+            Some(large_uncached_response()), // agent 5: 1st miss
+            Some(large_uncached_response()), // agent 6: 2nd miss -> Degraded
+            Some(large_uncached_response()), // agent 7: 3rd miss -> FuseTripped (3/3) toast
+        ]);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut bridge =
+            BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+        bridge.set_status_usage_writer(Arc::clone(&status_writer));
+        bridge.set_toast_sink(crate::toast::ToastSink::Recorder(Arc::clone(&events)));
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let main_headers = [("X-Claude-Code-Session-Id", "secret-session-3397")];
+        let agent_headers = [
+            ("X-Claude-Code-Session-Id", "secret-session-3397"),
+            ("x-claude-code-agent-id", "secret-agent-3397"),
+        ];
+        let body = r#"{"model":"clud-claude-codex-astra","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+        let send = |headers: &[(&str, &str)]| {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, body, headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        };
+
+        for _ in 0..2 {
+            send(&main_headers);
+        }
+        for _ in 0..3 {
+            send(&agent_headers);
+        }
+        let degraded = wait_for_status_usage(&status_writer, 5);
+        assert_eq!(degraded.cache_health, "healthy");
+        assert_eq!(degraded.auxiliary_cache_health.as_deref(), Some("degraded"));
+
+        // Cached turn on auxiliary clears auxiliary_cache_health immediately.
+        send(&agent_headers);
+        let recovered = wait_for_status_usage(&status_writer, 6);
+        assert_eq!(recovered.cache_health, "healthy");
+        assert_eq!(recovered.auxiliary_cache_health, None);
+
+        // Three uncached turns trip the auxiliary fuse without clobbering main.
+        for _ in 0..3 {
+            send(&agent_headers);
+        }
+        bridge.shutdown().unwrap();
+
+        let tripped = status_writer.usage_snapshot().unwrap().unwrap();
+        assert_eq!(tripped.cache_health, "healthy");
+        assert_eq!(
+            tripped.auxiliary_cache_health.as_deref(),
+            Some("fuse_tripped")
+        );
+
+        let recorded = events.lock().unwrap();
+        let degraded_toast = match &recorded[0] {
+            crate::toast::ToastEvent::Show(t) => t,
+            other => panic!("expected Degraded Show toast first, got {other:?}"),
+        };
+        assert!(degraded_toast.text().contains("agent"));
+        assert!(degraded_toast.text().contains("100K"));
+        assert!(degraded_toast.text().contains("0%"));
+        assert!(degraded_toast.text().contains("2/3"));
+        let fuse_toast = match recorded.last() {
+            Some(crate::toast::ToastEvent::Show(t)) => t,
+            other => panic!("expected FuseTripped Show toast last, got {other:?}"),
+        };
+        assert!(fuse_toast.text().contains("agent"));
+        assert!(fuse_toast.text().contains("100K"));
+        assert!(fuse_toast.text().contains("0%"));
+        assert!(fuse_toast.text().contains("3/3"));
+        for text in [degraded_toast.text(), fuse_toast.text()] {
+            assert!(
+                !text.contains("secret-session-3397") && !text.contains("secret-agent-3397"),
+                "toast leaked raw session/agent id: {text}"
+            );
+        }
+
+        let log_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_contents.contains("\"low_cache_turns\":1")
+                && log_contents.contains("\"before\":\"cold\"")
+                && log_contents.contains("\"after\":\"cold\"")
+                && log_contents.contains("\"idle_gap_secs\":")
+                && log_contents.contains("\"boundary_reason\":\"cold_start\""),
+            "expected first-miss and cold_start forensic fields in bridge.jsonl, got:\n{log_contents}"
+        );
+    }
+
+    #[test]
+    fn cache_health_boundary_epoch_logged_to_bridge_jsonl_3397() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = dir.path().join("bridge.jsonl");
+        let upstream = FakeResponses::start_with_responses(vec![
+            Some(large_cached_response()),
+            Some(large_cached_response()),
+            Some(large_uncached_response()),
+        ]);
+        let mut bridge =
+            BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+        let addr = bridge.socket_addr();
+        let token = bridge.bearer_token().to_owned();
+        let headers = [("X-Claude-Code-Session-Id", "session-boundary-log-3397")];
+        let body = r#"{"model":"clud-claude-codex-astra","messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+
+        for _ in 0..2 {
+            let reply = request(
+                addr,
+                &authorized_with_headers("POST", "/v1/messages", &token, body, &headers),
+            );
+            assert_eq!(status(&reply), 200, "{reply}");
+        }
+        let finished = request(
+            addr,
+            &authorized(
+                "POST",
+                "/_clud/context/compact-finished",
+                &token,
+                r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"session-boundary-log-3397"}"#,
+            ),
+        );
+        assert_eq!(status(&finished), 204, "{finished}");
+        let after = request(
+            addr,
+            &authorized_with_headers("POST", "/v1/messages", &token, body, &headers),
+        );
+        assert_eq!(status(&after), 200, "{after}");
+        bridge.shutdown().unwrap();
+
+        let log_contents = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_contents.contains("\"event\":\"cache_health_boundary\"")
+                && log_contents.contains("\"boundary_reason\":\"boundary_epoch\""),
+            "expected boundary_epoch forensic event in bridge.jsonl, got:\n{log_contents}"
+        );
+    }
+
+    #[test]
+    fn proxy_status_usage_preserves_main_codex_cache_health_3397() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let writer = Arc::new(crate::toast::statusline::StatusStateWriter::new(
+            crate::toast::statusline::state_path(dir.path(), 3398),
+        ));
+        let status_usage: SharedStatusUsage = Arc::new(Mutex::new(StatusUsageState::default()));
+        {
+            let mut st = lock_state(&status_usage).unwrap();
+            st.writer = Some(Arc::clone(&writer));
+            st.main_cache_health = Some(CacheHealth::Healthy);
+        }
+        publish_status_usage(
+            &status_usage,
+            AnthropicUsageProvider::Claude,
+            "claude-haiku-4-5",
+            TokenUsage {
+                input_tokens: 1_000,
+                cached_input_tokens: 0,
+                output_tokens: 10,
+            },
+            "unavailable",
+        );
+        let usage = writer.usage_snapshot().unwrap().expect("published usage");
+        assert_eq!(
+            usage.cache_health, "healthy",
+            "proxied turn must not overwrite main's Codex cache_health with unavailable"
         );
     }
 

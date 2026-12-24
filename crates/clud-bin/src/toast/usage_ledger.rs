@@ -396,6 +396,7 @@ fn record_usage(
         uncached_input_tokens: 0,
         output_tokens: 0,
         cache_health: "unavailable".into(),
+        auxiliary_cache_health: None,
         generation: 0,
     });
     if is_new {
