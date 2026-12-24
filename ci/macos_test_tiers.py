@@ -374,6 +374,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live daemon version mismatch probe",
     ),
     PartitionRule(
+        "file_lock",
+        "macos_kernel",
+        "Darwin flock/fcntl advisory file locking",
+    ),
+    PartitionRule(
         "foreground_runtime",
         "pty",
         "live foreground PTY and signal runtime",
@@ -417,6 +422,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "gh_broker::store",
         "macos_kernel",
         "multi-threaded SQLite WAL fcntl locking (flaky under Darling)",
+    ),
+    PartitionRule(
+        "grind_directives",
+        "macos_kernel",
+        "concurrent multi-threaded flock advisory file locking",
     ),
     PartitionRule(
         "grind_facts",
@@ -662,6 +672,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "selector::",
         "pty",
         "inline TTY raw-mode selector",
+    ),
+    PartitionRule(
+        "tool_run",
+        "process_fork",
+        "tool runner subprocess execution and flock lock files",
     ),
     PartitionRule(
         "tool_run_tests",
