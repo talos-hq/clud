@@ -1,45 +1,85 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+
+use crate::sqlite_open::{
+    describe_sqlite_error, is_absent_empty_or_sqlite, open_wal_read_write, WalReadWriteConn,
+    DEFAULT_BUSY_TIMEOUT,
+};
+use crate::sync::{Deadline, Mutex, MutexGuard};
 
 /// Env-var override for the DB path. Mirrors `CLUD_SESSION_DB` in
 /// `session_registry.rs`. Tests set this to a tempdir.
 pub const ENV_DATA_DB: &str = "CLUD_DATA_DB";
 
-/// redb table: `(kind, path) -> serde_json::to_vec(&TrackedRow)`.
-const TRACKED: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("tracked_entries");
+const DATA_DB_FILE: &str = "data.sqlite3";
+const LEGACY_REDB_LOCK: &str = "data.redb.lock";
 
-/// redb table: `meta_key -> u64`. Holds `schema_version` and the
-/// monotonic `next_id` counter used to mint `TrackedEntry.id` values.
-const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
-
-/// redb table (issue #183): `repo_root -> serde_json::to_vec(&RepoVisitRow)`.
-/// One row per unique git repo `clud` has been launched in. Upserted on
-/// every startup; powers the `Repos` tab of `clud ui` and the
-/// `repos[]` array in `/state.json`.
-const REPO_VISITS: TableDefinition<&str, &[u8]> = TableDefinition::new("repo_visits");
-
-/// redb table (#1666, DD-135): `(session_id, canonical path) ->
-/// serde_json::to_vec(&CreatedEntry)`. The creation ledger: the `created`
-/// row kind. Written only through the daemon's registry worker.
-const CREATED: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("created_entries");
-
-/// redb table (#3286): `resurrect_token -> serde_json::to_vec(&TerminalSessionBinding)`.
-/// Maps an opaque per-terminal restore token to the exact harness, provider,
-/// model, cwd, and backend conversation ID so terminal resurrectors restore
-/// 1:1 across crashes and reboots without `-c 0` ambiguity.
-const TERMINAL_SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("terminal_sessions");
-
+#[cfg(test)]
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_NEXT_ID: &str = "next_id";
 
 pub const WORKTREE_KIND: &str = "worktree";
 pub const EXTERN_REPO_KIND: &str = "extern-repo";
 pub const SIBLING_CLONE_KIND: &str = "sibling-clone";
+
+const LOCK_BUDGET: Duration = Duration::from_secs(30);
+
+const SCHEMA_DDL: &str = "
+CREATE TABLE IF NOT EXISTS tracked_entries (
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    id INTEGER NOT NULL,
+    repo_root TEXT,
+    branch TEXT,
+    agent_id TEXT,
+    created_unix INTEGER NOT NULL,
+    PRIMARY KEY (kind, path)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tracked_entries_id
+    ON tracked_entries (id);
+CREATE INDEX IF NOT EXISTS idx_tracked_entries_created_unix
+    ON tracked_entries (created_unix);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', 1);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('next_id', 1);
+
+CREATE TABLE IF NOT EXISTS repo_visits (
+    repo_root TEXT PRIMARY KEY,
+    last_visited_unix INTEGER NOT NULL,
+    run_count INTEGER NOT NULL,
+    last_cwd TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_repo_visits_last_visited
+    ON repo_visits (last_visited_unix DESC);
+
+CREATE TABLE IF NOT EXISTS created_entries (
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    entry_json BLOB NOT NULL,
+    created_unix INTEGER NOT NULL,
+    PRIMARY KEY (session_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_created_entries_created_unix
+    ON created_entries (created_unix);
+
+CREATE TABLE IF NOT EXISTS terminal_sessions (
+    token TEXT PRIMARY KEY,
+    binding_json BLOB NOT NULL,
+    updated_unix INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_terminal_sessions_updated_unix
+    ON terminal_sessions (updated_unix DESC);
+";
 
 /// Errors surfaced by `gc`. Narrow on purpose — the CLI handlers
 /// stringify these and log; nothing branches on the variant.
@@ -53,7 +93,11 @@ pub enum GcError {
     Sql(String),
 }
 
-impl_from_redb!(GcError);
+impl From<rusqlite::Error> for GcError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(describe_sqlite_error(&error))
+    }
+}
 
 impl From<serde_json::Error> for GcError {
     fn from(e: serde_json::Error) -> Self {
@@ -61,26 +105,7 @@ impl From<serde_json::Error> for GcError {
     }
 }
 
-/// On-disk row, stored as serde_json bytes under the `(kind, path)` key.
-/// Kept separate from the public `TrackedEntry` so the file format can
-/// evolve independently of the API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct TrackedRow {
-    /// Monotonic id assigned at insert time. Stable across reopens so
-    /// list and delete paths keep referring to the same row.
-    id: i64,
-    repo_root: Option<String>,
-    branch: Option<String>,
-    agent_id: Option<String>,
-    created_unix: i64,
-}
-
 /// One entry from the `tracked_entries` table.
-///
-/// **NOTE on `last_seen_unix`**: that field used to live here and on the
-/// SQLite schema, but legacy polling scanners upserted it every ~2s with no
-/// consumer (purge filters on `created_unix`). It was removed when discovery
-/// switched to insert-on-first-detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedEntry {
     pub id: i64,
@@ -103,17 +128,6 @@ pub struct InsertInput {
     pub branch: Option<String>,
     pub agent_id: Option<String>,
     pub now_unix: i64,
-}
-
-/// On-disk row for `REPO_VISITS`. Stored as serde_json bytes keyed by
-/// `repo_root`. `run_count` increments on every upsert; `last_cwd` is the
-/// CWD of the most recent invocation (may differ from `repo_root` when
-/// `clud` was run from a subdirectory of the repo).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RepoVisitRow {
-    last_visited_unix: i64,
-    run_count: u64,
-    last_cwd: String,
 }
 
 /// One row from the `repo_visits` table. Public so the daemon HTTP
@@ -206,17 +220,150 @@ pub struct TerminalSessionBinding {
     pub last_pid: Option<u32>,
 }
 
-/// `redb`-backed registry of tracked entries.
+/// SQLite WAL-backed registry of tracked entries, repo visits, creation
+/// ledger rows, and terminal resurrect bindings (#3412, RUST-036 / RUST-039).
 ///
-/// `redb::Database` serializes writers at the file level, so we hold a
-/// single `Database` handle and rely on its own concurrency control. The
-/// `next_id` counter lives in the `META` table and is read+bumped inside
-/// the same `WriteTransaction` as the insert, so two concurrent
-/// `insert_if_new` callers can never mint duplicate ids.
+/// Owns one long-lived `WalReadWriteConn` opened through `crate::sqlite_open`,
+/// serialized in-process by `crate::sync::Mutex` so the daemon worker owns a
+/// single connection for its lifetime and direct fallback callers coordinate
+/// cleanly through SQLite WAL + `BEGIN IMMEDIATE` + jittered busy retry.
 pub struct Registry {
-    db: Database,
+    conn: Mutex<WalReadWriteConn>,
+    busy_timeout: Duration,
     #[cfg(test)]
     insert_write_transactions: AtomicUsize,
+}
+
+fn prepare_legacy_redb(path: &Path) {
+    if path.file_name() == Some(OsStr::new(DATA_DB_FILE)) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_file(parent.join(LEGACY_REDB_LOCK));
+        }
+    }
+    if !is_absent_empty_or_sqlite(path) {
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".legacy-redb");
+        let backup_path = PathBuf::from(backup);
+        if !backup_path.exists() {
+            if std::fs::rename(path, &backup_path).is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
+    }
+}
+
+fn row_to_tracked(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedEntry> {
+    Ok(TrackedEntry {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        path: row.get(2)?,
+        repo_root: row.get(3)?,
+        branch: row.get(4)?,
+        agent_id: row.get(5)?,
+        created_unix: row.get(6)?,
+    })
+}
+
+fn merge_terminal_binding(
+    existing: Option<TerminalSessionBinding>,
+    binding: &TerminalSessionBinding,
+) -> (bool, TerminalSessionBinding) {
+    let mut merged = binding.clone();
+    let Some(prev) = existing else {
+        return (true, merged);
+    };
+    merged.created_unix = prev.created_unix.min(merged.created_unix);
+    if merged.conversation_id.is_none() && prev.harness == merged.harness && prev.cwd == merged.cwd
+    {
+        merged.conversation_id = prev.conversation_id;
+    }
+    if merged.title.is_none() {
+        merged.title = prev.title;
+    }
+    if merged.terminal_hint.is_none() {
+        merged.terminal_hint = prev.terminal_hint;
+    }
+    if merged.provider.is_none() && prev.harness == merged.harness {
+        merged.provider = prev.provider;
+    }
+    if merged.model.is_none() && prev.harness == merged.harness {
+        merged.model = prev.model;
+    }
+    if merged.effort.is_none() && prev.harness == merged.harness {
+        merged.effort = prev.effort;
+    }
+    (false, merged)
+}
+
+fn merge_conversation_update(
+    existing: Option<TerminalSessionBinding>,
+    token: &str,
+    conversation_id: &str,
+    cwd: Option<&str>,
+    harness: Option<&str>,
+    title: Option<&str>,
+    now_unix: i64,
+) -> (bool, TerminalSessionBinding) {
+    match existing {
+        Some(mut prev) => {
+            prev.conversation_id = Some(conversation_id.to_string());
+            if let Some(new_cwd) = cwd.filter(|c| !c.trim().is_empty()) {
+                if prev.cwd.is_empty() {
+                    prev.cwd = new_cwd.to_string();
+                }
+            }
+            if let Some(new_title) = title.filter(|t| !t.trim().is_empty()) {
+                prev.title = Some(new_title.to_string());
+            }
+            if prev.harness.is_empty() {
+                if let Some(h) = harness.filter(|h| !h.trim().is_empty()) {
+                    prev.harness = h.to_string();
+                }
+            }
+            prev.updated_unix = prev.updated_unix.max(now_unix);
+            (false, prev)
+        }
+        None => (
+            true,
+            TerminalSessionBinding {
+                token: token.to_string(),
+                harness: harness.unwrap_or("antigravity").to_string(),
+                provider: None,
+                model: None,
+                effort: None,
+                safe: false,
+                cwd: cwd.unwrap_or_default().to_string(),
+                conversation_id: Some(conversation_id.to_string()),
+                title: title.map(str::to_string),
+                terminal_hint: None,
+                created_unix: now_unix,
+                updated_unix: now_unix,
+                last_pid: None,
+            },
+        ),
+    }
+}
+
+fn mint_next_id(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
+    let cur: i64 = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [META_NEXT_ID],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(1);
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![META_NEXT_ID, cur + 1],
+    )?;
+    Ok(cur)
 }
 
 impl Registry {
@@ -230,46 +377,28 @@ impl Registry {
     }
 
     /// Open the registry at `path`, creating parent dirs + bootstrapping
-    /// the schema if needed.
+    /// the SQLite WAL schema if needed.
     pub fn open_at(path: &Path) -> Result<Self, GcError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| GcError::Io(format!("create_dir_all({:?}): {e}", parent)))?;
-            }
-        }
-        let db = Database::create(path)?;
-        Self::bootstrap_schema(&db)?;
+        Self::open_at_with_timeout(path, DEFAULT_BUSY_TIMEOUT)
+    }
+
+    /// Open the registry at `path` with an explicit SQLite busy timeout.
+    pub fn open_at_with_timeout(path: &Path, busy_timeout: Duration) -> Result<Self, GcError> {
+        prepare_legacy_redb(path);
+        let conn = open_wal_read_write(path, busy_timeout, SCHEMA_DDL).map_err(GcError::Sql)?;
         Ok(Self {
-            db,
+            conn: Mutex::new(conn),
+            busy_timeout,
             #[cfg(test)]
             insert_write_transactions: AtomicUsize::new(0),
         })
     }
 
-    fn bootstrap_schema(db: &Database) -> Result<(), GcError> {
-        let txn = db.begin_write()?;
-        {
-            let _ = txn.open_table(TRACKED)?;
-            // Issue #183: opens (or creates) the `repo_visits` table on every
-            // daemon start. Existing data.redb files predate this table and
-            // will auto-migrate on first open — redb's `open_table` is
-            // create-if-missing.
-            let _ = txn.open_table(REPO_VISITS)?;
-            // #1666: the creation ledger; create-if-missing like above.
-            let _ = txn.open_table(CREATED)?;
-            // #3286: per-terminal resurrect token bindings; create-if-missing.
-            let _ = txn.open_table(TERMINAL_SESSIONS)?;
-            let mut meta = txn.open_table(META)?;
-            if meta.get(META_SCHEMA_VERSION)?.is_none() {
-                meta.insert(META_SCHEMA_VERSION, 1u64)?;
-            }
-            if meta.get(META_NEXT_ID)?.is_none() {
-                meta.insert(META_NEXT_ID, 1u64)?;
-            }
-        }
-        txn.commit()?;
-        Ok(())
+    fn lock_conn(&self) -> Result<MutexGuard<'_, WalReadWriteConn>, GcError> {
+        let budget = self.busy_timeout.max(LOCK_BUDGET);
+        self.conn
+            .lock_for(Deadline::after(budget), budget)
+            .map_err(|e| GcError::Io(e.to_string()))
     }
 
     /// Issue #183: upsert one `repo_visits` row. `repo_root` is the key.
@@ -282,25 +411,19 @@ impl Registry {
         cwd: &str,
         now_unix: i64,
     ) -> Result<(), GcError> {
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(REPO_VISITS)?;
-            let prior = table.get(repo_root)?;
-            let prior_count: u64 = match prior.as_ref() {
-                Some(g) => serde_json::from_slice::<RepoVisitRow>(g.value())?.run_count,
-                None => 0,
-            };
-            // Drop the read guard before re-borrowing `table` mutably.
-            drop(prior);
-            let row = RepoVisitRow {
-                last_visited_unix: now_unix,
-                run_count: prior_count + 1,
-                last_cwd: cwd.to_string(),
-            };
-            let bytes = serde_json::to_vec(&row)?;
-            table.insert(repo_root, bytes.as_slice())?;
-        }
-        wtxn.commit()?;
+        let conn = self.lock_conn()?;
+        conn.write_txn(self.busy_timeout, |tx| {
+            tx.execute(
+                "INSERT INTO repo_visits (repo_root, last_visited_unix, run_count, last_cwd)
+                 VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT(repo_root) DO UPDATE SET
+                    last_visited_unix = excluded.last_visited_unix,
+                    run_count = repo_visits.run_count + 1,
+                    last_cwd = excluded.last_cwd",
+                rusqlite::params![repo_root, now_unix, cwd],
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -309,58 +432,68 @@ impl Registry {
     /// alone, so a shim call never counts as a `clud` launch. Returns
     /// whether a row was inserted.
     pub fn note_repo(&self, repo_root: &str, cwd: &str, now_unix: i64) -> Result<bool, GcError> {
-        let wtxn = self.db.begin_write()?;
-        let inserted = {
-            let mut table = wtxn.open_table(REPO_VISITS)?;
-            if table.get(repo_root)?.is_some() {
-                false
-            } else {
-                let row = RepoVisitRow {
-                    last_visited_unix: now_unix,
-                    run_count: 0,
-                    last_cwd: cwd.to_string(),
-                };
-                let bytes = serde_json::to_vec(&row)?;
-                table.insert(repo_root, bytes.as_slice())?;
-                true
-            }
-        };
-        wtxn.commit()?;
+        let conn = self.lock_conn()?;
+        let inserted = conn.write_txn(self.busy_timeout, |tx| {
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO repo_visits
+                    (repo_root, last_visited_unix, run_count, last_cwd)
+                 VALUES (?1, ?2, 0, ?3)",
+                rusqlite::params![repo_root, now_unix, cwd],
+            )?;
+            Ok(changed > 0)
+        })?;
         Ok(inserted)
     }
 
     /// Issue #183: return every `repo_visits` row, newest first.
     pub fn list_repo_visits(&self) -> Result<Vec<RepoVisit>, GcError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(REPO_VISITS)?;
-        let mut out = Vec::new();
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            let row: RepoVisitRow = serde_json::from_slice(v.value())?;
-            out.push(RepoVisit {
-                repo_root: k.value().to_string(),
-                last_visited_unix: row.last_visited_unix,
-                run_count: row.run_count,
-                last_cwd: row.last_cwd,
-            });
-        }
-        out.sort_by_key(|entry| std::cmp::Reverse(entry.last_visited_unix));
-        Ok(out)
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT repo_root, last_visited_unix, run_count, last_cwd
+             FROM repo_visits
+             ORDER BY last_visited_unix DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RepoVisit {
+                repo_root: row.get(0)?,
+                last_visited_unix: row.get(1)?,
+                run_count: row.get(2)?,
+                last_cwd: row.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(GcError::from)
     }
 
     /// #1666: record (or replace) one creation-ledger row. A later create of
     /// the same path in the same session carries the new identity, so the
     /// row is overwritten. Returns `true` when no row existed before.
     pub fn insert_created(&self, entry: &CreatedEntry) -> Result<bool, GcError> {
-        let wtxn = self.db.begin_write()?;
-        let fresh = {
-            let mut table = wtxn.open_table(CREATED)?;
-            let bytes = serde_json::to_vec(entry)?;
-            let key = (entry.session_id.as_str(), entry.path.as_str());
-            let prior = table.insert(key, bytes.as_slice())?;
-            prior.is_none()
-        };
-        wtxn.commit()?;
+        let bytes = serde_json::to_vec(entry)?;
+        let conn = self.lock_conn()?;
+        let fresh = conn.write_txn(self.busy_timeout, |tx| {
+            let existed: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM created_entries WHERE session_id = ?1 AND path = ?2",
+                    rusqlite::params![entry.session_id.as_str(), entry.path.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            tx.execute(
+                "INSERT INTO created_entries (session_id, path, entry_json, created_unix)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(session_id, path) DO UPDATE SET
+                    entry_json = excluded.entry_json,
+                    created_unix = excluded.created_unix",
+                rusqlite::params![
+                    entry.session_id.as_str(),
+                    entry.path.as_str(),
+                    bytes.as_slice(),
+                    entry.created_unix
+                ],
+            )?;
+            Ok(existed.is_none())
+        })?;
         Ok(fresh)
     }
 
@@ -371,20 +504,21 @@ impl Registry {
         session_id: &str,
         path: &str,
     ) -> Result<Vec<CreatedEntry>, GcError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(CREATED)?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT path, entry_json FROM created_entries WHERE session_id = ?1")?;
+        let rows = stmt
+            .query_map([session_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let target = Path::new(path);
         let mut out = Vec::new();
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            let (session, recorded) = k.value();
-            if session != session_id {
+        for (recorded, bytes) in rows {
+            if recorded.is_empty() || !target.starts_with(&recorded) {
                 continue;
             }
-            if recorded.is_empty() || !target.starts_with(recorded) {
-                continue;
-            }
-            let row: CreatedEntry = serde_json::from_slice(v.value())?;
+            let row: CreatedEntry = serde_json::from_slice(&bytes)?;
             if row.kind == CreatedKind::File && Path::new(&row.path) != target {
                 continue;
             }
@@ -396,32 +530,14 @@ impl Registry {
     /// #1666: drop ledger rows created before `cutoff`, with the session's
     /// other GC state. Returns how many were removed.
     pub fn expire_created(&self, cutoff: i64) -> Result<usize, GcError> {
-        let stale: Vec<(String, String)> = {
-            let rtxn = self.db.begin_read()?;
-            let table = rtxn.open_table(CREATED)?;
-            let mut stale = Vec::new();
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                let row: CreatedEntry = serde_json::from_slice(v.value())?;
-                if row.created_unix < cutoff {
-                    let (session, path) = k.value();
-                    stale.push((session.to_string(), path.to_string()));
-                }
-            }
-            stale
-        };
-        if stale.is_empty() {
-            return Ok(0);
-        }
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(CREATED)?;
-            for (session, path) in &stale {
-                table.remove((session.as_str(), path.as_str()))?;
-            }
-        }
-        wtxn.commit()?;
-        Ok(stale.len())
+        let conn = self.lock_conn()?;
+        let removed = conn.write_txn(self.busy_timeout, |tx| {
+            tx.execute(
+                "DELETE FROM created_entries WHERE created_unix < ?1",
+                [cutoff],
+            )
+        })?;
+        Ok(removed)
     }
 
     /// #3286: upsert one `terminal_sessions` binding keyed by `binding.token`.
@@ -432,43 +548,33 @@ impl Registry {
         &self,
         binding: &TerminalSessionBinding,
     ) -> Result<bool, GcError> {
-        let wtxn = self.db.begin_write()?;
-        let inserted = {
-            let mut table = wtxn.open_table(TERMINAL_SESSIONS)?;
-            let existing = table
-                .get(binding.token.as_str())?
-                .and_then(|g| serde_json::from_slice::<TerminalSessionBinding>(g.value()).ok());
-            let mut merged = binding.clone();
-            let fresh = existing.is_none();
-            if let Some(prev) = existing {
-                merged.created_unix = prev.created_unix.min(merged.created_unix);
-                if merged.conversation_id.is_none()
-                    && prev.harness == merged.harness
-                    && prev.cwd == merged.cwd
-                {
-                    merged.conversation_id = prev.conversation_id;
-                }
-                if merged.title.is_none() {
-                    merged.title = prev.title;
-                }
-                if merged.terminal_hint.is_none() {
-                    merged.terminal_hint = prev.terminal_hint;
-                }
-                if merged.provider.is_none() && prev.harness == merged.harness {
-                    merged.provider = prev.provider;
-                }
-                if merged.model.is_none() && prev.harness == merged.harness {
-                    merged.model = prev.model;
-                }
-                if merged.effort.is_none() && prev.harness == merged.harness {
-                    merged.effort = prev.effort;
-                }
-            }
-            let bytes = serde_json::to_vec(&merged)?;
-            table.insert(binding.token.as_str(), bytes.as_slice())?;
-            fresh
-        };
-        wtxn.commit()?;
+        let conn = self.lock_conn()?;
+        let inserted = conn.write_txn(self.busy_timeout, |tx| {
+            let existing = tx
+                .query_row(
+                    "SELECT binding_json FROM terminal_sessions WHERE token = ?1",
+                    [binding.token.as_str()],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_slice::<TerminalSessionBinding>(&raw).ok());
+            let (fresh, merged) = merge_terminal_binding(existing, binding);
+            let bytes = serde_json::to_vec(&merged)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            tx.execute(
+                "INSERT INTO terminal_sessions (token, binding_json, updated_unix)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(token) DO UPDATE SET
+                    binding_json = excluded.binding_json,
+                    updated_unix = excluded.updated_unix",
+                rusqlite::params![
+                    binding.token.as_str(),
+                    bytes.as_slice(),
+                    merged.updated_unix
+                ],
+            )?;
+            Ok(fresh)
+        })?;
         Ok(inserted)
     }
 
@@ -485,55 +591,37 @@ impl Registry {
         title: Option<&str>,
         now_unix: i64,
     ) -> Result<bool, GcError> {
-        let wtxn = self.db.begin_write()?;
-        let inserted = {
-            let mut table = wtxn.open_table(TERMINAL_SESSIONS)?;
-            let existing = table
-                .get(token)?
-                .and_then(|g| serde_json::from_slice::<TerminalSessionBinding>(g.value()).ok());
-            let (fresh, row) = match existing {
-                Some(mut prev) => {
-                    prev.conversation_id = Some(conversation_id.to_string());
-                    if let Some(new_cwd) = cwd.filter(|c| !c.trim().is_empty()) {
-                        if prev.cwd.is_empty() {
-                            prev.cwd = new_cwd.to_string();
-                        }
-                    }
-                    if let Some(new_title) = title.filter(|t| !t.trim().is_empty()) {
-                        prev.title = Some(new_title.to_string());
-                    }
-                    if prev.harness.is_empty() {
-                        if let Some(h) = harness.filter(|h| !h.trim().is_empty()) {
-                            prev.harness = h.to_string();
-                        }
-                    }
-                    prev.updated_unix = prev.updated_unix.max(now_unix);
-                    (false, prev)
-                }
-                None => (
-                    true,
-                    TerminalSessionBinding {
-                        token: token.to_string(),
-                        harness: harness.unwrap_or("antigravity").to_string(),
-                        provider: None,
-                        model: None,
-                        effort: None,
-                        safe: false,
-                        cwd: cwd.unwrap_or_default().to_string(),
-                        conversation_id: Some(conversation_id.to_string()),
-                        title: title.map(str::to_string),
-                        terminal_hint: None,
-                        created_unix: now_unix,
-                        updated_unix: now_unix,
-                        last_pid: None,
-                    },
-                ),
-            };
-            let bytes = serde_json::to_vec(&row)?;
-            table.insert(token, bytes.as_slice())?;
-            fresh
-        };
-        wtxn.commit()?;
+        let conn = self.lock_conn()?;
+        let inserted = conn.write_txn(self.busy_timeout, |tx| {
+            let existing = tx
+                .query_row(
+                    "SELECT binding_json FROM terminal_sessions WHERE token = ?1",
+                    [token],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+                .and_then(|raw| serde_json::from_slice::<TerminalSessionBinding>(&raw).ok());
+            let (fresh, row) = merge_conversation_update(
+                existing,
+                token,
+                conversation_id,
+                cwd,
+                harness,
+                title,
+                now_unix,
+            );
+            let bytes = serde_json::to_vec(&row)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            tx.execute(
+                "INSERT INTO terminal_sessions (token, binding_json, updated_unix)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(token) DO UPDATE SET
+                    binding_json = excluded.binding_json,
+                    updated_unix = excluded.updated_unix",
+                rusqlite::params![token, bytes.as_slice(), row.updated_unix],
+            )?;
+            Ok(fresh)
+        })?;
         Ok(inserted)
     }
 
@@ -542,12 +630,18 @@ impl Registry {
         &self,
         token: &str,
     ) -> Result<Option<TerminalSessionBinding>, GcError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(TERMINAL_SESSIONS)?;
-        let Some(guard) = table.get(token)? else {
+        let conn = self.lock_conn()?;
+        let raw: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT binding_json FROM terminal_sessions WHERE token = ?1",
+                [token],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(bytes) = raw else {
             return Ok(None);
         };
-        let row: TerminalSessionBinding = serde_json::from_slice(guard.value())?;
+        let row: TerminalSessionBinding = serde_json::from_slice(&bytes)?;
         Ok(Some(row))
     }
 
@@ -555,15 +649,18 @@ impl Registry {
     /// Tolerates corrupt rows by skipping them so a single bad entry cannot
     /// wedge `clud resurrect list`.
     pub fn list_terminal_sessions(&self) -> Result<Vec<TerminalSessionBinding>, GcError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(TERMINAL_SESSIONS)?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT binding_json FROM terminal_sessions ORDER BY updated_unix DESC, token ASC",
+        )?;
+        let raw_rows = stmt
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut out = Vec::new();
-        for entry in table.iter()? {
-            let (_k, v) = entry?;
-            let Ok(row) = serde_json::from_slice::<TerminalSessionBinding>(v.value()) else {
-                continue;
-            };
-            out.push(row);
+        for bytes in raw_rows {
+            if let Ok(row) = serde_json::from_slice::<TerminalSessionBinding>(&bytes) {
+                out.push(row);
+            }
         }
         out.sort_by(|a, b| {
             b.updated_unix
@@ -577,35 +674,36 @@ impl Registry {
     /// (plus any corrupt unparseable rows so `clud resurrect gc` self-heals).
     /// Returns the number of rows removed.
     pub fn gc_terminal_sessions(&self, cutoff: i64) -> Result<usize, GcError> {
-        let stale: Vec<String> = {
-            let rtxn = self.db.begin_read()?;
-            let table = rtxn.open_table(TERMINAL_SESSIONS)?;
-            let mut stale = Vec::new();
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                let should_prune = match serde_json::from_slice::<TerminalSessionBinding>(v.value())
-                {
-                    Ok(row) => row.updated_unix < cutoff,
-                    Err(_) => true,
-                };
-                if should_prune {
-                    stale.push(k.value().to_string());
+        let conn = self.lock_conn()?;
+        let removed = conn.write_txn(self.busy_timeout, |tx| {
+            let stale = {
+                let mut stmt =
+                    tx.prepare_cached("SELECT token, binding_json FROM terminal_sessions")?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut stale = Vec::new();
+                for (token, bytes) in rows {
+                    let should_prune =
+                        match serde_json::from_slice::<TerminalSessionBinding>(&bytes) {
+                            Ok(row) => row.updated_unix < cutoff,
+                            Err(_) => true,
+                        };
+                    if should_prune {
+                        stale.push(token);
+                    }
                 }
-            }
-            stale
-        };
-        if stale.is_empty() {
-            return Ok(0);
-        }
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(TERMINAL_SESSIONS)?;
+                stale
+            };
+            let mut del = tx.prepare_cached("DELETE FROM terminal_sessions WHERE token = ?1")?;
             for token in &stale {
-                table.remove(token.as_str())?;
+                del.execute([token.as_str()])?;
             }
-        }
-        wtxn.commit()?;
-        Ok(stale.len())
+            Ok(stale.len())
+        })?;
+        Ok(removed)
     }
 
     /// Insert a new entry keyed by `(kind, path)`. **No-op if a row with
@@ -617,42 +715,41 @@ impl Registry {
     /// existed, so callers can avoid recording no-op mutations.
     pub fn insert_if_new(&self, input: &InsertInput) -> Result<bool, GcError> {
         if registry_has_entry(self, &input.kind, &input.path)? {
-            // The daemon registry worker serializes inserts, so this
-            // read-before-write probe has no check-then-write race.
             return Ok(false);
         }
         #[cfg(test)]
         self.insert_write_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(TRACKED)?;
-            let key = (input.kind.as_str(), input.path.as_str());
-            if table.get(key)?.is_some() {
-                // Row already present — explicit no-op. Drop the txn
-                // without committing.
-                drop(table);
-                drop(wtxn);
+        let conn = self.lock_conn()?;
+        let inserted = conn.write_txn(self.busy_timeout, |tx| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM tracked_entries WHERE kind = ?1 AND path = ?2",
+                    rusqlite::params![input.kind.as_str(), input.path.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
                 return Ok(false);
             }
-            // Mint a new id from META[next_id].
-            let mut meta = wtxn.open_table(META)?;
-            let cur = meta.get(META_NEXT_ID)?.map(|g| g.value()).unwrap_or(1);
-            meta.insert(META_NEXT_ID, cur + 1)?;
-            drop(meta);
-
-            let row = TrackedRow {
-                id: cur as i64,
-                repo_root: input.repo_root.clone(),
-                branch: input.branch.clone(),
-                agent_id: input.agent_id.clone(),
-                created_unix: input.now_unix,
-            };
-            let bytes = serde_json::to_vec(&row)?;
-            table.insert(key, bytes.as_slice())?;
-        }
-        wtxn.commit()?;
-        Ok(true)
+            let id = mint_next_id(tx)?;
+            tx.execute(
+                "INSERT INTO tracked_entries
+                    (kind, path, id, repo_root, branch, agent_id, created_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    input.kind.as_str(),
+                    input.path.as_str(),
+                    id,
+                    input.repo_root.as_deref(),
+                    input.branch.as_deref(),
+                    input.agent_id.as_deref(),
+                    input.now_unix
+                ],
+            )?;
+            Ok(true)
+        })?;
+        Ok(inserted)
     }
 
     #[cfg(test)]
@@ -663,7 +760,6 @@ impl Registry {
     /// Return every row, newest first. Optionally filter by kind.
     pub fn list(&self, filter_kind: Option<&str>) -> Result<Vec<TrackedEntry>, GcError> {
         let mut rows = self.collect_all(filter_kind)?;
-        // ORDER BY created_unix DESC.
         rows.sort_by_key(|row| std::cmp::Reverse(row.created_unix));
         Ok(rows)
     }
@@ -682,82 +778,55 @@ impl Registry {
         Ok(rows)
     }
 
-    /// Delete a single entry by id. The id is matched against the stored
-    /// `TrackedRow::id` — a full table scan, but tracked_entries is
-    /// bounded by the number of agent worktrees ever seen (low hundreds)
-    /// so this is cheap in practice.
+    /// Delete a single entry by id (idempotent).
     pub fn delete(&self, id: i64) -> Result<(), GcError> {
-        // First, locate the key with this id under a read txn.
-        let target: Option<(String, String)> = {
-            let rtxn = self.db.begin_read()?;
-            let table = rtxn.open_table(TRACKED)?;
-            let mut found = None;
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                let row: TrackedRow = serde_json::from_slice(v.value())?;
-                if row.id == id {
-                    let (kind, path) = k.value();
-                    found = Some((kind.to_string(), path.to_string()));
-                    break;
-                }
-            }
-            found
-        };
-        let Some((kind, path)) = target else {
-            // No row with that id — treat as success (idempotent delete).
-            return Ok(());
-        };
-        let wtxn = self.db.begin_write()?;
-        {
-            let mut table = wtxn.open_table(TRACKED)?;
-            table.remove((kind.as_str(), path.as_str()))?;
-        }
-        wtxn.commit()?;
+        let conn = self.lock_conn()?;
+        conn.write_txn(self.busy_timeout, |tx| {
+            tx.execute("DELETE FROM tracked_entries WHERE id = ?1", [id])?;
+            Ok(())
+        })?;
         Ok(())
     }
 
     /// Count rows. Mostly for tests.
     pub fn count(&self) -> Result<u64, GcError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(TRACKED)?;
-        Ok(table.len()?)
+        let conn = self.lock_conn()?;
+        let count: u64 =
+            conn.query_row("SELECT COUNT(*) FROM tracked_entries", [], |row| row.get(0))?;
+        Ok(count)
     }
 
-    /// Internal helper: read every row, optionally filtered by kind, into
-    /// `TrackedEntry`s. Iteration order is `redb`'s natural sort by key
-    /// — callers re-sort as needed.
     fn collect_all(&self, filter_kind: Option<&str>) -> Result<Vec<TrackedEntry>, GcError> {
-        let rtxn = self.db.begin_read()?;
-        let table = rtxn.open_table(TRACKED)?;
-        let mut out = Vec::new();
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            let (kind, path) = k.value();
-            if let Some(want) = filter_kind {
-                if kind != want {
-                    continue;
-                }
+        let conn = self.lock_conn()?;
+        match filter_kind {
+            Some(kind) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, kind, path, repo_root, branch, agent_id, created_unix
+                     FROM tracked_entries
+                     WHERE kind = ?1",
+                )?;
+                let rows = stmt.query_map([kind], row_to_tracked)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(GcError::from)
             }
-            let row: TrackedRow = serde_json::from_slice(v.value())?;
-            out.push(TrackedEntry {
-                id: row.id,
-                kind: kind.to_string(),
-                path: path.to_string(),
-                repo_root: row.repo_root,
-                branch: row.branch,
-                agent_id: row.agent_id,
-                created_unix: row.created_unix,
-            });
+            None => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, kind, path, repo_root, branch, agent_id, created_unix
+                     FROM tracked_entries",
+                )?;
+                let rows = stmt.query_map([], row_to_tracked)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(GcError::from)
+            }
         }
-        Ok(out)
     }
 }
 
-/// Resolve the default DB path: `~/.clud/data.redb`. `CLUD_DATA_DB`
+/// Resolve the default DB path: `~/.clud/data.sqlite3`. `CLUD_DATA_DB`
 /// overrides.
 pub fn default_data_db_path() -> Result<PathBuf, GcError> {
     let home = crate::home::user_home().ok_or(GcError::NoDefaultPath)?;
-    Ok(home.join(".clud").join("data.redb"))
+    Ok(home.join(".clud").join(DATA_DB_FILE))
 }
 
 pub(in crate::gc) fn now_unix() -> i64 {
@@ -772,7 +841,24 @@ pub(in crate::gc) fn registry_has_entry(
     kind: &str,
     path: &str,
 ) -> Result<bool, GcError> {
-    let rtxn = registry.db.begin_read()?;
-    let table = rtxn.open_table(TRACKED)?;
-    Ok(table.get((kind, path))?.is_some())
+    let conn = registry.lock_conn()?;
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tracked_entries WHERE kind = ?1 AND path = ?2",
+            rusqlite::params![kind, path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+#[cfg(test)]
+pub(in crate::gc) fn schema_version(registry: &Registry) -> Result<u64, GcError> {
+    let conn = registry.lock_conn()?;
+    let v: u64 = conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [META_SCHEMA_VERSION],
+        |row| row.get(0),
+    )?;
+    Ok(v)
 }

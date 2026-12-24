@@ -40,7 +40,7 @@ fn sample_binding(
 #[test]
 fn issue_3286_same_cwd_two_tokens_survive_crash_and_restore_1_to_1() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let db = dir.path().join("data.redb");
+    let db = dir.path().join("data.sqlite3");
     let shared_cwd = dir.path().join("obs-rust");
     std::fs::create_dir_all(&shared_cwd).unwrap();
     let cwd_str = canonical_cwd(&shared_cwd);
@@ -116,7 +116,7 @@ fn issue_3286_same_cwd_two_tokens_survive_crash_and_restore_1_to_1() {
 #[test]
 fn issue_3286_multi_restart_idempotency_preserves_token_and_conversation() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let db = dir.path().join("data.redb");
+    let db = dir.path().join("data.sqlite3");
     let cwd = canonical_cwd(dir.path());
 
     let initial = sample_binding("tok-stable", "antigravity", &cwd, Some("conv-1"), 2_000);
@@ -144,16 +144,14 @@ fn issue_3286_multi_restart_idempotency_preserves_token_and_conversation() {
     assert_eq!(final_row.created_unix, 2_000);
 }
 
-/// The storm serializes 72 lock-held redb opens behind one advisory lock. It
-/// proves exclusion (no `DatabaseAlreadyOpen`), not latency, so it uses a
-/// budget well past `DIRECT_LOCK_TIMEOUT`: slow Windows runners took longer
-/// than 15 s to drain the queue and the last waiters timed out.
+/// The storm runs 24 concurrent threads opening and updating SQLite WAL
+/// concurrently (`RUST-036` cold-open + `BEGIN IMMEDIATE` jittered busy retry).
 const STORM_LOCK_BUDGET: Duration = Duration::from_secs(120);
 
 #[test]
-fn issue_3286_twenty_way_concurrent_restore_storm_against_redb() {
+fn issue_3286_twenty_way_concurrent_restore_storm_against_sqlite() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let db = Arc::new(dir.path().join("data.redb"));
+    let db = Arc::new(dir.path().join("data.sqlite3"));
     let cwd = Arc::new(canonical_cwd(dir.path()));
     let workers = 24usize;
     #[expect(
@@ -242,9 +240,9 @@ fn issue_3286_missing_conversation_fallback_never_hijacks_sibling() {
 }
 
 #[test]
-fn issue_3286_cli_list_show_and_gc_operate_against_redb() {
+fn issue_3286_cli_list_show_and_gc_operate_against_sqlite() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let db = dir.path().join("data.redb");
+    let db = dir.path().join("data.sqlite3");
     let cwd = canonical_cwd(dir.path());
 
     let old = sample_binding("tok-old", "claude", &cwd, Some("conv-old"), 1_000);
@@ -641,7 +639,7 @@ fn issue_3302_codex_conversation_exists_checks_sessions_store_and_falls_back_saf
 #[test]
 fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobbering_metadata() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let db = dir.path().join("data.redb");
+    let db = dir.path().join("data.sqlite3");
     let cwd = canonical_cwd(dir.path());
 
     // Codex PreToolUse payload uses session_id + turn_id (not thread_id).

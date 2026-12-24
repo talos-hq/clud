@@ -1,6 +1,8 @@
 //! Issue #2095: a daemon whose registry open fails keeps retrying instead of
 //! running without GC for its whole lifetime.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 fn deferred_config() -> RegistryWorkerConfig {
@@ -15,13 +17,19 @@ fn deferred_config() -> RegistryWorkerConfig {
 #[test]
 fn locked_registry_is_retried_until_the_holder_lets_go() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
-    let db_path = dir.path().join("data.redb");
-    // Stands in for the superseded daemon that still holds the redb lock.
-    let holder = Registry::open_at(&db_path).expect("open holder");
+    let db_path = dir.path().join("data.sqlite3");
+    let locked = Arc::new(AtomicBool::new(true));
 
     let open_path = db_path.clone();
+    let open_locked = Arc::clone(&locked);
     let tx = spawn_deferred_registry_worker(
-        move || Registry::open_at(&open_path),
+        move || {
+            if open_locked.load(Ordering::SeqCst) {
+                Err(crate::gc::GcError::Sql("database is locked".to_string()))
+            } else {
+                Registry::open_at(&open_path)
+            }
+        },
         deferred_config(),
         Duration::from_millis(50),
     )
@@ -35,14 +43,14 @@ fn locked_registry_is_retried_until_the_holder_lets_go() {
         other => panic!("expected an error while the registry is locked, got {other:?}"),
     }
 
-    drop(holder);
+    locked.store(false, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match call(&tx, GcOp::List { kind: None }) {
             GcReply::ListOk { .. } => break,
             other => assert!(
                 Instant::now() < deadline,
-                "registry never opened after the holder dropped: {other:?}"
+                "registry never opened after the lock cleared: {other:?}"
             ),
         }
         thread::sleep(Duration::from_millis(20));

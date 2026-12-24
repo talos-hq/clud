@@ -12,6 +12,7 @@ exclude = [
     "dylints/ban_dirs_home_dir",
     "dylints/ban_live_tui_stderr",
     "dylints/ban_manual_slash_normalize",
+    "dylints/ban_sqlite_open_in_loop",
     "dylints/ban_untimed_blocking",
     "dylints/enforce_lokr_boundary",
     "dylints/enforce_platform_boundary",

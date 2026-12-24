@@ -1,0 +1,17 @@
+[package]
+name = "ban_sqlite_open_in_loop"
+version = "0.1.0"
+description = "Reject opening a SQLite connection inside a loop or iterator closure (RUST-039, #3412)"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dylint_linting = "=6.6.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

@@ -88,9 +88,6 @@ url = "2"
 # Remote assistance adds system roots only to its own HTTP/WebSocket connectors.
 rustls-native-certs = "0.8"
 tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-# Legacy embedded KV store being removed in staged PRs under #3412 (RUST-040):
-# gh-broker is migrated to SQLite WAL + JSONL; sessions and data follow next.
-redb = "2" # ci-lint: allow RUST-040 talos-hq/clud#3412
 # #3412 (RUST-036 / RUST-039 / RUST-040): bundled SQLite WAL store replacing
 # redb. Pure C compilation (no C++ runtime); all opens route through
 # `crate::sqlite_open` (enforced by clippy.toml disallowed-methods).
