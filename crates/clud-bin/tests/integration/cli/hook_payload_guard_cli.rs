@@ -1,6 +1,6 @@
 //! A hook payload on plain `clud` stdin must never launch a harness. The mock
-//! `claude` prints [`MOCK_RAN`] when spawned and `CLUD_SESSION_DB` names a file
-//! that only a session registration creates.
+//! `claude` prints [`MOCK_RAN`] when spawned and `CLUD_SESSION_DB` names a
+//! registry directory that only a session registration creates.
 
 use crate::{common, exe};
 use std::fs;
@@ -39,7 +39,7 @@ fn fixture() -> Fixture {
     fs::copy(common::mock_agent_path(), &claude).unwrap();
     Fixture {
         _root: dir,
-        session_db: root.join("sessions.redb"),
+        session_db: root.join("sessions"),
         root,
         home,
         bin,

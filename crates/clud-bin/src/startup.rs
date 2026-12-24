@@ -69,9 +69,9 @@ pub use crate::platform::startup::{
 };
 
 /// RAII guard for the session-registry row. On Drop, briefly re-acquires
-/// the cross-process lock, opens the redb file, removes our row, and
-/// closes. Best-effort — failures are silent because the next startup's
-/// GC pass cleans up stale rows anyway (issue #73).
+/// the cross-process lock and removes our per-PID JSON file. Best-effort —
+/// failures are silent because the next startup's GC pass cleans up stale
+/// rows anyway (issue #73).
 pub struct ScopedSessionGuard;
 
 impl Drop for ScopedSessionGuard {
@@ -82,20 +82,18 @@ impl Drop for ScopedSessionGuard {
     }
 }
 
-/// Issue #73 / #138: enforce the live-session cap. Acquires a cross-process
-/// advisory lock, opens redb, runs gc + cap-check + register-self, then
-/// closes redb and releases the lock — all in one short critical section
-/// at startup. On `Refuse` this calls `std::process::exit(1)` directly.
-/// On `Warn` we print to stderr and continue. Failures to open / GC the
-/// DB are *non-fatal*: we log to stderr and skip the cap check, because
-/// breaking `clud` startup over a registry hiccup would be much worse
-/// than the rare case where the guardrail is temporarily missing.
+/// Issue #73 / #138 / #3412: enforce the live-session cap. Acquires a
+/// cross-process advisory lock, scans the per-PID session registry, runs
+/// gc + cap-check + atomic register-self, then releases the lock — all in
+/// one short critical section at startup. On `Refuse` this calls
+/// `std::process::exit(1)` directly. On `Warn` we print to stderr and
+/// continue. Failures to open / GC the registry are *non-fatal*: we log to
+/// stderr and skip the cap check, because breaking `clud` startup over a
+/// registry hiccup would be much worse than the rare case where the
+/// guardrail is temporarily missing.
 ///
-/// Returns a guard whose Drop removes our row on graceful exit. The guard
-/// holds no DB or lock between startup and shutdown — concurrent `clud`
-/// launches can therefore both run through this function without racing
-/// on the redb file lock (which previously caused issue #138's
-/// `Database already open` warning).
+/// Returns a guard whose Drop removes our per-PID file on graceful exit.
+/// The guard holds no lock between startup and shutdown.
 pub fn enforce_session_cap() -> Option<ScopedSessionGuard> {
     let cfg = session_registry::SessionRegistry::cap_config_from_env();
     let info = session_registry::SessionInfo::for_self(None, None);

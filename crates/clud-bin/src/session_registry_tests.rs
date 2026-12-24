@@ -21,7 +21,7 @@ fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 /// and the test process exits shortly anyway.
 fn fresh_db_path(tag: &str) -> PathBuf {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
-    let path = dir.path().join(format!("sessions-{tag}.redb"));
+    let path = dir.path().join(format!("sessions-{tag}"));
     std::mem::forget(dir);
     path
 }
@@ -37,7 +37,7 @@ fn raw_insert(reg: &SessionRegistry, pid: u32) {
     raw_insert_all(reg, &[pid]);
 }
 
-/// [`raw_insert`] for many rows in one transaction: each commit syncs to disk.
+/// [`raw_insert`] for many rows as atomic per-PID JSON files.
 fn raw_insert_all(reg: &SessionRegistry, pids: &[u32]) {
     let row = SessionRow {
         process_start: 0,
@@ -47,14 +47,9 @@ fn raw_insert_all(reg: &SessionRegistry, pids: &[u32]) {
         cwd: None,
     };
     let bytes = serde_json::to_vec(&row).unwrap();
-    let wtxn = reg.db.begin_write().unwrap();
-    {
-        let mut table = wtxn.open_table(SESSIONS).unwrap();
-        for pid in pids {
-            table.insert(*pid, bytes.as_slice()).unwrap();
-        }
+    for pid in pids {
+        write_atomic_json(&reg.dir, &pid_file_name(*pid), &bytes).unwrap();
     }
-    wtxn.commit().unwrap();
 }
 
 #[test]
@@ -252,16 +247,8 @@ fn cap_config_from_env_clamps_warn_to_max() {
 
 #[test]
 fn gc_handles_concurrent_writes() {
-    // Two registries on the same DB; register both, drop one, GC,
-    // count → 1.
-    //
-    // NOTE on redb concurrency: redb takes an exclusive lock per
-    // process via flock/LockFileEx. Opening the *same* file twice
-    // from the same process succeeds on Windows and macOS/Linux
-    // because the lock is held by the file descriptor, not by the
-    // process — but the test's intent is to verify that two
-    // independent SessionRegistry instances over the same file
-    // coordinate correctly via redb's own write serialization.
+    // Two independent registries on the same directory; register both,
+    // drop one, GC, count -> 1.
     let path = fresh_db_path("concurrent");
     let pid_a: u32 = 700_001;
     let pid_b: u32 = 700_002;
@@ -270,11 +257,14 @@ fn gc_handles_concurrent_writes() {
         Box::new(MockLivenessProbe::with_alive([pid_a, pid_b])),
     )
     .unwrap();
+    let mut reg_b = SessionRegistry::open_at_with_probe(
+        &path,
+        Box::new(MockLivenessProbe::with_alive([pid_a, pid_b])),
+    )
+    .unwrap();
 
-    // Override own_pid so two registries in one test process can
-    // each "register themselves" without colliding on the primary
-    // key (and so each one's Drop removes its *own* row).
     reg_a.set_own_pid_for_test(pid_a);
+    reg_b.set_own_pid_for_test(pid_b);
     reg_a
         .register_self(SessionInfo {
             pid: pid_a,
@@ -284,23 +274,18 @@ fn gc_handles_concurrent_writes() {
             cwd: None,
         })
         .unwrap();
-    // Insert the sibling row directly — opening a second redb handle
-    // on the same file in the same process is not supported (file
-    // lock conflict), but the cap-check semantics we want to test
-    // are: row count, GC keeps live rows, drop reduces count.
-    raw_insert(&reg_a, pid_b);
+    reg_b
+        .register_self(SessionInfo {
+            pid: pid_b,
+            started_unix: 0,
+            backend: None,
+            launch_mode: None,
+            cwd: None,
+        })
+        .unwrap();
     assert_eq!(reg_a.count_live().unwrap(), 2);
 
-    // Drop pid_b's row directly. From reg_a's perspective only one
-    // row remains.
-    {
-        let wtxn = reg_a.db.begin_write().unwrap();
-        {
-            let mut t = wtxn.open_table(SESSIONS).unwrap();
-            t.remove(pid_b).unwrap();
-        }
-        wtxn.commit().unwrap();
-    }
+    drop(reg_b);
     // GC with both PIDs marked alive: nothing to remove.
     let removed = reg_a.gc_dead_sessions().unwrap();
     assert_eq!(removed, 0);
@@ -314,11 +299,10 @@ fn schema_bootstrap_is_idempotent() {
     let reg1 = open_with_alive_set(&path, vec![]);
     drop(reg1);
     let reg2 = open_with_alive_set(&path, vec![]);
-    // schema_version row was inserted exactly once and equals 1.
-    let rtxn = reg2.db.begin_read().unwrap();
-    let meta = rtxn.open_table(META).unwrap();
-    let v = meta.get("schema_version").unwrap().unwrap().value();
-    assert_eq!(v, 1);
+    // meta.json was written once and records schema_version == 1.
+    let meta: RegistryMeta =
+        serde_json::from_slice(&std::fs::read(reg2.dir.join(META_FILE_NAME)).unwrap()).unwrap();
+    assert_eq!(meta.schema_version, 1);
 }
 
 #[test]
@@ -644,4 +628,151 @@ fn default_lock_path_derives_from_db_parent_or_env() {
         std::env::remove_var(ENV_SESSION_DB);
         std::env::remove_var(ENV_SESSION_LOCK);
     }
+}
+
+/// #3412 (RUST-040): opening two `SessionRegistry` handles on the same path
+/// simultaneously must never fail with redb's exclusive `Database already open`
+/// lock error.
+#[test]
+fn two_handles_open_same_registry_concurrently_without_lock_conflict() {
+    let path = fresh_db_path("two-handles");
+    let pid_a: u32 = 800_001;
+    let pid_b: u32 = 800_002;
+    let mut reg_a = open_with_alive_set(&path, vec![pid_a, pid_b]);
+    let mut reg_b = open_with_alive_set(&path, vec![pid_a, pid_b]);
+    reg_a.set_own_pid_for_test(pid_a);
+    reg_b.set_own_pid_for_test(pid_b);
+
+    reg_a
+        .register_self(SessionInfo {
+            pid: pid_a,
+            started_unix: 10,
+            backend: Some("claude".into()),
+            launch_mode: Some("direct".into()),
+            cwd: Some("/tmp/a".into()),
+        })
+        .unwrap();
+    reg_b
+        .register_self(SessionInfo {
+            pid: pid_b,
+            started_unix: 20,
+            backend: Some("codex".into()),
+            launch_mode: Some("direct".into()),
+            cwd: Some("/tmp/b".into()),
+        })
+        .unwrap();
+
+    assert_eq!(reg_a.count_live().unwrap(), 2);
+    assert_eq!(reg_b.count_live().unwrap(), 2);
+    drop(reg_b);
+    assert_eq!(reg_a.count_live().unwrap(), 1);
+    drop(reg_a);
+    let check = open_with_alive_set(&path, vec![pid_a, pid_b]);
+    assert_eq!(check.count_live().unwrap(), 0);
+}
+
+/// #3412: an existing legacy `sessions.redb` file on disk is cleaned up
+/// best-effort without crashing, whether the caller opens the new `sessions`
+/// directory or passes an explicit `CLUD_SESSION_DB=.../sessions.redb` path.
+#[test]
+fn legacy_sessions_redb_file_is_cleaned_up_without_crashing() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
+
+    // Case 1: default-style `sessions` dir next to legacy `sessions.redb`.
+    let legacy = dir.path().join("sessions.redb");
+    std::fs::write(&legacy, b"old-redb-data").unwrap();
+    let reg = open_with_alive_set(&dir.path().join("sessions"), vec![12345]);
+    assert!(
+        !legacy.exists(),
+        "sibling legacy sessions.redb should be removed"
+    );
+    raw_insert(&reg, 12345);
+    assert_eq!(reg.count_live().unwrap(), 1);
+
+    // Case 2: explicit legacy `.redb` path passed via CLUD_SESSION_DB.
+    let explicit_legacy = dir.path().join("explicit.redb");
+    std::fs::write(&explicit_legacy, b"old-redb-data").unwrap();
+    let reg2 = open_with_alive_set(&explicit_legacy, vec![54321]);
+    assert!(
+        !explicit_legacy.exists(),
+        "explicit legacy .redb file should be removed"
+    );
+    raw_insert(&reg2, 54321);
+    assert_eq!(reg2.count_live().unwrap(), 1);
+}
+
+/// #3412: a corrupt or truncated per-PID JSON file never crashes listing or
+/// startup and is reaped cleanly by `gc_dead_sessions`.
+#[test]
+fn corrupt_pid_file_is_skipped_and_reaped_by_gc() {
+    let path = fresh_db_path("corrupt-pid");
+    let reg = open_with_alive_set(&path, vec![1111, 2222]);
+    raw_insert(&reg, 1111);
+    std::fs::write(reg.dir.join("pid-2222.json"), b"{not-valid-json").unwrap();
+    // Temp files left behind by a crashed writer are ignored.
+    std::fs::write(reg.dir.join(".tmp.pid-3333.json.99.0"), b"partial").unwrap();
+
+    let live = reg.list_live().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].pid, 1111);
+
+    let removed = reg.gc_dead_sessions().unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(reg.count_live().unwrap(), 1);
+}
+
+/// #3412: concurrent threads racing the lock-serialized startup cap check
+/// enforce the cap accurately without lock errors.
+#[test]
+fn concurrent_startup_threads_enforce_cap_consistently() {
+    use std::sync::Arc;
+
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
+    let store_path = Arc::new(dir.path().join("sessions"));
+    let lock_path = Arc::new(dir.path().join("sessions.lock"));
+    let alive: Vec<u32> = (900_000..900_012).collect();
+    let cfg = CapConfig { max: 4, warn: 2 };
+
+    let handles: Vec<_> = alive
+        .iter()
+        .copied()
+        .map(|pid| {
+            let store_path = Arc::clone(&store_path);
+            let lock_path = Arc::clone(&lock_path);
+            let alive_set = alive.clone();
+            std::thread::spawn(move || {
+                let _lock = acquire_lock_at(&lock_path).unwrap();
+                let reg = SessionRegistry::open_at_with_probe(
+                    &store_path,
+                    Box::new(MockLivenessProbe::with_alive(alive_set)),
+                )
+                .unwrap();
+                let _ = reg.gc_dead_sessions().unwrap();
+                let decision = reg.check_cap(&cfg).unwrap();
+                if !matches!(decision, CapDecision::Refuse(_)) {
+                    reg.register_self(SessionInfo {
+                        pid,
+                        started_unix: 1,
+                        backend: None,
+                        launch_mode: None,
+                        cwd: None,
+                    })
+                    .unwrap();
+                    reg.registered.store(false, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            })
+        })
+        .collect();
+
+    let admitted = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|admitted| *admitted)
+        .count();
+    assert_eq!(admitted, 4);
+    let final_reg = open_with_alive_set(&store_path, alive);
+    assert_eq!(final_reg.count_live().unwrap(), 4);
 }
