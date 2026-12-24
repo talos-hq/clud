@@ -129,8 +129,8 @@ def test_release_workflow_gates_every_publish_path() -> None:
     assert "needs: [preflight, full-ci-gate, release-matrix]" in text
     publish_needs = (
         "needs: [preflight, full-ci-gate, snapshot-public, build, wheel-smoke, "
-        "windows-signature-smoke, sign-macos, notarize-macos, macos-signature-smoke, "
-        "package-macos, macos-installer-gate, build-static-musl, verify-static-musl-arm64]"
+        "windows-signature-smoke, sign-macos, macos-release-attest, "
+        "build-static-musl, verify-static-musl-arm64]"
     )
     assert publish_needs in text
     assert "name: Publish final bytes as public prerelease" in text
@@ -138,8 +138,7 @@ def test_release_workflow_gates_every_publish_path() -> None:
     assert "make_latest: false" in text
     pypi_needs = (
         "needs: [preflight, full-ci-gate, build, wheel-smoke, windows-signature-smoke, "
-        "sign-macos, notarize-macos, macos-signature-smoke, package-macos, "
-        "macos-installer-gate, candidate-acceptance-gate, verify-prior-public]"
+        "sign-macos, macos-release-attest, candidate-acceptance-gate, verify-prior-public]"
     )
     assert pypi_needs in text
     # #1545: the release wheel is pip-installed and run before either publish.
@@ -211,7 +210,10 @@ def test_tag_push_runs_public_reusable_jobs_and_fails_if_they_skip() -> None:
         block = match.group(1)
         # Only Auto Release's notarize_only proof run (which publishes nothing) skips it.
         assert "if: ${{ always() && !inputs.notarize_only }}" in block
-        assert 'run: test "$RESULT" = success' in block
+        if job == "candidate-acceptance-gate":
+            assert 'run: test "$RESULT" = success' in block
+        else:
+            assert "python -m ci.macos_provisioning_retry gate" in block
 
 
 def test_public_guest_evidence_capture_uses_runner_tools() -> None:

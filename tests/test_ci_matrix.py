@@ -200,9 +200,17 @@ def test_each_target_executes_both_test_suites_and_gate_checks_every_target():
         assert match, name
         block = match.group(1)
         if name == "macos-x64":
-            # Sharded integration; test_unit_shards.py pins the exact matrix.
+            # TEST-006 (#3423): Linux-hosted Tier 1 Darling + Tier 2 KVM.
+            assert "suite: darling-unit" in block
+            assert "suite: kvm-kernel" in block
+        elif name == "linux-arm":
             assert "suite: unit" in block
-            assert "suite: integration" in block
+            for shard in ("py1of3", "py2of3", "py3of3"):
+                assert f"shard: {shard}" in block, (name, shard)
+        elif name == "windows-arm":
+            assert "suite: unit" in block
+            for shard in ("py1of2", "py2of2"):
+                assert f"shard: {shard}" in block, (name, shard)
         else:
             assert "suite: [unit, integration]" in block, name
         assert f"- test-{name}" in gate, name
@@ -368,17 +376,37 @@ def test_release_matrix_ships_exactly_one_sdist():
 
 
 def test_macos_only_release_matrix_keeps_both_darwin_wheels(capsys, monkeypatch):
-    """Auto Release's notarize_only proof run builds and smokes only macOS wheels."""
+    """Auto Release's notarize_only builds both macOS wheels; smoke is in macos-release-attest."""
     from ci import ci_matrix
 
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     assert ci_matrix.main(["--release", "--macos-only"]) == 0
     outputs = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
     darwin = {"aarch64-apple-darwin", "x86_64-apple-darwin"}
-    for key in ("build", "smoke"):
-        assert {row["target"] for row in json.loads(outputs[key])["include"]} == darwin
     build = json.loads(outputs["build"])["include"]
+    assert {row["target"] for row in build} == darwin
     assert {row["artifact"] for row in build} == {"wheels-macos-arm", "wheels-macos-x86"}
+    # macOS wheel-smoke is consolidated into Tier 3 `macos-release-attest` (#3423).
+    assert json.loads(outputs["smoke"])["include"] == []
+
+
+def test_macos_three_tier_ci_and_timeout_floors() -> None:
+    """#3423 / TEST-006: macos-x64 runs on Linux (Darling + KVM) and macOS timeouts >= 45m."""
+    text = CI_YML.read_text(encoding="utf-8")
+    x64 = _job_block(text, "test-macos-x64")
+    assert "runs-on: ubuntu-24.04" in x64
+    assert "macos-15-intel" not in x64
+    assert "suite: darling-unit" in x64
+    assert "suite: kvm-kernel" in x64
+    arm = _job_block(text, "test-macos-arm")
+    assert "needs.static.outputs.run_hosted_macos_arm == 'true'" in arm
+    static_block = _job_block(text, "static")
+    assert "run_hosted_macos_arm: ${{ steps.mode.outputs.run_hosted_macos_arm }}" in static_block
+    assert "SKIP_HOSTED_MACOS:" in static_block
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    assert "inputs.suite == 'kvm-kernel' && 60" in run_tests
+    assert "inputs.suite == 'darling-unit' && 45" in run_tests
+    assert "contains(inputs.target, 'apple-darwin') && 60" in run_tests
 
 
 def test_release_matrix_artifact_names_are_unique_and_complete():
@@ -892,7 +920,71 @@ def test_run_tests_timeout_gives_ubuntu_fallback_integration_and_harness_45_minu
             target="x86_64-apple-darwin",
             suite="integration",
         )
-        == 35
+        == 60
+    )
+    assert (
+        eval_timeout(
+            runner_labels='"ubuntu-24.04"',
+            target="x86_64-apple-darwin",
+            suite="darling-unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels='"ubuntu-24.04"',
+            target="x86_64-apple-darwin",
+            suite="kvm-kernel",
+        )
+        == 60
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="x86_64-pc-windows-msvc",
+            suite="integration",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="x86_64-pc-windows-msvc",
+            suite="unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-pc-windows-msvc",
+            suite="unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-pc-windows-msvc",
+            suite="integration",
+        )
+        == 60
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-unknown-linux-gnu",
+            suite="unit",
+        )
+        == 45
+    )
+    assert (
+        eval_timeout(
+            runner_labels="",
+            target="aarch64-unknown-linux-gnu",
+            suite="integration",
+        )
+        == 45
     )
     assert (
         eval_timeout(

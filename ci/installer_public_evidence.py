@@ -25,9 +25,36 @@ REQUIRED_NIXOS_HOSTS = {
     for state in ("disabled", "enabled")
 }
 
+#: TEST-006 (#3423): Candidate macOS install/Gatekeeper verification runs inside
+#: Auto Release's consolidated Tier 3 `macos-15` job (`macos-release-attest`),
+#: and post-promotion runs one native `macos-15` (`aarch64-apple-darwin`) probe.
+REQUIRED_PUBLIC_HOST_TARGETS: dict[str, tuple[str, ...]] = {
+    "candidate": (
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ),
+    "released": (
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ),
+}
 
-def require_evidence(rows: list[dict], expected: dict[str, dict], mode: str, tag: str) -> None:
-    if len(rows) != len(TARGETS):
+
+def require_evidence(
+    rows: list[dict],
+    expected: dict[str, dict],
+    mode: str,
+    tag: str,
+    *,
+    required_targets: tuple[str, ...] | None = None,
+) -> None:
+    expected_targets = set(required_targets or REQUIRED_PUBLIC_HOST_TARGETS.get(mode, TARGETS))
+    if len(rows) != len(expected_targets):
         raise ValueError("missing public host evidence")
     seen = set()
     for row in rows:
@@ -38,7 +65,7 @@ def require_evidence(rows: list[dict], expected: dict[str, dict], mode: str, tag
             for target, (os_name, arch, _kind, _suffix) in TARGETS.items()
             if row.get("os") == os_name and row.get("arch") == arch
         ]
-        if len(matching) != 1 or matching[0] in seen:
+        if len(matching) != 1 or matching[0] in seen or matching[0] not in expected_targets:
             raise ValueError("duplicate or unknown public host evidence")
         target = matching[0]
         seen.add(target)
@@ -51,7 +78,7 @@ def require_evidence(rows: list[dict], expected: dict[str, dict], mode: str, tag
             or not row.get("resolved_path")
         ):
             raise ValueError(f"public host evidence differs from published asset: {target}")
-    if seen != set(TARGETS):
+    if seen != expected_targets:
         raise ValueError("missing public host evidence")
 
 

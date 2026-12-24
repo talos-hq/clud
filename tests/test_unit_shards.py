@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from ci import pytest_shard, run_bundle
-from ci.ci_matrix import LINUX_X64_UNIT_SHARDS, MACOS_X64_INTEGRATION_SHARDS
+from ci.ci_matrix import LINUX_X64_UNIT_SHARDS, MACOS_X64_INTEGRATION_SHARDS, MACOS_X64_TIERS
 from ci.env import is_clud_session_var
 from ci.pytest_shard import SHARD_OPTION, applied_marker, assign_files, load_weights, parse_spec
 from ci.run_bundle import Shard, parse_shard, run_unit_suite, shard_was_applied
@@ -161,9 +161,7 @@ def test_macos_x64_matrix_matches_the_shard_table() -> None:
         CI_YML.read_text(encoding="utf-8").split("\n  test-macos-x64:\n", 1)[1].split("\n\n", 1)[0]
     )
     assert "shard: ${{ matrix.shard }}" in block
-    assert re.findall(r"suite: integration, shard: (\w+)", block) == list(
-        MACOS_X64_INTEGRATION_SHARDS
-    )
+    assert re.findall(r"suite: ([\w-]+), shard: rust", block) == list(MACOS_X64_TIERS)
 
 
 def test_integration_suite_accepts_python_shards_and_refuses_rust(monkeypatch) -> None:

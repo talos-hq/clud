@@ -12,7 +12,7 @@ linux-arm   = { target = "aarch64-unknown-linux-gnu", runs-on = "ubuntu-24.04-ar
 windows-x64 = { target = "x86_64-pc-windows-msvc",    runs-on = "windows-2025",     group = "windows" }
 windows-arm = { target = "aarch64-pc-windows-msvc",   runs-on = "windows-11-arm",   group = "windows" }
 macos-arm   = { target = "aarch64-apple-darwin",      runs-on = "macos-15",         group = "macos" }
-macos-x64   = { target = "x86_64-apple-darwin",       runs-on = "macos-15-intel",   group = "macos" }
+macos-x64   = { target = "x86_64-apple-darwin",       runs-on = "ubuntu-24.04",     group = "macos" }
 
 [suites]
 static      = { run = "python -m ci.lint --static-only",      required = true }
@@ -132,6 +132,7 @@ actions = [
   "forge-ci/setup-soldr",
   "pypa/gh-action-pypi-publish",
   "softprops/action-gh-release",
+  "zackees/docker-mac-x64",
 ]
 # The unversioned interpreter only: ci/banned_python3.py bans the
 # version-suffixed spelling in every tracked file (including this one), and
