@@ -1249,6 +1249,13 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
     lines = [
         "#!/bin/sh",
         "set +e",
+        # macOS Ventura Recovery defaults to idle system/display sleep ~10 min
+        # after the last keyboard event (~766-770s post-boot), freezing guest
+        # processes and heartbeat POSTs. Disable sleep for this shell's lifetime.
+        "pmset -a sleep 0 displaysleep 0 disksleep 0 >/dev/null 2>&1 || true",
+        "if command -v caffeinate >/dev/null 2>&1; then",
+        '  caffeinate -dimsu -w "$$" >/dev/null 2>&1 &',
+        "fi",
         "mkdir -p /tmp/results /tmp/work/target/debug/deps /tmp/work/home /tmp/work/tmp",
         "mkdir -p /tmp/work/secret-store && chmod 700 /tmp/work/secret-store",
         "SUMMARY=/tmp/results/summary.txt",
