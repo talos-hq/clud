@@ -1,4 +1,5 @@
 """Observe native workflow metadata at PreToolUse time; capability probe only."""
+
 from __future__ import annotations
 
 import json
@@ -17,11 +18,13 @@ def _read_metadata_entries(config: Path, pattern: str) -> list[dict[str, object]
             metadata = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return []
-        entries.append({
-            "path": str(path.relative_to(config)),
-            "agent_type": metadata.get("agentType"),
-            "label": metadata.get("description"),
-        })
+        entries.append(
+            {
+                "path": str(path.relative_to(config)),
+                "agent_type": metadata.get("agentType"),
+                "label": metadata.get("description"),
+            }
+        )
     return entries
 
 
@@ -39,12 +42,18 @@ def observe(event: dict, config: Path) -> dict:
     agent = event.get("agent_id")
     session = event.get("session_id")
     row = {
-        "agent_id": agent, "session_id": session, "agent_type": event.get("agent_type"),
-        "transcript_path": event.get("transcript_path"), "cwd": event.get("cwd"),
-        "command": event.get("tool_input", {}).get("command"), "metadata": [],
+        "agent_id": agent,
+        "session_id": session,
+        "agent_type": event.get("agent_type"),
+        "transcript_path": event.get("transcript_path"),
+        "cwd": event.get("cwd"),
+        "command": event.get("tool_input", {}).get("command"),
+        "metadata": [],
     }
-    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value)
-               for value in (agent, session)):
+    if not all(
+        isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]+", value)
+        for value in (agent, session)
+    ):
         return row
     pattern = f"*/{session}/subagents/workflows/*/agent-{agent}.meta.json"
     row["metadata"] = _collect_metadata(config, pattern)

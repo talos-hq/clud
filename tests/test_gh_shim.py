@@ -211,8 +211,17 @@ def test_pr_checks_watch_routes_to_bundled_watcher_and_preserves_exit(tmp_path: 
 
     result = process.run(
         [
-            str(shim), "--repo", "zackees/clud", "pr", "checks", "123",
-            "--watch", "--fail-fast", "--required", "-i", "7",
+            str(shim),
+            "--repo",
+            "zackees/clud",
+            "pr",
+            "checks",
+            "123",
+            "--watch",
+            "--fail-fast",
+            "--required",
+            "-i",
+            "7",
         ],
         env=env,
         cwd=tmp_path,
@@ -224,8 +233,14 @@ def test_pr_checks_watch_routes_to_bundled_watcher_and_preserves_exit(tmp_path: 
     assert result.returncode == 4, result
     assert not real_gh_log.exists()
     assert clud_log.read_text(encoding="utf-8").splitlines() == [
-        "tool", "run", "github/pr_merge_watch.py", "123",
-        "--repo", "zackees/clud", "--interval", "7",
+        "tool",
+        "run",
+        "github/pr_merge_watch.py",
+        "123",
+        "--repo",
+        "zackees/clud",
+        "--interval",
+        "7",
     ]
 
 
@@ -239,7 +254,11 @@ def test_non_watch_gh_relays_arguments_and_exit(tmp_path: Path) -> None:
     env["CLUD_GH_SHIM_TARGET"] = str(real_gh)
     result = process.run(
         [str(alias), "api", "repos/zackees/clud", "--method", "GET"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 37
     assert result.stdout.splitlines() == ["api", "repos/zackees/clud", "--method", "GET"]
@@ -247,7 +266,8 @@ def test_non_watch_gh_relays_arguments_and_exit(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording fixtures")
 @pytest.mark.parametrize(
-    "selector", ["", "my-branch", "pr", "checks", "https://github.com/zackees/clud/pull/9"],
+    "selector",
+    ["", "my-branch", "pr", "checks", "https://github.com/zackees/clud/pull/9"],
 )
 @pytest.mark.parametrize("repo", [["-R", "zackees/clud"], []], ids=["repo", "no-repo"])
 def test_watch_hands_a_non_numeric_selector_to_the_watcher(
@@ -273,15 +293,22 @@ def test_watch_hands_a_non_numeric_selector_to_the_watcher(
     fake_clud.chmod(0o755)
     env = os.environ.copy() | _session(alias)
     env.update(
-        CLUD_GH_SHIM_TARGET=str(real_gh), CLUD_EXE=str(fake_clud),
-        LOOKUP_LOG=str(lookup_log), WATCHER_LOG=str(watcher_log),
+        CLUD_GH_SHIM_TARGET=str(real_gh),
+        CLUD_EXE=str(fake_clud),
+        LOOKUP_LOG=str(lookup_log),
+        WATCHER_LOG=str(watcher_log),
     )
     args = [str(alias), "pr", "checks"]
     if selector:
         args.append(selector)
     args.extend(["--watch", *repo])
     result = process.run(
-        args, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        args,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 5, result
     assert not lookup_log.exists(), "the shim ran its own repo-less PR lookup"
@@ -304,7 +331,11 @@ def test_incompatible_watch_flags_fail_closed(tmp_path: Path, flag: str) -> None
     env.update(CLUD_GH_SHIM_TARGET=str(real_gh), CLUD_EXE=str(real_gh))
     result = process.run(
         [str(alias), "pr", "checks", "123", "--watch", flag],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 2, result
     assert "unsupported or ambiguous" in result.stderr
@@ -332,7 +363,11 @@ def test_missing_target_passes_through_to_the_next_real_gh(tmp_path: Path) -> No
     env["PATH"] = os.pathsep.join((str(alias.parent), str(real.parent)))
     result = process.run(
         [str(alias), "pr", "checks", "123", "--watch"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 41, result
     assert result.stdout.strip() == "real pr checks 123 --watch"
@@ -346,7 +381,11 @@ def test_missing_target_without_a_real_gh_is_command_not_found(tmp_path: Path) -
     env["PATH"] = str(alias.parent)
     result = process.run(
         [str(alias), "auth", "git-credential", "get"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 127, result
     assert result.stderr.strip() == "gh: command not found"
@@ -366,7 +405,11 @@ def test_unexecutable_target_is_stale_and_passes_through(tmp_path: Path) -> None
     )
     result = process.run(
         [str(alias), "pr", "view", "123"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 41, result
     assert result.stdout.strip() == "real pr view 123"
@@ -382,7 +425,11 @@ def test_valid_target_that_cannot_exec_reports_exec_failure(tmp_path: Path) -> N
     env["CLUD_GH_SHIM_TARGET"] = str(broken)
     result = process.run(
         [str(alias), "pr", "view", "123"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 126, result
     assert "failed to exec" in result.stderr
@@ -407,12 +454,17 @@ def test_shim_reaches_real_bundled_watcher(tmp_path: Path) -> None:
     fake_clud.chmod(0o755)
     env = os.environ.copy() | _session(alias)
     env.update(
-        CLUD_GH_SHIM_TARGET=str(real_gh), CLUD_EXE=str(fake_clud),
+        CLUD_GH_SHIM_TARGET=str(real_gh),
+        CLUD_EXE=str(fake_clud),
         CLUD_PR_MERGE_WATCH_DRY_RUN="1",
     )
     result = process.run(
         [str(alias), "pr", "checks", "123", "--watch", "--repo", "zackees/clud"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result
     assert "DRY-RUN pr=123 repo=zackees/clud" in result.stdout
@@ -444,12 +496,18 @@ def test_shim_preserves_real_watcher_outcomes(
     cancel_log = tmp_path / "cancel.txt"
     env = os.environ.copy() | _session(alias)
     env.update(
-        CLUD_GH_SHIM_TARGET=str(real_gh), CLUD_EXE=str(fake_clud),
-        GH_WATCH_SCENARIO=scenario, GH_WATCH_CANCEL_LOG=str(cancel_log),
+        CLUD_GH_SHIM_TARGET=str(real_gh),
+        CLUD_EXE=str(fake_clud),
+        GH_WATCH_SCENARIO=scenario,
+        GH_WATCH_CANCEL_LOG=str(cancel_log),
     )
     result = process.run(
         [str(alias), "pr", "checks", "123", "--watch", "--repo", "zackees/clud"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == exit_code, result
     assert cancel_log.exists() is should_cancel
@@ -466,19 +524,30 @@ def test_windows_gh_alias_dispatches_watch_and_relay(tmp_path: Path) -> None:
     env = os.environ.copy() | _session(shim)
     env.update(CLUD_GH_SHIM_TARGET=str(recorder), MOCK_RM_STUB_LOG=str(recorded))
     plain = process.run(
-        [str(shim), "pr", "view", "123"], env=env, cwd=tmp_path,
-        capture_output=True, text=True, timeout=30,
+        [str(shim), "pr", "view", "123"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert plain.returncode == 0, plain
     assert json.loads(recorded.read_text(encoding="utf-8")) == ["pr", "view", "123"]
     env["CLUD_EXE"] = str(recorder)
     watched = process.run(
-        [str(shim), "pr", "checks", "123", "--watch"], env=env, cwd=tmp_path,
-        capture_output=True, text=True, timeout=30,
+        [str(shim), "pr", "checks", "123", "--watch"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert watched.returncode == 0, watched
     assert json.loads(recorded.read_text(encoding="utf-8")) == [
-        "tool", "run", "github/pr_merge_watch.py", "123",
+        "tool",
+        "run",
+        "github/pr_merge_watch.py",
+        "123",
     ]
 
 
@@ -514,12 +583,23 @@ def test_run_watch_routes_to_the_bundled_run_watcher(tmp_path: Path, fail_fast: 
     env["CLUD_GH_SHIM_FAIL_FAST"] = fail_fast
     result = process.run(
         [str(alias), "run", "watch", "4242", "--exit-status", "-R", "o/r", "-i", "5"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 6, result
     assert not real_gh_log.exists()
     assert clud_log.read_text(encoding="utf-8").splitlines() == [
-        "tool", "run", "github/run_watch.py", "4242", "--repo", "o/r", "--interval", "5",
+        "tool",
+        "run",
+        "github/run_watch.py",
+        "4242",
+        "--repo",
+        "o/r",
+        "--interval",
+        "5",
     ]
 
 
@@ -545,7 +625,11 @@ def test_run_watch_without_clud_exe_is_refused_not_relayed(tmp_path: Path) -> No
     del env["CLUD_EXE"]
     result = process.run(
         [str(alias), "run", "watch", "4242"],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15,
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 2, result
     assert "github/run_watch.py" in result.stderr
@@ -702,8 +786,12 @@ def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Pat
             started = time.monotonic()
             result = process.run(
                 [str(alias), "api", "user"],
-                env=env, cwd=tmp_path, stdin=process.DEVNULL,
-                capture_output=True, text=True, timeout=40,
+                env=env,
+                cwd=tmp_path,
+                stdin=process.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=40,
             )
             timings.append(time.monotonic() - started)
             assert result.returncode == 0, result

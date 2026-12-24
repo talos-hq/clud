@@ -13,8 +13,7 @@ POSIX_ARTIFACTS = pytest.mark.skipif(
 )
 
 TOOL = (
-    Path(__file__).resolve().parents[1]
-    / "crates/clud-bin/assets/tools/github/ci_failure_report.py"
+    Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/ci_failure_report.py"
 )
 
 
@@ -30,16 +29,18 @@ def report():
 
 def test_rust_diagnostic_precedes_generic_summary(report):
     prefix = "Release gate / Rust\tLint\t2026-10-26T16:27:29.9639051Z "
-    raw = "".join(prefix + line + "\n" for line in [
-        "checking dependency" for _ in range(100)
-    ] + [
-        "\x1b[1merror\x1b[0m: casting to the same type is unnecessary",
-        "  --> rust/obs-data/src/lib.rs:42:9",
-        "   |",
-        "42 |     ptr as *const u8",
-        "   |     ^^^^^^^^^^^^^^^ help: remove the cast",
-        "error: could not compile `obs-data` (lib) due to 1 previous error",
-    ])
+    raw = "".join(
+        prefix + line + "\n"
+        for line in ["checking dependency" for _ in range(100)]
+        + [
+            "\x1b[1merror\x1b[0m: casting to the same type is unnecessary",
+            "  --> rust/obs-data/src/lib.rs:42:9",
+            "   |",
+            "42 |     ptr as *const u8",
+            "   |     ^^^^^^^^^^^^^^^ help: remove the cast",
+            "error: could not compile `obs-data` (lib) due to 1 previous error",
+        ]
+    )
     summary = report.summarize(raw)
     assert "casting to the same type is unnecessary" in summary
     assert "rust/obs-data/src/lib.rs:42:9" in summary
@@ -49,11 +50,13 @@ def test_rust_diagnostic_precedes_generic_summary(report):
 
 
 def test_caught_panic_is_not_reported_as_failure(report):
-    raw = "\n".join([
-        "thread 'tests::expected' panicked at src/lib.rs:3: caught",
-        "test tests::expected ... ok",
-        "FAILED tests/test_api.py::test_bad - AssertionError: incorrect",
-    ])
+    raw = "\n".join(
+        [
+            "thread 'tests::expected' panicked at src/lib.rs:3: caught",
+            "test tests::expected ... ok",
+            "FAILED tests/test_api.py::test_bad - AssertionError: incorrect",
+        ]
+    )
     summary = report.summarize(raw)
     assert "AssertionError: incorrect" in summary
     assert "panicked" not in summary
@@ -71,7 +74,6 @@ def test_annotation_and_unknown_are_explicit(report):
     assert "no actionable" in report.summarize("some unexpected output").lower()
 
 
-
 def mock_download(monkeypatch, report, fetch):
     def download(path, destination, _host):
         destination.write_bytes(fetch(path))
@@ -81,8 +83,10 @@ def mock_download(monkeypatch, report, fetch):
 
 @POSIX_ARTIFACTS
 def test_job_endpoint_works_while_sibling_jobs_run(report, monkeypatch, tmp_path, capsys):
-    log = "2026-10-26T16:27:29.9639051Z error[E0308]: mismatched types\n" \
-          "2026-10-26T16:27:29.9639051Z  --> src/lib.rs:9:5\n"
+    log = (
+        "2026-10-26T16:27:29.9639051Z error[E0308]: mismatched types\n"
+        "2026-10-26T16:27:29.9639051Z  --> src/lib.rs:9:5\n"
+    )
     calls = []
 
     def fetch(path):
@@ -135,8 +139,11 @@ def test_artifact_failure_is_not_silent(report, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         report,
         "github_get",
-        lambda path: (b'error: failed\n' if path.endswith('/logs') else
-                      b'{"run_id": 123, "status": "completed", "conclusion": "failure"}'),
+        lambda path: (
+            b"error: failed\n"
+            if path.endswith("/logs")
+            else b'{"run_id": 123, "status": "completed", "conclusion": "failure"}'
+        ),
     )
     # #3333: an unusable directory never leaves the caller without a report.
     assert report.main(["--repo", "owner/repo", "--run", "123", "--job", "456"]) == 0
@@ -163,11 +170,13 @@ def test_saved_log_can_be_inspected_without_github(report, monkeypatch, tmp_path
 
 
 def test_multiple_failures_keep_evidence(report):
-    raw = "\n".join([
-        "FAILED tests/test_one.py::test_first - AssertionError: first",
-        "FAILED tests/test_two.py::test_second - ValueError: second",
-        "##[error]Process completed with exit code 1.",
-    ])
+    raw = "\n".join(
+        [
+            "FAILED tests/test_one.py::test_first - AssertionError: first",
+            "FAILED tests/test_two.py::test_second - ValueError: second",
+            "##[error]Process completed with exit code 1.",
+        ]
+    )
     summary = report.summarize(raw)
     assert "test_first" in summary
     assert "test_second" in summary
@@ -253,7 +262,10 @@ def test_github_request_captures_binary_output(report, monkeypatch):
     monkeypatch.setattr(report.RunningProcess, "run", fake_run)
     assert report.github_get("repos/o/r/actions/jobs/1/logs") == b"raw\xff"
     assert calls[0][0][0] == [
-        "gh", "api", "repos/o/r/actions/jobs/1/logs", "--allow-escape-sequences"
+        "gh",
+        "api",
+        "repos/o/r/actions/jobs/1/logs",
+        "--allow-escape-sequences",
     ]
     assert calls[0][1]["text"] is False
     assert calls[0][1]["timeout"] == 60
@@ -269,9 +281,12 @@ def test_line_continuation_does_not_skip_byte_capped_lines(report, tmp_path, mon
     shown = [int(line.split()[0]) for line in output.splitlines() if "[byte " in line]
     assert 0 < len(shown) < 40
     assert f"Continue at line {shown[-1] + 1}:" in output
-    assert report.main([
-        "--artifact", str(artifact), "--start-line", str(shown[-1] + 1), "--line-count", "40"
-    ]) == 0
+    assert (
+        report.main(
+            ["--artifact", str(artifact), "--start-line", str(shown[-1] + 1), "--line-count", "40"]
+        )
+        == 0
+    )
     assert f"line-{shown[-1]:02d}" in capsys.readouterr().out
 
 
@@ -301,11 +316,13 @@ def test_control_characters_in_artifact_path_are_rejected(report, tmp_path, monk
 
 
 def test_nextest_caught_panic_is_not_the_cause(report):
-    raw = "\n".join([
-        "thread 'tests::expected' panicked at src/lib.rs:3: caught",
-        "PASS [  0.001s] my_crate tests::expected",
-        "FAILED tests/test_api.py::test_bad - AssertionError: incorrect",
-    ])
+    raw = "\n".join(
+        [
+            "thread 'tests::expected' panicked at src/lib.rs:3: caught",
+            "PASS [  0.001s] my_crate tests::expected",
+            "FAILED tests/test_api.py::test_bad - AssertionError: incorrect",
+        ]
+    )
     summary = report.summarize(raw)
     assert "panicked" not in summary
     assert "AssertionError: incorrect" in summary
@@ -355,11 +372,13 @@ def test_byte_continuation_escapes_c1_control(report, tmp_path, monkeypatch, cap
 
 
 def test_nextest_duplicate_name_reports_attribution_uncertainty(report):
-    raw = "\n".join([
-        "thread 'tests::shared' panicked at src/lib.rs:3: caught",
-        "PASS [ 0.1s] first tests::shared",
-        "FAIL [ 0.2s] second tests::shared",
-    ])
+    raw = "\n".join(
+        [
+            "thread 'tests::shared' panicked at src/lib.rs:3: caught",
+            "PASS [ 0.1s] first tests::shared",
+            "FAIL [ 0.2s] second tests::shared",
+        ]
+    )
     summary = report.summarize(raw)
     assert "FAIL [ 0.2s] second tests::shared" in summary
     assert "attribution is ambiguous" in summary

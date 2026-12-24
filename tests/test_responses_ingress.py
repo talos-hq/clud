@@ -40,9 +40,7 @@ def _translate(request: dict[str, object]) -> process.CompletedProcess[object]:
     )
 
 
-def _translate_response(
-    body: object, *flags: str
-) -> process.CompletedProcess[object]:
+def _translate_response(body: object, *flags: str) -> process.CompletedProcess[object]:
     return process.run(
         [str(_clud_binary()), "__openai-responses-translate", "--response", *flags],
         input=body if isinstance(body, str) else json.dumps(body),

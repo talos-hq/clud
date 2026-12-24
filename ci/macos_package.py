@@ -200,15 +200,30 @@ def signing_keychain(config: SigningConfig, scratch: Path):
         _require(["security", "unlock-keychain", "-p", password, str(keychain)], "unlock")
         _require(
             [
-                "security", "import", str(p12), "-k", str(keychain), "-f", "pkcs12",
-                "-P", config.cert_password, "-T", "/usr/bin/codesign",
+                "security",
+                "import",
+                str(p12),
+                "-k",
+                str(keychain),
+                "-f",
+                "pkcs12",
+                "-P",
+                config.cert_password,
+                "-T",
+                "/usr/bin/codesign",
             ],
             "import the Developer ID certificate",
         )
         _require(
             [
-                "security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
-                "-s", "-k", password, str(keychain),
+                "security",
+                "set-key-partition-list",
+                "-S",
+                "apple-tool:,apple:,codesign:",
+                "-s",
+                "-k",
+                password,
+                str(keychain),
             ],
             "set-key-partition-list",
         )
@@ -224,16 +239,19 @@ def signing_keychain(config: SigningConfig, scratch: Path):
         p12.unlink(missing_ok=True)
 
 
-def codesign(target: Path, identity: str, keychain: Path, *, runtime: bool,
-             identifier: str | None = None) -> None:
+def codesign(
+    target: Path, identity: str, keychain: Path, *, runtime: bool, identifier: str | None = None
+) -> None:
     command = ["codesign", "--force", "--timestamp", "--keychain", str(keychain)]
     if runtime:
         command += ["--options", "runtime"]
     if identifier:
         command += ["--identifier", identifier]
     _require([*command, "--sign", identity, str(target)], f"codesign {target.name}")
-    _require(["codesign", "--verify", "--strict", "--deep", "--verbose=2", str(target)],
-             f"codesign --verify {target.name}")
+    _require(
+        ["codesign", "--verify", "--strict", "--deep", "--verbose=2", str(target)],
+        f"codesign --verify {target.name}",
+    )
 
 
 def staple(target: Path) -> None:
@@ -267,8 +285,19 @@ def build_dmg(app: Path, output: Path, version: str, scratch: Path) -> None:
     (stage / README_NAME).write_text(README, encoding="utf-8")
     _require(
         [
-            "hdiutil", "create", "-volname", f"Install clud {version}", "-srcfolder", str(stage),
-            "-fs", "HFS+", "-format", "UDZO", "-ov", "-o", str(output),
+            "hdiutil",
+            "create",
+            "-volname",
+            f"Install clud {version}",
+            "-srcfolder",
+            str(stage),
+            "-fs",
+            "HFS+",
+            "-format",
+            "UDZO",
+            "-ov",
+            "-o",
+            str(output),
         ],
         "hdiutil create",
     )
@@ -303,8 +332,9 @@ def build(dist_dir: Path, out_dir: Path, version: str, env: dict[str, str]) -> N
             codesign(dmg, signing.identity, keychain, runtime=False)
         submit_for_notarization(dmg, notary, dmg.name, _quiet_notary)
         staple(dmg)
-    if NOTARIZED_SOURCE not in assess(dmg, "--type", "open", "--context",
-                                      "context:primary-signature"):
+    if NOTARIZED_SOURCE not in assess(
+        dmg, "--type", "open", "--context", "context:primary-signature"
+    ):
         raise SigningError(f"{dmg.name} does not assess as {NOTARIZED_SOURCE!r}")
     for path in (universal, dmg):
         print(f"built: {path.name} ({path.stat().st_size} bytes)")
@@ -397,7 +427,9 @@ def install_from_app(clud: Path, version: str, home: Path) -> None:
         raise SigningError(f"app install was not complete: {result}")
     lookup = _require(
         ["/bin/zsh", "-l", "-c", "command -v clud && clud --version"],
-        "fresh login shell lookup", env=env, timeout=60,
+        "fresh login shell lookup",
+        env=env,
+        timeout=60,
     )
     if f"clud {version}" not in lookup:
         raise SigningError(f"fresh login shell did not resolve clud {version}: {lookup}")
@@ -419,15 +451,29 @@ def gate(directory: Path, version: str) -> None:
             # Negative control (and the RED of #2863): a bare binary carries
             # no ticket, so offline it must not assess as notarized.
             if NOTARIZED_SOURCE in assess(bare, "--type", "install"):
-                raise SigningError("offline simulation ineffective: the bare binary still "
-                                   "assessed as notarized, so the ticket service was reached")
-            if NOTARIZED_SOURCE not in assess(dmg, "--type", "open", "--context",
-                                              "context:primary-signature"):
+                raise SigningError(
+                    "offline simulation ineffective: the bare binary still "
+                    "assessed as notarized, so the ticket service was reached"
+                )
+            if NOTARIZED_SOURCE not in assess(
+                dmg, "--type", "open", "--context", "context:primary-signature"
+            ):
                 raise SigningError(f"stapled {dmg.name} is not notarized offline")
             mount = scratch / "mnt"
             mount.mkdir()
-            _require(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
-                      "-mountpoint", str(mount), str(dmg)], "hdiutil attach")
+            _require(
+                [
+                    "hdiutil",
+                    "attach",
+                    "-nobrowse",
+                    "-readonly",
+                    "-noautoopen",
+                    "-mountpoint",
+                    str(mount),
+                    str(dmg),
+                ],
+                "hdiutil attach",
+            )
             try:
                 gate_mounted(mount, version, bare)
             finally:
@@ -441,8 +487,10 @@ def gate_mounted(mount: Path, version: str, universal: Path) -> None:
         raise SigningError(f"the disk image lacks {README_NAME!r}")
     if NOTARIZED_SOURCE not in assess(app, "--type", "execute"):
         raise SigningError(f"stapled {APP_NAME} is not notarized offline")
-    _require(["codesign", "--verify", "--strict", "--deep", "--verbose=2", str(app)],
-             "codesign --verify app")
+    _require(
+        ["codesign", "--verify", "--strict", "--deep", "--verbose=2", str(app)],
+        "codesign --verify app",
+    )
     clud = app / "Contents" / "Helpers" / "clud"
     if clud.read_bytes() != universal.read_bytes():
         raise SigningError(f"{APP_NAME}'s helper is not the published universal binary")

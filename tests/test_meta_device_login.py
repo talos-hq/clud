@@ -33,9 +33,7 @@ def _clud_binary() -> Path:
     configured = os.environ.get("CLUD_TEST_BINARY")
     if configured:
         return Path(configured)
-    candidate = (
-        Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
-    )
+    candidate = Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
     assert candidate.is_file(), f"clud test binary not found at {candidate}"
     return candidate
 
@@ -196,9 +194,7 @@ def test_device_login_reports_the_code_then_mints_and_stores(tmp_path: Path) -> 
         assert "mk-1" not in (completed.stdout or "")
         assert "dca-1" not in (completed.stdout or "")
         # The mint call carries the dca token as a bearer and in the body.
-        mint_calls = [
-            (body, headers) for path, body, headers in server.requests if path == "/mint"
-        ]
+        mint_calls = [(body, headers) for path, body, headers in server.requests if path == "/mint"]
         assert len(mint_calls) == 1
         assert mint_calls[0][1]["authorization"] == "Bearer dca-1"
         assert "dca-1" in mint_calls[0][0]
@@ -211,8 +207,7 @@ def test_device_login_reports_the_code_then_mints_and_stores(tmp_path: Path) -> 
             assert "client_id=1031625952748946" in body
         # Every request identifies as the Muse Code CLI.
         assert all(
-            headers["user-agent"] == "muse-code/1.0.2"
-            for _path, _body, headers in server.requests
+            headers["user-agent"] == "muse-code/1.0.2" for _path, _body, headers in server.requests
         )
         # The credential landed in the redirected vault.
         stored = list(tmp_path.glob("*.secret"))

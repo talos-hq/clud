@@ -83,8 +83,7 @@ def check_kitty_wheel(wheel: Path) -> list[str]:  # noqa: C901
         if record_name not in names:
             return [f"{wheel.name}: missing RECORD"]
         rows = {
-            row[0]: row[1:]
-            for row in csv.reader(io.StringIO(archive.read(record_name).decode()))
+            row[0]: row[1:] for row in csv.reader(io.StringIO(archive.read(record_name).decode()))
         }
         for name in (*KITTY_BUNDLE_FILES, "clud-kittyterm.lua", KITTY_PASTE_HELPER):
             member = prefix + name
@@ -93,9 +92,7 @@ def check_kitty_wheel(wheel: Path) -> list[str]:  # noqa: C901
                 continue
             data = archive.read(member)
             if name == "wezterm-gui.exe" and KITTY_GUI_REQUIRED_OPTION not in data:
-                errors.append(
-                    f"{wheel.name}: {member} lacks --wait-exit support"
-                )
+                errors.append(f"{wheel.name}: {member} lacks --wait-exit support")
             if name in KITTY_PE_FILES or name == KITTY_PASTE_HELPER:
                 try:
                     machine = _pe_machine(data)
@@ -144,9 +141,7 @@ def validate_kitty_bundle(bundle: Path) -> None:
         if machine != KITTY_PE_MACHINE:
             raise RuntimeError(f"Kitty GUI bundle has non-x64 PE {name}: 0x{machine:04x}")
         if name == "wezterm-gui.exe" and KITTY_GUI_REQUIRED_OPTION not in data:
-            raise RuntimeError(
-                "Kitty GUI bundle wezterm-gui.exe lacks --wait-exit support"
-            )
+            raise RuntimeError("Kitty GUI bundle wezterm-gui.exe lacks --wait-exit support")
     expected_revision = f"zackees/wezterm@{KITTY_SOURCE_REVISION}"
     actual_revision = (bundle / "SOURCE_REVISION").read_text(encoding="utf-8").strip()
     if actual_revision != expected_revision:
@@ -188,8 +183,7 @@ def add_kitty_bundle(
     dist_info = wheel_dist_info_dir(wheel)
     prefix = f"{dist_info.removesuffix('.dist-info')}.data/data/clud-kittyterm/"
     added = [
-        new_entry(prefix + name, (bundle / name).read_bytes(), 0o644)
-        for name in KITTY_BUNDLE_FILES
+        new_entry(prefix + name, (bundle / name).read_bytes(), 0o644) for name in KITTY_BUNDLE_FILES
     ]
     added.append(new_entry(prefix + "clud-kittyterm.lua", config.read_bytes(), 0o644))
     added.append(new_entry(prefix + KITTY_PASTE_HELPER, helper_data, 0o644))

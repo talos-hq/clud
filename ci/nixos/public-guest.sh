@@ -39,7 +39,8 @@ catalog_sha=$(jq -r --arg version "$version" --arg arch "$expected_arch" '
 ' /tmp/catalog.json)
 test "$catalog_sha" = "$expected_sha"
 test "$(sha256sum /tmp/clud-public | cut -d ' ' -f 1)" = "$expected_sha"
-if readelf -l /tmp/clud-public | grep -q INTERP; then
+elf_headers=$(readelf -l /tmp/clud-public)
+if grep -q INTERP <<< "$elf_headers"; then
   echo 'public musl binary has an ELF interpreter' >&2
   exit 1
 fi

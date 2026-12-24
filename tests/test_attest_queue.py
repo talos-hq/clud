@@ -66,6 +66,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _commit(root, "ci-attestations.yml", POLICY_TEXT, "base: policy")
     _git(root, "branch", "base")
     _commit(root, "src/lib.rs", "pub fn f() {}\n", "feature")
+    Repo(root).lane("py-static").run(PASS)
     Repo(root).lane("rust").run(PASS)
     return root
 

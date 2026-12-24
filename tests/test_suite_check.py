@@ -42,8 +42,7 @@ def test_suite_check_rejects_wholly_skipped_pytest_suite(tmp_path: Path) -> None
         encoding="utf-8",
     )
     assert (
-        suite_check.main(["--suite", "harness", "--shard", "all", "--logs-dir", str(tmp_path)])
-        == 1
+        suite_check.main(["--suite", "harness", "--shard", "all", "--logs-dir", str(tmp_path)]) == 1
     )
 
 
@@ -60,8 +59,7 @@ def test_suite_check_rejects_zero_executed_rust_harness(tmp_path: Path) -> None:
 
 def test_suite_check_rejects_missing_report_files(tmp_path: Path) -> None:
     assert (
-        suite_check.main(["--suite", "unit", "--shard", "py1of3", "--logs-dir", str(tmp_path)])
-        == 1
+        suite_check.main(["--suite", "unit", "--shard", "py1of3", "--logs-dir", str(tmp_path)]) == 1
     )
     assert (
         suite_check.main(["--suite", "unit", "--shard", "rust", "--logs-dir", str(tmp_path)]) == 1

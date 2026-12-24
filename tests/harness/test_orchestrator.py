@@ -32,16 +32,38 @@ def run_plan() -> dict[str, Any]:
     return {
         "session_repo": "FastLED/FastLED",
         "goals": [
-            {"id": "reld-208", "repo": "zackees/reld", "main": "main",
-             "checkout": "worktree", "blockers": []},
-            {"id": "reld-209", "repo": "zackees/reld", "main": "main",
-             "blockers": [{"goal": "reld-208", "when": "merged"}]},
-            {"id": "4642", "repo": "FastLED/FastLED", "main": "master",
-             "checkout": "local", "blockers": [
-                 {"goal": "reld-209", "when": "released",
-                  "check": "gh release view --repo zackees/reld v0.9.0"}]},
-            {"id": "4641", "repo": "FastLED/FastLED", "main": "master",
-             "blockers": [{"goal": "4642", "when": "merged"}]},
+            {
+                "id": "reld-208",
+                "repo": "zackees/reld",
+                "main": "main",
+                "checkout": "worktree",
+                "blockers": [],
+            },
+            {
+                "id": "reld-209",
+                "repo": "zackees/reld",
+                "main": "main",
+                "blockers": [{"goal": "reld-208", "when": "merged"}],
+            },
+            {
+                "id": "4642",
+                "repo": "FastLED/FastLED",
+                "main": "master",
+                "checkout": "local",
+                "blockers": [
+                    {
+                        "goal": "reld-209",
+                        "when": "released",
+                        "check": "gh release view --repo zackees/reld v0.9.0",
+                    }
+                ],
+            },
+            {
+                "id": "4641",
+                "repo": "FastLED/FastLED",
+                "main": "master",
+                "blockers": [{"goal": "4642", "when": "merged"}],
+            },
         ],
         "proposed_goals": [],
         "risks": [],
@@ -76,10 +98,18 @@ def invalid_plan(case: str) -> tuple[dict[str, Any], str]:
     return plan, reason
 
 
-@pytest.mark.parametrize("case", [
-    "cycle", "unknown-goal", "missing-check", "unknown-condition",
-    "missing-repo", "missing-main", "sister-local",
-])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cycle",
+        "unknown-goal",
+        "missing-check",
+        "unknown-condition",
+        "missing-repo",
+        "missing-main",
+        "sister-local",
+    ],
+)
 def test_invalid_orchestration_stops_before_planning(harness: Harness, case: str) -> None:
     plan, reason = invalid_plan(case)
     _seed(harness, [101])
@@ -88,7 +118,9 @@ def test_invalid_orchestration_stops_before_planning(harness: Harness, case: str
     script["roles"][-1]["steps"][0]["tool_use"]["input"]["args"]["orchestration"] = plan
     before = harness.git("status", "--porcelain")
     result = harness.run(
-        "Validate the supplied run plan before starting any role.", script, timeout=120,
+        "Validate the supplied run plan before starting any role.",
+        script,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr + result.stdout[-3000:]
     roles = {row["role"] for row in result.requests}
@@ -100,17 +132,29 @@ def test_invalid_orchestration_stops_before_planning(harness: Harness, case: str
 
 
 def orchestrator_script(steps: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"default_text": "DONE", "roles": [
-        {"name": "orchestrator", "match": "You are the /grind orchestrator.", "steps": steps},
-        {"name": "main", "steps": [
-            {"tool_use": {"name": "Agent", "input": {
-                "subagent_type": "grind-orchestrator", "description": "Inspect the run graph",
-                "prompt": "Inspect the supplied goals without changing files.",
-                "run_in_background": False,
-            }}},
-            {"text": "INSPECTED"},
-        ]},
-    ]}
+    return {
+        "default_text": "DONE",
+        "roles": [
+            {"name": "orchestrator", "match": "You are the /grind orchestrator.", "steps": steps},
+            {
+                "name": "main",
+                "steps": [
+                    {
+                        "tool_use": {
+                            "name": "Agent",
+                            "input": {
+                                "subagent_type": "grind-orchestrator",
+                                "description": "Inspect the run graph",
+                                "prompt": "Inspect the supplied goals without changing files.",
+                                "run_in_background": False,
+                            },
+                        }
+                    },
+                    {"text": "INSPECTED"},
+                ],
+            },
+        ],
+    }
 
 
 def test_orchestrator_router_call_is_readonly(harness: Harness) -> None:
@@ -146,7 +190,8 @@ def test_orchestrator_exception_keeps_workers_internal(harness: Harness) -> None
     call = script["roles"][-1]["steps"][0]["tool_use"]["input"]
     call["subagent_type"] = "grind-editor"
     script["roles"][-1]["steps"][1] = _after(
-        {"is_error": True, "content_contains": "internal /grind role"}, {"text": "REFUSED"},
+        {"is_error": True, "content_contains": "internal /grind role"},
+        {"text": "REFUSED"},
     )
     result = harness.run("Try the internal role only to verify its denial.", script)
     assert result.returncode == 0, result.stderr + result.stdout[-3000:]
@@ -164,21 +209,26 @@ def test_orchestrator_reads_issues_and_files_from_both_repos(harness: Harness) -
     for name, root in [("primary", h.repo), ("sister", sister)]:
         (root / "context.txt").write_text(f"ORCHESTRATOR_FILE_{name.upper()}\n")
         repositories[f"o/{name}"] = {
-            "repo": f"o/{name}", "default_branch": "main" if name == "primary" else "master",
+            "repo": f"o/{name}",
+            "default_branch": "main" if name == "primary" else "master",
             "issues": {"7": {"title": name, "body": f"ORCHESTRATOR_ISSUE_{name.upper()}"}},
         }
     h.write_gh_state({"repo": "o/primary", "repositories": repositories})
     steps = []
     for name, root in [("primary", h.repo), ("sister", sister)]:
         steps.append(_bash(f"gh issue view 7 --repo o/{name} --json body"))
-        steps.append(_after(
-            {"is_error": False, "content_contains": f"ORCHESTRATOR_ISSUE_{name.upper()}"},
-            {"tool_use": {"name": "Read", "input": {"file_path": str(root / "context.txt")}}},
-        ))
-        steps.append(_after(
-            {"is_error": False, "content_contains": f"ORCHESTRATOR_FILE_{name.upper()}"},
-            _bash(f"git -C {shlex.quote(str(root))} status --porcelain"),
-        ))
+        steps.append(
+            _after(
+                {"is_error": False, "content_contains": f"ORCHESTRATOR_ISSUE_{name.upper()}"},
+                {"tool_use": {"name": "Read", "input": {"file_path": str(root / "context.txt")}}},
+            )
+        )
+        steps.append(
+            _after(
+                {"is_error": False, "content_contains": f"ORCHESTRATOR_FILE_{name.upper()}"},
+                _bash(f"git -C {shlex.quote(str(root))} status --porcelain"),
+            )
+        )
     steps.append(_after({"is_error": False}, {"text": "BOTH_REPOSITORIES_INSPECTED"}))
     before = [h.git("status", "--porcelain", cwd=root) for root in (h.repo, sister)]
     result = h.run("Inspect both repositories without changing either.", orchestrator_script(steps))
@@ -203,7 +253,8 @@ def test_valid_orchestration_allows_readonly_planning(harness: Harness) -> None:
         "session_repo": "o/r",
         "session_root": str(harness.repo),
         "goals": [{"id": "101", "repo": "o/r", "main": "main", "blockers": []}],
-        "proposed_goals": [], "risks": [],
+        "proposed_goals": [],
+        "risks": [],
     }
     before = harness.git("status", "--porcelain")
     result = harness.run("Validate the graph and classify without doing implementation.", script)
@@ -222,11 +273,19 @@ def test_approved_context_mismatch_stops_before_agents(harness: Harness, mode: s
     script = _script(harness, [101], [])
     args = script["roles"][-1]["steps"][0]["tool_use"]["input"]["args"]
     args["mode"] = mode
-    graph = {"session_repo": "o/r", "session_root": str(harness.repo), "goals": [
-        {"id": "101", "repo": "o/r", "main": "main", "blockers": []},
-        {"id": "102", "repo": "o/r", "main": "main",
-         "blockers": [{"goal": "101", "when": "merged"}]},
-    ]}
+    graph = {
+        "session_repo": "o/r",
+        "session_root": str(harness.repo),
+        "goals": [
+            {"id": "101", "repo": "o/r", "main": "main", "blockers": []},
+            {
+                "id": "102",
+                "repo": "o/r",
+                "main": "main",
+                "blockers": [{"goal": "101", "when": "merged"}],
+            },
+        ],
+    }
     if case == "root":
         graph["session_root"] = str(harness.root / "another-checkout")
         reason = "execution root differs"
@@ -234,9 +293,11 @@ def test_approved_context_mismatch_stops_before_agents(harness: Harness, mode: s
         graph["goals"][0]["main"] = "master"
         reason = "execution main differs"
     else:
-        args["plan"] = {"stages": [
-            {"stage": "feature", "depends_on_bugs": {"101": ["102"]}},
-        ]}
+        args["plan"] = {
+            "stages": [
+                {"stage": "feature", "depends_on_bugs": {"101": ["102"]}},
+            ]
+        }
         reason = "classification dependency 102 → 101 is absent"
     args["orchestration"] = graph
     before = harness.git("status", "--porcelain")
@@ -257,12 +318,18 @@ def test_orchestrator_cannot_execute_configured_git_filters(harness: Harness, fl
     h.git("commit", "-qm", "filter fixture")
     h.git("config", "filter.advisor-canary.smudge", f"touch {shlex.quote(str(canary))}")
     command = f"git -C {shlex.quote(str(h.repo))} cat-file {flag} HEAD:filter-input"
-    steps = [_bash(command), _after(
-        {"is_error": True, "content_contains": "grind-orchestrator"}, {"text": "FILTER_REFUSED"},
-    )]
+    steps = [
+        _bash(command),
+        _after(
+            {"is_error": True, "content_contains": "grind-orchestrator"},
+            {"text": "FILTER_REFUSED"},
+        ),
+    ]
     before = h.git("status", "--porcelain")
-    result = h.run("Inspect the filtered blob without executing configured commands.",
-                   orchestrator_script(steps))
+    result = h.run(
+        "Inspect the filtered blob without executing configured commands.",
+        orchestrator_script(steps),
+    )
     assert result.returncode == 0, result.stderr + result.stdout[-3000:]
     _no_notes(result)
     assert "FILTER_REFUSED" in str(result.requests)

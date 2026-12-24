@@ -24,10 +24,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = (
-    ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker"
-    / "docker_build_soldr.py"
-)
+SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker" / "docker_build_soldr.py"
 
 
 @pytest.fixture(scope="module")
@@ -39,8 +36,7 @@ def mod():
     return module
 
 
-def _group(key, *, age_hours=1.0, root_exists=True, is_selected=False,
-           referenced=False):
+def _group(key, *, age_hours=1.0, root_exists=True, is_selected=False, referenced=False):
     return {
         "project_key": key,
         "age_hours": age_hours,
@@ -138,8 +134,7 @@ def test_density_and_grace_are_configurable(mod):
     """Both knobs are parameters, not constants baked into the branch — the
     issue calls the shorter grace 'configurable'."""
     groups = [_group("a", age_hours=5), _group("b", age_hours=5)]
-    remove, _keep = mod.gc_plan(
-        groups, density_threshold=2, crowded_grace_hours=4.0)
+    remove, _keep = mod.gc_plan(groups, density_threshold=2, crowded_grace_hours=4.0)
     assert _reasons(remove) == {
         "a": "crowded-prefix-accelerated",
         "b": "crowded-prefix-accelerated",
@@ -151,12 +146,9 @@ def test_a_group_absent_referenced_key_defaults_to_unreferenced(mod):
     'not referenced' keeps the sweep working rather than silently pinning every
     group forever — the age gates still bound what it can touch."""
     groups = [
-        {"project_key": "a", "age_hours": 20, "root_exists": True,
-         "is_selected": False},
-        {"project_key": "b", "age_hours": 1, "root_exists": True,
-         "is_selected": False},
-        {"project_key": "c", "age_hours": 1, "root_exists": True,
-         "is_selected": False},
+        {"project_key": "a", "age_hours": 20, "root_exists": True, "is_selected": False},
+        {"project_key": "b", "age_hours": 1, "root_exists": True, "is_selected": False},
+        {"project_key": "c", "age_hours": 1, "root_exists": True, "is_selected": False},
     ]
     remove, _keep = mod.gc_plan(groups)
     assert _reasons(remove) == {"a": "crowded-prefix-accelerated"}

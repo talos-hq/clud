@@ -19,9 +19,7 @@ from pathlib import Path
 from typing import Any
 
 DATASHEET_URL = "https://openrouter.ai/api/v1/models"
-ASSET_PATH = (
-    Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/server-settings.json"
-)
+ASSET_PATH = Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/server-settings.json"
 SECTION_KEY = "model_contexts"
 
 # Bounds and charset mirror `ModelContexts::validate` in

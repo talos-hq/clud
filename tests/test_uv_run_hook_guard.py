@@ -28,12 +28,7 @@ import pytest
 pytestmark = pytest.mark.daemon
 
 TOOL_DIR = (
-    Path(__file__).resolve().parents[1]
-    / "crates"
-    / "clud-bin"
-    / "assets"
-    / "tools"
-    / "hooks"
+    Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets" / "tools" / "hooks"
 )
 
 
@@ -58,7 +53,7 @@ guard = _load_guard()
 # its project root by walking up from `$PWD`, so it binds to whichever
 # project contains the shell rather than the one the hook was installed in.
 PWD_WALK_WRAPPER = (
-    'S=ci/hooks/check-on-stop.py; d=$PWD; '
+    "S=ci/hooks/check-on-stop.py; d=$PWD; "
     'while [ "$d" != / ] && { [ ! -f "$d/pyproject.toml" ] || [ ! -f "$d/$S" ]; }; '
     'do d=$(dirname "$d"); done; '
     'if [ -f "$d/$S" ]; then cd "$d" && uv run python "$S"; fi'
@@ -66,9 +61,7 @@ PWD_WALK_WRAPPER = (
 
 
 def _hook_config(event: str, command: str) -> str:
-    return json.dumps(
-        {"hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]}}
-    )
+    return json.dumps({"hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]}})
 
 
 def _parent_repo(root: Path, event: str = "Stop", command: str = PWD_WALK_WRAPPER) -> Path:
@@ -76,15 +69,11 @@ def _parent_repo(root: Path, event: str = "Stop", command: str = PWD_WALK_WRAPPE
     repo = root / "parent"
     (repo / ".claude").mkdir(parents=True)
     (repo / "pyproject.toml").write_text("[project]\nname = 'parent'\n", encoding="utf-8")
-    (repo / ".claude" / "settings.json").write_text(
-        _hook_config(event, command), encoding="utf-8"
-    )
+    (repo / ".claude" / "settings.json").write_text(_hook_config(event, command), encoding="utf-8")
     return repo
 
 
-def _add_extern_rust_checkout(
-    repo: Path, name: str = "fbuild", *, legacy: bool = True
-) -> Path:
+def _add_extern_rust_checkout(repo: Path, name: str = "fbuild", *, legacy: bool = True) -> Path:
     """The dependent project the `clud-extern-repos` convention checks out.
 
     `legacy` picks the pre-#986 in-tree location; the current convention puts

@@ -608,9 +608,14 @@ def _two_repositories() -> dict:
     return {
         "repo": "o/primary",
         "repositories": {
-            name: {"repo": name, "default_branch": branch, "prs": [], "issues": {
-                "7": {"title": name, "body": marker, "state": "open", "comments": []},
-            }}
+            name: {
+                "repo": name,
+                "default_branch": branch,
+                "prs": [],
+                "issues": {
+                    "7": {"title": name, "body": marker, "state": "open", "comments": []},
+                },
+            }
             for name, branch, marker in [
                 ("o/primary", "master", "PRIMARY_REPO_ISSUE"),
                 ("o/sister", "main", "SISTER_REPO_ISSUE"),
@@ -619,13 +624,16 @@ def _two_repositories() -> dict:
     }
 
 
-@pytest.mark.parametrize("selection", [
-    ["issue", "view", "7", "--repo", "o/sister"],
-    ["issue", "view", "7", "--repo=o/sister"],
-    ["-R", "o/sister", "issue", "view", "7"],
-    ["-Ro/sister", "issue", "view", "7"],
-    ["issue", "view", "https://github.com/o/sister/issues/7"],
-])
+@pytest.mark.parametrize(
+    "selection",
+    [
+        ["issue", "view", "7", "--repo", "o/sister"],
+        ["issue", "view", "7", "--repo=o/sister"],
+        ["-R", "o/sister", "issue", "view", "7"],
+        ["-Ro/sister", "issue", "view", "7"],
+        ["issue", "view", "https://github.com/o/sister/issues/7"],
+    ],
+)
 def test_repo_selection_does_not_conflate_issue_numbers(world, capsys, selection):
     world(_two_repositories())
     code, out, _ = _run(capsys, *selection, "--json", "title,body,url")
@@ -682,7 +690,14 @@ def test_release_creation_and_lookup_are_repository_scoped(world, capsys):
     assert code == 0
     assert url.strip() == "https://github.com/o/sister/releases/tag/v0.9.0"
     code, out, _ = _run(
-        capsys, "release", "view", "v0.9.0", "--repo", "o/sister", "--json", "tagName,publishedAt",
+        capsys,
+        "release",
+        "view",
+        "v0.9.0",
+        "--repo",
+        "o/sister",
+        "--json",
+        "tagName,publishedAt",
     )
     release = json.loads(out)
     assert code == 0
@@ -709,9 +724,17 @@ def test_draft_release_lookup_does_not_claim_publication(world, capsys):
 
 
 def test_release_can_appear_after_controlled_missing_observations(world, capsys):
-    world({"repo": "o/r", "release_after_views": {"v-next": {
-        "after": 2, "release": {"publishedAt": "2026-10-22T00:00:00Z"},
-    }}})
+    world(
+        {
+            "repo": "o/r",
+            "release_after_views": {
+                "v-next": {
+                    "after": 2,
+                    "release": {"publishedAt": "2026-10-22T00:00:00Z"},
+                }
+            },
+        }
+    )
     for _ in range(2):
         assert _run(capsys, "release", "view", "v-next")[0] == 1
     assert _run(capsys, "repo", "view", "--json", "nameWithOwner")[0] == 0
@@ -720,12 +743,15 @@ def test_release_can_appear_after_controlled_missing_observations(world, capsys)
     assert json.loads(out)["publishedAt"] == "2026-10-22T00:00:00Z"
 
 
-@pytest.mark.parametrize("args", [
-    ["release", "view", "v-next", "--repo", "o/sister"],
-    ["release", "view", "--repo", "o/sister", "v-next"],
-    ["release", "view", "-Ro/sister", "v-next"],
-    ["--repo", "o/sister", "release", "view", "v-next"],
-])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["release", "view", "v-next", "--repo", "o/sister"],
+        ["release", "view", "--repo", "o/sister", "v-next"],
+        ["release", "view", "-Ro/sister", "v-next"],
+        ["--repo", "o/sister", "release", "view", "v-next"],
+    ],
+)
 def test_release_lookup_accepts_repository_flag_positions(world, capsys, args):
     state = _two_repositories()
     state["repositories"]["o/sister"]["releases"] = {"v-next": {"publishedAt": "published"}}

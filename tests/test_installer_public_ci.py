@@ -58,8 +58,9 @@ def test_native_row_falls_back_to_the_macos_wheel_only() -> None:
     with pytest.raises(ValueError, match="one exact native asset"):
         native_row({"platforms": [linux_wheel]}, "linux", "x86_64")
     with pytest.raises(ValueError, match="one exact native asset"):
-        native_row({"platforms": [_row("windows", "x86_64", "application/zip")]},
-                   "windows", "x86_64")
+        native_row(
+            {"platforms": [_row("windows", "x86_64", "application/zip")]}, "windows", "x86_64"
+        )
 
 
 def test_executable_bytes_extracts_the_wheel_clud() -> None:
@@ -151,9 +152,7 @@ def test_public_release_probe_refuses_to_skip_when_the_lane_owes_evidence(
     # The workflow declares the evidence row it expects from this host. With that
     # row owed but no input to build it, the lane must fail loudly rather than
     # skip: a skip emits no row and the aggregate rejects a healthy release.
-    monkeypatch.setenv(
-        "CLUD_PUBLIC_EVIDENCE", "public-evidence/x86_64-unknown-linux-musl.json"
-    )
+    monkeypatch.setenv("CLUD_PUBLIC_EVIDENCE", "public-evidence/x86_64-unknown-linux-musl.json")
     monkeypatch.delenv("CLUD_PUBLIC_RELEASE_TAG", raising=False)
     with pytest.raises(RuntimeError, match="CLUD_PUBLIC_RELEASE_TAG"):
         test_public_release_installs_by_name(None, tmp_path)  # type: ignore[arg-type]
@@ -201,13 +200,14 @@ def installer_prompt_failure(process: PseudoTerminalProcess, reason: str) -> Ass
     status = "None (still running)" if code is None else str(code)
     # A PTY merges stdout and stderr. Keep the full stream in the evidence artifact.
     return AssertionError(
-        f"{reason}; exit_code={status}; stdout/stderr terminal tail:\n"
-        f"{process.output_text[-8192:]}"
+        f"{reason}; exit_code={status}; stdout/stderr terminal tail:\n{process.output_text[-8192:]}"
     )
 
 
 def expect_installer_prompt(
-    process: PseudoTerminalProcess, pattern: str | re.Pattern[str], timeout: float = 30,
+    process: PseudoTerminalProcess,
+    pattern: str | re.Pattern[str],
+    timeout: float = 30,
 ) -> None:
     try:
         process.expect(pattern, timeout=scaled(timeout))
@@ -224,7 +224,9 @@ INSTALLED = re.compile(r"verified fresh name-based lookup|is installed and on yo
 
 
 def expect_install_confirmation(
-    process: PseudoTerminalProcess, version: str, timeout: float = 30,
+    process: PseudoTerminalProcess,
+    version: str,
+    timeout: float = 30,
 ) -> None:
     # Match any selected version first: a stale catalog must fail immediately,
     # rather than waiting for a confirmation for a version that was not selected.
@@ -430,13 +432,14 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
         with pytest.raises(ValueError, match="missing"):
             require_evidence(rows[:-1], expected, mode, tag)
         with pytest.raises(ValueError, match="differs"):
-            require_evidence(
-                [*rows[:-1], {**rows[-1], "sha256": "b" * 64}], expected, mode, tag
-            )
+            require_evidence([*rows[:-1], {**rows[-1], "sha256": "b" * 64}], expected, mode, tag)
 
     nixos = [
         {
-            "mode": "candidate", "tag": tag, "version": tag, "host_arch": arch,
+            "mode": "candidate",
+            "tag": tag,
+            "version": tag,
+            "host_arch": arch,
             "nix_ld": state,
             "sha256": expected[f"{arch}-unknown-linux-musl"]["sha256"],
             "resolved_path": "/home/alice/.local/bin/clud",
@@ -446,30 +449,37 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
     ]
     distros = [
         {
-            "mode": "candidate", "tag": tag, "version": tag,
-            "host_arch": arch, "distro": distro,
+            "mode": "candidate",
+            "tag": tag,
+            "version": tag,
+            "host_arch": arch,
+            "distro": distro,
             "sha256": expected[f"{arch}-unknown-linux-musl"]["sha256"],
             "resolved_path": "/home/alice/.local/bin/clud",
         }
         for distro, arch in (
-            ("archlinux", "x86_64"), ("alpine", "x86_64"),
-            ("ubuntu", "x86_64"), ("ubuntu", "aarch64"),
-            ("debian", "x86_64"), ("debian", "aarch64"),
-            ("fedora", "x86_64"), ("fedora", "aarch64"),
+            ("archlinux", "x86_64"),
+            ("alpine", "x86_64"),
+            ("ubuntu", "x86_64"),
+            ("ubuntu", "aarch64"),
+            ("debian", "x86_64"),
+            ("debian", "aarch64"),
+            ("fedora", "x86_64"),
+            ("fedora", "aarch64"),
         )
     ]
     require_guest_evidence(nixos, distros, expected, "candidate", tag)
     for index in range(len(nixos)):
         with pytest.raises(ValueError, match="missing"):
             require_guest_evidence(
-                nixos[:index] + nixos[index + 1:], distros, expected, "candidate", tag
+                nixos[:index] + nixos[index + 1 :], distros, expected, "candidate", tag
             )
     with pytest.raises(ValueError, match="missing"):
         require_guest_evidence([*nixos[:-1], nixos[0]], distros, expected, "candidate", tag)
     for index in range(len(distros)):
         with pytest.raises(ValueError, match="missing"):
             require_guest_evidence(
-                nixos, distros[:index] + distros[index + 1:], expected, "candidate", tag
+                nixos, distros[:index] + distros[index + 1 :], expected, "candidate", tag
             )
     with pytest.raises(ValueError, match="missing"):
         require_guest_evidence(nixos, [*distros[:-1], distros[0]], expected, "candidate", tag)
@@ -568,7 +578,11 @@ def test_public_release_installs_by_name(installer_target, tmp_path: Path) -> No
     older_installer = {}
     if mode == "released":
         assert_public_latest_install(
-            binary, env, destination, version, digest,
+            binary,
+            env,
+            destination,
+            version,
+            digest,
             Path(os.environ["CLUD_PUBLIC_EVIDENCE"]).with_suffix(".latest.terminal.log"),
         )
         older_installer = assert_older_installer_discovery(

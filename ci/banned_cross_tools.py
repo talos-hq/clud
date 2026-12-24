@@ -182,9 +182,7 @@ BANNED_INSTALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "taiki-e/install-action: cargo-zigbuild",
-        re.compile(
-            r"taiki-e/install-action[^\n]*(?:\n(?!\s*-\s)[^\n]*){0,4}?\bcargo-zigbuild\b"
-        ),
+        re.compile(r"taiki-e/install-action[^\n]*(?:\n(?!\s*-\s)[^\n]*){0,4}?\bcargo-zigbuild\b"),
     ),
     # `tool:` written as a YAML block sequence puts the tool name on a `- `
     # line, which the step-boundary lookahead above deliberately refuses to
@@ -220,13 +218,11 @@ BANNED_INSTALLS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "ziglang dependency declaration",
-        re.compile(r'''["']ziglang(?:[<>=!~^,\w.*+-]+)?["']'''),
+        re.compile(r"""["']ziglang(?:[<>=!~^,\w.*+-]+)?["']"""),
     ),
     (
         "python -m ziglang",
-        re.compile(
-            r'''\b(?:python(?:3(?:\.\d+)?)?|sys\.executable)["',\s]+-m["',\s]+ziglang\b'''
-        ),
+        re.compile(r"""\b(?:python(?:3(?:\.\d+)?)?|sys\.executable)["',\s]+-m["',\s]+ziglang\b"""),
     ),
     ("pip install ziglang", re.compile(r"pip3?\s+install\s+[^\n]*\bziglang\b")),
     ("brew install zig", re.compile(r"brew\s+install\s+[^\n]*\bzig(?:lang)?\b")),

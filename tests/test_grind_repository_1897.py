@@ -31,17 +31,22 @@ def probe(tmp_path: Path, classify: dict | None = None, **fields: object) -> dic
     config.write_text(json.dumps({"args": args, "classify": classify}), encoding="utf-8")
     result = process.run(
         ["node", str(PROBE), str(WORKFLOW), str(config)],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-@pytest.mark.parametrize("fields", [
-    {"github_repo": "fork/project"},
-    {"plan": {"repo": "fork/project"}},
-    {"github_repo": "Fork/Project", "plan": {"repo": "fork/project"}},
-])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"github_repo": "fork/project"},
+        {"plan": {"repo": "fork/project"}},
+        {"github_repo": "Fork/Project", "plan": {"repo": "fork/project"}},
+    ],
+)
 def test_classification_receives_explicit_forge_identity(tmp_path: Path, fields: dict) -> None:
     result = probe(tmp_path, **fields)
     assert "error" not in result, result
@@ -51,15 +56,18 @@ def test_classification_receives_explicit_forge_identity(tmp_path: Path, fields:
     assert f"GitHub repository: {expected}" in prompt, prompt
 
 
-@pytest.mark.parametrize("fields", [
-    {},
-    {"github_repo": "fork/project", "plan": {"repo": "upstream/project"}},
-    {"github_repo": "/absolute/checkout"},
-    {"github_repo": ""},
-    {"github_repo": None},
-    {"github_repo": "fork/.."},
-    {"github_repo": "https://REDACT-ME@github.com/fork/project"},
-])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"github_repo": "fork/project", "plan": {"repo": "upstream/project"}},
+        {"github_repo": "/absolute/checkout"},
+        {"github_repo": ""},
+        {"github_repo": None},
+        {"github_repo": "fork/.."},
+        {"github_repo": "https://REDACT-ME@github.com/fork/project"},
+    ],
+)
 def test_missing_invalid_or_conflicting_identity_stops_before_any_agent(
     tmp_path: Path, fields: dict
 ) -> None:
@@ -78,41 +86,63 @@ def test_missing_repository_points_at_a_stale_router_skill(tmp_path: Path) -> No
 
 
 def test_watcher_timeout_is_not_an_arbitrary_two_observation_cutoff() -> None:
-    text = (ROOT / "crates/clud-bin/assets/skills/grind-land/SKILL.md").read_text(
-        encoding="utf-8"
-    )
+    text = (ROOT / "crates/clud-bin/assets/skills/grind-land/SKILL.md").read_text(encoding="utf-8")
     assert "a second timeout is `gave_up`" not in text
     assert "A second\n     watchdog stop is `gave_up`" not in text
     assert "same CI" in text
 
 
-@pytest.mark.parametrize(("pipeline", "roles"), [
-    ("staged", {"grind-prework", "grind-planner", "grind-editor", "grind-reviewer",
-                "grind-integrator", "grind-lander", "grind-chaperone"}),
-    ("worker", {"grind-prework", "grind-worker", "grind-lander", "grind-chaperone"}),
-])
+@pytest.mark.parametrize(
+    ("pipeline", "roles"),
+    [
+        (
+            "staged",
+            {
+                "grind-prework",
+                "grind-planner",
+                "grind-editor",
+                "grind-reviewer",
+                "grind-integrator",
+                "grind-lander",
+                "grind-chaperone",
+            },
+        ),
+        ("worker", {"grind-prework", "grind-worker", "grind-lander", "grind-chaperone"}),
+    ],
+)
 def test_every_workflow_role_receives_the_selected_repository(
     tmp_path: Path, pipeline: str, roles: set[str]
 ) -> None:
     result = probe(
-        tmp_path, planOnly=False, mode="sequential", github_repo="fork/project",
-        plan={"schema": "grind-plan/v1", "run_id": "1897", "meta": "10",
-              "repo": "fork/project", "stages": []},
+        tmp_path,
+        planOnly=False,
+        mode="sequential",
+        github_repo="fork/project",
+        plan={
+            "schema": "grind-plan/v1",
+            "run_id": "1897",
+            "meta": "10",
+            "repo": "fork/project",
+            "stages": [],
+        },
         feature={"branch": "feature", "worktree": str(tmp_path), "pr": "34"},
-        feature_merge="auto", pipeline=pipeline,
+        feature_merge="auto",
+        pipeline=pipeline,
     )
     assert "error" not in result, result
     calls = [item for item in result["prompts"] if "role" in item]
     assert {item["role"] for item in calls} == roles, result
     for item in calls:
         assert "GitHub repository: fork/project" in item["prompt"], item
-        starts = list(re.finditer(
-            r"\bgh (?:pr|issue|label) (?:view|edit|comment|create|merge|ready)\b",
-            item["prompt"],
-        ))
+        starts = list(
+            re.finditer(
+                r"\bgh (?:pr|issue|label) (?:view|edit|comment|create|merge|ready)\b",
+                item["prompt"],
+            )
+        )
         for index, match in enumerate(starts):
             end = starts[index + 1].start() if index + 1 < len(starts) else len(item["prompt"])
-            assert "--repo fork/project" in item["prompt"][match.start():end], item
+            assert "--repo fork/project" in item["prompt"][match.start() : end], item
     feature = next(item for item in calls if item["label"] == "land:feature")
     commands = re.findall(r"(?m)^\d+\. (gh .+)$", feature["prompt"])
     assert len(commands) == 2, feature
@@ -123,9 +153,15 @@ def test_every_workflow_role_receives_the_selected_repository(
 
 def isolated_env(tmp_path: Path) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("CLUD_")}
-    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), CLUD_HOOK_HOME=str(tmp_path),
-               CLUD_SKIP_RM_IDENTITY="1", CLUD_NO_UNLOCK="1", CLUD_SERVER_SETTINGS="0",
-               CLAUDE_CODE_SESSION_ID="1897-regression")
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        CLUD_HOOK_HOME=str(tmp_path),
+        CLUD_SKIP_RM_IDENTITY="1",
+        CLUD_NO_UNLOCK="1",
+        CLUD_SERVER_SETTINGS="0",
+        CLAUDE_CODE_SESSION_ID="1897-regression",
+    )
     return env
 
 
@@ -133,13 +169,22 @@ def scan_role(tmp_path: Path, role: str, command: str) -> process.CompletedProce
     facts = tmp_path / ".clud/tmp/grind/1897-regression.json"
     facts.parent.mkdir(parents=True, exist_ok=True)
     facts.write_text(json.dumps({"meta": "10", "mode": "sequential"}), encoding="utf-8")
-    payload = {"hook_event_name": "PreToolUse", "session_id": "1897-regression",
-               "agent_type": role, "tool_name": "Bash",
-               "tool_input": {"command": command}, "cwd": str(tmp_path)}
+    payload = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "1897-regression",
+        "agent_type": role,
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": str(tmp_path),
+    }
     return process.run(
         [os.environ["CLUD_TEST_BINARY"], "__cmd-scan", "--event", "PreToolUse"],
-        input=json.dumps(payload), env=isolated_env(tmp_path), cwd=tmp_path,
-        capture_output=True, text=True, timeout=20,
+        input=json.dumps(payload),
+        env=isolated_env(tmp_path),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
 
 
@@ -152,8 +197,10 @@ def test_documented_scoped_reads_reach_the_real_hook(tmp_path: Path, role: str) 
 
 
 def test_prework_preserves_parentheses_and_keeps_meta_scope(tmp_path: Path) -> None:
-    command = ("printf '%s' 'plan (keep parentheses)' | "
-               "gh issue comment 10 --repo fork/project --body-file -")
+    command = (
+        "printf '%s' 'plan (keep parentheses)' | "
+        "gh issue comment 10 --repo fork/project --body-file -"
+    )
     result = scan_role(tmp_path, "grind-prework", command)
     assert result.returncode == 0, result.stdout + result.stderr
     denied = scan_role(tmp_path, "grind-prework", command.replace("comment 10", "comment 11"))
@@ -163,9 +210,21 @@ def test_prework_preserves_parentheses_and_keeps_meta_scope(tmp_path: Path) -> N
 def test_grind_facts_cli_preserves_files_after_the_separator(tmp_path: Path) -> None:
     binary = os.environ["CLUD_TEST_BINARY"]
     result = process.run(
-        [binary, "grind-facts", "task", "--checkout", str(tmp_path), "--",
-         "src/a.rs", "-leading.rs"],
-        env=isolated_env(tmp_path), cwd=tmp_path, capture_output=True, text=True, timeout=20,
+        [
+            binary,
+            "grind-facts",
+            "task",
+            "--checkout",
+            str(tmp_path),
+            "--",
+            "src/a.rs",
+            "-leading.rs",
+        ],
+        env=isolated_env(tmp_path),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     facts = json.loads((tmp_path / ".clud/tmp/grind/1897-regression.json").read_text())
@@ -178,8 +237,14 @@ def test_lander_command_targets_the_fork_instead_of_the_upstream_default(tmp_pat
         ["git", "remote", "add", "origin", "https://github.com/fork/project.git"],
         ["git", "remote", "add", "upstream", "https://github.com/upstream/project.git"],
     ]:
-        setup = process.run(argv, cwd=tmp_path, env=isolated_env(tmp_path),
-                            capture_output=True, text=True, timeout=5)
+        setup = process.run(
+            argv,
+            cwd=tmp_path,
+            env=isolated_env(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         assert setup.returncode == 0, setup.stderr
     text = (ROOT / "crates/clud-bin/assets/skills/grind-land/SKILL.md").read_text()
     snippets = re.findall(r"(?<!`)`([^`]+)`(?!`)", text, re.DOTALL)
@@ -199,20 +264,27 @@ def test_lander_command_targets_the_fork_instead_of_the_upstream_default(tmp_pat
         "default = upstream.removeprefix('https://github.com/').removesuffix('.git')\n"
         "args = sys.argv[1:]\n"
         "repo = args[args.index('--repo') + 1] if '--repo' in args else default\n"
-        "print(json.dumps({'repo': repo, 'args': args}))\n", encoding="utf-8",
+        "print(json.dumps({'repo': repo, 'args': args}))\n",
+        encoding="utf-8",
     )
     result = process.run(
-        [sys.executable, str(fixture), *words[1:]], cwd=tmp_path,
-        capture_output=True, text=True, timeout=5,
+        [sys.executable, str(fixture), *words[1:]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["repo"] == "fork/project"
     unscoped = list(words[1:])
     index = unscoped.index("--repo")
-    del unscoped[index:index + 2]
+    del unscoped[index : index + 2]
     control = process.run(
-        [sys.executable, str(fixture), *unscoped], cwd=tmp_path,
-        capture_output=True, text=True, timeout=5,
+        [sys.executable, str(fixture), *unscoped],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=5,
     )
     assert control.returncode == 0, control.stderr
     assert json.loads(control.stdout)["repo"] == "upstream/project"
@@ -221,14 +293,29 @@ def test_lander_command_targets_the_fork_instead_of_the_upstream_default(tmp_pat
 def test_repeated_bounded_observations_resume_the_same_ci_until_green(tmp_path: Path) -> None:
     """Controlled procedure execution, without a model or GitHub requests."""
     harness = ROOT / "tests/fixtures/gh_watch_harness.py"
-    args = [sys.executable, str(harness), "--", "123", "--repo", "zackees/clud",
-            "--require", ".*", "--no-cancel", "--timeout", "540"]
+    args = [
+        sys.executable,
+        str(harness),
+        "--",
+        "123",
+        "--repo",
+        "zackees/clud",
+        "--require",
+        ".*",
+        "--no-cancel",
+        "--timeout",
+        "540",
+    ]
     for scenario, expected in [("timeout", 4), ("timeout", 4), ("green", 0)]:
         env = isolated_env(tmp_path)
-        env.update(GH_WATCH_SCENARIO=scenario, GH_WATCH_CLUD_BINARY=os.environ["CLUD_TEST_BINARY"],
-                   GH_WATCH_CANCEL_LOG=str(tmp_path / "cancels"))
-        result = process.run(args, env=env, cwd=tmp_path,
-                             capture_output=True, text=True, timeout=15)
+        env.update(
+            GH_WATCH_SCENARIO=scenario,
+            GH_WATCH_CLUD_BINARY=os.environ["CLUD_TEST_BINARY"],
+            GH_WATCH_CANCEL_LOG=str(tmp_path / "cancels"),
+        )
+        result = process.run(
+            args, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15
+        )
         assert result.returncode == expected, result.stdout + result.stderr
     logs = sorted((tmp_path / ".clud/logs/pr-merge-watch/zackees__clud").glob("*.jsonl"))
     assert len(logs) == 3
@@ -241,13 +328,19 @@ def test_repeated_bounded_observations_resume_the_same_ci_until_green(tmp_path: 
 
 # #1830: identical input flipped a lone child between bug and feature.
 def _classify(children: list[dict], groups: list[dict]) -> dict:
-    return {"confident": True, "children": children, "groups": groups,
-            "order": [c["id"] for c in children]}
+    return {
+        "confident": True,
+        "children": children,
+        "groups": groups,
+        "order": [c["id"] for c in children],
+    }
 
 
 def test_a_lone_child_always_takes_the_bug_track(tmp_path: Path) -> None:
-    reply = _classify([{"id": "12", "track": "feature", "group": "docs", "read": True}],
-                      [{"name": "docs", "independent": True, "children": ["12"]}])
+    reply = _classify(
+        [{"id": "12", "track": "feature", "group": "docs", "read": True}],
+        [{"name": "docs", "independent": True, "children": ["12"]}],
+    )
     result = probe(tmp_path, classify=reply, github_repo="fork/project")["result"]
     assert result["lines"] == ["#12 bug → main"], result
     assert result["classification"]["groups"] == []
@@ -256,9 +349,12 @@ def test_a_lone_child_always_takes_the_bug_track(tmp_path: Path) -> None:
 def test_an_unread_feature_takes_the_bug_track_and_a_read_one_stays(tmp_path: Path) -> None:
     goals = [{"id": n, "title": "t", "brief": "b"} for n in ("12", "13")]
     reply = _classify(
-        [{"id": "12", "track": "feature", "group": "g", "read": False},
-         {"id": "13", "track": "feature", "group": "g", "read": True}],
-        [{"name": "g", "independent": True, "children": ["12", "13"]}])
+        [
+            {"id": "12", "track": "feature", "group": "g", "read": False},
+            {"id": "13", "track": "feature", "group": "g", "read": True},
+        ],
+        [{"name": "g", "independent": True, "children": ["12", "13"]}],
+    )
     result = probe(tmp_path, classify=reply, goals=goals, github_repo="fork/project")["result"]
     assert result["lines"] == ["#12 bug → main", "#13 feature → grind/meta-10-g"], result
     assert result["classification"]["groups"][0]["children"] == ["13"]

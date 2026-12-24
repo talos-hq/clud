@@ -25,22 +25,22 @@ def runner(tmp_path: Path) -> tuple[dict[str, str], Path]:
     log = tmp_path / "commands"
     uv = tools / "uv"
     uv.write_text(
-        '#!/usr/bin/env bash\n'
+        "#!/usr/bin/env bash\n"
         'printf "uv %s\\n" "$*" >> "$LOG"\n'
         'case "$1" in\n'
         '  sync) [[ " $* " != *" --offline "* ]] ;;\n'
-        '  export)\n'
+        "  export)\n"
         '    if [[ "${MOCK_UV_COLOR:-}" == always && " $* " != *" --color never "* ]]; then\n'
         '      printf "\\033[32m"\n'
-        '    fi\n'
-        '    echo locked-requirements ;;\n'
+        "    fi\n"
+        "    echo locked-requirements ;;\n"
         '  pip) [[ "${FAIL_MIRROR:-0}" == 0 ]] ;;\n'
-        'esac\n',
+        "esac\n",
         encoding="utf-8",
     )
     python = tools / "python"
     python.write_text(
-        '#!/usr/bin/env bash\n'
+        "#!/usr/bin/env bash\n"
         'if [[ "$1" != -m ]]; then exec "$REAL_PYTHON" "$@"; fi\n'
         'printf "pip %s\\n" "$*" >> "$LOG"\n'
         'if [[ "${FAIL_DOWNLOAD:-0}" != 0 ]]; then exit 1; fi\n'
@@ -91,9 +91,7 @@ def test_cold_slot_exports_plain_requirements_with_forced_color(runner, tmp_path
 
 def test_failed_download_keeps_regular_sync_available(runner, tmp_path: Path) -> None:
     env, log = runner
-    process.run(
-        ["bash", str(SCRIPT)], cwd=tmp_path, env=env | {"FAIL_DOWNLOAD": "1"}, check=True
-    )
+    process.run(["bash", str(SCRIPT)], cwd=tmp_path, env=env | {"FAIL_DOWNLOAD": "1"}, check=True)
     assert log.read_text(encoding="utf-8").splitlines()[-1].startswith("uv sync --frozen")
     assert not list((tmp_path / "assets").glob("*.tar"))
 
@@ -113,9 +111,7 @@ def test_invalid_archive_is_replaced_under_lock(runner, tmp_path: Path) -> None:
 
 def test_failed_mirror_install_falls_back_to_regular_sync(runner, tmp_path: Path) -> None:
     env, log = runner
-    process.run(
-        ["bash", str(SCRIPT)], cwd=tmp_path, env=env | {"FAIL_MIRROR": "1"}, check=True
-    )
+    process.run(["bash", str(SCRIPT)], cwd=tmp_path, env=env | {"FAIL_MIRROR": "1"}, check=True)
     commands = log.read_text(encoding="utf-8").splitlines()
     assert any(cmd.startswith("uv pip sync ") for cmd in commands)
     assert commands[-1].startswith("uv sync --frozen")
@@ -138,8 +134,7 @@ def test_vcs_requirement_splits_out_of_require_hashes_wheelhouse(tmp_path: Path)
     (tmp_path / "uv.lock").write_text("lock-with-vcs\n", encoding="utf-8")
     log = tmp_path / "commands"
     prooft_line = (
-        "prooft @ git+https://github.com/forge-ci/prooft"
-        "@a129070b29dfc05fddd4efe39fb151e584c03451"
+        "prooft @ git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
     )
     exported = (
         "cmake==4.3.2 \\\n"
@@ -153,37 +148,37 @@ def test_vcs_requirement_splits_out_of_require_hashes_wheelhouse(tmp_path: Path)
     (tmp_path / "exported.txt").write_text(exported, encoding="utf-8")
     uv = tools / "uv"
     uv.write_text(
-        '#!/usr/bin/env bash\n'
+        "#!/usr/bin/env bash\n"
         'printf "uv %s\\n" "$*" >> "$LOG"\n'
         'case "$1" in\n'
         '  sync) [[ " $* " != *" --offline "* ]] ;;\n'
         '  export) cat "$EXPORTED" ;;\n'
-        '  pip)\n'
+        "  pip)\n"
         '    if [[ "$2" == "sync" ]]; then\n'
         '      req="${!#}"\n'
         '      if grep -q "git+" "$req"; then\n'
         '        echo "ERROR: VCS line leaked into hashed sync" >&2\n'
-        '        exit 1\n'
-        '      fi\n'
+        "        exit 1\n"
+        "      fi\n"
         '    elif [[ "$2" == "install" ]]; then\n'
         '      req="${!#}"\n'
         '      grep -q "prooft @ git+" "$req" || exit 1\n'
         '      if [[ "${FAIL_DIRECT:-0}" != 0 ]]; then exit 1; fi\n'
-        '    fi\n'
-        '    ;;\n'
-        'esac\n',
+        "    fi\n"
+        "    ;;\n"
+        "esac\n",
         encoding="utf-8",
     )
     python = tools / "python"
     python.write_text(
-        '#!/usr/bin/env bash\n'
+        "#!/usr/bin/env bash\n"
         'if [[ "$1" != -m ]]; then exec "$REAL_PYTHON" "$@"; fi\n'
         'printf "pip %s\\n" "$*" >> "$LOG"\n'
         'req="${@: -3:1}"\n'
         'if grep -q "git+" "$req"; then\n'
         '  echo "ERROR: Cannot verify hashes for VCS requirements" >&2\n'
-        '  exit 1\n'
-        'fi\n'
+        "  exit 1\n"
+        "fi\n"
         'grep -q "cmake==4.3.2" "$req" || exit 1\n'
         'grep -q "pytest==8.3.5" "$req" || exit 1\n'
         'touch "${!#}/cmake-4.3.2-py3-none-manylinux.whl"\n',

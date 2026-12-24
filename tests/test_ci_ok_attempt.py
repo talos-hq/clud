@@ -24,10 +24,21 @@ def _guard() -> str:
     return "\n".join(line[12:] for line in lines[:end])
 
 
-@pytest.mark.parametrize("conclusion", [
-    "failure", "cancelled", "timed_out", "startup_failure", "action_required",
-    "success", "skipped", None, "empty", "api-error",
-])
+@pytest.mark.parametrize(
+    "conclusion",
+    [
+        "failure",
+        "cancelled",
+        "timed_out",
+        "startup_failure",
+        "action_required",
+        "success",
+        "skipped",
+        None,
+        "empty",
+        "api-error",
+    ],
+)
 def test_attempt_guard_rejects_bad_jobs_outside_needs(conclusion: str | None) -> None:
     # Put the extra job past page one's boundary; it has no needs entry.
     jobs = [{"name": "selected", "conclusion": "success"}] * 100
@@ -61,7 +72,9 @@ process.env.GITHUB_RUN_ATTEMPT = '2';
     # Hang ceiling only: node start-up is slow on a loaded runner.
     result = process.run(
         ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
 
@@ -127,7 +140,9 @@ process.env.HEAD_SHA = '8f417566e4a09d8d9e745c2e8b55baf20c9d9370';
     harness = harness.replace("JOBS", json.dumps(jobs))
     result = process.run(
         ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
 
@@ -171,6 +186,8 @@ process.env.HEAD_SHA = '8f417566e4a09d8d9e745c2e8b55baf20c9d9370';
     harness = harness.replace("JOBS", json.dumps(jobs))
     result = process.run(
         ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr

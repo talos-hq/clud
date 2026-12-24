@@ -25,6 +25,7 @@ from ._daemon_helpers import (
 
 pytestmark = pytest.mark.integration
 
+
 def test_detached_session_registers_daemon_pid_in_handover_registry(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:

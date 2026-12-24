@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from running_process import RunningProcess
 
@@ -200,10 +200,32 @@ def _rust_lane() -> tuple[Step, ...]:
     )
 
 
+OutcomeKind = Literal["ok", "command_failed", "worker_fault"]
+
+
+def classify_outcome(code: int, *, worker_fault: bool = False) -> OutcomeKind:
+    """Classify a lint/attestation exit under GEN-036's typed taxonomy."""
+    if code == 0:
+        return "ok"
+    return "worker_fault" if worker_fault else "command_failed"
+
+
+def _wait_rc(proc: RunningProcess) -> int:
+    code = proc.wait()
+    return code if isinstance(code, int) else 1
+
+
+def _py_static_lane(python: str) -> tuple[Step, ...]:
+    """Fast Python & shell static lane (`GATE-020`, `GATE-021`, `GEN-036`)."""
+    return (Step((python, "ci/lint.py", "--static-only", "--attested-rustfmt")),)
+
+
 def lanes(python: str = sys.executable) -> dict[str, tuple[Step, ...]]:
-    """Every lane in ci-attestations.yml, by name, in run order."""
-    del python
-    return {"rust": _rust_lane()}
+    """Every lane in ci-attestations.yml, by name, ordered cheapest-first (GEN-036)."""
+    return {
+        "py-static": _py_static_lane(python),
+        "rust": _rust_lane(),
+    }
 
 
 def _run_step(step: Step, env: dict[str, str]) -> tuple[int, list[str]]:
@@ -211,11 +233,11 @@ def _run_step(step: Step, env: dict[str, str]) -> tuple[int, list[str]]:
     if not step.dylint_guard:
         return process.run(list(step.argv), cwd=ROOT / step.cwd, env=env).returncode, []
     proc = RunningProcess(list(step.argv), cwd=ROOT / step.cwd, env=env)
-    lines = []
+    lines: list[str] = []
     for line in proc.line_iter(timeout=None):
         print(line, flush=True)
         lines.append(line)
-    return proc.wait(), lines
+    return _wait_rc(proc), lines
 
 
 def _guarded_step(
@@ -271,6 +293,11 @@ class LaneResult:
     code: int
     secs: int
     reused: bool = False
+    outcome_kind: OutcomeKind = "ok"
+
+    def __post_init__(self) -> None:
+        if self.code != 0 and self.outcome_kind == "ok":
+            object.__setattr__(self, "outcome_kind", classify_outcome(self.code))
 
 
 LEDGER_DIR = "prooft-ledger"
@@ -315,13 +342,27 @@ def run_remote_soldr_host_lint(
             handle.write(line + "\n")
             handle.flush()
             lines.append(line)
-    code = proc.wait()
+    code = _wait_rc(proc)
     secs = int(time.monotonic() - started)
+    worker_fault = code != 0 and any(
+        marker in line
+        for line in lines
+        for marker in (
+            "lost the connection to the soldr daemon",
+            "connection refused",
+            "timed out",
+            "EX_TEMPFAIL",
+        )
+    )
+    outcome = classify_outcome(code, worker_fault=worker_fault)
     verdict = "passed" if code == 0 else f"FAILED (exit {code})"
-    print(f"attest: remote soldr lint {verdict} in {secs} s; log {log}", flush=True)
+    print(
+        f"attest: remote soldr lint {verdict} in {secs} s (outcome_kind={outcome}); log {log}",
+        flush=True,
+    )
     if code != 0:
         print("\n".join(f"  [remote-soldr] {line}" for line in lines[-40:]), flush=True)
-        return [LaneResult(name, code, secs) for name in covered], [
+        return [LaneResult(name, code, secs, outcome_kind=outcome) for name in covered], [
             name for name in todo if name not in REMOTE_SOLDR_LANES
         ]
     remaining = [name for name in todo if name not in REMOTE_SOLDR_LANES]
@@ -368,14 +409,18 @@ def run_lane_child(name: str, log_dir: Path = LOG_DIR) -> LaneResult:
         for line in proc.line_iter(timeout=None):
             handle.write(line + "\n")
             handle.flush()
-    code = proc.wait()
+    code = _wait_rc(proc)
     secs = int(time.monotonic() - started)
+    outcome = classify_outcome(code)
     verdict = "passed" if code == 0 else f"FAILED (exit {code})"
-    print(f"attest: lane {name} {verdict} in {secs} s; log {log}", flush=True)
+    print(
+        f"attest: lane {name} {verdict} in {secs} s (outcome_kind={outcome}); log {log}",
+        flush=True,
+    )
     if code != 0:
         tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
         print("\n".join(f"  [{name}] {line}" for line in tail), flush=True)
-    return LaneResult(name, code, secs)
+    return LaneResult(name, code, secs, outcome_kind=outcome)
 
 
 def _run_todo_lanes(
@@ -385,12 +430,26 @@ def _run_todo_lanes(
     run: Callable[[str], LaneResult],
     remote_soldr: bool,
     root: Path,
+    fail_fast: bool = True,
 ) -> list[LaneResult]:
+    """Run fast static lanes before heavy Rust lanes; stop early on fail-fast (GEN-036)."""
+    results: list[LaneResult] = []
+    fast_lanes = [name for name in todo if name == "py-static"]
+    heavy_lanes = [name for name in todo if name != "py-static"]
+    if fast_lanes:
+        fast_results = run_lanes(fast_lanes, parallel=False, run=run)
+        results.extend(fast_results)
+        if fail_fast and any(r.code != 0 for r in fast_results):
+            return results
     remote_results: list[LaneResult] = []
-    remaining: Sequence[str] = todo
-    if remote_soldr and root == ROOT and todo:
-        remote_results, remaining = run_remote_soldr_host_lint(todo)
-    return [*remote_results, *run_lanes(remaining, parallel=parallel, run=run)]
+    remaining: Sequence[str] = heavy_lanes
+    if remote_soldr and root == ROOT and heavy_lanes:
+        remote_results, remaining = run_remote_soldr_host_lint(heavy_lanes)
+        results.extend(remote_results)
+        if fail_fast and any(r.code != 0 for r in remote_results):
+            return results
+    results.extend(run_lanes(remaining, parallel=parallel, run=run))
+    return results
 
 
 def run_lanes(
@@ -443,6 +502,7 @@ def attest(
     run: Callable[[str], LaneResult] = run_lane_child,
     ledger_root: Path | None = None,
     remote_soldr: bool = False,
+    fail_fast: bool = True,
 ) -> int:
     """Run the lanes, then stamp HEAD once per lane that passed.
 
@@ -471,7 +531,12 @@ def attest(
     ledger = DirLedger(ledger_dir(root) if ledger_root is None else ledger_root)
     reused, todo = _partition_lanes(names, policy, valid_gates, keys, ledger, time.time())
     todo_results = _run_todo_lanes(
-        todo, parallel=parallel, run=run, remote_soldr=remote_soldr, root=root
+        todo,
+        parallel=parallel,
+        run=run,
+        remote_soldr=remote_soldr,
+        root=root,
+        fail_fast=fail_fast,
     )
     results = [*reused, *todo_results]
     if repo.commit().sha != before or not repo.git.is_clean():
@@ -516,8 +581,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return exec_lane(args[1], table[args[1]])
     serial = "--serial" in args
+    fail_fast = "--no-fail-fast" not in args
     remote_soldr = "--remote-soldr" in args or os.environ.get("CLUD_ATTEST_SOLDR_REMOTE") == "1"
-    args = [arg for arg in args if arg not in ("--serial", "--remote-soldr")]
+    args = [
+        arg
+        for arg in args
+        if arg not in ("--serial", "--remote-soldr", "--fail-fast", "--no-fail-fast")
+    ]
     unknown = [name for name in args if name not in table]
     if unknown:
         print(
@@ -525,7 +595,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    return attest(args or list(table), parallel=not serial, remote_soldr=remote_soldr)
+    return attest(
+        args or list(table),
+        parallel=not serial,
+        remote_soldr=remote_soldr,
+        fail_fast=fail_fast,
+    )
 
 
 if __name__ == "__main__":

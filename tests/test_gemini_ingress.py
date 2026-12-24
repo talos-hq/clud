@@ -26,16 +26,12 @@ def _clud_binary() -> Path:
     configured = os.environ.get("CLUD_TEST_BINARY")
     if configured:
         return Path(configured)
-    candidate = (
-        Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
-    )
+    candidate = Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
     assert candidate.is_file(), f"clud test binary not found at {candidate}"
     return candidate
 
 
-def _translate(
-    request: dict[str, object], *extra: str
-) -> process.CompletedProcess[object]:
+def _translate(request: dict[str, object], *extra: str) -> process.CompletedProcess[object]:
     return process.run(
         [str(_clud_binary()), "__claude-gemini-translate", *extra],
         input=json.dumps(request),
@@ -55,9 +51,7 @@ def test_messages_request_becomes_a_generate_content_request() -> None:
                 {"role": "user", "content": "hi"},
                 {
                     "role": "assistant",
-                    "content": (
-                        [{"type": "text", "text": "hello"}]
-                    ),
+                    "content": ([{"type": "text", "text": "hello"}]),
                 },
             ],
         },
@@ -268,6 +262,4 @@ def test_the_http_stream_frames_name_their_event() -> None:
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.startswith("event: message_start\ndata: {")
     assert "event: content_block_delta\ndata: " in completed.stdout
-    assert completed.stdout.rstrip().endswith(
-        "event: message_stop\ndata: {\"type\":\"message_stop\"}"
-    )
+    assert completed.stdout.rstrip().endswith('event: message_stop\ndata: {"type":"message_stop"}')

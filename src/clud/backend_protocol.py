@@ -321,6 +321,11 @@ class SessionEvent:
                 result = BackendResult.from_wire(data)
         return cls(_optional(fields, "turn_id", str), raw_line, result, fields)
 
+    @property
+    def seq(self) -> int | None:
+        raw = self.wire.get("seq")
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) else None
+
     def text_fragments(self) -> tuple[str, ...]:
         if self.result and self.result.response is not None:
             return (self.result.response,)

@@ -137,9 +137,7 @@ def _handler_class(log_path: Path) -> type[BaseHTTPRequestHandler]:  # noqa: C90
                 self._json(
                     200,
                     {
-                        "data": [
-                            {"id": WIRE_MODEL, "display_name": "Fixture", "type": "model"}
-                        ],
+                        "data": [{"id": WIRE_MODEL, "display_name": "Fixture", "type": "model"}],
                         "has_more": False,
                     },
                 )
@@ -304,8 +302,7 @@ def _turn(
         messages = [
             request
             for request in requests
-            if request["method"] == "POST"
-            and request["path"].split("?", 1)[0] == "/v1/messages"
+            if request["method"] == "POST" and request["path"].split("?", 1)[0] == "/v1/messages"
         ]
         # A reused `--session-id` makes the harness exit with "Session ID ... is
         # already in use" and send nothing at all, which would otherwise read as
@@ -420,9 +417,8 @@ def test_per_turn_effort_is_injected_only_with_the_capability_env(tmp_path: Path
         first_conversation = _conversation(first["body"]["messages"])
         second_conversation = _conversation(second["body"]["messages"])
         assert len(second_conversation) > len(first_conversation), label
-        assert (
-            json.dumps(second_conversation[: len(first_conversation)])
-            == json.dumps(first_conversation)
+        assert json.dumps(second_conversation[: len(first_conversation)]) == json.dumps(
+            first_conversation
         ), label
 
         appended = _appended_control(second["body"]["messages"])

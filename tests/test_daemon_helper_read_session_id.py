@@ -118,10 +118,7 @@ class _EarlyExitAfterLines:
 def test_early_exit_reports_seen_stderr_lines_and_describe() -> None:
     # #3407: read_session_id used to drop collected `seen` lines on early exit,
     # leaving only `last_line=''` and hiding the actual failure reason.
-    describe_text = (
-        "--- daemon-events.jsonl (tail) ---\n"
-        '{"op":"daemon_test_max_lifetime_expired"}'
-    )
+    describe_text = '--- daemon-events.jsonl (tail) ---\n{"op":"daemon_test_max_lifetime_expired"}'
     with pytest.raises(AssertionError) as failure:
         read_session_id(
             _EarlyExitAfterLines(),

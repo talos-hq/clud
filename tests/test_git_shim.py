@@ -73,9 +73,7 @@ def _env(tmp_path: Path, alias: Path, **targets: Path) -> dict[str, str]:
 
 
 def _run(argv: list[str], env: dict[str, str], cwd: Path):
-    return process.run(
-        argv, env=env, cwd=str(cwd), capture_output=True, text=True, timeout=30
-    )
+    return process.run(argv, env=env, cwd=str(cwd), capture_output=True, text=True, timeout=30)
 
 
 def _records(tmp_path: Path) -> list[dict]:
@@ -230,7 +228,8 @@ def test_windows_git_alias_relays_and_records(tmp_path: Path) -> None:
     result = _run([str(shim), "clone", "https://github.com/zackees/clud"], env, tmp_path)
     assert result.returncode == 0, result
     assert json.loads(recorded.read_text(encoding="utf-8")) == [
-        "clone", "https://github.com/zackees/clud",
+        "clone",
+        "https://github.com/zackees/clud",
     ]
     records = _records(tmp_path)
     assert [(r["tool"], r["exit_code"]) for r in records] == [("git", 0)]

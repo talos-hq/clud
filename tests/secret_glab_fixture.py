@@ -1,4 +1,5 @@
 """An isolated GitLab API for the real CLI credential-consumer acceptance test."""
+
 from __future__ import annotations
 
 import json
@@ -15,18 +16,30 @@ TOKEN = "glpat-FAKE_NATIVE_GLAB_CREDENTIAL_CANARY"
 def environment(root: Path, source: Path) -> dict[str, str]:
     # Never let a real account or proxy override this fixture's saved token.
     excluded = {"OAUTH_TOKEN", "CI_JOB_TOKEN", "API_PROTOCOL", "PROXY", "CHECK_UPDATE"}
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("GITLAB_", "GLAB_")) and key not in excluded}
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GITLAB_", "GLAB_")) and key not in excluded
+    }
     home = root / "home"
     home.mkdir()
-    env.update({
-        "HOME": str(home), "USERPROFILE": str(home),
-        "GLAB_CONFIG_DIR": str(root / "glab-config"), "GLAB_CHECK_UPDATE": "false",
-        "GLAB_DEBUG": "false", "GLAB_DEBUG_HTTP": "false", "GLAB_PROXY": "",
-        "GIT_CONFIG_GLOBAL": str(root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
-        "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
-        "CLUD_INTEGRATION_TESTS": "1", "CLUD_TEST_SECRET_PROMPT_FILE": str(source),
-    })
+    env.update(
+        {
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "GLAB_CONFIG_DIR": str(root / "glab-config"),
+            "GLAB_CHECK_UPDATE": "false",
+            "GLAB_DEBUG": "false",
+            "GLAB_DEBUG_HTTP": "false",
+            "GLAB_PROXY": "",
+            "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+            "CLUD_INTEGRATION_TESTS": "1",
+            "CLUD_TEST_SECRET_PROMPT_FILE": str(source),
+        }
+    )
     return env
 
 

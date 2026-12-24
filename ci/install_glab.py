@@ -1,4 +1,5 @@
 """Install a checksum-pinned real GitLab CLI for native secret acceptance."""
+
 from __future__ import annotations
 
 import argparse
@@ -55,7 +56,8 @@ def download(name: str) -> bytes:
 def zip_binary(payload: bytes, binary: str) -> bytes:
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         matches = [
-            entry for entry in archive.infolist()
+            entry
+            for entry in archive.infolist()
             if not entry.is_dir()
             and PurePosixPath(entry.filename.replace("\\", "/")).name == binary
         ]
@@ -71,8 +73,11 @@ def zip_binary(payload: bytes, binary: str) -> bytes:
 
 def tar_binary(payload: bytes, binary: str) -> bytes:
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
-        matches = [entry for entry in archive.getmembers()
-                   if entry.isfile() and PurePosixPath(entry.name).name == binary]
+        matches = [
+            entry
+            for entry in archive.getmembers()
+            if entry.isfile() and PurePosixPath(entry.name).name == binary
+        ]
         if len(matches) != 1 or matches[0].size > MAX_BYTES:
             raise ValueError("GitLab CLI archive must contain one bounded regular executable")
         stream = archive.extractfile(matches[0])

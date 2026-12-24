@@ -222,9 +222,7 @@ def test_stage_release_binaries_collects_or_fails_loudly(tmp_path: Path) -> None
         "clud-v2.8.86-aarch64-apple-darwin-symbols.tar.zst",
     ],
 )
-def test_dist_symbols_gate_rejects_debug_files_in_wheels(
-    tmp_path: Path, bad_member: str
-) -> None:
+def test_dist_symbols_gate_rejects_debug_files_in_wheels(tmp_path: Path, bad_member: str) -> None:
     wheel = tmp_path / "clud-2.8.86-py3-none-macosx_11_0_arm64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("clud/__init__.py", "__version__ = '2.8.86'\n")
@@ -244,9 +242,7 @@ def test_dist_symbols_gate_rejects_debug_files_in_wheels(
         "clud-2.8.86/clud-v2.8.86-x86_64-unknown-linux-gnu-symbols.tar.zst",
     ],
 )
-def test_dist_symbols_gate_rejects_debug_files_in_sdist(
-    tmp_path: Path, bad_member: str
-) -> None:
+def test_dist_symbols_gate_rejects_debug_files_in_sdist(tmp_path: Path, bad_member: str) -> None:
     sdist = tmp_path / "clud-2.8.86.tar.gz"
     payload = tmp_path / "payload"
     payload.write_bytes(b"debug")

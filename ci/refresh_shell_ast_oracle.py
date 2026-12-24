@@ -178,7 +178,7 @@ class Pseudonyms:
     """Replace every non-vocabulary identifier with a stable ``tN`` token."""
 
     def __init__(self, records: list[dict[str, Any]]) -> None:
-        self.vocabulary = set(VOCABULARY)
+        self.vocabulary: set[str] = set(VOCABULARY)
         self.names: dict[str, str] = {}
         for record in records:
             for stage in re.split(r"[;&|()`\n]|\$\(", record["command"]):
@@ -223,13 +223,11 @@ def scrub(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def write_fixture(records: list[dict[str, Any]], floor: float, path: Path) -> None:
     body = ",\n".join(json.dumps(record, ensure_ascii=False) for record in records)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        f'{{"floor": {floor}, "records": [\n{body}\n]}}\n', encoding="utf-8"
-    )
+    path.write_text(f'{{"floor": {floor}, "records": [\n{body}\n]}}\n', encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--projects", type=Path, default=Path.home() / ".claude/projects")
     parser.add_argument("--shim-logs", type=Path, default=Path.home() / ".clud/state/logs/shim")
     parser.add_argument("--floor", type=float, default=0.835)

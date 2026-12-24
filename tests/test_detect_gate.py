@@ -111,7 +111,7 @@ jobs:
 
 
 def test_shadow_input_keyed_repo_detects_shadow_and_branch_only(tmp_path: Path) -> None:
-    _write(tmp_path / "push", "#!/usr/bin/env bash\nexec python -m ci.push \"$@\"\n")
+    _write(tmp_path / "push", '#!/usr/bin/env bash\nexec python -m ci.push "$@"\n')
     _write(
         tmp_path / "ci/push.py",
         "# --draft --no-pr --replace-remote-head\n",

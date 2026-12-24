@@ -100,8 +100,10 @@ test = [
 ]
 dev = [
     { include-group = "test" },
+    "basedpyright>=1.29.0",
     "cmake>=3.26",
     "ruff>=0.8.0",
+    "shellcheck-py>=0.10.0.1",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
 # (or `./install --global`) which fetches the binary from
@@ -166,6 +168,12 @@ markers = [
     "real_claude: opt-in secret-free protocol fixtures using an installed Claude Code binary",
     "daemon: Tier 1 (#2356): runs a built clud/mock-agent binary or a daemon; excluded from `bash test --host`",
 ]
+
+[tool.basedpyright]
+typeCheckingMode = "basic"
+pythonVersion = "3.11"
+include = ["src", "ci"]
+extraPaths = [".", "src"]
 
 [tool.ruff]
 target-version = "py310"

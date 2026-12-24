@@ -380,9 +380,7 @@ def test_windows_restart_prefers_guarded_cli_launch(dr, monkeypatch):
     assert any("guarded CLI" in detail for detail in details)
 
 
-def test_windows_restart_falls_back_to_cli_when_direct_launch_is_unobserved(
-    dr, monkeypatch
-):
+def test_windows_restart_falls_back_to_cli_when_direct_launch_is_unobserved(dr, monkeypatch):
     desktop = r"C:\Program Files\Docker\Docker\Docker Desktop.exe"
     cli = dr.CompletedProcess(
         ["docker", "desktop", "start"], 0, stdout="Docker Desktop started\n", stderr=""
@@ -516,9 +514,7 @@ def test_windows_guard_is_detached_declared_daemon_and_self_invokes(dr, monkeypa
 
 
 def test_windows_guard_owns_cli_tree_until_docker_exits(dr, monkeypatch):
-    cli = dr.CompletedProcess(
-        ["docker", "desktop", "start"], 0, stdout="started", stderr=""
-    )
+    cli = dr.CompletedProcess(["docker", "desktop", "start"], 0, stdout="started", stderr="")
     calls = {}
     server_states = iter([True, True, False, True, False, False, False])
     released = []
@@ -529,15 +525,9 @@ def test_windows_guard_owns_cli_tree_until_docker_exits(dr, monkeypatch):
 
     monkeypatch.setattr(dr, "_run_windows_desktop_cli", run_cli)
     monkeypatch.setattr(dr, "_acquire_windows_guard_mutex", lambda: object())
-    monkeypatch.setattr(
-        dr, "_release_windows_guard_mutex", lambda handle: released.append(handle)
-    )
-    monkeypatch.setattr(
-        dr, "_windows_docker_process_identities", lambda **_kwargs: set()
-    )
-    monkeypatch.setattr(
-        dr, "_windows_server_ready", lambda **_kwargs: next(server_states)
-    )
+    monkeypatch.setattr(dr, "_release_windows_guard_mutex", lambda handle: released.append(handle))
+    monkeypatch.setattr(dr, "_windows_docker_process_identities", lambda **_kwargs: set())
+    monkeypatch.setattr(dr, "_windows_server_ready", lambda **_kwargs: next(server_states))
     monkeypatch.setattr(dr.time, "monotonic", lambda: 0.0)
     sleeps = []
     monkeypatch.setattr(dr.time, "sleep", sleeps.append)
@@ -573,12 +563,8 @@ def test_windows_guard_false_success_uses_direct_fallback(dr, monkeypatch):
     monkeypatch.setattr(dr, "_acquire_windows_guard_mutex", lambda: object())
     monkeypatch.setattr(dr, "_release_windows_guard_mutex", lambda _handle: None)
     monkeypatch.setattr(dr, "_run_windows_desktop_cli", lambda **_kwargs: cli)
-    monkeypatch.setattr(
-        dr, "_windows_docker_process_identities", lambda **_kwargs: set()
-    )
-    monkeypatch.setattr(
-        dr, "_windows_server_ready", lambda **_kwargs: next(server_states)
-    )
+    monkeypatch.setattr(dr, "_windows_docker_process_identities", lambda **_kwargs: set())
+    monkeypatch.setattr(dr, "_windows_server_ready", lambda **_kwargs: next(server_states))
     monkeypatch.setattr(dr, "_windows_docker_desktop_executable", lambda: desktop)
     monkeypatch.setattr(
         dr,
@@ -609,12 +595,8 @@ def test_windows_guard_cli_budget_leaves_direct_observation_time(dr, monkeypatch
     monkeypatch.setattr(dr, "_acquire_windows_guard_mutex", lambda: object())
     monkeypatch.setattr(dr, "_release_windows_guard_mutex", lambda _handle: None)
     monkeypatch.setattr(dr, "_run_windows_desktop_cli", run_cli)
-    monkeypatch.setattr(
-        dr, "_windows_docker_process_identities", lambda **_kwargs: set()
-    )
-    monkeypatch.setattr(
-        dr, "_windows_server_ready", lambda **_kwargs: next(server_states)
-    )
+    monkeypatch.setattr(dr, "_windows_docker_process_identities", lambda **_kwargs: set())
+    monkeypatch.setattr(dr, "_windows_server_ready", lambda **_kwargs: next(server_states))
     monkeypatch.setattr(dr, "_windows_docker_desktop_executable", lambda: desktop)
     monkeypatch.setattr(
         dr,
@@ -957,15 +939,11 @@ def test_engine_probe_states_are_not_collapsed(dr):
     the engine probe blamed the CLI when the engine was the sick part.
     """
     assert (
-        dr.classify_engine_message(
-            "Error response from daemon: 500 Internal Server Error"
-        )
+        dr.classify_engine_message("Error response from daemon: 500 Internal Server Error")
         == dr.ENGINE_SERVER_ERROR
     )
     assert (
-        dr.classify_engine_message(
-            "still waiting for linux/wsl init control API to respond"
-        )
+        dr.classify_engine_message("still waiting for linux/wsl init control API to respond")
         == dr.ENGINE_SERVER_ERROR
     )
     # The daemon genuinely being absent stays 'unreachable'.
@@ -1101,9 +1079,7 @@ def test_disk_plan_dismounts_the_surface_attached_vhd(dr):
         dismount = next(i for i, s in enumerate(plan) if "Dismount-DiskImage" in s)
         verify = next(i for i, s in enumerate(plan) if "Get-DiskImage" in s)
         mutate = next(
-            i
-            for i, s in enumerate(plan)
-            if ("remove " in s.lower() or "Optimize-VHD" in s)
+            i for i, s in enumerate(plan) if ("remove " in s.lower() or "Optimize-VHD" in s)
         )
         assert dismount < verify < mutate, action
 
@@ -1142,10 +1118,7 @@ def test_readiness_poll_emits_progress_and_supports_cold_start(dr):
         calls["n"] += 1
         return calls["n"] >= 3
 
-    assert (
-        dr.wait_for_docker(check, attempts=5, interval=0, sleep=lambda _: None, out=out)
-        is True
-    )
+    assert dr.wait_for_docker(check, attempts=5, interval=0, sleep=lambda _: None, out=out) is True
     text = out.getvalue()
     assert "waiting for the engine" in text
     assert "readiness attempt 1/5" in text
@@ -1335,9 +1308,7 @@ def test_guard_failure_still_reaches_the_direct_launch_fallback(dr, monkeypatch)
         return True, "launched Docker Desktop directly"
 
     monkeypatch.setattr(dr, "_launch_windows_docker_desktop", direct)
-    monkeypatch.setattr(
-        dr, "_wait_for_windows_desktop_launch", lambda check: "desktop observed"
-    )
+    monkeypatch.setattr(dr, "_wait_for_windows_desktop_launch", lambda check: "desktop observed")
 
     details = dr._execute_restart("Windows", hard=False)
 

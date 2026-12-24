@@ -48,7 +48,11 @@ def test_bind_mount_is_not_deleted() -> None:
 
     direct = process.run(
         [str(shim), "-" + "rf", str(mounted)],
-        cwd=str(root), env=refusal_env, capture_output=True, text=True, timeout=30,
+        cwd=str(root),
+        env=refusal_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert direct.returncode == 2, direct
     assert not stub_log.exists()
@@ -56,7 +60,11 @@ def test_bind_mount_is_not_deleted() -> None:
 
     ancestor = process.run(
         [str(shim), "-" + "rf", str(parent)],
-        cwd=str(root), env=env, capture_output=True, text=True, timeout=30,
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert ancestor.returncode != 0, ancestor
     assert sentinel.is_file()

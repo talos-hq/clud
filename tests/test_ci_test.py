@@ -88,9 +88,10 @@ def test_prepare_pytest_binaries_reuses_installed_clud(monkeypatch, tmp_path) ->
     assert env["CLUD_TEST_BINARY"] == str(installed_clud)
     # #1551: `clud-block-bad-cmd` is an alias of `clud`, linked beside it.
     guard = Path(env["CLUD_TEST_BLOCK_BAD_CMD_BINARY"])
-    assert guard.resolve() == installed_clud.with_name(
-        ci_test._binary_name("clud-block-bad-cmd")
-    ).resolve()
+    assert (
+        guard.resolve()
+        == installed_clud.with_name(ci_test._binary_name("clud-block-bad-cmd")).resolve()
+    )
     assert guard.samefile(installed_clud)
     assert env["CLUD_TEST_MOCK_AGENT_BINARY"] == str(mock_agent)
     assert captured == [["cargo", "build", "-p", "mock-agent"]]

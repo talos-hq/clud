@@ -54,8 +54,16 @@ def snap(watcher, head="aaa111", mergeable="MERGEABLE", merge_state="CLEAN", sta
     return watcher.PRSnapshot(527, state, mergeable, head, "main", "feat", merge_state)
 
 
-def gate(watcher, checks=(), *, head="aaa111", mergeable="MERGEABLE", merge_state="CLEAN",
-         runs=None, check_runs=None):
+def gate(
+    watcher,
+    checks=(),
+    *,
+    head="aaa111",
+    mergeable="MERGEABLE",
+    merge_state="CLEAN",
+    runs=None,
+    check_runs=None,
+):
     head_checks = None
     if runs is not None or check_runs is not None:
         head_checks = watcher.HeadChecks(list(check_runs or []), list(runs or []), [])
@@ -88,9 +96,7 @@ def env(watcher, tmp_path, monkeypatch):
     monkeypatch.setattr(watcher, "fetch_head_commit_message", lambda *a: "feat: x")
     monkeypatch.setattr(watcher, "fetch_head_workflow_runs", lambda *a: [])
     cancels: list[tuple] = []
-    monkeypatch.setattr(
-        watcher, "cancel_pr_runs", lambda *a, **k: cancels.append((a, k)) or 1
-    )
+    monkeypatch.setattr(watcher, "cancel_pr_runs", lambda *a, **k: cancels.append((a, k)) or 1)
     log = watcher.WatchLog.create(527, "zackees/clud", root=tmp_path)
     state = {"clock": clock, "cancels": cancels, "log": log, "polls": 0}
 
@@ -159,9 +165,7 @@ def test_a_check_app_registering_after_skip_ci_is_still_waited_for(
 
 
 def test_a_pr_adding_the_first_workflow_is_not_no_workflows(watcher, env, monkeypatch) -> None:
-    monkeypatch.setattr(
-        watcher, "fetch_workflow_presence", lambda repo, ref: ref != "main"
-    )
+    monkeypatch.setattr(watcher, "fetch_workflow_presence", lambda repo, ref: ref != "main")
     env["set_gates"](lambda n: gate(watcher))
     assert run(watcher, env, no_checks_grace=60) == watcher.EXIT_NO_CHECKS
     assert last(env, "no_checks")["reason"] == "empty_after_grace"
@@ -211,15 +215,14 @@ def test_grace_default_is_overridable_from_the_environment(watcher, monkeypatch)
 def test_checks_that_register_late_still_wait_then_go_green(watcher, env) -> None:
     # Empty for the first 30 s, then the check registers and passes.
     env["set_gates"](
-        lambda n: gate(watcher) if env["clock"].now - 1000.0 < 30
-        else gate(watcher, [green_row(watcher)])
+        lambda n: (
+            gate(watcher) if env["clock"].now - 1000.0 < 30 else gate(watcher, [green_row(watcher)])
+        )
     )
     assert run(watcher, env, no_checks_grace=60) == watcher.EXIT_GREEN
 
 
-def test_required_check_with_zero_runs_after_grace_stays_pending(
-    watcher, env, monkeypatch
-) -> None:
+def test_required_check_with_zero_runs_after_grace_stays_pending(watcher, env, monkeypatch) -> None:
     # #3017: a missing required check with no finished head runs stays pending
     # past the 60 s grace (self-hosted queues and `needs:` gates can register
     # minutes after the push); only --timeout or deterministic reasons end it.
@@ -236,8 +239,11 @@ def test_judge_keeps_missing_required_pending_until_runs_finish(watcher) -> None
     assert verdict.state == "pending"
     assert watcher.judge_check_runs([], [], "aaa111", {"lint"}).state == "pending"
     done_run = {
-        "id": 1, "head_sha": "aaa111", "event": "pull_request",
-        "status": "completed", "conclusion": "success",
+        "id": 1,
+        "head_sha": "aaa111",
+        "event": "pull_request",
+        "status": "completed",
+        "conclusion": "success",
     }
     assert watcher.judge_check_runs([], [done_run], "aaa111", {"lint"}).state == "never_reported"
 
@@ -256,9 +262,7 @@ def test_green_but_conflicting_exits_conflict_within_one_poll(watcher, env) -> N
     assert checks["merge_state_status"] == "DIRTY"
 
 
-def test_mergeable_unknown_is_transient_only_for_a_bounded_number_of_polls(
-    watcher, env
-) -> None:
+def test_mergeable_unknown_is_transient_only_for_a_bounded_number_of_polls(watcher, env) -> None:
     env["set_gates"](
         lambda n: gate(watcher, [green_row(watcher)], mergeable="UNKNOWN", merge_state="UNKNOWN")
     )
@@ -406,7 +410,8 @@ def test_kill_writes_a_final_exit_event_and_does_not_cancel(
     created: list = []
     real_create = watcher.WatchLog.create
     monkeypatch.setattr(
-        watcher.WatchLog, "create",
+        watcher.WatchLog,
+        "create",
         lambda *a, **k: created.append(real_create(*a, **k)) or created[-1],
     )
 
@@ -424,9 +429,7 @@ def test_kill_writes_a_final_exit_event_and_does_not_cancel(
     assert env["cancels"] == []
 
 
-def test_timeout_default_reads_the_callers_cap_from_the_environment(
-    watcher, monkeypatch
-) -> None:
+def test_timeout_default_reads_the_callers_cap_from_the_environment(watcher, monkeypatch) -> None:
     assert watcher.parse_args(["5"]).timeout == 3600
     monkeypatch.setenv("CLUD_PR_MERGE_WATCH_TIMEOUT", "540")
     assert watcher.parse_args(["5"]).timeout == 540
@@ -436,17 +439,30 @@ def test_timeout_default_reads_the_callers_cap_from_the_environment(
 
 
 def test_max_queued_exits_naming_jobs_and_labels(watcher, env, monkeypatch) -> None:
-    runs = [{
-        "id": 77, "status": "queued", "head_sha": "aaa111", "event": "pull_request",
-        "path": ".github/workflows/ci.yml", "name": "ci",
-        "created_at": "2000-01-01T00:00:00Z",
-    }]
-    check_runs = [{
-        "id": 1, "name": "mac", "status": "queued", "conclusion": None, "head_sha": "aaa111",
-        "details_url": "https://github.com/o/r/actions/runs/77/job/9",
-    }]
+    runs = [
+        {
+            "id": 77,
+            "status": "queued",
+            "head_sha": "aaa111",
+            "event": "pull_request",
+            "path": ".github/workflows/ci.yml",
+            "name": "ci",
+            "created_at": "2000-01-01T00:00:00Z",
+        }
+    ]
+    check_runs = [
+        {
+            "id": 1,
+            "name": "mac",
+            "status": "queued",
+            "conclusion": None,
+            "head_sha": "aaa111",
+            "details_url": "https://github.com/o/r/actions/runs/77/job/9",
+        }
+    ]
     monkeypatch.setattr(
-        watcher, "fetch_queued_jobs",
+        watcher,
+        "fetch_queued_jobs",
         lambda repo, run_id: [{"name": "mac", "labels": ["macos-15-xlarge"]}],
     )
     env["set_gates"](lambda n: gate(watcher, runs=runs, check_runs=check_runs))
@@ -456,14 +472,27 @@ def test_max_queued_exits_naming_jobs_and_labels(watcher, env, monkeypatch) -> N
 
 
 def test_queued_without_max_queued_keeps_waiting(watcher, env) -> None:
-    runs = [{
-        "id": 77, "status": "queued", "head_sha": "aaa111", "event": "pull_request",
-        "path": ".github/workflows/ci.yml", "name": "ci", "created_at": "2000-01-01T00:00:00Z",
-    }]
-    check_runs = [{
-        "id": 1, "name": "mac", "status": "queued", "conclusion": None, "head_sha": "aaa111",
-        "details_url": "https://github.com/o/r/actions/runs/77/job/9",
-    }]
+    runs = [
+        {
+            "id": 77,
+            "status": "queued",
+            "head_sha": "aaa111",
+            "event": "pull_request",
+            "path": ".github/workflows/ci.yml",
+            "name": "ci",
+            "created_at": "2000-01-01T00:00:00Z",
+        }
+    ]
+    check_runs = [
+        {
+            "id": 1,
+            "name": "mac",
+            "status": "queued",
+            "conclusion": None,
+            "head_sha": "aaa111",
+            "details_url": "https://github.com/o/r/actions/runs/77/job/9",
+        }
+    ]
     env["set_gates"](lambda n: gate(watcher, runs=runs, check_runs=check_runs))
     assert run(watcher, env, timeout=100) == watcher.EXIT_TIMEOUT
 

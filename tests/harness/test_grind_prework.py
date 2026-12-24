@@ -261,9 +261,15 @@ def _workflow(h: Harness, meta: str, goals: list[str], plan: dict[str, Any]) -> 
         "plan": plan,
         "goals": [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in goals],
     }
-    return {"tool_use": {"name": "Workflow", "input": {
-        "name": "grind-run", "args": {**STAGED, **args},
-    }}}
+    return {
+        "tool_use": {
+            "name": "Workflow",
+            "input": {
+                "name": "grind-run",
+                "args": {**STAGED, **args},
+            },
+        }
+    }
 
 
 def _script(

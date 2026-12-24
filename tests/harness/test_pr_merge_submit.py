@@ -23,20 +23,42 @@ HEAD = "a" * 40
     ],
 )
 def test_agent_submits_exact_head(
-    harness: Harness, queue: bool, draft: bool, queued: bool, head: str,
-    review: bool, fault: bool, expected: str, merged: bool, enqueued: bool,
+    harness: Harness,
+    queue: bool,
+    draft: bool,
+    queued: bool,
+    head: str,
+    review: bool,
+    fault: bool,
+    expected: str,
+    merged: bool,
+    enqueued: bool,
 ) -> None:
-    harness.write_gh_state({
-        "repo": "o/r", "issues": {}, "queue_branches": ["main"] if queue else [],
-        "requires_review": review, "fail": fault,
-        "prs": [{"number": 101, "state": "OPEN", "head_oid": head,
-                 "draft": draft, "queued": queued}],
-    })
+    harness.write_gh_state(
+        {
+            "repo": "o/r",
+            "issues": {},
+            "queue_branches": ["main"] if queue else [],
+            "requires_review": review,
+            "fail": fault,
+            "prs": [
+                {"number": 101, "state": "OPEN", "head_oid": head, "draft": draft, "queued": queued}
+            ],
+        }
+    )
     command = f"clud tool run github/pr_merge.py -- 101 --repo o/r --match-head-commit {HEAD}"
-    script = {"default_text": "DONE", "roles": [{"name": "main", "steps": [
-        {"tool_use": {"name": "Bash", "input": {"command": command}}},
-        {"text": "DONE"},
-    ]}]}
+    script = {
+        "default_text": "DONE",
+        "roles": [
+            {
+                "name": "main",
+                "steps": [
+                    {"tool_use": {"name": "Bash", "input": {"command": command}}},
+                    {"text": "DONE"},
+                ],
+            }
+        ],
+    }
     result = harness.run("Submit the specified pull request.", script)
     assert result.returncode == 0, result.stderr
     results = [item for request in result.requests for item in request.get("tool_results", [])]
@@ -50,8 +72,9 @@ def test_agent_submits_exact_head(
     calls = state["calls"]
     mutations = [call for call in calls if any("enqueuePullRequest" in arg for arg in call)]
     merges = [call for call in calls if call[:2] == ["pr", "merge"]]
-    assert len(mutations) == (1 if queue and not draft and not queued and head == HEAD
-                              and not fault else 0)
+    assert len(mutations) == (
+        1 if queue and not draft and not queued and head == HEAD and not fault else 0
+    )
     assert len(merges) == int(merged or (review and not queue))
     if mutations:
         assert f"sha={HEAD}" in mutations[0]
@@ -65,20 +88,36 @@ def test_agent_submits_exact_head(
 @pytest.mark.parametrize("queue", [True, False])
 def test_agent_enqueues_only_the_requested_repository(harness: Harness, queue: bool) -> None:
     def repository() -> dict:
-        return {"issues": {}, "queue_branches": ["main"] if queue else [], "prs": [
-            {"number": 101, "state": "OPEN", "head_oid": HEAD, "queued": False},
-        ]}
+        return {
+            "issues": {},
+            "queue_branches": ["main"] if queue else [],
+            "prs": [
+                {"number": 101, "state": "OPEN", "head_oid": HEAD, "queued": False},
+            ],
+        }
 
-    harness.write_gh_state({
-        "repo": "o/primary", "repositories": {
-            "o/primary": repository(), "o/sister": repository(),
-        },
-    })
+    harness.write_gh_state(
+        {
+            "repo": "o/primary",
+            "repositories": {
+                "o/primary": repository(),
+                "o/sister": repository(),
+            },
+        }
+    )
     command = f"clud tool run github/pr_merge.py -- 101 --repo o/sister --match-head-commit {HEAD}"
-    script = {"default_text": "DONE", "roles": [{"name": "main", "steps": [
-        {"tool_use": {"name": "Bash", "input": {"command": command}}},
-        {"text": "DONE"},
-    ]}]}
+    script = {
+        "default_text": "DONE",
+        "roles": [
+            {
+                "name": "main",
+                "steps": [
+                    {"tool_use": {"name": "Bash", "input": {"command": command}}},
+                    {"text": "DONE"},
+                ],
+            }
+        ],
+    }
     result = harness.run("Submit the specified pull request.", script)
     assert result.returncode == 0, result.stderr
     results = [item for request in result.requests for item in request.get("tool_results", [])]

@@ -141,8 +141,9 @@ class TestBackendSelection:
 
     def test_codex_flag(self, clud_binary: Path, mock_env: dict[str, str]) -> None:
         settings = json.loads(
-            (Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json")
-            .read_text(encoding="utf-8")
+            (
+                Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json"
+            ).read_text(encoding="utf-8")
         )
         expected_wire = settings["sections"]["codex"]["default_model"]
         expected_effort = settings["sections"]["codex"]["default_effort"]
@@ -545,24 +546,52 @@ class TestCodexBridgeForeground:
         ],
     )
     def test_6_1_launch_reaches_the_selected_wire_model(
-        self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path,
-        fake_responses: _FakeResponsesServer, model: str, wire: str, discovery: str,
+        self,
+        clud_binary: Path,
+        mock_env: dict[str, str],
+        tmp_path: Path,
+        fake_responses: _FakeResponsesServer,
+        model: str,
+        wire: str,
+        discovery: str,
     ) -> None:
         env = mock_env.copy()
         env["CLUD_INTEGRATION_TESTS"] = "1"
         env["CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL"] = fake_responses.base_url
         dry = _run(
-            clud_binary, "--dry-run", "--codex", "--harness", "claude",
-            "--model", model, "--effort", "high", "-p", "hello", env=env,
+            clud_binary,
+            "--dry-run",
+            "--codex",
+            "--harness",
+            "claude",
+            "--model",
+            model,
+            "--effort",
+            "high",
+            "-p",
+            "hello",
+            env=env,
         )
         assert dry.returncode == 0, dry.stderr
         plan = json.loads(dry.stdout)
         model_index = plan["command"].index("--model")
         assert plan["command"][model_index + 1] == discovery
         result = _run(
-            clud_binary, "--codex", "--harness", "claude", "--subprocess",
-            "--model", model, "--effort", "high", "-p", "hello", "--",
-            "--mock-codex-bridge-probe", str(tmp_path / "sol-6-1-probe.json"), env=env,
+            clud_binary,
+            "--codex",
+            "--harness",
+            "claude",
+            "--subprocess",
+            "--model",
+            model,
+            "--effort",
+            "high",
+            "-p",
+            "hello",
+            "--",
+            "--mock-codex-bridge-probe",
+            str(tmp_path / "sol-6-1-probe.json"),
+            env=env,
         )
         assert result.returncode == 0, result.stderr
         assert len(fake_responses.requests) == 1
@@ -700,8 +729,16 @@ class TestCodexBridgeForeground:
             assert plan["codex_model_source"] == source
             if expected == "gpt-6.4-astra":
                 invalid = _run(
-                    clud_binary, "--dry-run", "--codex", "--harness", "claude",
-                    "--effort", "none", "-p", "hello", env=env,
+                    clud_binary,
+                    "--dry-run",
+                    "--codex",
+                    "--harness",
+                    "claude",
+                    "--effort",
+                    "none",
+                    "-p",
+                    "hello",
+                    env=env,
                 )
                 assert invalid.returncode != 0
                 assert "none" in invalid.stderr
@@ -1051,8 +1088,9 @@ class TestCodexBridgeForeground:
         # after travelling the whole path, so it is the assertion that would
         # catch an unintended change to what the user is charged.
         settings = json.loads(
-            (Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json")
-            .read_text(encoding="utf-8")
+            (
+                Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json"
+            ).read_text(encoding="utf-8")
         )
         expected_wire = settings["sections"]["codex"]["default_model"]
         expected_effort = settings["sections"]["codex"]["default_effort"]
@@ -1118,8 +1156,9 @@ class TestCodexBridgeForeground:
         _, _, body = fake_responses.requests[0].partition(b"\r\n\r\n")
         sent = json.loads(body)
         settings = json.loads(
-            (Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json")
-            .read_text(encoding="utf-8")
+            (
+                Path(__file__).resolve().parents[2] / "crates/clud-bin/assets/server-settings.json"
+            ).read_text(encoding="utf-8")
         )
         expected_wire = settings["sections"]["codex"]["families"]["sol"]
         # Offline / pre-merge mock_env has no codex app-server and uses the
@@ -1321,9 +1360,7 @@ class TestCommandPrompts:
         assert "git fetch" in prompt
         assert "rebase" in prompt.lower()
 
-    def test_fix_command(
-        self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
-    ) -> None:
+    def test_fix_command(self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path) -> None:
         result = _run(clud_binary, "fix", env=mock_env, cwd=_tiny_git_repo(tmp_path))
         assert result.returncode == 0
         report = _parse_agent_report(result)

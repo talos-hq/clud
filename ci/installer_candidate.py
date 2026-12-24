@@ -113,7 +113,8 @@ def build_fixture(artifacts: Path, output: Path, source_sha: str, version: str) 
         raise ValueError("public prior-release catalog has changed identity")
     prior = next(
         (
-            row for row in public["releases"]
+            row
+            for row in public["releases"]
             if row["version"] == "2.8.13" and version_key(row["version"]) < version_key(version)
         ),
         None,
@@ -202,9 +203,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "verify-artifact":
         print(
-            json.dumps(
-                verify_artifact(args.directory, args.target, args.source_sha, args.version)
-            )
+            json.dumps(verify_artifact(args.directory, args.target, args.source_sha, args.version))
         )
         return
     if args.command == "build-fixture":

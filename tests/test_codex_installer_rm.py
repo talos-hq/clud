@@ -87,9 +87,9 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path, Path]:
     curl = launcher / "curl"
     curl.write_text(
         "#!/bin/sh\n"
-        "for arg do case \"$arg\" in http://*|https://*) "
+        'for arg do case "$arg" in http://*|https://*) '
         "echo 'network disabled' >&2; exit 99;; esac; done\n"
-        "exec /usr/bin/curl \"$@\"\n",
+        'exec /usr/bin/curl "$@"\n',
         encoding="utf-8",
     )
     curl.chmod(0o755)
@@ -108,13 +108,9 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path, Path]:
     return home, env, temporary, launcher, script
 
 
-def _run_installer(
-    tmp_path: Path, env: dict[str, str], route: str
-) -> process.CompletedProcess:
+def _run_installer(tmp_path: Path, env: dict[str, str], route: str) -> process.CompletedProcess:
     binary = Path(os.environ.get("CLUD_TEST_BINARY", "/build/target/debug/clud"))
-    route_args = (
-        ["--no-daemon"] if route == "foreground" else ["--experimental-daemon-centralized"]
-    )
+    route_args = ["--no-daemon"] if route == "foreground" else ["--experimental-daemon-centralized"]
     return process.run(
         [str(binary), "--codex", *route_args, "--subprocess", "-p", "update"],
         cwd=str(tmp_path),

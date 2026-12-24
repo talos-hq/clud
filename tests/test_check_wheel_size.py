@@ -56,9 +56,7 @@ def test_a_wheel_under_the_cap_passes(tmp_path: Path, capsys) -> None:
     assert "OK:" in capsys.readouterr().err
 
 
-def test_a_wheel_over_the_cap_fails_and_names_both_numbers(
-    tmp_path: Path, capsys
-) -> None:
+def test_a_wheel_over_the_cap_fails_and_names_both_numbers(tmp_path: Path, capsys) -> None:
     """A size failure has to be actionable from the log alone.
 
     #1017's failure said nothing at all -- the upload just errored and the

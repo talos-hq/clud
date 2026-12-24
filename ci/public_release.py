@@ -112,9 +112,7 @@ def _github_rollback_failures(bad: dict, latest: dict, prior: dict) -> list[str]
     failures: list[str] = []
     bad_label = f"candidate release {bad.get('tag_name')!r} (id={bad.get('id')!r})"
     if bad.get("prerelease") is not True:
-        failures.append(
-            f"{bad_label} prerelease expected True, observed {bad.get('prerelease')!r}"
-        )
+        failures.append(f"{bad_label} prerelease expected True, observed {bad.get('prerelease')!r}")
     if bad.get("draft"):
         failures.append(f"{bad_label} draft expected False, observed {bad.get('draft')!r}")
     if latest.get("id") != prior["prior_id"]:
@@ -356,11 +354,9 @@ def verify_prerelease_command(tag: str, native_dir: Path, prior_path: Path, outp
         if asset["name"] == "installer-candidate-manifest.json"
     )
     candidate_catalog = json.loads(public_bytes(catalog_url, 8 * 1024 * 1024))
-    if (
-        candidate_catalog["channels"].get("candidate") != version
-        or candidate_catalog["channels"].get("latest-stable")
-        != prior["prior_tag"].removeprefix("v")
-    ):
+    if candidate_catalog["channels"].get("candidate") != version or candidate_catalog[
+        "channels"
+    ].get("latest-stable") != prior["prior_tag"].removeprefix("v"):
         raise ValueError("candidate catalog moved the stable pointer")
     save(output, snapshot)
     print(
@@ -393,11 +389,9 @@ def verify_promoted_command(snapshot: dict) -> None:
     require_promoted(release_by_tag(snapshot["tag"]), snapshot)
     latest = api("releases/latest")
     catalog, _digest = public_catalog()
-    if (
-        latest.get("id") != snapshot["release_id"]
-        or catalog.get("channels", {}).get("latest-stable")
-        != snapshot["tag"].removeprefix("v")
-    ):
+    if latest.get("id") != snapshot["release_id"] or catalog.get("channels", {}).get(
+        "latest-stable"
+    ) != snapshot["tag"].removeprefix("v"):
         raise ValueError("public stable pointer has not reached the promoted release")
 
 
@@ -479,9 +473,7 @@ def _wait_github_rollback(
 def _fetch_pages_pair(
     *, cache_bust: str | None = None
 ) -> tuple[dict, dict[str, str], dict, dict[str, str]]:
-    install_cat, _d1, install_meta = public_catalog_with_meta(
-        url=ONLINE_URL, cache_bust=cache_bust
-    )
+    install_cat, _d1, install_meta = public_catalog_with_meta(url=ONLINE_URL, cache_bust=cache_bust)
     releases_cat, _d2, releases_meta = public_catalog_with_meta(
         url=RELEASES_MANIFEST_URL, cache_bust=cache_bust
     )

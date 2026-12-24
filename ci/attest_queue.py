@@ -191,7 +191,7 @@ def _report(decision: Decision, github_output: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     for flag in ("--base", "--queue-head", "--queue-ref", "--pr-head"):
         parser.add_argument(flag, required=True)
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))

@@ -297,13 +297,17 @@ def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Pat
     destination.symlink_to(target)
     result = run_process(
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
-        env=isolated_env(home), capture_output=True, timeout=30, check=False,
+        env=isolated_env(home),
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert not destination.is_symlink()
-    assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(
-        clud_binary().read_bytes()
-    ).digest()
+    assert (
+        hashlib.sha256(destination.read_bytes()).digest()
+        == hashlib.sha256(clud_binary().read_bytes()).digest()
+    )
     assert hashlib.sha256(target.read_bytes()).digest() == original
     assert hashlib.sha256(cached.read_bytes()).digest() == original
     assert not destination.with_suffix(".clud-backup").exists()
@@ -324,14 +328,18 @@ def test_install_only_preserves_profiles_and_reports_activation(tmp_path: Path) 
     env["SHELL"] = required_shell("bash")
     result = run_process(
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
-        env=env, capture_output=True, timeout=30, check=False,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     destination = home / ".local" / "bin" / "clud"
     assert destination.is_file()
-    assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(
-        clud_binary().read_bytes()
-    ).digest()
+    assert (
+        hashlib.sha256(destination.read_bytes()).digest()
+        == hashlib.sha256(clud_binary().read_bytes()).digest()
+    )
     for path, content in profiles.items():
         assert path.read_bytes() == content
         assert path.stat().st_mode & 0o777 == 0o400
@@ -361,44 +369,62 @@ def test_install_only_preserves_windows_user_path(installer_target) -> None:
         except FileNotFoundError:
             after = None
         assert after == before
-    assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(
-        clud_binary().read_bytes()
-    ).digest()
+    assert (
+        hashlib.sha256(destination.read_bytes()).digest()
+        == hashlib.sha256(clud_binary().read_bytes()).digest()
+    )
     assert b"activation required" in result.stderr.lower()
     assert b"verified fresh name-based lookup" not in result.stderr
 
 
-@pytest.mark.parametrize(("flags", "status", "verified"), [
-    ([], "complete", True),
-    (["--no-modify-path"], "activation_required", False),
-])
+@pytest.mark.parametrize(
+    ("flags", "status", "verified"),
+    [
+        ([], "complete", True),
+        (["--no-modify-path"], "activation_required", False),
+    ],
+)
 def test_installer_json_reports_committed_state(installer_target, flags, status, verified) -> None:
     env, destination = installer_target
     result = run_first_install(
-        [str(clud_binary()), "--installer", "--install-current", "--yes", "--installer-json",
-         *flags],
+        [
+            str(clud_binary()),
+            "--installer",
+            "--install-current",
+            "--yes",
+            "--installer-json",
+            *flags,
+        ],
         env,
         destination,
     )
     report = installer_json(result, status, 0, True)
     assert report["activation_verified"] is verified
     assert Path(report["destination"]).resolve() == destination.resolve()
-    assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(
-        clud_binary().read_bytes()
-    ).digest()
+    assert (
+        hashlib.sha256(destination.read_bytes()).digest()
+        == hashlib.sha256(clud_binary().read_bytes()).digest()
+    )
     version = run_process([str(clud_binary()), "--version"], capture_output=True, check=True)
     assert report["version"] == version.stdout.decode().strip().split()[-1]
 
 
-@pytest.mark.parametrize(("flags", "status"), [
-    (["--install-current"], "refused"),
-    (["--install-version", "not-a-version", "--yes"], "failed"),
-])
+@pytest.mark.parametrize(
+    ("flags", "status"),
+    [
+        (["--install-current"], "refused"),
+        (["--install-version", "not-a-version", "--yes"], "failed"),
+    ],
+)
 def test_installer_json_distinguishes_refusal_and_failure(tmp_path, flags, status) -> None:
     home = tmp_path / "home"
     result = run_process(
         [str(clud_binary()), "--installer", "--installer-json", *flags],
-        env=isolated_env(home), input=b"", capture_output=True, timeout=15, check=False,
+        env=isolated_env(home),
+        input=b"",
+        capture_output=True,
+        timeout=15,
+        check=False,
     )
     report = installer_json(result, status, 2, False)
     assert report["activation_verified"] is False
@@ -418,9 +444,10 @@ def test_explicit_current_installs_verified_copy_offline(installer_target) -> No
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert destination.is_file(), result.stderr.decode(errors="replace")
-    assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(
-        clud_binary().read_bytes()
-    ).digest()
+    assert (
+        hashlib.sha256(destination.read_bytes()).digest()
+        == hashlib.sha256(clud_binary().read_bytes()).digest()
+    )
     repeat = run_process(
         [str(clud_binary()), "--installer", "--install-current", "--yes"],
         env=env,
@@ -710,9 +737,7 @@ def _build_loopback_catalog(
 
 
 @contextmanager
-def _loopback_installer_fixture(
-    binary: Path, older_version: str
-):
+def _loopback_installer_fixture(binary: Path, older_version: str):
     host_os, host_arch = _host_os_arch()
     sha256, size_bytes = _hash_file_sha256(binary)
     major = int(older_version.split(".", 1)[0])
@@ -786,13 +811,17 @@ def test_exact_older_release_downloads_selected_executable(installer_target) -> 
     # local loopback manifest + executable fixture so unit tests make zero live
     # external requests to talos-hq.github.io or github.com (#3411).
     binary = clud_binary()
-    version_out = run_process(
-        [str(binary), "--version"],
-        env=env,
-        capture_output=True,
-        timeout=15,
-        check=True,
-    ).stdout.decode("utf-8").strip()
+    version_out = (
+        run_process(
+            [str(binary), "--version"],
+            env=env,
+            capture_output=True,
+            timeout=15,
+            check=True,
+        )
+        .stdout.decode("utf-8")
+        .strip()
+    )
     assert version_out.startswith("clud "), version_out
     prior_version = version_out.removeprefix("clud ")
 
@@ -951,7 +980,8 @@ def test_explicit_menu_escape_through_conpty(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("cancel", ["\x1b", "\x03"])
 def test_first_run_offer_defaults_to_not_now_and_cancels_without_writes(
-    tmp_path: Path, cancel: str,
+    tmp_path: Path,
+    cancel: str,
 ) -> None:
     home = tmp_path / "untouched-home"
     env = isolated_env(home)
@@ -977,7 +1007,8 @@ def test_first_run_offer_defaults_to_not_now_and_cancels_without_writes(
 
 @pytest.mark.parametrize("opener_fails", [False, True])
 def test_browser_menu_uses_canonical_url_without_installing(
-    tmp_path: Path, opener_fails: bool,
+    tmp_path: Path,
+    opener_fails: bool,
 ) -> None:
     if not os.environ.get("CLUD_INSTALLER_CI_FIXTURE_DIR"):
         pytest.skip("requires the candidate's compile-time browser fixture")
@@ -989,7 +1020,9 @@ def test_browser_menu_uses_canonical_url_without_installing(
     env["CLUD_INSTALLER_CI_BROWSER_LOG"] = str(log)
     before = browser_user_path_snapshot()
     process = PseudoTerminalProcess(
-        [str(clud_binary()), "--installer"], env=env, capture=True,
+        [str(clud_binary()), "--installer"],
+        env=env,
+        capture=True,
     )
     page = "https://talos-hq.github.io/clud/install/index.html"
     try:

@@ -20,10 +20,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = (
-    ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker"
-    / "docker_recover.py"
-)
+SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker" / "docker_recover.py"
 
 
 @pytest.fixture(scope="module")
@@ -104,7 +101,8 @@ def test_every_healthy_state_refuses(mod, state):
 
 def test_an_unknown_state_refuses(mod):
     allowed, _reason = mod.wsl_service_recovery_gate(
-        mod.ServiceStatus(state=None, pid=4242), GOOD_BINARY)
+        mod.ServiceStatus(state=None, pid=4242), GOOD_BINARY
+    )
     assert not allowed
 
 
@@ -122,8 +120,7 @@ def test_a_mismatched_image_refuses(mod):
     """The SCM-reported binary must be the executable we expect, so a
     mis-registered or hijacked service name cannot redirect a privileged kill."""
     status = mod.ServiceStatus(state="STOP_PENDING", pid=4242)
-    allowed, reason = mod.wsl_service_recovery_gate(
-        status, r"C:\Windows\System32\svchost.exe")
+    allowed, reason = mod.wsl_service_recovery_gate(status, r"C:\Windows\System32\svchost.exe")
     assert not allowed
     assert "svchost.exe" in reason
 
@@ -141,12 +138,8 @@ def test_the_real_wsl_install_path_is_recognized(mod):
     so the first token is `C:\Program` and *every* genuine install would be
     refused forever. Caught by this test, not by reading."""
     assert mod.service_image_name(GOOD_BINARY) == "wslservice.exe"
-    assert mod.service_image_name(r"C:\Program Files\WSL\wslservice.exe -k x") == (
-        "wslservice.exe"
-    )
-    assert mod.service_image_name(r'"C:\Program Files\WSL\wslservice.exe"') == (
-        "wslservice.exe"
-    )
+    assert mod.service_image_name(r"C:\Program Files\WSL\wslservice.exe -k x") == ("wslservice.exe")
+    assert mod.service_image_name(r'"C:\Program Files\WSL\wslservice.exe"') == ("wslservice.exe")
 
 
 def test_a_quoted_binary_path_with_arguments_still_resolves(mod):
@@ -155,7 +148,8 @@ def test_a_quoted_binary_path_with_arguments_still_resolves(mod):
     install would be refused forever."""
     status = mod.ServiceStatus(state="STOP_PENDING", pid=4242)
     allowed, _reason = mod.wsl_service_recovery_gate(
-        status, '"C:\\Program Files\\WSL\\wslservice.exe" -k netsvcs')
+        status, '"C:\\Program Files\\WSL\\wslservice.exe" -k netsvcs'
+    )
     assert allowed
 
 
@@ -179,8 +173,14 @@ def test_the_elevated_command_is_scoped_to_kill_and_start(mod):
     assert "-Verb RunAs" in joined, "elevation must be a visible UAC prompt"
 
     for destructive in (
-        "--unregister", "wsl --shutdown", "Remove-Item", "diskpart",
-        "docker", "rm ", "del ", "format",
+        "--unregister",
+        "wsl --shutdown",
+        "Remove-Item",
+        "diskpart",
+        "docker",
+        "rm ",
+        "del ",
+        "format",
     ):
         assert destructive not in joined, (
             f"elevated command must never contain {destructive!r}: {joined}"
@@ -201,18 +201,14 @@ def test_the_elevated_command_embeds_an_absolute_running_process_path(mod, monke
     an elevated cmd.exe generally carries. A bare name would not resolve there,
     and `&&` would then skip the `sc start` this whole operation exists to do.
     """
-    monkeypatch.setattr(
-        mod.shutil, "which", lambda name: r"C:\venv\Scripts\running-process.exe"
-    )
+    monkeypatch.setattr(mod.shutil, "which", lambda name: r"C:\venv\Scripts\running-process.exe")
     joined = " ".join(mod.elevated_restart_command(4242))
 
     assert r"C:\venv\Scripts\running-process.exe" in joined
     assert "'running-process" not in joined, "must not rely on elevated PATH lookup"
 
 
-def test_recovery_refuses_before_prompting_when_running_process_is_missing(
-    mod, monkeypatch
-):
+def test_recovery_refuses_before_prompting_when_running_process_is_missing(mod, monkeypatch):
     """An approved UAC prompt that then fails is worse than an upfront refusal."""
     monkeypatch.setattr(mod.shutil, "which", lambda name: None)
 
@@ -233,8 +229,8 @@ def test_recovery_refuses_before_prompting_when_running_process_is_missing(
 
 def test_recovery_refuses_and_explains_when_the_service_is_healthy(mod, monkeypatch):
     monkeypatch.setattr(
-        mod, "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="RUNNING", pid=10), GOOD_BINARY))
+        mod, "query_wsl_service", lambda: (mod.ServiceStatus(state="RUNNING", pid=10), GOOD_BINARY)
+    )
     recovered, details = mod.recover_wsl_service()
     assert not recovered
     # The issue asks for the original diagnosis *and* each guarded decision in
@@ -257,8 +253,10 @@ def test_a_pid_that_changes_between_diagnosis_and_kill_aborts(mod, monkeypatch):
     monkeypatch.setattr(mod, "query_wsl_service", flapping)
     killed = []
     monkeypatch.setattr(
-        mod, "_elevated_wsl_service_restart",
-        lambda pid: (killed.append(pid), (True, "should not happen"))[1])
+        mod,
+        "_elevated_wsl_service_restart",
+        lambda pid: (killed.append(pid), (True, "should not happen"))[1],
+    )
 
     recovered, details = mod.recover_wsl_service()
     assert not recovered
@@ -268,11 +266,15 @@ def test_a_pid_that_changes_between_diagnosis_and_kill_aborts(mod, monkeypatch):
 
 def test_elevation_denial_is_reported_and_leaves_wsl_untouched(mod, monkeypatch):
     monkeypatch.setattr(
-        mod, "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY))
+        mod,
+        "query_wsl_service",
+        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY),
+    )
     monkeypatch.setattr(
-        mod, "_elevated_wsl_service_restart",
-        lambda pid: (False, "elevation was denied or the elevated command failed"))
+        mod,
+        "_elevated_wsl_service_restart",
+        lambda pid: (False, "elevation was denied or the elevated command failed"),
+    )
 
     recovered, details = mod.recover_wsl_service()
     assert not recovered
@@ -281,10 +283,13 @@ def test_elevation_denial_is_reported_and_leaves_wsl_untouched(mod, monkeypatch)
 
 def test_a_successful_restart_reports_running(mod, monkeypatch):
     monkeypatch.setattr(
-        mod, "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY))
+        mod,
+        "query_wsl_service",
+        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY),
+    )
     monkeypatch.setattr(
-        mod, "_elevated_wsl_service_restart", lambda pid: (True, "elevated recovery ran"))
+        mod, "_elevated_wsl_service_restart", lambda pid: (True, "elevated recovery ran")
+    )
     monkeypatch.setattr(mod, "_wait_for_wsl_service_running", lambda **_: True)
 
     recovered, details = mod.recover_wsl_service()
@@ -292,14 +297,15 @@ def test_a_successful_restart_reports_running(mod, monkeypatch):
     assert any("RUNNING" in d for d in details)
 
 
-def test_a_service_that_never_reaches_running_is_not_reported_as_recovered(
-    mod, monkeypatch
-):
+def test_a_service_that_never_reaches_running_is_not_reported_as_recovered(mod, monkeypatch):
     monkeypatch.setattr(
-        mod, "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY))
+        mod,
+        "query_wsl_service",
+        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY),
+    )
     monkeypatch.setattr(
-        mod, "_elevated_wsl_service_restart", lambda pid: (True, "elevated recovery ran"))
+        mod, "_elevated_wsl_service_restart", lambda pid: (True, "elevated recovery ran")
+    )
     monkeypatch.setattr(mod, "_wait_for_wsl_service_running", lambda **_: False)
 
     recovered, details = mod.recover_wsl_service()

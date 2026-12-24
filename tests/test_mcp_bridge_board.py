@@ -383,16 +383,12 @@ def test_subagent_status_preserves_own_worktree_git_facts_without_repeating_cwd(
     assert Path(card["worktree"]) == sub_repo.resolve()
 
 
-def test_board_agents_and_repos_forward_filters(
-    bridge, fake_api, fake_directory, tmp_path
-) -> None:
+def test_board_agents_and_repos_forward_filters(bridge, fake_api, fake_directory, tmp_path) -> None:
     del fake_directory
     target = tmp_path / "repo"
     target.mkdir()
     asyncio.run(
-        bridge.board_agents(
-            parent="boss", repo="talos-hq/clud", cwd=str(target), active_only=True
-        )
+        bridge.board_agents(parent="boss", repo="talos-hq/clud", cwd=str(target), active_only=True)
     )
     _, agents_path, _ = fake_api[-1]
     assert agents_path.startswith("/v1/board/agents?")
@@ -493,9 +489,7 @@ def test_board_read_sends_dedup_direct_and_wait_ms_for_default_cursor_only(
     assert int(wait_qs["wait_ms"][0]) <= int(bridge._BOARD_LONG_POLL_SLICE_SECONDS * 1000)
 
 
-def test_peek_unread_board_hint_reports_unread_without_consuming(
-    bridge, monkeypatch
-) -> None:
+def test_peek_unread_board_hint_reports_unread_without_consuming(bridge, monkeypatch) -> None:
     seen_paths: list[str] = []
 
     async def api(endpoint, method, path, body=None, headers=None):
@@ -530,9 +524,7 @@ def test_peek_unread_board_hint_reports_unread_without_consuming(
     assert bridge._board_cursor == 2
 
 
-def test_peek_unread_board_hint_ignores_broadcasts_from_older_daemon(
-    bridge, monkeypatch
-) -> None:
+def test_peek_unread_board_hint_ignores_broadcasts_from_older_daemon(bridge, monkeypatch) -> None:
     async def api(endpoint, method, path, body=None, headers=None):
         del endpoint, method, path, body, headers
         return 200, {

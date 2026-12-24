@@ -124,8 +124,7 @@ def decide_retry(
             should_retry=False,
             should_rollback=True,
             reason=(
-                f"bounded provisioning retry budget exhausted "
-                f"(attempt {attempt}/{max_attempts})"
+                f"bounded provisioning retry budget exhausted (attempt {attempt}/{max_attempts})"
             ),
         )
     joined = ", ".join(diagnosis.provisioning_cancellations)
@@ -242,8 +241,7 @@ def gate_command(initial_result: str, retry_eligible: str, retry_result: str) ->
         return 0
     if retry_eligible == "true" and retry_result == "success":
         print(
-            "Released acceptance passed on provisioning-cancellation retry; "
-            "no rollback required."
+            "Released acceptance passed on provisioning-cancellation retry; no rollback required."
         )
         return 0
     print(

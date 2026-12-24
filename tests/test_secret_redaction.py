@@ -6,9 +6,7 @@ from tests.test_hello import _run
 
 
 def test_free_openrouter_model_enables_redaction_and_selects_gateway() -> None:
-    result = _run(
-        "--dry-run", "--openrouter", "--model", "nvidia/nemotron-3-ultra-550b-a55b:free"
-    )
+    result = _run("--dry-run", "--openrouter", "--model", "nvidia/nemotron-3-ultra-550b-a55b:free")
     assert result.returncode == 0, result.stderr
     route = json.loads(result.stdout)["route"]
     assert route["redaction"]["enabled"] is True
@@ -29,7 +27,10 @@ def test_paid_model_defaults_off_and_explicit_redaction_selects_gateway() -> Non
 
 def test_explicit_disable_overrides_free_model_default() -> None:
     result = _run(
-        "--dry-run", "--openrouter", "--model", "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "--dry-run",
+        "--openrouter",
+        "--model",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
         "--no-redact-secrets",
     )
     assert result.returncode == 0, result.stderr

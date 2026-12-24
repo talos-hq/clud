@@ -744,8 +744,8 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     assert '"$VENV_PY" -m ci.cache_lockfile_changed' in maintenance
     assert "--lockfile-changed --max-deletes 50" in maintenance
     for job, expected_needs in (
-        ("lint", "needs: [static, cache-maint, lint-pool]"),
-        ("build-linux-x64", "needs: [static, cache-maint, pool-builds]"),
+        ("lint", "needs: [static, static-checks, cache-maint, lint-pool]"),
+        ("build-linux-x64", "needs: [static, static-checks, cache-maint, pool-builds]"),
     ):
         block = _job_block(text, job)
         assert expected_needs in block, job
@@ -778,7 +778,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "fallback: ubuntu-24.04" in lint_pool
     lint = _job_block(text, "lint")
     assert (
-        'runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || \'"ubuntu-24.04"\') }}'
+        "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '\"ubuntu-24.04\"') }}"
         in lint
     )
 
@@ -790,10 +790,10 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in build_pool
     assert "source: merge-queue" in build_pool
     assert "fallback: ubuntu-24.04" in build_pool
-    assert 'labels: \'["forge-darling"]\'' in build_pool
+    assert "labels: '[\"forge-darling\"]'" in build_pool
     assert "onboarded-labels: ${{ vars.FORGE_DARLING_LABELS }}" in build_pool
     assert "lease-job: test-macos-x64-darling" in build_pool
-    assert 'labels: \'["forge-kvm"]\'' in build_pool
+    assert "labels: '[\"forge-kvm\"]'" in build_pool
     assert "onboarded-labels: ${{ vars.FORGE_KVM_LABELS }}" in build_pool
     assert "lease-job: test-macos-x64-kvm" in build_pool
     build_lanes = {
@@ -811,7 +811,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     static_checks = _job_block(text, "static-checks")
     assert (
-        'runs-on: ${{ fromJSON(needs.pool-builds.outputs.static_checks || \'"ubuntu-24.04"\') }}'
+        "runs-on: ${{ fromJSON(needs.pool-builds.outputs.static_checks || '\"ubuntu-24.04\"') }}"
         in static_checks
     )
     for job, output_key in (
@@ -1018,8 +1018,7 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
         "&& needs.static.outputs.skip_test-linux-x64-unit != 'true') "
         "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' "
         "|| needs.static.outputs.run_linux_integration == 'true' "
-        "|| needs.static.outputs.run_linux_harness == 'true' }}"
-        in build
+        "|| needs.static.outputs.run_linux_harness == 'true' }}" in build
     )
     reusable = BUILD_YML.read_text(encoding="utf-8")
     publish_input = reusable.split("\n      publish-bundle:\n", 1)[1].split(

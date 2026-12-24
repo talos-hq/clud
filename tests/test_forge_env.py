@@ -533,9 +533,7 @@ def test_probe_relocates_cargo_home_when_registry_src_is_unwritable(
 
 
 @pytest.mark.parametrize("bad_slot", ["..", ".", ".lease", ".warm", "/.lease", "../escape"])
-def test_probe_rejects_traversal_and_reserved_slot_names(
-    tmp_path: Path, bad_slot: str
-) -> None:
+def test_probe_rejects_traversal_and_reserved_slot_names(tmp_path: Path, bad_slot: str) -> None:
     """R2-CL-02a: traversal / dotfile FORGE_SLOT_NAME falls back to a safe slot under root."""
     zccache_mount = tmp_path / "forge-zccache"
     zccache_mount.mkdir()

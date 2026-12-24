@@ -90,9 +90,10 @@ def test_rewrite_touches_only_its_section() -> None:
     }
     assert document["sections"]["model_contexts"] == {"new/model": 456}
     # Everything before the model_contexts key is byte-for-byte unchanged.
-    assert original.split(f'"{producer.SECTION_KEY}"')[0] == updated.split(
-        f'"{producer.SECTION_KEY}"'
-    )[0]
+    assert (
+        original.split(f'"{producer.SECTION_KEY}"')[0]
+        == updated.split(f'"{producer.SECTION_KEY}"')[0]
+    )
 
 
 def test_rewrite_is_idempotent_on_the_committed_document() -> None:

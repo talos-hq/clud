@@ -119,9 +119,7 @@ def _make_pe_with_imports(dll_names: list[str]) -> bytes:
     struct.pack_into("<I", pe, section_header_offset + 8, len(section_content))  # VirtualSize
     struct.pack_into("<I", pe, section_header_offset + 12, section_rva)  # VirtualAddress
     struct.pack_into("<I", pe, section_header_offset + 16, len(section_content))  # SizeOfRawData
-    struct.pack_into(
-        "<I", pe, section_header_offset + 20, section_raw_offset
-    )  # PointerToRawData
+    struct.pack_into("<I", pe, section_header_offset + 20, section_raw_offset)  # PointerToRawData
 
     # Section content.
     pe[section_raw_offset : section_raw_offset + len(section_content)] = section_content
@@ -143,9 +141,7 @@ def _make_pe_with_manifest(manifest: bytes) -> bytes:
     struct.pack_into("<II", section, root_dir + 16, 24, 0x80000000 | type_dir)
     struct.pack_into("<II", section, type_dir + 16, 1, 0x80000000 | name_dir)
     struct.pack_into("<II", section, name_dir + 16, 0x409, data_entry)
-    struct.pack_into(
-        "<IIII", section, data_entry, section_rva + payload, len(manifest), 0, 0
-    )
+    struct.pack_into("<IIII", section, data_entry, section_rva + payload, len(manifest), 0, 0)
 
     pe_header_offset = 0x40
     coff_offset = pe_header_offset + 4
@@ -157,9 +153,7 @@ def _make_pe_with_manifest(manifest: bytes) -> bytes:
     pe[0:2] = b"MZ"
     struct.pack_into("<I", pe, 0x3C, pe_header_offset)
     pe[pe_header_offset : pe_header_offset + 4] = PE_SIG
-    struct.pack_into(
-        "<HHIIIHH", pe, coff_offset, 0x8664, 1, 0, 0, 0, optional_header_size, 0
-    )
+    struct.pack_into("<HHIIIHH", pe, coff_offset, 0x8664, 1, 0, 0, 0, optional_header_size, 0)
     struct.pack_into("<H", pe, opt_offset, 0x20B)
     struct.pack_into("<I", pe, opt_offset + 108, 16)
     data_dirs_start = opt_offset + 112
@@ -279,11 +273,11 @@ def test_forbidden_imports_is_case_insensitive():
 
 
 def test_webterm_manifest_requires_common_controls_v6(tmp_path: Path):
-    manifest = b'''<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    manifest = b"""<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
       <dependency><dependentAssembly><assemblyIdentity
         type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
         processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
-      </dependentAssembly></dependency></assembly>'''
+      </dependentAssembly></dependency></assembly>"""
     assert has_common_controls_v6_manifest(_make_pe_with_manifest(manifest))
 
     wheel = tmp_path / "clud-2.0.0-py3-none-win_amd64.whl"

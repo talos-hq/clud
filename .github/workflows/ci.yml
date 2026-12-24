@@ -432,8 +432,16 @@ jobs:
       # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
       # `cargo fmt` runs inside the unified `lint` job (`soldr lint --check --cross-dylint`)
       # or is attested via `rust/all/lint`, so Static checks stays a fast pure-Python pass.
-      - name: Static checks
-        run: .venv/bin/python -m ci.lint --static-only --attested-rustfmt
+      - name: Ruff check
+        run: .venv/bin/python -m ruff check src tests ci
+      - name: Ruff complexity ratchet (C901)
+        run: .venv/bin/python -m ruff check --select C901 .
+      - name: Ruff format check
+        run: .venv/bin/python -m ruff format --check src tests ci
+      - name: Type check (basedpyright)
+        run: .venv/bin/python -m basedpyright
+      - name: Static checks and shellcheck
+        run: .venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools
 
   # ------------------------------------------------------------ cache-maint --
   # zackees/ci.yml CACHE-004 / rule CACHE-034: `[flow.main]` declares
@@ -545,10 +553,11 @@ jobs:
   # pushes, nightlies, and releases run it cleanly on the Dell self-hosted pool.
   lint:
     name: Lint
-    needs: [static, cache-maint, lint-pool]
+    needs: [static, static-checks, cache-maint, lint-pool]
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
@@ -885,15 +894,17 @@ jobs:
   build-linux-x64:
     name: Build linux-x64
     # The second of the two default-branch cache writers; `cache-maint` must
-    # precede it for the same reason it precedes `lint` (see above).
-    needs: [static, cache-maint, pool-builds]
+    # precede it for the same reason it precedes `lint` (see above), and
+    # `static-checks` gates heavy Rust compiles on fast Python/shell checks (GEN-036).
+    needs: [static, static-checks, cache-maint, pool-builds]
     # windows mode keeps these routine lanes too (#1652): without a merge
     # queue, CI OK green must imply Linux passed on the same head SHA.
     # `always() && !cancelled()` for the same reason as `lint` above: a
-    # skipped cache-maint (every non-push run) must not skip this writer.
+    # skipped cache-maint or reused static-checks must not skip this writer.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
           && needs.static.outputs.mode != '' }}
     uses: ./.github/workflows/_build-target.yml
@@ -1013,12 +1024,13 @@ jobs:
 
   build-windows-x64:
     name: Build windows-x64
-    needs: [static, pool-builds]
+    needs: [static, static-checks, pool-builds]
     # `windows` is the ci-windows iteration mode (#1310).
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'windows') }}
@@ -1065,12 +1077,13 @@ jobs:
   # the scarcest runner class, and a ~20 minute tax on every PR push.
   build-macos-arm:
     name: Build macos-arm
-    needs: [static, pool-builds]
+    needs: [static, static-checks, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml
@@ -1114,11 +1127,12 @@ jobs:
 
   build-linux-arm:
     name: Build linux-arm
-    needs: [static, pool-builds]
+    needs: [static, static-checks, pool-builds]
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
@@ -1166,11 +1180,12 @@ jobs:
 
   build-windows-arm:
     name: Build windows-arm
-    needs: [static, pool-builds]
+    needs: [static, static-checks, pool-builds]
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
@@ -1221,12 +1236,13 @@ jobs:
 
   build-macos-x64:
     name: Build macos-x64
-    needs: [static, pool-builds]
+    needs: [static, static-checks, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml

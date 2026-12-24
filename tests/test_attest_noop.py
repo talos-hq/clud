@@ -93,6 +93,7 @@ def test_lint_job_skips_only_when_attested_and_otherwise_runs(
     lint = _load("ci.yml")["jobs"]["lint"]
     context = {
         "needs.static.result": "success",
+        "needs.static-checks.result": "success",
         "needs.cache-maint.result": cache_maint,
         "needs.static.outputs.mode": "minimal",
         "needs.static.outputs.skip_lint": skip_lint,

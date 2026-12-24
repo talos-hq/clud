@@ -28,9 +28,7 @@ def _clud_binary() -> Path:
     configured = os.environ.get("CLUD_TEST_BINARY")
     if configured:
         return Path(configured)
-    candidate = (
-        Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
-    )
+    candidate = Path(__file__).resolve().parents[1] / "target" / "debug" / _binary_name("clud")
     assert candidate.is_file(), f"clud test binary not found at {candidate}"
     return candidate
 
@@ -45,9 +43,7 @@ def _translate(request: dict[str, object]) -> process.CompletedProcess[object]:
     )
 
 
-def _translate_response(
-    body: object, *flags: str
-) -> process.CompletedProcess[object]:
+def _translate_response(body: object, *flags: str) -> process.CompletedProcess[object]:
     return process.run(
         [str(_clud_binary()), "__openai-completions-translate", "--response", *flags],
         input=body if isinstance(body, str) else json.dumps(body),
@@ -75,8 +71,7 @@ MESSAGES_STREAM = "\n".join(
         '"content":[],"stop_reason":null,"usage":{"input_tokens":9,"output_tokens":1}}}',
         "",
         "event: content_block_start",
-        'data: {"type":"content_block_start","index":0,'
-        '"content_block":{"type":"text","text":""}}',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
         "",
         "event: content_block_delta",
         'data: {"type":"content_block_delta","index":0,'
@@ -158,24 +153,16 @@ def test_a_buffered_reply_becomes_one_text_completion() -> None:
 
 
 def test_a_streamed_reply_becomes_text_completion_chunks() -> None:
-    completed = _translate_response(
-        MESSAGES_STREAM, "--stream", "--for-model", "asked-for"
-    )
+    completed = _translate_response(MESSAGES_STREAM, "--stream", "--for-model", "asked-for")
     assert completed.returncode == 0, completed.stderr
     chunks = [json.loads(line) for line in completed.stdout.splitlines() if line]
     assert chunks, completed.stdout
     assert all(chunk["object"] == "text_completion" for chunk in chunks)
     # The stream echoes the model the upstream reported, like the chat door.
     assert {chunk["model"] for chunk in chunks} == {"claude-wire-name"}
-    text = "".join(
-        choice["text"] for chunk in chunks for choice in chunk["choices"]
-    )
+    text = "".join(choice["text"] for chunk in chunks for choice in chunk["choices"])
     assert text == "hello "
-    assert any(
-        choice["finish_reason"] == "stop"
-        for chunk in chunks
-        for choice in chunk["choices"]
-    )
+    assert any(choice["finish_reason"] == "stop" for chunk in chunks for choice in chunk["choices"])
 
 
 def test_the_http_stream_body_ends_with_the_done_sentinel() -> None:

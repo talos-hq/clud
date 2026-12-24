@@ -26,9 +26,9 @@ def test_windows_x64_wheel_fetches_pinned_bundle_before_build() -> None:
     workflow = (ROOT / ".github/workflows/_build-target.yml").read_text(encoding="utf-8")
     assert PINNED_URL in workflow
     assert PINNED_SHA256 in workflow
-    assert 'inputs.target == \'x86_64-pc-windows-msvc\'' in workflow
+    assert "inputs.target == 'x86_64-pc-windows-msvc'" in workflow
     assert '"$VENV_PY" -m ci.fetch_kitty_bundle' in workflow
-    assert "echo \"CLUD_KITTYTERM_BUNDLE_DIR=" in workflow
+    assert 'echo "CLUD_KITTYTERM_BUNDLE_DIR=' in workflow
     assert workflow.index("-m ci.fetch_kitty_bundle") < workflow.index("-m ci.xbuild wheel")
 
 

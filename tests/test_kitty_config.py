@@ -5,10 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-CONFIG = (
-    Path(__file__).resolve().parents[1]
-    / "crates/clud-bin/assets/kitty/clud-kittyterm.lua"
-)
+CONFIG = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/kitty/clud-kittyterm.lua"
 SMOKE = Path(__file__).resolve().parents[1] / "ci/kitty_windows_smoke.ps1"
 SEMANTICS = Path(__file__).resolve().parents[1] / "ci/kitty_terminal_semantics.ps1"
 MOCK_AGENT = Path(__file__).resolve().parents[1] / "testbins/mock-agent/src/main.rs"
@@ -54,7 +51,7 @@ def test_windows_smoke_proves_shared_gui_and_independent_child_statuses() -> Non
     launch_args = smoke.split("foreach ($arg in @(", 1)[1].split(")) {", 1)[0]
     assert "--always-new-process" not in launch_args
     assert "WEZTERM_UNIX_SOCKET" in smoke
-    assert '$start.Environment[\'PATH\'] = "$probeDir;' in smoke
+    assert "$start.Environment['PATH'] = \"$probeDir;" in smoke
     assert "$start.Environment['CLUD_KITTY_BACKEND_MARKER'] = $backendMarker" in smoke
     assert "[IO.File]::Copy($MockAgentPath, $backend)" in smoke
     assert "'--mock-started-file', $readyMarker" in smoke
@@ -73,7 +70,7 @@ def test_windows_smoke_cold_launch_uses_installed_clud_and_session_path_mock() -
     assert seed.startswith("$clud)")
     assert "'--kitty-term', '--claude', '--subprocess'" in seed
     assert "'--no-daemon'" in seed
-    assert '$start.Environment[\'PATH\'] = "$probeDir;$env:PATH"' in seed
+    assert "$start.Environment['PATH'] = \"$probeDir;$env:PATH\"" in seed
     assert "--always-new-process" not in seed
     assert "$MockAgentPath" not in seed
     assert "$nativeBackend" not in smoke
@@ -140,9 +137,9 @@ def test_windows_terminal_semantics_run_inside_reused_installed_gui() -> None:
     assert "kill-pane" in semantics
     assert "Stop-ProbePane $keyboardPane" in semantics
     assert "Stop-ProbePane $heavyPane" in semantics
-    cleanup = semantics.split("function Stop-ProbePane", 1)[1].split(
-        "function Wait-ProbeFile", 1
-    )[0]
+    cleanup = semantics.split("function Stop-ProbePane", 1)[1].split("function Wait-ProbeFile", 1)[
+        0
+    ]
     assert "Invoke-GuiCli @('kill-pane', '--pane-id', \"$Pane\") 2000" in cleanup
     assert "if ($_.Exception.Message -notmatch ('no such pane {0}(?!\\d)' -f $Pane))" in cleanup
     assert "Invoke-GuiCli @('list', '--format', 'json') 2000" in cleanup
@@ -150,9 +147,9 @@ def test_windows_terminal_semantics_run_inside_reused_installed_gui() -> None:
     assert "throw" in cleanup
     assert cleanup.index("throw") < cleanup.index("[void]$panes.Remove($Pane)")
     pane_absent = re.compile(r"no such pane 3(?!\d)")
-    assert pane_absent.search('Error: no such pane 3')
-    assert not pane_absent.search('Error: no such pane 30')
-    assert not pane_absent.search('Error: socket unavailable')
+    assert pane_absent.search("Error: no such pane 3")
+    assert not pane_absent.search("Error: no such pane 30")
+    assert not pane_absent.search("Error: socket unavailable")
     assert "--mock-ready-file', $pasteReady" in semantics
     assert "--mock-ready-file', $etxReady" in semantics
     assert "Start-Sleep -Milliseconds 450" not in semantics
@@ -168,18 +165,13 @@ def test_windows_mock_reads_conpty_replies_without_line_buffering() -> None:
     windows = MOCK_AGENT_WINDOWS_STDIN.read_text(encoding="utf-8")
     assert "pub fn set_stdin_raw_if_tty()" in windows
     raw_mode = windows.split("pub fn set_stdin_raw_if_tty()", 1)[1]
-    assert (
-        "!(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)"
-        in raw_mode
-    )
+    assert "!(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)" in raw_mode
     assert "ENABLE_VIRTUAL_TERMINAL_INPUT" in raw_mode
     assert mock.index("if let Some(path) = ansi_script.as_ref()") < mock.index(
         "let bytes = read_stdin_timed("
     )
     raw = mock.split("fn read_stdin_timed(", 1)[1]
-    assert raw.index("set_stdin_raw_if_tty();") < raw.index(
-        "write_atomic_ready_file(path, &ready)"
-    )
+    assert raw.index("set_stdin_raw_if_tty();") < raw.index("write_atomic_ready_file(path, &ready)")
 
 
 def test_windows_smoke_cleans_up_both_process_trees_and_probe_directory() -> None:
@@ -187,7 +179,7 @@ def test_windows_smoke_cleans_up_both_process_trees_and_probe_directory() -> Non
     cleanup = smoke.rsplit("} finally {", 1)[1]
     assert "Stop-SmokeProcess $outerProcess 'clud launcher'" in cleanup
     assert "Stop-SmokeProcess $process 'seed GUI'" in cleanup
-    assert 'Get-CimInstance Win32_Process -Filter "Name = \'wezterm-gui.exe\'"' in smoke
+    assert "Get-CimInstance Win32_Process -Filter \"Name = 'wezterm-gui.exe'\"" in smoke
     assert "if ($candidate.ExecutablePath -eq $gui)" in smoke
     assert "$baselineGuiPids = @(Get-BundledGuiPids)" in smoke
     assert "if ($guiPid -in $baselineGuiPids) { continue }" in cleanup
@@ -199,7 +191,7 @@ def test_windows_smoke_cleans_up_both_process_trees_and_probe_directory() -> Non
     assert "$Target.Kill($true)" in smoke
     assert "$Target.WaitForExit(5000)" in smoke
     assert "$Target.Dispose()" in smoke
-    assert "Write-Host \"Cleanup could not" in smoke
+    assert 'Write-Host "Cleanup could not' in smoke
 
 
 def test_windows_smoke_outer_timeout_reports_backend_and_gui_state() -> None:
@@ -211,8 +203,7 @@ def test_windows_smoke_outer_timeout_reports_backend_and_gui_state() -> None:
     assert "Get-Content -LiteralPath $backendMarker -Raw" in timeout
     assert "$guiPids = @(Get-BundledGuiPids)" in timeout
     assert (
-        'Get-CimInstance Win32_Process -Filter "ParentProcessId = $($outerProcess.Id)"'
-        in timeout
+        'Get-CimInstance Win32_Process -Filter "ParentProcessId = $($outerProcess.Id)"' in timeout
     )
     assert "backend_marker=$backendState" in timeout
     assert "bundled_gui_pids=$($guiPids -join ',')" in timeout
@@ -274,7 +265,7 @@ def test_windows_paste_snapshots_clipboard_and_sanitizes_before_bracketed_paste(
     assert "char == '\\n' or char == '\\r' or char == '\\t'" in config
     assert "quote_windows_path(value, pane)" in config
     assert "get_foreground_process_name" in config
-    assert "path:gsub(\"'\", \"''\")" in config
+    assert 'path:gsub("\'", "\'\'")' in config
     assert "return '\"' .. path .. '\"'" in config
     assert "pane:send_paste" in config
     assert "16384" in config
@@ -287,7 +278,7 @@ def test_windows_image_path_quoting_distinguishes_shell_and_agent_prompts() -> N
     # A direct PowerShell path can include spaces, apostrophes, $, backticks and
     # percent signs; its single-quoted form must be literal in PowerShell.
     assert "program == 'powershell.exe' or program == 'pwsh.exe'" in config
-    assert "return \"'\" .. path:gsub(\"'\", \"''\") .. \"'\"" in config
+    assert 'return "\'" .. path:gsub("\'", "\'\'") .. "\'"' in config
     # Claude/Codex receive prompt text, so cmd-style double quotes remain easy
     # for them to read. cmd's interactive % expansion is documented in Lua.
     assert "program == 'cmd.exe'" in config

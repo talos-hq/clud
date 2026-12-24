@@ -163,12 +163,20 @@ def test_for_model_names_the_reply_when_the_body_has_no_model() -> None:
 
 def test_sse_stream_becomes_openai_chunks_with_a_trailing_usage_frame() -> None:
     events = [
-        {"type": "message_start", "message": {"id": "msg_s", "model": "claude-sonnet",
-                                              "usage": {"input_tokens": 2}}},
-        {"type": "content_block_delta", "index": 0,
-         "delta": {"type": "text_delta", "text": "hello"}},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-         "usage": {"output_tokens": 1}},
+        {
+            "type": "message_start",
+            "message": {"id": "msg_s", "model": "claude-sonnet", "usage": {"input_tokens": 2}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello"},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 1},
+        },
         {"type": "message_stop"},
     ]
     body = "".join(f"event: x\ndata: {json.dumps(event)}\n\n" for event in events)
@@ -189,12 +197,20 @@ def test_http_streaming_framing_matches_what_the_route_writes() -> None:
     """The route writes SSE frames plus the ``[DONE]`` sentinel an OpenAI
     client waits for; ``--http`` renders exactly those bytes."""
     events = [
-        {"type": "message_start", "message": {"id": "msg_h", "model": "claude-sonnet",
-                                              "usage": {"input_tokens": 2}}},
-        {"type": "content_block_delta", "index": 0,
-         "delta": {"type": "text_delta", "text": "hello"}},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-         "usage": {"output_tokens": 1}},
+        {
+            "type": "message_start",
+            "message": {"id": "msg_h", "model": "claude-sonnet", "usage": {"input_tokens": 2}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": "hello"},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 1},
+        },
         {"type": "message_stop"},
     ]
     body = "".join(f"event: x\ndata: {json.dumps(event)}\n\n" for event in events)
@@ -207,7 +223,7 @@ def test_http_streaming_framing_matches_what_the_route_writes() -> None:
     frames = [line for line in completed.stdout.splitlines() if line.strip()]
     assert all(frame.startswith("data: ") for frame in frames), frames
     assert frames[-1] == "data: [DONE]", frames[-1]
-    chunks = [json.loads(frame[len("data: "):]) for frame in frames[:-1]]
+    chunks = [json.loads(frame[len("data: ") :]) for frame in frames[:-1]]
     assert all(chunk["object"] == "chat.completion.chunk" for chunk in chunks)
     assert chunks[0]["model"] == "claude-sonnet"
     assert chunks[-1]["choices"] == []
@@ -294,29 +310,41 @@ def test_thinking_signatures_survive_a_tool_loop(streaming: bool) -> None:
     if streaming:
         events = []
         for index, block in enumerate(blocks):
-            events.extend([
-                {"type": "content_block_start", "index": index, "content_block": block},
-                {"type": "content_block_stop", "index": index},
-            ])
+            events.extend(
+                [
+                    {"type": "content_block_start", "index": index, "content_block": block},
+                    {"type": "content_block_stop", "index": index},
+                ]
+            )
         body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
         completed = _translate_response(body, "--stream")
         assert completed.returncode == 0, completed.stderr
-        deltas = [json.loads(line)["choices"][0]["delta"]
-                  for line in completed.stdout.splitlines() if line.strip()]
+        deltas = [
+            json.loads(line)["choices"][0]["delta"]
+            for line in completed.stdout.splitlines()
+            if line.strip()
+        ]
         message = {
             "role": "assistant",
-            "reasoning_details": [item for delta in deltas
-                                  for item in delta.get("reasoning_details", [])],
+            "reasoning_details": [
+                item for delta in deltas for item in delta.get("reasoning_details", [])
+            ],
             "tool_calls": [item for delta in deltas for item in delta.get("tool_calls", [])],
         }
     else:
         completed = _translate_response({"content": blocks, "stop_reason": "tool_use"})
         assert completed.returncode == 0, completed.stderr
         message = json.loads(completed.stdout)["choices"][0]["message"]
-    replay = _translate({"model": "claude", "messages": [
-        {"role": "user", "content": "read it"}, message,
-        {"role": "tool", "tool_call_id": "call", "content": "result"},
-    ]})
+    replay = _translate(
+        {
+            "model": "claude",
+            "messages": [
+                {"role": "user", "content": "read it"},
+                message,
+                {"role": "tool", "tool_call_id": "call", "content": "result"},
+            ],
+        }
+    )
     assert replay.returncode == 0, replay.stderr
     turns = json.loads(replay.stdout)["messages"]
     assert turns[1]["content"] == blocks

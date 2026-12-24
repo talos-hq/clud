@@ -23,7 +23,7 @@ def test_marked_command_builder_is_allowed() -> None:
 def test_command_builder_exception_does_not_allow_raw_spawn() -> None:
     marker = f"// {COMMAND_BUILDER_MARKER}"
     assert not is_allowed(
-        "let child = Command::new(program).spawn().expect(\"spawn\");",
+        'let child = Command::new(program).spawn().expect("spawn");',
         marker,
     )
 
@@ -124,9 +124,7 @@ command.spawn()?;
         "subprocess.Popen(['tool'])\n",
     ],
 )
-def test_python_subprocess_is_banned_in_product_tools(
-    tmp_path: Path, source: str
-) -> None:
+def test_python_subprocess_is_banned_in_product_tools(tmp_path: Path, source: str) -> None:
     path = tmp_path / "tool.py"
     path.write_text(source, encoding="utf-8")
     violations = scan_python_file(path)

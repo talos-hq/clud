@@ -110,7 +110,8 @@ def test_cached_catalog_refetches_release_asset_when_digest_changes() -> None:
     )
 
     asset = next(
-        entry["asset"] for entry in catalog["releases"][0]["platforms"]
+        entry["asset"]
+        for entry in catalog["releases"][0]["platforms"]
         if entry["platform"]["os"] == "windows" and entry["platform"]["arch"] == "x86_64"
     )
     assert asset["sha256"] != cached["releases"][0]["platforms"][0]["asset"]["sha256"]
@@ -289,12 +290,14 @@ def test_direct_binary_rejects_wrong_architecture() -> None:
     direct = bytes(payload)
     data = wheel("clud.exe", b"MZwheel")
     item = release("2.9.0", "https://example.com/wheel", data)
-    item["assets"].append({
-        "name": "clud-2.9.0-x86_64-pc-windows-msvc.exe",
-        "browser_download_url": "https://example.com/direct",
-        "digest": "sha256:" + hashlib.sha256(direct).hexdigest(),
-        "size": len(direct),
-    })
+    item["assets"].append(
+        {
+            "name": "clud-2.9.0-x86_64-pc-windows-msvc.exe",
+            "browser_download_url": "https://example.com/direct",
+            "digest": "sha256:" + hashlib.sha256(direct).hexdigest(),
+            "size": len(direct),
+        }
+    )
     with pytest.raises(ValueError, match="PE architecture mismatch"):
         catalog_from_releases([item], lambda url: direct if url.endswith("direct") else data)
 
@@ -359,8 +362,7 @@ def test_linux_gnu_history_is_classified_as_host_specific() -> None:
         lambda url: payload if url.endswith("linux") else windows_wheel,
     )
     linux = next(
-        entry for entry in catalog["releases"][0]["platforms"]
-        if entry["platform"]["os"] == "linux"
+        entry for entry in catalog["releases"][0]["platforms"] if entry["platform"]["os"] == "linux"
     )
     assert linux["platform"]["libc"] == "glibc"
     assert linux["variant"]["flavor"] == "gnu"
@@ -393,15 +395,14 @@ def test_linux_musl_and_gnu_variants_remain_distinct() -> None:
         lambda url: payload if url.endswith(("musl", "gnu")) else wheel("clud.exe", b"MZpayload"),
     )
     linux = [
-        entry for entry in catalog["releases"][0]["platforms"]
+        entry
+        for entry in catalog["releases"][0]["platforms"]
         if entry["platform"]["os"] == "linux" and entry["platform"]["arch"] == "x86_64"
     ]
     assert len(linux) == 2
     assert {entry["variant"]["flavor"] for entry in linux} == {"static-musl", "gnu"}
     musl = next(entry for entry in linux if entry["variant"]["flavor"] == "static-musl")
-    assert musl["platform"] == {
-        "os": "linux", "arch": "x86_64"
-    }
+    assert musl["platform"] == {"os": "linux", "arch": "x86_64"}
 
 
 def test_static_musl_rejects_loader_dependency_and_wrong_architecture() -> None:
@@ -458,14 +459,25 @@ def test_site_refuses_changed_native_bytes(tmp_path) -> None:
     from installer.site import publish_downloads
 
     name = "clud-2.9.0-x86_64-pc-windows-msvc.exe"
-    catalog = {"channels": {"latest-stable": "2.9.0"}, "releases": [{
-        "version": "2.9.0", "platforms": [{
-            "platform": {"os": "windows", "arch": "x86_64"},
-            "asset": {"filename": name, "media_type": "application/octet-stream",
-                      "urls": ["https://example.com/native"],
-                      "sha256": hashlib.sha256(b"verified").hexdigest()},
-        }],
-    }]}
+    catalog = {
+        "channels": {"latest-stable": "2.9.0"},
+        "releases": [
+            {
+                "version": "2.9.0",
+                "platforms": [
+                    {
+                        "platform": {"os": "windows", "arch": "x86_64"},
+                        "asset": {
+                            "filename": name,
+                            "media_type": "application/octet-stream",
+                            "urls": ["https://example.com/native"],
+                            "sha256": hashlib.sha256(b"verified").hexdigest(),
+                        },
+                    }
+                ],
+            }
+        ],
+    }
     with pytest.raises(ValueError, match="download checksum changed"):
         publish_downloads(tmp_path, catalog, lambda _: b"changed")
     assert not (tmp_path / "downloads").exists()

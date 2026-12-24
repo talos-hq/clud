@@ -466,10 +466,7 @@ def test_windows_env_preserves_prepared_rustflags_without_invalidating_cook() ->
 
 def test_soldr_build_env_dedupes_prepared_windows_xwin_rustflags() -> None:
     rustflags_key = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
-    prepared = (
-        "-C linker-flavor=lld-link "
-        "-C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64"
-    )
+    prepared = "-C linker-flavor=lld-link -C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64"
     cleaned = xbuild._dedupe_soldr_build_env(
         "x86_64-pc-windows-msvc",
         "soldr",

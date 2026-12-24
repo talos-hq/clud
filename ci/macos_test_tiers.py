@@ -1159,7 +1159,9 @@ def run_darling_tier1(
         for harness in harnesses:
             rc, entry = _run_darling_harness(resolved, harness, env, log_path=log_path)
             report.append(entry)
-            total_tier1 += int(entry["tier1"])
+            tier1_count = entry["tier1"]
+            if isinstance(tier1_count, int):
+                total_tier1 += tier1_count
             if rc != 0:
                 failures.append(f"{harness.name} (rc={rc})")
     finally:
@@ -1214,7 +1216,7 @@ def _kvm_tier2_only_lines(name: str) -> list[str]:
             f'  chmod +x "{bin_path}"',
             f'  "{bin_path}" --list --format terse 2>/dev/null \\',
             f'    | sed -n "s/: test$//p" > "/tmp/work/{name}.list"',
-            f'  for cat in $(awk -F:: \'{{print $1}}\' "/tmp/work/{name}.list" | sort -u); do',
+            f"  for cat in $(awk -F:: '{{print $1}}' \"/tmp/work/{name}.list\" | sort -u); do",
             f'    grep "^${{cat}}::" "/tmp/work/{name}.list" > "/tmp/work/{name}.${{cat}}" || true',
             f'    if [ -s "/tmp/work/{name}.${{cat}}" ]; then',
             f'      run_batch_list "{bin_path}" "/tmp/work/{name}.${{cat}}" \\',
@@ -1385,7 +1387,7 @@ def build_kvm_guest_script(harness_names: list[str], tier2_only_names: list[str]
                 f'  "{bin_path}" --list --format terse 2>/dev/null \\',
                 f'    | sed -n "s/: test$//p" > "/tmp/work/{name}.list"',
                 f'  grep -F -f /tmp/work/tier2-patterns.txt "/tmp/work/{name}.list" \\',
-                '    | grep -v -F -f /tmp/work/tier3-patterns.txt \\',
+                "    | grep -v -F -f /tmp/work/tier3-patterns.txt \\",
                 f'    > "/tmp/work/{name}.tier2" || true',
                 f'  if [ -s "/tmp/work/{name}.tier2" ]; then',
                 f'    run_batch_list "{bin_path}" "/tmp/work/{name}.tier2" \\',

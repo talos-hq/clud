@@ -298,12 +298,7 @@ def test_release_wheel_falls_back_after_an_incompatible_target_objcopy(
     monkeypatch.setattr(
         build_wheel.shutil,
         "which",
-        lambda candidate: (
-            candidate
-            if candidate.replace("\\", "/")
-            in {first, fallback}
-            else None
-        ),
+        lambda candidate: candidate if candidate.replace("\\", "/") in {first, fallback} else None,
     )
 
     class Result:
@@ -425,7 +420,10 @@ def test_local_webterm_companion_uses_the_configured_target_directory(
 def test_local_windows_build_explicitly_builds_paste_helper(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(build_wheel, "ROOT", tmp_path)
     helper = (
-        tmp_path / "custom-target" / "x86_64-pc-windows-msvc" / "release"
+        tmp_path
+        / "custom-target"
+        / "x86_64-pc-windows-msvc"
+        / "release"
         / "clud-kittyterm-paste.exe"
     )
     helper.parent.mkdir(parents=True)
@@ -552,9 +550,7 @@ def _declared_bins() -> dict[str, str]:
     """`[[bin]]` name -> its block text, from clud-bin's Cargo.toml."""
     import re
 
-    cargo = (build_wheel.ROOT / "crates" / "clud-bin" / "Cargo.toml").read_text(
-        encoding="utf-8"
-    )
+    cargo = (build_wheel.ROOT / "crates" / "clud-bin" / "Cargo.toml").read_text(encoding="utf-8")
     blocks = re.split(r"^\[\[bin\]\]\s*$", cargo, flags=re.MULTILINE)[1:]
     bins = {}
     for block in blocks:
@@ -593,9 +589,9 @@ def test_every_dispatch_alias_is_materialized_by_the_launcher() -> None:
     only aliases the binary dispatches."""
     from ci.aliases import TEST_ALIASES
 
-    multicall = (
-        build_wheel.ROOT / "crates" / "clud-bin" / "src" / "multicall.rs"
-    ).read_text(encoding="utf-8")
+    multicall = (build_wheel.ROOT / "crates" / "clud-bin" / "src" / "multicall.rs").read_text(
+        encoding="utf-8"
+    )
     for name in TEST_ALIASES:
         assert f'"{name}"' in multicall, f"{name} is not a multicall dispatch name"
 

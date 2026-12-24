@@ -106,11 +106,7 @@ def elf_objcopy_candidates(target: str | None = None) -> list[str]:
         os.environ.get(f"CC_{target_cc_key}") if target_cc_key else None,
         os.environ.get(f"CC_{target_key}") if target_key else None,
     )
-    compilers = (
-        target_compilers
-        if is_cross_target
-        else (*target_compilers, os.environ.get("CC"))
-    )
+    compilers = target_compilers if is_cross_target else (*target_compilers, os.environ.get("CC"))
     for compiler in compilers:
         if not compiler:
             continue
@@ -119,9 +115,7 @@ def elf_objcopy_candidates(target: str | None = None) -> list[str]:
             if compiler_path.name.endswith(suffix):
                 candidates.append(
                     str(
-                        compiler_path.with_name(
-                            f"{compiler_path.name.removesuffix(suffix)}objcopy"
-                        )
+                        compiler_path.with_name(f"{compiler_path.name.removesuffix(suffix)}objcopy")
                     )
                 )
                 candidates.append(str(compiler_path.with_name("objcopy")))
@@ -204,9 +198,10 @@ def remove_elf_debug_metadata(wheel: Path, *, target: str | None = None) -> bool
 
 def verify_no_elf_debug_sections(wheel: Path) -> None:
     """Fail a release build if any shipped ELF script has `.debug_*` data."""
-    with zipfile.ZipFile(wheel) as archive, tempfile.TemporaryDirectory(
-        prefix="clud-wheel-verify-"
-    ) as temp_dir:
+    with (
+        zipfile.ZipFile(wheel) as archive,
+        tempfile.TemporaryDirectory(prefix="clud-wheel-verify-") as temp_dir,
+    ):
         for info in archive.infolist():
             if ".data/scripts/" not in info.filename:
                 continue
@@ -232,9 +227,7 @@ def local_webterm_target() -> str | None:
     return target if desktop_target(target) else None
 
 
-def build_local_webterm_companion(
-    *, mode: BuildMode, target: str, env: dict[str, str]
-) -> Path:
+def build_local_webterm_companion(*, mode: BuildMode, target: str, env: dict[str, str]) -> Path:
     """Build the native Tauri companion for a local desktop wheel."""
     command = [
         "soldr",
@@ -444,7 +437,7 @@ def verify_installed_scripts(*, env: dict[str, str], scripts_dir: Path | None = 
 
 
 def _verify_installed_scripts(*, env: dict[str, str]) -> int:
-    required = list(REQUIRED_SCRIPTS)
+    required: list[str] = list(REQUIRED_SCRIPTS)
     target = local_webterm_target()
     if target is not None:
         required.append(companion_name(target).removesuffix(".exe"))
@@ -489,7 +482,8 @@ def _verify_installed_scripts(*, env: dict[str, str]) -> int:
     if platform.system() == "Windows" and platform.machine().lower() in {"amd64", "x86_64"}:
         kitty_dir = _installed_script("clud").parent.parent / "clud-kittyterm"
         kitty_missing = [
-            name for name in (*KITTY_BUNDLE_FILES, "clud-kittyterm.lua", KITTY_PASTE_HELPER)
+            name
+            for name in (*KITTY_BUNDLE_FILES, "clud-kittyterm.lua", KITTY_PASTE_HELPER)
             if not (kitty_dir / name).is_file()
         ]
         if kitty_missing:
@@ -590,9 +584,7 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
             timeout=10,
             env=env,
         )
-        if version.returncode != 0 or "wezterm" not in (
-            version.stdout + version.stderr
-        ).lower():
+        if version.returncode != 0 or "wezterm" not in (version.stdout + version.stderr).lower():
             print(
                 "installed Kitty GUI headless smoke failed: "
                 f"rc={version.returncode} stdout={version.stdout!r} stderr={version.stderr!r}",
@@ -629,7 +621,7 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
 def verify_wheel_scripts(wheel: Path) -> int:  # noqa: C901
     with zipfile.ZipFile(wheel) as archive:
         members = {name.replace("\\", "/") for name in archive.namelist()}
-    required = list(REQUIRED_SCRIPTS)
+    required: list[str] = list(REQUIRED_SCRIPTS)
     platform_tag = wheel.stem.rsplit("-", 1)[-1].lower()
     if any(tag.startswith(("win", "macosx")) for tag in platform_tag.split(".")):
         required.append("clud-webterm")
@@ -653,8 +645,11 @@ def verify_wheel_scripts(wheel: Path) -> int:  # noqa: C901
     ]
     if platform_tag == "win_amd64":
         prefix = next(
-            (name.removesuffix(".dist-info/WHEEL") + ".data/data/clud-kittyterm/"
-             for name in members if name.endswith(".dist-info/WHEEL")),
+            (
+                name.removesuffix(".dist-info/WHEEL") + ".data/data/clud-kittyterm/"
+                for name in members
+                if name.endswith(".dist-info/WHEEL")
+            ),
             None,
         )
         kitty_required = (*KITTY_BUNDLE_FILES, "clud-kittyterm.lua", KITTY_PASTE_HELPER)
@@ -715,7 +710,7 @@ def run_build(mode: BuildMode) -> int:
         repair_windows_gnu_wheel(wheel)
         if companion is not None and target is not None:
             add_companion(wheel, companion, target)
-        if kitty_bundle is not None:
+        if kitty_bundle is not None and target is not None:
             add_kitty_bundle(
                 wheel,
                 kitty_bundle,

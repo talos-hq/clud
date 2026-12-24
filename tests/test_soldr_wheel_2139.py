@@ -135,9 +135,7 @@ def test_cmd_wheel_routes_through_soldr_wheel_and_strips_porcelain(
     expected_compat: str | None,
 ) -> None:
     monkeypatch.setattr(ci_env, "soldr_path", lambda _env=None: "soldr")
-    monkeypatch.setattr(
-        xbuild, "build_env", lambda *_args: {"SOLDR_PORCELAIN": "1", "KEEP": "yes"}
-    )
+    monkeypatch.setattr(xbuild, "build_env", lambda *_args: {"SOLDR_PORCELAIN": "1", "KEEP": "yes"})
     calls: list[tuple[list[str], dict[str, str]]] = []
 
     def fake_run(argv: list[str], env: dict[str, str]) -> int:

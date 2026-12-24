@@ -96,9 +96,7 @@ def _verneed_glibc_versions(
             )
             match = _GLIBC_RE.match(_cstr(strtab, vna_name))
             if match:
-                versions.add(
-                    (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
-                )
+                versions.add((int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)))
             if vna_next == 0:
                 break
             aux += vna_next
@@ -151,9 +149,7 @@ def check_wheel(wheel: Path, max_glibc: tuple[int, int, int]) -> list[str]:
         )
     elif max(tag_versions) > max_glibc:
         bad_tags = ", ".join(format_glibc_version(v) for v in sorted(set(tag_versions)))
-        errors.append(
-            f"{wheel.name}: wheel platform tag claims glibc {bad_tags} > max {limit_str}"
-        )
+        errors.append(f"{wheel.name}: wheel platform tag claims glibc {bad_tags} > max {limit_str}")
 
     elf_count = 0
     with zipfile.ZipFile(wheel) as archive:

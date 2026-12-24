@@ -81,9 +81,7 @@ def _setting_world(tmp_path: Path) -> tuple[str, dict[str, str], Path]:
     return binary, env, settings
 
 
-def _invoke(
-    world: tuple[str, dict[str, str], Path], *args: str
-) -> process.CompletedProcess[str]:
+def _invoke(world: tuple[str, dict[str, str], Path], *args: str) -> process.CompletedProcess[str]:
     binary, env, settings = world
     return process.run(
         [binary, *args],

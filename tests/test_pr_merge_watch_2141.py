@@ -93,8 +93,10 @@ def test_persistent_unmergeable_has_distinct_verdict(merge_watcher, monkeypatch)
 def test_transient_unmergeable_does_not_end_the_wait(merge_watcher, monkeypatch):
     watcher = merge_watcher
     states = [
-        _queue(watcher, entry="UNMERGEABLE"), _queue(watcher, entry="AWAITING_CHECKS"),
-        _queue(watcher, entry="UNMERGEABLE"), _queue(watcher, state="MERGED", entry=None),
+        _queue(watcher, entry="UNMERGEABLE"),
+        _queue(watcher, entry="AWAITING_CHECKS"),
+        _queue(watcher, entry="UNMERGEABLE"),
+        _queue(watcher, state="MERGED", entry=None),
     ]
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
 
@@ -109,10 +111,20 @@ def test_dequeue_is_ejection_even_when_auto_merge_remains_enabled(merge_watcher,
 
 
 def test_partial_graphql_result_is_not_queue_removal(merge_watcher):
-    data = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-        "mergeQueueEntry": None, "timelineItems": {"nodes": []},
-    }}}, "errors": [{"message": "queue unavailable"}]}
+    data = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": None,
+                    "timelineItems": {"nodes": []},
+                }
+            }
+        },
+        "errors": [{"message": "queue unavailable"}],
+    }
     assert merge_watcher.parse_queue_state(data) is None
     data.pop("errors")
     del data["data"]["repository"]["pullRequest"]["mergeQueueEntry"]
@@ -125,15 +137,27 @@ def test_unreadable_queue_sample_does_not_imply_ejection(merge_watcher, monkeypa
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
 
 
-@pytest.mark.parametrize(("entry", "nodes"), [
-    ({"state": "QUEUED", "position": 1, "headCommit": 123}, []),
-    (None, [{"createdAt": "not-a-date", "reason": "MANUAL"}]),
-])
+@pytest.mark.parametrize(
+    ("entry", "nodes"),
+    [
+        ({"state": "QUEUED", "position": 1, "headCommit": 123}, []),
+        (None, [{"createdAt": "not-a-date", "reason": "MANUAL"}]),
+    ],
+)
 def test_malformed_nested_queue_response_is_unreadable(merge_watcher, entry, nodes):
-    data = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-        "mergeQueueEntry": entry, "timelineItems": {"nodes": nodes},
-    }}}}
+    data = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": entry,
+                    "timelineItems": {"nodes": nodes},
+                }
+            }
+        }
+    }
     assert merge_watcher.parse_queue_state(data) is None
 
 
@@ -191,9 +215,19 @@ def test_unreadable_sample_breaks_removal_confirmation(merge_watcher, monkeypatc
 
 @pytest.mark.parametrize("reason", [True, 42, {"unexpected": "value"}])
 def test_non_string_removal_reason_is_unreadable(merge_watcher, reason):
-    data = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-        "mergeQueueEntry": None,
-        "timelineItems": {"nodes": [{"createdAt": "2026-10-22T12:00:05Z", "reason": reason}]},
-    }}}}
+    data = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": None,
+                    "timelineItems": {
+                        "nodes": [{"createdAt": "2026-10-22T12:00:05Z", "reason": reason}]
+                    },
+                }
+            }
+        }
+    }
     assert merge_watcher.parse_queue_state(data) is None

@@ -55,8 +55,10 @@ def read_main_version(cargo_toml: Path) -> str:
 
 def version_bump_timestamp(sha: str) -> datetime | None:
     """Commit timestamp of the most recent `Cargo.toml` change at `sha`, via GitHub API."""
-    query = urlencode({"path": "Cargo.toml", "sha": sha, "per_page": 1}) if sha else urlencode(
-        {"path": "Cargo.toml", "per_page": 1}
+    query = (
+        urlencode({"path": "Cargo.toml", "sha": sha, "per_page": 1})
+        if sha
+        else urlencode({"path": "Cargo.toml", "per_page": 1})
     )
     try:
         commits = api(f"commits?{query}")

@@ -19,15 +19,42 @@ HEAD = "a" * 40
 
 
 def _ready(*, draft=False, status="CLEAN", entry=None, checks=None):
-    nodes = checks if checks is not None else [
-        {"name": "CI OK", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
-    ]
-    return {"data": {"repository": {"pullRequest": {
-        "id": "PR_1", "state": "OPEN", "isDraft": draft, "mergeStateStatus": status,
-        "headRefOid": HEAD, "mergeQueueEntry": entry,
-        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"contexts": {
-            "pageInfo": {"hasNextPage": False}, "nodes": nodes}}}}]},
-    }}}}
+    nodes = (
+        checks
+        if checks is not None
+        else [
+            {"name": "CI OK", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True},
+        ]
+    )
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "id": "PR_1",
+                    "state": "OPEN",
+                    "isDraft": draft,
+                    "mergeStateStatus": status,
+                    "headRefOid": HEAD,
+                    "mergeQueueEntry": entry,
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "oid": HEAD,
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": nodes,
+                                        }
+                                    },
+                                }
+                            }
+                        ]
+                    },
+                }
+            }
+        }
+    }
 
 
 class FakeApi:
@@ -114,8 +141,16 @@ def test_reenqueue_after_drop_is_bounded(monkeypatch, capsys) -> None:
 
 
 def test_poll_enqueues_only_when_flag_set(monkeypatch) -> None:
-    queue = watcher.QueueState(state="OPEN", base_ref="main", auto_merge=False, entry_state=None,
-                               position=None, queue_sha=None, removal_reason=None, removed_at=None)
+    queue = watcher.QueueState(
+        state="OPEN",
+        base_ref="main",
+        auto_merge=False,
+        entry_state=None,
+        position=None,
+        queue_sha=None,
+        removal_reason=None,
+        removed_at=None,
+    )
     monkeypatch.setattr(watcher, "fetch_queue_state", lambda repo, pr: queue)
     calls = []
     monkeypatch.setattr(watcher, "maybe_enqueue", lambda *a: calls.append(a) or True)

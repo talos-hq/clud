@@ -186,12 +186,15 @@ def test_abrupt_pytest_exit_leaves_the_active_test_in_progress_log(
 
     # This child exercises only our explicit plugin. Autoloading unrelated
     # plugins can fail during Windows runner teardown before the test starts.
-    assert run_pytest(
-        "not integration",
-        {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-        ["-v", str(victim)],
-        suite="unit",
-    ) == 1
+    assert (
+        run_pytest(
+            "not integration",
+            {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+            ["-v", str(victim)],
+            suite="unit",
+        )
+        == 1
+    )
     entries = [
         json.loads(line)
         for line in pytest_progress_path("unit").read_text(encoding="utf-8").splitlines()
@@ -244,7 +247,8 @@ def test_required_harness_rejects_empty_and_wholly_skipped_results(tmp_path: Pat
     assert not run_bundle.required_harness_result(5, report)
     assert not run_bundle.required_harness_result(0, report)
     for content in [
-        "invalid XML", "<testsuites/>",
+        "invalid XML",
+        "<testsuites/>",
         "<testsuite><testcase><skipped/></testcase></testsuite>",
     ]:
         report.write_text(content, encoding="utf-8")
@@ -260,8 +264,15 @@ def test_ci_marker_selects_real_harness_tests_without_running_them() -> None:
 
     result = run_process(
         [
-            sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", "real_claude",
-            "tests/harness/test_smoke.py", "tests/test_run_bundle_exit.py",
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-m",
+            "real_claude",
+            "tests/harness/test_smoke.py",
+            "tests/test_run_bundle_exit.py",
         ],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,

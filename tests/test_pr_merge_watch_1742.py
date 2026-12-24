@@ -123,9 +123,7 @@ def _drive(watcher, monkeypatch, gates: list) -> tuple[int, list, int]:
         lambda check, _repo: watcher.FailureReport(check, None, "", None),
     )
     cancels: list = []
-    monkeypatch.setattr(
-        watcher, "cancel_pr_runs", lambda *a, **k: cancels.append((a, k)) or 1
-    )
+    monkeypatch.setattr(watcher, "cancel_pr_runs", lambda *a, **k: cancels.append((a, k)) or 1)
     polls = {"n": 0}
 
     def fetch_gate(*_a, **_k):

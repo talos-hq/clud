@@ -40,10 +40,14 @@ def watcher(monkeypatch):
 
 def _queue(watcher, state="OPEN", entry="QUEUED", *, auto=False, reason=None, removed=None):
     return watcher.QueueState(
-        state=state, base_ref="master", auto_merge=auto,
-        entry_state=entry, position=1 if entry else None,
+        state=state,
+        base_ref="master",
+        auto_merge=auto,
+        entry_state=entry,
+        position=1 if entry else None,
         queue_sha="mq1" if entry else None,
-        removal_reason=reason, removed_at=removed,
+        removal_reason=reason,
+        removed_at=removed,
     )
 
 
@@ -69,11 +73,16 @@ def test_a_queued_pr_exits_zero_only_once_merged(watcher, monkeypatch, capsys) -
 def test_a_required_merge_group_failure_ejects_at_once_and_names_the_job(
     watcher, monkeypatch, capsys
 ) -> None:
-    jobs = [({"name": "CI"}, [
-        {"name": "lint", "conclusion": None},
-        {"name": "advisory", "conclusion": "failure"},
-        {"name": "build", "conclusion": "failure", "html_url": "https://x/job/9"},
-    ])]
+    jobs = [
+        (
+            {"name": "CI"},
+            [
+                {"name": "lint", "conclusion": None},
+                {"name": "advisory", "conclusion": "failure"},
+                {"name": "build", "conclusion": "failure", "html_url": "https://x/job/9"},
+            ],
+        )
+    ]
     # Only one state: the watch must not poll again for the rest of the matrix.
     code = _follow(watcher, monkeypatch, [_queue(watcher)], jobs, required={"build", "lint"})
     assert code == watcher.EXIT_EJECTED
@@ -91,9 +100,7 @@ def test_an_ejection_names_the_first_error_line(watcher, monkeypatch, capsys) ->
     assert "first error: error: insufficient free disk" in capsys.readouterr().out
 
 
-def test_a_cancelled_merge_group_job_is_a_queue_rebuild_not_a_verdict(
-    watcher, monkeypatch
-) -> None:
+def test_a_cancelled_merge_group_job_is_a_queue_rebuild_not_a_verdict(watcher, monkeypatch) -> None:
     jobs = [({"name": "CI"}, [{"name": "build", "conclusion": "cancelled"}])]
     states = [_queue(watcher), _queue(watcher, state="MERGED", entry=None)]
     assert _follow(watcher, monkeypatch, states, jobs) == watcher.EXIT_GREEN
@@ -104,8 +111,7 @@ def test_removal_from_the_queue_names_the_reason(watcher, monkeypatch, capsys) -
         watcher, entry=None, reason="FAILED_CHECKS", removed=STARTED + timedelta(seconds=5)
     )
     assert (
-        _follow(watcher, monkeypatch, [_queue(watcher), removed, removed])
-        == watcher.EXIT_EJECTED
+        _follow(watcher, monkeypatch, [_queue(watcher), removed, removed]) == watcher.EXIT_EJECTED
     )
     assert "FAILED_CHECKS" in capsys.readouterr().out
 
@@ -137,13 +143,25 @@ def test_a_closed_pr_is_not_merged(watcher, monkeypatch) -> None:
 
 
 def test_the_graphql_answer_parses_into_queue_state(watcher) -> None:
-    data = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "master", "autoMergeRequest": None,
-        "mergeQueueEntry": {
-            "state": "AWAITING_CHECKS", "position": 2, "headCommit": {"oid": "abc"},
-        },
-        "timelineItems": {"nodes": [{"reason": "MANUAL", "createdAt": "2026-10-22T12:00:05Z"}]},
-    }}}}
+    data = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "master",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": {
+                        "state": "AWAITING_CHECKS",
+                        "position": 2,
+                        "headCommit": {"oid": "abc"},
+                    },
+                    "timelineItems": {
+                        "nodes": [{"reason": "MANUAL", "createdAt": "2026-10-22T12:00:05Z"}]
+                    },
+                }
+            }
+        }
+    }
     q = watcher.parse_queue_state(data)
     assert (q.entry_state, q.position, q.queue_sha) == ("AWAITING_CHECKS", 2, "abc")
     assert q.auto_merge is False
@@ -160,8 +178,13 @@ def test_no_merge_wait_stops_at_green_and_reports_the_pending_merge(
     monkeypatch.setattr(watcher, "follow_merge", lambda *_a: pytest.fail("must not follow"))
     monkeypatch.setattr(watcher, "MERGE_WAIT", False)
     opts = watcher.CancelOptions(
-        on=set(), mode="none", timeout=1, require=False, dry_run=False,
-        ignore_permission_errors=True, no_retry=True,
+        on=set(),
+        mode="none",
+        timeout=1,
+        require=False,
+        dry_run=False,
+        ignore_permission_errors=True,
+        no_retry=True,
     )
     with pytest.raises(SystemExit) as exit_info:
         watcher._exit_green(1847, "o/r", "sha", opts, None, [], {}, merge_pending=True)
@@ -179,8 +202,13 @@ def test_green_on_a_queued_pr_follows_the_merge(watcher, monkeypatch, capsys) ->
 
     monkeypatch.setattr(watcher, "follow_merge", follow)
     opts = watcher.CancelOptions(
-        on=set(), mode="none", timeout=1, require=False, dry_run=False,
-        ignore_permission_errors=True, no_retry=True,
+        on=set(),
+        mode="none",
+        timeout=1,
+        require=False,
+        dry_run=False,
+        ignore_permission_errors=True,
+        no_retry=True,
     )
     with pytest.raises(SystemExit):
         watcher._exit_green(1847, "o/r", "sha", opts, None, [], {}, merge_pending=True)
@@ -236,34 +264,70 @@ def test_ambiguous_disappearance_times_out_without_claiming_ejection(watcher, mo
 
 
 def test_default_follow_rejects_partial_queue_data_and_graphql_errors(watcher):
-    partial = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "timelineItems": {"nodes": []},
-    }}}}
+    partial = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "timelineItems": {"nodes": []},
+                }
+            }
+        }
+    }
     assert watcher.parse_queue_state(partial) is None
-    complete = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-        "mergeQueueEntry": None, "timelineItems": {"nodes": []},
-    }}}, "errors": [{"message": "partial result"}]}
+    complete = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": None,
+                    "timelineItems": {"nodes": []},
+                }
+            }
+        },
+        "errors": [{"message": "partial result"}],
+    }
     assert watcher.parse_queue_state(complete) is None
 
 
 def test_default_follow_rejects_naive_removal_timestamp(watcher):
-    data = {"data": {"repository": {"pullRequest": {
-        "state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-        "mergeQueueEntry": None,
-        "timelineItems": {"nodes": [{"createdAt": "2026-10-22T12:00:05", "reason": "MANUAL"}]},
-    }}}}
+    data = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "baseRefName": "main",
+                    "autoMergeRequest": None,
+                    "mergeQueueEntry": None,
+                    "timelineItems": {
+                        "nodes": [{"createdAt": "2026-10-22T12:00:05", "reason": "MANUAL"}]
+                    },
+                }
+            }
+        }
+    }
     assert watcher.parse_queue_state(data) is None
 
 
-@pytest.mark.parametrize(("field", "value"), [
-    ("state", "UNKNOWN"),
-    ("autoMergeRequest", False),
-    ("autoMergeRequest", {}),
-])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("state", "UNKNOWN"),
+        ("autoMergeRequest", False),
+        ("autoMergeRequest", {}),
+    ],
+)
 def test_default_follow_rejects_malformed_pr_state(watcher, field, value):
-    pr = {"state": "OPEN", "baseRefName": "main", "autoMergeRequest": None,
-          "mergeQueueEntry": None, "timelineItems": {"nodes": []}}
+    pr = {
+        "state": "OPEN",
+        "baseRefName": "main",
+        "autoMergeRequest": None,
+        "mergeQueueEntry": None,
+        "timelineItems": {"nodes": []},
+    }
     pr[field] = value
     assert watcher.parse_queue_state({"data": {"repository": {"pullRequest": pr}}}) is None
 

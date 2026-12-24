@@ -285,9 +285,15 @@ def _script(
         "feature": {"branch": FEATURE, "worktree": str(_wt(h)), "pr": PR_URL},
         "feature_merge": merge,
     }
-    workflow = {"tool_use": {"name": "Workflow", "input": {
-        "name": "grind-run", "args": {**STAGED, **args},
-    }}}
+    workflow = {
+        "tool_use": {
+            "name": "Workflow",
+            "input": {
+                "name": "grind-run",
+                "args": {**STAGED, **args},
+            },
+        }
+    }
     steps = [*pre, _after(OK, workflow) if pre else workflow, *post, {"text": "GRIND_DONE"}]
     return {"default_text": "OK", "roles": [*roles, {"name": "main", "steps": steps}]}
 

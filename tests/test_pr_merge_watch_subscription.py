@@ -219,9 +219,7 @@ def drive(watcher, tmp_path, monkeypatch, polls: list, sub, *, max_queued=None, 
         lambda check, _repo: watcher.FailureReport(check, None, "", None),
     )
     # Fresh run/job reads now positively confirm a terminal failure (#2512).
-    monkeypatch.setattr(
-        watcher, "gh_json", lambda *args: {"status": "completed", "run_attempt": 1}
-    )
+    monkeypatch.setattr(watcher, "gh_json", lambda *args: {"status": "completed", "run_attempt": 1})
     monkeypatch.setattr(watcher, "paginate", lambda *args: [{"status": "completed"}])
     monkeypatch.setattr(watcher, "cancel_pr_runs", lambda *args, **kwargs: 0)
     monkeypatch.setattr(watcher.BrokerSubscription, "from_env", classmethod(lambda cls: sub))
@@ -404,8 +402,9 @@ def test_gh_backend_without_ghd_keeps_the_etag_path(watcher, monkeypatch) -> Non
     monkeypatch.setattr(
         watcher,
         "gh",
-        lambda *args, **kwargs: calls.append(args)
-        or watcher.GhResult(0, 'HTTP/2.0 200 OK\r\n\r\n{"n":1}', ""),
+        lambda *args, **kwargs: (
+            calls.append(args) or watcher.GhResult(0, 'HTTP/2.0 200 OK\r\n\r\n{"n":1}', "")
+        ),
     )
     monkeypatch.setenv("CLUD_GH_READ_BROKER", "0")
     monkeypatch.setenv("CLUD_GH_SHIM_TARGET", "/usr/bin/gh")

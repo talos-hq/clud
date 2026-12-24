@@ -14,14 +14,16 @@ def release(tag: str, *, prerelease: bool, asset_id: int = 17) -> dict:
         "tag_name": tag,
         "draft": False,
         "prerelease": prerelease,
-        "assets": [{
-            "id": asset_id,
-            "name": f"clud-{tag}-x86_64-unknown-linux-musl",
-            "size": 100,
-            "digest": "sha256:" + "a" * 64,
-            "state": "uploaded",
-            "browser_download_url": f"https://github.com/talos-hq/clud/releases/download/{tag}/clud-{tag}-x86_64-unknown-linux-musl",
-        }],
+        "assets": [
+            {
+                "id": asset_id,
+                "name": f"clud-{tag}-x86_64-unknown-linux-musl",
+                "size": 100,
+                "digest": "sha256:" + "a" * 64,
+                "state": "uploaded",
+                "browser_download_url": f"https://github.com/talos-hq/clud/releases/download/{tag}/clud-{tag}-x86_64-unknown-linux-musl",
+            }
+        ],
     }
 
 

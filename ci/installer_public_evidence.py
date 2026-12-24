@@ -20,9 +20,7 @@ REQUIRED_DISTRO_HOSTS = {
     ("fedora", "aarch64"),
 }
 REQUIRED_NIXOS_HOSTS = {
-    (arch, state)
-    for arch in ("x86_64", "aarch64")
-    for state in ("disabled", "enabled")
+    (arch, state) for arch in ("x86_64", "aarch64") for state in ("disabled", "enabled")
 }
 
 #: TEST-006 (#3423): Candidate macOS install/Gatekeeper verification runs inside

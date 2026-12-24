@@ -108,7 +108,7 @@ REJECTED: list[tuple[str, str, str]] = [
     # violation, and four files in this repo were already desynced this way.
     (
         "a cargo-xwin URL after a quote char literal",
-        "let q = '\"';\nlet u = \"https://github.com/rust-cross/cargo-xwin\";",
+        'let q = \'"\';\nlet u = "https://github.com/rust-cross/cargo-xwin";',
         ".rs",
     ),
     (
@@ -246,8 +246,7 @@ REJECTED: list[tuple[str, str, str]] = [
     ),
     (
         "maturin --zig for the manylinux wheel",
-        "maturin build --zig --compatibility manylinux2014 "
-        "--target x86_64-unknown-linux-gnu",
+        "maturin build --zig --compatibility manylinux2014 --target x86_64-unknown-linux-gnu",
         ".sh",
     ),
     (
@@ -343,7 +342,7 @@ ACCEPTED: list[tuple[str, str, str]] = [
     # has to be understood or every doc comment becomes a violation.
     (
         "a Rust line comment describing the forbidden command",
-        '    // cargo-zigbuild links via zig; never `xwin splat` here',
+        "    // cargo-zigbuild links via zig; never `xwin splat` here",
         ".rs",
     ),
     (
@@ -487,9 +486,9 @@ def test_the_install_window_does_not_pair_distant_lines():
         ]
     )
     findings = scan_text(text, ".yml")
-    assert not any(
-        tool.startswith("taiki-e/install-action") for _, tool, _ in findings
-    ), f"install rule over-reached the window: {findings}"
+    assert not any(tool.startswith("taiki-e/install-action") for _, tool, _ in findings), (
+        f"install rule over-reached the window: {findings}"
+    )
 
 
 def test_an_install_line_reports_the_install_not_also_the_invocation():
@@ -742,4 +741,3 @@ def test_every_rule_requires_a_prefilter_needle() -> None:
     for tool, pattern in rules:
         source = pattern.pattern.lower()
         assert any(needle in source for needle in banned_cross_tools.PREFILTER_NEEDLES), tool
-

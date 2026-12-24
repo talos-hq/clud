@@ -905,16 +905,14 @@ def test_combined_gate_snapshot_parses_checks_reviews_and_coderabbit(
     assert gate.coderabbit is not None
     assert gate.coderabbit.actionable
 
-    contexts = payload["data"]["repository"]["pullRequest"]["commits"]["nodes"][0][
-        "commit"
-    ]["statusCheckRollup"]["contexts"]
+    contexts = payload["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"][
+        "statusCheckRollup"
+    ]["contexts"]
     contexts["pageInfo"]["hasNextPage"] = True
     assert watcher.fetch_gate_snapshot("zackees/clud", 527, include_coderabbit=True) is None
 
     contexts["pageInfo"]["hasNextPage"] = False
-    payload["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"][
-        "hasNextPage"
-    ] = True
+    payload["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"]["hasNextPage"] = True
     assert watcher.fetch_gate_snapshot("zackees/clud", 527, include_coderabbit=True) is None
 
 
@@ -1184,9 +1182,7 @@ def _opts(**overrides):
     return base
 
 
-def test_gh_asks_for_stderr_separately_and_never_returns_none_streams(
-    watcher, monkeypatch
-) -> None:
+def test_gh_asks_for_stderr_separately_and_never_returns_none_streams(watcher, monkeypatch) -> None:
     """running-process merges stderr into stdout unless `stderr=PIPE` is
     passed; without it every `GhResult.stderr` was None and the first failed
     cancel crashed on `"HTTP 403" in None` (#1175)."""
@@ -1342,9 +1338,7 @@ def scoped_cancel(watcher, monkeypatch, case: dict, scope: dict[str, int]) -> li
         watcher,
         "gh_json",
         lambda *args: (
-            {"jobs": []}
-            if "/jobs" in args[-1]
-            else {"workflow_runs": case["workflow_runs"]}
+            {"jobs": []} if "/jobs" in args[-1] else {"workflow_runs": case["workflow_runs"]}
         ),
     )
     cancelled: list[int] = []
@@ -1458,9 +1452,7 @@ def test_c5_cancelled_with_no_newer_run_fails(watcher, tmp_path, monkeypatch) ->
     verdict = judge(watcher, case)
     assert verdict.state == "fail"
     assert verdict.cancellation_derived
-    code, _polls, _cancels = run_watch(
-        watcher, tmp_path, monkeypatch, [case], case["required"]
-    )
+    code, _polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_REQUIRED_FAIL
 
 
@@ -1537,7 +1529,11 @@ def test_h1_old_commits_cancelled_checks_are_ignored(watcher) -> None:
 def test_h2_head_change_mid_watch_resets_verdict(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("head", "H2")
     code, polls, cancels = run_watch(
-        watcher, tmp_path, monkeypatch, case["polls"], case["required"],
+        watcher,
+        tmp_path,
+        monkeypatch,
+        case["polls"],
+        case["required"],
         reread=[case["reread_head"]],
     )
     assert code == watcher.EXIT_GREEN
@@ -1637,12 +1633,14 @@ def test_a4_newer_skip_replaces_older_cancellation(watcher) -> None:
     assert verdict.state == "pending"
 
 
-def test_a5_cancelled_run_on_old_head_restarts_on_new_head(
-    watcher, tmp_path, monkeypatch
-) -> None:
+def test_a5_cancelled_run_on_old_head_restarts_on_new_head(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("review", "A5")
     code, polls, cancels = run_watch(
-        watcher, tmp_path, monkeypatch, case["polls"], case["required"],
+        watcher,
+        tmp_path,
+        monkeypatch,
+        case["polls"],
+        case["required"],
         reread=[case["reread_head"]],
     )
     assert code == watcher.EXIT_GREEN
@@ -1655,9 +1653,7 @@ def test_a6_required_check_never_reported_exits_six(watcher, tmp_path, monkeypat
     verdict = judge(watcher, case)
     assert verdict.state == "never_reported"
     assert verdict.missing == ["docs"]
-    code, _polls, _cancels = run_watch(
-        watcher, tmp_path, monkeypatch, [case], case["required"]
-    )
+    code, _polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_NEVER_REPORTED
 
 
@@ -1702,20 +1698,14 @@ def test_a8_every_page_is_read_and_the_newest_wins(watcher, monkeypatch) -> None
 def test_a9_action_required_exits_five_immediately(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("review", "A9")
     assert judge(watcher, case).state == "approval_required"
-    code, polls, _cancels = run_watch(
-        watcher, tmp_path, monkeypatch, [case], case["required"]
-    )
+    code, polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_APPROVAL_REQUIRED
     assert polls == 1
 
 
-def test_a10_stale_exits_seven_with_rerun_needed(
-    watcher, tmp_path, monkeypatch, capsys
-) -> None:
+def test_a10_stale_exits_seven_with_rerun_needed(watcher, tmp_path, monkeypatch, capsys) -> None:
     case = load_case("review", "A10")
-    code, _polls, _cancels = run_watch(
-        watcher, tmp_path, monkeypatch, [case], case["required"]
-    )
+    code, _polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_STALE
     assert "re-run needed" in capsys.readouterr().out
 
@@ -1738,9 +1728,7 @@ def test_a13_other_prs_run_on_the_shared_commit_is_ignored(watcher) -> None:
     assert [j.check_run_id for j in verdict.judgments] == [9001]
 
 
-def test_a14_cancel_scope_is_the_failing_workflow_at_or_below_the_run(
-    watcher, monkeypatch
-) -> None:
+def test_a14_cancel_scope_is_the_failing_workflow_at_or_below_the_run(watcher, monkeypatch) -> None:
     case = load_case("review", "A14")
     verdict = judge(watcher, case)
     assert verdict.state == "fail"
@@ -2323,13 +2311,9 @@ def test_an_unreadable_status_ends_within_one_watch_not_a_rewatch_loop(
     assert _green_event(state)["coderabbit"] == "timeout"
 
 
-def test_a_rewatch_counts_the_review_age_toward_the_cap(
-    watcher, tmp_path, monkeypatch
-) -> None:
+def test_a_rewatch_counts_the_review_age_toward_the_cap(watcher, tmp_path, monkeypatch) -> None:
     # The pending status is already 590 s old: a fresh watch waits ~10 s more.
-    state = coderabbit_watch(
-        watcher, tmp_path, monkeypatch, lambda poll: "pending", age=590.0
-    )
+    state = coderabbit_watch(watcher, tmp_path, monkeypatch, lambda poll: "pending", age=590.0)
     assert state["code"] == watcher.EXIT_GREEN
     assert _green_event(state)["coderabbit"] == "timeout"
     assert state["elapsed"] <= 20
@@ -2368,9 +2352,7 @@ def test_suppressed_repo_is_green_with_no_wait_and_no_status_read(
     assert "coderabbit=suppressed" in capsys.readouterr().out
 
 
-def test_default_waits_for_a_pending_coderabbit_review(
-    watcher, tmp_path, monkeypatch
-) -> None:
+def test_default_waits_for_a_pending_coderabbit_review(watcher, tmp_path, monkeypatch) -> None:
     # No --coderabbit-wait: green waits for the review, never merging around it.
     state = coderabbit_watch(
         watcher,
@@ -2408,9 +2390,7 @@ def test_wait_zero_with_no_status_is_absent_at_once(watcher, tmp_path, monkeypat
     assert _green_event(state)["coderabbit"] == "absent"
 
 
-def test_explicit_opt_in_still_waits_for_a_pending_review(
-    watcher, tmp_path, monkeypatch
-) -> None:
+def test_explicit_opt_in_still_waits_for_a_pending_review(watcher, tmp_path, monkeypatch) -> None:
     state = coderabbit_watch(
         watcher,
         tmp_path,
@@ -2422,17 +2402,18 @@ def test_explicit_opt_in_still_waits_for_a_pending_review(
     assert state["polls"] == 5
     assert state["elapsed"] == pytest.approx(80)
     assert _green_event(state)["coderabbit"] == "completed"
-    assert [e["state"] for e in state["events"] if e["event"] == "coderabbit_wait"] == [
-        "pending"
-    ]
+    assert [e["state"] for e in state["events"] if e["event"] == "coderabbit_wait"] == ["pending"]
 
 
 @pytest.mark.parametrize(
     ("text", "disabled"),
     [
         ("reviews:\n  auto_review:\n    enabled: false\n", True),
-        ("# fleet policy\nreviews:\n  profile: chill\n  auto_review:\n"
-         "    drafts: false\n    enabled: False  # no CodeRabbit\n", True),
+        (
+            "# fleet policy\nreviews:\n  profile: chill\n  auto_review:\n"
+            "    drafts: false\n    enabled: False  # no CodeRabbit\n",
+            True,
+        ),
         ("reviews:\n  auto_review: { enabled: false }\n", True),
         ("reviews:\n  auto_review:\n    enabled: true\n", False),
         ("reviews:\n  auto_review:\n    drafts: false\n", False),
@@ -2445,9 +2426,7 @@ def test_coderabbit_config_disables_auto_review(watcher, text: str, disabled: bo
     assert watcher.coderabbit_config_disables_auto_review(text) is disabled
 
 
-def test_fetch_coderabbit_suppressed_reads_the_config_on_the_base_ref(
-    watcher, monkeypatch
-) -> None:
+def test_fetch_coderabbit_suppressed_reads_the_config_on_the_base_ref(watcher, monkeypatch) -> None:
     body = base64.b64encode(b"reviews:\n  auto_review:\n    enabled: false\n").decode()
     calls: list = []
 

@@ -11,8 +11,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = (
-    Path(__file__).resolve().parents[1]
-    / "crates/clud-bin/assets/tools/github/pr_merge_watch.py"
+    Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/pr_merge_watch.py"
 )
 
 
@@ -32,8 +31,7 @@ def watcher(monkeypatch):
         sys.modules.pop(name, None)
 
 
-VIEW = {"headRefName": "feat/x", "headRefOid": "abc123", "isCrossRepository": False,
-        "labels": []}
+VIEW = {"headRefName": "feat/x", "headRefOid": "abc123", "isCrossRepository": False, "labels": []}
 
 
 def decide(watcher, view=None, setting=False, ref="abc123", stacked=(), keep=False):

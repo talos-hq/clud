@@ -40,11 +40,20 @@ def fake_gh(
         if any("mergeQueue(branch:" in arg for arg in args):
             return {"data": {"repository": {"mergeQueue": {"id": "queue"} if queue else None}}}
         if "graphql" in args:
-            return {"data": {"repository": {"pullRequest": {
-                "id": "PR_node", "headRefOid": head, "baseRefName": "release/x",
-                "state": state, "isDraft": draft,
-                "mergeQueueEntry": {"id": "existing"} if queued else None,
-            }}}}
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "id": "PR_node",
+                            "headRefOid": head,
+                            "baseRefName": "release/x",
+                            "state": state,
+                            "isDraft": draft,
+                            "mergeQueueEntry": {"id": "existing"} if queued else None,
+                        }
+                    }
+                }
+            }
         return {}
 
     monkeypatch.setattr(submitter, "gh_json", run)
@@ -64,8 +73,14 @@ def test_ordinary_branch_uses_normal_squash_with_expected_head(submitter, monkey
     calls = fake_gh(monkeypatch, submitter, queue=False)
     assert submitter.submit("talos-hq/clud", 42, SHA) == "submitted"
     assert calls[-1] == (
-        "pr", "merge", "42", "--repo", "github.com/talos-hq/clud", "--squash",
-        "--match-head-commit", SHA,
+        "pr",
+        "merge",
+        "42",
+        "--repo",
+        "github.com/talos-hq/clud",
+        "--squash",
+        "--match-head-commit",
+        SHA,
     )
 
 
@@ -146,9 +161,14 @@ def test_empty_queue_mutation_result_is_never_reported_as_success(submitter, mon
     assert len(calls) == 3
 
 
-@pytest.mark.parametrize(("repo", "number", "sha"), [
-    ("github.com/a/b", 1, SHA), ("a/b", 0, SHA), ("a/b", 1, "123"),
-])
+@pytest.mark.parametrize(
+    ("repo", "number", "sha"),
+    [
+        ("github.com/a/b", 1, SHA),
+        ("a/b", 0, SHA),
+        ("a/b", 1, "123"),
+    ],
+)
 def test_invalid_input_never_queries_github(submitter, monkeypatch, repo, number, sha):
     calls = fake_gh(monkeypatch, submitter)
     with pytest.raises(submitter.SubmitError):

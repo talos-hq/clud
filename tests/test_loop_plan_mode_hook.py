@@ -113,8 +113,9 @@ def test_loop_state_is_session_scoped_and_opt_out_wins(
 
 
 def _scheduled(world: tuple[str, dict[str, str], Path], tool: str, job: str) -> None:
-    result = _hook(world, "PostToolUse", tool_name=tool,
-                   tool_input={"id": job}, tool_response={"id": job})
+    result = _hook(
+        world, "PostToolUse", tool_name=tool, tool_input={"id": job}, tool_response={"id": job}
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -133,8 +134,13 @@ def test_only_the_last_cron_delete_restores_plan_mode(
 def test_failed_schedule_and_unrelated_tools_do_not_start_a_loop(
     loop_world: tuple[str, dict[str, str], Path],
 ) -> None:
-    _hook(loop_world, "PostToolUseFailure", tool_name="CronCreate",
-          tool_input={}, tool_response={"id": "failed"})
+    _hook(
+        loop_world,
+        "PostToolUseFailure",
+        tool_name="CronCreate",
+        tool_input={},
+        tool_response={"id": "failed"},
+    )
     _scheduled(loop_world, "Read", "not-a-job")
     assert _plan(loop_world) == 0
 
@@ -142,11 +148,21 @@ def test_failed_schedule_and_unrelated_tools_do_not_start_a_loop(
 def test_native_inventory_and_dynamic_stop_clear_scheduling_state(
     loop_world: tuple[str, dict[str, str], Path],
 ) -> None:
-    _hook(loop_world, "PostToolUse", tool_name="ScheduleWakeup",
-          tool_input={"delaySeconds": 60}, tool_response={})
+    _hook(
+        loop_world,
+        "PostToolUse",
+        tool_name="ScheduleWakeup",
+        tool_input={"delaySeconds": 60},
+        tool_response={},
+    )
     assert _plan(loop_world) == 2
-    _hook(loop_world, "PostToolUse", tool_name="ScheduleWakeup",
-          tool_input={"stop": True}, tool_response={})
+    _hook(
+        loop_world,
+        "PostToolUse",
+        tool_name="ScheduleWakeup",
+        tool_input={"stop": True},
+        tool_response={},
+    )
     assert _plan(loop_world) == 0
     _scheduled(loop_world, "CronCreate", "expired")
     _hook(loop_world, "Stop", session_crons=[])
@@ -175,14 +191,23 @@ def test_openrouter_launch_carries_explicit_plan_mode_choice(
 ) -> None:
     binary, env, repo = loop_world
     result = process.run(
-        [binary, "--openrouter", "--model", "nvidia/nemotron-3-ultra-550b-a55b:free",
-         "--dry-run", *(["--allow-plan-mode"] if allowed else [])],
-        env=consent(env, "openrouter"), cwd=repo, capture_output=True, text=True, timeout=30,
+        [
+            binary,
+            "--openrouter",
+            "--model",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "--dry-run",
+            *(["--allow-plan-mode"] if allowed else []),
+        ],
+        env=consent(env, "openrouter"),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     plan = json.loads(result.stdout)
     assert plan["allow_plan_mode"] is allowed
     assert not any(
-        arg.startswith("--disallowedTools=") and "EnterPlanMode" in arg
-        for arg in plan["command"]
+        arg.startswith("--disallowedTools=") and "EnterPlanMode" in arg for arg in plan["command"]
     )

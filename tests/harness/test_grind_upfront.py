@@ -72,9 +72,15 @@ def _structured(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def _workflow(args: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "Workflow", "input": {
-        "name": "grind-run", "args": {**STAGED, **args},
-    }}}
+    return {
+        "tool_use": {
+            "name": "Workflow",
+            "input": {
+                "name": "grind-run",
+                "args": {**STAGED, **args},
+            },
+        }
+    }
 
 
 def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:

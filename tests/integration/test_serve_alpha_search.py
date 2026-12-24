@@ -24,9 +24,7 @@ pytestmark = pytest.mark.integration
 
 _SEARCH_PAYLOAD = {
     "id": "search-1",
-    "results": [
-        {"title": "Rust 1.90 release notes", "url": "https://blog.rust-lang.org/"}
-    ],
+    "results": [{"title": "Rust 1.90 release notes", "url": "https://blog.rust-lang.org/"}],
 }
 
 
@@ -150,9 +148,7 @@ def test_serve_codex_answers_alpha_search(
         assert headers.get("Authorization")
 
         # The Codex CLI's own base exposes the same door as an alias.
-        status, body = _call(
-            address, "/backend-api/codex/alpha/search", payload, token
-        )
+        status, body = _call(address, "/backend-api/codex/alpha/search", payload, token)
         assert status == 200, body
         assert len(upstream.requests) == 2
         assert upstream.requests[1][0].endswith("/alpha/search")

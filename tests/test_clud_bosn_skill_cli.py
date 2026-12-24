@@ -34,9 +34,7 @@ def test_documented_command_families_exist_in_installed_bosn():
     assert match is not None, "bosn --version did not report a version"
     if tuple(int(part) for part in match.groups()) < (0, 1, 29):
         pytest.skip("installed bosn predates the supported 0.1.29 CLI")
-    result = process.run(
-        [bosn, "--help"], capture_output=True, text=True, check=False, timeout=10
-    )
+    result = process.run([bosn, "--help"], capture_output=True, text=True, check=False, timeout=10)
     usage = result.stdout + result.stderr
     for command_variants in (
         ("bosn run --task",),

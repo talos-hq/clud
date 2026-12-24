@@ -72,7 +72,7 @@ def test_sh_updates_shell_path() -> None:
 def test_sh_has_clud_no_path_escape_hatch() -> None:
     # Users in CI / containers should be able to skip the profile edit
     # but still get clud installed.
-    assert 'CLUD_NO_PATH' in SH
+    assert "CLUD_NO_PATH" in SH
 
 
 # ---- Windows (install.ps1) ------------------------------------------------

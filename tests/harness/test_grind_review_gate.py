@@ -200,7 +200,7 @@ def _failing_test_script(h: Harness) -> None:
     log = h.logs / "ran.jsonl"
     body = (
         "#!/bin/bash\n"
-        f"printf '{{\"name\":\"test\",\"rc\":1}}\\n' >> \"{log}\"\n"
+        f'printf \'{{"name":"test","rc":1}}\\n\' >> "{log}"\n'
         'echo "FAILED tests/test_widget.py::test_widget - AssertionError: 2 != 3"\n'
         "exit 1\n"
     )

@@ -60,9 +60,7 @@ def test_non_cargo_commands_are_unchanged() -> None:
     ]
 
 
-def test_run_uses_running_process_with_inherited_output(
-    monkeypatch, tmp_path: Path
-) -> None:
+def test_run_uses_running_process_with_inherited_output(monkeypatch, tmp_path: Path) -> None:
     module = _load_module()
     observed: list[tuple[list[str], dict]] = []
 

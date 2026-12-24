@@ -138,9 +138,7 @@ def test_workflow_agent_sees_a_directive_refusal(harness: Harness) -> None:
     h.write_run_facts({"mode": "parallel"})
     rule = "No symbols in the PyPI upload."
     directives = h.run_facts_path().with_name(f"{h.session_id}.directives.jsonl")
-    directives.write_text(
-        json.dumps({"seq": 1, "at_ms": 0, "text": rule}) + "\n", encoding="utf-8"
-    )
+    directives.write_text(json.dumps({"seq": 1, "at_ms": 0, "text": rule}) + "\n", encoding="utf-8")
     command = f"git -C {h.repo} log --oneline -1"
     plan = _classify({101: ("bug", None)}, {})
     steps = [

@@ -68,9 +68,7 @@ class _CapturedReader:
             )
         except TimeoutError:
             return "" if self._process.text else b""
-        return line if isinstance(line, (str, bytes)) else (
-            "" if self._process.text else b""
-        )
+        return line if isinstance(line, (str, bytes)) else ("" if self._process.text else b"")
 
 
 class _ChildStdin:
@@ -142,9 +140,7 @@ class RunningChild:
             )
         self.stdin = _ChildStdin(self._process) if stdin is PIPE else None
         self.stdout = (
-            _CapturedReader(self._process, "stdout")
-            if stdout is PIPE or uses_pty
-            else None
+            _CapturedReader(self._process, "stdout") if stdout is PIPE or uses_pty else None
         )
         self.stderr = _CapturedReader(self._process, "stderr") if stderr is PIPE else None
 
@@ -337,9 +333,7 @@ def run(*args: Any, **kwargs: Any) -> CompletedProcess[Any]:
             options["stderr"] = stderr_mode
         options["stdout"] = stdout_mode
         options["capture"] = (
-            capture_output
-            or stdout_mode in (PIPE, DEVNULL)
-            or stderr_mode in (PIPE, DEVNULL)
+            capture_output or stdout_mode in (PIPE, DEVNULL) or stderr_mode in (PIPE, DEVNULL)
         )
         options.pop("close_fds", None)
 
@@ -348,11 +342,7 @@ def run(*args: Any, **kwargs: Any) -> CompletedProcess[Any]:
         completed = CompletedProcess(
             args=args[0],
             returncode=child.returncode if child.returncode is not None else child.wait(),
-            stdout=(
-                stdout_value
-                if capture_output or stdout_mode is PIPE
-                else None
-            ),
+            stdout=(stdout_value if capture_output or stdout_mode is PIPE else None),
             stderr=(stderr_value if stderr_mode is PIPE else None),
         )
         if check:

@@ -1,4 +1,5 @@
 """The CI-only real consumer must be verified before any executable is written."""
+
 from __future__ import annotations
 
 import hashlib
@@ -80,6 +81,7 @@ def test_extracted_executable_is_bounded(kind: str, binary: str, monkeypatch) ->
 def test_unknown_target_does_not_download(tmp_path: Path, monkeypatch) -> None:
     def forbidden(_name):
         pytest.fail("unknown target attempted a download")
+
     monkeypatch.setattr(install_glab, "download", forbidden)
     with pytest.raises(ValueError, match="unsupported"):
         install_glab.install("unknown", tmp_path / "consumer")

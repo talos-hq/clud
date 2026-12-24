@@ -17,10 +17,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = (
-    ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker"
-    / "docker_build_soldr.py"
-)
+SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker" / "docker_build_soldr.py"
 
 
 @pytest.fixture
@@ -76,9 +73,7 @@ def test_missing_worktree_is_removed_regardless_of_age(mod):
 
 def test_selected_group_is_never_removed_even_when_stale(mod):
     # The currently-selected/reused group must survive even past the threshold.
-    remove, keep = mod.gc_plan(
-        [_group("active", age_hours=1000, is_selected=True)]
-    )
+    remove, keep = mod.gc_plan([_group("active", age_hours=1000, is_selected=True)])
     assert remove == []
     assert _keys(keep) == {"active"}
 
@@ -86,9 +81,7 @@ def test_selected_group_is_never_removed_even_when_stale(mod):
 def test_selected_group_survives_even_with_missing_root_guard_order(mod):
     # is_selected wins over every other rule (protects an active checkout whose
     # resolve() momentarily differs, etc.).
-    remove, _ = mod.gc_plan(
-        [_group("active", age_hours=1000, root_exists=False, is_selected=True)]
-    )
+    remove, _ = mod.gc_plan([_group("active", age_hours=1000, root_exists=False, is_selected=True)])
     assert remove == []
 
 

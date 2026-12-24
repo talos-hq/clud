@@ -9,8 +9,7 @@ from pathlib import Path
 
 def _load_shim():
     source = (
-        Path(__file__).resolve().parents[1]
-        / "crates/clud-bin/assets/tools/hooks/block-bad-cmd.py"
+        Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/hooks/block-bad-cmd.py"
     )
     spec = importlib.util.spec_from_file_location("clud_block_bad_cmd_shim", source)
     assert spec is not None
