@@ -1122,7 +1122,7 @@ Agent deletion (`safe-rm`, trash, roots, the hook redirect): [rm tools](../../..
   side and loopback replay), `service.rs` (daemon side: TTL, single-flight,
   304 revalidation, ledger), `service/merged.rs` (merged collection reads:
   every page revalidated by ETag), `collection.rs` (plans, pages, merge),
-  `scope.rs` (targeted invalidation tags), `store.rs` (redb), `upstream.rs`
+  `scope.rs` (targeted invalidation tags), `store.rs` (SQLite WAL cache), `ledger.rs` (append-only JSONL ledger), `upstream.rs`
   (`gh api -i`).
   See [gh-read-broker.md](../../../docs/architecture/gh-read-broker.md).
 - `shim_telemetry.rs` — the per-invocation JSONL record of the in-session

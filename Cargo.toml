@@ -43,6 +43,9 @@ await_holding_invalid_type = "deny"
 # race on AlreadyExists; mark intentional atomic-create sites with
 # `#[expect(clippy::create_dir, reason = "...")]`.
 create_dir = "deny"
+# RUST-036 (talos-hq/clud#3412): route all rusqlite opens and write transactions
+# through crate::sqlite_open so busy_timeout + WAL/DDL busy-retry apply uniformly.
+disallowed_methods = "deny"
 # RUST-037 (forge-ci/ci.yml#641, #3414): ban cyclic rendezvous barriers via
 # root `clippy.toml` `disallowed-types`. Discarded bounded-wait results are
 # enforced by `BAN_DISCARDED_WAIT_RESULT` in `dylints/ban_untimed_blocking`

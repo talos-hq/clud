@@ -200,6 +200,7 @@ pub mod shim_uv;
 pub mod skills;
 pub mod soldr_activate;
 pub mod soul;
+pub mod sqlite_open;
 pub mod stage_trace;
 pub mod startup;
 pub mod stop_repeat;

@@ -301,7 +301,7 @@ pub type ReservePct = Box<dyn Fn() -> u64 + Send + Sync>;
 type SettingsReserve = Box<dyn Fn() -> Result<u64, WaitError> + Send + Sync>;
 
 // Flight state only publishes an Arc-backed response or updates the key map.
-// Lazy redb opening can run filesystem recovery before publishing the store.
+// Lazy store opening can run WAL/schema initialization before publishing the store.
 const STORE_OPEN_BUDGET: Duration = Duration::from_secs(5);
 // The reserve cache only copies a timestamp and percentage under its lock.
 const RESERVE_CACHE_BUDGET: Duration = Duration::from_secs(1);
@@ -502,7 +502,7 @@ impl GhBroker {
     ) -> (Result<Response, ReadError>, Option<Stale>) {
         let served = self.read_inner(read);
         // A timed-out joiner must bypass the same writer the leader could
-        // be stalled on. The response needs no redb access to fall back.
+        // be stalled on. The response needs no store write access to fall back.
         let skip = matches!(served.result, Err(ReadError::TimedOut))
             || (read.quiet && served.outcome == Outcome::Cache);
         if !skip {

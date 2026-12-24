@@ -21,6 +21,7 @@ pub mod budget;
 pub mod classify;
 pub mod client;
 pub mod collection;
+mod ledger;
 pub mod scope;
 pub mod service;
 pub mod store;
@@ -47,8 +48,10 @@ pub(crate) const FLIGHTS_PATH: &str = "/debug/flights";
 pub const PING_PATH: &str = "/gh/ping";
 /// Rows the ledger route returns at most.
 pub const LEDGER_ROWS: usize = 1000;
-/// The broker's store, under the daemon state dir.
-pub const STORE_FILE: &str = "gh-broker.redb";
+/// The broker's SQLite WAL cache store, under the daemon state dir.
+pub const STORE_FILE: &str = "gh-broker.sqlite3";
+/// Retired `redb` cache file name cleaned up best-effort on store open (#3412).
+pub(crate) const LEGACY_REDB_FILE: &str = "gh-broker.redb";
 
 /// Environment the upstream `gh` needs to authenticate and route exactly as
 /// the caller's `gh` would. The shim forwards these values; the daemon sets

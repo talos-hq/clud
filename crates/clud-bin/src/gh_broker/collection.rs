@@ -340,7 +340,7 @@ pub struct StoredPage {
     pub headers: Vec<(String, String)>,
 }
 
-/// A collection's durable state, one redb row per key.
+/// A collection's durable state, one row per key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionState {
     /// Upstream pages in order. Their members, joined, are the membership

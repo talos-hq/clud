@@ -372,7 +372,7 @@ mean 100.
 
 ## Store and ledger
 
-`<state>/gh-broker.redb` (`~/.clud/state`, or `$CLUD_DAEMON_STATE_DIR`),
+`<state>/gh-broker.sqlite3` (cache, invalidation stamps, collections in SQLite WAL) and `<state>/gh-broker-ledger.jsonl` (append-only JSONL ledger, under `~/.clud/state`, or `$CLUD_DAEMON_STATE_DIR`),
 owned by the daemon:
 
 | Table | Row |
@@ -399,7 +399,10 @@ stamp to its own, so pruning never makes a read fresher) and ledger rows
 above 20,000. Calls the shim
 never brokers are not in the ledger; they are in the per-invocation
 `git-gh.jsonl` telemetry ([git-gh-telemetry-shim.md](git-gh-telemetry-shim.md)).
-The design called for SQLite, but clud uses redb, not SQLite; see
+The cache uses daemon-exclusive SQLite WAL (`gh-broker.sqlite3`) via `crate::sqlite_open`,
+while the diagnostic ledger appends to an independent JSONL file (`gh-broker-ledger.jsonl`)
+so read-path ledger appends never block behind cache writes (#3412). Legacy
+`gh-broker.redb` files are cleaned up automatically on open. See
 [DD-150](../DESIGN_DECISIONS.md#dd-150-the-session-gh-read-broker-reruns-the-real-gh-over-a-loopback-replay).
 
 ## Setting
