@@ -148,6 +148,10 @@ jobs:
       # `Ci-Attestation:` trailer proves `rust/all/lint` skip the single `lint` job.
       # Unattested pushes cleanly run `lint` on the Dell self-hosted runner pool.
       skip_lint: ${{ steps.gate.outputs.skip_lint }}
+      # Path filter for the sibling `dylint-crates` job (GEN-019): PRs and
+      # merge groups only run dylint crate tests when `dylints/**` changed;
+      # pushes, nightlies, and releases always run them.
+      dylints_changed: ${{ steps.dylints_filter.outputs.changed }}
     steps:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -210,6 +214,29 @@ jobs:
           git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
           wc -l < "$RUNNER_TEMP/changed-files.txt"
+      - name: Detect dylints crate changes
+        id: dylints_filter
+        env:
+          EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            if [ -f "$RUNNER_TEMP/changed-files.txt" ] && grep -q '^dylints/' "$RUNNER_TEMP/changed-files.txt"; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "$EVENT_NAME" = merge_group ] && [ -n "$MG_BASE" ] && [ -n "$MG_HEAD" ]; then
+            if git diff --name-only --no-renames "$MG_BASE...$MG_HEAD" | grep -q '^dylints/'; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       # Pinned shared verifier for client-optional lint attestations (GATE-010)
       # and default-branch reuse (GEN-021). Releases (`candidate_sha`) never
       # consult either mechanism (REL-007).
@@ -512,7 +539,7 @@ jobs:
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
     runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '"ubuntu-24.04"') }}
-    # Allow cold all-target soldr lint when CI supplies the missing local proof.
+    # Allow cold 6-target soldr lint when CI supplies the missing local proof.
     timeout-minutes: 90
     permissions:
       contents: read
@@ -533,41 +560,28 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
-      - name: Free runner disk
-        if: runner.environment == 'github-hosted'
-        run: |
-          df -h / | tail -1
-          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do
-            [ -d "$dir" ] && { sudo -n rm -rf "$dir" || true; }
-          done
-          df -h / | tail -1
-      - name: Set up soldr lint toolchain
+      - name: Set up lint toolchain
         uses: ./.github/actions/setup-build
         with:
-          target: lint
+          target: x86_64-unknown-linux-gnu
+          forge-target: lint
           strategy: native
+          sync-python: "false"
+          cook: "false"
           soldr-token: ${{ secrets.GITHUB_TOKEN }}
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
-          cook: "false"
-          sync-python: "false"
           save-cache: ${{ runner.environment == 'self-hosted' && 'false' || 'auto' }}
           save-cache-remote: auto
-          cache-key-suffix: lint
           dylint: "true"
           dylint-cache: "true"
           dylint-toolchain: nightly-2026-11-13
-          cargo-dylint-version: 6.6.0
-          dylint-link-version: 6.6.0
+          dylint-targets: >-
+            aarch64-unknown-linux-gnu,x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-apple-darwin,x86_64-apple-darwin
+          cargo-dylint-version: "6.6.0"
+          dylint-link-version: "6.6.0"
+          cache-key-suffix: lint
           cache-payload-warn-bytes: 2GiB
-      - name: Prepare verified Dylint prebuilts
-        run: |
-          env -u RUSTUP_TOOLCHAIN soldr dylint prepare 2>&1 | tee "$RUNNER_TEMP/dylint-prepare.log"
-          sed -n 's/^soldr: dylint prepare: tool bin dir //p' "$RUNNER_TEMP/dylint-prepare.log" >> "$GITHUB_PATH"
-      - name: Prepare cross targets
-        run: |
-          soldr prepare --target x86_64-pc-windows-msvc,aarch64-apple-darwin
-          soldr daemon stop || true
       - name: Attach persistent Dylint trees
         run: uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Run soldr lint
@@ -576,28 +590,78 @@ jobs:
           CLUD_LINT_STATIC_DONE: "1"
         run: |
           log="$RUNNER_TEMP/soldr-lint.log"
-          if ! soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin 2>&1 | tee "$log"; then
+          if ! soldr lint rust --check --cross-dylint 2>&1 | tee "$log"; then
             grep -q "lost the connection to the soldr daemon" "$log" || exit 1
             echo "::warning::soldr daemon disconnected after syslib fetch; retrying once"
             soldr daemon stop || true
-            soldr lint --check --cross-dylint --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
+            soldr lint rust --check --cross-dylint
           fi
-      # Free multi-target check trees (~10-20 GiB on the shared 48 GiB Dell
-      # tmpfs) before compiling the 4 nightly dylint test crates, while keeping
-      # `target/dylint` intact for persistent node-cache sealing.
-      - name: Reclaim check target trees before dylint crate tests
-        run: |
-          for entry in target/debug target/x86_64-pc-windows-msvc target/aarch64-apple-darwin target/x86_64-apple-darwin target/aarch64-unknown-linux-gnu target/aarch64-pc-windows-msvc; do
-            if [ -e "$entry" ]; then
-              rm -rf "$entry"
-            fi
-          done
       - name: Check dylint formatting
         run: |
           soldr rustup component add --toolchain nightly-2026-11-13 rustfmt
           for manifest in dylints/*/Cargo.toml; do
             (cd "$(dirname "$manifest")" && soldr cargo fmt --all -- --check)
           done
+      - name: Diagnose Linux lint failure
+        if: ${{ failure() && runner.os == 'Linux' }}
+        run: |
+          echo "::group::Disk snapshot"; df -h || true; echo "::endgroup::"
+          echo "::group::Memory snapshot"; free -h || true; echo "::endgroup::"
+      - name: Release Forge node cache
+        if: always()
+        env:
+          FORGE_JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+            soldr daemon stop || true
+          fi
+          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}" || true
+
+  # Sibling job for `dylints/*` crate tests (GEN-019, TOOL-002): kept outside
+  # `lint` so slow UI tests never delay lint feedback, path-filtered to
+  # `dylints/**` on PRs and merge groups.
+  dylint-crates:
+    name: Test dylint crates
+    needs: [static, pool-builds]
+    if: >-
+      ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && needs.static.outputs.mode != ''
+          && needs.static.outputs.dylints_changed == 'true' }}
+    runs-on: ${{ fromJSON(needs.pool-builds.outputs.dylint_crates || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.static.outputs.source_ref }}
+      - name: Set up dylint crate test toolchain
+        uses: ./.github/actions/setup-build
+        with:
+          target: x86_64-unknown-linux-gnu
+          forge-target: dylint-crates
+          strategy: native
+          sync-python: "false"
+          cook: "false"
+          soldr-token: ${{ secrets.GITHUB_TOKEN }}
+          s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
+          s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
+          save-cache: "false"
+          save-cache-remote: "false"
+          dylint: "true"
+          dylint-cache: "true"
+          dylint-toolchain: nightly-2026-11-13
+          cargo-dylint-version: "6.6.0"
+          dylint-link-version: "6.6.0"
+          cache-key-suffix: dylint-crates
       - name: Test dylint crates
         env:
           RUSTUP_TOOLCHAIN: nightly-2026-11-13
@@ -612,13 +676,11 @@ jobs:
           test -f "$DYLINT_DRIVER_PATH/nightly-2026-11-13/dylint-driver"
           ln -sfnT "$qualified" "$RUSTUP_HOME/toolchains/nightly-2026-11-13"
           for manifest in dylints/*/Cargo.toml; do
-            soldr cargo test --locked --manifest-path "$manifest"
+            (
+              cd "$(dirname "$manifest")"
+              soldr cargo test --locked
+            )
           done
-      - name: Diagnose Linux lint failure
-        if: ${{ failure() && runner.os == 'Linux' }}
-        run: |
-          echo "::group::Disk snapshot"; df -h || true; echo "::endgroup::"
-          echo "::group::Memory snapshot"; free -h || true; echo "::endgroup::"
       - name: Release Forge node cache
         if: always()
         env:
@@ -651,6 +713,7 @@ jobs:
       id-token: write
     outputs:
       static_checks: ${{ steps.static-checks.outputs.runs-on || '"ubuntu-24.04"' }}
+      dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_x64_pool: ${{ (steps.linux-x64.outputs.pool == 'true' || steps.linux-x64-route.outputs.pool == 'true') && 'true' || 'false' }}
       linux_x64_integration: ${{ steps.linux-x64-integration.outputs.runs-on || '"ubuntu-24.04"' }}
@@ -671,6 +734,18 @@ jobs:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
           lease-job: static-checks
+          fallback: ubuntu-24.04
+      - name: Select dylint-crates runner
+        id: dylint-crates
+        if: >-
+          ${{ needs.static.outputs.pool_eligible == 'true'
+              && needs.static.outputs.mode != ''
+              && needs.static.outputs.dylints_changed == 'true' }}
+        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          lease-job: dylint-crates
           fallback: ubuntu-24.04
       - name: Route linux-x64 builder
         id: linux-x64-route
@@ -1173,6 +1248,7 @@ jobs:
       - static
       - static-checks
       - lint
+      - dylint-crates
       - build-linux-x64
       - test-linux-x64-unit
       - test-linux-x64-integration
@@ -1465,7 +1541,7 @@ jobs:
   # The non-cancelling `cache-janitor` group keeps one sweep at a time.
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, static-checks, cache-maint, lint-pool, lint, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, nightly-report]
+    needs: [cancel-superseded, static, static-checks, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, nightly-report]
     if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10

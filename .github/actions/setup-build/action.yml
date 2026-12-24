@@ -50,43 +50,61 @@ inputs:
     default: auto
   save-cache-remote:
     description: >
-      setup-soldr remote S3 save-cache policy (auto | true | false).
+      setup-soldr save-cache-remote policy (auto | true | false). Forwarded
+      from the workflow plan / caller (CACHE-009).
     required: false
     default: auto
-  cache-key-suffix:
-    description: >
-      Optional override for setup-soldr cache-key-suffix (defaults to
-      build-<target>).
-    required: false
-    default: ""
   sync-python:
     description: >
-      Set up Python 3.11 and sync the dev .venv ('true' | 'false'). Lint sets
-      false and uses `uv run --no-project --python 3.13` directly.
+      Install Python 3.11 and sync the `.venv` dev dependency group ('true' | 'false').
+      Lint-only jobs that only need `uv` and `soldr` pass 'false'.
     required: false
     default: "true"
-  dylint:
-    description: Enable Dylint toolchain provisioning in setup-soldr.
+  prepare-cross:
+    description: >
+      Run `soldr prepare` + `rustup target add` for `inputs.target` when
+      `inputs.strategy != 'native'` ('true' | 'false').
     required: false
-    default: "false"
-  dylint-cache:
-    description: Enable Dylint library cache in setup-soldr.
-    required: false
-    default: "false"
-  dylint-toolchain:
-    description: Optional nightly toolchain for Dylint.
-    required: false
-    default: ""
-  cargo-dylint-version:
-    description: Optional cargo-dylint version pin.
+    default: "true"
+  forge-target:
+    description: >
+      Optional Forge node-cache target key (defaults to `inputs.target`).
     required: false
     default: ""
-  dylint-link-version:
-    description: Optional dylint-link version pin.
+  cache-key-suffix:
+    description: >
+      Optional setup-soldr cache-key-suffix (defaults to `build-<target>`).
     required: false
     default: ""
   cache-payload-warn-bytes:
-    description: Optional warning threshold for setup-soldr cache payloads.
+    description: >
+      Optional setup-soldr cache-payload-warn-bytes threshold.
+    required: false
+    default: ""
+  dylint:
+    description: Enable setup-soldr Dylint mode ('true' | 'false').
+    required: false
+    default: "false"
+  dylint-cache:
+    description: Enable setup-soldr opt-in Dylint tool/driver cache ('true' | 'false').
+    required: false
+    default: "false"
+  dylint-toolchain:
+    description: Nightly toolchain for Dylint mode (empty when Dylint is off).
+    required: false
+    default: ""
+  dylint-targets:
+    description: >
+      Comma- or whitespace-separated cross targets for setup-soldr Dylint mode
+      (empty when Dylint is host-only or off).
+    required: false
+    default: ""
+  cargo-dylint-version:
+    description: cargo-dylint version for Dylint mode (empty uses soldr default).
+    required: false
+    default: ""
+  dylint-link-version:
+    description: dylint-link version for Dylint mode (empty uses soldr default).
     required: false
     default: ""
   local-uv-cache:
@@ -124,18 +142,32 @@ runs:
     - name: Probe Forge node cache
       id: forge
       shell: bash
-      run: >-
-        ${{ inputs.sync-python == 'true' && 'python' || 'uv run --no-project --python 3.13 python' }}
-        -m ci.forge_env probe --target "${{ inputs.target }}" --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+      env:
+        SYNC_PYTHON: ${{ inputs.sync-python }}
+        FORGE_TARGET: ${{ inputs.forge-target || inputs.target }}
+      run: |
+        if [[ "$SYNC_PYTHON" == "true" ]]; then
+          python -m ci.forge_env probe --target "$FORGE_TARGET" --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+        else
+          uv run --no-project --python 3.13 python -m ci.forge_env probe --target "$FORGE_TARGET" --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
+        fi
 
     # Preserve Soldr's free-space guard. These preinstalled SDKs are unrelated
     # to clud's desktop targets and otherwise crowd out cross toolchains.
     - name: Reclaim unused hosted Linux SDKs
-      if: runner.os == 'Linux' && runner.environment == 'github-hosted' && inputs.sync-python == 'true'
+      if: runner.os == 'Linux' && runner.environment == 'github-hosted'
       shell: bash
+      env:
+        SYNC_PYTHON: ${{ inputs.sync-python }}
       run: |
-        sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
-          LD_LIBRARY_PATH="$pythonLocation/lib" "$pythonLocation/bin/python" -m ci.hosted_disk
+        if [[ "$SYNC_PYTHON" == "true" ]]; then
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_OS="$RUNNER_OS" \
+            LD_LIBRARY_PATH="$pythonLocation/lib" "$pythonLocation/bin/python" -m ci.hosted_disk
+        else
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; do
+            [ -d "$dir" ] && { sudo -n rm -rf "$dir" || true; }
+          done
+        fi
 
     # The Dell tool cache survives workspace cleanup. Keep packages there
     # and let uv create a fresh venv with this slot's Python interpreter.
@@ -241,7 +273,7 @@ runs:
       run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
 
     - name: Setup soldr
-      uses: forge-ci/setup-soldr@4e36f66d57768af8bb8ad83add80fd092fee4ef3 # v0 (patched soldr 0.9.67+patch.16ff74832166 default; job-env override)
+      uses: forge-ci/setup-soldr@4e36f66d57768af8bb8ad83add80fd092fee4ef3 # v0 (forge-ci/setup-soldr#827)
       env:
         # Must be exported for THIS step, not just declared as an input:
         # setup-soldr's managed-tool lookups read it from the environment. A
@@ -253,7 +285,6 @@ runs:
         SOLDR_S3_CACHE_ACCESS_KEY: ${{ inputs.s3-access-key }}
         SOLDR_S3_CACHE_SECRET_KEY: ${{ inputs.s3-secret-key }}
       with:
-        version: latest
         toolchain: ${{ inputs.toolchain }}
         persistent-cook-peer-root: ${{ steps.local-cook-peer.outputs.root }}
         cache: true
@@ -286,6 +317,7 @@ runs:
         dylint: ${{ inputs.dylint == 'true' }}
         dylint-cache: ${{ inputs.dylint-cache == 'true' }}
         dylint-toolchain: ${{ inputs.dylint-toolchain }}
+        dylint-targets: ${{ inputs.dylint-targets }}
         cargo-dylint-version: ${{ inputs.cargo-dylint-version }}
         dylint-link-version: ${{ inputs.dylint-link-version }}
         cache-key-suffix: ${{ inputs.cache-key-suffix || format('build-{0}', inputs.target) }}
@@ -310,11 +342,17 @@ runs:
     - name: Select shared Forge node cache domain
       if: inputs.cook != 'true'
       shell: bash
+      env:
+        SYNC_PYTHON: ${{ inputs.sync-python }}
       run: |
         if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
           "${SOLDR_BINARY:-soldr}" daemon stop || true
         fi
-        ${{ inputs.sync-python == 'true' && 'python' || 'uv run --no-project --python 3.13 python' }} -m ci.forge_env select
+        if [[ "$SYNC_PYTHON" == "true" ]]; then
+          python -m ci.forge_env select
+        else
+          uv run --no-project --python 3.13 python -m ci.forge_env select
+        fi
 
     # soldr's blessed cross-compile bootstrap -- one invocation shape for every
     # triple, dispatching internally on the target (soldr docs/CROSS_COMPILE.md):
@@ -343,7 +381,7 @@ runs:
     # `cargo xwin` / `cargo zigbuild` remain reachable, but soldr documents them
     # as the explicit legacy passthrough, not the default surface.
     - name: Prepare cross toolchain
-      if: inputs.strategy != 'native'
+      if: inputs.strategy != 'native' && inputs.prepare-cross == 'true'
       shell: bash
       run: |
         set -euo pipefail
