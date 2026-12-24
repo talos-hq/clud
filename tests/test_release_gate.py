@@ -59,9 +59,10 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
     assert "candidate_sha:" in call
     assert "required: true" in call
     # A call arrives as the caller's tag push; the candidate makes it a
-    # dispatch for provenance and mode resolution, which selects full.
+    # dispatch for provenance, dylints change filtering, and mode resolution,
+    # which selects full.
     mapping = "EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}"
-    assert text.count(mapping) == 2
+    assert text.count(mapping) == 3
     routing = text.split("pool_eligible: >-", 1)[1].split("reuse:", 1)[0]
     # #3178/#3006: trusted releases route onto Forge-CI Dell runners via pool-select;
     # attestation/reuse bypasses remain forbidden via !inputs.candidate_sha below.
