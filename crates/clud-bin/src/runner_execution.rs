@@ -156,12 +156,451 @@ fn paste_options_for_backend(backend: Backend) -> session::PasteInputOptions {
     }
 }
 
+struct PtyLaunchSetup {
+    // Field order is teardown order (FIFO): stop the CPU sampler before
+    // dropping `runtime` so teardown matches the original local-variable order.
+    _cpu_banner: cpu_banner::BannerWatcher,
+    runtime: ForegroundRuntime,
+    statusline_injected: bool,
+    graphics_decision: crate::graphics::GraphicsDecision,
+    toast_tier: crate::toast::tier::ToastTier,
+}
+
+fn resolve_pty_toast_surfaces(
+    plan: &command::LaunchPlan,
+    toast_cfg: crate::toast::ToastLaunchCfg,
+    toast_tier: crate::toast::tier::ToastTier,
+    statusline_injected: bool,
+    sixel_header: bool,
+    toast_hub: &std::sync::Arc<crate::toast::ToastHub>,
+    status_writer: Option<&std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
+) -> crate::toast::launch::LaunchToastSurfaces {
+    crate::toast::launch::resolve_toast_surfaces(&crate::toast::launch::SurfaceInputs {
+        harness: plan.effective_harness(),
+        launch_mode: crate::backend::LaunchMode::Pty,
+        toast_cfg,
+        detected_tier: toast_tier,
+        sixel_header,
+        alt_screen: false,
+        statusline_injected,
+        has_loop_console: false,
+        headless: plan.is_headless_print(),
+        interactive_tty: true,
+        hub: Some(toast_hub),
+        status_writer,
+    })
+}
+
+fn prepare_pty_launch(
+    plan: &command::LaunchPlan,
+    verbose: bool,
+    cpu_banner_cfg: cpu_banner::CpuBannerCfg,
+    toast_cfg: crate::toast::ToastLaunchCfg,
+    toast_hub: &std::sync::Arc<crate::toast::ToastHub>,
+    status_writer: Option<&std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
+) -> Result<PtyLaunchSetup, i32> {
+    let statusline = toast_cfg
+        .claude_statusline
+        .then(|| status_writer.and_then(|writer| crate::toast::launch::injection_for(writer)))
+        .flatten();
+    let mut pty_env = child_env_for_backend(plan.backend, plan.unsafe_mode);
+    apply_soul_env(&mut pty_env, &plan.soul_env);
+    crate::resurrect::apply_token_env(&mut pty_env, plan.resurrect_token.as_deref());
+    let (runtime, statusline_injected) = match ForegroundRuntime::start_with_statusline(
+        plan,
+        pty_env,
+        statusline.as_ref(),
+        status_writer,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            // #998: see the subprocess runner -- same named failure, same
+            // record.
+            crate::launch_log::record_failure_reason(format_args!(
+                "failed to start provider bridge: {error}"
+            ));
+            eprintln!("[clud] failed to start provider bridge: {error}");
+            if verbose {
+                verbose_log::log("[clud] provider bridge startup failed (pty)");
+            }
+            return Err(1);
+        }
+    };
+    let terminal_capabilities = (plan.graphics.mode != crate::graphics::GraphicsMode::Off)
+        .then(crate::graphics::detect_current_terminal);
+    let graphics_decision =
+        crate::graphics::decide_sixel(&plan.graphics, terminal_capabilities.as_ref());
+    if verbose {
+        verbose_log::log(format_args!(
+            "[clud] graphics: {} ({})",
+            graphics_decision.reason,
+            crate::graphics::capability_summary(terminal_capabilities.as_ref())
+        ));
+    }
+    let toast_tier = if toast_cfg.enabled {
+        let env = |name: &str| std::env::var(name).ok();
+        crate::toast::tier::decide(
+            terminal_capabilities.as_ref(),
+            &env,
+            false,
+            crate::platform::host::WINDOWS,
+        )
+    } else {
+        crate::toast::tier::TierDecision {
+            tier: crate::toast::tier::ToastTier::Off,
+            reason: "toasts disabled".to_string(),
+        }
+    };
+    let launch_surfaces = resolve_pty_toast_surfaces(
+        plan,
+        toast_cfg,
+        toast_tier.tier,
+        statusline_injected,
+        false,
+        toast_hub,
+        status_writer,
+    );
+    // Issue #466 & #3395: publish demo toast and spawn CPU-burn banner on the
+    // resolver-owned banner sink (stopped on drop with a bounded wait, #1172).
+    crate::toast::launch::publish_demo_toast(&launch_surfaces.banner_sink);
+    let _cpu_banner =
+        cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, launch_surfaces.banner_sink.clone());
+    runtime.set_toast_sink(launch_surfaces.notice_sink.clone());
+    if verbose {
+        verbose_log::log(format_args!(
+            "[clud] toasts: tier={:?} fallback={:?} ({})",
+            launch_surfaces.compositor_tier, launch_surfaces.fallback, toast_tier.reason
+        ));
+    }
+    Ok(PtyLaunchSetup {
+        runtime,
+        statusline_injected,
+        graphics_decision,
+        toast_tier: toast_tier.tier,
+        _cpu_banner,
+    })
+}
+
+fn render_pty_header(
+    plan: &command::LaunchPlan,
+    graphics_decision: &crate::graphics::GraphicsDecision,
+    terminal_rows: u16,
+    cols: u16,
+    verbose: bool,
+) -> (u16, Option<crate::graphics::HeaderRender>) {
+    if !graphics_decision.enabled {
+        return (terminal_rows, None);
+    }
+    match crate::graphics::render_header(&plan.graphics, terminal_rows, cols) {
+        Ok(Some(header)) => (header.text_rows, Some(header)),
+        Ok(None) => {
+            if verbose {
+                verbose_log::log(format_args!(
+                    "[clud] graphics: skipped header for terminal rows={terminal_rows} cols={cols}"
+                ));
+            }
+            (terminal_rows, None)
+        }
+        Err(err) => {
+            eprintln!("[clud] warning: failed to render graphics header: {err}");
+            if verbose {
+                verbose_log::log(format_args!("[clud] graphics: render failed: {err}"));
+            }
+            (terminal_rows, None)
+        }
+    }
+}
+
+struct PtyIterationEnv<'a> {
+    plan: &'a command::LaunchPlan,
+    setup: &'a PtyLaunchSetup,
+    job_tracker: Option<&'a crate::job_orphan_reaper::ForegroundJobTracker>,
+    interrupted: &'a AtomicBool,
+    verbose: bool,
+    dnd_shared: Option<&'a SharedRx>,
+    toast_cfg: crate::toast::ToastLaunchCfg,
+    toast_hub: &'a std::sync::Arc<crate::toast::ToastHub>,
+    status_writer: Option<&'a std::sync::Arc<crate::toast::statusline::StatusStateWriter>>,
+}
+
+fn spawn_pty_child(
+    env: &PtyIterationEnv<'_>,
+    verification_feedback: &super::runner_loop_verification::VerificationFeedback,
+    rows: u16,
+    cols: u16,
+    iter_num: u32,
+    loop_session: &mut Option<&mut loop_artifacts::LoopSession>,
+) -> Result<running_process::pty::NativePtyProcess, i32> {
+    let command = super::runner_loop_verification::worker_command(
+        env.plan,
+        verification_feedback.reason.as_deref(),
+    );
+    let process = match env
+        .setup
+        .runtime
+        .spawn_pty(command, env.plan.cwd.clone(), rows, cols)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[clud] failed to create pty: {}", e);
+            if env.verbose {
+                verbose_log::log(format_args!("[clud] pty: create failed: {e}"));
+            }
+            if let Some(s) = loop_session.as_deref_mut() {
+                s.on_iteration_end(iter_num, 1, Some(format!("pty create failed: {e}")));
+            }
+            return Err(1);
+        }
+    };
+
+    // Echo off: the running-process-core PTY reader thread would otherwise
+    // auto-write child output to our stdout via `std::io::stdout().write_all`,
+    // bypassing our OSC filter. We take chunks from `read_chunk_impl` inside
+    // the pump and run them through `OscTitleStripper` before writing to
+    // stdout ourselves.
+    process.set_echo(false);
+
+    if let Err(e) = process.start_impl() {
+        eprintln!("[clud] failed to execute {}: {}", env.plan.command[0], e);
+        if env.verbose {
+            verbose_log::log(format_args!("[clud] pty: start failed: {e}"));
+        }
+        if let Some(s) = loop_session.as_deref_mut() {
+            s.on_iteration_end(iter_num, 1, Some(format!("pty start failed: {e}")));
+        }
+        return Err(1);
+    }
+    if env.verbose {
+        verbose_log::log("[clud] pty: started");
+    }
+    if let (Some(pid), Some(tracker)) = (process.pid().ok().flatten(), env.job_tracker) {
+        tracker.register_backend(pid, env.plan.backend.executable_name());
+    }
+    Ok(process)
+}
+
+fn pump_pty_iteration(
+    env: &PtyIterationEnv<'_>,
+    process: &running_process::pty::NativePtyProcess,
+    header: Option<&crate::graphics::HeaderRender>,
+    rows: u16,
+    cols: u16,
+    iter_surfaces: crate::toast::launch::LaunchToastSurfaces,
+) -> i32 {
+    // Issue #541: wedge watchdog. See the matching comment in
+    // `run_plan_subprocess` — same per-iteration lifetime.
+    let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
+        process.pid().ok().flatten(),
+        env.plan.backend.executable_name(),
+        iter_surfaces.notice_sink.clone(),
+    );
+
+    if let Some(header) = header {
+        runner_terminal::write_terminal_bytes(&header.bytes);
+    }
+    let header_restore = header.map(|header| header.restore_bytes.clone());
+    let graphics_resize = header.map(|_| env.plan.graphics.clone());
+    let mut hooks = voice::VoiceMode::from_env();
+
+    // Issues #141 and #575: native Windows console capture is scoped to one
+    // PTY iteration, exactly like the receiver consumed by the pump. Recreate
+    // it for every loop iteration so no detached core can keep draining the
+    // console after its channel has been retired. Off Windows both halves are
+    // `None` stubs.
+    let (console_input_rx, _console_input_guard) =
+        crate::platform::runner_execution::spawn_console_input_for_iteration_with_paste_format(
+            clipboard_paste_format_for_backend(env.plan.backend),
+        );
+
+    // Start TerminalInputCore first so it snapshots the true original Windows
+    // console mode. VT input is layered on afterward and restored before the
+    // core returns to that original mode. On the byte-stream fallback (or
+    // POSIX), this remains the normal VT-input guard.
+    let _console_guard = enable_console_vt_input();
+    let raw_guard = session::enter_raw_mode_if_tty();
+
+    // Issue #1360: the OLE drag-drop receiver lives for the whole process and
+    // is leased per iteration; the lease guard stops its forwarder at
+    // iteration end so the next lease is the only reader.
+    let (dnd_for_iteration, _dnd_lease) = match env.dnd_shared {
+        Some(shared) => {
+            let (rx, lease) = lease_shared_rx(shared);
+            (Some(rx), Some(lease))
+        }
+        None => (None, None),
+    };
+    let (extra_rx, _input_forwarders) = merge_extra_rx(dnd_for_iteration, console_input_rx);
+    // #1181: only Codex gets the bare-LF -> CRLF output filter; see
+    // `codex_lf.rs` for why it must stay off for every other backend.
+    let normalize_bare_lf = matches!(env.plan.backend, crate::backend::Backend::Codex);
+    let toasts = env
+        .toast_cfg
+        .enabled
+        .then(|| crate::toast::compositor::ToastPumpOptions {
+            hub: std::sync::Arc::clone(env.toast_hub),
+            tier: iter_surfaces.compositor_tier,
+            fallback: iter_surfaces.fallback,
+            usage: env.status_writer.cloned(),
+            rows,
+            cols,
+            image_id: crate::toast::kitty::image_id_for_process(std::process::id()),
+            process_gear: true,
+            resting_title: (env.plan.backend == crate::backend::Backend::Antigravity)
+                .then(|| crate::antigravity_cli::resting_title(env.plan.soul.as_ref())),
+        });
+    let exit_code = session::run_raw_pty_pump_with_extras(
+        process,
+        env.interrupted,
+        &mut hooks,
+        io::stdin(),
+        extra_rx,
+        env.verbose,
+        session::PumpExtras {
+            graphics: graphics_resize,
+            normalize_bare_lf,
+            toasts,
+            keyboard_enhancement_tracker: raw_guard
+                .as_ref()
+                .map(session::RawTerminalGuard::child_keyboard_enhancement_tracker),
+            paste: paste_options_for_backend(env.plan.backend),
+        },
+    );
+    // The pump's scoped reader has joined by now. Undo the modes and keyboard
+    // protocol frames the child left on (Ctrl+C kills it before its own exit
+    // path runs) before dropping clud's own frame, keeping the terminal state
+    // that predated this session.
+    if let Some(guard) = raw_guard.as_ref() {
+        guard.restore_child_terminal_state();
+    }
+    drop(raw_guard);
+    drop(_console_guard);
+    // Stop the watchdog before clearing its sticky toast so a late tick cannot
+    // republish after cleanup; clear the key explicitly in case stop() timed
+    // out (#3393).
+    drop(_wedge_watchdog);
+    env.toast_hub.close_keys(&[wedge_watchdog::WEDGE_TOAST_KEY]);
+    // Windows: the guard is a real `ConsoleInputHandle` whose Drop retires the
+    // reader's channel, and moving it out here is what scopes capture to one
+    // PTY iteration (#141, #575). Everywhere else it is an inert stub. Note
+    // `let _ = guard` is NOT an alternative: a wildcard pattern does not move,
+    // so it would silently stop dropping the real handle on Windows.
+    crate::platform::runner_execution::end_console_input_iteration(_console_input_guard);
+    if let Some(bytes) = header_restore.as_deref() {
+        runner_terminal::write_terminal_bytes(bytes);
+    }
+    normalize_exit_code(exit_code)
+}
+
+enum PtyIterationStep {
+    Continue(i32),
+    Return(i32),
+}
+
+fn run_pty_iteration(
+    env: &PtyIterationEnv<'_>,
+    iteration: u32,
+    verification_feedback: &mut super::runner_loop_verification::VerificationFeedback,
+    loop_session: &mut Option<&mut loop_artifacts::LoopSession>,
+) -> PtyIterationStep {
+    let (terminal_rows, cols) = get_terminal_size();
+    let (rows, header) = render_pty_header(
+        env.plan,
+        &env.setup.graphics_decision,
+        terminal_rows,
+        cols,
+        env.verbose,
+    );
+    if env.verbose {
+        verbose_log::log(format_args!(
+            "[clud] pty: terminal size rows={terminal_rows} cols={cols} pty_rows={rows}"
+        ));
+    }
+
+    // Re-check the interrupted flag at the top of every iteration. See
+    // the matching guard in `run_plan_subprocess` — same rationale.
+    if env.interrupted.load(Ordering::SeqCst) {
+        if env.verbose {
+            verbose_log::log("[clud] interrupted via Ctrl+C (pty)");
+        }
+        return PtyIterationStep::Return(130);
+    }
+
+    let iter_num = iteration + 1;
+    if env.plan.iterations > 1 {
+        eprintln!("[clud] iteration {}/{}", iter_num, env.plan.iterations);
+    }
+    if let Some(s) = loop_session.as_deref_mut() {
+        s.on_iteration_start(iter_num);
+    }
+    if env.verbose {
+        verbose_log::log(format_args!(
+            "[clud] exec (pty): {}",
+            display_verbose_command(&env.plan.command)
+        ));
+    }
+
+    // #3395: derive this iteration's compositor tier, fallback, and
+    // bridge/watchdog notice sink before spawning the child so a Sixel
+    // header downgrade takes effect before any bridge request can arrive.
+    let iter_surfaces = resolve_pty_toast_surfaces(
+        env.plan,
+        env.toast_cfg,
+        env.setup.toast_tier,
+        env.setup.statusline_injected,
+        header.is_some(),
+        env.toast_hub,
+        env.status_writer,
+    );
+    env.setup
+        .runtime
+        .set_toast_sink(iter_surfaces.notice_sink.clone());
+
+    let process = match spawn_pty_child(
+        env,
+        verification_feedback,
+        rows,
+        cols,
+        iter_num,
+        loop_session,
+    ) {
+        Ok(process) => process,
+        Err(code) => return PtyIterationStep::Return(code),
+    };
+    let last_exit = pump_pty_iteration(env, &process, header.as_ref(), rows, cols, iter_surfaces);
+    if env.verbose {
+        verbose_log::log(format_args!("[clud] pty: exited code {last_exit}"));
+    }
+    if let Some(s) = loop_session.as_deref_mut() {
+        let err = (last_exit == 130).then(|| "Interrupted by user".to_string());
+        s.on_iteration_end(iter_num, last_exit, err);
+    }
+    if last_exit != 0 && (env.plan.iterations > 1 || env.plan.loop_markers.is_some()) {
+        eprintln!(
+            "[clud] iteration {} failed with exit code {}",
+            iter_num, last_exit
+        );
+        note_silent_bridge(&env.setup.runtime, last_exit);
+        return PtyIterationStep::Return(last_exit);
+    }
+    if let Some(code) = check_loop_markers_with_output(env.plan, iter_num, "", |claim| {
+        super::runner_loop_verification::verify(
+            env.plan,
+            &env.setup.runtime,
+            iter_num,
+            claim,
+            env.interrupted,
+            verification_feedback,
+            &mut None,
+        )
+    })
+    .or_else(|| pace_between_iterations(env.plan, iter_num, None, env.interrupted))
+    {
+        return PtyIterationStep::Return(code);
+    }
+    PtyIterationStep::Continue(last_exit)
+}
+
 #[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-)]
 pub fn run_plan_pty(
     plan: &command::LaunchPlan,
     job_tracker: Option<&crate::job_orphan_reaper::ForegroundJobTracker>,
@@ -190,338 +629,41 @@ pub fn run_plan_pty(
     );
     let dnd_shared = dnd_rx.map(shared_receiver);
 
-    let statusline = toast_cfg
-        .claude_statusline
-        .then(|| {
-            status_writer
-                .as_deref()
-                .and_then(crate::toast::launch::injection_for)
-        })
-        .flatten();
-    let mut pty_env = child_env_for_backend(plan.backend, plan.unsafe_mode);
-    apply_soul_env(&mut pty_env, &plan.soul_env);
-    crate::resurrect::apply_token_env(&mut pty_env, plan.resurrect_token.as_deref());
-    let (runtime, statusline_injected) = match ForegroundRuntime::start_with_statusline(
+    let setup = match prepare_pty_launch(
         plan,
-        pty_env,
-        statusline.as_ref(),
+        verbose,
+        cpu_banner_cfg,
+        toast_cfg,
+        &toast_hub,
         status_writer.as_ref(),
     ) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            // #998: see the subprocess runner -- same named failure, same
-            // record.
-            crate::launch_log::record_failure_reason(format_args!(
-                "failed to start provider bridge: {error}"
-            ));
-            eprintln!("[clud] failed to start provider bridge: {error}");
-            if verbose {
-                verbose_log::log("[clud] provider bridge startup failed (pty)");
-            }
-            return 1;
-        }
+        Ok(setup) => setup,
+        Err(code) => return code,
+    };
+    let iter_env = PtyIterationEnv {
+        plan,
+        setup: &setup,
+        job_tracker,
+        interrupted,
+        verbose,
+        dnd_shared: dnd_shared.as_ref(),
+        toast_cfg,
+        toast_hub: &toast_hub,
+        status_writer: status_writer.as_ref(),
     };
     let mut last_exit = 0i32;
     let mut verification_feedback =
         super::runner_loop_verification::VerificationFeedback::default();
-    let terminal_capabilities = (plan.graphics.mode != crate::graphics::GraphicsMode::Off)
-        .then(crate::graphics::detect_current_terminal);
-    let graphics_decision =
-        crate::graphics::decide_sixel(&plan.graphics, terminal_capabilities.as_ref());
-    if verbose {
-        verbose_log::log(format_args!(
-            "[clud] graphics: {} ({})",
-            graphics_decision.reason,
-            crate::graphics::capability_summary(terminal_capabilities.as_ref())
-        ));
-    }
-    let toast_tier = if toast_cfg.enabled {
-        let env = |name: &str| std::env::var(name).ok();
-        crate::toast::tier::decide(
-            terminal_capabilities.as_ref(),
-            &env,
-            false,
-            crate::platform::host::WINDOWS,
-        )
-    } else {
-        crate::toast::tier::TierDecision {
-            tier: crate::toast::tier::ToastTier::Off,
-            reason: "toasts disabled".to_string(),
-        }
-    };
-    let resolve_pty_surfaces = |sixel_header: bool| {
-        crate::toast::launch::resolve_toast_surfaces(&crate::toast::launch::SurfaceInputs {
-            harness: plan.effective_harness(),
-            launch_mode: crate::backend::LaunchMode::Pty,
-            toast_cfg,
-            detected_tier: toast_tier.tier,
-            sixel_header,
-            alt_screen: false,
-            statusline_injected,
-            has_loop_console: false,
-            headless: plan.is_headless_print(),
-            interactive_tty: true,
-            hub: Some(&toast_hub),
-            status_writer: status_writer.as_ref(),
-        })
-    };
-    let launch_surfaces = resolve_pty_surfaces(false);
-    // Issue #466 & #3395: publish demo toast and spawn CPU-burn banner on the
-    // resolver-owned banner sink (stopped on drop with a bounded wait, #1172).
-    crate::toast::launch::publish_demo_toast(&launch_surfaces.banner_sink);
-    let _cpu_banner =
-        cpu_banner::BannerWatcher::spawn(cpu_banner_cfg, launch_surfaces.banner_sink.clone());
-    runtime.set_toast_sink(launch_surfaces.notice_sink.clone());
-    if verbose {
-        verbose_log::log(format_args!(
-            "[clud] toasts: tier={:?} fallback={:?} ({})",
-            launch_surfaces.compositor_tier, launch_surfaces.fallback, toast_tier.reason
-        ));
-    }
 
     for iteration in 0..plan.iterations {
-        let (terminal_rows, cols) = get_terminal_size();
-        let mut rows = terminal_rows;
-        let header = if graphics_decision.enabled {
-            match crate::graphics::render_header(&plan.graphics, terminal_rows, cols) {
-                Ok(Some(header)) => {
-                    rows = header.text_rows;
-                    Some(header)
-                }
-                Ok(None) => {
-                    if verbose {
-                        verbose_log::log(format_args!(
-                            "[clud] graphics: skipped header for terminal rows={terminal_rows} cols={cols}"
-                        ));
-                    }
-                    None
-                }
-                Err(err) => {
-                    eprintln!("[clud] warning: failed to render graphics header: {err}");
-                    if verbose {
-                        verbose_log::log(format_args!("[clud] graphics: render failed: {err}"));
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if verbose {
-            verbose_log::log(format_args!(
-                "[clud] pty: terminal size rows={terminal_rows} cols={cols} pty_rows={rows}"
-            ));
-        }
-
-        // Re-check the interrupted flag at the top of every iteration. See
-        // the matching guard in `run_plan_subprocess` — same rationale.
-        if interrupted.load(Ordering::SeqCst) {
-            if verbose {
-                verbose_log::log("[clud] interrupted via Ctrl+C (pty)");
-            }
-            return 130;
-        }
-
-        let iter_num = iteration + 1;
-        if plan.iterations > 1 {
-            eprintln!("[clud] iteration {}/{}", iter_num, plan.iterations);
-        }
-        if let Some(s) = loop_session.as_deref_mut() {
-            s.on_iteration_start(iter_num);
-        }
-
-        if verbose {
-            verbose_log::log(format_args!(
-                "[clud] exec (pty): {}",
-                display_verbose_command(&plan.command)
-            ));
-        }
-
-        // #3395: derive this iteration's compositor tier, fallback, and
-        // bridge/watchdog notice sink before spawning the child so a Sixel
-        // header downgrade takes effect before any bridge request can arrive.
-        let iter_surfaces = resolve_pty_surfaces(header.is_some());
-        runtime.set_toast_sink(iter_surfaces.notice_sink.clone());
-
-        let command = super::runner_loop_verification::worker_command(
-            plan,
-            verification_feedback.reason.as_deref(),
-        );
-        let process = match runtime.spawn_pty(command, plan.cwd.clone(), rows, cols) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("[clud] failed to create pty: {}", e);
-                if verbose {
-                    verbose_log::log(format_args!("[clud] pty: create failed: {e}"));
-                }
-                if let Some(s) = loop_session.as_deref_mut() {
-                    s.on_iteration_end(iter_num, 1, Some(format!("pty create failed: {e}")));
-                }
-                return 1;
-            }
-        };
-
-        // Echo off: the running-process-core PTY reader thread would
-        // otherwise auto-write child output to our stdout via
-        // `std::io::stdout().write_all`, bypassing our OSC filter. We
-        // take chunks from `read_chunk_impl` inside the pump and run
-        // them through `OscTitleStripper` before writing to stdout
-        // ourselves.
-        process.set_echo(false);
-
-        if let Err(e) = process.start_impl() {
-            eprintln!("[clud] failed to execute {}: {}", plan.command[0], e);
-            if verbose {
-                verbose_log::log(format_args!("[clud] pty: start failed: {e}"));
-            }
-            if let Some(s) = loop_session.as_deref_mut() {
-                s.on_iteration_end(iter_num, 1, Some(format!("pty start failed: {e}")));
-            }
-            return 1;
-        }
-        if verbose {
-            verbose_log::log("[clud] pty: started");
-        }
-        if let (Some(pid), Some(tracker)) = (process.pid().ok().flatten(), job_tracker) {
-            tracker.register_backend(pid, plan.backend.executable_name());
-        }
-        // Issue #541: wedge watchdog. See the matching comment in
-        // `run_plan_subprocess` — same per-iteration lifetime.
-        let _wedge_watchdog = wedge_watchdog::WedgeWatchdog::spawn_for_pid_with_toast(
-            process.pid().ok().flatten(),
-            plan.backend.executable_name(),
-            iter_surfaces.notice_sink.clone(),
-        );
-
-        if let Some(header) = &header {
-            runner_terminal::write_terminal_bytes(&header.bytes);
-        }
-        let header_restore = header.as_ref().map(|header| header.restore_bytes.clone());
-        let graphics_resize = header.as_ref().map(|_| plan.graphics.clone());
-        let mut hooks = voice::VoiceMode::from_env();
-
-        // Issues #141 and #575: native Windows console capture is scoped to
-        // one PTY iteration, exactly like the receiver consumed by the pump.
-        // Recreate it for every loop iteration so no detached core can keep
-        // draining the console after its channel has been retired.
-        // Off Windows both halves are `None` stubs.
-        let (console_input_rx, _console_input_guard) =
-            crate::platform::runner_execution::spawn_console_input_for_iteration_with_paste_format(
-                clipboard_paste_format_for_backend(plan.backend),
-            );
-
-        // Start TerminalInputCore first so it snapshots the true original
-        // Windows console mode. VT input is layered on afterward and restored
-        // before the core returns to that original mode. On the byte-stream
-        // fallback (or POSIX), this remains the normal VT-input guard.
-        let _console_guard = enable_console_vt_input();
-        let raw_guard = session::enter_raw_mode_if_tty();
-
-        // Issue #1360: the OLE drag-drop receiver lives for the whole
-        // process and is leased per iteration; the lease guard stops its
-        // forwarder at iteration end so the next lease is the only reader.
-        let (dnd_for_iteration, _dnd_lease) = match &dnd_shared {
-            Some(shared) => {
-                let (rx, lease) = lease_shared_rx(shared);
-                (Some(rx), Some(lease))
-            }
-            None => (None, None),
-        };
-        let (extra_rx, _input_forwarders) = merge_extra_rx(dnd_for_iteration, console_input_rx);
-        // #1181: only Codex gets the bare-LF -> CRLF output filter; see
-        // `codex_lf.rs` for why it must stay off for every other backend.
-        let normalize_bare_lf = matches!(plan.backend, crate::backend::Backend::Codex);
-        let toasts = toast_cfg
-            .enabled
-            .then(|| crate::toast::compositor::ToastPumpOptions {
-                hub: std::sync::Arc::clone(&toast_hub),
-                tier: iter_surfaces.compositor_tier,
-                fallback: iter_surfaces.fallback,
-                usage: status_writer.clone(),
-                rows,
-                cols,
-                image_id: crate::toast::kitty::image_id_for_process(std::process::id()),
-                process_gear: true,
-                resting_title: (plan.backend == crate::backend::Backend::Antigravity)
-                    .then(|| crate::antigravity_cli::resting_title(plan.soul.as_ref())),
-            });
-        let exit_code = session::run_raw_pty_pump_with_extras(
-            &process,
-            interrupted,
-            &mut hooks,
-            io::stdin(),
-            extra_rx,
-            verbose,
-            session::PumpExtras {
-                graphics: graphics_resize,
-                normalize_bare_lf,
-                toasts,
-                keyboard_enhancement_tracker: raw_guard
-                    .as_ref()
-                    .map(session::RawTerminalGuard::child_keyboard_enhancement_tracker),
-                paste: paste_options_for_backend(plan.backend),
-            },
-        );
-        // The pump's scoped reader has joined by now. Undo the modes and
-        // keyboard protocol frames the child left on (Ctrl+C kills it before
-        // its own exit path runs) before dropping clud's own frame, keeping
-        // the terminal state that predated this session.
-        if let Some(guard) = raw_guard.as_ref() {
-            guard.restore_child_terminal_state();
-        }
-        drop(raw_guard);
-        drop(_console_guard);
-        // Stop the watchdog before clearing its sticky toast so a late tick
-        // cannot republish after cleanup; clear the key explicitly in case
-        // stop() timed out (#3393).
-        drop(_wedge_watchdog);
-        toast_hub.close_keys(&[wedge_watchdog::WEDGE_TOAST_KEY]);
-        // Windows: the guard is a real `ConsoleInputHandle` whose Drop
-        // retires the reader's channel, and moving it out here is what scopes
-        // capture to one PTY iteration (#141, #575). Everywhere else it is an
-        // inert stub. Note `let _ = guard` is NOT an alternative: a wildcard
-        // pattern does not move, so it would silently stop dropping the real
-        // handle on Windows.
-        crate::platform::runner_execution::end_console_input_iteration(_console_input_guard);
-        if let Some(bytes) = header_restore.as_deref() {
-            runner_terminal::write_terminal_bytes(bytes);
-        }
-        last_exit = normalize_exit_code(exit_code);
-        if verbose {
-            verbose_log::log(format_args!("[clud] pty: exited code {last_exit}"));
-        }
-        if let Some(s) = loop_session.as_deref_mut() {
-            let err = if last_exit == 130 {
-                Some("Interrupted by user".to_string())
-            } else {
-                None
-            };
-            s.on_iteration_end(iter_num, last_exit, err);
-        }
-
-        if last_exit != 0 && (plan.iterations > 1 || plan.loop_markers.is_some()) {
-            eprintln!(
-                "[clud] iteration {} failed with exit code {}",
-                iter_num, last_exit
-            );
-            note_silent_bridge(&runtime, last_exit);
-            return last_exit;
-        }
-
-        if let Some(code) = check_loop_markers_with_output(plan, iter_num, "", |claim| {
-            super::runner_loop_verification::verify(
-                plan,
-                &runtime,
-                iter_num,
-                claim,
-                interrupted,
-                &mut verification_feedback,
-                &mut None,
-            )
-        })
-        .or_else(|| pace_between_iterations(plan, iter_num, None, interrupted))
-        {
-            return code;
+        match run_pty_iteration(
+            &iter_env,
+            iteration,
+            &mut verification_feedback,
+            &mut loop_session,
+        ) {
+            PtyIterationStep::Continue(code) => last_exit = code,
+            PtyIterationStep::Return(code) => return code,
         }
     }
 
@@ -532,7 +674,7 @@ pub fn run_plan_pty(
     // The PTY stream is the backend's rendered TUI, not a log, so there is
     // nothing quotable to lift from it. What clud can still say is whether the
     // harness ever asked the bridge for a turn (#998).
-    note_silent_bridge(&runtime, last_exit);
+    note_silent_bridge(&setup.runtime, last_exit);
     last_exit
 }
 
