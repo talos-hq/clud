@@ -50,7 +50,7 @@ from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_SLUG = "talos-hq/clud"
-PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+PROOFT = "git+https://github.com/forge-ci/prooft@1a869b3b1afafdad73b5661acc7eb3a1611ebc29"
 HOST_LANES = ("py-static", "rust")
 CROSS_LANES: tuple[str, ...] = ()
 PROTECTED = ("main", "master")

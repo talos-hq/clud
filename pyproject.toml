@@ -67,7 +67,7 @@ test = [
     "running-process==4.10.1",
     # The attestation producer (`ci/attest.py`, `./push`) and its tests; pinned
     # to the golden forge-ci/prooft commit (forge-ci/ci.yml#621, #623).
-    "prooft @ git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451",
+    "prooft @ git+https://github.com/forge-ci/prooft@1a869b3b1afafdad73b5661acc7eb3a1611ebc29",
     # `tests/test_outline_tool.py` parses fixtures with the same grammars the
     # bundled `code/outline.py` script pins.
     "tree-sitter==0.26.0",
