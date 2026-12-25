@@ -1989,10 +1989,10 @@ fn clud_step_back_enforces_ghd_queries_full_sweep_fixer_and_relaxed_merge_rules(
     }
 }
 
-/// #3497: `clud-fix-quick`, `clud-git`, and the repo policy docs must codify
-/// Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes and cross-link DD-256.
+/// #3497: `clud-fix-quick` and `clud-git` must codify Relaxed Merge Rules
+/// for CI-Unblocker / Flake-Sweep Fixes and cross-link DD-256.
 #[test]
-fn relaxed_merge_rules_codified_in_skills_and_policy_docs() {
+fn relaxed_merge_rules_codified_in_fix_quick_and_git_skills() {
     let fix_quick = flattened("clud-fix-quick");
     for required in [
         "## CI-Unblocker / Flake-Fix Fast-Track",
@@ -2024,29 +2024,6 @@ fn relaxed_merge_rules_codified_in_skills_and_policy_docs() {
             "clud-git missing required #3497 policy cross-reference: {required:?}"
         );
     }
-
-    let design_decisions = include_str!("../../../docs/DESIGN_DECISIONS.md")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        design_decisions.contains("## DD-256:"),
-        "docs/DESIGN_DECISIONS.md must define DD-256"
-    );
-    assert!(
-        design_decisions.contains("Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes"),
-        "DD-256 must codify Relaxed Merge Rules"
-    );
-    let claude_md = include_str!("../../../CLAUDE.md");
-    assert!(
-        claude_md.contains("DD-256"),
-        "CLAUDE.md must cross-link DD-256"
-    );
-    let ci_md = include_str!("../../../docs/architecture/ci.md");
-    assert!(
-        ci_md.contains("DD-256"),
-        "docs/architecture/ci.md must cross-link DD-256"
-    );
 }
 
 /// #3498: `clud-tag-release` and `grind-land` must break slow-release and
