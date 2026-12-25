@@ -710,19 +710,26 @@ class Harness:
                 child = PseudoTerminalProcess(
                     argv, cwd=self.repo, env=consent_for(env, argv), cols=160, rows=40
                 )
-                child.expect("Launch setup scope", timeout=scaled(30))
+                setup_timeout = min(scaled(30) or 30.0, 90.0)
+                exit_timeout = min(scaled(15) or 15.0, 45.0)
+                child.expect("Launch setup scope", timeout=setup_timeout)
                 child.write("\r")  # The default highlighted choice is session-only.
-                child.expect(finished, timeout=scaled(timeout))
+                # Keep the caller's explicit `timeout` unscaled: interactive
+                # tests (including xfailed wall-clock cron tests like #2152)
+                # size `timeout` to fit inside their `@pytest.mark.timeout(...)`
+                # so a missing sentinel raises AssertionError rather than
+                # letting pytest-timeout abort the process with os._exit(1).
+                child.expect(finished, timeout=timeout)
                 child.write("/exit\r")
                 if confirm_background_exit:
                     # Claude Code asks only while a background task is still
                     # live; a session whose tasks already finished exits at once.
                     try:
-                        child.expect("Background", timeout=scaled(15))
+                        child.expect("Background", timeout=exit_timeout)
                         child.write("\r")  # Confirm Exit and stop tasks, the default.
                     except EOFError:
                         pass
-                code = child.wait(timeout=scaled(15))
+                code = child.wait(timeout=exit_timeout)
                 output = child.output_text
             except Exception as error:
                 output = child.output_text if child is not None else ""
