@@ -647,7 +647,7 @@ def test_ci_consumes_every_policy_job_output() -> None:
 def test_verifier_uses_pinned_forge_ci_local_gate_verify() -> None:
     static = _static_block()
     assert "repository: forge-ci/ci.yml" in static
-    assert "ref: 0b069625e5be5eaa956b2701434fdc5942d38f76" in static
+    assert "ref: d9f7f1d4129e3ee624cc12e621233dbff9d461ee" in static
     step = static.split("- name: Verify lint attestations", 1)[1].split("\n      - name:", 1)[0]
     assert "!inputs.candidate_sha" in step
     assert "github.event_name == 'merge_group'" in step

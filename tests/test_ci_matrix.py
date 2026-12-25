@@ -252,20 +252,39 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
 def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     import tomllib
 
+    sha = "d9f7f1d4129e3ee624cc12e621233dbff9d461ee"
     text = CI_YML.read_text(encoding="utf-8")
-    pin = "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"
+    pin = f"forge-ci/ci.yml@{sha}"
     precheck = f"uvx --from git+https://github.com/{pin} ci-lint precheck --local --repo ."
+    gate_cmd = f"uvx --from git+https://github.com/{pin} ci-lint gate"
     # `CI OK` always runs; an attested PR skips `lint`, so the check cannot live there.
-    assert precheck in _job_block(text, "ci-ok")
+    ci_ok = _job_block(text, "ci-ok")
+    assert precheck in ci_ok
+    assert gate_cmd in ci_ok
     assert "ci-lint precheck" not in _job_block(text, "lint")
     janitor = _job_block(text, "queue-cache-janitor")
     assert "auto-tag" in janitor
     assert "release-drift-alarm" in janitor
 
-    ci_toml = tomllib.loads((CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8"))
+    # CT-004: every forge-ci/ci.yml pin across workflows must stay in sync with ci.toml.
+    for workflow in sorted(CI_YML.parent.glob("*.yml")):
+        wf_text = workflow.read_text(encoding="utf-8")
+        found_shas = set(re.findall(r"forge-ci/ci\.yml(?:/[^\s@]+)?@([0-9a-f]{40})", wf_text))
+        assert found_shas <= {sha}, f"{workflow.name} has stale forge-ci/ci.yml pins: {found_shas}"
+        for match in re.finditer(
+            r"repository:\s*forge-ci/ci\.yml\n\s+ref:\s*([0-9a-f]{40})", wf_text
+        ):
+            assert match.group(1) == sha, f"{workflow.name} checkout ref mismatch: {match.group(1)}"
+
+    ci_toml_text = (CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8")
+    # Fleet policy alignment (forge-ci/ci.yml#709 / #710, talos-hq/clud#3501).
+    assert "GEN-041" in ci_toml_text
+    assert "GEN-042" in ci_toml_text
+    ci_toml = tomllib.loads(ci_toml_text)
     assert ci_toml["schema"] == 3
     assert ci_toml["profile"] == "rust-pypi-app"
-    assert ci_toml["linter"] == "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"
+    assert ci_toml["linter"] == pin
+    assert ci_toml["repo"]["visibility"] == "public"
     assert ci_toml["local"]["runner"] == "soldr-host"
     binaries = set(ci_toml["rust"]["tests"]["binaries"])
     assert {"clud:test:integration", "tap-gate:test:cli", "mock-agent:test:ready"} <= binaries
@@ -860,7 +879,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     # No legacy unleased JIT Dell labels remain anywhere in ci.yml or auto-release.yml (#3006).
     assert "clud-linux-x64" not in text
 
-    pool_action = "forge-ci/ci.yml/actions/pool-select@0b069625e5be5eaa956b2701434fdc5942d38f76"
+    pool_action = "forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee"
 
     # Forge-ci first (#3006): `lint-pool` leases a Dell and, when Signal declines
     # (it always does for a pull request), queues on the shared Dell pool.
