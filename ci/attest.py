@@ -203,14 +203,36 @@ def _dylint_cross_lane(target: str) -> tuple[Step, ...]:
     )
 
 
+def _dylint_fmt_steps() -> tuple[Step, ...]:
+    """`ci.yml:lint`'s "Check dylint formatting" step.
+
+    The `dylints/*` crates are outside the workspace, so `soldr lint`'s own fmt
+    step never sees them; without these, an attested skip would drop the check.
+    """
+    unset = ("RUSTUP_TOOLCHAIN",)
+    add = ("soldr", "rustup", "component", "add", "--toolchain", DYLINT_TOOLCHAIN, "rustfmt")
+    return (
+        Step(add, unset=unset),
+        *(
+            Step(
+                ("soldr", "cargo", "fmt", "--all", "--", "--check"),
+                cwd=f"dylints/{name}",
+                unset=unset,
+            )
+            for name in sorted(dylint_libraries())
+        ),
+    )
+
+
 def _rust_lane() -> tuple[Step, ...]:
-    """Unified `soldr lint` pass across all 6 declared targets (`ci.yml:lint`, RUST-034)."""
+    """The Rust half of `ci.yml:lint`: `soldr lint` on all 6 targets (RUST-034), dylint fmt."""
     return (
         Step(
             ("soldr", "lint", "rust", "--check", "--cross-dylint"),
             env=_DYLINT_ENV,
             dylint_guard=True,
         ),
+        *_dylint_fmt_steps(),
     )
 
 
@@ -423,7 +445,10 @@ def run_remote_soldr_host_lint(todo: Sequence[str], log_dir: Path = LOG_DIR) -> 
                 )
                 remaining.append(name)
                 continue
-        completed.append(LaneResult(name, 0, secs))
+            # The paired session runs only `soldr lint`; finish the lane here.
+            code = exec_lane(name, _dylint_fmt_steps())
+            secs = int(time.monotonic() - started)
+        completed.append(LaneResult(name, code, secs))
     return LaneBatch(results=completed, remaining=remaining)
 
 

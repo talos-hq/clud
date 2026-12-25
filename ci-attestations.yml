@@ -5,8 +5,13 @@
 # --prooft` when available, or paired `SOLDR_REMOTE_BUILD=1` / local `prooft --push`)
 # runs `soldr lint --check --cross-dylint` across every target in
 # `[workspace.metadata.soldr].targets` (rustfmt, parallel cross-target Clippy and
-# Dylint, plus `extra = [["bash", "lint", "--static-only"]]`) and stamps HEAD's
-# commit message with a `Ci-Attestation:` trailer for `rust/all/lint`.
+# Dylint, plus `extra = [["bash", "lint", "--static-only"]]`), then rustfmt on the
+# `dylints/*` crates, and `ci/lint.py --static-only` for the Python, shell and
+# repo-guard half. It stamps HEAD's commit message with one `Ci-Attestation:`
+# trailer per gate of each lane that passed.
+#
+# `ci.yml:lint` is the only lint job, so it is the only job mapped here, and it
+# lists every gate it runs: one missing trailer runs the whole job.
 #
 # Client-optional: unattested pushes (plain `git push`, Web UI, forks, WIP branches)
 # are never blocked; CI cleanly runs the single `lint` job on Dell `pool-select` runners.
@@ -15,10 +20,13 @@
 # ignore all attestations.
 version: 1
 lanes:
+  # Every tracked file: ci/banned_python3.py scans the whole tree, and the other
+  # guards read workflows, Rust sources, manifests, skills and hook configs. A
+  # narrower list would let a stale pass stand in for a guard whose input changed.
   py-static:
     run: [python, ci/lint.py, --static-only, --attested-rustfmt]
     stage: lint
-    inputs: ["**/*.py", "**/*.pyi", "**/*.sh", "**/*.bash", pyproject.toml, uv.lock, lint, test, build, push, install, publish, ci-attestations.yml]
+    inputs: ["**"]
   rust:
     run: soldr
     stage: lint
@@ -28,9 +36,13 @@ gates:
   python/all/basedpyright: {lane: py-static}
   python/all/ruff-check: {lane: py-static}
   python/all/ruff-format: {lane: py-static}
+  general/all/shellcheck: {lane: py-static}   # GATE-021
+  general/all/repo-guards: {lane: py-static}  # ci/banned_*.py, fetch_fallbacks, harness_budget
 jobs:
   ci.yml:lint:
     - rust/all/lint
     - python/all/basedpyright
     - python/all/ruff-check
     - python/all/ruff-format
+    - general/all/shellcheck
+    - general/all/repo-guards

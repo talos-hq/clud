@@ -224,7 +224,7 @@ def test_a_pull_request_without_a_file_list_fails_closed(monkeypatch) -> None:
 
 def test_workflow_lists_changed_files_for_pull_requests_and_merge_groups() -> None:
     text = CI_YML.read_text(encoding="utf-8")
-    static = text.split("\n  static:\n", 1)[1].split("\n  static-checks:\n", 1)[0]
+    static = text.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
     step = static.split("- name: List the pull request's changed files", 1)[1]
     step = step.split("- name:", 1)[0]
     assert "if: github.event_name == 'pull_request' || github.event_name == 'merge_group'" in step

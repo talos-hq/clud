@@ -114,8 +114,8 @@ jobs:
   # ---------------------------------------------------------------- static --
   # The mode job every other job needs. It installs nothing beyond the
   # runner's cached Python (zackees/ci.yml GEN-018): it pins the source SHA,
-  # resolves the CI mode and verified main-push reuse, in about 10 s. The lint
-  # itself is `static-checks` below, which runs beside the builds instead of
+  # resolves the CI mode and verified main-push reuse, in about 10 s. All lint
+  # is the one `lint` job below, which runs beside the builds instead of
   # ahead of them. PRs run the hosted checks without a local Bosn prerequisite.
   static:
     name: CI mode
@@ -150,10 +150,10 @@ jobs:
       reuse_tree: ${{ steps.reuse.outputs.tree }}
       # Only a verified byte-identical main push may reuse validation.
       skip_test-linux-x64-unit: ${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}
-      skip_static-checks: ${{ steps.reuse_skip.outputs.skip_static-checks }}
       # Client-optional lint attestation skip (forge-ci/ci.yml#621, #623, GATE-010):
       # same-repo PRs and single-PR tree-identical merge_group entries whose
-      # `Ci-Attestation:` trailer proves `rust/all/lint` skip the single `lint` job.
+      # `Ci-Attestation:` trailers prove every gate ci-attestations.yml maps to
+      # `ci.yml:lint` (Rust, Python, shellcheck, repo guards) skip that job.
       # Unattested pushes cleanly run `lint` on the Dell self-hosted runner pool.
       skip_lint: ${{ steps.gate.outputs.skip_lint }}
       # Path filter for the sibling `dylint-crates` job (GEN-019): PRs and
@@ -323,7 +323,6 @@ jobs:
           args=(
             --workflow ci.yml --mode enforce --queue-evidence --github-output --out reuse-check.json
             --max-age-hours 12
-            --required-job 'Static checks'
             --required-job 'Lint'
             --required-job 'Build linux-x64 / x86_64-unknown-linux-gnu'
             --required-job 'CI OK'
@@ -368,7 +367,7 @@ jobs:
           fi
           # Validation only. lint and build-linux-x64 are deliberately
           # absent: they are the default-branch cache writers.
-          for job in static-checks test-linux-x64-unit; do
+          for job in test-linux-x64-unit; do
             echo "skip_$job=true" >> "$GITHUB_OUTPUT"
           done
           echo "skipping validation jobs on a verified byte-identical merge"
@@ -379,84 +378,12 @@ jobs:
       - name: Nightly runs skip nothing
         if: github.event_name == 'schedule'
         env:
-          SKIPS: ${{ steps.gate.outputs.skip_lint }}${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}${{ steps.reuse_skip.outputs.skip_static-checks }}${{ steps.reuse.outputs.reuse }}
+          SKIPS: ${{ steps.gate.outputs.skip_lint }}${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}${{ steps.reuse.outputs.reuse }}
           MODE: ${{ steps.mode.outputs.tier }}
         run: |
           set -euo pipefail
           [ "$MODE" = full ] || { echo "::error::nightly run resolved mode '$MODE', not full"; exit 1; }
           [ -z "$SKIPS" ] || { echo "::error::nightly run must not skip or reuse a job (got '$SKIPS')"; exit 1; }
-
-  # Everything platform-independent, once, on the cheapest runner. Previously
-  # ruff + cargo fmt + banned_imports each ran six times. Ordered cheapest-first
-  # inside ci/lint.py so a ruff error reds out in well under a minute.
-  static-checks:
-    name: Static checks
-    needs: [static, pool-builds]
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && needs.static.outputs.skip_static-checks != 'true' }}
-    runs-on: ${{ fromJSON(needs.pool-builds.outputs.static_checks || '"ubuntu-24.04"') }}
-    timeout-minutes: 10
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ needs.static.outputs.source_ref }}
-          fetch-depth: 0
-          filter: blob:none
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.12.19"
-          # Local-runner signal (ACT=true; act2 keeps RUNNER_ENVIRONMENT
-          # github-hosted, so caching itself needs no override). setup-uv
-          # prunes wheels before saving, cheap on GitHub's network but it
-          # empties a local cache, and it has no runner-aware knob: exception
-          # zackees/ci.yml#226. Separate key so the hosted entry stays pruned.
-          prune-cache: ${{ !env.ACT }}
-          enable-cache: ${{ runner.environment != 'self-hosted' }}
-          save-cache: ${{ runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-suffix: ${{ env.ACT && 'act-unpruned' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '') }}
-      - name: Sync
-        run: uv sync --frozen --group dev --no-install-project --python 3.11
-      # `.venv/bin/python` (or `uv run --no-sync`), not bare `uv run`: pyproject
-      # sets build-backend = "soldr", so bare `uv run` (without `--no-project`,
-      # `--no-sync`, or `--no-install-project`) would sync the project and kick
-      # off a full PEP 517 maturin build of the Rust binary. Standalone/stdlib
-      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
-      # `cargo fmt` runs inside the unified `lint` job (`soldr lint --check --cross-dylint`)
-      # or is attested via `rust/all/lint`, so Static checks stays a fast pure-Python pass.
-      - name: Ruff check
-        run: .venv/bin/python -m ruff check src tests ci
-      - name: Ruff complexity ratchet (C901)
-        run: .venv/bin/python -m ruff check --select C901 .
-      - name: Ruff format check
-        run: .venv/bin/python -m ruff format --check src tests ci
-      - name: Type check (basedpyright)
-        run: .venv/bin/python -m basedpyright
-      - name: Static checks and shellcheck
-        run: .venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools
-      # Checkout pinned forge-ci/ci.yml AFTER ruff/shellcheck so `.ci-lint/` is
-      # never scanned by local repo checks. Enforces ci.toml schema + policy
-      # rules on every PR/push (talos-hq/clud#3417).
-      - name: Checkout ci-lint (pinned to ci.toml linter SHA)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: forge-ci/ci.yml
-          ref: cae6f67e23729f03d56b5199558d807b27615612
-          path: .ci-lint
-          persist-credentials: false
-          sparse-checkout: ci_lint
-      - name: Policy precheck (ci-lint)
-        env:
-          PYTHONPATH: .ci-lint
-        run: .venv/bin/python -P -m ci_lint precheck --local --repo .
 
   # ------------------------------------------------------------ cache-maint --
   # zackees/ci.yml CACHE-004 / rule CACHE-034: `[flow.main]` declares
@@ -519,12 +446,13 @@ jobs:
       # the run's final job (GEN-022), so it runs after every cache writer.
 
   # ------------------------------------------------------------------ lint --
-  # Unified single-engine Rust lint job (forge-ci/ci.yml#621, #623, RUST-034):
-  # replaces the retired 4-shard `_dylint.yml` matrix, separate `lint-linux-x64`
-  # Clippy job, and cross-build `clippy: true` passes with ONE `soldr lint`
-  # pass covering rustfmt, parallel cross-target Clippy, and Dylint across all
-  # targets declared in `[workspace.metadata.soldr].targets`, plus Dylint
-  # library crate tests on the already-warm nightly runner.
+  # The only lint job, and the only one lint attestations map to
+  # (forge-ci/ci.yml#621, #623, RUST-034). It runs in two halves, cheapest first
+  # (GEN-036): Ruff, basedpyright, shellcheck and the repo guards from the synced
+  # venv, before any Rust toolchain is installed; then ONE `soldr lint` pass
+  # covering rustfmt, parallel cross-target Clippy, and Dylint across all targets
+  # declared in `[workspace.metadata.soldr].targets`. The builds do not wait for
+  # it; `CI OK` requires it. `dylint-crates` below is a test job, not lint.
   #
   # Forge-ci first (forge-ci/ci.yml RUN-007 / #3006): route `lint` via Signal
   # `actions/pool-select` + `source: merge-queue` priority with `ubuntu-24.04`
@@ -568,11 +496,10 @@ jobs:
   # pushes, nightlies, and releases run it cleanly on the Dell self-hosted pool.
   lint:
     name: Lint
-    needs: [static, static-checks, cache-maint, lint-pool]
+    needs: [static, cache-maint, lint-pool]
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
@@ -598,6 +525,40 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
+      # ---- static half: no Rust toolchain, so a Python, shell or guard failure
+      # stops the job before setup-soldr or any compile (GEN-036).
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.12.19"
+          # Local-runner signal (ACT=true; act2 keeps RUNNER_ENVIRONMENT
+          # github-hosted, so caching itself needs no override). setup-uv
+          # prunes wheels before saving, cheap on GitHub's network but it
+          # empties a local cache, and it has no runner-aware knob: exception
+          # zackees/ci.yml#226. Separate key so the hosted entry stays pruned.
+          prune-cache: ${{ !env.ACT }}
+          enable-cache: ${{ runner.environment != 'self-hosted' }}
+          save-cache: ${{ runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-suffix: ${{ env.ACT && 'act-unpruned' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '') }}
+      - name: Sync lint tools
+        run: uv sync --frozen --group dev --no-install-project --python 3.11
+      # `.venv/bin/python` (or `uv run --no-sync`), not bare `uv run`: pyproject
+      # sets build-backend = "soldr", so bare `uv run` (without `--no-project`,
+      # `--no-sync`, or `--no-install-project`) would sync the project and kick
+      # off a full PEP 517 maturin build of the Rust binary. Standalone/stdlib
+      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
+      - name: Ruff check
+        run: .venv/bin/python -m ruff check src tests ci
+      - name: Ruff complexity ratchet (C901)
+        run: .venv/bin/python -m ruff check --select C901 .
+      - name: Ruff format check
+        run: .venv/bin/python -m ruff format --check src tests ci
+      - name: Type check (basedpyright)
+        run: .venv/bin/python -m basedpyright
+      # Workspace rustfmt is `soldr lint`'s own first step below.
+      - name: Shellcheck and repo guards
+        run: .venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools
+      # ---- Rust half.
       - name: Set up lint toolchain
         uses: ./.github/actions/setup-build
         with:
@@ -624,7 +585,8 @@ jobs:
         run: uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Run soldr lint
         env:
-          # Static checks (ruff + repo guards) run in the dedicated `static-checks` job.
+          # `soldr lint`'s repo extra (Cargo.toml) is the static half, which the
+          # steps above already ran; the marker keeps it from running twice.
           CLUD_LINT_STATIC_DONE: "1"
         run: |
           log="$RUNNER_TEMP/soldr-lint.log"
@@ -634,6 +596,8 @@ jobs:
             soldr daemon stop || true
             soldr lint rust --check --cross-dylint
           fi
+      # The `dylints/*` crates sit outside the workspace, so `soldr lint`'s fmt
+      # step misses them. ci/attest.py's `rust` lane runs the same commands.
       - name: Check dylint formatting
         run: |
           soldr rustup component add --toolchain nightly-2026-11-13 rustfmt
@@ -750,7 +714,6 @@ jobs:
     permissions:
       id-token: write
     outputs:
-      static_checks: ${{ steps.static-checks.outputs.runs-on || '"ubuntu-24.04"' }}
       dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_x64_pool: ${{ (steps.linux-x64.outputs.pool == 'true' || steps.linux-x64-route.outputs.pool == 'true') && 'true' || 'false' }}
@@ -764,15 +727,6 @@ jobs:
       macos_darling: ${{ steps.macos-darling.outputs.runs-on || '"ubuntu-24.04"' }}
       macos_kvm: ${{ steps.macos-kvm.outputs.runs-on || '"ubuntu-24.04"' }}
     steps:
-      - name: Select static-checks runner
-        id: static-checks
-        if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.skip_static-checks != 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          lease-job: static-checks
-          fallback: ubuntu-24.04
       - name: Select dylint-crates runner
         id: dylint-crates
         if: >-
@@ -909,17 +863,16 @@ jobs:
   build-linux-x64:
     name: Build linux-x64
     # The second of the two default-branch cache writers; `cache-maint` must
-    # precede it for the same reason it precedes `lint` (see above), and
-    # `static-checks` gates heavy Rust compiles on fast Python/shell checks (GEN-036).
-    needs: [static, static-checks, cache-maint, pool-builds]
+    # precede it for the same reason it precedes `lint` (see above). It runs
+    # beside `lint` rather than after it, so a long Rust lint delays no build.
+    needs: [static, cache-maint, pool-builds]
     # windows mode keeps these routine lanes too (#1652): without a merge
     # queue, CI OK green must imply Linux passed on the same head SHA.
     # `always() && !cancelled()` for the same reason as `lint` above: a
-    # skipped cache-maint or reused static-checks must not skip this writer.
+    # skipped cache-maint must not skip this writer.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
           && needs.static.outputs.mode != '' }}
     uses: ./.github/workflows/_build-target.yml
@@ -1039,13 +992,12 @@ jobs:
 
   build-windows-x64:
     name: Build windows-x64
-    needs: [static, static-checks, pool-builds]
+    needs: [static, pool-builds]
     # `windows` is the ci-windows iteration mode (#1310).
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'windows') }}
@@ -1092,13 +1044,12 @@ jobs:
   # the scarcest runner class, and a ~20 minute tax on every PR push.
   build-macos-arm:
     name: Build macos-arm
-    needs: [static, static-checks, pool-builds]
+    needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml
@@ -1142,12 +1093,11 @@ jobs:
 
   build-linux-arm:
     name: Build linux-arm
-    needs: [static, static-checks, pool-builds]
+    needs: [static, pool-builds]
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
@@ -1195,12 +1145,11 @@ jobs:
 
   build-windows-arm:
     name: Build windows-arm
-    needs: [static, static-checks, pool-builds]
+    needs: [static, pool-builds]
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
@@ -1251,13 +1200,12 @@ jobs:
 
   build-macos-x64:
     name: Build macos-x64
-    needs: [static, static-checks, pool-builds]
+    needs: [static, pool-builds]
     # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
     # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static-checks.result == 'success' || needs.static-checks.result == 'skipped')
           && (needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml
@@ -1316,7 +1264,6 @@ jobs:
       verified: ${{ steps.verify.outputs.verified }}
     needs:
       - static
-      - static-checks
       - lint
       - dylint-crates
       - build-linux-x64
@@ -1467,6 +1414,11 @@ jobs:
               echo 'No job was skipped; every selected job ran in full.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # ci.toml schema and policy rules (#3417). Here, not in `lint`: attested PRs
+      # skip `lint`, and no attestation gate covers this check.
+      - name: Policy precheck (ci-lint)
+        if: steps.superseded.outputs.superseded != 'true'
+        run: uvx --from git+https://github.com/forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612 ci-lint precheck --local --repo .
       # The shared verifier derives required jobs from this workflow and
       # independently verifies hosted results, lint attestations, and default-branch reuse.
       - name: Check results
@@ -1611,7 +1563,7 @@ jobs:
   # The non-cancelling `cache-janitor` group keeps one sweep at a time.
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, static-checks, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
+    needs: [cancel-superseded, static, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
     if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
