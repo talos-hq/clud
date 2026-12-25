@@ -38,28 +38,67 @@ fn element(id: &'static str, kind: &'static str, argv: &[&str]) -> Element {
     }
 }
 
+/// The repo's own `soldr lint` table, looked up as soldr does: package metadata
+/// counts only when the workspace has no soldr table.
+fn soldr_lint_table(repo: &Path) -> Option<toml_edit::Item> {
+    let text = fs::read_to_string(repo.join("Cargo.toml")).ok()?;
+    let manifest: toml_edit::DocumentMut = text.parse().ok()?;
+    ["workspace", "package"]
+        .iter()
+        .find_map(|table| manifest.get(table)?.get("metadata")?.get("soldr"))?
+        .get("lint")
+        .cloned()
+}
+
+/// Without a lint table soldr would add Dylint, Python and shell steps the repo
+/// never asked for. With one, the steps are the repo's own choice.
+/// `--host-only` leaves out Clippy on declared cross targets.
+fn rust_lint_argv(has_table: bool) -> Vec<&'static str> {
+    let mut argv = vec!["soldr", "lint", "rust", "--check", "--host-only"];
+    if !has_table {
+        argv.extend(["--only", "fmt", "--only", "clippy"]);
+    }
+    argv
+}
+
+/// Whether `soldr lint rust` already runs `ruff check` under this lint table.
+/// A declared Ruff command replaces soldr's built-in Ruff checks.
+fn table_runs_ruff_check(table: &toml_edit::Item) -> bool {
+    let ruff_commands: Vec<Vec<&str>> = table
+        .get("extra")
+        .and_then(toml_edit::Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml_edit::Value::as_array)
+        .map(|argv| argv.iter().filter_map(toml_edit::Value::as_str).collect())
+        .filter(|argv: &Vec<&str>| argv.iter().any(|arg| names_ruff(arg)))
+        .collect();
+    if !ruff_commands.is_empty() {
+        return ruff_commands.iter().any(|argv| argv.contains(&"check"));
+    }
+    let has_python_step = table
+        .get("steps")
+        .and_then(toml_edit::Item::as_array)
+        .is_none_or(|steps| steps.iter().any(|step| step.as_str() == Some("python")));
+    let python = table.get("python");
+    let ruff_check = python
+        .and_then(|python| python.get("ruff")?.get("check")?.as_bool())
+        .unwrap_or(true);
+    has_python_step && ruff_check && python.and_then(toml_edit::Item::as_bool) != Some(false)
+}
+
+/// `ruff`, a path to it, or a pinned `ruff==1.2.3` / `ruff@1.2.3`.
+fn names_ruff(arg: &str) -> bool {
+    let name = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    matches!(name, "ruff" | "ruff.exe") || name.starts_with("ruff==") || name.starts_with("ruff@")
+}
+
 fn detect(repo: &Path) -> Vec<Element> {
     let mut items = Vec::new();
+    let lint_table = soldr_lint_table(repo);
     if repo.join("Cargo.toml").is_file() {
-        items.push(element(
-            "fmt",
-            "lint",
-            &["soldr", "cargo", "fmt", "--all", "--", "--check"],
-        ));
-        items.push(element(
-            "clippy",
-            "lint",
-            &[
-                "soldr",
-                "cargo",
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        ));
+        let argv = rust_lint_argv(lint_table.is_some());
+        items.push(element("soldr-lint", "lint", &argv));
         items.push(if which::which("cargo-nextest").is_ok() {
             element(
                 "nextest",
@@ -75,7 +114,11 @@ fn detect(repo: &Path) -> Vec<Element> {
         });
     }
     if repo.join("pyproject.toml").is_file() {
-        items.push(element("ruff", "lint", &["ruff", "check", "."]));
+        // Not `soldr lint python`: a Python repo need not have soldr, and that
+        // command also enforces formatting, import order and basedpyright.
+        if !lint_table.as_ref().is_some_and(table_runs_ruff_check) {
+            items.push(element("ruff", "lint", &["ruff", "check", "."]));
+        }
         items.push(element("pytest", "test", &["pytest", "-q"]));
     }
     if let Ok(text) = fs::read_to_string(repo.join("package.json")) {

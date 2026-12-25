@@ -102,6 +102,7 @@ def test_rust_lane_formats_the_dylint_crates_the_hosted_job_formats() -> None:
     assert "for manifest in dylints/*/Cargo.toml; do" in lint_job
     assert {step.cwd for step in fmt} == {f"dylints/{name}" for name in attest.dylint_libraries()}
     for step in fmt:
+        assert " ".join(step.argv) == "soldr lint rust --check --host-only --only fmt"
         assert " ".join(step.argv) in lint_job
         # Each crate's rust-toolchain.toml picks the nightly.
         assert "RUSTUP_TOOLCHAIN" in step.unset
@@ -142,7 +143,12 @@ def test_py_static_lane_runs_every_static_check_the_hosted_lint_job_runs() -> No
     # `--skip-python-tools`; the lane must not, or nothing local proves them.
     assert "--skip-python-tools" not in step.argv
     lint_job = _hosted_lint_job()
-    assert "ci/lint.py --static-only --attested-rustfmt --skip-python-tools" in lint_job
+    # shellcheck is a step of the hosted `soldr lint`; this lane has no such
+    # step, so it must run it itself.
+    assert "--within-soldr-lint" not in step.argv
+    guards = "ci/lint.py --static-only --within-soldr-lint --skip-python-tools"
+    assert lint_job.index(guards) < lint_job.index("soldr lint rust --check --cross-dylint")
+    assert "shellcheck -S" not in lint_job
     source = (ROOT / "ci" / "lint.py").read_text(encoding="utf-8")
     hosted = re.findall(r"\.venv/bin/python -m ((?:ruff|basedpyright).*)", lint_job)
     assert len(hosted) == 4

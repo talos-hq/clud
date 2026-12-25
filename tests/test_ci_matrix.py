@@ -634,7 +634,7 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
     """One parallel `soldr lint --check --cross-dylint` job owns Clippy + Dylint.
 
     Replacing the 4-shard `_dylint.yml` matrix, separate `lint-linux-x64` job,
-    and per-target cross-build `clippy: true` passes keeps the build jobs pure
+    and the per-target cross-build Clippy passes keeps the build jobs pure
     compiles while checking every target in `[workspace.metadata.soldr].targets`.
     """
     text = CI_YML.read_text(encoding="utf-8")
@@ -652,12 +652,12 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
         "build-macos-x64",
     ):
         block = _job_block(text, build_job)
-        assert "clippy: false" in block, build_job
-        assert "clippy: true" not in block, build_job
+        assert "clippy:" not in block, build_job
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "- lint" in gate
     reusable = (CI_YML.parent / "_build-target.yml").read_text(encoding="utf-8")
     assert "inputs.compile &&" in reusable
+    assert "clippy" not in reusable.lower()
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
     )
@@ -677,7 +677,7 @@ STATIC_LINT_COMMANDS = (
     ".venv/bin/python -m ruff check --select C901 .",
     ".venv/bin/python -m ruff format --check src tests ci",
     ".venv/bin/python -m basedpyright",
-    ".venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools",
+    ".venv/bin/python ci/lint.py --static-only --within-soldr-lint --skip-python-tools",
 )
 
 

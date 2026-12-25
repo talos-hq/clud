@@ -73,15 +73,19 @@ targets = [
 # Clippy/Dylint passes concurrently through one shared soldr daemon + zccache.
 # Its Dylint step builds every `[workspace.metadata.dylint]` library with the
 # nightly pinned in dylints/clud_dylints/rust-toolchain.toml.
-steps = ["fmt", "clippy", "dylint"]
+# shellcheck comes first: it needs no toolchain and fails in seconds.
+steps = ["shell", "fmt", "clippy", "dylint"]
 # Cargo target scope for Dylint passes across all 6 `[workspace.metadata.soldr].targets`
 # triples (`lib`, `bins`, `tests`, `examples`, `benches`, or `all-targets`).
 dylint_targets = ["all-targets"]
-# The static half of the `lint` job (ruff, basedpyright, shellcheck, repo guards:
+# The static half of the `lint` job (Ruff, basedpyright, repo guards:
 # `ci/lint.py --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` and the hosted job already ran it and their soldr child skips this
-# (ci/lint.py STATIC_DONE_ENV).
-extra = [["bash", "lint", "--static-only"]]
+# (ci/lint.py STATIC_DONE_ENV). `--within-soldr-lint`:
+# the steps above already ran shellcheck and rustfmt.
+extra = [["bash", "lint", "--static-only", "--within-soldr-lint"]]
+# The only shellcheck-py pin.
+shell = { version = "0.12.0.1", severity = "info" }
 
 [workspace.metadata.dylint]
 libraries = [{ path = "dylints/*" }]

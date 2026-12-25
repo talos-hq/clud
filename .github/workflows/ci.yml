@@ -456,9 +456,9 @@ jobs:
   # ------------------------------------------------------------------ lint --
   # The only lint job, and the only one lint attestations map to
   # (forge-ci/ci.yml#621, #623, RUST-034). It runs in two halves, cheapest first
-  # (GEN-036): Ruff, basedpyright, shellcheck and the repo guards from the synced
-  # venv, before any Rust toolchain is installed; then ONE `soldr lint` pass
-  # covering rustfmt, parallel cross-target Clippy, and Dylint across all targets
+  # (GEN-036): Ruff, basedpyright and the repo guards from the synced venv, before
+  # any Rust toolchain is installed; then ONE `soldr lint` pass covering
+  # shellcheck, rustfmt, parallel cross-target Clippy, and Dylint across all targets
   # declared in `[workspace.metadata.soldr].targets`. The builds do not wait for
   # it; `CI OK` requires it. `dylint-crates` below is a test job, not lint.
   #
@@ -536,7 +536,7 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
-      # ---- static half: no Rust toolchain, so a Python, shell or guard failure
+      # ---- static half: no Rust toolchain, so a Python or guard failure
       # stops the job before setup-soldr or any compile (GEN-036).
       # v5 replaced the runner's warm UV_CACHE_DIR with an empty temp dir;
       # v10 keeps it, so a Dell does not download the lint tools again.
@@ -568,9 +568,9 @@ jobs:
         run: .venv/bin/python -m ruff format --check src tests ci
       - name: Type check (basedpyright)
         run: .venv/bin/python -m basedpyright
-      # Workspace rustfmt is `soldr lint`'s own first step below.
-      - name: Shellcheck and repo guards
-        run: .venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools
+      # shellcheck and rustfmt are `soldr lint`'s own first steps below.
+      - name: Repo guards
+        run: .venv/bin/python ci/lint.py --static-only --within-soldr-lint --skip-python-tools
       # ---- Rust half.
       - name: Set up lint toolchain
         uses: ./.github/actions/setup-build
@@ -611,13 +611,14 @@ jobs:
             soldr daemon stop || true
             soldr lint rust --check --cross-dylint
           fi
-      # The `dylints/*` crates sit outside the workspace, so `soldr lint`'s fmt
-      # step misses them. ci/attest.py's `rust` lane runs the same commands.
+      # The `dylints/*` crates sit outside the workspace, so `soldr lint`
+      # formats them only when it runs in their directory. ci/attest.py's `rust`
+      # lane runs the same commands.
       - name: Check dylint formatting
         run: |
           soldr rustup component add --toolchain nightly-2026-11-13 rustfmt
           for manifest in dylints/*/Cargo.toml; do
-            (cd "$(dirname "$manifest")" && soldr cargo fmt --all -- --check)
+            (cd "$(dirname "$manifest")" && soldr lint rust --check --host-only --only fmt)
           done
       - name: Diagnose Linux lint failure
         if: ${{ failure() && runner.os == 'Linux' }}
@@ -913,9 +914,6 @@ jobs:
             || needs.static.outputs.mode == 'full'
             || needs.static.outputs.run_linux_integration == 'true'
             || needs.static.outputs.run_linux_harness == 'true' }}
-      # Clippy across all shipped targets runs in the unified `lint` job;
-      # Rust doc-tests are retired (policy is Clippy + Dylint only).
-      clippy: false
 
   # The unit suite is CPU-bound and a hosted runner is two physical cores, so
   # in-process parallelism (pytest-xdist) measured slower, not faster. On
@@ -1031,8 +1029,6 @@ jobs:
       runs-on: ubuntu-24.04
       runner-labels: ${{ needs.pool-builds.outputs.windows_x64 }}
       strategy: soldr
-      # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
-      clippy: false
 
   test-windows-x64:
     name: Test windows-x64
@@ -1082,8 +1078,6 @@ jobs:
       runs-on: ubuntu-24.04
       runner-labels: ${{ needs.pool-builds.outputs.macos_arm }}
       strategy: soldr
-      # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
-      clippy: false
 
   test-macos-arm:
     name: Test macos-arm
@@ -1129,7 +1123,6 @@ jobs:
       runs-on: ubuntu-24.04
       runner-labels: ${{ needs.pool-builds.outputs.linux_arm }}
       strategy: soldr
-      clippy: false
 
   test-linux-arm:
     name: Test linux-arm
@@ -1185,8 +1178,6 @@ jobs:
       # at all -- only ring/blake3 need the MSVC CRT that `soldr prepare`
       # provisions.
       strategy: soldr
-      # Cross-target Clippy runs in the unified `lint` job via `soldr lint`.
-      clippy: false
 
   test-windows-arm:
     name: Test windows-arm
@@ -1238,7 +1229,6 @@ jobs:
       runs-on: ubuntu-24.04
       runner-labels: ${{ needs.pool-builds.outputs.macos_x64 }}
       strategy: soldr
-      clippy: false
 
   # TEST-006 (#3423): 2-tier Linux execution for x86_64-apple-darwin (zero hosted
   # macos-15-intel VMs):

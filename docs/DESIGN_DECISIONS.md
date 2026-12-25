@@ -9544,3 +9544,37 @@ opts in with one line.
 
 **Consequences:** For such a PR the owner's receipt replaces the hosted lint
 run, so a false receipt would be caught on `main` rather than before the merge.
+
+## DD-257: rustfmt, Clippy, Dylint and shellcheck run only through `soldr lint`
+
+**Context:** Lint commands were spelled out in `ci.yml`, `ci/lint.py`,
+`ci/attest.py` and `clud gate`: `soldr cargo fmt`, Clippy, Dylint. Each copy
+could drift in flags or scope from what `soldr lint` checks
+(forge-ci/soldr#5337). shellcheck had the same problem.
+
+**Decision:** `soldr lint` is the only caller of rustfmt, Clippy, Dylint and
+shellcheck. Ruff and basedpyright are exceptions and stay in `ci/lint.py`. The
+`dylints/*` crates, which sit outside the workspace, are formatted by `soldr
+lint rust --check --host-only --only fmt` run in their own directory. `clud
+gate` runs `soldr lint rust --check --host-only` in a Rust repository.
+
+**Rationale:** `--only fmt` needs no lint table in the crate's manifest, so the
+crate cannot opt itself out. `bash lint` passes `--check` because soldr would
+otherwise rewrite unformatted files and exit 0. The gate keeps calling Ruff
+itself unless the lint table already runs `ruff check`: a Python repository need
+not have soldr, and `soldr lint python` also enforces formatting, import order
+and basedpyright, which that repository never asked for.
+
+Ruff stays direct because the shared policy check in `CI OK` (GEN-004,
+GATE-020) looks for literal Ruff commands and does not read soldr's Python step.
+basedpyright stays direct because it resolves third-party imports in `.venv`: a
+paired worker replays the same `soldr lint` step list without that directory,
+and `--skip` or `--only` turns the delegation off.
+
+**Consequences:** `clud gate lint` runs only rustfmt and Clippy in a Rust
+repository without a `[workspace.metadata.soldr.lint]` table, as before, and all
+of `soldr lint` in one that has it, because those steps are the repository's own
+choice. `--host-only` keeps declared cross targets out in both cases.
+`_build-target.yml` has no lint-only call left, so its `clippy` and `attested`
+inputs and the pass marker are gone. The hosted `lint` job reports a shellcheck
+failure after toolchain setup instead of before it.
