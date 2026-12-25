@@ -67,8 +67,19 @@ pub(super) fn split_recoverable(
 }
 
 pub(super) fn add_skipped(mut reply: GcReply, extra: usize) -> GcReply {
-    if let GcReply::PurgeOk { skipped, .. } | GcReply::PurgeStarted { skipped, .. } = &mut reply {
+    if let GcReply::PurgeOk {
+        skipped,
+        recoverable_kept,
+        ..
+    }
+    | GcReply::PurgeStarted {
+        skipped,
+        recoverable_kept,
+        ..
+    } = &mut reply
+    {
         *skipped += extra;
+        *recoverable_kept = Some(extra);
     }
     reply
 }
@@ -82,6 +93,7 @@ pub(super) fn dry_run_purge_entries(
     GcReply::PurgeOk {
         removed: purgeable.len(),
         skipped,
+        recoverable_kept: None,
     }
 }
 
@@ -123,6 +135,7 @@ pub(super) fn dispatch_purge_entries(
     GcReply::PurgeStarted {
         dispatched,
         skipped,
+        recoverable_kept: None,
     }
 }
 

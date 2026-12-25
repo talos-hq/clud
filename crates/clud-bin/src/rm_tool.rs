@@ -1570,8 +1570,17 @@ fn register_entry(dir: &Path, origin: &str, now: SystemTime) {
 /// at `now`. Entries without the manifest (`clud trash` quarantine) are
 /// never kept by this rule.
 pub fn keep_trash_entry(dir: &Path, now: SystemTime) -> bool {
-    let Ok(meta) = std::fs::metadata(dir.join(TRASH_MANIFEST)) else {
-        return false;
+    let meta = match std::fs::metadata(dir.join(TRASH_MANIFEST)) {
+        Ok(meta) => meta,
+        // Only a manifest that is not there means "not recoverable"; any
+        // other failure keeps the entry. "Not a directory" is a kind of not
+        // there: a plain file cannot hold a manifest.
+        Err(error) => {
+            return !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        }
     };
     meta.modified()
         .ok()

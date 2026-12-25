@@ -504,6 +504,7 @@ fn purge_with_no_duration_removes_all_non_live() {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             assert_eq!(dispatched, 2);
             assert_eq!(skipped, 0);
@@ -554,6 +555,7 @@ fn prune_keeps_a_recoverable_safe_rm_entry() {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => assert_eq!((dispatched, skipped), (0, 1)),
         other => panic!("unexpected reply: {other:?}"),
     }
@@ -634,6 +636,7 @@ fn purge_skips_entry_equal_to_live_session_cwd() {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             assert_eq!(dispatched, 1);
             assert_eq!(skipped, 1);
@@ -683,6 +686,7 @@ fn purge_skips_entry_that_is_ancestor_of_live_session_cwd() {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             assert_eq!(dispatched, 0);
             assert_eq!(skipped, 1);
@@ -1225,7 +1229,9 @@ fn worker_side_ops_never_compute_an_extern_verdict() {
         &mut spare_reasons,
     );
     match reply {
-        GcReply::PurgeOk { removed, skipped } => {
+        GcReply::PurgeOk {
+            removed, skipped, ..
+        } => {
             assert_eq!(removed, 0, "no verdict yet → must spare, never purge");
             assert_eq!(skipped, 1);
         }

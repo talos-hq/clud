@@ -648,7 +648,7 @@ timestamp under `~/.clud/state/` so the per-tick cost is one stat + age compare.
 
 | Sweep | Target | Age gate | Cadence sentinel | Enabled |
 |---|---|---|---|---|
-| uv-cache (#423) | `~/.clud/cache/uv/environments-v2/`, except envs a live process uses (#3494) | 72h | `uv-cache-sweep.last` (24h) | always |
+| uv-cache (#423) | `~/.clud/cache/uv/environments-v2/`, except envs a live process uses, and none while any uv runs (#3494) | 72h | `uv-cache-sweep.last` (24h) | always |
 | session-temp (#509) | `~/.clud/tmp/` | 72h | `session-tmp-sweep.last` (6h) | default on |
 | session-state (#1014) | `~/.clud/state/sessions/` | 48h ambient / 30d notable | `session-state-sweep.last` (6h) | always |
 | target (#510) | `target/` dirs under `CLUD_GC_TARGET_ROOTS` | 3d | `target-sweep.last` (24h) | opt-in |
@@ -845,11 +845,14 @@ dirs — identified by a sibling `Cargo.toml` — whose mtime is older than
 `CLUD_GC_TARGET_STALE_DAYS` (default 3). Default-off because reclaiming `target/` forces a
 rebuild.
 
-Deletion does not race a build (#3494). The sweep takes every Cargo lock in the tree
-(`.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) without blocking, re-checks the age
-under them, renames the tree to `.target.clud-sweep-*`, re-checks, and deletes only the renamed
-copy. A held lock or fresh output spares the tree. Windows releases the locks before the rename,
-which then fails if a build has a file open. A later sweep removes leftover renamed copies.
+Deletion does not race a build (#3494). The sweep walks each stale tree at every depth without
+following symlinks, takes every Cargo lock in it (`.cargo-lock`, `.cargo-build-lock`,
+`.cargo-artifact-lock`) without blocking, re-checks the age under them, renames the tree into a
+git-ignored `.target.clud-sweep-*` directory, re-checks, and deletes only that copy. A held lock,
+fresh output, a directory it cannot read, more than five million entries, or a process whose
+executable, directory, argument or `VIRTUAL_ENV` is inside the tree spares it. The process list is
+read twice per sweep, before renaming and after. Windows releases the locks before each rename. A
+later sweep removes leftover copies once their contents are stale.
 
 **Background thread + prioritization.** The session-temp, session-state and target sweeps walk the filesystem
 and can take a while, so the tick spawns them on a detached `clud-gc-sweep` thread rather than

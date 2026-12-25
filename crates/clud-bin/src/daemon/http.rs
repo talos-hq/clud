@@ -1377,7 +1377,9 @@ fn handle_telemetry_detail(request: Request, pid_str: &str, telemetry: &Telemetr
 
 fn respond_purge_reply(request: Request, reply: GcReply) {
     match reply {
-        GcReply::PurgeOk { removed, skipped } => {
+        GcReply::PurgeOk {
+            removed, skipped, ..
+        } => {
             let body = serde_json::to_vec(&PurgeResponse {
                 removed: Some(removed),
                 dispatched: None,
@@ -1389,6 +1391,7 @@ fn respond_purge_reply(request: Request, reply: GcReply) {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             let body = serde_json::to_vec(&PurgeResponse {
                 removed: None,

@@ -1027,7 +1027,7 @@ pub fn gc_client_purge(
     kind: Option<&str>,
     dry_run: bool,
     include_recoverable: bool,
-) -> io::Result<GcPurgeOutcome> {
+) -> io::Result<(GcPurgeOutcome, Option<usize>)> {
     match send_gc(
         state_dir,
         GcOp::Purge {
@@ -1037,14 +1037,25 @@ pub fn gc_client_purge(
             include_recoverable,
         },
     )? {
-        GcReply::PurgeOk { removed, skipped } => Ok(GcPurgeOutcome::Completed { removed, skipped }),
+        GcReply::PurgeOk {
+            removed,
+            skipped,
+            recoverable_kept,
+        } => Ok((
+            GcPurgeOutcome::Completed { removed, skipped },
+            recoverable_kept,
+        )),
         GcReply::PurgeStarted {
             dispatched,
             skipped,
-        } => Ok(GcPurgeOutcome::Started {
-            dispatched,
-            skipped,
-        }),
+            recoverable_kept,
+        } => Ok((
+            GcPurgeOutcome::Started {
+                dispatched,
+                skipped,
+            },
+            recoverable_kept,
+        )),
         GcReply::Error { message } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
     }

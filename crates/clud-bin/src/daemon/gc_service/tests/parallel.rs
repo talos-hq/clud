@@ -114,6 +114,7 @@ fn bulk_purge_keeps_serving_list_while_pool_grinds_through() {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             assert_eq!(dispatched, 50);
             assert_eq!(skipped, 0);
@@ -156,7 +157,9 @@ fn delete_by_id_with_missing_id_is_idempotent() {
 
     let resp = call(&tx, GcOp::DeleteById { id: 9_999_999 });
     match resp {
-        GcReply::PurgeOk { removed, skipped } => {
+        GcReply::PurgeOk {
+            removed, skipped, ..
+        } => {
             assert_eq!(removed, 0);
             assert_eq!(skipped, 0);
         }

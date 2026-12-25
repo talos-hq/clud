@@ -15,6 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::gc::{uv_cache, uv_cache_repair};
@@ -25,9 +26,37 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Sentinel filename under the clud state dir.
 const SENTINEL_FILE: &str = "uv-cache-sweep.last";
 
-/// Production entry point — called from the daemon's periodic tick.
-/// Cheap on the steady state (one file-stat + age comparison).
+/// Set while a sweep thread runs, so ticks do not stack sweeps.
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Production entry point — called from the daemon's periodic tick. The sweep
+/// reads the process list and deletes trees, so it runs on its own thread
+/// (#3494).
 pub fn maybe_sweep_uv_cache() {
+    // Unit tests never touch the real `~/.clud`.
+    if cfg!(test) {
+        return;
+    }
+    spawn_single_flight(&IN_FLIGHT, sweep_if_due);
+}
+
+fn spawn_single_flight(in_flight: &'static AtomicBool, job: impl FnOnce() + Send + 'static) {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("clud-uv-cache-sweep".to_string())
+        .spawn(move || {
+            job();
+            in_flight.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Cheap on the steady state (one file-stat + age comparison).
+fn sweep_if_due() {
     let Some(sentinel) = sentinel_path() else {
         // No home dir → no state dir → nothing to do.
         return;
@@ -203,6 +232,27 @@ mod tests {
             result.is_some(),
             "unparseable sentinel must fall through to sweep, not skip",
         );
+    }
+
+    /// #3494 A9: the caller (the GC tick) does not wait for the sweep, and a
+    /// second tick does not start another one.
+    #[test]
+    fn the_sweep_runs_off_the_calling_thread_one_at_a_time() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let (started, on) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let done = started.clone();
+        spawn_single_flight(&FLAG, move || {
+            started.send(std::thread::current().id()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let thread = on.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_ne!(thread, std::thread::current().id());
+        spawn_single_flight(&FLAG, move || {
+            done.send(std::thread::current().id()).unwrap();
+        });
+        release.send(()).unwrap();
+        assert!(on.recv_timeout(Duration::from_secs(30)).is_err());
     }
 
     #[test]

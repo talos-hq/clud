@@ -2011,6 +2011,7 @@ fn process_op(
                 return GcReply::PurgeOk {
                     removed: 0,
                     skipped: 0,
+                    recoverable_kept: None,
                 };
             };
             let live_locks = collect_live_lock_paths();
@@ -2019,12 +2020,14 @@ fn process_op(
                 return GcReply::PurgeOk {
                     removed: 0,
                     skipped: 1,
+                    recoverable_kept: None,
                 };
             }
             match remove_entry_and_delete_row(registry, &target) {
                 Ok(()) => GcReply::PurgeOk {
                     removed: 1,
                     skipped: 0,
+                    recoverable_kept: None,
                 },
                 Err(message) => GcReply::Error { message },
             }

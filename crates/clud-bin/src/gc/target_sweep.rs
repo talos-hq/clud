@@ -16,15 +16,18 @@
 //!   over the whole filesystem — only the explicitly configured roots.
 //! - **mtime gate.** A `target/` touched within the threshold (default 3d)
 //!   is left alone.
-//! - **Cargo's locks (#3494).** Every Cargo lock file in the tree is held
-//!   exclusively while the age is checked again and the tree is renamed
-//!   aside; only the renamed copy is deleted. A held lock spares the tree.
+//! - **Cargo's locks (#3494).** Every Cargo lock file in the tree, at any
+//!   depth, is held exclusively while the age is checked again and the tree is
+//!   renamed aside; only the renamed copy is deleted. A held lock, a directory
+//!   that cannot be read, or a process using the tree spares it.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::delete_audit;
+use super::process_use::{self, Snapshot};
 
 /// Default staleness gate.
 ///
@@ -148,7 +151,7 @@ pub fn sweep_roots_at(
     threshold: Duration,
     dry_run: bool,
 ) -> SweepReport {
-    sweep_roots_with(roots, now, threshold, dry_run, &|_, _| {})
+    sweep_roots_with(roots, now, threshold, dry_run, &SweepEnv::HOST)
 }
 
 /// The two points between the age check and the deletion where a test hook
@@ -161,145 +164,374 @@ pub(crate) enum Window {
     Locked,
 }
 
+/// What the sweep asks of the host, injectable so tests can arrive between the
+/// steps and reproduce Windows' refusal to rename a tree with open files.
+pub(crate) struct SweepEnv<'a> {
+    pub(crate) hook: &'a dyn Fn(Window, &Path),
+    pub(crate) scan: &'a dyn Fn() -> Snapshot,
+    pub(crate) rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    /// A file held open anywhere in a tree makes renaming it fail.
+    pub(crate) open_files_block_rename: bool,
+}
+
+impl SweepEnv<'static> {
+    pub(crate) const HOST: Self = Self {
+        hook: &|_, _| {},
+        scan: &process_use::scan,
+        rename: &|from, to| fs::rename(from, to),
+        open_files_block_rename: !crate::platform::host::UNIX,
+    };
+}
+
+/// Entries one tree may hold; a larger one is left alone rather than walked
+/// without end.
+const SCAN_BUDGET: usize = 5_000_000;
+
+/// What a full walk of one tree found.
+pub(crate) struct TreeScan {
+    newest: SystemTime,
+    bytes: u64,
+    locks: Vec<PathBuf>,
+}
+
+impl TreeScan {
+    fn is_stale(&self, now: SystemTime, threshold: Duration) -> bool {
+        // Clock skew (future mtime): treat as fresh.
+        now.duration_since(self.newest)
+            .is_ok_and(|age| age > threshold)
+    }
+}
+
+/// Walk all of `tree`, at every depth, without following symlinks. Fails when
+/// anything cannot be read or the tree holds more than `budget` entries: what
+/// was not seen may be a lock or fresh output.
+pub(crate) fn scan_tree(tree: &Path, mut budget: usize) -> io::Result<TreeScan> {
+    let mut scan = TreeScan {
+        newest: fs::symlink_metadata(tree)?.modified()?,
+        bytes: 0,
+        locks: Vec::new(),
+    };
+    let mut dirs = vec![tree.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("too many entries to check"))?;
+            // Does not follow a symlink.
+            let meta = entry.metadata()?;
+            scan.newest = scan.newest.max(meta.modified()?);
+            if meta.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            scan.bytes = scan.bytes.saturating_add(meta.len());
+            if CARGO_LOCKS.iter().any(|name| entry.file_name() == *name) {
+                scan.locks.push(entry.path());
+            }
+        }
+    }
+    Ok(scan)
+}
+
 /// Cargo lock files held by the sweep, keyed by path relative to the tree.
 type HeldLocks = Vec<(PathBuf, fs::File)>;
 
-/// Take every Cargo lock file under `tree` (the root, each profile directory
-/// and each `<triple>/<profile>`) that `held` does not already have. `false`
-/// when any of them cannot be taken.
-fn lock_cargo(tree: &Path, held: &mut HeldLocks) -> bool {
+/// Take every lock in `locks` that `held` does not already have.
+fn lock_cargo(tree: &Path, locks: &[PathBuf], held: &mut HeldLocks) -> Result<(), String> {
     use crate::file_lock::FileExt;
-    let mut dirs = vec![(tree.to_path_buf(), 0)];
-    while let Some((dir, depth)) = dirs.pop() {
-        for name in CARGO_LOCKS {
-            let path = dir.join(name);
-            let Ok(relative) = path.strip_prefix(tree).map(Path::to_path_buf) else {
-                return false;
-            };
-            if held.iter().any(|(known, _)| *known == relative) {
-                continue;
-            }
-            match fs::OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) if matches!(FileExt::try_lock_exclusive(&file), Ok(true)) => {
-                    held.push((relative, file));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return false,
-            }
+    for path in locks {
+        let relative = path.strip_prefix(tree).unwrap_or(path).to_path_buf();
+        if held.iter().any(|(known, _)| *known == relative) {
+            continue;
         }
-        if depth < 2 {
-            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    dirs.push((entry.path(), depth + 1));
-                }
-            }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        if !matches!(FileExt::try_lock_exclusive(&file), Ok(true)) {
+            return Err(format!("Cargo lock held: {}", path.display()));
         }
+        held.push((relative, file));
     }
-    true
+    Ok(())
 }
 
-fn is_stale(target: &Path, now: SystemTime, threshold: Duration) -> bool {
-    // Clock skew (future mtime) or unreadable: treat as fresh.
-    newest_build_mtime(target)
-        .and_then(|mtime| now.duration_since(mtime).ok())
-        .is_some_and(|age| age > threshold)
-}
-
-/// Delete one stale `target/` without racing a build: lock, re-check the age,
-/// rename aside, re-check, delete the renamed copy. `false` = spared or failed.
-fn remove_stale_target(
-    target: &Path,
+/// Lock all of `tree` and check its age again under the locks.
+fn claim(
+    tree: &Path,
+    held: &mut HeldLocks,
     now: SystemTime,
     threshold: Duration,
-    rule: &str,
-    hook: &dyn Fn(Window, &Path),
-) -> bool {
-    let mut held = HeldLocks::new();
-    if !lock_cargo(target, &mut held) || !is_stale(target, now, threshold) {
-        return false;
+) -> Result<(), String> {
+    let scan = |tree: &Path| scan_tree(tree, SCAN_BUDGET).map_err(|e| format!("cannot check: {e}"));
+    lock_cargo(tree, &scan(tree)?.locks, held)?;
+    let again = scan(tree)?;
+    lock_cargo(tree, &again.locks, held)?;
+    if !again.is_stale(now, threshold) {
+        return Err("fresh output".to_string());
     }
-    hook(Window::Locked, target);
+    Ok(())
+}
+
+/// A stale `target/`, or a copy an earlier sweep renamed aside and left.
+struct Candidate {
+    path: PathBuf,
+    leftover: bool,
+    bytes: u64,
+}
+
+/// A tree renamed aside and waiting for the second process check.
+struct Aside {
+    target: Option<PathBuf>,
+    /// `target`, resolved while it still existed.
+    canonical: Option<PathBuf>,
+    /// The directory to delete: the renamed tree sits inside it.
+    container: PathBuf,
+    held: HeldLocks,
+    bytes: u64,
+}
+
+fn skip(report: &mut SweepReport, path: &Path, reason: &str) {
+    eprintln!("[clud] target sweep: kept {}: {reason}", path.display());
+    report.skipped += 1;
+}
+
+/// The stale trees under `root`.
+fn candidates(
+    root: &Path,
+    now: SystemTime,
+    threshold: Duration,
+    report: &mut SweepReport,
+    found: &mut Vec<Candidate>,
+) {
+    let (targets, leftovers) = walk_root(root);
+    for leftover in leftovers {
+        // A container holds the renamed tree; age that, not the container.
+        let inner = leftover.join("target");
+        let tree = if inner.is_dir() { &inner } else { &leftover };
+        match scan_tree(tree, SCAN_BUDGET) {
+            Ok(scan) if scan.is_stale(now, threshold) => found.push(Candidate {
+                bytes: scan.bytes,
+                path: leftover,
+                leftover: true,
+            }),
+            Ok(_) => {}
+            Err(error) => skip(report, &leftover, &format!("cannot check: {error}")),
+        }
+    }
+    for target in targets {
+        // Cheap and shallow first: most trees are plainly fresh.
+        let recent = newest_build_mtime(&target).is_none_or(|mtime| {
+            now.duration_since(mtime)
+                .map_or(true, |age| age <= threshold)
+        });
+        if recent {
+            continue;
+        }
+        if let Err(reason) = ensure_removable_build_output(&target) {
+            skip(report, &target, &reason);
+            continue;
+        }
+        match scan_tree(&target, SCAN_BUDGET) {
+            Ok(scan) if scan.is_stale(now, threshold) => found.push(Candidate {
+                bytes: scan.bytes,
+                path: target,
+                leftover: false,
+            }),
+            Ok(_) => {}
+            Err(error) => skip(report, &target, &format!("cannot check: {error}")),
+        }
+    }
+}
+
+/// A new directory beside `target` that git ignores, to rename it into.
+fn new_container(target: &Path) -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let aside = target.with_file_name(format!("{ASIDE_PREFIX}{}-{stamp}", std::process::id()));
-    // Windows refuses to rename a directory holding an open file, which is
-    // the same protection: a build that opens a lock here makes it fail.
-    if !crate::platform::host::UNIX {
+    let container = target.with_file_name(format!("{ASIDE_PREFIX}{}-{stamp}", std::process::id()));
+    fs::create_dir(&container)?;
+    fs::write(container.join(".gitignore"), "*\n")?;
+    Ok(container)
+}
+
+/// Remove a container that no longer holds anything.
+fn drop_container(container: &Path) {
+    let _ = fs::remove_file(container.join(".gitignore"));
+    let _ = fs::remove_dir(container);
+}
+
+/// Put a renamed tree back. Fails only if a build already made a new
+/// `target/`; the copy then stays as a leftover for a later sweep.
+fn restore(mut aside: Aside, env: &SweepEnv<'_>) {
+    let Some(target) = aside.target else {
+        return;
+    };
+    if env.open_files_block_rename {
+        aside.held.clear();
+    }
+    match (env.rename)(&aside.container.join("target"), &target) {
+        Ok(()) => drop_container(&aside.container),
+        Err(error) => eprintln!(
+            "[clud] target sweep: could not put {} back, left in {}: {error}",
+            target.display(),
+            aside.container.display()
+        ),
+    }
+}
+
+/// Lock one `target/`, check it again, and rename it aside.
+fn move_aside(
+    target: PathBuf,
+    bytes: u64,
+    now: SystemTime,
+    threshold: Duration,
+    env: &SweepEnv<'_>,
+) -> Result<Aside, (PathBuf, String)> {
+    (env.hook)(Window::AgeChecked, &target);
+    let mut held = HeldLocks::new();
+    if let Err(reason) = claim(&target, &mut held, now, threshold) {
+        return Err((target, reason));
+    }
+    (env.hook)(Window::Locked, &target);
+    let canonical = fs::canonicalize(&target).ok();
+    let container = match new_container(&target) {
+        Ok(container) => container,
+        Err(error) => {
+            return Err((
+                target,
+                format!("cannot make a directory beside it: {error}"),
+            ))
+        }
+    };
+    // Windows refuses to rename a tree holding an open file, which is the
+    // same protection: a build that opens a lock here makes it fail.
+    if env.open_files_block_rename {
         held.clear();
     }
     // Audit *before* acting (#893) so even a crash mid-deletion leaves the
     // line that explains it.
-    delete_audit::record("gc.target-sweep", target, rule);
-    if fs::rename(target, &aside).is_err() {
-        return false;
+    let rule = format!("target-sweep stale>{}d", threshold.as_secs() / 86_400);
+    delete_audit::record("gc.target-sweep", &target, &rule);
+    let copy = container.join("target");
+    if let Err(error) = (env.rename)(&target, &copy) {
+        drop_container(&container);
+        return Err((target, format!("rename failed: {error}")));
     }
+    let mut aside = Aside {
+        canonical,
+        container,
+        held,
+        bytes,
+        target: Some(target.clone()),
+    };
     // A build may have added a profile directory and its lock since the scan.
-    if !lock_cargo(&aside, &mut held) || !is_stale(&aside, now, threshold) {
-        // Fails only if a build already made a new `target/`; the copy is then
-        // collected as a leftover by a later sweep.
-        let _ = fs::rename(&aside, target);
-        return false;
+    if let Err(reason) = claim(&copy, &mut aside.held, now, threshold) {
+        restore(aside, env);
+        return Err((target, reason));
     }
-    fs::remove_dir_all(&aside).is_ok()
+    Ok(aside)
 }
 
-fn remove_leftover(leftover: &Path) {
+/// Lock a leftover so that a build still writing into it keeps it.
+fn claim_leftover(leftover: PathBuf, bytes: u64) -> Result<Aside, (PathBuf, String)> {
     let mut held = HeldLocks::new();
-    if !lock_cargo(leftover, &mut held) {
+    let locked = scan_tree(&leftover, SCAN_BUDGET)
+        .map_err(|e| format!("cannot check: {e}"))
+        .and_then(|scan| lock_cargo(&leftover, &scan.locks, &mut held));
+    if let Err(reason) = locked {
+        return Err((leftover, reason));
+    }
+    delete_audit::record("gc.target-sweep", &leftover, "target-sweep leftover");
+    Ok(Aside {
+        target: None,
+        canonical: None,
+        container: leftover,
+        held,
+        bytes,
+    })
+}
+
+/// Check the processes once more, then delete or put back each renamed tree.
+fn delete_aside(renamed: Vec<Aside>, env: &SweepEnv<'_>, report: &mut SweepReport) {
+    if renamed.is_empty() {
         return;
     }
-    if !crate::platform::host::UNIX {
-        held.clear();
+    let processes = (env.scan)();
+    for mut aside in renamed {
+        let copy = aside.container.clone();
+        // A process started before the rename names the old path on its
+        // command line; its executable and directory follow the rename.
+        let mut roots = vec![copy.as_path()];
+        roots.extend(aside.target.as_deref());
+        roots.extend(aside.canonical.as_deref());
+        if processes.uses(&roots) {
+            let shown = aside.target.clone().unwrap_or_else(|| copy.clone());
+            skip(report, &shown, "a running process uses it");
+            restore(aside, env);
+            continue;
+        }
+        if env.open_files_block_rename {
+            aside.held.clear();
+        }
+        match fs::remove_dir_all(&aside.container) {
+            Ok(()) if aside.target.is_some() => {
+                report.targets_removed += 1;
+                report.bytes_freed = report.bytes_freed.saturating_add(aside.bytes);
+            }
+            Ok(()) => {}
+            // Retried as a leftover by a later sweep.
+            Err(error) => skip(report, &aside.container, &format!("delete failed: {error}")),
+        }
     }
-    delete_audit::record("gc.target-sweep", leftover, "target-sweep leftover");
-    // Retried by the next sweep on failure.
-    let _ = fs::remove_dir_all(leftover);
 }
 
-/// [`sweep_roots_at`] with the [`Window`] hook injected.
+/// [`sweep_roots_at`] with the host injected.
 pub(crate) fn sweep_roots_with(
     roots: &[PathBuf],
     now: SystemTime,
     threshold: Duration,
     dry_run: bool,
-    hook: &dyn Fn(Window, &Path),
+    env: &SweepEnv<'_>,
 ) -> SweepReport {
     let mut report = SweepReport {
         dry_run,
         ..Default::default()
     };
-    let rule = format!("target-sweep stale>{}d", threshold.as_secs() / 86_400);
+    let mut found = Vec::new();
     for root in roots {
-        let (targets, leftovers) = walk_root(root);
-        if !dry_run {
-            leftovers.iter().for_each(|path| remove_leftover(path));
+        candidates(root, now, threshold, &mut report, &mut found);
+    }
+    if found.is_empty() {
+        return report;
+    }
+    let processes = (env.scan)();
+    let mut renamed = Vec::new();
+    for candidate in found {
+        if processes.uses(&[&candidate.path]) {
+            skip(&mut report, &candidate.path, "a running process uses it");
+            continue;
         }
-        for target in targets {
-            if !is_stale(&target, now, threshold) {
-                continue;
-            }
-            if let Err(reason) = ensure_removable_build_output(&target) {
-                eprintln!("[clud] target sweep: {reason}");
-                report.skipped += 1;
-                continue;
-            }
-            let bytes = dir_size(&target);
-            if dry_run {
+        if dry_run {
+            if !candidate.leftover {
                 report.targets_removed += 1;
-                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
-                continue;
+                report.bytes_freed = report.bytes_freed.saturating_add(candidate.bytes);
             }
-            hook(Window::AgeChecked, &target);
-            if remove_stale_target(&target, now, threshold, &rule, hook) {
-                report.targets_removed += 1;
-                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
-            } else {
-                // Busy, fresh again, or not deletable. Retried next sweep.
-                report.skipped += 1;
-            }
+            continue;
+        }
+        let moved = if candidate.leftover {
+            claim_leftover(candidate.path, candidate.bytes)
+        } else {
+            move_aside(candidate.path, candidate.bytes, now, threshold, env)
+        };
+        match moved {
+            Ok(aside) => renamed.push(aside),
+            Err((path, reason)) => skip(&mut report, &path, &reason),
         }
     }
+    delete_aside(renamed, env, &mut report);
     report
 }
 
@@ -494,10 +726,13 @@ mod tests {
             SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60),
             Duration::from_secs(3 * 24 * 60 * 60),
             false,
-            &|window, target| {
-                if window == Window::AgeChecked {
-                    user(target);
-                }
+            &SweepEnv {
+                hook: &|window, target| {
+                    if window == Window::AgeChecked {
+                        user(target);
+                    }
+                },
+                ..SweepEnv::HOST
             },
         )
     }
@@ -571,14 +806,17 @@ mod tests {
             later,
             Duration::from_secs(3 * 24 * 60 * 60),
             false,
-            &|window, target| {
-                if window != Window::Locked {
-                    return;
-                }
-                fs::create_dir_all(target.join("release")).unwrap();
-                let lock = File::create(target.join("release/.cargo-lock")).unwrap();
-                assert!(lock.try_lock_exclusive().unwrap());
-                *held.borrow_mut() = Some(lock);
+            &SweepEnv {
+                hook: &|window, target| {
+                    if window != Window::Locked {
+                        return;
+                    }
+                    fs::create_dir_all(target.join("release")).unwrap();
+                    let lock = File::create(target.join("release/.cargo-lock")).unwrap();
+                    assert!(lock.try_lock_exclusive().unwrap());
+                    *held.borrow_mut() = Some(lock);
+                },
+                ..SweepEnv::HOST
             },
         );
 
@@ -593,6 +831,120 @@ mod tests {
         let leftover = target.with_file_name(format!("{ASIDE_PREFIX}1-1"));
         fs::rename(&target, &leftover).unwrap();
 
+        sweep_later(tmp.path());
+
+        assert!(!leftover.exists());
+    }
+
+    fn sweep_later(root: &Path) -> SweepReport {
+        sweep_roots_at(
+            &[root.to_path_buf()],
+            SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60),
+            Duration::from_secs(3 * 24 * 60 * 60),
+            false,
+        )
+    }
+
+    /// Cargo build directories nest: clippy and dylint keep their own.
+    const DEEP_PROFILES: [&str; 3] = [
+        "lint-targets/docs/debug",
+        "miri/x86_64-unknown-linux-gnu/debug",
+        "dylint/target/nightly-x86_64-unknown-linux-gnu/debug",
+    ];
+
+    /// #3494 A1: a lock held at any depth spares the tree.
+    #[test]
+    fn a_running_build_in_a_nested_target_keeps_the_tree() {
+        use crate::file_lock::FileExt;
+        for profile in DEEP_PROFILES {
+            let tmp = TemporaryDirectory::new().unwrap();
+            let target = make_crate_with_target(tmp.path(), "c");
+            fs::create_dir_all(target.join(profile)).unwrap();
+            let lock = File::create(target.join(profile).join(".cargo-lock")).unwrap();
+            assert!(lock.try_lock_exclusive().unwrap());
+
+            let report = sweep_later(tmp.path());
+
+            assert!(target.join("payload.o").exists(), "{profile}: {report:?}");
+        }
+    }
+
+    /// #3494 A1: fresh output at any depth keeps the tree.
+    #[test]
+    fn fresh_output_in_a_nested_target_keeps_the_tree() {
+        for profile in DEEP_PROFILES {
+            let tmp = TemporaryDirectory::new().unwrap();
+            let target = make_crate_with_target(tmp.path(), "c");
+            let output = target.join(profile).join("deps/x.o");
+            fs::create_dir_all(output.parent().unwrap()).unwrap();
+            File::create(&output).unwrap();
+            let later = SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60);
+            filetime::set_file_mtime(&output, filetime::FileTime::from_system_time(later)).unwrap();
+
+            let report = sweep_later(tmp.path());
+
+            assert!(output.exists(), "{profile}: {report:?}");
+        }
+    }
+
+    /// #3494 A1: a directory that cannot be read may hold a lock.
+    #[test]
+    fn an_unreadable_directory_keeps_the_tree() {
+        if !crate::platform::host::UNIX {
+            return;
+        }
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let closed = target.join("a/b/c");
+        fs::create_dir_all(&closed).unwrap();
+        crate::platform::gc_test_fs::set_mode(&closed, 0o000).unwrap();
+        // Root reads it anyway, and then there is nothing to test.
+        let readable = fs::read_dir(&closed).is_ok();
+
+        let report = sweep_later(tmp.path());
+
+        let _ = crate::platform::gc_test_fs::set_mode(&closed, 0o755);
+        assert!(readable || target.join("payload.o").exists(), "{report:?}");
+    }
+
+    /// #3494 A3: a program running from `target/` keeps it.
+    #[test]
+    fn a_program_running_from_target_keeps_it() {
+        if !crate::platform::host::UNIX {
+            return;
+        }
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let program = target.join("debug/app");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        crate::platform::gc_test_fs::symlink(Path::new("/bin/sh"), program.clone()).unwrap();
+        let child = crate::subprocess::ManagedSubprocess::start_inheriting_env(
+            vec![
+                program.to_string_lossy().into_owned(),
+                "-c".to_string(),
+                "while :; do :; done".to_string(),
+            ],
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let report = sweep_later(tmp.path());
+
+        let _ = child.kill();
+        assert!(target.join("payload.o").exists(), "{report:?}");
+    }
+
+    /// #3494 A8: a renamed-aside copy is collected by age, not at once.
+    #[test]
+    fn a_fresh_leftover_is_kept_until_it_is_old() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let leftover = target.with_file_name(format!("{ASIDE_PREFIX}1-1"));
+        fs::create_dir_all(&leftover).unwrap();
+        fs::rename(&target, leftover.join("target")).unwrap();
+
         sweep_roots_at(
             &[tmp.path().to_path_buf()],
             SystemTime::now(),
@@ -600,7 +952,152 @@ mod tests {
             false,
         );
 
-        assert!(!leftover.exists());
+        assert!(leftover.join("target/payload.o").exists());
+    }
+
+    /// Windows refuses to rename a tree while a file in it is open.
+    fn windows_rename(from: &Path, to: &Path) -> io::Result<()> {
+        use crate::file_lock::FileExt;
+        for path in scan_tree(from, SCAN_BUDGET)?.locks {
+            let probe = fs::OpenOptions::new().read(true).write(true).open(path)?;
+            if !probe.try_lock_exclusive()? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        fs::rename(from, to)
+    }
+
+    /// #3494 A2: the locks are released before a tree is put back, both when
+    /// the second check finds fresh output and when a process turns up.
+    #[test]
+    fn a_tree_is_put_back_where_open_files_block_renaming() {
+        use crate::gc::process_use::snapshot_of;
+        for late_process in [false, true] {
+            let tmp = TemporaryDirectory::new().unwrap();
+            let target = make_crate_with_target(tmp.path(), "c");
+            fs::create_dir_all(target.join("debug")).unwrap();
+            File::create(target.join("debug/.cargo-lock")).unwrap();
+            let later = SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60);
+            let scans = std::cell::Cell::new(0);
+
+            let report = sweep_roots_with(
+                &[tmp.path().to_path_buf()],
+                later,
+                Duration::from_secs(3 * 24 * 60 * 60),
+                false,
+                &SweepEnv {
+                    hook: &|window, target| {
+                        if window == Window::Locked && !late_process {
+                            let fresh = target.join("fresh.o");
+                            File::create(&fresh).unwrap();
+                            let at = filetime::FileTime::from_system_time(later);
+                            filetime::set_file_mtime(&fresh, at).unwrap();
+                        }
+                    },
+                    scan: &|| {
+                        scans.set(scans.get() + 1);
+                        if scans.get() == 1 {
+                            snapshot_of(&[])
+                        } else {
+                            snapshot_of(&[("app", &target)])
+                        }
+                    },
+                    rename: &windows_rename,
+                    open_files_block_rename: true,
+                },
+            );
+
+            assert!(
+                target.join("payload.o").exists(),
+                "late_process={late_process}: {report:?}"
+            );
+            assert_eq!(report.targets_removed, 0);
+        }
+    }
+
+    /// #3494 A8: a copy that cannot be put back is ignored by git and kept
+    /// while it is being written to.
+    #[test]
+    fn a_copy_that_cannot_be_put_back_is_ignored_by_git() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let scans = std::cell::Cell::new(0);
+        use crate::gc::process_use::snapshot_of;
+
+        sweep_roots_with(
+            &[tmp.path().to_path_buf()],
+            SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60),
+            Duration::from_secs(3 * 24 * 60 * 60),
+            false,
+            &SweepEnv {
+                scan: &|| {
+                    scans.set(scans.get() + 1);
+                    if scans.get() == 1 {
+                        return snapshot_of(&[]);
+                    }
+                    // A build made a new target/ meanwhile.
+                    fs::create_dir_all(target.join("new")).unwrap();
+                    snapshot_of(&[("app", &target)])
+                },
+                ..SweepEnv::HOST
+            },
+        );
+
+        let container = walk_root(tmp.path()).1.pop().expect("the copy is kept");
+        assert_eq!(
+            fs::read_to_string(container.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        assert!(container.join("target/payload.o").exists());
+    }
+
+    /// #3494 A9: one process list to choose, one to re-check, however many
+    /// trees are swept; none when nothing is stale.
+    #[test]
+    fn a_sweep_reads_the_process_list_twice_at_most() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        for name in ["a", "b", "c"] {
+            make_crate_with_target(tmp.path(), name);
+        }
+        let scans = std::cell::Cell::new(0);
+        let env = SweepEnv {
+            scan: &|| {
+                scans.set(scans.get() + 1);
+                crate::gc::process_use::snapshot_of(&[])
+            },
+            ..SweepEnv::HOST
+        };
+        let run = |now| {
+            sweep_roots_with(
+                &[tmp.path().to_path_buf()],
+                now,
+                Duration::from_secs(3 * 24 * 60 * 60),
+                false,
+                &env,
+            )
+        };
+
+        run(SystemTime::now());
+        assert_eq!(scans.get(), 0);
+        let report = run(SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60));
+        assert_eq!(report.targets_removed, 3);
+        assert_eq!(scans.get(), 2);
+    }
+
+    /// #3494 A1: the walk is bounded and never follows a symlink.
+    #[test]
+    fn the_tree_walk_is_bounded_and_stays_inside() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        assert!(scan_tree(&target, 0).is_err());
+        if !crate::platform::host::UNIX {
+            return;
+        }
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        File::create(outside.join(".cargo-lock")).unwrap();
+        crate::platform::gc_test_fs::symlink(&outside, target.join("link")).unwrap();
+        assert!(scan_tree(&target, 100).unwrap().locks.is_empty());
     }
 
     // ---- #893 defense-in-depth guard ----

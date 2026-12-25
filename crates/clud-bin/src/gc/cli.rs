@@ -935,14 +935,10 @@ fn run_tracked_gc(
         dry_run,
         include_recoverable,
     ) {
-        Ok(outcome) => {
+        Ok((outcome, recoverable_kept)) => {
             print_tracked_gc_outcome(spec.name, action, dry_run, outcome);
             if spec.name == TRASH_KIND && !include_recoverable {
-                println!(
-                    "{}: safe-rm entries stay restorable for 72h (the size cap may still evict \
-                     the oldest); --include-recoverable removes them now.",
-                    spec.name
-                );
+                println!("{}", recoverable_note(recoverable_kept));
             }
             0
         }
@@ -950,6 +946,17 @@ fn run_tracked_gc(
             eprintln!("error: {action} failed for {}: {e}", spec.name);
             1
         }
+    }
+}
+
+/// What to say after a prune that asked to keep `safe-rm` entries.
+fn recoverable_note(confirmed: Option<usize>) -> &'static str {
+    if confirmed.is_some() {
+        "trash: safe-rm entries stay restorable for 72h (the size cap may still evict the \
+         oldest); --include-recoverable removes them now."
+    } else {
+        "trash: warning: the running clud daemon is older than this command and did not confirm \
+         that it keeps safe-rm entries, so do not count on that until the daemon is updated."
     }
 }
 
@@ -1148,6 +1155,13 @@ mod tests {
         assert_eq!(validate_pre_daemon(&flagged(TRASH_KIND)), None);
         assert_eq!(validate_pre_daemon(&flagged(ALL_KIND)), None);
         assert_eq!(validate_pre_daemon(&flagged(WORKTREE_KIND)), Some(2));
+    }
+
+    /// #3494: an older daemon's reply confirms nothing.
+    #[test]
+    fn the_72h_promise_is_printed_only_when_the_daemon_confirms_it() {
+        assert!(!recoverable_note(None).contains("stay restorable"));
+        assert!(recoverable_note(Some(0)).contains("stay restorable"));
     }
 
     #[test]

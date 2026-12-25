@@ -606,6 +606,10 @@ pub(crate) enum GcReply {
     PurgeOk {
         removed: usize,
         skipped: usize,
+        /// #3494: set by a daemon that honours `include_recoverable`: how
+        /// many `safe-rm` entries it kept. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recoverable_kept: Option<usize>,
     },
     /// Issue #268: a non-dry-run bulk `Purge` returns the moment the
     /// worker has dispatched every purgeable entry onto the parallel
@@ -621,6 +625,9 @@ pub(crate) enum GcReply {
     PurgeStarted {
         dispatched: usize,
         skipped: usize,
+        /// See [`GcReply::PurgeOk`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recoverable_kept: Option<usize>,
     },
     ReconcileOk {
         inserted: usize,
@@ -875,6 +882,20 @@ pub(super) struct BacklogState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3494: a reply from a daemon that predates `include_recoverable`.
+    #[test]
+    fn an_older_daemon_reply_confirms_nothing_about_recoverable_trash() {
+        let reply: GcReply =
+            serde_json::from_str(r#"{"gc_op":"purge_ok","removed":1,"skipped":0}"#).unwrap();
+        assert!(matches!(
+            reply,
+            GcReply::PurgeOk {
+                recoverable_kept: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn shutdown_request_serializes_as_tagged_op() {
