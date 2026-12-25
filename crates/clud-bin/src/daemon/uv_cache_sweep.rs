@@ -27,6 +27,11 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Sentinel filename under the clud state dir.
 const SENTINEL_FILE: &str = "uv-cache-sweep.last";
 
+/// How long one tick waits for a preparing `uv` to start its program: short
+/// `uv run` scripts come and go within seconds, far more often than ticks.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+const RETRIES: usize = 24;
+
 /// Set while a sweep thread runs, so ticks do not stack sweeps.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -95,7 +100,9 @@ fn maybe_sweep_at_root(
     cache_root: &Path,
     now: SystemTime,
 ) -> std::io::Result<Option<uv_cache::SweepReport>> {
-    maybe_sweep_with(sentinel_path, cache_root, now, &process_use::scan)
+    maybe_sweep_with(sentinel_path, cache_root, now, &process_use::scan, &|| {
+        std::thread::sleep(RETRY_PAUSE)
+    })
 }
 
 /// [`maybe_sweep_at_root`] with the process list injected.
@@ -104,6 +111,7 @@ fn maybe_sweep_with(
     cache_root: &Path,
     now: SystemTime,
     scan: &dyn Fn() -> Snapshot,
+    pause: &dyn Fn(),
 ) -> std::io::Result<Option<uv_cache::SweepReport>> {
     if let Some(last) = read_sentinel(sentinel_path) {
         // duration_since Err = clock skew (sentinel in the future) →
@@ -117,7 +125,14 @@ fn maybe_sweep_with(
             return Ok(None);
         }
     }
-    let report = uv_cache::sweep_stale_with(cache_root, now, false, scan)?;
+    let mut report = uv_cache::sweep_stale_with(cache_root, now, false, scan)?;
+    for _ in 0..RETRIES {
+        if report.preparing_uv_skipped == 0 {
+            break;
+        }
+        pause();
+        report = uv_cache::sweep_stale_with(cache_root, now, false, scan)?;
+    }
     #[cfg_attr(test, allow(unused_mut))]
     let mut blocked = report.preparing_uv_skipped > 0;
     // #1711 (DD-148): invalidate live pointers to gutted archives, under
@@ -333,9 +348,17 @@ mod tests {
         fs::create_dir_all(&env).unwrap();
         let later = SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60);
 
-        let report = maybe_sweep_with(&sentinel, &cache, later, &|| uv_with_children(5, &[]))
-            .unwrap()
-            .unwrap();
+        let pauses = std::cell::Cell::new(0);
+        let report = maybe_sweep_with(
+            &sentinel,
+            &cache,
+            later,
+            &|| uv_with_children(5, &[]),
+            &|| pauses.set(pauses.get() + 1),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pauses.get(), RETRIES);
 
         assert_eq!(report.preparing_uv_skipped, 1);
         assert!(env.exists());
@@ -343,6 +366,37 @@ mod tests {
         assert!(sweep_line(&report)
             .unwrap()
             .contains("1 skipped while a uv is preparing"));
+    }
+
+    /// A uv that is gone a few seconds later does not cost the whole day.
+    #[test]
+    fn a_blocked_sweep_is_retried_within_the_tick() {
+        use crate::gc::process_use::{snapshot_of, uv_with_children};
+        let tmp = TemporaryDirectory::new().unwrap();
+        let sentinel = tmp.path().join("state").join(SENTINEL_FILE);
+        let cache = tmp.path().join("cache");
+        let env = cache.join(uv_cache::ENVIRONMENTS_SUBDIR).join("old");
+        fs::create_dir_all(&env).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60);
+        let paused = std::cell::Cell::new(false);
+
+        maybe_sweep_with(
+            &sentinel,
+            &cache,
+            later,
+            &|| {
+                if paused.get() {
+                    snapshot_of(&[])
+                } else {
+                    uv_with_children(5, &[])
+                }
+            },
+            &|| paused.set(true),
+        )
+        .unwrap();
+
+        assert!(!env.exists());
+        assert!(sentinel.exists());
     }
 
     #[test]

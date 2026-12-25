@@ -17,6 +17,8 @@ pub(crate) struct Process {
     /// and Windows all report it, but not for every process.
     pub(crate) started: u64,
     pub(crate) name: String,
+    /// `UV_CACHE_DIR`, if the host showed it.
+    pub(crate) cache_dir: Option<PathBuf>,
     /// Executable, working directory, arguments and `VIRTUAL_ENV`.
     pub(crate) paths: Vec<PathBuf>,
 }
@@ -35,6 +37,23 @@ fn now_secs() -> u64 {
 
 fn is_git(name: &str) -> bool {
     name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe")
+}
+
+/// Whether `uv` works in a cache other than this one. A `--cache-dir` argument
+/// overrides the variable, and a relative value depends on the directory, so
+/// neither is trusted to mean "elsewhere".
+fn uses_another_cache(uv: &Process, cache_roots: &[PathBuf]) -> bool {
+    let overridden = uv
+        .paths
+        .iter()
+        .any(|path| path.to_string_lossy().starts_with("--cache-dir"));
+    !overridden
+        && uv.cache_dir.as_ref().is_some_and(|dir| {
+            let resolved = std::fs::canonicalize(dir).ok();
+            dir.is_absolute()
+                && !cache_roots.contains(dir)
+                && !resolved.is_some_and(|dir| cache_roots.contains(&dir))
+        })
 }
 
 /// Whether `path` is inside a `builds-*` folder of a cache root, where uv
@@ -92,7 +111,7 @@ impl Snapshot {
         roots.extend(std::fs::canonicalize(cache_root).ok());
         self.processes
             .iter()
-            .filter(|process| is_uv(&process.name))
+            .filter(|process| is_uv(&process.name) && !uses_another_cache(process, &roots))
             .any(|uv| {
                 let too_old =
                     uv.started != 0 && self.taken.saturating_sub(uv.started) >= MAX_PREPARE_SECS;
@@ -141,23 +160,26 @@ pub(crate) fn scan() -> Snapshot {
 }
 
 fn reduce(process: &sysinfo::Process) -> Process {
-    let virtual_env = process
-        .environ()
-        .iter()
-        .filter_map(|var| var.to_str()?.strip_prefix("VIRTUAL_ENV="))
-        .map(PathBuf::from);
+    let variable = |prefix: &'static str| {
+        process
+            .environ()
+            .iter()
+            .filter_map(move |var| var.to_str()?.strip_prefix(prefix))
+            .map(PathBuf::from)
+    };
     Process {
         pid: process.pid().as_u32(),
         parent: process.parent().map(sysinfo::Pid::as_u32),
         started: process.start_time(),
         name: process.name().to_string_lossy().into_owned(),
+        cache_dir: variable("UV_CACHE_DIR=").next(),
         paths: process
             .exe()
             .into_iter()
             .chain(process.cwd())
             .map(Path::to_path_buf)
             .chain(process.cmd().iter().map(PathBuf::from))
-            .chain(virtual_env)
+            .chain(variable("VIRTUAL_ENV="))
             .collect(),
     }
 }
@@ -171,6 +193,7 @@ pub(crate) fn snapshot_of(others: &[(&str, &Path)]) -> Snapshot {
         parent: None,
         started: 0,
         name: "test".to_string(),
+        cache_dir: None,
         paths: Vec::new(),
     }];
     processes.extend(others.iter().map(|(name, path)| Process {
@@ -178,6 +201,7 @@ pub(crate) fn snapshot_of(others: &[(&str, &Path)]) -> Snapshot {
         parent: None,
         started: 0,
         name: (*name).to_string(),
+        cache_dir: None,
         paths: vec![path.to_path_buf()],
     }));
     Snapshot {
@@ -199,6 +223,7 @@ pub(crate) fn uv_with_children(uv_age: u64, children: &[(u64, &str, &Path)]) -> 
             parent: Some(1),
             started: taken - age,
             name: (*name).to_string(),
+            cache_dir: None,
             paths: vec![path.to_path_buf()],
         });
     }
@@ -239,6 +264,24 @@ mod tests {
         assert!(blocks(60, &[(5, "python", tool)]), "child too new");
         // No start time from the host: the careful rule.
         assert!(snapshot_of(&[("uv", tool)]).uv_preparing(cache));
+    }
+
+    #[test]
+    fn a_uv_of_another_cache_does_not_block() {
+        let cache = std::env::temp_dir().join("clud-3494-cache");
+        let other = std::env::temp_dir().join("clud-3494-other");
+        let blocks = |dir: &Path, argument: Option<&str>| {
+            let mut snapshot = uv_with_children(5, &[]);
+            snapshot.processes[1].cache_dir = Some(dir.to_path_buf());
+            snapshot.processes[1]
+                .paths
+                .extend(argument.map(PathBuf::from));
+            snapshot.uv_preparing(&cache)
+        };
+        assert!(!blocks(&other, None));
+        assert!(blocks(&cache, None));
+        assert!(blocks(&other, Some("--cache-dir")));
+        assert!(blocks(Path::new("relative"), None));
     }
 
     #[test]
