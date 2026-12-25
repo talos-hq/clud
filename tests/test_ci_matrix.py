@@ -850,14 +850,16 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     pool_action = "forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612"
 
-    # Forge-ci first (#3006): `lint-pool` uses Signal routing + merge-queue
-    # priority with `ubuntu-24.04` fail-open fallback.
+    # Forge-ci first (#3006): `lint-pool` leases a Dell and, when Signal declines
+    # (it always does for a pull request), queues on the shared Dell pool.
     lint_pool = _job_block(text, "lint-pool")
     assert pool_action in lint_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in lint_pool
     assert "source: merge-queue" in lint_pool
     assert "lease-job: lint" in lint_pool
-    assert "fallback: ubuntu-24.04" in lint_pool
+    assert "source: lease" in lint_pool
+    assert "fallback: ${{ vars.FORGE_POOL_LABELS }}" in lint_pool
+    assert "fallback: ubuntu-24.04" not in lint_pool
     lint = _job_block(text, "lint")
     assert (
         "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '\"ubuntu-24.04\"') }}"
@@ -871,7 +873,15 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert pool_action in build_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in build_pool
     assert "source: merge-queue" in build_pool
-    assert "fallback: ubuntu-24.04" in build_pool
+    # Only the privileged Darling and KVM lanes may fall back to hosted.
+    assert build_pool.count("fallback: ubuntu-24.04") == 2
+    assert build_pool.count("source: lease") == build_pool.count(
+        "fallback: ${{ vars.FORGE_POOL_LABELS }}"
+    )
+    assert "contains(steps.linux-x64.outputs.runs-on, 'self-hosted')" in build_pool
+    # A lease expires after about two minutes, so jobs that wait for a build
+    # must queue on the pool instead of holding one.
+    assert "lease-job: test-linux-x64-" not in build_pool
     assert "labels: '[\"forge-darling\"]'" in build_pool
     assert "onboarded-labels: ${{ vars.FORGE_DARLING_LABELS }}" in build_pool
     assert "lease-job: test-macos-x64-darling" in build_pool
@@ -913,7 +923,9 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     release_pool = _job_block(release_text, "pool-release")
     assert pool_action in release_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in release_pool
-    assert "fallback: ubuntu-24.04" in release_pool
+    # A lease is one runner, so the matrix of wheel builds cannot share one.
+    assert "lease-job: release-build" not in release_pool
+    assert "fallback: ${{ vars.FORGE_POOL_LABELS }}" in release_pool
     assert "runner-labels: ${{ needs.pool-release.outputs.build }}" in _job_block(
         release_text, "build"
     )

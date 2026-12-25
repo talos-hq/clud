@@ -131,8 +131,7 @@ jobs:
       run_linux_harness: ${{ steps.mode.outputs.run_linux_harness }}
       source_ref: ${{ steps.source.outputs.ref }}
       # #3006 (RUN-007): trusted non-fork refs route onto the Forge-CI Dell pool
-      # strictly via Signal `actions/pool-select` with `ubuntu-24.04` fail-open
-      # fallback (never direct legacy JIT self-hosted labels).
+      # through `actions/pool-select`; everything else runs hosted.
       pool_eligible: >-
         ${{ vars.FORGE_POOL_LABELS != ''
             && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
@@ -454,9 +453,10 @@ jobs:
   # declared in `[workspace.metadata.soldr].targets`. The builds do not wait for
   # it; `CI OK` requires it. `dylint-crates` below is a test job, not lint.
   #
-  # Forge-ci first (forge-ci/ci.yml RUN-007 / #3006): route `lint` via Signal
-  # `actions/pool-select` + `source: merge-queue` priority with `ubuntu-24.04`
-  # fail-open fallback. Forks and hosted mode stay on `ubuntu-24.04`.
+  # Forge-ci first (forge-ci/ci.yml RUN-007 / #3006): lease a Dell runner for
+  # `lint`. Signal declines every pull request (`allow_pr: false`), so a
+  # declined lease queues on the shared Dell pool, as in soldr (soldr#4654),
+  # never on a hosted runner. Forks and hosted mode stay on `ubuntu-24.04`.
   lint-pool:
     name: Select Lint runner
     needs: static
@@ -479,8 +479,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: lint
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Apply merge-queue priority for Lint
         id: select
         if: ${{ needs.static.outputs.pool_eligible == 'true' }}
@@ -489,7 +491,7 @@ jobs:
           source: merge-queue
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          fallback: ${{ steps.route.outputs.runs-on || 'ubuntu-24.04' }}
+          fallback: ${{ steps.route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
 
   # Client-optional: attested same-repo PRs and single-PR tree-identical merge
   # queue entries skip this job (`skip_lint == 'true'`); unattested pushes, main
@@ -700,9 +702,10 @@ jobs:
   # ci-test also adds Windows x64; ci-full and SHA-pinned dispatches add the
   # other architectures.
 
-  # #3006/#3181/#3424: route every Linux x64 compute job and trusted-ref
-  # `forge-darling` / `forge-kvm` lane via Signal `actions/pool-select` with
-  # `ubuntu-24.04` fail-open fallback (no direct legacy JIT Dell routing).
+  # #3006/#3181/#3424: lease a Dell runner for each job that starts right away
+  # and queue it on the shared Dell pool when Signal declines. Integration and
+  # harness wait for a build, longer than a lease lives, so they always use the
+  # shared pool. The privileged Darling/KVM lanes fall back to `ubuntu-24.04`.
   pool-builds:
     name: Select Build runners
     needs: static
@@ -716,9 +719,9 @@ jobs:
     outputs:
       dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_x64_pool: ${{ (steps.linux-x64.outputs.pool == 'true' || steps.linux-x64-route.outputs.pool == 'true') && 'true' || 'false' }}
-      linux_x64_integration: ${{ steps.linux-x64-integration.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_x64_harness: ${{ steps.linux-x64-harness.outputs.runs-on || '"ubuntu-24.04"' }}
+      linux_x64_pool: ${{ contains(steps.linux-x64.outputs.runs-on, 'self-hosted') && 'true' || 'false' }}
+      linux_x64_integration: ${{ needs.static.outputs.pool_eligible == 'true' && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
+      linux_x64_harness: ${{ needs.static.outputs.pool_eligible == 'true' && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
       windows_x64: ${{ steps.windows-x64.outputs.runs-on || '"ubuntu-24.04"' }}
       macos_arm: ${{ steps.macos-arm.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_arm: ${{ steps.linux-arm.outputs.runs-on || '"ubuntu-24.04"' }}
@@ -737,8 +740,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: dylint-crates
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Route linux-x64 builder
         id: linux-x64-route
         if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
@@ -746,8 +751,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-linux-x64
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Apply merge-queue priority for linux-x64 builder
         id: linux-x64
         if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
@@ -756,29 +763,7 @@ jobs:
           source: merge-queue
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          fallback: ${{ steps.linux-x64-route.outputs.runs-on || 'ubuntu-24.04' }}
-      - name: Select linux-x64 integration runner
-        id: linux-x64-integration
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full') }}
-        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          lease-job: test-linux-x64-integration
-          fallback: ubuntu-24.04
-      - name: Select linux-x64 harness runner
-        id: linux-x64-harness
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full') }}
-        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          lease-job: test-linux-x64-harness
-          fallback: ubuntu-24.04
+          fallback: ${{ steps.linux-x64-route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
       - name: Select windows-x64 builder
         id: windows-x64
         if: >-
@@ -788,8 +773,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-windows-x64
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select macos-arm builder
         id: macos-arm
         if: >-
@@ -799,8 +786,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-macos-arm
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select linux-arm builder
         id: linux-arm
         if: >-
@@ -810,8 +799,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-linux-arm
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select windows-arm builder
         id: windows-arm
         if: >-
@@ -821,8 +812,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-windows-arm
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select macos-x64 builder
         id: macos-x64
         if: >-
@@ -832,8 +825,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-macos-x64
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
       # #3424 (TEST-006): trusted-ref Dell forge-darling (Tier 1 unit tests)
       # and forge-kvm (Tier 2 Darwin kernel-surface tests) capability lanes,
       # both failing open directly to hosted ubuntu-24.04 on PRs or outages.

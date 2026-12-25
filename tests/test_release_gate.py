@@ -79,7 +79,9 @@ def test_trusted_releases_route_onto_forge_ci_with_caching() -> None:
     assert "vars.FORGE_POOL_LABELS != ''" in pool
     assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in pool
     assert "!github.event.repository.fork" in pool
-    assert "fallback: ubuntu-24.04" in pool
+    # A declined lease stays on the Dells instead of moving to a hosted runner.
+    assert "fallback: ${{ vars.FORGE_POOL_LABELS }}" in pool
+    assert "fallback: ubuntu-24.04" not in pool
 
     build = text.split("  build:\n", 1)[1].split("\n  wheel-smoke:\n", 1)[0]
     musl = text.split("  build-static-musl:\n", 1)[1].split("\n  verify-static-musl-arm64:\n", 1)[0]

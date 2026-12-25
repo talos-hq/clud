@@ -201,20 +201,13 @@ jobs:
     permissions:
       id-token: write
     outputs:
-      build: ${{ steps.build.outputs.runs-on || '"ubuntu-24.04"' }}
-      build_pool: ${{ steps.build.outputs.pool || 'false' }}
+      # The wheel matrix is several jobs and a lease is one runner, so these
+      # queue on the shared Dell pool instead of leasing.
+      build: ${{ vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
+      build_pool: ${{ vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork && 'true' || 'false' }}
       static_musl: ${{ steps.static-musl.outputs.runs-on || '"ubuntu-24.04"' }}
-      static_musl_pool: ${{ steps.static-musl.outputs.pool || 'false' }}
+      static_musl_pool: ${{ contains(steps.static-musl.outputs.runs-on, 'self-hosted') && 'true' || 'false' }}
     steps:
-      - name: Select release wheel builder
-        id: build
-        if: ${{ vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
-        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          lease-job: release-build
-          fallback: ubuntu-24.04
       - name: Select release static musl builder
         id: static-musl
         if: ${{ !inputs.notarize_only && vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
@@ -222,8 +215,10 @@ jobs:
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: release-static-musl
-          fallback: ubuntu-24.04
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
 
   build:
     name: Build wheels
