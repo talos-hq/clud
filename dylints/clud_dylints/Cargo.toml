@@ -1,0 +1,23 @@
+[package]
+name = "clud_dylints"
+version = "0.1.0"
+description = "clud's custom Dylint lints, one module per lint (#3484)"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# `constituent` turns each lint macro's generated `register_lints` into a plain
+# function and drops its own `dylint_library!`, so `src/lib.rs` owns the one
+# exported entry point.
+dylint_linting = { version = "=6.6.0", features = ["constituent"] }
+
+[dev-dependencies]
+dylint_testing = "=6.6.0"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

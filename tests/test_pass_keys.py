@@ -33,7 +33,7 @@ SHARED_IGNORED = [
 ]
 SHARED_KEPT = [
     "crates/clud-bin/src/main.rs",
-    "dylints/enforce_platform_boundary/src/lib.rs",
+    "dylints/clud_dylints/src/enforce_platform_boundary.rs",
     "Cargo.lock",
     "Cargo.toml",
     "rust-toolchain.toml",
