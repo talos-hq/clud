@@ -24,11 +24,14 @@ lanes:
   # guards read workflows, Rust sources, manifests, skills and hook configs. A
   # narrower list would let a stale pass stand in for a guard whose input changed.
   py-static:
-    run: [python, ci/lint.py, --static-only, --attested-rustfmt]
+    # The `lint` script syncs the locked dev tools: a Dell gate checkout has no .venv.
+    run: [bash, lint, --static-only, --attested-rustfmt]
     stage: lint
     inputs: ["**"]
   rust:
-    run: soldr
+    # Not `run: soldr`: that skips Dylint on the five cross targets, which `lint`
+    # covers. This runs `ci.attest --exec rust`, the job's own commands.
+    run: [bash, lint, --attest-lane, rust]
     stage: lint
     inputs: ["**/*.rs", "**/Cargo.toml", Cargo.lock, "rust-toolchain*", "**/rust-toolchain*", "**/.rustfmt.toml", "**/rustfmt.toml", "**/clippy.toml", "**/.clippy.toml", "**/.cargo/**", "crates/**", "testbins/**", "dylints/**", "clud-webterm/**", "proto/**", "src/clud/**", "tests/fixtures/**", "docs/architecture/grind.md", "docs/cli-grammar.md", "models/README.md", "bosn/Dockerfile", ".claude/settings.json", ".codex/hooks.json", "ci/**", pyproject.toml, uv.lock, lint, ci-attestations.yml]
 gates:

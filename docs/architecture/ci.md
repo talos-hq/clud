@@ -443,6 +443,11 @@ lane behind it:
 | `py-static` | `ci/lint.py --static-only --attested-rustfmt` | `python/all/{basedpyright,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
 | `rust` | `soldr lint rust --check --cross-dylint`, then `cargo fmt --check` in each `dylints/*` crate | `rust/all/lint` |
 
+A Dell gate reads the same policy file, whose lanes run through the `lint`
+script (`bash lint --static-only`, `bash lint --attest-lane rust`): it syncs the
+locked Python tools first, and the `rust` lane is `ci.attest --exec rust`, so a
+remote pass covers Dylint on all six targets as the job does.
+
 `py-static` declares every tracked file as input, because the repo guards scan
 the whole tree. Its pass is therefore reused only on an identical tree. Unit/UI
 tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job, which
@@ -457,9 +462,14 @@ independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
 Missing or stale proof exits 0 with `skip_lint=false` so CI cleanly runs `lint`
 in full on the Dell self-hosted pool; malformed or tampered trailers fail closed.
-Forks, `[ci-full]`/`[no-attest]` titles, and PRs touching `.github/`,
-`ci-attestations.yml`, or `ci.toml` also run `lint`. Main, nightly and release
-runs never skip `lint`.
+Forks, `[ci-full]`/`[no-attest]` titles and a 1-in-20 audit sample also run
+`lint`. So does a PR touching a trust surface (`.github/workflows/`,
+`Cargo.toml`, `ci.toml`, the lint scripts), unless `[lint] trusted-owners` in
+the base `ci.toml` names its author
+([DD-255](../DESIGN_DECISIONS.md#dd-255-the-owners-attested-pr-skips-lint-even-when-it-edits-ci)).
+A PR touching `ci-attestations.yml` always runs it. Main, nightly and release
+runs never skip `lint`. The `[GATE-008]` line in the `CI mode` job names the
+reason whenever an attested head still runs `lint`.
 
 `./push` offloads attestation to the Dell cluster through `remote-gate.py --prooft`
 when available, falling back to `python -m ci.attest` locally. `ci/attest.py`

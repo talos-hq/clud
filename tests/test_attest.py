@@ -73,7 +73,7 @@ EXPECTED_LINT_ARGV = (
 def test_policy_covers_only_the_unified_lint_job() -> None:
     policy = _policy()
     assert policy.jobs == {LINT_JOB: ALL_LINT_GATES}
-    assert policy.runs["rust"] == ("soldr", "lint")
+    assert policy.runs["rust"] == ("bash", "lint", "--attest-lane", "rust")
     assert policy.stages["rust"] == "lint"
     assert policy.stages["py-static"] == "lint"
 
@@ -647,7 +647,7 @@ def test_ci_consumes_every_policy_job_output() -> None:
 def test_verifier_uses_pinned_forge_ci_local_gate_verify() -> None:
     static = _static_block()
     assert "repository: forge-ci/ci.yml" in static
-    assert "ref: cae6f67e23729f03d56b5199558d807b27615612" in static
+    assert "ref: 0b069625e5be5eaa956b2701434fdc5942d38f76" in static
     step = static.split("- name: Verify lint attestations", 1)[1].split("\n      - name:", 1)[0]
     assert "!inputs.candidate_sha" in step
     assert "github.event_name == 'merge_group'" in step
@@ -668,3 +668,14 @@ def test_compilation_and_tests_are_never_skipped_by_lint_attestation() -> None:
     for job in ("build-linux-x64", "test-linux-x64-unit", "test-windows-x64", "test-macos-arm"):
         block = CI_YML.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
         assert "skip_lint" not in block, job
+
+
+def test_a_remote_gate_attests_the_same_rust_lane_as_ci() -> None:
+    """`run: soldr` linted Dylint on the host only, yet stamped all of `rust/all/lint`."""
+    policy = (attest.ROOT / "ci-attestations.yml").read_text(encoding="utf-8")
+    lane = policy.split("\n  rust:\n", 1)[1].split("\ngates:\n", 1)[0]
+    assert "run: [bash, lint, --attest-lane, rust]" in lane
+    script = (attest.ROOT / "lint").read_text(encoding="utf-8")
+    assert 'exec "$VENV_PY" -m ci.attest --exec "${2:?lane name}"' in script
+    command = attest.lanes("python")["rust"][0].argv
+    assert command == ("soldr", "lint", "rust", "--check", "--cross-dylint")

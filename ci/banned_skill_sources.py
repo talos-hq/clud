@@ -84,6 +84,10 @@ def _rs_files() -> list[Path]:
 def scan_skill_includes(text: str) -> list[SkillSourceHit]:
     """Skill bodies embedded from anywhere but the canonical assets tree."""
     violations: list[SkillSourceHit] = []
+    # Blanking comments only writes spaces, so a literal the pattern needs is
+    # in `text` whenever it is in the stripped copy. Skip the slow strip if not.
+    if "include_str!" not in text or "SKILL.md" not in text:
+        return violations
     stripped = _strip_rust_comments(text)
     for number, (raw, line) in enumerate(
         # strict=True: `_strip_rust_comments` blanks comments character for
@@ -110,6 +114,8 @@ def scan_skill_writers(path: Path, text: str) -> list[SkillSourceHit]:
     if path.name in SKILL_WRITER_ALLOWLIST:
         return []
     violations: list[SkillSourceHit] = []
+    if "skills" not in text:
+        return violations
     stripped = _strip_rust_comments(text)
     for number, (raw, line) in enumerate(
         # strict=True: `_strip_rust_comments` blanks comments character for

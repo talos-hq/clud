@@ -109,12 +109,12 @@ def find_remote_gate(repo_root: Path, env: Mapping[str, str]) -> Path | None:
 
 
 def remote_gate_supports_repo(remote_gate: Path, repo_slug: str = REPO_SLUG) -> bool:
-    """Whether `remote-gate.py`'s worker table lists `repo_slug`."""
-    worker = remote_gate.parent / "remote_gate_worker.py"
-    if not worker.is_file():
-        return False
+    """Whether a `remote_gate_worker*.py` module beside `remote-gate.py` lists `repo_slug`."""
     try:
-        return f'"{repo_slug}"' in worker.read_text(encoding="utf-8", errors="replace")
+        return any(
+            f'"{repo_slug}"' in module.read_text(encoding="utf-8", errors="replace")
+            for module in sorted(remote_gate.parent.glob("remote_gate_worker*.py"))
+        )
     except OSError:
         return False
 

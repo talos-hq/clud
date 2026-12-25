@@ -1,6 +1,6 @@
 schema = 3
 profile = "rust-pypi-app"
-linter  = "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"   # the exact ci-lint commit precheck runs
+linter  = "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"   # the exact ci-lint commit precheck runs
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # Derived from .github/workflows/ci.yml's own `runs-on:` labels and the
@@ -44,6 +44,9 @@ binaries   = [
 
 [lint]
 job = "lint"
+# Attested PRs by these logins skip `lint` even when they edit a workflow file
+# (GATE-008, DD-255). Read from the PR's base, never its head.
+trusted-owners = ["zackees"]
 
 [suites]
 # `static` then `lint`: both halves of the one `lint` job.

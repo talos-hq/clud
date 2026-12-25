@@ -69,6 +69,14 @@ COMMAND_BUILDER_RE = re.compile(
 )
 
 
+#: Every banned pattern and marked-builder line contains one of these literals.
+RUST_PROCESS_TOKENS = ("process", "Command::new")
+
+
+def _may_match(text: str) -> bool:
+    return any(token in text for token in RUST_PROCESS_TOKENS)
+
+
 def is_allowed(line: str, previous_line: str = "") -> bool:
     """Check if the line only uses allowed std::process items."""
     if any(re.search(pat, line) for pat in ALLOWED_PATTERNS):
@@ -170,12 +178,15 @@ def scan_file(path: Path) -> list[ImportViolation]:  # noqa: C901
     except (OSError, UnicodeDecodeError):
         return violations
 
+    if not _may_match(content):
+        return violations
+
     previous_line = ""
     command_builders: set[str] = set()
     for line_num, line in enumerate(content.splitlines(), start=1):
         stripped = line.strip()
-        # Skip comments
-        if stripped.startswith("//"):
+        # Skip comments, and lines no pattern can match (nearly all of them)
+        if stripped.startswith("//") or not _may_match(stripped):
             previous_line = line
             continue
         # Skip if it's an allowed usage
@@ -270,10 +281,25 @@ def iter_python_files() -> list[Path]:
     return sorted(paths)
 
 
+def _subprocess_use_line(node: ast.AST) -> int | None:
+    """The line where this node imports or uses `subprocess`, else None."""
+    if isinstance(node, ast.Import):
+        found = any(alias.name == "subprocess" for alias in node.names)
+    elif isinstance(node, ast.ImportFrom):
+        found = node.module == "subprocess"
+    elif isinstance(node, ast.Attribute):
+        found = isinstance(node.value, ast.Name) and node.value.id == "subprocess"
+    else:
+        return None
+    return node.lineno if found else None
+
+
 def scan_python_file(path: Path) -> list[ImportViolation]:
     """Reject Python's raw subprocess module in product tooling."""
     try:
         content = path.read_text(encoding="utf-8")
+        if "subprocess" not in content:
+            return []
         tree = ast.parse(content, filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError):
         return []
@@ -282,16 +308,7 @@ def scan_python_file(path: Path) -> list[ImportViolation]:
     violations: list[ImportViolation] = []
     seen: set[int] = set()
     for node in ast.walk(tree):
-        lineno: int | None = None
-        if isinstance(node, ast.Import):
-            if any(alias.name == "subprocess" for alias in node.names):
-                lineno = node.lineno
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "subprocess":
-                lineno = node.lineno
-        elif isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Name) and node.value.id == "subprocess":
-                lineno = node.lineno
+        lineno = _subprocess_use_line(node)
         if lineno is None or lineno in seen:
             continue
         seen.add(lineno)

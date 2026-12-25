@@ -925,6 +925,14 @@ def _shared_host_cache_active(env: Mapping[str, str], domain: Path) -> bool:
     return domain.resolve().is_relative_to(zccache_dir)
 
 
+def select_moves_cache(env: Mapping[str, str]) -> bool:
+    """Whether ``select`` will move the cache dirs, so a running daemon must stop first."""
+    raw_root = env.get("FORGE_CACHE_ROOT", "").strip()
+    if env.get("FORGE_CACHE_MODE", "").strip() != "node" or not raw_root:
+        return False
+    return not _shared_host_cache_active(env, Path(raw_root))
+
+
 def select(env: Mapping[str, str]) -> Path | None:
     """Switch ``SOLDR_CACHE_DIR`` and ``ZCCACHE_CACHE_DIR`` onto the node domain.
 
@@ -1047,6 +1055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_probe.add_argument("--workspace", type=Path, required=True)
 
     sub.add_parser("select")
+    sub.add_parser("select-moves-cache", help="exit 0 when `select` will move the cache dirs")
 
     p_attach = sub.add_parser("attach-dylint")
     p_attach.add_argument("--runner-temp", type=Path, required=True)
@@ -1076,6 +1085,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "select":
         select(os.environ)
         return 0
+    if args.cmd == "select-moves-cache":
+        return 0 if select_moves_cache(os.environ) else 1
     if args.cmd == "attach-dylint":
         is_cold_node = (
             os.environ.get("FORGE_CACHE_MODE") == "node"

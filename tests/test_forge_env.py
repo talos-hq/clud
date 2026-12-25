@@ -336,6 +336,10 @@ def test_attach_dylint_respects_cargo_target_dir(tmp_path: Path) -> None:
     assert not (workspace / "target" / "dylint").exists()
 
 
+def _node_mode(cache_root: str) -> dict[str, str]:
+    return {"FORGE_CACHE_MODE": "node", "FORGE_CACHE_ROOT": cache_root}
+
+
 def test_select_preserves_shared_host_forge_cache_when_already_active(tmp_path: Path) -> None:
     """When setup-soldr >= #774 already kept /opt/forge-cache/{soldr,zccache}, do not split it."""
     soldr_mount = tmp_path / "forge-cache" / "soldr"
@@ -360,6 +364,12 @@ def test_select_preserves_shared_host_forge_cache_when_already_active(tmp_path: 
     contract = forge_env.probe(probe_env, "lint", runner_temp, workspace)
     assert contract.cache_mode == "node"
     assert "node-runner-slot" in contract.reason
+
+    # Nothing moves, so the warm soldr daemon must not be stopped (72 s on a Dell).
+    assert not forge_env.select_moves_cache({**probe_env, **_node_mode(contract.cache_root)})
+    unshared = {"SOLDR_CACHE_DIR": str(tmp_path / "other"), **_node_mode(contract.cache_root)}
+    assert forge_env.select_moves_cache(unshared)
+    assert not forge_env.select_moves_cache({**unshared, "FORGE_CACHE_MODE": "actions"})
 
     select_env_file = tmp_path / "select.env"
     selected = forge_env.select(
@@ -710,3 +720,11 @@ def test_scrub_registry_cli_and_quarantine_fallback(
         p for p in index_dir.iterdir() if p.name.startswith(".stuck-crate-0.3.0.corrupt-")
     ]
     assert len(quarantined) == 1
+
+
+def test_setup_build_stops_the_daemon_only_when_the_cache_moves() -> None:
+    root = Path(__file__).resolve().parents[1]
+    action = (root / ".github/actions/setup-build/action.yml").read_text(encoding="utf-8")
+    stop = action.index('"${SOLDR_BINARY:-soldr}" daemon stop')
+    guard = action.rindex("if ", 0, stop)
+    assert "ci.forge_env select-moves-cache" in action[guard:stop]

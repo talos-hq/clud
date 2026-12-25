@@ -9493,3 +9493,24 @@ stay with the user (the `standard` profile refuses them), as do elevated
 Windows windows. Screenshots cross the operator leg under TLS only until that
 leg is end-to-end encrypted. Video, when it comes, can feed the same click
 coordinates. See [Desktop control](architecture/remote-assistance.md#desktop-control).
+
+## DD-255: the owner's attested PR skips Lint even when it edits CI
+
+**Context:** Attested heads were meant to skip `Lint`, but the shared verifier
+refused the skip for any PR touching a trust surface. Most CI work touches a
+workflow file, so on 2026-12-24 only 2 of the last 38 PR runs had skipped it,
+and fully attested heads re-linted for 18 to 24 minutes.
+
+**Decision:** `[lint] trusted-owners` in `ci.toml` names logins whose own
+same-repository PRs keep the skip on a surface edit. The list is read from the
+PR's base. Everything else still applies: every mapped gate attested for the
+exact tree, freshness, no `ci-full`, and the 1-in-20 audit sample. A PR editing
+`ci-attestations.yml` still runs `Lint`.
+
+**Rationale:** soldr has trusted its owner's receipts this way since
+2026-11-29. Copying its script here would not work: `CI OK` re-decides every
+skip through the shared verifier, so the rule lives there and each repository
+opts in with one line.
+
+**Consequences:** For such a PR the owner's receipt replaces the hosted lint
+run, so a false receipt would be caught on `main` rather than before the merge.

@@ -345,14 +345,14 @@ runs:
       env:
         SYNC_PYTHON: ${{ inputs.sync-python }}
       run: |
-        if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
+        py=(uv run --no-project --python 3.13 python)
+        if [[ "$SYNC_PYTHON" == "true" ]]; then py=(python); fi
+        # A stop took 72 s on a Dell. It is only needed when the cache dirs
+        # move; `probe` exported the cache cap before the daemon started.
+        if "${py[@]}" -m ci.forge_env select-moves-cache; then
           "${SOLDR_BINARY:-soldr}" daemon stop || true
         fi
-        if [[ "$SYNC_PYTHON" == "true" ]]; then
-          python -m ci.forge_env select
-        else
-          uv run --no-project --python 3.13 python -m ci.forge_env select
-        fi
+        "${py[@]}" -m ci.forge_env select
 
     # soldr's blessed cross-compile bootstrap -- one invocation shape for every
     # triple, dispatching internally on the target (soldr docs/CROSS_COMPILE.md):

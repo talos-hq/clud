@@ -29,6 +29,12 @@ else
     exit 1
 fi
 
+# `--attest-lane NAME`: run one ci-attestations.yml lane exactly as CI does. A
+# Dell gate starts here because its checkout has no .venv until the sync above.
+if [[ "${1:-}" == --attest-lane ]]; then
+    exec "$VENV_PY" -m ci.attest --exec "${2:?lane name}"
+fi
+
 # Dylint rides `soldr lint rust` (ci/lint.py's Clippy step): Cargo.toml's
 # `[workspace.metadata.soldr.lint] steps` includes "dylint", so the custom
 # late lints run on this host in the same pass.

@@ -7,6 +7,7 @@ what it refuses.
 
 from __future__ import annotations
 
+import pathlib
 import sys
 from collections.abc import Sequence
 
@@ -264,3 +265,16 @@ def test_main_forwards_draft_and_replace_remote_head(
     assert rc == 0
     assert any(f"--force-with-lease=refs/heads/feat/x:{old_sha}" in cmd for cmd in seen)
     assert any(cmd[:3] == ["gh", "pr", "create"] and "--draft" in cmd for cmd in seen)
+
+
+@pytest.mark.parametrize("table", ["remote_gate_worker.py", "remote_gate_worker_setup.py"])
+def test_remote_gate_support_is_found_in_whichever_module_holds_the_table(
+    tmp_path: pathlib.Path, table: str
+) -> None:
+    """gh-runner moved the table out of remote_gate_worker.py on 2026-12-12."""
+    gate = tmp_path / "remote-gate.py"
+    gate.write_text("", encoding="utf-8")
+    (tmp_path / "remote_gate_worker.py").write_text("", encoding="utf-8")
+    assert not push.remote_gate_supports_repo(gate)
+    (tmp_path / table).write_text('"clud": {"repo": "talos-hq/clud"}\n', encoding="utf-8")
+    assert push.remote_gate_supports_repo(gate)
