@@ -1587,3 +1587,19 @@ def test_test_004_every_routing_pattern_matches_a_tracked_file() -> None:
     ):
         for pattern in patterns:
             assert any(fnmatchcase(path, pattern) for path in tracked), (group_name, pattern)
+
+
+def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() -> None:
+    """Default-branch reuse must match pool_eligible (FORGE_POOL_LABELS) so ci-lint gate
+    never rejects a skipped test-linux-x64-unit when hosted fallback runs on main push."""
+    text = CI_YML.read_text(encoding="utf-8")
+    assert "CLUD_LINUX_X64_BUILD_RUNNER" not in text
+    reuse_step = text.split("- name: Default-branch reuse (enforce)\n", 1)[1].split(
+        "- name: Select jobs to skip on a verified reuse\n", 1
+    )[0]
+    assert "vars.FORGE_POOL_LABELS != ''" in reuse_step
+    reuse_skip = text.split("- name: Select jobs to skip on a verified reuse\n", 1)[1].split(
+        "# The nightly run exists to execute every lane.", 1
+    )[0]
+    assert "vars.FORGE_POOL_LABELS != ''" in reuse_skip
+    assert 'if [ "$job" = "test-linux-x64-unit" ] && [ "$DELL_POOL" = "true" ]; then' in reuse_skip
