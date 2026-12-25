@@ -200,3 +200,37 @@ def test_wait_for_events_fails_fast_when_client_exits(tmp_path: Path) -> None:
     message = str(failure.value)
     assert "exited early" in message
     assert "state_dir:" in message
+
+
+def test_exited_launcher_drains_buffered_stderr_lines_before_failing() -> None:
+    """An already-exited launcher with queued stderr lines must still yield its session id."""
+
+    class _AlreadyExitedWithBufferedLines:
+        stdout = _QuietPipe([])
+        stderr = _QuietPipe(
+            [
+                "[clud] daemon: starting\n",
+                "[clud] session sess-buffered running in background\n",
+            ]
+        )
+        returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def next_stdout(self, timeout: float) -> str:
+            raise TimeoutError
+
+        def next_stderr(self, timeout: float) -> str:
+            raise TimeoutError
+
+    assert read_session_id(_AlreadyExitedWithBufferedLines(), timeout=1.0) == "sess-buffered"  # type: ignore[arg-type]
+
+
+def test_timeout_error_reports_scaled_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests._timeouts import SCALE_ENV
+
+    monkeypatch.setenv(SCALE_ENV, "3")
+    with pytest.raises(AssertionError) as failure:
+        read_session_id(_SilentLauncher(), timeout=0.05)  # type: ignore[arg-type]
+    assert "0.15s" in str(failure.value) or "scale=3" in str(failure.value)

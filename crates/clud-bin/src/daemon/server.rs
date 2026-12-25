@@ -2398,7 +2398,7 @@ mod tests {
     }
 
     fn wait_for_daemon_event_ops(state_dir: &Path, expected: &[&str]) -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(30));
         loop {
             let events = read_daemon_events(state_dir);
             let ops: Vec<&str> = events
@@ -2420,7 +2420,7 @@ mod tests {
     /// `bash test --host` skips (#2356). Uses a 30s load-tolerant deadline
     /// matching `rp_broker::tests::wait_for_daemon_ready`.
     fn wait_for_daemon_ready(state_dir: &Path) -> DaemonInfo {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(30));
         loop {
             if let Ok(info) = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir)) {
                 if TcpStream::connect(("127.0.0.1", info.port)).is_ok() {
@@ -2501,7 +2501,7 @@ mod tests {
         let daemon = thread::spawn(move || run_daemon(&daemon_state_dir, &daemon_flag));
         let info = wait_for_daemon_ready(&state_dir);
         let mut peer = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(10)))
+        peer.set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(10))))
             .unwrap();
         peer.write_all(b"{").unwrap();
         let mut response = String::new();
@@ -2684,7 +2684,7 @@ mod tests {
         {
             return;
         }
-        let bound = Duration::from_secs(5);
+        let bound = crate::test_env::scaled(Duration::from_secs(5));
         for use_flag in [false, true] {
             let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
             let state_dir = tmp.path().to_path_buf();

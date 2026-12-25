@@ -590,7 +590,7 @@ fn a_stalled_admission_times_out_once_instead_of_waiting_forever() {
     .expect_err("a daemon that never answers must not be waited on forever");
     assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
     assert!(err.to_string().contains("daemon-events.jsonl"), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < crate::test_env::scaled(Duration::from_secs(10)));
     assert_eq!(
         connections.load(Ordering::SeqCst),
         1,
@@ -610,10 +610,10 @@ fn a_dripping_tcp_response_cannot_extend_the_round_trip_budget() {
     let peer = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(crate::test_env::scaled(Duration::from_secs(1))))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_secs(1)))
+            .set_write_timeout(Some(crate::test_env::scaled(Duration::from_secs(1))))
             .unwrap();
         let mut stream = BufReader::new(stream);
         let mut request = String::new();
@@ -639,7 +639,11 @@ fn a_dripping_tcp_response_cannot_extend_the_round_trip_budget() {
     // Cleanup only: the peer drips for ~1 s (100 x 10 ms sleeps), which
     // overshoots 2 s on a loaded runner. The client budget above is the
     // assertion under test.
-    crate::sync::join(peer, Deadline::after(Duration::from_secs(10))).unwrap();
+    crate::sync::join(
+        peer,
+        Deadline::after(crate::test_env::scaled(Duration::from_secs(10))),
+    )
+    .unwrap();
 }
 
 #[test]

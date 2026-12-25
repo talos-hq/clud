@@ -356,3 +356,60 @@ def test_run_harnesses_reports_log_and_exit_when_no_failed_line_was_printed(
     log_path = run_bundle.rust_harness_log_path(harness.name)
     assert log_path.is_file()
     assert log_path.name in captured.err
+
+
+def test_run_pytest_scales_timeout_and_faulthandler_with_timeout_scale(monkeypatch) -> None:
+    """CLUD_TEST_TIMEOUT_SCALE>1 must scale pytest-timeout and faulthandler_timeout too."""
+    captured: list[list[str]] = []
+
+    def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+        captured.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_streamed", fake)
+
+    run_pytest("integration", {"CLUD_TEST_TIMEOUT_SCALE": "6"}, ["-v"], suite="integration")
+    argv6 = captured[-1]
+    assert argv6[argv6.index("--timeout") + 1] == "540"
+    assert "faulthandler_timeout=480" in argv6
+    assert argv6.index("--timeout") < argv6.index("-v")
+
+    run_pytest("integration", {"CLUD_TEST_TIMEOUT_SCALE": "3"}, ["-v"], suite="integration")
+    argv3 = captured[-1]
+    assert argv3[argv3.index("--timeout") + 1] == "270"
+    assert "faulthandler_timeout=240" in argv3
+
+    run_pytest("integration", {"CLUD_TEST_TIMEOUT_SCALE": "1"}, ["-v"], suite="integration")
+    argv1 = captured[-1]
+    assert "--timeout" not in argv1
+    assert not any(arg.startswith("faulthandler_timeout=") for arg in argv1)
+
+
+def test_run_pytest_skips_timeout_flag_when_plugin_autoload_disabled(monkeypatch) -> None:
+    """PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 disables pytest-timeout, so --timeout must be omitted."""
+    captured: list[list[str]] = []
+
+    def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+        captured.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_streamed", fake)
+
+    run_pytest(
+        "not integration",
+        {"CLUD_TEST_TIMEOUT_SCALE": "6", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        ["-v"],
+        suite="unit",
+    )
+    argv = captured[-1]
+    assert "--timeout" not in argv
+
+
+def test_run_bundle_base_timeouts_match_pyproject() -> None:
+    """Keep ci/run_bundle.py base timeout constants in lockstep with pyproject.toml."""
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    ini = tomllib.loads(pyproject.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
+    assert run_bundle.BASE_PYTEST_TIMEOUT_SECS == ini["timeout"]
+    assert run_bundle.BASE_FAULTHANDLER_TIMEOUT_SECS == ini["faulthandler_timeout"]

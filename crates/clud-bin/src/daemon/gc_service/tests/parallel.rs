@@ -122,8 +122,9 @@ fn bulk_purge_keeps_serving_list_while_pool_grinds_through() {
     // The dispatch path is O(candidates) redb reads + N channel
     // sends — should complete well under a second even on slow
     // CI runners.
+    let latency_bound = crate::test_env::scaled(Duration::from_secs(2));
     assert!(
-        purge_latency < Duration::from_secs(2),
+        purge_latency < latency_bound,
         "Purge IPC should return immediately, took {purge_latency:?}"
     );
 
@@ -133,7 +134,7 @@ fn bulk_purge_keeps_serving_list_while_pool_grinds_through() {
     let _ = call(&tx, GcOp::List { kind: None });
     let list_latency = list_started.elapsed();
     assert!(
-        list_latency < Duration::from_secs(2),
+        list_latency < latency_bound,
         "List during parallel purge should not block, took {list_latency:?}"
     );
 

@@ -111,12 +111,15 @@ class TestDaemonSessionHardening:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             # `read_session_id` already consumed the "session ... running
             # in background" line. The "attach with: clud attach <id>" line
-            # follows it, terminated by \n. `readline()` reads until \n so
-            # it returns promptly even though the pipe's writer-end is
-            # still held open by the detached daemon grandchild (#37). A
-            # naive `.read()` would wait forever for EOF.
-            assert proc.stderr is not None
-            hint_line = proc.stderr.readline()
+            # follows it, terminated by \n. Bounded `next_stderr` reads the
+            # next line without waiting for EOF (the pipe's writer-end is still
+            # held open by the detached daemon grandchild, #37) and survives
+            # reader-thread scheduling jitter on loaded runners.
+            from tests._timeouts import scaled
+
+            hint_timeout = scaled(5.0)
+            assert hint_timeout is not None
+            hint_line = str(proc.next_stderr(timeout=hint_timeout))
             assert "attach with: clud attach" in hint_line, f"got: {hint_line!r}"
         finally:
             kill_daemon_for_session(state_dir, session_id)

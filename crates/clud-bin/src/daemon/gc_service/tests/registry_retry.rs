@@ -44,7 +44,7 @@ fn locked_registry_is_retried_until_the_holder_lets_go() {
     }
 
     locked.store(false, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(10));
     loop {
         match call(&tx, GcOp::List { kind: None }) {
             GcReply::ListOk { .. } => break,

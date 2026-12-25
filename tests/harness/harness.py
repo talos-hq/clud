@@ -47,6 +47,7 @@ from typing import Any
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import scaled
 from tests.metered_consent import consent_for
 from tests.shim_env import session_env
 
@@ -427,7 +428,9 @@ class Harness:
             text=True,
         )
         try:
-            deadline = time.monotonic() + 10
+            startup_budget = scaled(10)
+            assert startup_budget is not None
+            deadline = time.monotonic() + startup_budget
             while not port_file.is_file() or not port_file.read_text().strip():
                 if child.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("mock-agent serve did not start")
@@ -707,19 +710,19 @@ class Harness:
                 child = PseudoTerminalProcess(
                     argv, cwd=self.repo, env=consent_for(env, argv), cols=160, rows=40
                 )
-                child.expect("Launch setup scope", timeout=30)
+                child.expect("Launch setup scope", timeout=scaled(30))
                 child.write("\r")  # The default highlighted choice is session-only.
-                child.expect(finished, timeout=timeout)
+                child.expect(finished, timeout=scaled(timeout))
                 child.write("/exit\r")
                 if confirm_background_exit:
                     # Claude Code asks only while a background task is still
                     # live; a session whose tasks already finished exits at once.
                     try:
-                        child.expect("Background", timeout=15)
+                        child.expect("Background", timeout=scaled(15))
                         child.write("\r")  # Confirm Exit and stop tasks, the default.
                     except EOFError:
                         pass
-                code = child.wait(timeout=15)
+                code = child.wait(timeout=scaled(15))
                 output = child.output_text
             except Exception as error:
                 output = child.output_text if child is not None else ""

@@ -24,7 +24,7 @@ import psutil
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-from tests._timeouts import scaled
+from tests._timeouts import scale, scaled
 
 
 def copy_launcher(src: Path, dest: Path, *, attempts: int = 12, delay: float = 0.25) -> Path:
@@ -246,15 +246,21 @@ def read_session_id(
     may hold the write ends after the launcher is gone.
     """
     assert proc.stderr is not None
-    deadline = time.time() + scaled(timeout)
+    budget = scaled(timeout)
+    assert budget is not None
+    deadline = time.time() + budget
     seen: list[str] = []
     while time.time() < deadline:
         line = proc.stderr.readline()
         if line:
             seen.append(line.rstrip("\n"))
-        session_id = extract_session_id(line)
-        if session_id is not None:
-            return session_id
+            session_id = extract_session_id(line)
+            if session_id is not None:
+                return session_id
+            # Drain any already-buffered stderr lines before checking exit,
+            # so a fast launcher that printed a preface + session id and
+            # exited does not trigger a false early-exit failure.
+            continue
         if proc.poll() is not None:
             raise AssertionError(
                 "clud exited early while waiting for session id: "
@@ -268,8 +274,9 @@ def read_session_id(
             )
     running = proc.poll() is None
     raise AssertionError(
-        f"timed out waiting for daemon session id after {timeout:.0f}s "
-        f"(launcher {'still running' if running else f'exited {proc.returncode}'})\n"
+        f"timed out waiting for daemon session id after {budget:g}s "
+        f"(base={timeout:g}s, scale={scale():g}, "
+        f"launcher {'still running' if running else f'exited {proc.returncode}'})\n"
         f"--- stderr lines seen ---\n" + ("\n".join(seen) or "<none>") + "\n"
         f"next_stdout={_pending(proc, 'stdout')}, next_stderr={_pending(proc, 'stderr')}\n"
         + (describe() if describe is not None else "")

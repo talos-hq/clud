@@ -190,6 +190,7 @@ def _audit_resume(
     return report
 
 
+@pytest.mark.timeout(300)
 def test_openrouter_context_stays_bounded_across_real_tool_turns(harness: Harness) -> None:
     h = harness
     script, markers, payloads = _prepare(h)

@@ -132,9 +132,54 @@ def mark_binary_tests_daemon(items: list[pytest.Item]) -> None:
             item.add_marker(pytest.mark.daemon)
 
 
+MAX_SCALED_MARKER_TIMEOUT_SECS = 900.0
+
+
+def _scaled_timeout_mark(marker: pytest.Mark, factor: float) -> pytest.MarkDecorator | None:
+    """Return a stretched `timeout` marker when `marker` carries a positive numeric value."""
+    if marker.args and isinstance(marker.args[0], (int, float)):
+        raw = float(marker.args[0])
+        stretched = max(raw, min(raw * factor, MAX_SCALED_MARKER_TIMEOUT_SECS))
+        if stretched <= raw:
+            return None
+        return pytest.mark.timeout(stretched, *marker.args[1:], **marker.kwargs)
+    kw_timeout = marker.kwargs.get("timeout")
+    if isinstance(kw_timeout, (int, float)):
+        raw = float(kw_timeout)
+        stretched = max(raw, min(raw * factor, MAX_SCALED_MARKER_TIMEOUT_SECS))
+        if stretched <= raw:
+            return None
+        updated = dict(marker.kwargs)
+        updated["timeout"] = stretched
+        return pytest.mark.timeout(*marker.args, **updated)
+    return None
+
+
+def scale_timeout_markers(items: list[pytest.Item]) -> None:
+    """Stretch explicit `@pytest.mark.timeout(N)` markers under `CLUD_TEST_TIMEOUT_SCALE`.
+
+    `pytest-timeout` lets an item marker override `--timeout`, so an unscaled
+    `@pytest.mark.timeout(180)` would otherwise clamp a `CLUD_TEST_TIMEOUT_SCALE=6`
+    run below the scaled global timeout.
+    """
+    from tests._timeouts import scale
+
+    factor = scale()
+    if factor <= 1.0:
+        return
+    for item in items:
+        marker = item.get_closest_marker("timeout")
+        if marker is None:
+            continue
+        stretched = _scaled_timeout_mark(marker, factor)
+        if stretched is not None:
+            item.add_marker(stretched, append=False)
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Classify Tier 1 tests; skip integration tests unless CLUD_INTEGRATION_TESTS=1."""
     mark_binary_tests_daemon(items)
+    scale_timeout_markers(items)
     if os.environ.get("CLUD_INTEGRATION_TESTS", "").lower() in {"1", "true", "yes"}:
         return
     skip_integration = pytest.mark.skip(reason="set CLUD_INTEGRATION_TESTS=1 to run")

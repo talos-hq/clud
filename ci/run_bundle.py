@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -201,6 +203,13 @@ def install_wheel(bundle: Path, env: dict[str, str]) -> int:
 
 # Makes `require_pty_or_skip!` fail instead of skip (tests/integration/common/mod.rs).
 REQUIRE_PTY_ENV = "CLUD_REQUIRE_PTY"
+# Load scale factor shared with `tests/_timeouts.py` and Rust `test_env::scaled`.
+TIMEOUT_SCALE_ENV = "CLUD_TEST_TIMEOUT_SCALE"
+# Mirrors `pyproject.toml` `[tool.pytest.ini_options]` `timeout` / `faulthandler_timeout`.
+BASE_PYTEST_TIMEOUT_SECS = 90
+BASE_FAULTHANDLER_TIMEOUT_SECS = 80
+MAX_SCALED_PYTEST_TIMEOUT_SECS = 600
+MAX_SCALED_FAULTHANDLER_TIMEOUT_SECS = 540
 # Upper bound on one PTY test. Each runs in its own pseudo-terminal (see
 # `run_terminal_test`), so a hang costs this much and names the test instead
 # of swallowing the rest of the harness.
@@ -214,9 +223,44 @@ TERMINAL_DRAIN_QUIET_SECS = 0.1
 TERMINAL_DRAIN_LIMIT_SECS = 2.0
 
 
-def run_in_terminal(
-    argv: list[str], env: dict[str, str], timeout: float = TERMINAL_TEST_TIMEOUT_SECS
-) -> int:
+def timeout_scale(env: Mapping[str, str]) -> float:
+    """The load multiplier from `CLUD_TEST_TIMEOUT_SCALE`; invalid means 1.0."""
+    try:
+        value = float(env.get(TIMEOUT_SCALE_ENV, "1"))
+    except ValueError:
+        return 1.0
+    return value if math.isfinite(value) and value > 0 else 1.0
+
+
+def pytest_timeout_args(env: Mapping[str, str]) -> list[str]:
+    """Scale pytest's outer timeout & faulthandler with `CLUD_TEST_TIMEOUT_SCALE`.
+
+    Inner test helpers stretch their waits via `CLUD_TEST_TIMEOUT_SCALE` (6x on
+    loaded Dell runners, 3x on Windows), so leaving `pyproject.toml`'s 90s
+    per-test kill switch and 80s faulthandler unscaled aborts healthy slow
+    tests mid-wait with `os._exit(1)`. Skip `--timeout` when plugin autoloading
+    is disabled because `pytest-timeout` is not loaded in that mode.
+    """
+    factor = timeout_scale(env)
+    if factor <= 1.0 or env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1":
+        return []
+    timeout_secs = min(
+        round(BASE_PYTEST_TIMEOUT_SECS * factor),
+        MAX_SCALED_PYTEST_TIMEOUT_SECS,
+    )
+    faulthandler_secs = min(
+        round(BASE_FAULTHANDLER_TIMEOUT_SECS * factor),
+        MAX_SCALED_FAULTHANDLER_TIMEOUT_SECS,
+    )
+    return [
+        "--timeout",
+        str(timeout_secs),
+        "-o",
+        f"faulthandler_timeout={faulthandler_secs}",
+    ]
+
+
+def run_in_terminal(argv: list[str], env: dict[str, str], timeout: float | None = None) -> int:
     """Run `argv` inside a pseudo-terminal, echoing its output as it arrives.
 
     Inside the pseudo-terminal the harness's stdin and stdout are a console on
@@ -224,10 +268,13 @@ def run_in_terminal(
     PTY canary is expected to pass and `CLUD_REQUIRE_PTY=1` turns any failure
     into a red test instead of a skip.
     """
+    effective_timeout = (
+        TERMINAL_TEST_TIMEOUT_SECS * timeout_scale(env) if timeout is None else timeout
+    )
     child_env = dict(env)
     child_env[REQUIRE_PTY_ENV] = "1"
     terminal = PseudoTerminalProcess(argv, cwd=ROOT, env=child_env, capture=True, rows=50, cols=200)
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + effective_timeout
     try:
         while time.monotonic() < deadline:
             try:
@@ -244,7 +291,7 @@ def run_in_terminal(
         else:
             print(
                 f"::error::{' '.join(argv)} did not finish within "
-                f"{timeout:.0f}s inside the pseudo-terminal",
+                f"{effective_timeout:.0f}s inside the pseudo-terminal",
                 file=sys.stderr,
             )
             terminal.kill()
@@ -532,6 +579,7 @@ def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str
         "-o",
         "junit_logging=all",
         "--durations=25",
+        *pytest_timeout_args(env),
         *extra,
     ]
     child_env = dict(env)

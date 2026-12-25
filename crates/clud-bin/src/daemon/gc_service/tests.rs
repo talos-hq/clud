@@ -98,10 +98,11 @@ fn try_call(
 /// bug; prefer [`try_call`] inside a loop that already has a deadline.
 fn call(tx: &mpsc::Sender<RegistryMsg>, op: GcOp) -> GcReply {
     let started = Instant::now();
-    match try_call(tx, op, CALL_TIMEOUT) {
+    let budget = crate::test_env::scaled(CALL_TIMEOUT);
+    match try_call(tx, op, budget) {
         Ok(reply) => reply,
         Err(err) => panic!(
-            "registry worker did not reply within {CALL_TIMEOUT:?} (waited {:?}): {err}",
+            "registry worker did not reply within {budget:?} (waited {:?}): {err}",
             started.elapsed()
         ),
     }
@@ -118,7 +119,13 @@ fn wait_for_row_count(
     target_count: usize,
     timeout: Duration,
 ) -> Vec<ListRow> {
-    wait_for_row_count_with_budget(tx, kind, target_count, timeout, CALL_TIMEOUT)
+    wait_for_row_count_with_budget(
+        tx,
+        kind,
+        target_count,
+        crate::test_env::scaled(timeout),
+        crate::test_env::scaled(CALL_TIMEOUT),
+    )
 }
 
 /// [`wait_for_row_count`] with the per-round-trip budget exposed.
