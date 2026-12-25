@@ -211,7 +211,7 @@ jobs:
       - name: Select release static musl builder
         id: static-musl
         if: ${{ !inputs.notarize_only && vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
-        uses: forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612
+        uses: forge-ci/ci.yml/actions/pool-select@0b069625e5be5eaa956b2701434fdc5942d38f76
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}

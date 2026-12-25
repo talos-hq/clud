@@ -251,7 +251,7 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     import tomllib
 
     text = CI_YML.read_text(encoding="utf-8")
-    pin = "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"
+    pin = "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"
     precheck = f"uvx --from git+https://github.com/{pin} ci-lint precheck --local --repo ."
     # `CI OK` always runs; an attested PR skips `lint`, so the check cannot live there.
     assert precheck in _job_block(text, "ci-ok")
@@ -263,7 +263,7 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     ci_toml = tomllib.loads((CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8"))
     assert ci_toml["schema"] == 3
     assert ci_toml["profile"] == "rust-pypi-app"
-    assert ci_toml["linter"] == "forge-ci/ci.yml@cae6f67e23729f03d56b5199558d807b27615612"
+    assert ci_toml["linter"] == "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"
     assert ci_toml["local"]["runner"] == "soldr-host"
     binaries = set(ci_toml["rust"]["tests"]["binaries"])
     assert {"clud:test:integration", "tap-gate:test:cli", "mock-agent:test:ready"} <= binaries
@@ -858,7 +858,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     # No legacy unleased JIT Dell labels remain anywhere in ci.yml or auto-release.yml (#3006).
     assert "clud-linux-x64" not in text
 
-    pool_action = "forge-ci/ci.yml/actions/pool-select@cae6f67e23729f03d56b5199558d807b27615612"
+    pool_action = "forge-ci/ci.yml/actions/pool-select@0b069625e5be5eaa956b2701434fdc5942d38f76"
 
     # Forge-ci first (#3006): `lint-pool` leases a Dell and, when Signal declines
     # (it always does for a pull request), queues on the shared Dell pool.

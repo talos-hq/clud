@@ -457,9 +457,14 @@ independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
 Missing or stale proof exits 0 with `skip_lint=false` so CI cleanly runs `lint`
 in full on the Dell self-hosted pool; malformed or tampered trailers fail closed.
-Forks, `[ci-full]`/`[no-attest]` titles, and PRs touching `.github/`,
-`ci-attestations.yml`, or `ci.toml` also run `lint`. Main, nightly and release
-runs never skip `lint`.
+Forks, `[ci-full]`/`[no-attest]` titles and a 1-in-20 audit sample also run
+`lint`. So does a PR touching a trust surface (`.github/workflows/`,
+`Cargo.toml`, `ci.toml`, the lint scripts), unless `[lint] trusted-owners` in
+the base `ci.toml` names its author
+([DD-255](../DESIGN_DECISIONS.md#dd-255-the-owners-attested-pr-skips-lint-even-when-it-edits-ci)).
+A PR touching `ci-attestations.yml` always runs it. Main, nightly and release
+runs never skip `lint`. The `[GATE-008]` line in the `CI mode` job names the
+reason whenever an attested head still runs `lint`.
 
 `./push` offloads attestation to the Dell cluster through `remote-gate.py --prooft`
 when available, falling back to `python -m ci.attest` locally. `ci/attest.py`
