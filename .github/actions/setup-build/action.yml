@@ -26,7 +26,7 @@ inputs:
   toolchain:
     description: Rust toolchain version (must match rust-toolchain.toml).
     required: false
-    default: "1.98.1"
+    default: "nightly-2026-11-13"
   cook:
     description: >
       Cook every dependency before the build ('true' | 'false'). A lint-only
@@ -273,7 +273,7 @@ runs:
       run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
 
     - name: Setup soldr
-      uses: forge-ci/setup-soldr@4e36f66d57768af8bb8ad83add80fd092fee4ef3 # v0 (forge-ci/setup-soldr#827)
+      uses: forge-ci/setup-soldr@b2adb4d556f6a3d73664602d0ea29a8ccaf1da61 # main (forge-ci/setup-soldr#852, #848)
       env:
         # Must be exported for THIS step, not just declared as an input:
         # setup-soldr's managed-tool lookups read it from the environment. A

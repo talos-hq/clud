@@ -55,6 +55,10 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 
 [workspace.metadata.soldr]
+# The workspace builds on a pinned nightly (DD-254) but may not use
+# `#![feature(...)]`, so returning to stable stays possible. soldr applies this
+# to workspace members only; dylints/* and third-party crates are unaffected.
+allow_features = []
 # Cross targets `soldr lint` and `bash lint` clippy on top of the host, so
 # cfg(windows) / cfg(target_os = "macos") code fails at lint, not in a native
 # lane (RUST-033, RUST-034, #2370, forge-ci/ci.yml#623). Keep in step with all
@@ -92,7 +96,7 @@ libraries = [{ path = "dylints/*" }]
 [workspace.package]
 version = "2.8.89"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.100"
 license-file = "LICENSE"
 repository = "https://github.com/talos-hq/clud"
 homepage = "https://github.com/talos-hq/clud"
