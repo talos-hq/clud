@@ -1,69 +1,16 @@
-"""Lint orchestrator for clud: ruff + basedpyright + shellcheck + repo guards,
-then `soldr lint` for rustfmt, Clippy and Dylint."""
+"""Lint orchestrator for clud: basedpyright and the repo guards, and `soldr lint`
+for Ruff, shellcheck, rustfmt, Clippy and Dylint."""
 
 from __future__ import annotations
 
-import os
-import re
-import shutil
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from ci import process  # noqa: E402
-
-_SHELL_SKIPPED_PARTS = frozenset(
-    {"tests", "fixtures", "vendor", "_vender", "node_modules", "target"}
-)
-_SHELL_SHEBANG = re.compile(rb"^#!\s*(?:/\S*/env\s+(?:-\S+\s+)*)?(?:/\S*/)?(?:ba|da|k)?sh(?:\s|$)")
-
-
-def tracked_shell_scripts(root: Path = ROOT) -> list[str]:
-    """Tracked `.sh`/`.bash` and extensionless POSIX shell scripts (GATE-021)."""
-    listed = process.run(
-        ["git", "ls-files", "-z"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if listed.returncode != 0:
-        return []
-    scripts: list[str] = []
-    for rel in listed.stdout.strip("\0").split("\0"):
-        if not rel:
-            continue
-        posix = PurePosixPath(rel)
-        if _SHELL_SKIPPED_PARTS & set(posix.parts[:-1]):
-            continue
-        full = root / rel
-        if full.is_symlink() or not full.is_file():
-            continue
-        if posix.suffix in {".sh", ".bash"}:
-            scripts.append(rel)
-        elif not posix.suffix:
-            try:
-                with full.open("rb") as handle:
-                    if _SHELL_SHEBANG.match(handle.readline(128)):
-                        scripts.append(rel)
-            except OSError:
-                continue
-    return sorted(scripts)
-
-
-def _run_with_venv_path(cmd: list[str]) -> int:
-    from ci.env import clean_env
-
-    env = clean_env()
-    bin_dir = str(Path(sys.executable).parent)
-    current = env.get("PATH", "")
-    env["PATH"] = f"{bin_dir}{os.pathsep}{current}" if current else bin_dir
-    resolved = shutil.which(cmd[0], path=env["PATH"])
-    argv = [resolved, *cmd[1:]] if resolved else cmd
-    return process.run(argv, cwd=ROOT, env=env).returncode
 
 
 def run(cmd: list[str]) -> int:
@@ -72,8 +19,20 @@ def run(cmd: list[str]) -> int:
     return process.run(cmd, cwd=ROOT, env=clean_env()).returncode
 
 
+# `soldr lint` steps that need no compile, by their `--only` names. soldr rejects
+# a name that matches no planned step, so a renamed step fails instead of passing.
+STATIC_TOOL_STEPS = ("python: ruff format", "python: ruff check", "shell: shellcheck")
+
+
+def static_tools_argv(soldr: str, *, fmt: bool) -> list[str]:
+    """Only the no-compile steps of `soldr lint`; `fmt` adds rustfmt."""
+    steps = (*STATIC_TOOL_STEPS, "fmt") if fmt else STATIC_TOOL_STEPS
+    only = [arg for step in steps for arg in ("--only", step)]
+    return [soldr, "lint", "rust", "--check", "--host-only", *only]
+
+
 def rust_lint_argv(soldr: str, host_only: bool) -> list[str]:
-    """rustfmt, Clippy and Dylint through `soldr lint` (#2370).
+    """Ruff, shellcheck, rustfmt, Clippy and Dylint through `soldr lint` (#2370).
 
     `soldr lint rust` reads `[workspace.metadata.soldr].targets`, prepares each
     sysroot and runs Clippy with warnings denied on every workspace target, once
@@ -90,11 +49,13 @@ def rust_lint_argv(soldr: str, host_only: bool) -> list[str]:
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Run the lint suite.
 
-    `--static-only` skips Clippy and Dylint. CI's one `lint` job runs the suite in two
-    halves: these platform-independent checks (ruff, basedpyright, shellcheck,
-    repo guards) first, before any Rust toolchain exists, then a single
-    `soldr lint rust --check --cross-dylint` for fmt, Clippy and Dylint on every
-    declared target.
+    `--static-only` skips Clippy and Dylint. `--attested-rustfmt` drops rustfmt
+    from such a run, for the `py-static` lane whose sibling `rust` lane covers
+    it. `--within-soldr-lint` means one `soldr lint` runs every tool step, so
+    only basedpyright and the repo guards are left: Cargo.toml's `extra` and
+    CI's one `lint` job, which runs those first, before any Rust toolchain
+    exists, then a single `soldr lint rust --check --cross-dylint` for
+    everything else on every declared target.
 
     `bash lint` (local, no flags) runs everything.
     Clippy runs on the host and then on every target `Cargo.toml` declares
@@ -106,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     argv = list(sys.argv[1:] if argv is None else argv)
     static_only = "--static-only" in argv
     host_only = "--host-only" in argv
-    skip_python_tools = "--skip-python-tools" in argv
+    within_soldr_lint = "--within-soldr-lint" in argv
 
     from ci.env import activate
 
@@ -121,26 +82,23 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     from ci.banned_python3 import main as check_banned_python3
     from ci.banned_skill_sources import main as check_banned_skill_sources
     from ci.banned_wheel_writes import main as check_banned_wheel_writes
+    from ci.env import soldr_path
     from ci.fetch_fallbacks import main as check_fetch_fallbacks
     from ci.harness_budget import main as check_harness_budget
 
+    soldr = soldr_path()
+    if soldr is None and not (static_only and within_soldr_lint):
+        print("lint: install soldr (./install) to run the linters", file=sys.stderr)
+        return 1
+
     # Ordered cheapest-first (GEN-036) so the common failure reds out soonest:
-    # Ruff check + format (~1s), basedpyright (~3s), shellcheck -S info (~1s),
-    # repo source greps, and only then a cargo/soldr process.
-    if not skip_python_tools:
-        if run([sys.executable, "-m", "ruff", "check", "src", "tests", "ci"]) != 0:
+    # Ruff and shellcheck (~2s), basedpyright (~10s), repo source greps, and only
+    # then a compile.
+    if static_only and soldr and not within_soldr_lint:
+        fmt = "--attested-rustfmt" not in argv
+        if run_soldr_lint(static_tools_argv(soldr, fmt=fmt)) != 0:
             return 1
-        # The complexity ratchet (zackees/ci.yml#229, PY-004) covers every tracked
-        # Python file, not just the three trees above: bench/, installer/ and the
-        # bundled tool assets carry C901 noqa baselines too.
-        if run([sys.executable, "-m", "ruff", "check", "--select", "C901", "."]) != 0:
-            return 1
-        if run([sys.executable, "-m", "ruff", "format", "--check", "src", "tests", "ci"]) != 0:
-            return 1
-        if run([sys.executable, "-m", "basedpyright"]) != 0:
-            return 1
-    shell_scripts = tracked_shell_scripts(ROOT)
-    if shell_scripts and _run_with_venv_path(["shellcheck", "-S", "info", *shell_scripts]) != 0:
+    if run([sys.executable, "-m", "basedpyright"]) != 0:
         return 1
     if check_banned_imports() != 0:
         return 1
@@ -183,25 +141,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     # the one `integration` target; each extra one links the whole workspace.
     if check_harness_budget() != 0:
         return 1
-    # `--attested-rustfmt`: another `soldr lint` covers formatting (the hosted
-    # job's next step, the `rust` attestation lane, or the `soldr lint` whose
-    # `extra` this run is), so nothing Rust is left for a static-only run.
-    if static_only and "--attested-rustfmt" in argv:
+    if static_only or soldr is None:
         return 0
-    from ci.env import soldr_path
-
-    soldr = soldr_path()
-    if soldr is None:
-        print("lint: install soldr (./install) to run the Rust lints", file=sys.stderr)
-        return 1
-    rust_argv = rust_lint_argv(soldr, host_only or static_only)
-    if static_only:
-        rust_argv += ["--only", "fmt"]
-    return 1 if run_soldr_lint(rust_argv) != 0 else 0
+    return 1 if run_soldr_lint(rust_lint_argv(soldr, host_only)) != 0 else 0
 
 
 # Cargo.toml's `[workspace.metadata.soldr.lint] extra` runs `bash lint
-# --static-only --attested-rustfmt` so a bare host `soldr lint` covers the static
+# --static-only --within-soldr-lint` so a bare host `soldr lint` covers the static
 # half of CI's `lint` job. This run already did them, so its soldr child tells that extra to
 # stand down instead of repeating them; the hosted job sets the same marker.
 STATIC_DONE_ENV = "CLUD_LINT_STATIC_DONE"

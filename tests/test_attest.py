@@ -139,17 +139,13 @@ def test_py_static_lane_runs_every_static_check_the_hosted_lint_job_runs() -> No
     """An attested skip is honest only if the lane covers the whole static half."""
     (step,) = attest.lanes("python")["py-static"]
     assert step.argv == ("python", "ci/lint.py", "--static-only", "--attested-rustfmt")
-    # The hosted job splits the Python tools into their own steps and passes
-    # `--skip-python-tools`; the lane must not, or nothing local proves them.
-    assert "--skip-python-tools" not in step.argv
+    # The hosted job leaves Ruff and shellcheck to its `soldr lint` step; this
+    # lane has no such step, so it must run them itself.
+    assert "--within-soldr-lint" not in step.argv
     lint_job = _hosted_lint_job()
-    assert "ci/lint.py --static-only --attested-rustfmt --skip-python-tools" in lint_job
-    source = (ROOT / "ci" / "lint.py").read_text(encoding="utf-8")
-    hosted = re.findall(r"\.venv/bin/python -m ((?:ruff|basedpyright).*)", lint_job)
-    assert len(hosted) == 4
-    for command in hosted:
-        argv = ", ".join(f'"{word}"' for word in command.split())
-        assert f'run([sys.executable, "-m", {argv}])' in source, command
+    guards = lint_job.index("ci/lint.py --static-only --within-soldr-lint")
+    assert guards < lint_job.index("soldr lint rust --check --cross-dylint")
+    assert not re.search(r"-m (ruff|basedpyright)|shellcheck -S", lint_job)
 
 
 def test_driver_path_follows_soldr_precedence(tmp_path: Path) -> None:

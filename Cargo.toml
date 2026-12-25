@@ -73,15 +73,30 @@ targets = [
 # Clippy/Dylint passes concurrently through one shared soldr daemon + zccache.
 # Its Dylint step builds every `[workspace.metadata.dylint]` library with the
 # nightly pinned in dylints/clud_dylints/rust-toolchain.toml.
-steps = ["fmt", "clippy", "dylint"]
+# Ruff and shellcheck come first: they need no toolchain and fail in seconds.
+steps = ["python", "shell", "fmt", "clippy", "dylint"]
 # Cargo target scope for Dylint passes across all 6 `[workspace.metadata.soldr].targets`
 # triples (`lib`, `bins`, `tests`, `examples`, `benches`, or `all-targets`).
 dylint_targets = ["all-targets"]
-# The static half of the `lint` job (ruff, basedpyright, shellcheck, repo guards:
+# The static half of the `lint` job (basedpyright and the repo guards:
 # `ci/lint.py --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` and the hosted job already ran it and their soldr child skips this
-# (ci/lint.py STATIC_DONE_ENV). `--attested-rustfmt`: the fmt step above ran.
-extra = [["bash", "lint", "--static-only", "--attested-rustfmt"]]
+# (ci/lint.py STATIC_DONE_ENV). `--within-soldr-lint`:
+# the steps above already ran Ruff, shellcheck and rustfmt.
+extra = [["bash", "lint", "--static-only", "--within-soldr-lint"]]
+
+# The only pins for these tools. Scope and rules are in pyproject.toml.
+[workspace.metadata.soldr.lint.python.ruff]
+version = "0.15.11"
+
+# Runs from ci/lint.py instead: it resolves third-party imports in `.venv`,
+# which a paired soldr worker running this step list does not have (DD-256).
+[workspace.metadata.soldr.lint.python.basedpyright]
+mode = "off"
+
+[workspace.metadata.soldr.lint.shell]
+version = "0.12.0.1"
+severity = "info"
 
 [workspace.metadata.dylint]
 libraries = [{ path = "dylints/*" }]

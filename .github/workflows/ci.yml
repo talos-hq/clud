@@ -456,9 +456,9 @@ jobs:
   # ------------------------------------------------------------------ lint --
   # The only lint job, and the only one lint attestations map to
   # (forge-ci/ci.yml#621, #623, RUST-034). It runs in two halves, cheapest first
-  # (GEN-036): Ruff, basedpyright, shellcheck and the repo guards from the synced
-  # venv, before any Rust toolchain is installed; then ONE `soldr lint` pass
-  # covering rustfmt, parallel cross-target Clippy, and Dylint across all targets
+  # (GEN-036): basedpyright and the repo guards from the synced venv, before any
+  # Rust toolchain is installed; then ONE `soldr lint` pass covering Ruff,
+  # shellcheck, rustfmt, parallel cross-target Clippy, and Dylint across all targets
   # declared in `[workspace.metadata.soldr].targets`. The builds do not wait for
   # it; `CI OK` requires it. `dylint-crates` below is a test job, not lint.
   #
@@ -536,7 +536,7 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
-      # ---- static half: no Rust toolchain, so a Python, shell or guard failure
+      # ---- static half: no Rust toolchain, so a type or guard failure
       # stops the job before setup-soldr or any compile (GEN-036).
       # v5 replaced the runner's warm UV_CACHE_DIR with an empty temp dir;
       # v10 keeps it, so a Dell does not download the lint tools again.
@@ -560,17 +560,9 @@ jobs:
       # `--no-sync`, or `--no-install-project`) would sync the project and kick
       # off a full PEP 517 maturin build of the Rust binary. Standalone/stdlib
       # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
-      - name: Ruff check
-        run: .venv/bin/python -m ruff check src tests ci
-      - name: Ruff complexity ratchet (C901)
-        run: .venv/bin/python -m ruff check --select C901 .
-      - name: Ruff format check
-        run: .venv/bin/python -m ruff format --check src tests ci
-      - name: Type check (basedpyright)
-        run: .venv/bin/python -m basedpyright
-      # Workspace rustfmt is `soldr lint`'s own first step below.
-      - name: Shellcheck and repo guards
-        run: .venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools
+      # Ruff, shellcheck and rustfmt are `soldr lint`'s own first steps below.
+      - name: Type check and repo guards
+        run: .venv/bin/python ci/lint.py --static-only --within-soldr-lint
       # ---- Rust half.
       - name: Set up lint toolchain
         uses: ./.github/actions/setup-build

@@ -653,13 +653,7 @@ _LINT_COMMANDS = re.compile(
 )
 
 #: The static half of `lint`, in order. Each command runs exactly once.
-STATIC_LINT_COMMANDS = (
-    ".venv/bin/python -m ruff check src tests ci",
-    ".venv/bin/python -m ruff check --select C901 .",
-    ".venv/bin/python -m ruff format --check src tests ci",
-    ".venv/bin/python -m basedpyright",
-    ".venv/bin/python ci/lint.py --static-only --attested-rustfmt --skip-python-tools",
-)
+STATIC_LINT_COMMANDS = (".venv/bin/python ci/lint.py --static-only --within-soldr-lint",)
 
 
 def _ci_jobs() -> dict:

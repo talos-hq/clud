@@ -9550,9 +9550,10 @@ run, so a false receipt would be caught on `main` rather than before the merge.
 **Context:** Lint commands were spelled out in `ci.yml`, `ci/lint.py`,
 `ci/attest.py` and `clud gate`: `soldr cargo fmt`, Clippy, Dylint. Each copy
 could drift in flags or scope from what `soldr lint` checks
-(forge-ci/soldr#5337).
+(forge-ci/soldr#5337). Ruff and shellcheck had the same problem.
 
-**Decision:** `soldr lint` is the only caller. The `dylints/*` crates, which sit
+**Decision:** `soldr lint` is the only caller of rustfmt, Clippy, Dylint, Ruff
+and shellcheck. basedpyright is the one exception and stays in `ci/lint.py`. The `dylints/*` crates, which sit
 outside the workspace, are formatted by `soldr lint rust --check --host-only
 --only fmt` run in their own directory. `clud gate` runs `soldr lint rust
 --check` in a Rust repository.
@@ -9566,8 +9567,19 @@ without one. The gate keeps calling Ruff itself: a Python repository need not
 have soldr, and `soldr lint python` also enforces formatting, import order and
 basedpyright, which that repository never asked for.
 
+soldr can run one `ruff check` and one `ruff format` over one list of paths, so
+the narrower scopes live in `pyproject.toml`: outside `src`, `tests` and `ci`,
+per-file ignores leave only C901, and `[tool.ruff.format] exclude` skips the
+trees that were never formatted. A new top-level directory is therefore
+formatted by default. basedpyright stays out because it resolves third-party
+imports in `.venv`: a paired worker replays the same `soldr lint` step list
+without that directory, so every import would be an error there, and `--skip`
+or `--only` turns the delegation off.
+
 **Consequences:** `clud gate lint` in a Rust repository also runs what its
 `[workspace.metadata.soldr.lint]` table declares, including Clippy on declared
 cross targets, so it can take longer and find more than before.
 `_build-target.yml` has no lint-only call left, so its `clippy` and `attested`
-inputs and the pass marker are gone.
+inputs and the pass marker are gone. The hosted `lint` job reports a Ruff or
+shellcheck failure after toolchain setup instead of before it. The Ruff and
+shellcheck versions are pinned in `Cargo.toml` only.

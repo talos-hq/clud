@@ -1,4 +1,5 @@
 """A real passing fixture: compile the repository's source and exercise its sum."""
+
 from pathlib import Path
 
 source = Path("sum.py").read_text(encoding="utf-8")
