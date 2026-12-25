@@ -1,6 +1,19 @@
 schema = 3
 profile = "rust-pypi-app"
-linter  = "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"   # the exact ci-lint commit precheck runs
+# Exact ci-lint commit precheck runs (forge-ci/ci.yml#709 / #710, #708, talos-hq/clud#3501).
+# Carries:
+#   - GEN-041: proactive `ghd` flake-loop circuit-breaker on slow workflows
+#     (query `ghd` history first, dispatch a full-sweep fixer subagent, never
+#     blindly `gh run rerun --failed` against expired `pool-select` leases).
+#   - GEN-042: Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes
+#     (routine CI only / never `ci-full`, skip non-blocking review ceremony when
+#     proven by local RED -> GREEN + scoped lint, fast-track merge per repo
+#     policy, whole-class sibling sweeps).
+#   - pool-select 75s per-job wait budget and reservation release on cancel (#708).
+linter  = "forge-ci/ci.yml@d9f7f1d4129e3ee624cc12e621233dbff9d461ee"
+
+[repo]
+visibility = "public"
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # Derived from .github/workflows/ci.yml's own `runs-on:` labels and the
