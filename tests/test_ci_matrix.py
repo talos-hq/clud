@@ -1681,3 +1681,15 @@ def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:
                         f"{caller_name}:{jid} grants {scope}={got} < {callee_name} needs {level}"
                     )
     assert errors == []
+
+
+def test_pool_select_jobs_have_5m_timeout_headroom() -> None:
+    """pool-builds executes up to 10 sequential pool-select steps on full/release runs;
+    2m caused timeouts mid-routing (run 51815811131 job 160191595091). Stay within
+    RUN-004's 5m ceiling."""
+    ci_text = CI_YML.read_text(encoding="utf-8")
+    for job_id in ("lint-pool", "pool-builds"):
+        block = _job_block(ci_text, job_id)
+        assert "timeout-minutes: 5" in block, job_id
+    ar_text = CI_YML.with_name("auto-release.yml").read_text(encoding="utf-8")
+    assert "timeout-minutes: 5" in _job_block(ar_text, "pool-release")
