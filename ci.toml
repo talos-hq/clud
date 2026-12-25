@@ -278,6 +278,13 @@ pre-prune = true
 # Top-level permissions in every workflow remain <= { contents: read, actions: read }.
 [[exceptions]]
 rule    = "SEC-002"
+path    = ".github/workflows/_build-target.yml"
+reason  = "jobs.build mints scoped GitHub OIDC tokens for Azure Trusted Signing and ephemeral artifacts.forge-ci.com bundle uploads"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "SEC-002"
 path    = ".github/workflows/_run-tests.yml"
 reason  = "jobs.test mints scoped GitHub OIDC tokens for ephemeral artifacts.forge-ci.com bundle fetches"
 issue   = "https://github.com/talos-hq/clud/issues/3418"
