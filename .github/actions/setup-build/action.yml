@@ -273,7 +273,7 @@ runs:
       run: printf 'ZCCACHE_CACHE_SIZE_BYTES=53687091200\n' >> "$GITHUB_ENV"
 
     - name: Setup soldr
-      uses: forge-ci/setup-soldr@4e36f66d57768af8bb8ad83add80fd092fee4ef3 # v0 (forge-ci/setup-soldr#827)
+      uses: forge-ci/setup-soldr@34ac95b027ef65c0c87a4c9c7f6cd4b1ac754efc # main (forge-ci/setup-soldr#852)
       env:
         # Must be exported for THIS step, not just declared as an input:
         # setup-soldr's managed-tool lookups read it from the environment. A
