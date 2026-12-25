@@ -210,17 +210,7 @@ HOLLOW_DYLINT = [
     "Warning: failed to interpret `cargo metadata`'s json: missing field `packages`",
     "Warning: No libraries were found.",
 ]
-LIBS = frozenset(
-    {
-        "ban_dirs_home_dir",
-        "ban_live_tui_stderr",
-        "ban_manual_slash_normalize",
-        "ban_sqlite_open_in_loop",
-        "ban_untimed_blocking",
-        "enforce_lokr_boundary",
-        "enforce_platform_boundary",
-    }
-)
+LIBS = frozenset({"clud_dylints"})
 REAL_DYLINT = [
     *(f"    0.20 Building workspace metadata entry `{lib}`" for lib in sorted(LIBS)),
     "   10.63 Checking with toolchain `nightly-2026-11-13-x86_64-unknown-linux-gnu`",
@@ -237,7 +227,7 @@ def test_real_dylint_output_is_evidence() -> None:
     [
         (HOLLOW_DYLINT, "hollow pass"),
         ([], "did not load"),
-        (REAL_DYLINT[1:], "did not load ban_dirs_home_dir"),
+        (REAL_DYLINT[1:], "did not load clud_dylints"),
         ([line for line in REAL_DYLINT if "Checking with" not in line], "never ran the check"),
     ],
 )
@@ -247,6 +237,43 @@ def test_empty_pass_guard_rejects_a_dylint_run_that_linted_nothing(
     problem = attest.dylint_pass_problem(lines, LIBS)
     assert problem is not None
     assert needle in problem
+
+
+def _library_copy(tmp_path: Path) -> Path:
+    src = Path("dylints") / "clud_dylints" / "src"
+    shutil.copytree(ROOT / src, tmp_path / src)
+    return tmp_path / src
+
+
+def test_guard_lints_are_the_lints_the_library_registers() -> None:
+    assert attest.registered_lints() == attest.DYLINT_LINTS
+    fixture = ROOT / "dylints/clud_dylints/ui/registered/registered.rs"
+    named = set(re.findall(r"^    (\w+),?$", fixture.read_text(encoding="utf-8"), re.MULTILINE))
+    assert named == attest.DYLINT_LINTS
+
+
+@pytest.mark.parametrize("lint", sorted(attest.DYLINT_LINTS - {"ban_discarded_wait_result"}))
+def test_guard_rejects_a_library_that_registers_one_lint_less(lint: str, tmp_path: Path) -> None:
+    """One library holds every lint (#3484), so loading it no longer proves each lint ran."""
+    lib = _library_copy(tmp_path) / "lib.rs"
+    call = f"    {lint}::register_lints(sess, lint_store);\n"
+    text = lib.read_text(encoding="utf-8")
+    assert call in text
+    lib.write_text(text.replace(call, ""), encoding="utf-8")
+    problem = attest.dylint_pass_problem(REAL_DYLINT, LIBS, tmp_path)
+    assert problem is not None
+    assert "does not register" in problem
+    assert lint in problem
+
+
+def test_guard_rejects_a_lint_dropped_from_its_modules_own_list(tmp_path: Path) -> None:
+    module = _library_copy(tmp_path) / "ban_untimed_blocking.rs"
+    text = module.read_text(encoding="utf-8")
+    both = "&[BAN_UNTIMED_BLOCKING, BAN_DISCARDED_WAIT_RESULT]"
+    assert both in text
+    module.write_text(text.replace(both, "&[BAN_UNTIMED_BLOCKING]"), encoding="utf-8")
+    problem = attest.dylint_pass_problem(REAL_DYLINT, LIBS, tmp_path)
+    assert problem == "the Dylint library does not register ban_discarded_wait_result"
 
 
 def test_guard_libraries_are_the_workspace_dylint_libraries() -> None:

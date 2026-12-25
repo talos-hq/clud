@@ -77,6 +77,23 @@ _DYLINT_ENV: tuple[EnvVar, ...] = (EnvVar("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS
 _DYLINT_LIBRARY = re.compile(r"Building workspace metadata entry `([^`]+)`")
 _DYLINT_CHECKED = re.compile(r"Checking with toolchain `")
 _DYLINT_EMPTY = "No libraries were found"
+# Every lint `dylints/clud_dylints` registers. Dylint's output names libraries,
+# not lints, so the guard checks this list against the library's source.
+DYLINT_LINTS = frozenset(
+    {
+        "ban_dirs_home_dir",
+        "ban_discarded_wait_result",
+        "ban_live_tui_stderr",
+        "ban_manual_slash_normalize",
+        "ban_sqlite_open_in_loop",
+        "ban_untimed_blocking",
+        "enforce_lokr_boundary",
+        "enforce_platform_boundary",
+    }
+)
+_LINT_MODULE = re.compile(r"^    (\w+)::register_lints\(sess, lint_store\);$", re.MULTILINE)
+_LINT_DECLARED = re.compile(r"^    pub ([A-Z][A-Z0-9_]*),$", re.MULTILINE)
+_LINT_LIST = re.compile(r"^    lint_store\.register_lints\(&\[([^]]*)\]\);$", re.MULTILINE)
 
 
 def dylint_libraries(root: Path = ROOT) -> frozenset[str]:
@@ -84,7 +101,27 @@ def dylint_libraries(root: Path = ROOT) -> frozenset[str]:
     return frozenset(path.parent.name for path in (root / "dylints").glob("*/Cargo.toml"))
 
 
-def dylint_pass_problem(lines: Sequence[str], libraries: frozenset[str]) -> str | None:
+def registered_lints(root: Path = ROOT) -> frozenset[str]:
+    """The lints `clud_dylints`'s `register_lints` registers, read from its source.
+
+    A module registers the lints it declares, unless it writes its own
+    `lint_store.register_lints(&[...])` list; then only the listed ones count.
+    """
+    src = root / "dylints" / "clud_dylints" / "src"
+    names: set[str] = set()
+    for module in _LINT_MODULE.findall((src / "lib.rs").read_text(encoding="utf-8")):
+        text = (src / f"{module}.rs").read_text(encoding="utf-8")
+        declared = set(_LINT_DECLARED.findall(text))
+        listed = _LINT_LIST.search(text)
+        if listed:
+            declared &= {name.strip() for name in listed.group(1).split(",")}
+        names.update(name.lower() for name in declared)
+    return frozenset(names)
+
+
+def dylint_pass_problem(
+    lines: Sequence[str], libraries: frozenset[str], root: Path = ROOT
+) -> str | None:
     """Why a successful `soldr dylint --all` run is not evidence, or None."""
     if not libraries:
         return "no Dylint libraries under dylints/"
@@ -96,6 +133,9 @@ def dylint_pass_problem(lines: Sequence[str], libraries: frozenset[str]) -> str 
         return f"Dylint did not load {', '.join(missing)} ({len(built)}/{len(libraries)} libraries)"
     if not any(_DYLINT_CHECKED.search(line) for line in lines):
         return "Dylint loaded its libraries but never ran the check"
+    unregistered = sorted(DYLINT_LINTS - registered_lints(root))
+    if unregistered:
+        return f"the Dylint library does not register {', '.join(unregistered)}"
     return None
 
 
@@ -158,7 +198,7 @@ def dylint_driver_path(environ: Mapping[str, str]) -> Path:
 def check_dylint_driver(environ: Mapping[str, str]) -> int:
     """`_dylint.yml`'s `test -f` checks: the short-name driver dylint_testing asks for.
 
-    Without it, `enforce_platform_boundary`'s UI test builds `dylint_driver`
+    Without it, the library's UI tests build `dylint_driver`
     from crates.io, which fails with "Could not parse toolchain".
     """
     driver = dylint_driver_path(environ) / DYLINT_TOOLCHAIN / "dylint-driver"

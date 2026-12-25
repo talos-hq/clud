@@ -1,0 +1,10 @@
+error: use clud::path_norm helpers instead of hand-rolled '.replace('/', "/")'
+  --> $DIR/replace.rs:3:13
+   |
+LL |     let _ = path.replace('/', "/");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_manual_slash_normalize)]` on by default
+
+error: aborting due to 1 previous error
+

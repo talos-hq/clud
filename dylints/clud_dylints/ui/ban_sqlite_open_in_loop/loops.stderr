@@ -1,0 +1,64 @@
+error: `rusqlite::Connection::open` returns a freshly opened SQLite connection, inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:7:17
+   |
+LL |         let _ = rusqlite::Connection::open("state.sqlite3");
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_sqlite_open_in_loop)]` on by default
+
+error: `rusqlite::open_handle` returns a freshly opened SQLite connection, inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:8:17
+   |
+LL |         let _ = rusqlite::open_handle("state.sqlite3");
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `rusqlite::evict` opens a connection per call; call `rusqlite::evict_in` with a handle opened once, inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:9:9
+   |
+LL |         rusqlite::evict("state.sqlite3", *key);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `rusqlite::open_handle` returns a freshly opened SQLite connection, inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:15:17
+   |
+LL |         let _ = rusqlite::open_handle("state.sqlite3");
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `rusqlite::evict` opens a connection per call; call `rusqlite::evict_in` with a handle opened once, inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:19:9
+   |
+LL |         rusqlite::evict("state.sqlite3", 1);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `rusqlite::evict` opens a connection per call; call `rusqlite::evict_in` with a handle opened once, inside an iterator closure; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:26:9
+   |
+LL |         rusqlite::evict("state.sqlite3", *key);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `rusqlite::open_handle` returns a freshly opened SQLite connection, inside an iterator closure; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:30:18
+   |
+LL |         .map(|_| rusqlite::open_handle("state.sqlite3"))
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `evict_one` opens a SQLite connection on every call (via `rusqlite::evict`), inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:44:9
+   |
+LL |         evict_one(*key);
+   |         ^^^^^^^^^^^^^^^
+
+error: `evict_through_two_helpers` opens a SQLite connection on every call (via `evict_one`), inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:45:9
+   |
+LL |         evict_through_two_helpers(*key);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `open_with_question_mark` returns a freshly opened SQLite connection, inside a loop body; open the SQLite handle once outside the loop and reuse it (RUST-039, #3412)
+  --> $DIR/loops.rs:56:17
+   |
+LL |         let _ = open_with_question_mark();
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 10 previous errors
+

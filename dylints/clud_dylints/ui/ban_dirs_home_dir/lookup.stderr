@@ -1,0 +1,16 @@
+error: use clud::home::user_home instead of a library home_dir lookup (#1836)
+  --> $DIR/lookup.rs:6:13
+   |
+LL |     let _ = std::env::home_dir();
+   |             ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_dirs_home_dir)]` on by default
+
+error: use clud::home::user_home instead of a library home_dir lookup (#1836)
+  --> $DIR/lookup.rs:7:36
+   |
+LL |     let _ = Some(()).and_then(|()| renamed());
+   |                                    ^^^^^^^
+
+error: aborting due to 2 previous errors
+

@@ -36,21 +36,14 @@ def _dylint_crates_job_text() -> str:
 
 
 def test_dylint_stack_versions_stay_in_lockstep() -> None:
-    assert [p.name for p in LINT_DIRS] == [
-        "ban_dirs_home_dir",
-        "ban_live_tui_stderr",
-        "ban_manual_slash_normalize",
-        "ban_sqlite_open_in_loop",
-        "ban_untimed_blocking",
-        "enforce_lokr_boundary",
-        "enforce_platform_boundary",
-    ]
+    assert [p.name for p in LINT_DIRS] == ["clud_dylints"]
     for lint_dir in LINT_DIRS:
         assert (lint_dir / "rust-toolchain.toml").exists(), lint_dir
         assert not (lint_dir / "rust-toolchain").exists(), lint_dir
         lint_manifest = _toml(lint_dir / "Cargo.toml")
         toolchain = _toml(lint_dir / "rust-toolchain.toml")
-        assert lint_manifest["dependencies"]["dylint_linting"] == f"={DYLINT_VERSION}", lint_dir
+        linting = lint_manifest["dependencies"]["dylint_linting"]
+        assert linting["version"] == f"={DYLINT_VERSION}", lint_dir
         assert toolchain["toolchain"]["channel"] == DYLINT_NIGHTLY, lint_dir
     lint_job = _lint_job_text()
     dylint_crates_job = _dylint_crates_job_text()

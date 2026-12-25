@@ -1,5 +1,0 @@
-# Dylint lint libraries must link through `dylint-link`, the wrapper that
-# names the cdylib `lib<name>@<toolchain>.so` — the exact filename
-# `cargo dylint` looks up after building.
-[target.'cfg(all())']
-rustflags = ["-C", "linker=dylint-link"]
