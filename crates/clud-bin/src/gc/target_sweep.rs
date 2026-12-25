@@ -352,7 +352,7 @@ fn new_container(target: &Path) -> io::Result<PathBuf> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let container = target.with_file_name(format!("{ASIDE_PREFIX}{}-{stamp}", std::process::id()));
-    fs::create_dir(&container)?;
+    fs::create_dir_all(&container)?;
     fs::write(container.join(".gitignore"), "*\n")?;
     Ok(container)
 }
@@ -559,12 +559,13 @@ pub(crate) fn newest_build_mtime(target: &Path) -> Option<SystemTime> {
     Some(newest)
 }
 
+#[cfg(test)]
 pub(crate) fn dir_size(path: &Path) -> u64 {
     let mut budget = usize::MAX;
     dir_size_bounded(path, &mut budget)
 }
 
-/// [`dir_size`] that stops (undercounting) after `budget` entries.
+/// Size of the tree at `path`, stopping (undercounting) after `budget` entries.
 pub(crate) fn dir_size_bounded(path: &Path, budget: &mut usize) -> u64 {
     let mut total = 0u64;
     let Ok(entries) = fs::read_dir(path) else {
