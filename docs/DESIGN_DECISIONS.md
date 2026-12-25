@@ -9520,3 +9520,6 @@ each `dylints/*/rust-toolchain.toml` and CI's `dylint-toolchain` together, and
 needs a published `dylint-driver` and Forge plugin for that date. soldr keeps
 Dylint's own compiles on a serial frontend (forge-ci/soldr#4967). New nightly
 Clippy lints arrive only with a deliberate bump, because the pin is dated.
+The `Lint` cache suffix is `lint-nightly` because setup-soldr's Dylint cache key
+ignores the root toolchain, so a stable-root run's incomplete copy of the nightly
+would otherwise be restored and fail setup.
