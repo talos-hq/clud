@@ -1259,6 +1259,9 @@ jobs:
       verified: ${{ steps.verify.outputs.verified }}
     needs:
       - static
+      # Its `linux_x64_pool` output is why test-linux-x64-unit may be skipped (the
+      # suite ran inside build-linux-x64). The gate only reads jobs listed here.
+      - pool-builds
       - lint
       - dylint-crates
       - build-linux-x64

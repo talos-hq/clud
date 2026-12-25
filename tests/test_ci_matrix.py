@@ -686,6 +686,16 @@ def test_lint_is_the_only_lint_job() -> None:
     assert "lint" in jobs["queue-cache-janitor"]["needs"]
 
 
+def test_ci_ok_sees_every_job_whose_output_can_skip_a_gated_job() -> None:
+    """The shared gate reads only `ci-ok`'s own needs, so an unseen selector fails the run."""
+    jobs = _ci_jobs()
+    gated = jobs["ci-ok"]["needs"]
+    for job in gated:
+        condition = str(jobs[job].get("if", ""))
+        for producer in re.findall(r"needs\.([\w-]+)\.outputs\.", condition):
+            assert producer in gated, f"{job} is skipped on {producer}'s output"
+
+
 def test_static_checks_precede_the_rust_half_of_lint() -> None:
     """GEN-036: a Python, shell or guard failure stops the job before any toolchain."""
     steps = _ci_jobs()["lint"]["steps"]
