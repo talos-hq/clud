@@ -225,6 +225,8 @@ def test_each_target_executes_both_test_suites_and_gate_checks_every_target():
     )[0]
     assert "suite: unit" in unit
     assert "suite: integration" in integration
+    assert "shard: [py1of3, py2of3, py3of3]" in integration
+    assert "shard: ${{ matrix.shard }}" in integration
     assert "needs.static.outputs.mode == 'extended'" in integration
     assert "needs.static.outputs.mode == 'full'" in integration
     assert "- test-linux-x64-unit" in gate

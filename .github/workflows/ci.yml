@@ -953,6 +953,9 @@ jobs:
     name: Test linux-x64 (integration)
     needs: [static, pool-builds, build-linux-x64]
     # Survive cache-maint's intentional PR skip, as the unit suite does.
+    # Sharded 3-way (matching test-linux-arm) so Dell forge-pool slots finish
+    # in ~16-18m instead of hitting the 45m ceiling at ~80% (#3399, runs
+    # 51738367916 and 51766306656).
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
@@ -960,6 +963,10 @@ jobs:
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
               || needs.static.outputs.run_linux_integration == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [py1of3, py2of3, py3of3]
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
@@ -970,6 +977,7 @@ jobs:
       runs-on: ubuntu-24.04
       runner-labels: ${{ needs.pool-builds.outputs.linux_x64_integration }}
       suite: integration
+      shard: ${{ matrix.shard }}
 
   # #1323: real Claude Code on the scripted mock agent backend. Full mode
   # only (ci-full): it installs Claude Code from npm.
