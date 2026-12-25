@@ -40,19 +40,26 @@ fn is_git(name: &str) -> bool {
 }
 
 /// Whether `uv` works in a cache other than this one. A `--cache-dir` argument
-/// overrides the variable, and a relative value depends on the directory, so
-/// neither is trusted to mean "elsewhere".
+/// overrides the variable, a relative value depends on the directory, and one
+/// that does not resolve here may be a container's mount of this cache, so
+/// none of these means "elsewhere".
 fn uses_another_cache(uv: &Process, cache_roots: &[PathBuf]) -> bool {
+    use crate::platform::file_identity::file_identity;
     let overridden = uv
         .paths
         .iter()
         .any(|path| path.to_string_lossy().starts_with("--cache-dir"));
+    let Some(dir) = uv.cache_dir.as_ref().filter(|dir| dir.is_absolute()) else {
+        return false;
+    };
+    let Ok(resolved) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    // The same directory under another path, as a bind mount gives.
+    let identity = file_identity(&resolved);
     !overridden
-        && uv.cache_dir.as_ref().is_some_and(|dir| {
-            let resolved = std::fs::canonicalize(dir).ok();
-            dir.is_absolute()
-                && !cache_roots.contains(dir)
-                && !resolved.is_some_and(|dir| cache_roots.contains(&dir))
+        && !cache_roots.iter().any(|root| {
+            root == &resolved || (identity.is_some() && file_identity(root) == identity)
         })
 }
 
@@ -268,8 +275,11 @@ mod tests {
 
     #[test]
     fn a_uv_of_another_cache_does_not_block() {
-        let cache = std::env::temp_dir().join("clud-3494-cache");
-        let other = std::env::temp_dir().join("clud-3494-other");
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
         let blocks = |dir: &Path, argument: Option<&str>| {
             let mut snapshot = uv_with_children(5, &[]);
             snapshot.processes[1].cache_dir = Some(dir.to_path_buf());
@@ -282,6 +292,8 @@ mod tests {
         assert!(blocks(&cache, None));
         assert!(blocks(&other, Some("--cache-dir")));
         assert!(blocks(Path::new("relative"), None));
+        // A container's path, which may be a mount of this cache.
+        assert!(blocks(&tmp.path().join("not-on-this-host"), None));
     }
 
     #[test]
