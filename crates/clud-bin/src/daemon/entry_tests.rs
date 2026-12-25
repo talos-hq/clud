@@ -301,6 +301,7 @@ fn transcript_forces_centralized_daemon() {
         quiet_orphans: false,
         explain_orphans: false,
         no_cpu_banner: false,
+        no_max_instances: false,
         command: None,
         passthrough: Vec::new(),
         codex_config_overrides: Vec::new(),
@@ -371,6 +372,38 @@ fn repeat_command_preserves_deepseek_provider() {
     assert!(command
         .windows(2)
         .any(|part| part == ["--harness", "claude"]));
+}
+
+/// #3474: every scheduled run is its own launch, so it needs the flag again.
+#[test]
+fn repeat_command_carries_no_max_instances_only_when_passed() {
+    for (flag, expected) in [(Some("--no-max-instances"), true), (None, false)] {
+        let args = Args::parse_from_raw(
+            ["clud", "--claude"]
+                .into_iter()
+                .chain(flag)
+                .chain(["loop", "--repeat", "1h", "task"])
+                .map(str::to_string)
+                .collect(),
+        );
+        assert_eq!(args.no_max_instances, expected);
+        assert!(args.passthrough.is_empty());
+        let target = crate::backend::resolve_launch_target(
+            args.claude,
+            args.codex,
+            args.deepseek,
+            args.harness,
+            None,
+            None,
+        )
+        .unwrap();
+        let plan = crate::command::build_launch_plan_for_target(&args, target, "claude");
+        let command = build_repeat_once_command(&args, &plan).unwrap();
+        assert_eq!(
+            command.iter().any(|part| part == "--no-max-instances"),
+            expected
+        );
+    }
 }
 
 /// Kimi twin of `repeat_command_preserves_deepseek_provider`. Uses the
