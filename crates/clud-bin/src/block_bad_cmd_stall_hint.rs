@@ -3,8 +3,10 @@
 //! Tracks sustained non-convergence across three high-specificity signals:
 //!
 //! 1. **CI retry / non-convergence loop (`PreToolUse`, all harnesses):**
-//!    repeated `gh run rerun`, multi-cycle push + CI watch churn, or heavy CI
-//!    watching paired with retries/cancels/failure-log inspections.
+//!    repeated `gh run rerun` / `ghd gh run rerun`, repeated `gh workflow run`
+//!    / `ghd gh workflow run` dispatches, multi-cycle push + CI watch churn,
+//!    or heavy CI watching (`gh`, `ghd pr-wait` / `ghd wait`, watch scripts)
+//!    paired with retries/dispatches/cancels/failure-log inspections.
 //! 2. **Narrow edit-verify whack-a-mole (`PreToolUse`, all harnesses):**
 //!    alternating edit -> verify cycles touching the same `<= 2` files without
 //!    broadening scope.
@@ -30,13 +32,15 @@ use super::block_bad_cmd_repeat::{prune, write_fast};
 pub(super) const ENV_NAME: &str = "CLUD_STALL_HINT";
 /// Settings key under `hooks.<key>` in `~/.clud/settings.json`.
 pub(super) const SETTINGS_KEY: &str = "stall_hint";
-/// Minimum `gh run rerun` count to trigger the CI loop hint.
+/// Minimum `gh run rerun` / `ghd gh run rerun` count to trigger the CI loop hint.
 pub(super) const RERUN_THRESHOLD: u32 = 2;
+/// Minimum `gh workflow run` / `ghd gh workflow run` count to trigger the CI loop hint.
+pub(super) const DISPATCH_THRESHOLD: u32 = 2;
 /// Minimum `(pushes, ci_watches)` pair to trigger the push+watch churn hint.
 pub(super) const PUSH_WATCH_THRESHOLD: u32 = 3;
 /// Minimum CI watches paired with [`WATCH_FAILURE_ACTIONS_THRESHOLD`] failure actions.
 pub(super) const WATCH_CHURN_THRESHOLD: u32 = 4;
-/// Minimum `reruns + cancels + log_inspections` paired with [`WATCH_CHURN_THRESHOLD`].
+/// Minimum `reruns + dispatches + cancels + log_inspections` paired with [`WATCH_CHURN_THRESHOLD`].
 pub(super) const WATCH_FAILURE_ACTIONS_THRESHOLD: u32 = 2;
 /// Maximum distinct edited files considered a narrow whack-a-mole scope.
 pub(super) const NARROW_FILE_LIMIT: usize = 2;
@@ -88,6 +92,8 @@ pub(super) struct Ledger {
     #[serde(default)]
     pub reruns: u32,
     #[serde(default)]
+    pub dispatches: u32,
+    #[serde(default)]
     pub cancels: u32,
     #[serde(default)]
     pub ci_watches: u32,
@@ -116,6 +122,7 @@ pub(super) struct Ledger {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CiActions {
     rerun: bool,
+    dispatch: bool,
     cancel: bool,
     watch: bool,
     log_inspection: bool,
@@ -124,11 +131,12 @@ struct CiActions {
 
 impl CiActions {
     fn any(self) -> bool {
-        self.rerun || self.cancel || self.watch || self.log_inspection || self.push
+        self.rerun || self.dispatch || self.cancel || self.watch || self.log_inspection || self.push
     }
 
     fn merge(&mut self, other: Self) {
         self.rerun |= other.rerun;
+        self.dispatch |= other.dispatch;
         self.cancel |= other.cancel;
         self.watch |= other.watch;
         self.log_inspection |= other.log_inspection;
@@ -253,6 +261,8 @@ fn classify_gh_segment(words: &[String]) -> CiActions {
             }
             _ => {}
         }
+    } else if noun == "workflow" && verb == "run" {
+        actions.dispatch = true;
     } else if noun == "pr" && verb == "checks" && has_flag("--watch") {
         actions.watch = true;
     }
@@ -260,6 +270,20 @@ fn classify_gh_segment(words: &[String]) -> CiActions {
         actions.log_inspection = true;
     }
     actions
+}
+
+fn classify_ghd_segment(words: &[String]) -> CiActions {
+    let Some(second) = words.get(1) else {
+        return CiActions::default();
+    };
+    match crate::block_bad_cmd::block_bad_cmd_shell::program_name(second).as_str() {
+        "gh" => classify_gh_segment(&words[1..]),
+        "pr-wait" | "wait" => CiActions {
+            watch: true,
+            ..CiActions::default()
+        },
+        _ => CiActions::default(),
+    }
 }
 
 fn classify_segment_ci(words: &[String]) -> CiActions {
@@ -272,6 +296,7 @@ fn classify_segment_ci(words: &[String]) -> CiActions {
     }
     let mut actions = match program.as_str() {
         "gh" => classify_gh_segment(words),
+        "ghd" => classify_ghd_segment(words),
         "git" => CiActions {
             push: is_git_push(words),
             ..CiActions::default()
@@ -443,8 +468,10 @@ fn format_hint(observation: &str) -> String {
     format!(
         "[clud stall-hint] Observed {observation} without convergence.\n\
          Consider activating `/clud-step-back` (or, if unavailable, pause single-symptom retries, \
-         fan out parallel read-only investigators across all failing logs/artifacts to separate \
-         real root causes from flakes, then fix root causes or roll up a meta-issue).\n\
+         query recent CI failure history via `ghd`, fan out parallel read-only investigators \
+         across all failing logs/artifacts to separate real root causes from flakes, then launch \
+         a full-sweep fixer subagent to eliminate all sibling instances and fast-track under \
+         Relaxed Merge Rules, or roll up a meta-issue).\n\
          Advisory only (not a block); set {ENV_NAME}=0 or `hooks.{SETTINGS_KEY} = false` to disable."
     )
 }
@@ -454,6 +481,12 @@ fn ci_loop_reason(ledger: &Ledger) -> Option<String> {
         return Some(format!(
             "{} `gh run rerun` retries (pushes={}, ci_watches={})",
             ledger.reruns, ledger.pushes, ledger.ci_watches
+        ));
+    }
+    if ledger.dispatches >= DISPATCH_THRESHOLD {
+        return Some(format!(
+            "{} `gh workflow run` dispatches (pushes={}, ci_watches={}, cancels={})",
+            ledger.dispatches, ledger.pushes, ledger.ci_watches, ledger.cancels
         ));
     }
     if ledger.pushes >= PUSH_WATCH_THRESHOLD && ledger.ci_watches >= PUSH_WATCH_THRESHOLD {
@@ -467,15 +500,20 @@ fn ci_loop_reason(ledger: &Ledger) -> Option<String> {
     }
     let failure_actions = ledger
         .reruns
+        .saturating_add(ledger.dispatches)
         .saturating_add(ledger.cancels)
         .saturating_add(ledger.log_inspections);
     if ledger.ci_watches >= WATCH_CHURN_THRESHOLD
         && failure_actions >= WATCH_FAILURE_ACTIONS_THRESHOLD
     {
         return Some(format!(
-            "{} CI watches with {failure_actions} retries/cancels/log inspections \
-             (reruns={}, cancels={}, log_inspections={})",
-            ledger.ci_watches, ledger.reruns, ledger.cancels, ledger.log_inspections
+            "{} CI watches with {failure_actions} retries/dispatches/cancels/log inspections \
+             (reruns={}, dispatches={}, cancels={}, log_inspections={})",
+            ledger.ci_watches,
+            ledger.reruns,
+            ledger.dispatches,
+            ledger.cancels,
+            ledger.log_inspections
         ));
     }
     None
@@ -528,6 +566,7 @@ fn apply_pre_tool_use(
     let ci = classify_ci_actions(command);
     if ci.any() {
         ledger.reruns = ledger.reruns.saturating_add(u32::from(ci.rerun));
+        ledger.dispatches = ledger.dispatches.saturating_add(u32::from(ci.dispatch));
         ledger.cancels = ledger.cancels.saturating_add(u32::from(ci.cancel));
         ledger.ci_watches = ledger.ci_watches.saturating_add(u32::from(ci.watch));
         ledger.log_inspections = ledger
@@ -790,6 +829,7 @@ pub(super) fn reset_streak_at(state_dir: &Path, session_id: &str) {
         return;
     }
     ledger.reruns = 0;
+    ledger.dispatches = 0;
     ledger.cancels = 0;
     ledger.ci_watches = 0;
     ledger.log_inspections = 0;
@@ -1256,6 +1296,206 @@ mod tests {
                 pre_cmd(dir.path(), "s-echo", "echo 'gh run rerun 123'", i * 1_000),
                 None
             );
+            assert_eq!(
+                pre_cmd(
+                    dir.path(),
+                    "s-echo-dispatch",
+                    "echo 'ghd gh workflow run auto-release.yml'",
+                    i * 1_000,
+                ),
+                None
+            );
         }
+    }
+
+    #[test]
+    fn two_gh_workflow_run_dispatches_emit_soft_hint_with_ghd_and_fixer_guidance() {
+        let dir = TemporaryDirectory::new().unwrap();
+        let sid = "s-workflow-dispatch";
+        assert_eq!(
+            pre_cmd(
+                dir.path(),
+                sid,
+                "gh workflow run auto-release.yml -f tag=2.8.89",
+                1_000,
+            ),
+            None
+        );
+        let hint = pre_cmd(
+            dir.path(),
+            sid,
+            "gh workflow run auto-release.yml -f tag=2.8.89",
+            2_000,
+        )
+        .expect("second gh workflow run dispatch must emit soft hint");
+        assert!(hint.contains("[clud stall-hint]"), "{hint}");
+        assert!(hint.contains('2'), "{hint}");
+        assert!(hint.contains("/clud-step-back"), "{hint}");
+        assert!(
+            hint.contains("parallel read-only") && hint.contains("meta-issue"),
+            "hint must preserve inline fallback guidance: {hint}"
+        );
+        assert!(hint.contains(ENV_NAME), "{hint}");
+        assert!(
+            hint.contains("ghd") && hint.to_ascii_lowercase().contains("failure history"),
+            "hint must mention ghd failure-history queries: {hint}"
+        );
+        assert!(
+            hint.to_ascii_lowercase().contains("fixer subagent")
+                && hint.to_ascii_lowercase().contains("sibling instances"),
+            "hint must mention launching a fixer subagent for all sibling instances: {hint}"
+        );
+        assert!(
+            hint.to_ascii_lowercase().contains("relaxed merge rules"),
+            "hint must mention Relaxed Merge Rules: {hint}"
+        );
+    }
+
+    #[test]
+    fn two_ghd_gh_workflow_run_dispatches_emit_soft_hint_and_reset_clears_counter() {
+        let dir = TemporaryDirectory::new().unwrap();
+        let sid = "s-ghd-dispatch";
+        assert_eq!(
+            pre_cmd(
+                dir.path(),
+                sid,
+                "ghd gh workflow run auto-release.yml -f tag=2.8.89",
+                1_000,
+            ),
+            None
+        );
+        let hint = pre_cmd(
+            dir.path(),
+            sid,
+            "/usr/local/bin/ghd gh workflow run auto-release.yml -f tag=2.8.89",
+            2_000,
+        )
+        .expect("second ghd gh workflow run dispatch must emit soft hint");
+        assert!(hint.contains("[clud stall-hint]"), "{hint}");
+        assert!(hint.contains("ghd"), "{hint}");
+
+        // Mixed gh + ghd gh workflow dispatches share the same counter.
+        let sid_mixed = "s-mixed-dispatch";
+        assert_eq!(
+            pre_cmd(
+                dir.path(),
+                sid_mixed,
+                "gh workflow run auto-release.yml",
+                1_000,
+            ),
+            None
+        );
+        assert!(
+            pre_cmd(
+                dir.path(),
+                sid_mixed,
+                "ghd gh workflow run auto-release.yml",
+                2_000,
+            )
+            .is_some(),
+            "gh + ghd gh workflow dispatches must share the same counter"
+        );
+
+        // UserPromptSubmit reset clears the dispatch counter.
+        let sid_reset = "s-dispatch-reset";
+        assert_eq!(
+            pre_cmd(
+                dir.path(),
+                sid_reset,
+                "ghd gh workflow run auto-release.yml",
+                1_000,
+            ),
+            None
+        );
+        reset_streak_at(dir.path(), sid_reset);
+        assert_eq!(
+            pre_cmd(
+                dir.path(),
+                sid_reset,
+                "ghd gh workflow run auto-release.yml",
+                2_000,
+            ),
+            None,
+            "UserPromptSubmit reset must clear prior dispatch count"
+        );
+    }
+
+    #[test]
+    fn ghd_gh_ci_commands_and_waits_classify_identically_to_gh() {
+        for (ghd_cmd, gh_cmd) in [
+            ("ghd gh run rerun 111 --failed", "gh run rerun 111 --failed"),
+            ("ghd gh run cancel 111", "gh run cancel 111"),
+            ("ghd gh run watch 111", "gh run watch 111"),
+            (
+                "ghd gh run view 111 --log-failed",
+                "gh run view 111 --log-failed",
+            ),
+            ("ghd gh pr checks 42 --watch", "gh pr checks 42 --watch"),
+            (
+                "ghd gh workflow run auto-release.yml",
+                "gh workflow run auto-release.yml",
+            ),
+        ] {
+            let ghd_actions = classify_ci_actions(ghd_cmd);
+            let gh_actions = classify_ci_actions(gh_cmd);
+            assert!(
+                gh_actions.any(),
+                "expected `{gh_cmd}` to classify as a CI action"
+            );
+            assert_eq!(
+                ghd_actions, gh_actions,
+                "`{ghd_cmd}` must classify identically to `{gh_cmd}`"
+            );
+        }
+
+        assert!(classify_ci_actions("ghd pr-wait talos-hq/clud#42 --timeout 1800").watch);
+        assert!(classify_ci_actions("ghd wait run talos-hq/clud#123 --until completed").watch);
+
+        // Two ghd gh run reruns emit the soft hint just like gh run rerun.
+        let dir = TemporaryDirectory::new().unwrap();
+        let sid = "s-ghd-rerun";
+        assert_eq!(
+            pre_cmd(dir.path(), sid, "ghd gh run rerun 111 --failed", 1_000),
+            None
+        );
+        let hint = pre_cmd(dir.path(), sid, "ghd gh run rerun 222 --failed", 2_000)
+            .expect("second ghd gh run rerun must emit soft hint");
+        assert!(hint.contains("[clud stall-hint]"), "{hint}");
+
+        // Watch churn counts ghd waits + ghd gh cancels + dispatches.
+        let sid_churn = "s-ghd-watch-churn";
+        for (i, cmd) in [
+            "ghd pr-wait talos-hq/clud#42",
+            "ghd gh run cancel 1",
+            "ghd wait run talos-hq/clud#2 --until completed",
+            "ghd gh workflow run auto-release.yml",
+            "ghd pr-wait talos-hq/clud#42",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                pre_cmd(dir.path(), sid_churn, cmd, (i as u64 + 1) * 1_000),
+                None,
+                "step {i} ({cmd}) should still be below watch-churn threshold"
+            );
+        }
+        let churn_hint = pre_cmd(
+            dir.path(),
+            sid_churn,
+            "ghd wait run talos-hq/clud#3 --until completed",
+            9_000,
+        )
+        .expect("4th ghd watch with cancel+dispatch must emit soft hint");
+        assert!(churn_hint.contains("[clud stall-hint]"), "{churn_hint}");
+    }
+
+    #[test]
+    fn legacy_ledger_without_dispatches_deserializes_cleanly() {
+        let raw = r#"{"total_calls":3,"reruns":1,"cancels":0,"ci_watches":1,"log_inspections":0,"pushes":1}"#;
+        let ledger: Ledger = serde_json::from_str(raw).expect("legacy ledger must deserialize");
+        assert_eq!(ledger.total_calls, 3);
+        assert_eq!(ledger.reruns, 1);
+        assert_eq!(ledger.dispatches, 0);
     }
 }
