@@ -538,8 +538,10 @@ jobs:
           ref: ${{ needs.static.outputs.source_ref }}
       # ---- static half: no Rust toolchain, so a Python, shell or guard failure
       # stops the job before setup-soldr or any compile (GEN-036).
+      # v5 replaced the runner's warm UV_CACHE_DIR with an empty temp dir;
+      # v10 keeps it, so a Dell does not download the lint tools again.
       - name: Set up uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.19"
           # Local-runner signal (ACT=true; act2 keeps RUNNER_ENVIRONMENT
