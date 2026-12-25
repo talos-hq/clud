@@ -24,7 +24,8 @@ lanes:
   # guards read workflows, Rust sources, manifests, skills and hook configs. A
   # narrower list would let a stale pass stand in for a guard whose input changed.
   py-static:
-    run: [python, ci/lint.py, --static-only, --attested-rustfmt]
+    # The `lint` script syncs the locked dev tools: a Dell gate checkout has no .venv.
+    run: [bash, lint, --static-only, --attested-rustfmt]
     stage: lint
     inputs: ["**"]
   rust:
