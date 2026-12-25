@@ -39,6 +39,26 @@ For GitHub PR status, use the bounded `pr_merge_watch` tool or
 poll GitHub status in an agent loop. Use `pr_merge_watch --until merged`
 when the task requires confirmation that the merge landed.
 
+### Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes (DD-256)
+
+When publishing or landing an urgent **CI-Unblocker** or **Flake-Sweep** fix
+routed from `/clud-step-back` or `/clud-fix-quick`, apply the codified
+**Relaxed Merge Rules** ([DD-256](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes)):
+
+1. **Routine CI only — never `ci-full`** (unless native OS platform
+   implementation code changed); validate via focused local RED -> GREEN
+   reproduction + scoped lint (`bash lint --static-only` / `bash lint
+   --host-only`) + routine CI.
+2. **Skip non-blocking ceremony**: skip `/clud-review`, CodeRabbit wait
+   (`--coderabbit-wait 0`), advisory checks, and draft parking when
+   mechanically proven by focused RED -> GREEN tests and `bash lint`.
+3. **Fast-track merge**: push directly or merge immediately where repository
+   policy and user authorization permit; on protected/merge-queue repos, admit
+   directly into the merge queue on the first green required check
+   (`pr_merge.py` / `gh pr merge --auto`) with zero extra polling cycles.
+4. **Fix the whole class once**: confirm the PR swept every sibling instance
+   of the same flake/timeout/workflow pattern across the repo before landing.
+
 ## Do you need a worktree at all?
 
 Default: **no**. Work in the current checkout, on a branch: `git fetch origin && git switch -c <branch> origin/main` when the tree is clean. A fresh worktree starts with a cold Cargo `target/`: on clud, 46–72 s and 889 MB for a `check` alone, more for a test build (#1685, `docs/architecture/skill-system.md`). Read-only work (triage, review, investigation) reads at a revision with `git show <rev>:<path>`, `git grep <pattern> <rev>` and `gh`, and never needs a checkout.

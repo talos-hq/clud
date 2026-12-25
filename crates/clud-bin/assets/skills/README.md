@@ -59,11 +59,14 @@ every backend's skills dir on launch. `clud-loop` was retired once
 - [clud-improve/](clud-improve/SKILL.md) - File concrete clud improvement
   reports directly as GitHub issues against `zackees/clud`; ask for details
   only on a bare manual `/clud-improve` invocation.
-- [clud-step-back/](clud-step-back/SKILL.md) - Conservative root-cause sweep
-  for stalled sessions, repeated CI retries, flake loops, or narrow edit-fail
-  cycles: stops serial retry roulette, inventories all failing runs and crash
-  artifacts, fans out parallel read-only root-cause investigators, and either
-  fixes root causes (RED -> GREEN) or files a meta-issue via `/clud-issue`.
+- [clud-step-back/](clud-step-back/SKILL.md) - Root-cause sweep and slow-CI
+  early circuit-breaker for stalled sessions, slow-CI/release failures,
+  repeated CI retries, flake loops, or narrow edit-fail cycles: stops serial
+  retry roulette, proactively queries recent CI failure history via `ghd`,
+  fans out parallel read-only root-cause investigators alongside a full-sweep
+  fixer subagent, and lands fixes (RED -> GREEN) under codified Relaxed Merge
+  Rules ([DD-256](../../../../docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes))
+  or files a meta-issue via `/clud-meta-issue` (or `/clud-issue`).
 - [clud-omarchy/](clud-omarchy/SKILL.md) - Route Omarchy and Hyprland desktop
   configuration tasks to current official documentation and maintained agent
   skills without bundling a stale copy of their configuration syntax.

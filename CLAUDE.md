@@ -422,6 +422,17 @@ A PR touching a path-sensitive area (`ci/windows_sensitive.py`) gets the
 Windows lanes automatically; no label is needed for those ([DD-224](docs/DESIGN_DECISIONS.md#dd-224-a-path-sensitive-pr-gets-the-windows-lanes-without-a-label)).
 See [label selection](docs/architecture/ci.md#when-to-add-native-ci-labels).
 
+**Proactive `ghd` flake-loop detection & Relaxed Merge Rules ([DD-256](docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes)).**
+On the first timeout, runner-load failure, `startup_failure`, or repeated job
+failure in a slow workflow (`Auto Release`, `ci-full`, `schedule`, or any run
+`> 15m`), stop retrying, query recent failure history via `ghd`, dispatch a
+full-sweep fixer subagent to grep and fix every sibling instance across the
+repo in one RED -> GREEN pass, and fast-track the fix under the codified
+Relaxed Merge Rules (routine CI only / never `ci-full`, skip non-blocking
+ceremony with `--coderabbit-wait 0`, immediate merge where policy & user
+authorization permit or direct merge-queue admission on the first green
+required check). See [ci.md](docs/architecture/ci.md#proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-dd-256).
+
 | File | Role |
 | --- | --- |
 | `.github/actions/setup-build/action.yml` | python + uv + soldr + cross tooling. Build side only. |

@@ -607,6 +607,28 @@ agent's context, and hand-polling repeats near-identical output.
 - Do not repeat an identical read; a status that has not changed is not new
   information.
 
+### Proactive `ghd` flake-loop detection and Relaxed Merge Rules (DD-256)
+
+When a slow workflow (`Auto Release`, `ci-full`, `schedule`, or any run
+`> 15m`) hits its **first** timeout, runner-load failure, `startup_failure`, or
+repeated job failure — or a PR/release hits its 2nd failure, cancellation, or
+re-dispatch — do not sit in a serial retry loop or run `gh run rerun --failed`
+on `pool-select` workflows (which reuses expired Signal leases). Instead:
+
+1. Query recent runs and failing jobs proactively through `ghd`
+   (`ghd gh run list`, `ghd gh run view`, `github/ci_flake_scan.py`,
+   `github/ci_failure_report.py`).
+2. Dispatch a full-sweep fixer subagent via `/clud-step-back` to root-cause the
+   defect, grep the entire repository for every sibling occurrence, and fix
+   all of them in one RED -> GREEN pass.
+3. Land the CI-unblocker / flake-sweep fix under the codified **Relaxed Merge
+   Rules** in [DD-256](../DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes):
+   routine CI only (never `ci-full`), skip non-blocking ceremony
+   (`/clud-review`, `--coderabbit-wait 0`, draft parking), fast-track merge
+   where policy and user authorization permit (or direct merge-queue admission
+   on the first green required check via `pr_merge.py` / `gh pr merge --auto`),
+   and fix the whole class once so one PR breaks the loop completely.
+
 ## The problem
 
 Every push fans out to **12 heavy workflows** (6 platforms x {unit-test,
