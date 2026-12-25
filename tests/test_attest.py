@@ -139,22 +139,13 @@ def test_py_static_lane_runs_every_static_check_the_hosted_lint_job_runs() -> No
     """An attested skip is honest only if the lane covers the whole static half."""
     (step,) = attest.lanes("python")["py-static"]
     assert step.argv == ("python", "ci/lint.py", "--static-only", "--attested-rustfmt")
-    # The hosted job splits the Python tools into their own steps and passes
-    # `--skip-python-tools`; the lane must not, or nothing local proves them.
-    assert "--skip-python-tools" not in step.argv
-    lint_job = _hosted_lint_job()
-    # shellcheck is a step of the hosted `soldr lint`; this lane has no such
-    # step, so it must run it itself.
+    # The hosted job leaves Ruff and shellcheck to its `soldr lint` step; this
+    # lane has no such step, so it must run them itself.
     assert "--within-soldr-lint" not in step.argv
-    guards = "ci/lint.py --static-only --within-soldr-lint --skip-python-tools"
-    assert lint_job.index(guards) < lint_job.index("soldr lint rust --check --cross-dylint")
-    assert "shellcheck -S" not in lint_job
-    source = (ROOT / "ci" / "lint.py").read_text(encoding="utf-8")
-    hosted = re.findall(r"\.venv/bin/python -m ((?:ruff|basedpyright).*)", lint_job)
-    assert len(hosted) == 4
-    for command in hosted:
-        argv = ", ".join(f'"{word}"' for word in command.split())
-        assert f'run([sys.executable, "-m", {argv}])' in source, command
+    lint_job = _hosted_lint_job()
+    guards = lint_job.index("ci/lint.py --static-only --within-soldr-lint")
+    assert guards < lint_job.index("soldr lint rust --check --cross-dylint")
+    assert not re.search(r"-m (ruff|basedpyright)|shellcheck -S", lint_job)
 
 
 def test_driver_path_follows_soldr_precedence(tmp_path: Path) -> None:
@@ -680,7 +671,7 @@ def test_ci_consumes_every_policy_job_output() -> None:
 def test_verifier_uses_pinned_forge_ci_local_gate_verify() -> None:
     static = _static_block()
     assert "repository: forge-ci/ci.yml" in static
-    assert "ref: d9f7f1d4129e3ee624cc12e621233dbff9d461ee" in static
+    assert "ref: 699b5093db7dadc1afc682e7a53d8bdaba6b0505" in static
     step = static.split("- name: Verify lint attestations", 1)[1].split("\n      - name:", 1)[0]
     assert "!inputs.candidate_sha" in step
     assert "github.event_name == 'merge_group'" in step

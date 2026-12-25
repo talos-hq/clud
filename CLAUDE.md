@@ -17,7 +17,7 @@ calling unchanged Windows APIs stays on routine CI; inspect the changed code
 before selecting native coverage.
 
 - **Build**: `bash build` — dev wheel (Rust binary + Python package)
-- **Lint**: `bash lint` — Ruff, basedpyright and repo guards, then `soldr lint` for shellcheck, formatting, Clippy and Dylint (**MANDATORY** after any code edit). Clippy runs on the host and every target in `Cargo.toml`'s `[workspace.metadata.soldr].targets` (Windows, both macOS, Linux arm64) through soldr, so platform `cfg` code fails at lint; `bash lint --host-only` skips the cross targets for a fast edit loop ([ci.md](docs/architecture/ci.md#local-validation-before-remote-ci))
+- **Lint**: `bash lint` — basedpyright and repo guards, then `soldr lint` for Ruff, shellcheck, formatting, Clippy and Dylint (**MANDATORY** after any code edit). Clippy runs on the host and every target in `Cargo.toml`'s `[workspace.metadata.soldr].targets` (Windows, both macOS, Linux arm64) through soldr, so platform `cfg` code fails at lint; `bash lint --host-only` skips the cross targets for a fast edit loop ([ci.md](docs/architecture/ci.md#local-validation-before-remote-ci))
 - **Test (Tier 0, host)**: `bash test --host` — Rust library tests + Python tests with no built binary or daemon; run constantly ([tiers](docs/architecture/ci.md#two-local-test-tiers-2356))
 - **Test**: `bash test` — Rust unit tests + Python unit tests
 - **Test (full)**: `bash test --integration` — adds integration tests with mock agents
@@ -203,10 +203,10 @@ side alone, which ends with the static checks) runs on the host; never replay
 resolves CI mode. Local checks are optional; the selected hosted jobs must pass.
 
 After any code edit, the relevant lint checks must pass. The one hosted `Lint`
-job (Ruff, basedpyright and guards, then `soldr lint --check --cross-dylint`) fulfills this requirement; `dylints/*` crate tests run in
+job (basedpyright and guards, then `soldr lint --check --cross-dylint` for
+everything else) fulfills this requirement; `dylints/*` crate tests run in
 `dylint-crates`. For local feedback, `bash lint` runs
-Ruff, basedpyright and guards, then shellcheck, formatting, Clippy and the host
-Dylint pass through `soldr lint`.
+basedpyright and guards, then every other linter through `soldr lint`.
 
 ### Forge-CI first
 
@@ -447,7 +447,7 @@ Things that bite:
   - Use `uv run --no-sync` / `uv run --no-install-project` — or `$VENV_PY`
     exported by both composite actions after `uv sync --no-install-project`
     (which `lint` already does locally) — when a step needs synced `.venv`
-    dev/test dependencies (`pytest`, `ruff`, `maturin`).
+    dev/test dependencies (`pytest`, `basedpyright`, `maturin`).
 - **soldr owns Apple/MSVC cross builds (#637, #714).** Never invoke or install
   `cargo xwin`, `cargo zigbuild`, `zig cc`, `cross` or `osxcross` for a
   `*-apple-darwin` / `*-pc-windows-msvc` target — use `soldr prepare` /

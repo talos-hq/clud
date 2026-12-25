@@ -102,7 +102,6 @@ dev = [
     { include-group = "test" },
     "basedpyright>=1.29.0",
     "cmake>=3.26",
-    "ruff>=0.8.0",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
 # (or `./install --global`) which fetches the binary from
@@ -181,5 +180,19 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N", "PT", "RUF", "C901"]
 
+# `soldr lint` runs one `ruff check` and one `ruff format` over the whole
+# repository. Outside src, tests and ci only the C901 complexity ratchet
+# applies (zackees/ci.yml#229, PY-004) and formatting is not checked.
+[tool.ruff.format]
+exclude = [
+    ".codex/**",
+    ".github/**",
+    "bench/**",
+    "crates/**",
+    "installer/**",
+    "models/**",
+]
+
 [tool.ruff.lint.per-file-ignores]
+"!{src,tests,ci}/**" = ["E", "F", "I", "B", "UP", "N", "PT", "RUF"]
 "tests/**/*.py" = ["N802", "N803", "N806", "PT009", "PT027"]

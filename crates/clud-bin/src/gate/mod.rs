@@ -117,7 +117,8 @@ fn detect(repo: &Path) -> Vec<Element> {
         // Not `soldr lint python`: a Python repo need not have soldr, and that
         // command also enforces formatting, import order and basedpyright.
         if !lint_table.as_ref().is_some_and(table_runs_ruff_check) {
-            items.push(element("ruff", "lint", &["ruff", "check", "."]));
+            let argv = &["ruff", "check", "."]; // ci-lint: allow GEN-039 runs in users' repos
+            items.push(element("ruff", "lint", argv));
         }
         items.push(element("pytest", "test", &["pytest", "-q"]));
     }
