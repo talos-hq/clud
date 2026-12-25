@@ -1603,3 +1603,57 @@ def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() ->
     )[0]
     assert "vars.FORGE_POOL_LABELS != ''" in reuse_skip
     assert 'if [ "$job" = "test-linux-x64-unit" ] && [ "$DELL_POOL" = "true" ]; then' in reuse_skip
+
+
+def _callee_required_permissions(doc: dict[str, object]) -> dict[str, str]:
+    rank = {"none": 0, "read": 1, "write": 2}
+    top = doc.get("permissions")
+    top_perms = top if isinstance(top, dict) else {}
+    needed: dict[str, str] = {}
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        return needed
+    for cjob in jobs.values():
+        if not isinstance(cjob, dict):
+            continue
+        perms = cjob.get("permissions")
+        active = perms if isinstance(perms, dict) else top_perms
+        for scope, level in active.items():
+            if rank.get(str(level), 0) > rank.get(needed.get(str(scope), "none"), 0):
+                needed[str(scope)] = str(level)
+    return needed
+
+
+def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:
+    """GitHub Actions fails at parse time (`startup_failure`) when a reusable
+    workflow caller omits any permission scope requested by a callee job."""
+    import yaml
+
+    wf_dir = CI_YML.parent
+    docs: dict[str, dict[str, object]] = {
+        path.name: loaded
+        for path in sorted(wf_dir.glob("*.yml"))
+        if isinstance((loaded := yaml.safe_load(path.read_text(encoding="utf-8"))), dict)
+    }
+    rank = {"none": 0, "read": 1, "write": 2}
+    errors: list[str] = []
+    for caller_name, doc in docs.items():
+        top = doc.get("permissions")
+        top_perms = top if isinstance(top, dict) else {}
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            continue
+        for jid, job in jobs.items():
+            uses = job.get("uses") if isinstance(job, dict) else None
+            if not isinstance(uses, str) or not uses.startswith("./.github/workflows/"):
+                continue
+            callee_name = uses.split("/")[-1]
+            caller_perms = job.get("permissions") if "permissions" in job else top_perms
+            caller_map = caller_perms if isinstance(caller_perms, dict) else {}
+            for scope, level in _callee_required_permissions(docs[callee_name]).items():
+                got = str(caller_map.get(scope, "none"))
+                if rank.get(got, 0) < rank.get(level, 0):
+                    errors.append(
+                        f"{caller_name}:{jid} grants {scope}={got} < {callee_name} needs {level}"
+                    )
+    assert errors == []
