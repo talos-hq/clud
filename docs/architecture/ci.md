@@ -443,6 +443,11 @@ lane behind it:
 | `py-static` | `ci/lint.py --static-only --attested-rustfmt` | `python/all/{basedpyright,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
 | `rust` | `soldr lint rust --check --cross-dylint`, then `cargo fmt --check` in each `dylints/*` crate | `rust/all/lint` |
 
+A Dell gate reads the same policy file, whose lanes run through the `lint`
+script (`bash lint --static-only`, `bash lint --attest-lane rust`): it syncs the
+locked Python tools first, and the `rust` lane is `ci.attest --exec rust`, so a
+remote pass covers Dylint on all six targets as the job does.
+
 `py-static` declares every tracked file as input, because the repo guards scan
 the whole tree. Its pass is therefore reused only on an identical tree. Unit/UI
 tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job, which
