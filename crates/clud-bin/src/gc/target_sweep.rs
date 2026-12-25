@@ -15,8 +15,10 @@
 //!   `.git` / `node_modules` / a `target/` it already found. It never runs
 //!   over the whole filesystem — only the explicitly configured roots.
 //! - **mtime gate.** A `target/` touched within the threshold (default 3d)
-//!   is left alone. A dir untouched that long is not part of an active build,
-//!   which is the cheap stand-in for "no live session owns this".
+//!   is left alone.
+//! - **Cargo's locks (#3494).** Every Cargo lock file in the tree is held
+//!   exclusively while the age is checked again and the tree is renamed
+//!   aside; only the renamed copy is deleted. A held lock spares the tree.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,6 +53,13 @@ pub const MAX_DEPTH: usize = 6;
 /// Directory names we never descend into during discovery.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".claude"];
 
+/// Name prefix of a `target/` renamed aside for deletion.
+const ASIDE_PREFIX: &str = ".target.clud-sweep-";
+
+/// The lock files Cargo takes in a build or artifact directory (old layout,
+/// then the split build-dir/artifact-dir names).
+const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
 /// Outcome of a sweep. `bytes_freed` is best-effort (summed before removal).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SweepReport {
@@ -64,12 +73,18 @@ pub struct SweepReport {
 /// A directory qualifies when it is named `target` and has a sibling
 /// `Cargo.toml`. The walk does not descend into a qualifying `target/`.
 pub fn find_target_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    walk(root, 0, &mut found);
-    found
+    walk_root(root).0
 }
 
-fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+/// `target/` directories under `root`, and renamed-aside leftovers of earlier
+/// sweeps that could not be fully deleted.
+fn walk_root(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut found, mut leftovers) = (Vec::new(), Vec::new());
+    walk(root, 0, &mut found, &mut leftovers);
+    (found, leftovers)
+}
+
+fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>, leftovers: &mut Vec<PathBuf>) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -95,7 +110,11 @@ fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
             found.push(path);
             continue;
         }
-        walk(&path, depth + 1, found);
+        if name.starts_with(ASIDE_PREFIX) && path.with_file_name("Cargo.toml").is_file() {
+            leftovers.push(path);
+            continue;
+        }
+        walk(&path, depth + 1, found, leftovers);
     }
 }
 
@@ -129,21 +148,135 @@ pub fn sweep_roots_at(
     threshold: Duration,
     dry_run: bool,
 ) -> SweepReport {
+    sweep_roots_with(roots, now, threshold, dry_run, &|_, _| {})
+}
+
+/// The two points between the age check and the deletion where a test hook
+/// runs, standing in for a user who arrives there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Window {
+    /// The age check passed; no lock is held yet.
+    AgeChecked,
+    /// Cargo's locks are held; the tree is about to be renamed aside.
+    Locked,
+}
+
+/// Cargo lock files held by the sweep, keyed by path relative to the tree.
+type HeldLocks = Vec<(PathBuf, fs::File)>;
+
+/// Take every Cargo lock file under `tree` (the root, each profile directory
+/// and each `<triple>/<profile>`) that `held` does not already have. `false`
+/// when any of them cannot be taken.
+fn lock_cargo(tree: &Path, held: &mut HeldLocks) -> bool {
+    use crate::file_lock::FileExt;
+    let mut dirs = vec![(tree.to_path_buf(), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        for name in CARGO_LOCKS {
+            let path = dir.join(name);
+            let Ok(relative) = path.strip_prefix(tree).map(Path::to_path_buf) else {
+                return false;
+            };
+            if held.iter().any(|(known, _)| *known == relative) {
+                continue;
+            }
+            match fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) if matches!(FileExt::try_lock_exclusive(&file), Ok(true)) => {
+                    held.push((relative, file));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return false,
+            }
+        }
+        if depth < 2 {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    dirs.push((entry.path(), depth + 1));
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_stale(target: &Path, now: SystemTime, threshold: Duration) -> bool {
+    // Clock skew (future mtime) or unreadable: treat as fresh.
+    newest_build_mtime(target)
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age > threshold)
+}
+
+/// Delete one stale `target/` without racing a build: lock, re-check the age,
+/// rename aside, re-check, delete the renamed copy. `false` = spared or failed.
+fn remove_stale_target(
+    target: &Path,
+    now: SystemTime,
+    threshold: Duration,
+    rule: &str,
+    hook: &dyn Fn(Window, &Path),
+) -> bool {
+    let mut held = HeldLocks::new();
+    if !lock_cargo(target, &mut held) || !is_stale(target, now, threshold) {
+        return false;
+    }
+    hook(Window::Locked, target);
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let aside = target.with_file_name(format!("{ASIDE_PREFIX}{}-{stamp}", std::process::id()));
+    // Windows refuses to rename a directory holding an open file, which is
+    // the same protection: a build that opens a lock here makes it fail.
+    if !crate::platform::host::UNIX {
+        held.clear();
+    }
+    // Audit *before* acting (#893) so even a crash mid-deletion leaves the
+    // line that explains it.
+    delete_audit::record("gc.target-sweep", target, rule);
+    if fs::rename(target, &aside).is_err() {
+        return false;
+    }
+    // A build may have added a profile directory and its lock since the scan.
+    if !lock_cargo(&aside, &mut held) || !is_stale(&aside, now, threshold) {
+        // Fails only if a build already made a new `target/`; the copy is then
+        // collected as a leftover by a later sweep.
+        let _ = fs::rename(&aside, target);
+        return false;
+    }
+    fs::remove_dir_all(&aside).is_ok()
+}
+
+fn remove_leftover(leftover: &Path) {
+    let mut held = HeldLocks::new();
+    if !lock_cargo(leftover, &mut held) {
+        return;
+    }
+    if !crate::platform::host::UNIX {
+        held.clear();
+    }
+    delete_audit::record("gc.target-sweep", leftover, "target-sweep leftover");
+    // Retried by the next sweep on failure.
+    let _ = fs::remove_dir_all(leftover);
+}
+
+/// [`sweep_roots_at`] with the [`Window`] hook injected.
+pub(crate) fn sweep_roots_with(
+    roots: &[PathBuf],
+    now: SystemTime,
+    threshold: Duration,
+    dry_run: bool,
+    hook: &dyn Fn(Window, &Path),
+) -> SweepReport {
     let mut report = SweepReport {
         dry_run,
         ..Default::default()
     };
     let rule = format!("target-sweep stale>{}d", threshold.as_secs() / 86_400);
     for root in roots {
-        for target in find_target_dirs(root) {
-            let Some(mtime) = newest_build_mtime(&target) else {
-                continue;
-            };
-            // Clock skew (future mtime) → skip; treat as fresh.
-            let Ok(age) = now.duration_since(mtime) else {
-                continue;
-            };
-            if age <= threshold {
+        let (targets, leftovers) = walk_root(root);
+        if !dry_run {
+            leftovers.iter().for_each(|path| remove_leftover(path));
+        }
+        for target in targets {
+            if !is_stale(&target, now, threshold) {
                 continue;
             }
             if let Err(reason) = ensure_removable_build_output(&target) {
@@ -157,16 +290,13 @@ pub fn sweep_roots_at(
                 report.bytes_freed = report.bytes_freed.saturating_add(bytes);
                 continue;
             }
-            // Audit *before* acting (#893) so even a crash mid-deletion
-            // leaves the line that explains it.
-            delete_audit::record("gc.target-sweep", &target, &rule);
-            match fs::remove_dir_all(&target) {
-                Ok(()) => {
-                    report.targets_removed += 1;
-                    report.bytes_freed = report.bytes_freed.saturating_add(bytes);
-                }
-                // Non-fatal (Windows lock, races). Retried next sweep.
-                Err(_) => report.skipped += 1,
+            hook(Window::AgeChecked, &target);
+            if remove_stale_target(&target, now, threshold, &rule, hook) {
+                report.targets_removed += 1;
+                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+            } else {
+                // Busy, fresh again, or not deletable. Retried next sweep.
+                report.skipped += 1;
             }
         }
     }
@@ -354,6 +484,123 @@ mod tests {
     #[test]
     fn default_stale_days_is_14() {
         assert_eq!(DEFAULT_STALE_DAYS, 3);
+    }
+
+    /// Run a stale-target sweep with `user` arriving between the age check
+    /// and the deletion.
+    fn sweep_with_late_user(root: &Path, user: &dyn Fn(&Path)) -> SweepReport {
+        sweep_roots_with(
+            &[root.to_path_buf()],
+            SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60),
+            Duration::from_secs(3 * 24 * 60 * 60),
+            false,
+            &|window, target| {
+                if window == Window::AgeChecked {
+                    user(target);
+                }
+            },
+        )
+    }
+
+    /// #3494: a build that takes Cargo's lock after the age check keeps its
+    /// target. Every lock name Cargo uses is covered.
+    #[test]
+    fn a_build_that_locks_after_the_age_check_keeps_its_target() {
+        use crate::file_lock::FileExt;
+        for (dir, name) in [
+            ("debug", ".cargo-lock"),
+            ("debug", ".cargo-build-lock"),
+            ("x86_64-unknown-linux-gnu/release", ".cargo-artifact-lock"),
+        ] {
+            let tmp = TemporaryDirectory::new().unwrap();
+            let target = make_crate_with_target(tmp.path(), "c");
+            fs::create_dir_all(target.join(dir)).unwrap();
+            let lock_path = target.join(dir).join(name);
+            File::create(&lock_path).unwrap();
+            let held = std::cell::RefCell::new(None);
+
+            let report = sweep_with_late_user(tmp.path(), &|_| {
+                let lock = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .unwrap();
+                assert!(lock.try_lock_exclusive().unwrap());
+                *held.borrow_mut() = Some(lock);
+            });
+
+            assert!(
+                target.join("payload.o").exists(),
+                "{dir}/{name}: {report:?}"
+            );
+            assert_eq!(report.targets_removed, 0, "{dir}/{name}");
+            assert_eq!(report.skipped, 1, "{dir}/{name}");
+        }
+    }
+
+    /// #3494: a build that already finished (lock released) after the age
+    /// check left fresh output, which is re-checked under the lock.
+    #[test]
+    fn output_written_after_the_age_check_keeps_the_target() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let later = SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60);
+
+        let report = sweep_with_late_user(tmp.path(), &|target| {
+            let fresh = target.join("fresh.o");
+            File::create(&fresh).unwrap();
+            filetime::set_file_mtime(&fresh, filetime::FileTime::from_system_time(later)).unwrap();
+        });
+
+        assert!(target.join("fresh.o").exists(), "{report:?}");
+        assert_eq!(report.targets_removed, 0);
+    }
+
+    /// #3494: a profile directory locked after the locks were scanned is
+    /// found again in the renamed copy, which is then put back.
+    #[test]
+    fn a_new_profile_locked_before_the_rename_restores_the_target() {
+        use crate::file_lock::FileExt;
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let later = SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60);
+        let held = std::cell::RefCell::new(None);
+
+        let report = sweep_roots_with(
+            &[tmp.path().to_path_buf()],
+            later,
+            Duration::from_secs(3 * 24 * 60 * 60),
+            false,
+            &|window, target| {
+                if window != Window::Locked {
+                    return;
+                }
+                fs::create_dir_all(target.join("release")).unwrap();
+                let lock = File::create(target.join("release/.cargo-lock")).unwrap();
+                assert!(lock.try_lock_exclusive().unwrap());
+                *held.borrow_mut() = Some(lock);
+            },
+        );
+
+        assert!(target.join("payload.o").exists(), "{report:?}");
+        assert_eq!(report.targets_removed, 0);
+    }
+
+    #[test]
+    fn a_leftover_from_an_interrupted_sweep_is_removed() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let target = make_crate_with_target(tmp.path(), "c");
+        let leftover = target.with_file_name(format!("{ASIDE_PREFIX}1-1"));
+        fs::rename(&target, &leftover).unwrap();
+
+        sweep_roots_at(
+            &[tmp.path().to_path_buf()],
+            SystemTime::now(),
+            Duration::from_secs(3 * 24 * 60 * 60),
+            false,
+        );
+
+        assert!(!leftover.exists());
     }
 
     // ---- #893 defense-in-depth guard ----

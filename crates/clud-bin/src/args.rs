@@ -1475,6 +1475,10 @@ pub struct GcPruneArgs {
     /// Compatibility alias for the positional `KIND`.
     #[arg(long = "kind", value_name = "KIND")]
     pub kind: Option<String>,
+    /// With `trash` or `all`: also remove `safe-rm` entries that are still
+    /// inside their 72 h restore window.
+    #[arg(long = "include-recoverable")]
+    pub include_recoverable: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]

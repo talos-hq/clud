@@ -1138,6 +1138,7 @@ fn handle_purge(mut request: Request, gc_tx: Option<&mpsc::Sender<RegistryMsg>>)
             duration: None,
             kind: payload.kind.clone(),
             dry_run: false,
+            include_recoverable: false,
         },
     };
 

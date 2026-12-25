@@ -511,6 +511,10 @@ pub(crate) enum GcOp {
         kind: Option<String>,
         #[serde(default)]
         dry_run: bool,
+        /// #3494: also remove `safe-rm` trash entries still inside
+        /// `rm_tool::TRASH_KEEP`. Absent (older client) keeps them.
+        #[serde(default)]
+        include_recoverable: bool,
     },
     Reconcile {
         repo_root: String,

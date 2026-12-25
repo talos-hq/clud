@@ -289,7 +289,10 @@ is **an error**, not a fallback — there is no read-only path in v1
   **`clud gc all [--dry-run]`** call `daemon::gc_client_purge` with the kind-specific safe
   prune policy. Worktree-like rows use the built-in stale duration, extern-repo rows rely on
   the cached probe verdict (recomputed at delete time), trash rows are reaped, and `uv-cache` uses its
-  filesystem-only stale-env sweep.
+  filesystem-only stale-env sweep. `prune` and `gc all` keep `safe-rm` trash entries younger than
+  `TRASH_KEEP` (72 h); `clud gc prune trash --include-recoverable` removes them too, and `purge`
+  always does (#3494). The daemon's `gc.purge` op, and so the dashboard's bulk purge, keeps them
+  unless the request sets `include_recoverable`. The size cap below still applies to them.
 - **`clud gc purge <kind> --yes [--dry-run]`** and
   **`clud gc all --purge --yes [--dry-run]`** are the destructive forms. The CLI requires
   a kind for single-kind purge and `--yes` for any destructive purge before contacting
@@ -645,7 +648,7 @@ timestamp under `~/.clud/state/` so the per-tick cost is one stat + age compare.
 
 | Sweep | Target | Age gate | Cadence sentinel | Enabled |
 |---|---|---|---|---|
-| uv-cache (#423) | `~/.clud/cache/uv/environments-v2/` | 72h | `uv-cache-sweep.last` (24h) | always |
+| uv-cache (#423) | `~/.clud/cache/uv/environments-v2/`, except envs a live process uses (#3494) | 72h | `uv-cache-sweep.last` (24h) | always |
 | session-temp (#509) | `~/.clud/tmp/` | 72h | `session-tmp-sweep.last` (6h) | default on |
 | session-state (#1014) | `~/.clud/state/sessions/` | 48h ambient / 30d notable | `session-state-sweep.last` (6h) | always |
 | target (#510) | `target/` dirs under `CLUD_GC_TARGET_ROOTS` | 3d | `target-sweep.last` (24h) | opt-in |
@@ -808,7 +811,8 @@ each tick and need a `sudo rm` or a container-side `chown`. On top of the time w
 maintenance sweep thread (`daemon/trash_cap.rs`, skipped on `Defer`) evicts the oldest real
 directories directly inside the canonical trash root until the total fits, never one trashed less
 than an hour ago, never following a symlink, auditing each removal as `gc.trash-cap`. Entry sizes
-are walked once per daemon lifetime, since entries do not change. `clud gc purge trash --yes`
+are walked once per daemon lifetime, since entries do not change. The cap therefore outranks the
+72 h restore window under disk pressure. `clud gc purge trash --yes`
 empties registered entries on demand
 ([DD-143](../DESIGN_DECISIONS.md#dd-143-trash-has-a-size-cap-session-temp-does-not)).
 
@@ -838,8 +842,14 @@ until that unrelated process exits; that is the safe direction and costs a few h
 more dev roots (OS path-list separated). The sweep walks each root (bounded depth, skipping
 `.git`/`node_modules`/`.claude` and not descending into a found `target/`), and removes `target/`
 dirs — identified by a sibling `Cargo.toml` — whose mtime is older than
-`CLUD_GC_TARGET_STALE_DAYS` (default 2). Default-off because reclaiming `target/` forces a
-rebuild; the long mtime gate is the cheap stand-in for "no live build owns this."
+`CLUD_GC_TARGET_STALE_DAYS` (default 3). Default-off because reclaiming `target/` forces a
+rebuild.
+
+Deletion does not race a build (#3494). The sweep takes every Cargo lock in the tree
+(`.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) without blocking, re-checks the age
+under them, renames the tree to `.target.clud-sweep-*`, re-checks, and deletes only the renamed
+copy. A held lock or fresh output spares the tree. Windows releases the locks before the rename,
+which then fails if a build has a file open. A later sweep removes leftover renamed copies.
 
 **Background thread + prioritization.** The session-temp, session-state and target sweeps walk the filesystem
 and can take a while, so the tick spawns them on a detached `clud-gc-sweep` thread rather than

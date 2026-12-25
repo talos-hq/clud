@@ -497,6 +497,7 @@ fn purge_with_no_duration_removes_all_non_live() {
             duration: None,
             kind: None,
             dry_run: false,
+            include_recoverable: false,
         },
     );
     match resp {
@@ -516,6 +517,47 @@ fn purge_with_no_duration_removes_all_non_live() {
     // empty.
     let rows = wait_for_row_count(&tx, None, 0, Duration::from_secs(5));
     assert!(rows.is_empty(), "expected registry to drain, got {rows:?}");
+}
+
+/// #3494: the request `clud gc prune trash` sends must keep a `safe-rm`
+/// entry that is still inside its 72 h restore window.
+#[test]
+fn prune_keeps_a_recoverable_safe_rm_entry() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let db_path = dir.path().join("prune-trash.redb");
+    let (tx, _g) = spawn_test_worker(&db_path);
+    let entry = dir.path().join("20260101T000000Z-abcdef-notes.txt");
+    fs::create_dir_all(&entry).unwrap();
+    fs::write(entry.join(crate::rm_tool::TRASH_MANIFEST), b"{}").unwrap();
+    call(
+        &tx,
+        GcOp::Insert {
+            kind: "trash".to_string(),
+            path: entry.to_string_lossy().into_owned(),
+            repo_root: None,
+            branch: None,
+            agent_id: None,
+            created_unix: Some(100),
+        },
+    );
+
+    let resp = call(
+        &tx,
+        GcOp::Purge {
+            duration: None,
+            kind: Some("trash".to_string()),
+            dry_run: false,
+            include_recoverable: false,
+        },
+    );
+    match resp {
+        GcReply::PurgeStarted {
+            dispatched,
+            skipped,
+        } => assert_eq!((dispatched, skipped), (0, 1)),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+    assert!(entry.exists());
 }
 
 #[test]
@@ -541,6 +583,7 @@ fn purge_dry_run_does_not_modify_db() {
             duration: None,
             kind: None,
             dry_run: true,
+            include_recoverable: false,
         },
     );
     match resp {
@@ -584,6 +627,7 @@ fn purge_skips_entry_equal_to_live_session_cwd() {
             duration: None,
             kind: None,
             dry_run: false,
+            include_recoverable: false,
         },
     );
     match resp {
@@ -632,6 +676,7 @@ fn purge_skips_entry_that_is_ancestor_of_live_session_cwd() {
             duration: None,
             kind: None,
             dry_run: false,
+            include_recoverable: false,
         },
     );
     match resp {
@@ -1174,6 +1219,7 @@ fn worker_side_ops_never_compute_an_extern_verdict() {
             duration: None,
             kind: Some(EXTERN_REPO_KIND.to_string()),
             dry_run: true,
+            include_recoverable: false,
         },
         Vec::new(),
         &mut spare_reasons,

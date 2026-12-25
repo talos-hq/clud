@@ -1563,6 +1563,7 @@ clud gc prune [OPTIONS] [KIND]
 | `--dry-run` | switch |  | Preview the removal plan without touching anything. |
 | `--older-than` | `<DURATION>` |  | Only affect entries created longer ago than this duration (e.g. `2d`, `48h`). Overrides the per-kind default prune window. |
 | `--kind` | `<KIND>` |  | Compatibility alias for the positional `KIND` |
+| `--include-recoverable` | switch |  | With `trash` or `all`: also remove `safe-rm` entries that are still inside their 72 h restore window. |
 
 ### `clud gc purge`
 

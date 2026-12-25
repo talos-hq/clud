@@ -47,6 +47,32 @@ pub(super) fn partition_purgeable(
     (purgeable, skipped)
 }
 
+/// #3494: take `safe-rm` entries still inside their restore window out of
+/// `candidates`, unless the caller asked for them. Returns how many were kept.
+/// The size cap (`trash_cap`) is separate and may still evict them.
+pub(super) fn split_recoverable(
+    mut candidates: Vec<TrackedEntry>,
+    include_recoverable: bool,
+) -> (Vec<TrackedEntry>, usize) {
+    if include_recoverable {
+        return (candidates, 0);
+    }
+    let before = candidates.len();
+    let now = SystemTime::now();
+    candidates.retain(|entry| {
+        entry.kind != "trash" || !crate::rm_tool::keep_trash_entry(Path::new(&entry.path), now)
+    });
+    let kept = before - candidates.len();
+    (candidates, kept)
+}
+
+pub(super) fn add_skipped(mut reply: GcReply, extra: usize) -> GcReply {
+    if let GcReply::PurgeOk { skipped, .. } | GcReply::PurgeStarted { skipped, .. } = &mut reply {
+        *skipped += extra;
+    }
+    reply
+}
+
 pub(super) fn dry_run_purge_entries(
     candidates: Vec<TrackedEntry>,
     live_cwds: Vec<PathBuf>,

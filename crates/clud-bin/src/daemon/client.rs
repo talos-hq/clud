@@ -1026,6 +1026,7 @@ pub fn gc_client_purge(
     duration: Option<&str>,
     kind: Option<&str>,
     dry_run: bool,
+    include_recoverable: bool,
 ) -> io::Result<GcPurgeOutcome> {
     match send_gc(
         state_dir,
@@ -1033,6 +1034,7 @@ pub fn gc_client_purge(
             duration: duration.map(String::from),
             kind: kind.map(String::from),
             dry_run,
+            include_recoverable,
         },
     )? {
         GcReply::PurgeOk { removed, skipped } => Ok(GcPurgeOutcome::Completed { removed, skipped }),

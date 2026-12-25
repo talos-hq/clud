@@ -11,7 +11,8 @@
 //! - [`list`] — env count, total bytes, oldest mtime. Cheap. Used by
 //!   `clud gc list --kind uv-cache`.
 //! - [`sweep_stale`] — remove `environments-v2/<hash>/` directories whose
-//!   mtime is older than [`STALE_THRESHOLD`]. Called both manually via
+//!   mtime is older than [`STALE_THRESHOLD`] and that no live process uses
+//!   (#3494: uv reuses an env without touching its mtime). Called both manually via
 //!   `clud gc prune --kind uv-cache` and from the daemon's
 //!   daily sweep tick (issue #423).
 //! - [`purge_all`] — nuclear `rm -rf ~/.clud/cache/uv/`. Requires
@@ -68,6 +69,8 @@ pub struct UvCacheSummary {
 pub struct SweepReport {
     pub stale_envs_removed: usize,
     pub locked_envs_skipped: usize,
+    /// Stale envs a live process was running from.
+    pub in_use_envs_skipped: usize,
     pub dry_run: bool,
 }
 
@@ -150,6 +153,16 @@ pub fn sweep_stale(now: SystemTime, dry_run: bool) -> std::io::Result<SweepRepor
 /// Testable variant — sweep under a caller-supplied root with a
 /// caller-supplied notion of "now."
 pub fn sweep_stale_at(root: &Path, now: SystemTime, dry_run: bool) -> std::io::Result<SweepReport> {
+    sweep_stale_with(root, now, dry_run, &env_in_use)
+}
+
+/// [`sweep_stale_at`] with the liveness probe injected.
+pub(crate) fn sweep_stale_with(
+    root: &Path,
+    now: SystemTime,
+    dry_run: bool,
+    env_in_use: &dyn Fn(&Path) -> bool,
+) -> std::io::Result<SweepReport> {
     let mut report = SweepReport {
         dry_run,
         ..Default::default()
@@ -173,27 +186,84 @@ pub fn sweep_stale_at(root: &Path, now: SystemTime, dry_run: bool) -> std::io::R
         if age <= STALE_THRESHOLD {
             continue;
         }
+        if env_in_use(&path) {
+            report.in_use_envs_skipped += 1;
+            continue;
+        }
         if dry_run {
             report.stale_envs_removed += 1;
             continue;
         }
-        // Audit before acting (#893).
-        delete_audit::record("gc.uv-cache", &path, &stale_rule());
-        match fs::remove_dir_all(&path) {
-            Ok(()) => report.stale_envs_removed += 1,
-            Err(e) if is_locked(&e) => {
-                // Windows file-lock — defer to the trash reaper.
-                report.locked_envs_skipped += 1;
-                let _ = quarantine_via_trash(&path);
-            }
-            Err(_) => {
-                // Other errors are non-fatal; the entry will be retried
-                // on the next sweep.
-                report.locked_envs_skipped += 1;
-            }
-        }
+        remove_stale_env(&path, &envs_dir, env_in_use, &mut report);
     }
     Ok(report)
+}
+
+/// Rename the env aside, probe again for a process that started using it in
+/// the meantime, and only then delete the renamed copy.
+fn remove_stale_env(
+    path: &Path,
+    envs_dir: &Path,
+    env_in_use: &dyn Fn(&Path) -> bool,
+    report: &mut SweepReport,
+) {
+    // Audit before acting (#893).
+    delete_audit::record("gc.uv-cache", path, &stale_rule());
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    // A leftover keeps its old mtime, so a later sweep collects it.
+    let aside = envs_dir.join(format!("clud-sweep-{}-{stamp}", std::process::id()));
+    if let Err(e) = fs::rename(path, &aside) {
+        // Windows file-lock: defer to a later sweep.
+        report.locked_envs_skipped += 1;
+        if is_locked(&e) {
+            let _ = quarantine_via_trash(path);
+        }
+        return;
+    }
+    // Processes still name the original path, so probe that.
+    if env_in_use(path) && fs::rename(&aside, path).is_ok() {
+        report.in_use_envs_skipped += 1;
+        return;
+    }
+    match fs::remove_dir_all(&aside) {
+        Ok(()) => report.stale_envs_removed += 1,
+        Err(_) => report.locked_envs_skipped += 1,
+    }
+}
+
+/// True when a live process runs from `env`: its executable, working
+/// directory, an argument or `VIRTUAL_ENV` is inside it. `uv run` starts the
+/// script as `<env>/bin/python` with `VIRTUAL_ENV=<env>`; the executable alone
+/// resolves through the symlink to the shared interpreter.
+fn env_in_use(env: &Path) -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut roots = vec![env.to_path_buf()];
+    roots.extend(fs::canonicalize(env).ok());
+    let inside = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always)
+            // Threads share these, and each one costs an open `/proc` handle.
+            .without_tasks(),
+    );
+    sys.processes().values().any(|process| {
+        process.exe().is_some_and(inside)
+            || process.cwd().is_some_and(inside)
+            || process.cmd().iter().any(|arg| inside(Path::new(arg)))
+            || process.environ().iter().any(|var| {
+                var.to_str()
+                    .and_then(|var| var.strip_prefix("VIRTUAL_ENV="))
+                    .is_some_and(|value| inside(Path::new(value)))
+            })
+    })
 }
 
 /// Full nuke. Requires explicit confirmation in the caller — this fn just
@@ -686,6 +756,55 @@ mod tests {
         let report = sweep_stale_at(tmp.path(), past_now, false).unwrap();
         assert_eq!(report.stale_envs_removed, 0);
         assert!(dir.exists(), "future-mtime entry must not be deleted");
+    }
+
+    /// #3494: a tool that starts using an env after the sweep looked at it
+    /// keeps the env. The first probe says idle, every later one says used.
+    #[test]
+    fn a_tool_that_starts_after_the_first_probe_keeps_its_env() {
+        let tmp = TemporaryDirectory::new().unwrap();
+        let dir = make_env(tmp.path(), "late");
+        let future_now = SystemTime::now() + StdDuration::from_secs(8 * 24 * 60 * 60);
+        let probes = std::cell::Cell::new(0);
+        let report = sweep_stale_with(tmp.path(), future_now, false, &|_| {
+            probes.set(probes.get() + 1);
+            probes.get() > 1
+        })
+        .unwrap();
+        assert!(dir.join("payload.txt").exists(), "{report:?}");
+        assert_eq!(report.stale_envs_removed, 0);
+    }
+
+    /// #3494: the real process probe. A live process launched through the
+    /// env's interpreter path (what `uv run` does) keeps the env, however
+    /// old the directory is.
+    #[test]
+    fn sweep_spares_an_env_a_live_process_runs_from() {
+        if !crate::platform::host::UNIX {
+            return;
+        }
+        let tmp = TemporaryDirectory::new().unwrap();
+        let dir = make_env(tmp.path(), "busy");
+        let python = dir.join("bin").join("python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        crate::platform::gc_test_fs::symlink(Path::new("/bin/sh"), python.clone()).unwrap();
+        let child = crate::subprocess::ManagedSubprocess::start_inheriting_env(
+            vec![
+                python.to_string_lossy().into_owned(),
+                "-c".to_string(),
+                "while :; do :; done".to_string(),
+            ],
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let future_now = SystemTime::now() + StdDuration::from_secs(8 * 24 * 60 * 60);
+        let report = sweep_stale_at(tmp.path(), future_now, false);
+        let _ = child.kill();
+        let report = report.unwrap();
+        assert!(dir.join("payload.txt").exists(), "{report:?}");
+        assert_eq!(report.stale_envs_removed, 0);
     }
 
     #[test]

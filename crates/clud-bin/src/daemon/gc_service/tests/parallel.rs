@@ -106,6 +106,7 @@ fn bulk_purge_keeps_serving_list_while_pool_grinds_through() {
             duration: None,
             kind: None,
             dry_run: false,
+            include_recoverable: false,
         },
     );
     let purge_latency = started.elapsed();
