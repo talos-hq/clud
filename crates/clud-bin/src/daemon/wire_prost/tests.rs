@@ -75,6 +75,7 @@ fn sample_launch_spec() -> WorkerLaunchSpec {
         transcript_path: None,
         client_env: Vec::new(),
         login_env: vec![("PATH".to_string(), "C:\\Windows\\System32".to_string())],
+        no_max_instances: true,
     }
 }
 

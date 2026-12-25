@@ -251,6 +251,11 @@ pub(super) struct WorkerLaunchSpec {
     /// before #933's login-baseline slice.
     #[serde(default)]
     pub(super) login_env: Vec<(String, String)>,
+    /// `--no-max-instances` (#3474): admit this session past the daemon's
+    /// cap. The daemon cannot see the client's flags. Absent from an older
+    /// client's spec, which keeps the cap.
+    #[serde(default)]
+    pub(super) no_max_instances: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

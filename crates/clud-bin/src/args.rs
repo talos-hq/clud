@@ -485,6 +485,11 @@ pub struct Args {
     #[arg(long = "no-cpu-banner")]
     pub no_cpu_banner: bool,
 
+    /// Disable the live-session cap (`CLUD_MAX_INSTANCES`, default 64) for
+    /// this launch. Nested `clud` launches keep the cap.
+    #[arg(long = "no-max-instances")]
+    pub no_max_instances: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -3061,6 +3066,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--detachable",
     "--verbose",
     "--no-cpu-banner",
+    "--no-max-instances",
     "--experimental-daemon-centralized",
     "--all",
     "--last",

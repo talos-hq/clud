@@ -218,6 +218,10 @@ class TestCapActuallyRefuses:
             # `second` reaches registry admission on a loaded runner (#3406).
             wait_for_file(first_ready, timeout=30.0)
             second = _launch_clud(clud_binary, env, sleep_ms=100)
+            # Same cap, same live sibling: only the flag differs (#3474).
+            uncapped = _launch_clud(
+                clud_binary, env, extra_args=["--no-max-instances"], sleep_ms=100
+            )
         finally:
             first_release.write_text("release", encoding="utf-8")
         # Allow the child its full scaled timeout before judging the thread.
@@ -235,6 +239,11 @@ class TestCapActuallyRefuses:
             f"second launch exited non-zero but without the fork-bomb message\n"
             f"stderr={second.stderr}"
         )
+
+        assert uncapped.returncode == 0, (
+            f"--no-max-instances launch should bypass the cap\nstderr={uncapped.stderr}"
+        )
+        assert _REFUSE_FRAGMENT not in uncapped.stderr
 
         # First launch should still finish cleanly.
         assert not t.is_alive(), "first launch outlived its 45-second subprocess timeout"

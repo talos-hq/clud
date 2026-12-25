@@ -201,6 +201,30 @@ fn cap_config_from_env_defaults() {
 }
 
 #[test]
+fn default_cap_is_64_and_warns_at_32() {
+    assert_eq!(CapConfig::defaults(), CapConfig { max: 64, warn: 32 });
+}
+
+/// #3474: the flag wins over both variables; without it they still apply.
+#[test]
+fn no_max_instances_overrides_env_cap() {
+    let _g = env_lock();
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var(ENV_MAX_INSTANCES, "1");
+        std::env::set_var(ENV_WARN_INSTANCES, "1");
+    }
+    let uncapped = CapConfig::for_launch(true);
+    let capped = CapConfig::for_launch(false);
+    unsafe {
+        std::env::remove_var(ENV_MAX_INSTANCES);
+        std::env::remove_var(ENV_WARN_INSTANCES);
+    }
+    assert_eq!(decide_cap(100, &uncapped), CapDecision::Allow);
+    assert_eq!(decide_cap(1, &capped), CapDecision::Refuse(1));
+}
+
+#[test]
 fn cap_config_from_env_custom() {
     let _g = env_lock();
     unsafe {
