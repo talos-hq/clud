@@ -307,8 +307,8 @@ def test_ci_setup_soldr_cooks_only_with_the_build_target() -> None:
     build_setup = ROOT / ".github" / "actions" / "setup-build" / "action.yml"
     text = build_setup.read_text(encoding="utf-8")
     assert "prebuild-deps: ${{ inputs.cook == 'true' && 'soldr-cook' || 'none' }}" in text
-    # Forge-ci first: compile lanes and self-hosted Dell runs cook; hosted
-    # lint-only fallback skips the ~1 GB cook restore (#2071).
+    # Forge-ci first: compile lanes and self-hosted Dell runs cook; a hosted
+    # call that does not compile skips the ~1 GB cook restore (#2071).
     reusable = (ROOT / ".github" / "workflows" / "_build-target.yml").read_text(encoding="utf-8")
     expected_cook = (
         "cook: ${{ inputs.compile || "

@@ -1,5 +1,5 @@
-"""Lint orchestrator for clud: ruff + basedpyright + shellcheck + repo guards
-+ cargo fmt + clippy."""
+"""Lint orchestrator for clud: ruff + basedpyright + shellcheck + repo guards,
+then `soldr lint` for rustfmt, Clippy and Dylint."""
 
 from __future__ import annotations
 
@@ -72,103 +72,25 @@ def run(cmd: list[str]) -> int:
     return process.run(cmd, cwd=ROOT, env=clean_env()).returncode
 
 
-def _cargo(subcommand: list[str]) -> list[str]:
-    """Return the cargo argv for the configured CI environment."""
-    from ci.env import cargo_argv, clean_env
-
-    return cargo_argv(subcommand, env=clean_env())
-
-
-RUSTFMT_ARGS = ("fmt", "--all", "--check", "--", "--config-path", ".rustfmt.toml")
-
-
-# How many read-only artifacts to look at before concluding the tree is
-# cache-linked. The check runs before every lint, so it stops at the first hit
-# in the common (healthy) case and never walks the whole tree.
-_READONLY_PROBE_LIMIT = 4000
-
-
-def _readonly_artifact(target: Path) -> Path | None:
-    """First read-only file under `target/debug/deps`, or None.
-
-    soldr's target-tree cache hardlinks artifacts in read-only -- they are
-    shared inodes, so making them writable would corrupt the cache for every
-    other consumer. That is correct, and `soldr cargo` handles it. A plain
-    cargo run against the same tree cannot, and fails trying to write one.
-    """
-    deps = target / "debug" / "deps"
-    if not deps.is_dir():
-        return None
-    seen = 0
-    try:
-        for entry in deps.iterdir():
-            seen += 1
-            if seen > _READONLY_PROBE_LIMIT:
-                return None
-            try:
-                if entry.is_file() and not os.access(entry, os.W_OK):
-                    return entry
-            except OSError:
-                continue
-    except OSError:
-        return None
-    return None
-
-
-def explain_readonly_failure(argv: list[str]) -> None:
-    """Add the missing sentence after a lint step has already failed (#1158).
-
-    **Explains, never gates.** An earlier draft of this checked the same
-    condition *before* running and returned non-zero, and that was wrong:
-    `soldr cargo build` repopulates the read-only hardlinks on every build, so
-    the condition is close to permanent in a soldr-driven tree -- while
-    `fmt` does not compile anything and usually succeeds against it anyway.
-    Predicting failure from it blocks lint runs that would have passed, which
-    is worse than the confusing message this exists to explain.
-
-    So it runs only after a real non-zero exit, and only adds context:
-
-        error: output file .../libserde_core-<hash>.rmeta is not writeable
-
-    names whichever dependency compiled first, changes run to run, and reads
-    as a permissions problem in your checkout rather than a toolchain-routing
-    one. That cost three separate diagnoses in one session, and once let a
-    formatter-dirty commit reach CI because the failure was read as
-    environmental.
-    """
-    if argv and "soldr" in Path(argv[0]).name:
-        return
-    offender = _readonly_artifact(ROOT / "target")
-    if offender is None:
-        return
-    print(
-        f'\nlint: if the failure above says "is not writeable", this is why:\n'
-        f"  {offender} is read-only.\n"
-        f"  soldr's target-tree cache hardlinks artifacts in read-only, and the\n"
-        f"  cargo resolved here is not soldr's, so it cannot rewrite them.\n"
-        f"  Re-run the step through soldr, e.g. `soldr cargo clippy --workspace`.\n",
-        file=sys.stderr,
-    )
-
-
-def clippy_argv(soldr: str, host_only: bool) -> list[str]:
-    """Clippy for the host and every declared cross target, through `soldr lint` (#2370).
+def rust_lint_argv(soldr: str, host_only: bool) -> list[str]:
+    """rustfmt, Clippy and Dylint through `soldr lint` (#2370).
 
     `soldr lint rust` reads `[workspace.metadata.soldr].targets`, prepares each
-    sysroot and runs `cargo clippy --workspace --all-targets -- -D warnings`
-    per target, so a Linux host type-checks the Windows and macOS `cfg` code
+    sysroot and runs Clippy with warnings denied on every workspace target, once
+    per triple, so a Linux host type-checks the Windows and macOS `cfg` code
     the native lanes build (#1441). It is the same path the edit loop's bare
     `soldr lint` takes, so the two share one warm cache instead of each
-    rebuilding the graph under different flags.
+    rebuilding the graph under different flags. `--check` fails on unformatted
+    code instead of rewriting it.
     """
-    argv = [soldr, "lint", "rust"]
+    argv = [soldr, "lint", "rust", "--check"]
     return [*argv, "--host-only"] if host_only else argv
 
 
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Run the lint suite.
 
-    `--static-only` skips clippy. CI's one `lint` job runs the suite in two
+    `--static-only` skips Clippy and Dylint. CI's one `lint` job runs the suite in two
     halves: these platform-independent checks (ruff, basedpyright, shellcheck,
     repo guards) first, before any Rust toolchain exists, then a single
     `soldr lint rust --check --cross-dylint` for fmt, Clippy and Dylint on every
@@ -261,33 +183,26 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     # the one `integration` target; each extra one links the whole workspace.
     if check_harness_budget() != 0:
         return 1
-    # setup-soldr's cargo shim can otherwise omit repository discovery for
-    # `.rustfmt.toml` on some runner/architecture combinations. Pin the
-    # checked formatting contract explicitly so local and CI layout agree.
-    if "--attested-rustfmt" not in argv:
-        fmt_argv = _cargo(list(RUSTFMT_ARGS))
-        if run(fmt_argv) != 0:
-            explain_readonly_failure(fmt_argv)
-            return 1
-
-    if static_only:
+    # `--attested-rustfmt`: another `soldr lint` covers formatting (the hosted
+    # job's next step, the `rust` attestation lane, or the `soldr lint` whose
+    # `extra` this run is), so nothing Rust is left for a static-only run.
+    if static_only and "--attested-rustfmt" in argv:
         return 0
     from ci.env import soldr_path
 
     soldr = soldr_path()
     if soldr is None:
-        print("lint: install soldr (./install) to run clippy", file=sys.stderr)
+        print("lint: install soldr (./install) to run the Rust lints", file=sys.stderr)
         return 1
-    argv = clippy_argv(soldr, host_only)
-    if run_soldr_lint(argv) != 0:
-        explain_readonly_failure(argv)
-        return 1
-    return 0
+    rust_argv = rust_lint_argv(soldr, host_only or static_only)
+    if static_only:
+        rust_argv += ["--only", "fmt"]
+    return 1 if run_soldr_lint(rust_argv) != 0 else 0
 
 
 # Cargo.toml's `[workspace.metadata.soldr.lint] extra` runs `bash lint
-# --static-only` so a bare host `soldr lint` covers the static half of CI's
-# `lint` job. This run already did them, so its soldr child tells that extra to
+# --static-only --attested-rustfmt` so a bare host `soldr lint` covers the static
+# half of CI's `lint` job. This run already did them, so its soldr child tells that extra to
 # stand down instead of repeating them; the hosted job sets the same marker.
 STATIC_DONE_ENV = "CLUD_LINT_STATIC_DONE"
 

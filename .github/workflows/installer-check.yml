@@ -68,7 +68,6 @@ jobs:
       strategy: soldr
       profile: dev
       bundle: false
-      clippy: false
       candidate-artifact: candidate-${{ matrix.target }}
 
   candidate-catalog:

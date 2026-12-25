@@ -27,11 +27,11 @@ Both demonstrate the same load-bearing trick. **Use the single-image shape by de
 ## The five hard rules
 
 1. **Named Docker volumes for build state, never host bind mounts.** `target/`, `CARGO_HOME`, and `RUSTUP_HOME` must live in `-v <named-volume>:/path` mounts. Host bind mounts (`-v $(pwd)/target:/work/target`) on Windows + WSL2 rewrite file mtimes on every container start, defeating cargo's fingerprint check and forcing a full rebuild (~6 min on a 21-crate workspace vs ~1 s when warm).
-2. **Source is bind-mounted (read-only by default).** The repo lives at `-v $(pwd):/work:ro` (or `rw` only when you need `cargo fmt` to write back). The image carries the toolchain and apt deps; source changes are *not* a layer-cache miss — they're a cargo recompile inside the live container.
+2. **Source is bind-mounted (read-only by default).** The repo lives at `-v $(pwd):/work:ro` (or `rw` only when you need `soldr lint` to rewrite formatting). The image carries the toolchain and apt deps; source changes are *not* a layer-cache miss — they're a cargo recompile inside the live container.
 3. **The image carries the toolchain pin.** `rust-toolchain.toml` is COPY'd into the image and `rustup default <version>` runs at build time so the per-run `cargo` command never re-downloads the toolchain. Persist a `RUSTUP_HOME` volume so `rustup component add rustfmt clippy` is paid once.
 4. **Wrap `docker run` in a Python orchestrator at `ci/perf_local.py`.** Users never type the volume flags by hand. The wrapper handles `MSYS_NO_PATHCONV=1` for Git-Bash, the no-`-it` default (Git-Bash fools `isatty`), and exposes `--wipe` / `--status` subcommands.
 
-5. **RED -> GREEN for fixes/features.** If this work includes a bug fix or feature implementation in the target repo, write or identify the focused failing test/repro before changing code, then implement until that signal is green. For the Docker harness itself, use an executable before/after check such as `ci/perf_local.py cargo test`, `cargo build`, or `cargo clippy`.
+5. **RED -> GREEN for fixes/features.** If this work includes a bug fix or feature implementation in the target repo, write or identify the focused failing test/repro before changing code, then implement until that signal is green. For the Docker harness itself, use an executable before/after check such as `ci/perf_local.py cargo test`, `cargo build`, or `soldr lint rust --check`.
 
 ## Workflow
 
@@ -39,7 +39,7 @@ Both demonstrate the same load-bearing trick. **Use the single-image shape by de
 
 - Is it a single binary or a workspace? Single-image shape works for both.
 - Does the user need multiple output binaries on different bases (e.g. musl + glibc)? Then reach for the split builder/runner shape.
-- Does the user need cargo-fmt and clippy inside the container? Add a `RUSTUP_HOME` volume and dedicated `fmt` / `clippy` subcommands.
+- Does the user need formatting and Clippy checks inside the container? Install soldr in the image, add a `RUSTUP_HOME` volume and one `lint` subcommand that runs `soldr lint rust --check`.
 - Where does `soldr` fit? If the host uses `soldr cargo build` to pin the toolchain, install soldr inside the image too and invoke `soldr cargo` so toolchain resolution matches host behavior. Otherwise use `cargo` directly with `rustup default <version>` baked in.
 
 ### Step 2 — Drop the Dockerfile
@@ -232,7 +232,7 @@ Two non-obvious lines worth keeping every time:
 - **`env.setdefault("MSYS_NO_PATHCONV", "1")`** — without this, Git-Bash on Windows rewrites `/work` to a Windows path before `docker run` sees it. The container then errors with a mount path that doesn't exist.
 - **No `-it` by default** — `sys.stdin.isatty()` returns True under mintty even though the underlying console isn't a real ConPTY, so a default `-it` would break for the most common Windows shell. Power users opt in via an env var.
 
-Optionally add named subcommands following the zccache `perf_local.py:687-693` pattern: `fmt`, `clippy`, `test`, `shell`. Each is a thin wrapper around the same `docker run` shape but with pre-baked `cargo` arguments — the value is that users don't have to remember the full `--workspace -- -D warnings` incantation.
+Optionally add named subcommands following the zccache `perf_local.py:687-693` pattern: `lint`, `test`, `shell`. Each is a thin wrapper around the same `docker run` shape with pre-baked arguments. `lint` runs `soldr lint rust --check`, which covers formatting and Clippy with warnings denied.
 
 ### Step 7 — Verify the fingerprint actually works
 
@@ -273,7 +273,7 @@ python ci/perf_local.py --wipe
 | Need musl + glibc binaries, or slim runtime image               | B (split builder/runner, zccache pattern)|
 | One-shot `docker build` repro of a bug (issue verification)     | Inline `RUN --mount=type=cache` (cc-test)|
 | Project uses soldr on the host                                  | Install soldr in image, mount soldr-home volume |
-| Project never invokes `cargo fmt` / `clippy` inside Docker      | Skip the `RUSTUP_HOME` volume            |
+| Project never runs `soldr lint` inside Docker                   | Skip the `RUSTUP_HOME` volume            |
 | Tests mutate per-user state (soldr daemon, gpg keyring, etc.)   | Add a second named volume wiped per run  |
 
 ## Failure modes to avoid

@@ -259,7 +259,6 @@ jobs:
       # Release builds ship artifacts; they do not need a test bundle, and
       # clippy already ran on this commit in CI.
       bundle: false
-      clippy: false
       wheel-artifact: ${{ matrix.artifact }}
       include-sdist: ${{ matrix['include-sdist'] }}
 
@@ -471,7 +470,6 @@ jobs:
       profile: release
       save-cache: ${{ needs.pool-release.outputs.static_musl_pool == 'true' && 'true' || 'auto' }}
       bundle: false
-      clippy: false
       standalone-artifact: ${{ matrix.artifact }}
 
   verify-static-musl-arm64:

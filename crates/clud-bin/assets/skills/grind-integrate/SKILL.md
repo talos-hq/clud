@@ -54,11 +54,8 @@ making its own edits; it is its own reviewer.
    or stashing them. Resolve this output before switching goals or pushing.
 3b. **Multi-platform lint gate, required before every push (DD-205).** In a
    Rust workspace that declares `[workspace.metadata.soldr].targets`, run
-   Clippy and Dylint for every declared target through soldr: `soldr lint rust`
-   covers cross-target Clippy; Dylint uses the repo's lint script or CI recipe,
-   normally `soldr dylint prepare --target <triple>` then
-   `soldr dylint --all -- --workspace --all-targets --target <triple>`. A
-   finding blocks the push: fix it. If a target's toolchain cannot be
+   `soldr lint rust --check --cross-dylint`, which checks formatting, Clippy
+   and Dylint for every declared target. A finding blocks the push: fix it. If a target's toolchain cannot be
    provisioned on this machine, name it in your summary rather than claiming
    coverage. A non-Rust repo or one with no declared targets uses its plain
    lint. Native CI labels follow the changed platform implementation alone;

@@ -80,8 +80,8 @@ dylint_targets = ["all-targets"]
 # The static half of the `lint` job (ruff, basedpyright, shellcheck, repo guards:
 # `ci/lint.py --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` and the hosted job already ran it and their soldr child skips this
-# (ci/lint.py STATIC_DONE_ENV).
-extra = [["bash", "lint", "--static-only"]]
+# (ci/lint.py STATIC_DONE_ENV). `--attested-rustfmt`: the fmt step above ran.
+extra = [["bash", "lint", "--static-only", "--attested-rustfmt"]]
 
 [workspace.metadata.dylint]
 libraries = [{ path = "dylints/*" }]

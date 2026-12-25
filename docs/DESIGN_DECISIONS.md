@@ -9544,3 +9544,30 @@ opts in with one line.
 
 **Consequences:** For such a PR the owner's receipt replaces the hosted lint
 run, so a false receipt would be caught on `main` rather than before the merge.
+
+## DD-256: every linter runs through `soldr lint`, never on its own
+
+**Context:** Lint commands were spelled out in `ci.yml`, `ci/lint.py`,
+`ci/attest.py` and `clud gate`: `soldr cargo fmt`, Clippy, Dylint. Each copy
+could drift in flags or scope from what `soldr lint` checks
+(forge-ci/soldr#5337).
+
+**Decision:** `soldr lint` is the only caller. The `dylints/*` crates, which sit
+outside the workspace, are formatted by `soldr lint rust --check --host-only
+--only fmt` run in their own directory. `clud gate` runs `soldr lint rust
+--check` in a Rust repository.
+
+**Rationale:** `--only fmt` needs no lint table in the crate's manifest, so the
+crate cannot opt itself out. `bash lint` passes `--check` because soldr would
+otherwise rewrite unformatted files and exit 0. `clud gate` adds `--skip dylint`
+when the repository declares no Dylint library, because soldr prepares the
+matching nightly before it looks for libraries and fails on a toolchain
+without one. The gate keeps calling Ruff itself: a Python repository need not
+have soldr, and `soldr lint python` also enforces formatting, import order and
+basedpyright, which that repository never asked for.
+
+**Consequences:** `clud gate lint` in a Rust repository also runs what its
+`[workspace.metadata.soldr.lint]` table declares, including Clippy on declared
+cross targets, so it can take longer and find more than before.
+`_build-target.yml` has no lint-only call left, so its `clippy` and `attested`
+inputs and the pass marker are gone.

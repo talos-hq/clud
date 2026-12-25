@@ -251,12 +251,6 @@ def _write_terminated(stream: TextIO, text: str) -> None:
         stream.flush()
 
 
-def cmd_clippy(args: argparse.Namespace) -> int:
-    env = build_env(args.target, args.strategy)
-    base = cargo_argv(["clippy", "--workspace", "--all-targets"], args.target, args.strategy)
-    return run([*base, "--", "-D", "warnings"], env)
-
-
 def cmd_compile(args: argparse.Namespace) -> int:
     """Build the workspace binaries and, optionally, the test harnesses.
 
@@ -830,10 +824,6 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--target", required=True)
         p.add_argument("--strategy", default="native", choices=("native", "zigbuild", "soldr"))
         p.add_argument("--profile", default="dev", choices=("dev", "release"))
-
-    clippy = sub.add_parser("clippy")
-    add_common(clippy)
-    clippy.set_defaults(func=cmd_clippy)
 
     compile_parser = sub.add_parser("compile")
     add_common(compile_parser)

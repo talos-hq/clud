@@ -102,6 +102,7 @@ def test_rust_lane_formats_the_dylint_crates_the_hosted_job_formats() -> None:
     assert "for manifest in dylints/*/Cargo.toml; do" in lint_job
     assert {step.cwd for step in fmt} == {f"dylints/{name}" for name in attest.dylint_libraries()}
     for step in fmt:
+        assert " ".join(step.argv) == "soldr lint rust --check --host-only --only fmt"
         assert " ".join(step.argv) in lint_job
         # Each crate's rust-toolchain.toml picks the nightly.
         assert "RUSTUP_TOOLCHAIN" in step.unset

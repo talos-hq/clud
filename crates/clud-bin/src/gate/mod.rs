@@ -38,28 +38,35 @@ fn element(id: &'static str, kind: &'static str, argv: &[&str]) -> Element {
     }
 }
 
+/// rustfmt and Clippy, plus whatever `[workspace.metadata.soldr.lint]` declares.
+///
+/// soldr's Dylint step prepares a matching nightly before it looks for
+/// libraries, and fails on a toolchain without one, so a repo that declares no
+/// Dylint library skips the step.
+fn rust_lint_argv(repo: &Path) -> &'static [&'static str] {
+    let has_dylint = fs::read_to_string(repo.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .is_some_and(|manifest| {
+            ["workspace", "package"].iter().any(|table| {
+                manifest
+                    .get(table)
+                    .and_then(|item| item.get("metadata"))
+                    .and_then(|item| item.get("dylint"))
+                    .is_some()
+            })
+        });
+    if has_dylint {
+        &["soldr", "lint", "rust", "--check"]
+    } else {
+        &["soldr", "lint", "rust", "--check", "--skip", "dylint"]
+    }
+}
+
 fn detect(repo: &Path) -> Vec<Element> {
     let mut items = Vec::new();
     if repo.join("Cargo.toml").is_file() {
-        items.push(element(
-            "fmt",
-            "lint",
-            &["soldr", "cargo", "fmt", "--all", "--", "--check"],
-        ));
-        items.push(element(
-            "clippy",
-            "lint",
-            &[
-                "soldr",
-                "cargo",
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        ));
+        items.push(element("soldr-lint", "lint", rust_lint_argv(repo)));
         items.push(if which::which("cargo-nextest").is_ok() {
             element(
                 "nextest",
@@ -75,6 +82,9 @@ fn detect(repo: &Path) -> Vec<Element> {
         });
     }
     if repo.join("pyproject.toml").is_file() {
+        // Not `soldr lint python`: a Python repo need not have soldr, and that
+        // command also enforces formatting, import order and basedpyright. A
+        // Rust repo keeps this too, since its declared steps may omit `python`.
         items.push(element("ruff", "lint", &["ruff", "check", "."]));
         items.push(element("pytest", "test", &["pytest", "-q"]));
     }

@@ -122,17 +122,46 @@ fn registry_detects_all_tools_and_orders_lint_first() {
     )
     .unwrap();
     let items = detect(dir.path());
-    for id in [
-        "fmt", "clippy", "ruff", "pytest", "eslint", "vitest", "jest",
-    ] {
+    for id in ["soldr-lint", "ruff", "pytest", "eslint", "vitest", "jest"] {
         assert!(items.iter().any(|item| item.id == id));
     }
     let first_test = items.iter().position(|item| item.kind == "test").unwrap();
     assert!(items[first_test..].iter().all(|item| item.kind == "test"));
     assert!(items
         .iter()
-        .filter(|item| ["fmt", "clippy", "nextest", "cargo-test"].contains(&item.id))
+        .filter(|item| ["soldr-lint", "nextest", "cargo-test"].contains(&item.id))
         .all(|item| item.argv[0] == "soldr"));
+}
+
+#[test]
+fn a_rust_repo_lints_only_through_soldr_lint() {
+    let plain = "soldr lint rust --check --skip dylint";
+    for (manifest, expected) in [
+        ("[package]\nname = \"x\"\n", plain),
+        ("not toml", plain),
+        (
+            "[workspace.metadata.dylint]\nlibraries = [{ path = \"lints/*\" }]\n",
+            "soldr lint rust --check",
+        ),
+    ] {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+        let lint: Vec<_> = detect(dir.path())
+            .into_iter()
+            .filter(|item| item.kind == "lint")
+            .map(|item| item.argv.join(" "))
+            .collect();
+        assert_eq!(lint, [expected]);
+    }
+}
+
+#[test]
+fn a_python_repo_without_cargo_needs_no_soldr() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+    let items = detect(dir.path());
+    assert!(items.iter().any(|item| item.id == "ruff"));
+    assert!(items.iter().all(|item| item.argv[0] != "soldr"));
 }
 
 #[test]
