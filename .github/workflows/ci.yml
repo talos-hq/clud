@@ -592,7 +592,9 @@ jobs:
             aarch64-unknown-linux-gnu,x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-apple-darwin,x86_64-apple-darwin
           cargo-dylint-version: "6.6.0"
           dylint-link-version: "6.6.0"
-          cache-key-suffix: lint
+          # Not plain `lint`: the Dylint cache key ignores the root toolchain, and
+          # a nightly saved by a stable-root run lacks the clippy component (DD-254).
+          cache-key-suffix: lint-nightly
           cache-payload-warn-bytes: 2GiB
       - name: Attach persistent Dylint trees
         run: uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"

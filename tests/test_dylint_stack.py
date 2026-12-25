@@ -91,6 +91,9 @@ def test_root_and_dylint_share_one_toolchain() -> None:
         encoding="utf-8"
     )
     assert f'default: "{DYLINT_NIGHTLY}"' in action
+    # setup-soldr's Dylint cache holds the whole nightly but its key ignores the
+    # root toolchain, so a copy saved while the root was stable breaks setup.
+    assert "cache-key-suffix: lint-nightly\n" in _lint_job_text()
     # The nightly pin must not let workspace crates depend on unstable features.
     metadata = _toml(ROOT / "Cargo.toml")["workspace"]["metadata"]["soldr"]
     assert metadata["allow_features"] == []
