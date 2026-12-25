@@ -1,6 +1,6 @@
 schema = 3
 profile = "rust-pypi-app"
-linter  = "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"   # the exact ci-lint commit precheck runs
+linter  = "forge-ci/ci.yml@ac7e6e6bf3c631a54578aad287584611188fd0be"   # the exact ci-lint commit precheck runs
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # Derived from .github/workflows/ci.yml's own `runs-on:` labels and the
