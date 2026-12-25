@@ -5951,9 +5951,16 @@ uv sweep (#423) measures the cache; above the cap it runs
 `uv cache clean --cache-dir ~/.clud/cache/uv` (via `running-process`),
 audited as `gc.uv-cache-cap`. The pure `gc::uv_cache::decide_cap` spares when
 the cap is off, the root is not a real `uv` directory directly inside a
-non-symlinked `~/.clud/cache`, the cache is under the cap, **any** process
-named `uv` is running on the host, or `UV_LINK_MODE=symlink`. clud never
-waits more than 15 minutes and never kills the uv it started.
+non-symlinked `~/.clud/cache`, the cache is under the cap, a `uv` on the host
+is still preparing, a live process runs from or names something in the cache,
+or `UV_LINK_MODE=symlink`. clud never waits more than 15 minutes and never
+kills the uv it started.
+
+"Preparing" (#3494, the same rule as the env sweep): a `uv` has finished once
+it has a direct child that is at least 10 s old, is not git and names no path
+under the cache's `builds-*` folders; without such a child it blocks for one
+hour at most. It was "any `uv` running", which on a host with long-lived
+`uv run` scripts meant never.
 
 **Why not the alternatives (checked against docs.astral.sh/uv/concepts/cache):**
 - Deleting `archive-v0`/`sdists-v9` by age: uv says "it's *never* safe to
@@ -5975,8 +5982,9 @@ crossing. `environments-v2` script envs are rebuilt on next use. Symlink-mode
 venvs would break, hence that spare. A user with metered bandwidth sets `0`.
 
 **Consequences:** the cache is bounded to roughly `cache.max_bytes` plus one
-day of growth, deferred while any uv runs at sweep time. A busy host that
-always has some uv running is never cleaned; the warning still shows.
+day of growth, deferred while a uv prepares or a process uses the cache at
+sweep time. A host where some process always runs from the cache is never
+cleaned; the daemon log and the warning say so.
 
 ## DD-146: a force-killed session is restored by a guard process, not by a handler
 

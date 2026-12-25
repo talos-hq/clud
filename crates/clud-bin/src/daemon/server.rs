@@ -2126,6 +2126,7 @@ mod tests {
                 GcReply::PurgeOk {
                     removed: 0,
                     skipped: 0,
+                    recoverable_kept: None,
                 },
                 true,
             ),
@@ -2133,6 +2134,7 @@ mod tests {
                 GcReply::PurgeStarted {
                     dispatched: 0,
                     skipped: 0,
+                    recoverable_kept: None,
                 },
                 true,
             ),

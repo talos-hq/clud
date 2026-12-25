@@ -46,7 +46,9 @@ fn delete_by_id_removes_only_the_targeted_row() {
 
     let resp = call(&tx, GcOp::DeleteById { id: middle.id });
     match resp {
-        GcReply::PurgeOk { removed, skipped } => {
+        GcReply::PurgeOk {
+            removed, skipped, ..
+        } => {
             assert_eq!(removed, 1);
             assert_eq!(skipped, 0);
         }
@@ -139,6 +141,7 @@ fn dispatch_purge_entries_returns_purge_started_with_counts() {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             assert_eq!(dispatched, 2);
             assert_eq!(skipped, 1);

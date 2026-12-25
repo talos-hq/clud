@@ -107,6 +107,7 @@ enum GcAction {
         dry_run: bool,
         older_than: Option<String>,
         kind: Option<String>,
+        include_recoverable: bool,
     },
     Purge {
         dry_run: bool,
@@ -144,12 +145,14 @@ fn normalize(sub: GcSubcommand) -> GcAction {
                 older_than,
                 kind_pos,
                 kind,
+                include_recoverable,
                 ..
             } = *options;
             GcAction::Prune {
                 dry_run,
                 older_than,
                 kind: kind_pos.or(kind),
+                include_recoverable,
             }
         }
         GcSubcommand::Purge(options) => {
@@ -277,16 +280,26 @@ fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
             dry_run,
             older_than,
             kind,
+            include_recoverable,
         } => {
             let kind = kind.expect("validated kind");
             if kind == ALL_KIND {
-                run_all_kinds(state_dir, false, dry_run, false, older_than.as_deref())
+                let older_than = older_than.as_deref();
+                run_all_kinds(
+                    state_dir,
+                    false,
+                    dry_run,
+                    false,
+                    older_than,
+                    include_recoverable,
+                )
             } else {
                 let spec = find_kind(&kind).expect("validated kind");
                 if let Some(code) = run_fs_kind(state_dir, spec, dry_run) {
                     return code;
                 }
-                cmd_prune_tracked(state_dir, spec, dry_run, older_than.as_deref())
+                let older_than = older_than.as_deref();
+                cmd_prune_tracked(state_dir, spec, dry_run, older_than, include_recoverable)
             }
         }
         GcAction::Purge {
@@ -297,7 +310,7 @@ fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
         } => {
             let kind = kind.expect("validated kind");
             if kind == ALL_KIND {
-                run_all_kinds(state_dir, true, dry_run, yes, older_than.as_deref())
+                run_all_kinds(state_dir, true, dry_run, yes, older_than.as_deref(), true)
             } else {
                 let spec = find_kind(&kind).expect("validated kind");
                 if let Some(code) = run_fs_kind(state_dir, spec, dry_run) {
@@ -344,6 +357,14 @@ fn missing_yes_error(kind: &str) -> String {
 
 fn validate_pre_daemon(action: &GcAction) -> Option<i32> {
     match action {
+        GcAction::Prune {
+            include_recoverable: true,
+            kind: Some(k),
+            ..
+        } if k != TRASH_KIND && k != ALL_KIND => {
+            eprintln!("error: --include-recoverable only applies to `trash` or `all`");
+            Some(2)
+        }
         GcAction::Prune { kind: None, .. } => {
             eprintln!("{}", missing_kind_error("prune"));
             Some(2)
@@ -506,6 +527,18 @@ fn print_uv_cache_sweep_report(report: &uv_cache::SweepReport) {
         println!(
             "uv-cache: pruned {} stale env{stale_word}, {} locked-skipped.",
             report.stale_envs_removed, report.locked_envs_skipped,
+        );
+    }
+    if report.in_use_envs_skipped > 0 {
+        println!(
+            "uv-cache: skipped {} stale env(s) that a running process uses.",
+            report.in_use_envs_skipped
+        );
+    }
+    if report.preparing_uv_skipped > 0 {
+        println!(
+            "uv-cache: skipped {} stale env(s) because a uv is still preparing; run again later.",
+            report.preparing_uv_skipped
         );
     }
 }
@@ -798,12 +831,20 @@ fn cmd_prune_tracked(
     spec: GcKindSpec,
     dry_run: bool,
     older_than: Option<&str>,
+    include_recoverable: bool,
 ) -> i32 {
     debug_assert_eq!(spec.backend, GcKindBackend::Tracked);
     maybe_reconcile_current_repo(state_dir);
     // `--older-than` overrides the per-kind default prune window.
     let duration = older_than.or(spec.prune_duration);
-    run_tracked_gc(state_dir, spec, "prune", duration, dry_run)
+    run_tracked_gc(
+        state_dir,
+        spec,
+        "prune",
+        duration,
+        dry_run,
+        include_recoverable,
+    )
 }
 
 fn cmd_purge_tracked(
@@ -820,7 +861,7 @@ fn cmd_purge_tracked(
     }
     maybe_reconcile_current_repo(state_dir);
     // Purge removes everything by default; `--older-than` restricts to a window.
-    run_tracked_gc(state_dir, spec, "purge", older_than, dry_run)
+    run_tracked_gc(state_dir, spec, "purge", older_than, dry_run, true)
 }
 
 fn cmd_all(
@@ -838,7 +879,7 @@ fn cmd_all(
         eprintln!("error: --yes only applies with `clud gc all --purge`.");
         return 2;
     }
-    run_all_kinds(state_dir, purge, dry_run, yes, older_than)
+    run_all_kinds(state_dir, purge, dry_run, yes, older_than, purge)
 }
 
 /// Shared every-managed-kind sweep, reached via `clud gc all` or the
@@ -850,6 +891,7 @@ fn run_all_kinds(
     dry_run: bool,
     yes: bool,
     older_than: Option<&str>,
+    include_recoverable: bool,
 ) -> i32 {
     maybe_reconcile_current_repo(state_dir);
     let mut status = 0;
@@ -863,10 +905,17 @@ fn run_all_kinds(
             }
             (GcKindBackend::Tracked, false) => {
                 let duration = older_than.or(spec.prune_duration);
-                run_tracked_gc(state_dir, *spec, "prune", duration, dry_run)
+                run_tracked_gc(
+                    state_dir,
+                    *spec,
+                    "prune",
+                    duration,
+                    dry_run,
+                    include_recoverable,
+                )
             }
             (GcKindBackend::Tracked, true) => {
-                run_tracked_gc(state_dir, *spec, "purge", older_than, dry_run)
+                run_tracked_gc(state_dir, *spec, "purge", older_than, dry_run, true)
             }
         };
         if code != 0 {
@@ -882,6 +931,7 @@ fn run_tracked_gc(
     action: &str,
     duration: Option<&str>,
     dry_run: bool,
+    include_recoverable: bool,
 ) -> i32 {
     if let Some(d) = duration {
         if let Err(e) = worktrees::parse_duration(d) {
@@ -890,15 +940,35 @@ fn run_tracked_gc(
         }
     }
 
-    match crate::daemon::gc_client_purge(state_dir, duration, Some(spec.name), dry_run) {
-        Ok(outcome) => {
+    match crate::daemon::gc_client_purge(
+        state_dir,
+        duration,
+        Some(spec.name),
+        dry_run,
+        include_recoverable,
+    ) {
+        Ok((outcome, recoverable_kept)) => {
             print_tracked_gc_outcome(spec.name, action, dry_run, outcome);
+            if spec.name == TRASH_KIND && !include_recoverable {
+                println!("{}", recoverable_note(recoverable_kept));
+            }
             0
         }
         Err(e) => {
             eprintln!("error: {action} failed for {}: {e}", spec.name);
             1
         }
+    }
+}
+
+/// What to say after a prune that asked to keep `safe-rm` entries.
+fn recoverable_note(confirmed: Option<usize>) -> &'static str {
+    if confirmed.is_some() {
+        "trash: safe-rm entries stay restorable for 72h (the size cap may still evict the \
+         oldest); --include-recoverable removes them now."
+    } else {
+        "trash: warning: the running clud daemon is older than this command and did not confirm \
+         that it keeps safe-rm entries, so do not count on that until the daemon is updated."
     }
 }
 
@@ -1072,6 +1142,7 @@ mod tests {
             dry_run: false,
             older_than: None,
             kind: kind.map(String::from),
+            include_recoverable: false,
         }
     }
 
@@ -1082,6 +1153,27 @@ mod tests {
             older_than: None,
             kind: kind.map(String::from),
         }
+    }
+
+    /// #3494: the override is rejected where it would be silently ignored.
+    #[test]
+    fn include_recoverable_applies_only_to_trash_or_all() {
+        let flagged = |kind: &str| GcAction::Prune {
+            dry_run: false,
+            older_than: None,
+            kind: Some(kind.into()),
+            include_recoverable: true,
+        };
+        assert_eq!(validate_pre_daemon(&flagged(TRASH_KIND)), None);
+        assert_eq!(validate_pre_daemon(&flagged(ALL_KIND)), None);
+        assert_eq!(validate_pre_daemon(&flagged(WORKTREE_KIND)), Some(2));
+    }
+
+    /// #3494: an older daemon's reply confirms nothing.
+    #[test]
+    fn the_72h_promise_is_printed_only_when_the_daemon_confirms_it() {
+        assert!(!recoverable_note(None).contains("stay restorable"));
+        assert!(recoverable_note(Some(0)).contains("stay restorable"));
     }
 
     #[test]
@@ -1170,6 +1262,7 @@ mod tests {
             older_than: None,
             kind_pos: None,
             kind: Some("worktree".into()),
+            include_recoverable: false,
         })));
         assert_eq!(
             flag,
@@ -1177,6 +1270,7 @@ mod tests {
                 dry_run: true,
                 older_than: None,
                 kind: Some("worktree".into()),
+                include_recoverable: false,
             }
         );
     }
@@ -1194,11 +1288,13 @@ mod tests {
                 older_than: Some("2d".into()),
                 kind_pos: Some("worktree".into()),
                 kind: None,
+                include_recoverable: false,
             }))),
             GcAction::Prune {
                 dry_run: false,
                 older_than: Some("2d".into()),
                 kind: Some("worktree".into()),
+                include_recoverable: false,
             }
         );
 
@@ -1244,6 +1340,7 @@ mod tests {
                 dry_run: false,
                 older_than: Some("2d".into()),
                 kind: Some(UV_CACHE_KIND.into()),
+                include_recoverable: false,
             }),
             Some(2)
         );
@@ -1268,6 +1365,7 @@ mod tests {
                 dry_run: false,
                 older_than: Some("2d".into()),
                 kind: Some("worktree".into()),
+                include_recoverable: false,
             }),
             None
         );
