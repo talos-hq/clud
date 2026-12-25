@@ -13,13 +13,15 @@
 //! - [`sweep_stale`] — remove `environments-v2/<hash>/` directories whose
 //!   mtime is older than [`STALE_THRESHOLD`] and that no live process uses
 //!   (#3494: uv reuses an env without touching its mtime); none are removed
-//!   while any uv process runs. Called both manually via
+//!   while a uv process is still preparing ([`Snapshot::uv_preparing`]).
+//!   Called both manually via
 //!   `clud gc prune --kind uv-cache` and from the daemon's
 //!   daily sweep tick (issue #423).
 //! - [`purge_all`] — nuclear `rm -rf ~/.clud/cache/uv/`. Requires
 //!   `--yes`. Used by `clud gc purge --kind uv-cache --yes`.
 //! - [`enforce_cap`] — `cache.max_bytes` (#1691, DD-145): over the cap, runs
-//!   `uv cache clean` when no uv process is alive. Called from the daily
+//!   `uv cache clean` when no uv is preparing and no process uses the cache.
+//!   Called from the daily
 //!   sweep after [`sweep_stale`].
 //!
 //! Windows file-lock fallback: when `remove_dir_all` fails with a
@@ -73,6 +75,8 @@ pub struct SweepReport {
     pub locked_envs_skipped: usize,
     /// Stale envs a live process was running from.
     pub in_use_envs_skipped: usize,
+    /// Stale envs left because a `uv` was still preparing.
+    pub preparing_uv_skipped: usize,
     pub dry_run: bool,
 }
 
@@ -161,8 +165,9 @@ pub fn sweep_stale_at(root: &Path, now: SystemTime, dry_run: bool) -> std::io::R
 /// [`sweep_stale_at`] with the process list injected.
 ///
 /// The list is read once to choose which envs to rename aside and once more to
-/// re-check the renamed ones, however many there are. While any `uv` runs,
-/// nothing is removed: uv may be about to start a process from any env.
+/// re-check the renamed ones, however many there are. While a `uv` is still
+/// preparing, nothing is removed: it may be about to start a process from any
+/// env.
 pub(crate) fn sweep_stale_with(
     root: &Path,
     now: SystemTime,
@@ -182,10 +187,13 @@ pub(crate) fn sweep_stale_with(
         return Ok(report);
     }
     let processes = scan();
+    let preparing = processes.uv_preparing(root);
     let mut renamed = Vec::new();
     for path in stale {
-        if processes.uv_running() || processes.uses(&[&path]) {
+        if processes.uses(&[&path]) {
             report.in_use_envs_skipped += 1;
+        } else if preparing {
+            report.preparing_uv_skipped += 1;
         } else if dry_run {
             report.stale_envs_removed += 1;
         } else {
@@ -193,7 +201,7 @@ pub(crate) fn sweep_stale_with(
         }
     }
     if !renamed.is_empty() {
-        delete_renamed(renamed, &scan(), &mut report);
+        delete_renamed(root, renamed, &scan(), &mut report);
     }
     Ok(report)
 }
@@ -253,12 +261,23 @@ fn rename_aside(path: PathBuf, envs_dir: &Path, report: &mut SweepReport) -> Opt
     })
 }
 
-fn delete_renamed(renamed: Vec<Renamed>, processes: &Snapshot, report: &mut SweepReport) {
+fn delete_renamed(
+    root: &Path,
+    renamed: Vec<Renamed>,
+    processes: &Snapshot,
+    report: &mut SweepReport,
+) {
+    let preparing = processes.uv_preparing(root);
     for env in renamed {
         let mut roots = vec![env.path.as_path(), env.aside.as_path()];
         roots.extend(env.canonical.as_deref());
-        if processes.uv_running() || processes.uses(&roots) {
-            report.in_use_envs_skipped += 1;
+        let used = processes.uses(&roots);
+        if used || preparing {
+            if used {
+                report.in_use_envs_skipped += 1;
+            } else {
+                report.preparing_uv_skipped += 1;
+            }
             // Never delete a used env: if its name is taken, the copy stays.
             if let Err(e) = fs::rename(&env.aside, &env.path) {
                 eprintln!(
@@ -318,6 +337,12 @@ pub const DEFAULT_MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// The audit `rule` string for a cap-triggered clean.
 pub const CAP_RULE: &str = "uv-cache size>cache.max_bytes: uv cache clean";
 
+/// Why the cap spares a cache while a `uv` is still preparing.
+pub const PREPARING_UV: &str = "a uv process is preparing";
+
+/// Why the cap spares a cache that a live process runs from or names.
+pub const CACHE_IN_USE: &str = "a process uses the cache";
+
 /// Everything [`decide_cap`] needs, gathered by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapFacts {
@@ -327,8 +352,10 @@ pub struct CapFacts {
     pub max_bytes: u64,
     /// `Err(reason)` when the root failed [`check_cap_root`].
     pub root_check: Result<(), &'static str>,
-    /// Any process named `uv` is running on the host.
-    pub uv_running: bool,
+    /// A `uv` on the host is still preparing.
+    pub uv_preparing: bool,
+    /// A live process runs from, or names, something in the cache.
+    pub cache_in_use: bool,
     /// `UV_LINK_MODE=symlink`: project venvs would point into the cache.
     pub symlink_link_mode: bool,
 }
@@ -351,8 +378,11 @@ pub fn decide_cap(facts: &CapFacts) -> CapDecision {
     if facts.total_bytes <= facts.max_bytes {
         return CapDecision::Spare("under cap");
     }
-    if facts.uv_running {
-        return CapDecision::Spare("a uv process is running");
+    if facts.uv_preparing {
+        return CapDecision::Spare(PREPARING_UV);
+    }
+    if facts.cache_in_use {
+        return CapDecision::Spare(CACHE_IN_USE);
     }
     if facts.symlink_link_mode {
         return CapDecision::Spare("UV_LINK_MODE=symlink");
@@ -378,25 +408,16 @@ pub fn enforce_cap(max_bytes: u64) -> CapOutcome {
     if max_bytes == 0 {
         return CapOutcome::Spared("cap disabled");
     }
+    let processes = process_use::scan();
     enforce_cap_at(
         &root,
         &parent,
         max_bytes,
-        any_uv_process_running(),
+        processes.uv_preparing(&root),
+        processes.uses(&[&root]),
         symlink,
         Path::new("uv"),
     )
-}
-
-/// True when any process named `uv` (or `uv.exe`) is alive on the host. It
-/// does not try to tell whose cache that uv uses: any uv spares the clean.
-fn any_uv_process_running() -> bool {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    sys.processes()
-        .values()
-        .any(|p| process_use::is_uv(&p.name().to_string_lossy()))
 }
 
 /// Outcome of [`enforce_cap_at`].
@@ -413,7 +434,8 @@ pub fn enforce_cap_at(
     root: &Path,
     cache_parent: &Path,
     max_bytes: u64,
-    uv_running: bool,
+    uv_preparing: bool,
+    cache_in_use: bool,
     symlink_link_mode: bool,
     uv_program: &Path,
 ) -> CapOutcome {
@@ -427,7 +449,8 @@ pub fn enforce_cap_at(
         total_bytes,
         max_bytes,
         root_check,
-        uv_running,
+        uv_preparing,
+        cache_in_use,
         symlink_link_mode,
     };
     match decide_cap(&facts) {
@@ -530,7 +553,7 @@ fn quarantine_via_trash(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gc::process_use::snapshot_of;
+    use crate::gc::process_use::{snapshot_of, uv_with_children};
     use kernal_api::platform::fs::TemporaryDirectory;
     use std::fs::File;
     use std::io::Write;
@@ -558,7 +581,8 @@ mod tests {
             total_bytes: 100,
             max_bytes: 50,
             root_check: Ok(()),
-            uv_running: false,
+            uv_preparing: false,
+            cache_in_use: false,
             symlink_link_mode: false,
         }
     }
@@ -594,10 +618,17 @@ mod tests {
             ),
             (
                 CapFacts {
-                    uv_running: true,
+                    uv_preparing: true,
                     ..facts()
                 },
-                "a uv process is running",
+                PREPARING_UV,
+            ),
+            (
+                CapFacts {
+                    cache_in_use: true,
+                    ..facts()
+                },
+                CACHE_IN_USE,
             ),
             (
                 CapFacts {
@@ -610,7 +641,7 @@ mod tests {
             (
                 CapFacts {
                     max_bytes: 0,
-                    uv_running: true,
+                    uv_preparing: true,
                     ..facts()
                 },
                 "cap disabled",
@@ -679,7 +710,7 @@ mod tests {
         let parent = tmp.path().join("cache");
         let root = parent.join("uv");
         make_env(&root, "a");
-        let outcome = enforce_cap_at(&root, &parent, 1, false, false, &uv);
+        let outcome = enforce_cap_at(&root, &parent, 1, false, false, false, &uv);
         assert!(matches!(outcome, CapOutcome::Cleaned { .. }), "{outcome:?}");
         let argv = std::fs::read_to_string(bin.join("argv.txt")).unwrap();
         assert_eq!(
@@ -701,8 +732,10 @@ mod tests {
         let parent = tmp.path().join("cache");
         let root = parent.join("uv");
         let env = make_env(&root, "a");
-        let outcome = enforce_cap_at(&root, &parent, 1, true, false, &uv);
-        assert_eq!(outcome, CapOutcome::Spared("a uv process is running"));
+        let outcome = enforce_cap_at(&root, &parent, 1, true, false, false, &uv);
+        assert_eq!(outcome, CapOutcome::Spared(PREPARING_UV));
+        let outcome = enforce_cap_at(&root, &parent, 1, false, true, false, &uv);
+        assert_eq!(outcome, CapOutcome::Spared(CACHE_IN_USE));
         assert!(!bin.join("argv.txt").exists());
         assert!(env.exists());
     }
@@ -823,7 +856,7 @@ mod tests {
         // Some uv may be running on the test host; drop it from the list.
         let report = sweep_stale_with(tmp.path(), future_now, false, &|| {
             let mut list = process_use::scan();
-            list.0.retain(|p| !process_use::is_uv(&p.name));
+            list.processes.retain(|p| !process_use::is_uv(&p.name));
             list
         });
         let _ = child.kill();
@@ -832,19 +865,39 @@ mod tests {
         assert!(!idle.exists(), "{report:?}");
     }
 
-    /// #3494 A4: nothing is removed while any uv runs, even one that names no
-    /// env.
+    /// #3494 A4: nothing is removed while a uv still prepares, even one that
+    /// names no env; one that has started its program blocks nothing.
     #[test]
-    fn a_running_uv_spares_every_env() {
+    fn only_a_preparing_uv_spares_every_env() {
         let tmp = TemporaryDirectory::new().unwrap();
         let dir = make_env(tmp.path(), "old");
         let future_now = SystemTime::now() + StdDuration::from_secs(8 * 24 * 60 * 60);
+        let report =
+            sweep_stale_with(tmp.path(), future_now, false, &|| uv_with_children(5, &[])).unwrap();
+        assert!(dir.exists(), "{report:?}");
+        assert_eq!(report.preparing_uv_skipped, 1);
+        assert_eq!(report.in_use_envs_skipped, 0);
+
+        // The second check applies the same rule.
+        let scans = std::cell::Cell::new(0);
         let report = sweep_stale_with(tmp.path(), future_now, false, &|| {
-            snapshot_of(&[("uv", Path::new("/usr/bin/uv"))])
+            scans.set(scans.get() + 1);
+            if scans.get() == 1 {
+                snapshot_of(&[])
+            } else {
+                uv_with_children(5, &[])
+            }
         })
         .unwrap();
-        assert!(dir.exists(), "{report:?}");
-        assert_eq!(report.in_use_envs_skipped, 1);
+        assert!(dir.join("payload.txt").exists(), "{report:?}");
+        assert_eq!(report.preparing_uv_skipped, 1);
+
+        let tool = Path::new("/usr/bin/tool");
+        sweep_stale_with(tmp.path(), future_now, false, &|| {
+            uv_with_children(60, &[(20, "python", tool)])
+        })
+        .unwrap();
+        assert!(!dir.exists());
     }
 
     /// #3494 A5: an env found in use whose name cannot be given back is

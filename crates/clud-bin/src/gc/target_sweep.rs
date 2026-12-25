@@ -172,6 +172,8 @@ pub(crate) struct SweepEnv<'a> {
     pub(crate) rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
     /// A file held open anywhere in a tree makes renaming it fail.
     pub(crate) open_files_block_rename: bool,
+    /// Whether another file system is mounted somewhere inside a tree.
+    pub(crate) nested_mount: &'a dyn Fn(&Path) -> Result<bool, String>,
 }
 
 impl SweepEnv<'static> {
@@ -180,7 +182,24 @@ impl SweepEnv<'static> {
         scan: &process_use::scan,
         rename: &|from, to| fs::rename(from, to),
         open_files_block_rename: !crate::platform::host::UNIX,
+        nested_mount: &nested_mount,
     };
+}
+
+fn nested_mount(tree: &Path) -> Result<bool, String> {
+    // The mount table lists resolved paths.
+    let resolved = fs::canonicalize(tree).map_err(|error| error.to_string())?;
+    crate::platform::rm_guard::contains_nested_mount(&resolved)
+}
+
+/// Why `tree` must not be deleted as far as mounts go: deleting across a mount
+/// would empty the other file system.
+fn mount_objection(tree: &Path, env: &SweepEnv<'_>) -> Option<String> {
+    match (env.nested_mount)(tree) {
+        Ok(false) => None,
+        Ok(true) => Some("another file system is mounted inside".to_string()),
+        Err(error) => Some(format!("cannot check for mounts: {error}")),
+    }
 }
 
 /// Entries one tree may hold; a larger one is left alone rather than walked
@@ -305,12 +324,17 @@ fn candidates(
     threshold: Duration,
     report: &mut SweepReport,
     found: &mut Vec<Candidate>,
+    env: &SweepEnv<'_>,
 ) {
     let (targets, leftovers) = walk_root(root);
     for leftover in leftovers {
         // A container holds the renamed tree; age that, not the container.
         let inner = leftover.join("target");
         let tree = if inner.is_dir() { &inner } else { &leftover };
+        if let Some(reason) = mount_objection(tree, env) {
+            skip(report, &leftover, &reason);
+            continue;
+        }
         match scan_tree(tree, SCAN_BUDGET) {
             Ok(scan) if scan.is_stale(now, threshold) => found.push(Candidate {
                 bytes: scan.bytes,
@@ -331,6 +355,10 @@ fn candidates(
             continue;
         }
         if let Err(reason) = ensure_removable_build_output(&target) {
+            skip(report, &target, &reason);
+            continue;
+        }
+        if let Some(reason) = mount_objection(&target, env) {
             skip(report, &target, &reason);
             continue;
         }
@@ -473,6 +501,14 @@ fn delete_aside(renamed: Vec<Aside>, env: &SweepEnv<'_>, report: &mut SweepRepor
             restore(aside, env);
             continue;
         }
+        // Asked again here: a mount may have appeared since the tree was
+        // chosen, and it moved with the rename.
+        if let Some(reason) = mount_objection(&copy, env) {
+            let shown = aside.target.clone().unwrap_or_else(|| copy.clone());
+            skip(report, &shown, &reason);
+            restore(aside, env);
+            continue;
+        }
         if env.open_files_block_rename {
             aside.held.clear();
         }
@@ -502,7 +538,7 @@ pub(crate) fn sweep_roots_with(
     };
     let mut found = Vec::new();
     for root in roots {
-        candidates(root, now, threshold, &mut report, &mut found);
+        candidates(root, now, threshold, &mut report, &mut found, env);
     }
     if found.is_empty() {
         return report;
@@ -1005,6 +1041,7 @@ mod tests {
                     },
                     rename: &windows_rename,
                     open_files_block_rename: true,
+                    ..SweepEnv::HOST
                 },
             );
 
@@ -1099,6 +1136,35 @@ mod tests {
         File::create(outside.join(".cargo-lock")).unwrap();
         crate::platform::gc_test_fs::symlink(&outside, target.join("link")).unwrap();
         assert!(scan_tree(&target, 100).unwrap().locks.is_empty());
+    }
+
+    /// #3494: a tree with a mount inside is spared, both when it is chosen and
+    /// when the mount appears before the delete.
+    #[test]
+    fn a_target_with_a_mount_inside_is_spared() {
+        for appears_later in [false, true] {
+            let tmp = TemporaryDirectory::new().unwrap();
+            let target = make_crate_with_target(tmp.path(), "c");
+            let asked = std::cell::Cell::new(0);
+
+            let report = sweep_roots_with(
+                &[tmp.path().to_path_buf()],
+                SystemTime::now() + StdDuration::from_secs(15 * 24 * 60 * 60),
+                Duration::from_secs(3 * 24 * 60 * 60),
+                false,
+                &SweepEnv {
+                    nested_mount: &|_| {
+                        asked.set(asked.get() + 1);
+                        Ok(!appears_later || asked.get() > 1)
+                    },
+                    ..SweepEnv::HOST
+                },
+            );
+
+            assert!(target.join("payload.o").exists(), "{report:?}");
+            assert_eq!(report.targets_removed, 0);
+            assert_eq!(report.skipped, 1);
+        }
     }
 
     // ---- #893 defense-in-depth guard ----

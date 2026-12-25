@@ -648,7 +648,7 @@ timestamp under `~/.clud/state/` so the per-tick cost is one stat + age compare.
 
 | Sweep | Target | Age gate | Cadence sentinel | Enabled |
 |---|---|---|---|---|
-| uv-cache (#423) | `~/.clud/cache/uv/environments-v2/`, except envs a live process uses, and none while any uv runs (#3494) | 72h | `uv-cache-sweep.last` (24h) | always |
+| uv-cache (#423) | `~/.clud/cache/uv/environments-v2/`, except envs a live process uses, and none while a uv is preparing (#3494) | 72h | `uv-cache-sweep.last` (24h) | always |
 | session-temp (#509) | `~/.clud/tmp/` | 72h | `session-tmp-sweep.last` (6h) | default on |
 | session-state (#1014) | `~/.clud/state/sessions/` | 48h ambient / 30d notable | `session-state-sweep.last` (6h) | always |
 | target (#510) | `target/` dirs under `CLUD_GC_TARGET_ROOTS` | 3d | `target-sweep.last` (24h) | opt-in |
@@ -849,7 +849,8 @@ Deletion does not race a build (#3494). The sweep walks each stale tree at every
 following symlinks, takes every Cargo lock in it (`.cargo-lock`, `.cargo-build-lock`,
 `.cargo-artifact-lock`) without blocking, re-checks the age under them, renames the tree into a
 git-ignored `.target.clud-sweep-*` directory, re-checks, and deletes only that copy. A held lock,
-fresh output, a directory it cannot read, more than five million entries, or a process whose
+fresh output, a directory it cannot read, more than five million entries, another file system
+mounted inside, or a process whose
 executable, directory, argument or `VIRTUAL_ENV` is inside the tree spares it. The process list is
 read twice per sweep, before renaming and after. Windows releases the locks before each rename. A
 later sweep removes leftover copies once their contents are stale.

@@ -529,6 +529,18 @@ fn print_uv_cache_sweep_report(report: &uv_cache::SweepReport) {
             report.stale_envs_removed, report.locked_envs_skipped,
         );
     }
+    if report.in_use_envs_skipped > 0 {
+        println!(
+            "uv-cache: skipped {} stale env(s) that a running process uses.",
+            report.in_use_envs_skipped
+        );
+    }
+    if report.preparing_uv_skipped > 0 {
+        println!(
+            "uv-cache: skipped {} stale env(s) because a uv is still preparing; run again later.",
+            report.preparing_uv_skipped
+        );
+    }
 }
 
 fn print_uv_cache_repair_report(report: &uv_cache_repair::RepairReport) {
