@@ -187,7 +187,42 @@ def test_integration_suite_accepts_python_shards_and_refuses_rust(monkeypatch) -
     with pytest.raises(SystemExit):
         run_bundle.main(["--bundle", "x", "--suite", "integration", "--shard", "rust"])
     with pytest.raises(SystemExit):
-        run_bundle.main(["--bundle", "x", "--suite", "harness", "--shard", "py1of3"])
+        run_bundle.main(["--bundle", "x", "--suite", "harness", "--shard", "rust"])
+
+
+def test_harness_suite_forwards_python_shards_and_verifies_filter(
+    monkeypatch, tmp_path: Path
+) -> None:
+    bundle = tmp_path / "bundle"
+    bin_dir = bundle / "target" / "debug"
+    bin_dir.mkdir(parents=True)
+    (bundle / "manifest.json").write_text(
+        json.dumps({"target": "x86_64-unknown-linux-gnu", "profile_dir": "debug"}),
+        encoding="utf-8",
+    )
+    for name in ("clud", "mock-agent"):
+        binary = bin_dir / name
+        binary.write_text("", encoding="utf-8")
+
+    captured: list[list[str]] = []
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(run_bundle, "materialize_aliases", lambda _p: {})
+
+    def fake_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str) -> int:
+        captured.append(list(extra))
+        log = run_bundle.pytest_log_path(suite)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(applied_marker("2/3") + " 1 of 3 tests\n", encoding="utf-8")
+        run_bundle.pytest_junit_path(suite).write_text(
+            "<testsuite><testcase/></testsuite>", encoding="utf-8"
+        )
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_pytest", fake_pytest)
+    assert (
+        run_bundle.main(["--bundle", str(bundle), "--suite", "harness", "--shard", "py2of3"]) == 0
+    )
+    assert captured == [["-v", "tests/harness", "-p", "ci.pytest_shard", SHARD_OPTION, "2/3"]]
 
 
 def test_integration_shard_that_did_not_filter_fails(monkeypatch, tmp_path: Path, capsys) -> None:

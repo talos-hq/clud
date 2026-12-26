@@ -1205,7 +1205,7 @@ mod tests {
         drop(old_daemon);
 
         let end = ended_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(crate::test_env::scaled(Duration::from_secs(10)))
             .unwrap_or_else(|_| {
                 stop.store(true, Ordering::SeqCst);
                 panic!("presence thread kept retrying against a newer daemon")

@@ -15,23 +15,41 @@
 //! quo) — it can never cause a wrong kill. Growth is bounded by [`prune`],
 //! which drops entries no live originator tag references any more.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::sync::{Deadline, Mutex, MutexGuard};
+use crate::sync::{Deadline, Mutex};
 
 const REGISTRY_FILE: &str = "handover-registry.json";
 
-/// Serializes the read-modify-write in [`register`] and [`prune`], so a
-/// concurrent prune cannot drop a PID that was just registered (#1912).
-static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes the read-modify-write in [`register`] and [`prune`] per state
+/// directory, so a concurrent prune cannot drop a PID that was just registered
+/// (#1912) while parallel tests using independent state directories never block
+/// each other's disk I/O behind a process-global mutex.
+static REGISTRY_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
 #[track_caller]
-fn lock_registry(budget: Duration) -> std::io::Result<MutexGuard<'static, ()>> {
-    REGISTRY_LOCK
+fn registry_mutex(state_dir: &Path, budget: Duration) -> std::io::Result<Arc<Mutex<()>>> {
+    let table = REGISTRY_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table
         .lock_for(Deadline::after(budget), Duration::from_secs(1))
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?;
+    Ok(Arc::clone(
+        map.entry(state_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    ))
+}
+
+#[cfg(test)]
+fn prune_lock_budget() -> Duration {
+    crate::test_env::scaled(Duration::from_millis(25))
+}
+
+#[cfg(not(test))]
+fn prune_lock_budget() -> Duration {
+    Duration::from_millis(25)
 }
 
 pub(super) fn registry_path(state_dir: &Path) -> PathBuf {
@@ -76,7 +94,11 @@ pub(super) fn save(state_dir: &Path, pids: &BTreeSet<u32>) -> std::io::Result<()
 /// Record `origin_pid` as protected (idempotent). Called when a detached
 /// session is created, with the launching daemon's own PID.
 pub(super) fn register(state_dir: &Path, origin_pid: u32) -> std::io::Result<()> {
-    let _guard = lock_registry(Duration::from_millis(500))?;
+    let budget = Duration::from_millis(500);
+    let mutex = registry_mutex(state_dir, budget)?;
+    let _guard = mutex
+        .lock_for(Deadline::after(budget), Duration::from_secs(1))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?;
     let mut set = load(state_dir);
     if set.insert(origin_pid) {
         save(state_dir, &set)?;
@@ -89,7 +111,11 @@ pub(super) fn register(state_dir: &Path, origin_pid: u32) -> std::io::Result<()>
 /// `live_origins` is the set of originator PIDs currently present on
 /// CLUD-tagged processes (the sweep already enumerates these).
 pub(super) fn prune(state_dir: &Path, live_origins: &BTreeSet<u32>) {
-    let Ok(_guard) = lock_registry(Duration::from_millis(25)) else {
+    let budget = prune_lock_budget();
+    let Ok(mutex) = registry_mutex(state_dir, budget) else {
+        return;
+    };
+    let Ok(_guard) = mutex.lock_for(Deadline::after(budget), Duration::from_secs(1)) else {
         return;
     };
     let set = load(state_dir);
@@ -171,5 +197,38 @@ mod tests {
         register(tmp.path(), 200).unwrap();
         prune(tmp.path(), &BTreeSet::from([100, 200, 300]));
         assert_eq!(load(tmp.path()), BTreeSet::from([100, 200]));
+    }
+
+    #[test]
+    fn prune_in_one_dir_is_not_blocked_by_contention_in_another_dir() {
+        let dir_a = TemporaryDirectory::new().unwrap();
+        let dir_b = TemporaryDirectory::new().unwrap();
+        register(dir_a.path(), 10).unwrap();
+        register(dir_b.path(), 100).unwrap();
+        register(dir_b.path(), 200).unwrap();
+        register(dir_b.path(), 300).unwrap();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let dir_a_path = dir_a.path().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let mutex = registry_mutex(&dir_a_path, Duration::from_secs(1)).unwrap();
+            let _guard = mutex
+                .lock_for(
+                    Deadline::after(Duration::from_secs(1)),
+                    Duration::from_secs(1),
+                )
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        prune(dir_b.path(), &BTreeSet::from([200]));
+        let after = load(dir_b.path());
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(after, BTreeSet::from([200]));
     }
 }

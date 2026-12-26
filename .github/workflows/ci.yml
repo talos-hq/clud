@@ -983,6 +983,9 @@ jobs:
   # only (ci-full): it installs Claude Code from npm.
   # Linux-only, like integration: ci-test runs it, so validating a harness
   # change never needs ci-full's macOS and Windows targets (#2149).
+  # Sharded 3-way (matching test-linux-x64-integration, #3487) so Build (~25-32m)
+  # + Harness (~12m per shard vs ~34m unsharded) finishes comfortably inside
+  # GitHub's 60m merge-queue check timeout.
   test-linux-x64-harness:
     name: Test linux-x64 (harness)
     needs: [static, pool-builds, build-linux-x64]
@@ -993,6 +996,10 @@ jobs:
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
               || needs.static.outputs.run_linux_harness == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [py1of3, py2of3, py3of3]
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
@@ -1003,6 +1010,7 @@ jobs:
       runs-on: ubuntu-24.04
       runner-labels: ${{ needs.pool-builds.outputs.linux_x64_harness }}
       suite: harness
+      shard: ${{ matrix.shard }}
 
   build-windows-x64:
     name: Build windows-x64

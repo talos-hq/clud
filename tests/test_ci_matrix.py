@@ -170,6 +170,8 @@ def test_harness_suite_runs_in_extended_and_full_mode_and_is_gated():
     assert "needs.static.outputs.mode == 'extended'" in block
     assert "needs.static.outputs.mode == 'full'" in block
     assert "suite: harness" in block
+    assert "shard: [py1of3, py2of3, py3of3]" in block
+    assert "shard: ${{ matrix.shard }}" in block
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "- test-linux-x64-harness" in gate
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")

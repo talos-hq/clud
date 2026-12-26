@@ -75,10 +75,12 @@ fn watch_registration_acks_before_initial_scan_and_discovers_matching_child() {
     }))
     .unwrap();
     assert!(matches!(
-        reply_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        reply_rx
+            .recv_timeout(crate::test_env::scaled(Duration::from_secs(1)))
+            .unwrap(),
         GcReply::WatchOk
     ));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::test_env::scaled(Duration::from_secs(5));
     loop {
         let (list_tx, list_rx) = mpsc::sync_channel(1);
         tx.send(RegistryMsg::Op(GcRequestMsg {
@@ -94,7 +96,7 @@ fn watch_registration_acks_before_initial_scan_and_discovers_matching_child() {
         // try again. Unwrapping it instead turned a loaded runner into a hard
         // `Err(Timeout)` panic while seconds of budget remained.
         if matches!(
-            list_rx.recv_timeout(Duration::from_secs(1)),
+            list_rx.recv_timeout(crate::test_env::scaled(Duration::from_secs(1))),
             Ok(GcReply::ListOk { rows }) if rows.len() == 1 && rows[0].path.ends_with("agent-zz")
         ) {
             break;

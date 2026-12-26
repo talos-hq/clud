@@ -96,3 +96,26 @@ def test_run_in_terminal_gives_the_child_a_tty_and_the_require_flag(
     assert rc == 3
     assert "tty True" in out
     assert "flag 1" in out
+
+
+def test_run_in_terminal_scales_default_timeout_with_env_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default PTY test timeout must stretch when CLUD_TEST_TIMEOUT_SCALE > 1."""
+    now = [100.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    class _SlowPty(FakeConPty):
+        def read_text(self, timeout: float | None = None) -> str:
+            now[0] += 30.0
+            if now[0] >= 220.0:
+                self.code = 0
+            raise TimeoutError
+
+    fake = _SlowPty([], code=None)
+    monkeypatch.setattr(run_bundle, "PseudoTerminalProcess", lambda *_a, **_k: fake)
+    monkeypatch.setattr(run_bundle.time, "monotonic", fake_monotonic)
+    # 120s exceeds the unscaled 60s default, so scale=6 (360s) must let it succeed.
+    assert run_in_terminal(["harness"], {"CLUD_TEST_TIMEOUT_SCALE": "6"}) == 0
