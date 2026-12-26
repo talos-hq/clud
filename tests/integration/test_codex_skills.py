@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 pytestmark = pytest.mark.integration
@@ -107,8 +108,6 @@ def test_install_assets_with_open_destination(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
     """An exclusive Windows reader can deny replacement, never expose a partial write."""
-    import sys
-
     path = tmp_path / ".claude/skills/grind/SKILL.md"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"")
@@ -117,7 +116,7 @@ def test_install_assets_with_open_destination(
         result = process.run(command, capture_output=True, env=mock_env, timeout=30)
         assert reader.read() == b""
         if result.returncode:
-            assert sys.platform == "win32", result.stderr
+            assert IS_WINDOWS, result.stderr
             assert path.read_bytes() == b""
         assert list(path.parent.iterdir()) == [path]
     result = process.run(command, capture_output=True, env=mock_env, timeout=30)

@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.integration._daemon_helpers import daemon_env, wait_for_file
 
 pytestmark = pytest.mark.integration
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX recording harness")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording harness")
 @pytest.mark.parametrize(
     ("argv", "stdin"),
     [
