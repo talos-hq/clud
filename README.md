@@ -1040,7 +1040,7 @@ clud wasm hello.wasm --invoke _start
 
 ```bash
 bash build                  # Build dev wheel (Rust binary + Python package)
-bash lint                   # Lint (Ruff, basedpyright, repo guards, then `soldr lint`)
+bash lint                   # Lint (basedpyright, repo guards, then every other linter through `soldr lint`)
 bash test                   # Unit tests (Rust + Python)
 bash test --integration     # Include integration tests with mock agents
 ```

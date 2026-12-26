@@ -1,5 +1,5 @@
-"""Lint orchestrator for clud: Ruff, basedpyright and the repo guards, and
-`soldr lint` for shellcheck, rustfmt, Clippy and Dylint."""
+"""Lint orchestrator for clud: basedpyright and the repo guards, and `soldr lint`
+for Ruff, shellcheck, rustfmt, Clippy and Dylint."""
 
 from __future__ import annotations
 
@@ -19,18 +19,20 @@ def run(cmd: list[str]) -> int:
     return process.run(cmd, cwd=ROOT, env=clean_env()).returncode
 
 
-def shellcheck_argv(soldr: str, *, fmt: bool) -> list[str]:
-    """Only the shellcheck step of `soldr lint`; `fmt` adds rustfmt.
+# `soldr lint` steps that need no compile, by their `--only` names. soldr rejects
+# a name that matches no planned step, so a renamed step fails instead of passing.
+STATIC_TOOL_STEPS = ("python: ruff format", "python: ruff check", "shell: shellcheck")
 
-    soldr rejects an `--only` name that matches no planned step, so a renamed
-    step fails here instead of passing unchecked.
-    """
-    only = ["--only", "shell: shellcheck", *(["--only", "fmt"] if fmt else [])]
+
+def static_tools_argv(soldr: str, *, fmt: bool) -> list[str]:
+    """Only the no-compile steps of `soldr lint`; `fmt` adds rustfmt."""
+    steps = (*STATIC_TOOL_STEPS, "fmt") if fmt else STATIC_TOOL_STEPS
+    only = [arg for step in steps for arg in ("--only", step)]
     return [soldr, "lint", "rust", "--check", "--host-only", *only]
 
 
 def rust_lint_argv(soldr: str, host_only: bool) -> list[str]:
-    """shellcheck, rustfmt, Clippy and Dylint through `soldr lint` (#2370).
+    """Ruff, shellcheck, rustfmt, Clippy and Dylint through `soldr lint` (#2370).
 
     `soldr lint rust` reads `[workspace.metadata.soldr].targets`, prepares each
     sysroot and runs Clippy with warnings denied on every workspace target, once
@@ -49,11 +51,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
 
     `--static-only` skips Clippy and Dylint. `--attested-rustfmt` drops rustfmt
     from such a run, for the `py-static` lane whose sibling `rust` lane covers
-    it. `--within-soldr-lint` means one `soldr lint` runs shellcheck and
-    rustfmt, so only the Python tools and the repo guards are left: Cargo.toml's
-    `extra` and CI's one `lint` job, which runs those first, before any Rust
-    toolchain exists, then a single `soldr lint rust --check --cross-dylint`
-    for everything else on every declared target.
+    it. `--within-soldr-lint` means one `soldr lint` runs every tool step, so
+    only basedpyright and the repo guards are left: Cargo.toml's `extra` and
+    CI's one `lint` job, which runs those first, before any Rust toolchain
+    exists, then a single `soldr lint rust --check --cross-dylint` for
+    everything else on every declared target.
 
     `bash lint` (local, no flags) runs everything.
     Clippy runs on the host and then on every target `Cargo.toml` declares
@@ -65,7 +67,6 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     argv = list(sys.argv[1:] if argv is None else argv)
     static_only = "--static-only" in argv
     host_only = "--host-only" in argv
-    skip_python_tools = "--skip-python-tools" in argv
     within_soldr_lint = "--within-soldr-lint" in argv
 
     from ci.env import activate
@@ -91,23 +92,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 1
 
     # Ordered cheapest-first (GEN-036) so the common failure reds out soonest:
-    # Ruff check + format (~1s), shellcheck -S info (~1s), basedpyright (~10s),
-    # repo source greps, and only then a compile.
-    if not skip_python_tools:
-        if run([sys.executable, "-m", "ruff", "check", "src", "tests", "ci"]) != 0:
-            return 1
-        # The complexity ratchet (zackees/ci.yml#229, PY-004) covers every tracked
-        # Python file, not just the three trees above: bench/, installer/ and the
-        # bundled tool assets carry C901 noqa baselines too.
-        if run([sys.executable, "-m", "ruff", "check", "--select", "C901", "."]) != 0:
-            return 1
-        if run([sys.executable, "-m", "ruff", "format", "--check", "src", "tests", "ci"]) != 0:
-            return 1
+    # Ruff and shellcheck (~2s), basedpyright (~10s), repo source greps, and only
+    # then a compile.
     if static_only and soldr and not within_soldr_lint:
         fmt = "--attested-rustfmt" not in argv
-        if run_soldr_lint(shellcheck_argv(soldr, fmt=fmt)) != 0:
+        if run_soldr_lint(static_tools_argv(soldr, fmt=fmt)) != 0:
             return 1
-    if not skip_python_tools and run([sys.executable, "-m", "basedpyright"]) != 0:
+    if run([sys.executable, "-m", "basedpyright"]) != 0:  # ci-lint: allow GEN-039 needs .venv
         return 1
     if check_banned_imports() != 0:
         return 1

@@ -16,9 +16,10 @@ target-scoped Cargo/cc-rs/linker env, then `soldr build --target <triple>`
 links against it.
 
 The link-producing `build` verb goes through `soldr build`, wheels go through
-`soldr wheel` (#2139), and clippy, `cargo test --no-run` and doc tests go
-through `soldr cargo <verb> --target <triple>`, the target hooks setup-soldr
-advertises for every canonical triple (setup-soldr#443, #648). Neither path
+`soldr wheel` (#2139), and `cargo test --no-run` and doc tests go through
+`soldr cargo <verb> --target <triple>`, the target hooks setup-soldr
+advertises for every canonical triple (setup-soldr#443, #648). Clippy is not
+run here: every linter goes through `soldr lint`. Neither path
 reconstructs compiler, SDK or linker state: `soldr prepare` exported it, and
 `crates/clud-bin/build.rs` links `advapi32` on Windows without mutating global
 RUSTFLAGS.

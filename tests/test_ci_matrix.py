@@ -254,7 +254,7 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
 def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     import tomllib
 
-    sha = "d9f7f1d4129e3ee624cc12e621233dbff9d461ee"
+    sha = "699b5093db7dadc1afc682e7a53d8bdaba6b0505"
     text = CI_YML.read_text(encoding="utf-8")
     pin = f"forge-ci/ci.yml@{sha}"
     precheck = f"uvx --from git+https://github.com/{pin} ci-lint precheck --local --repo ."
@@ -268,10 +268,11 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     assert "auto-tag" in janitor
     assert "release-drift-alarm" in janitor
 
-    # CT-004: every forge-ci/ci.yml pin across workflows must stay in sync with ci.toml.
+    # CT-004: every ci-lint pin across workflows must stay in sync with ci.toml.
+    # `pool-select` has its own pin: the Dell runners allowlist that commit.
     for workflow in sorted(CI_YML.parent.glob("*.yml")):
         wf_text = workflow.read_text(encoding="utf-8")
-        found_shas = set(re.findall(r"forge-ci/ci\.yml(?:/[^\s@]+)?@([0-9a-f]{40})", wf_text))
+        found_shas = set(re.findall(r"forge-ci/ci\.yml@([0-9a-f]{40})", wf_text))
         assert found_shas <= {sha}, f"{workflow.name} has stale forge-ci/ci.yml pins: {found_shas}"
         for match in re.finditer(
             r"repository:\s*forge-ci/ci\.yml\n\s+ref:\s*([0-9a-f]{40})", wf_text
@@ -280,6 +281,7 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
 
     ci_toml_text = (CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8")
     # Fleet policy alignment (forge-ci/ci.yml#709 / #710, talos-hq/clud#3501).
+    assert "GEN-039" in ci_toml_text
     assert "GEN-041" in ci_toml_text
     assert "GEN-042" in ci_toml_text
     ci_toml = tomllib.loads(ci_toml_text)
@@ -674,13 +676,7 @@ _LINT_COMMANDS = re.compile(
 )
 
 #: The static half of `lint`, in order. Each command runs exactly once.
-STATIC_LINT_COMMANDS = (
-    ".venv/bin/python -m ruff check src tests ci",
-    ".venv/bin/python -m ruff check --select C901 .",
-    ".venv/bin/python -m ruff format --check src tests ci",
-    ".venv/bin/python -m basedpyright",
-    ".venv/bin/python ci/lint.py --static-only --within-soldr-lint --skip-python-tools",
-)
+STATIC_LINT_COMMANDS = (".venv/bin/python ci/lint.py --static-only --within-soldr-lint",)
 
 
 def _ci_jobs() -> dict:

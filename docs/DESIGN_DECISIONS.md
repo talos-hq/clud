@@ -9614,10 +9614,10 @@ into the merge queue on the first green required check.
 **Context:** Lint commands were spelled out in `ci.yml`, `ci/lint.py`,
 `ci/attest.py` and `clud gate`: `soldr cargo fmt`, Clippy, Dylint. Each copy
 could drift in flags or scope from what `soldr lint` checks
-(forge-ci/soldr#5337). shellcheck had the same problem.
+(forge-ci/soldr#5337). Ruff and shellcheck had the same problem.
 
-**Decision:** `soldr lint` is the only caller of rustfmt, Clippy, Dylint and
-shellcheck. Ruff and basedpyright are exceptions and stay in `ci/lint.py`. The
+**Decision:** `soldr lint` is the only caller of rustfmt, Clippy, Dylint, Ruff
+and shellcheck. basedpyright is the one exception and stays in `ci/lint.py`. The
 `dylints/*` crates, which sit outside the workspace, are formatted by `soldr
 lint rust --check --host-only --only fmt` run in their own directory. `clud
 gate` runs `soldr lint rust --check --host-only` in a Rust repository.
@@ -9629,16 +9629,22 @@ itself unless the lint table already runs `ruff check`: a Python repository need
 not have soldr, and `soldr lint python` also enforces formatting, import order
 and basedpyright, which that repository never asked for.
 
-Ruff stays direct because the shared policy check in `CI OK` (GEN-004,
-GATE-020) looks for literal Ruff commands and does not read soldr's Python step.
-basedpyright stays direct because it resolves third-party imports in `.venv`: a
-paired worker replays the same `soldr lint` step list without that directory,
-and `--skip` or `--only` turns the delegation off.
+soldr can run one `ruff check` and one `ruff format` over one list of paths, so
+the narrower scopes live in `pyproject.toml`: outside `src`, `tests` and `ci`,
+per-file ignores leave only C901, and `[tool.ruff.format] exclude` skips the
+trees that were never formatted. A new top-level directory is therefore
+formatted by default. basedpyright stays out because it resolves third-party
+imports in `.venv`: a paired worker replays the same `soldr lint` step list
+without that directory, so every import would be an error there, and `--skip`
+or `--only` turns the delegation off.
+
+GEN-039 in the pinned ci-lint checker fails `CI OK` on a new direct call.
 
 **Consequences:** `clud gate lint` runs only rustfmt and Clippy in a Rust
 repository without a `[workspace.metadata.soldr.lint]` table, as before, and all
 of `soldr lint` in one that has it, because those steps are the repository's own
 choice. `--host-only` keeps declared cross targets out in both cases.
 `_build-target.yml` has no lint-only call left, so its `clippy` and `attested`
-inputs and the pass marker are gone. The hosted `lint` job reports a shellcheck
-failure after toolchain setup instead of before it.
+inputs and the pass marker are gone. The hosted `lint` job reports a Ruff or
+shellcheck failure after toolchain setup instead of before it. The Ruff and
+shellcheck versions are pinned in `Cargo.toml` only.

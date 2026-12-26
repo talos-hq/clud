@@ -37,7 +37,7 @@ def test_declared_targets_cover_all_shipped_lanes() -> None:
 
 def test_soldr_lint_runs_the_dylint_libraries() -> None:
     lint_meta = _soldr_metadata()["lint"]
-    assert lint_meta["steps"] == ["shell", "fmt", "clippy", "dylint"]
+    assert lint_meta["steps"] == ["python", "shell", "fmt", "clippy", "dylint"]
     assert lint_meta["dylint_targets"] == ["all-targets"]
 
 
@@ -68,7 +68,12 @@ def test_rust_lints_go_through_soldr_lint_for_every_target() -> None:
     assert lint.rust_lint_argv("/bin/soldr", host_only=True) == [*argv, "--host-only"]
 
 
-SHELL = ["lint", "rust", "--check", "--host-only", "--only", "shell: shellcheck"]
+STATIC = ["lint", "rust", "--check", "--host-only"]
+TOOLS = [
+    *("--only", "python: ruff format"),
+    *("--only", "python: ruff check"),
+    *("--only", "shell: shellcheck"),
+]
 
 
 @pytest.mark.parametrize(
@@ -76,29 +81,37 @@ SHELL = ["lint", "rust", "--check", "--host-only", "--only", "shell: shellcheck"
     [
         ([], [["lint", "rust", "--check"]]),
         (["--host-only"], [["lint", "rust", "--check", "--host-only"]]),
-        (["--static-only"], [[*SHELL, "--only", "fmt"]]),
+        (["--static-only"], [[*STATIC, *TOOLS, "--only", "fmt"]]),
         # The `rust` attestation lane covers rustfmt for the `py-static` lane.
-        (["--static-only", "--attested-rustfmt"], [SHELL]),
-        # An enclosing or following `soldr lint` runs both.
+        (["--static-only", "--attested-rustfmt"], [[*STATIC, *TOOLS]]),
+        # An enclosing or following `soldr lint` runs every tool.
         (["--static-only", "--within-soldr-lint"], []),
     ],
 )
-def test_every_mode_checks_shell_and_formatting_through_soldr_lint(
+def test_every_mode_runs_the_tools_through_soldr_lint(
     monkeypatch: pytest.MonkeyPatch, args: list[str], expected: list[list[str]]
 ) -> None:
     ran: list[list[str]] = []
+    direct: list[list[str]] = []
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
-    monkeypatch.setattr(lint, "run", lambda _argv: 0)
+    monkeypatch.setattr(lint, "run", lambda argv: direct.append(argv[1:]) or 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
     assert lint.main(args) == 0
     assert ran == expected
+    assert direct == [["-m", "basedpyright"]]
     monkeypatch.setattr(lint, "run_soldr_lint", lambda _argv: 1)
     assert lint.main(args) == (1 if expected else 0)
 
 
-def test_shellcheck_is_pinned_once_in_the_soldr_lint_table() -> None:
-    shell = _soldr_metadata()["lint"]["shell"]
-    assert re.fullmatch(r"[\d.]+", shell["version"])
-    assert shell["severity"] == "info"
-    assert "shellcheck" not in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+def test_ruff_and_shellcheck_are_pinned_once_in_the_soldr_lint_table() -> None:
+    table = _soldr_metadata()["lint"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", table["python"]["ruff"]["version"])
+    assert re.fullmatch(r"[\d.]+", table["shell"]["version"])
+    assert table["shell"]["severity"] == "info"
+    # basedpyright needs `.venv`; ci/lint.py runs it (DD-257).
+    assert table["python"]["basedpyright"] == {"mode": "off"}
+    assert "paths" not in table["python"], "C901 covers every tracked Python file"
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "ruff>=" not in pyproject
+    assert "shellcheck-py" not in pyproject
