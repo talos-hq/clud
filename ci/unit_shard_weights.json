@@ -131,7 +131,6 @@
   "tests/test_large_file_guard.py": 0.05,
   "tests/test_launch_rm_policy.py": 0.16,
   "tests/test_ledger_writer_guard.py": 0.48,
-  "tests/test_lint_readonly_preflight.py": 0.01,
   "tests/test_lint_windows.py": 0.0,
   "tests/test_local_ci_budget.py": 0.01,
   "tests/test_manual_windows_probes.py": 0.01,

@@ -118,4 +118,5 @@ def test_integrator_runs_the_multi_platform_lint_gate_before_verification() -> N
     assert "3b. **Multi-platform lint gate, required before every push" in text
     assert text.index("3b. **Multi-platform") < text.index("4. **Verify.**")
     assert "[workspace.metadata.soldr].targets" in text
-    assert "soldr dylint --all -- --workspace --all-targets --target <triple>" in text
+    assert "soldr lint rust --check --cross-dylint" in text
+    assert "soldr dylint" not in text

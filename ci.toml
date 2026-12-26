@@ -121,9 +121,6 @@ uv         = { via = "setup-uv",                max = "5MB",    per = "platform"
 # Only `main` pushes save them; every other run restores read-only.
 venv-build = { prefix = "venv-build-", max = "80MB",  lockfile = true, per = "none",     evict = "lru" }
 venv-exec  = { prefix = "venv-exec-",  max = "120MB", lockfile = true, per = "platform", evict = "lru" }
-# Pass markers (#2078): empty entries keyed by a lane's input digest; the
-# key is the only metadata. One per lane per passing tree, LRU-trimmed.
-pass-v1    = { prefix = "pass-v1-",    max = "1MB",   min = "0B", per = "platform", evict = "lru" }
 # setup-soldr's verdict ledger (zackees/soldr#3894, #2083): ~230 B pass
 # records and per-job key manifests.
 soldr-verdict          = { prefix = "soldr-verdict-v1-",          max = "1MB", min = "0B", per = "none", evict = "lru" }
@@ -292,6 +289,13 @@ pre-prune = true
 # ci-lint's SEC-002 publisher predicate (Signal pool-select, Forge artifact
 # transfer, GitHub Pages deploy-pages, Azure Trusted Signing, and `publish-pypi`).
 # Top-level permissions in every workflow remain <= { contents: read, actions: read }.
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/_build-target.yml"
+reason  = "jobs.build mints scoped GitHub OIDC tokens for Azure Trusted Signing and ephemeral artifacts.forge-ci.com bundle uploads"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
 [[exceptions]]
 rule    = "SEC-002"
 path    = ".github/workflows/_run-tests.yml"

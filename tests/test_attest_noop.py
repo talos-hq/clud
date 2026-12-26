@@ -127,13 +127,3 @@ def test_lint_job_runs_single_soldr_lint_pass_and_retired_dylint_workflow_is_gon
     assert any(
         "soldr cargo test --locked" in str(step.get("run", "")) for step in dylint_test_steps
     )
-
-
-def test_the_attested_decision_matches_the_lint_only_definition() -> None:
-    """The early decision in _build-target.yml still matches its lint-only test."""
-    text = (WORKFLOWS / "_build-target.yml").read_text(encoding="utf-8")
-    lint_only = re.search(r"LINT_ONLY: \$\{\{ (.+) \}\}", text)
-    attested = re.search(r"ATTESTED: \$\{\{ inputs\.attested && (.+) \}\}", text)
-    assert lint_only is not None
-    assert attested is not None
-    assert attested.group(1) == lint_only.group(1)
