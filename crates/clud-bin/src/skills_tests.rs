@@ -1956,3 +1956,113 @@ fn clud_meta_issue_skill_installs_across_harnesses_and_preserves_user_edits() {
         "# custom meta-issue skill\n"
     );
 }
+
+/// #3496: `clud-step-back` must trigger early on slow CI / release failures,
+/// query failure history proactively via `ghd`, dispatch a full-sweep fixer
+/// subagent across the repo, and embed the codified Relaxed Merge Rules.
+#[test]
+fn clud_step_back_enforces_ghd_queries_full_sweep_fixer_and_relaxed_merge_rules() {
+    let flat = flattened("clud-step-back");
+    for required in [
+        "Early Circuit-Breaker for Slow CI & Release Runs",
+        "startup_failure",
+        "Auto Release",
+        "ci-full",
+        "> 15m",
+        "ghd gh run list",
+        "ghd gh run view",
+        "ghd pr view",
+        "ghd api graphql",
+        "github/ci_flake_scan.py",
+        "github/ci_failure_report.py",
+        "full-sweep fixer subagent",
+        "grep the entire repository",
+        "Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes",
+        "Routine CI only",
+        "--coderabbit-wait 0",
+        "Fix the whole class once",
+    ] {
+        assert!(
+            flat.contains(required),
+            "clud-step-back skill missing required #3496 guidance: {required:?}"
+        );
+    }
+}
+
+/// #3497: `clud-fix-quick` and `clud-git` must codify Relaxed Merge Rules
+/// for CI-Unblocker / Flake-Sweep Fixes and cross-link DD-256.
+#[test]
+fn relaxed_merge_rules_codified_in_fix_quick_and_git_skills() {
+    let fix_quick = flattened("clud-fix-quick");
+    for required in [
+        "## CI-Unblocker / Flake-Fix Fast-Track",
+        "Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes",
+        "Routine CI only",
+        "never `ci-full`",
+        "Skip non-blocking ceremony",
+        "--coderabbit-wait 0",
+        "Fast-track merge",
+        "Fix the whole class once",
+        "DD-256",
+    ] {
+        assert!(
+            fix_quick.contains(required),
+            "clud-fix-quick missing required #3497 policy guidance: {required:?}"
+        );
+    }
+
+    let git = flattened("clud-git");
+    for required in [
+        "Relaxed Merge Rules",
+        "CI-Unblocker",
+        "Flake-Sweep",
+        "--coderabbit-wait 0",
+        "DD-256",
+    ] {
+        assert!(
+            git.contains(required),
+            "clud-git missing required #3497 policy cross-reference: {required:?}"
+        );
+    }
+}
+
+/// #3498: `clud-tag-release` and `grind-land` must break slow-release and
+/// recurring flake retry loops via `ghd` queries, `/clud-step-back`, full-sweep
+/// fixer subagents, and Relaxed Merge Rules.
+#[test]
+fn clud_tag_release_and_grind_land_break_slow_retry_and_flake_loops() {
+    let tag_release = flattened("clud-tag-release");
+    for required in [
+        "## Breaking Slow-Release Retry Loops",
+        "gh run rerun --failed",
+        "pool-select",
+        "expired Signal leases",
+        "ghd gh run list",
+        "ghd gh run view",
+        "/clud-step-back",
+        "full-sweep fixer subagent",
+        "Relaxed Merge Rules",
+    ] {
+        assert!(
+            tag_release.contains(required),
+            "clud-tag-release missing required #3498 guidance: {required:?}"
+        );
+    }
+
+    let grind_land = flattened("grind-land");
+    for required in [
+        "ghd gh run list",
+        "ghd gh run view",
+        "recurring flake cluster",
+        ">= 2",
+        "parallel shards",
+        "/clud-step-back",
+        "full-sweep",
+        "Relaxed Merge Rules",
+    ] {
+        assert!(
+            grind_land.contains(required),
+            "grind-land missing required #3498 guidance: {required:?}"
+        );
+    }
+}

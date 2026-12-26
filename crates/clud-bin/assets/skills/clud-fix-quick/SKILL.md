@@ -44,6 +44,30 @@ routine gate. Name the implementation and select the narrowest affected tier
 and local coverage gaps do not justify `ci-full` or `ci-windows`. Preserve
 routine checks and full nightly/release validation.
 
+## CI-Unblocker / Flake-Fix Fast-Track
+
+Urgent CI-unblocker and flake-sweep fixes (workflow parse errors, timeout-scale
+mismatches, deterministic test-harness races) follow the codified **Relaxed
+Merge Rules for CI-Unblocker / Flake-Sweep Fixes**
+([DD-256](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes)):
+
+1. **Routine CI only — never `ci-full`**: Never attach `ci-full` or unrelated
+   OS matrix labels unless native OS platform implementation code changed;
+   prove via focused local RED -> GREEN reproduction + scoped lint
+   (`bash lint --static-only` / `bash lint --host-only`) + routine CI.
+2. **Skip non-blocking ceremony**: Skip `/clud-review`, CodeRabbit wait
+   (`--coderabbit-wait 0`), optional/advisory checks, and draft parking when
+   mechanically proven by a focused RED -> GREEN test and `bash lint`.
+3. **Fast-track merge**: Push directly or merge immediately
+   (`gh pr merge --admin --squash --delete-branch`) wherever repository policy
+   and user authorization permit; on repos with mandatory branch
+   protection/merge queue, admit directly into the merge queue on the first
+   green required check (`pr_merge.py` / `gh pr merge --auto`) with zero extra
+   polling cycles.
+4. **Fix the whole class once, not one symptom per PR**: Grep the entire
+   repository for every sibling instance of the same flake/timeout/workflow
+   pattern before merging so one fast-tracked PR breaks the loop completely.
+
 ## Input
 
 - A GitHub issue URL or number — the task to implement.

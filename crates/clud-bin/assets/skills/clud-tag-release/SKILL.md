@@ -29,8 +29,9 @@ Other repositories with tag-triggered releases can use the manual fallback below
 3. Check both `<version>` and `v<version>` remote tags, release records and Auto
    Release runs bound to the landed SHA. Existing refs must never move. If a
    matching release or run exists, report its URL/status instead of dispatching
-   again. For a failed release, rerun that release or use its documented immutable
-   acceptance recovery; do not create another tag or publication.
+   again. For a failed release, first apply **Breaking Slow-Release Retry
+   Loops** below before considering any rerun or immutable acceptance recovery;
+   do not create another tag or publication.
 4. If main CI is queued/running, report its URL. If canceled (including queue
    overflow), rerun the original push run so its original event range and exact
    SHA receive verification. Do not substitute current main or a manual CI run.
@@ -38,6 +39,37 @@ Other repositories with tag-triggered releases can use the manual fallback below
    attempts failed, rerun the original main CI run/failed tagging job. It checks
    existing tag and run state before acting. A conflicting tag is a blocking
    error; report both SHAs without deletion, force updates or retagging.
+
+## Breaking Slow-Release Retry Loops
+
+On the **first** test failure, timeout, `startup_failure`, runner-load error,
+or workflow defect in `Auto Release` (or any slow release workflow):
+
+1. **Forbid blind slow-release re-dispatches and `gh run rerun --failed` on
+   `pool-select` workflows.** Rerunning failed jobs on `pool-select` workflows
+   reuses expired Signal leases, stranding jobs queued indefinitely (as
+   observed in `Auto Release` run `51738367916`). Never retry a 60–90 minute
+   release run hoping it will flake green.
+2. **Query recent release failure history proactively via `ghd`** (cached,
+   batched, rate-limit-safe):
+   ```bash
+   ghd gh run list -R <owner/repo> --workflow auto-release.yml --limit 15 \
+     --json databaseId,headBranch,event,status,conclusion,createdAt
+   ghd gh run view <run-id> -R <owner/repo> --json jobs \
+     --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | {name, conclusion, databaseId}]'
+   "$CLUD_EXE" tool run github/ci_flake_scan.py -- --repo <owner/repo> --workflow auto-release.yml --limit 15
+   "$CLUD_EXE" tool run github/ci_failure_report.py -- --repo <owner/repo> --run <run-id> --job <job-id>
+   ```
+3. **Activate `/clud-step-back` immediately** to dispatch a write-enabled
+   **full-sweep fixer subagent** that root-causes the failure, greps the
+   entire repository for every sibling occurrence of the same flake, timeout,
+   or workflow bug, and fixes all of them in one **RED -> GREEN** pass.
+4. **Land the fix under the codified Relaxed Merge Rules**
+   ([DD-256](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes):
+   routine CI only / never `ci-full`, skip non-blocking ceremony with
+   `--coderabbit-wait 0`, fast-track merge or direct queue admission on the
+   first green required check). Only **after** the root-cause fix is merged
+   should you re-dispatch or run immutable acceptance recovery.
 
 ## Explicit recovery and generic tag-driven repositories
 

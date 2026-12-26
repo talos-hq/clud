@@ -9553,6 +9553,62 @@ opts in with one line.
 **Consequences:** For such a PR the owner's receipt replaces the hosted lint
 run, so a false receipt would be caught on `main` rather than before the merge.
 
+## DD-256: proactive ghd flake-loop detection and Relaxed Merge Rules for CI-unblocker and flake-sweep fixes
+
+**Context:** During the #3399 release-stabilization effort, slow `Auto Release`
+and `ci-full` runs fell into degenerate 20–90 minute retry/wait loops over
+deterministic workflow defects, timeout-scale mismatches, and recurring test
+flakes (and `gh run rerun --failed` on `pool-select` workflows reused expired
+Signal leases, stranding jobs queued indefinitely). Waiting for `>= 3`
+fix-push-fail cycles or patching one symptom per PR burned hours of CI and
+operator time, whereas querying recent failure history proactively through
+`ghd` and dispatching a fixer subagent to sweep every sibling instance across
+the repository broke the loop in a single pass (#3495).
+
+**Decision:** Trigger `/clud-step-back` immediately on the first timeout,
+runner-load failure, `startup_failure`, or repeated job failure inside a slow
+workflow (`Auto Release`, `ci-full`, `schedule`, or any run `> 15m`), or on
+the 2nd failure/cancel/dispatch on the same PR/release; query recent workflow
+and job failure history proactively through `ghd` (`ghd gh run list`,
+`ghd gh run view`, `github/ci_flake_scan.py`, `github/ci_failure_report.py`);
+dispatch a write-enabled full-sweep fixer subagent to grep and fix every
+sibling occurrence across the repository in one RED -> GREEN pass; and land
+the resulting fix under the codified **Relaxed Merge Rules for CI-Unblocker /
+Flake-Sweep Fixes**:
+
+1. **Routine CI only — never `ci-full`**: Never attach `ci-full` or unrelated
+   OS matrix labels unless native OS platform implementation code changed;
+   prove via focused local RED -> GREEN reproduction + scoped lint
+   (`bash lint --static-only` / `bash lint --host-only`) + routine CI.
+2. **Skip non-blocking ceremony**: Skip `/clud-review`, CodeRabbit wait
+   (`--coderabbit-wait 0`), optional/advisory checks, and draft parking when
+   mechanically proven by a focused RED -> GREEN test and `bash lint`.
+3. **Fast-track merge**: Push directly or merge immediately
+   (`gh pr merge --admin --squash --delete-branch`) wherever repository policy
+   and user authorization permit; on repos with mandatory branch
+   protection/merge queue, admit directly into the merge queue on the first
+   green required check (`pr_merge.py` / `gh pr merge --auto`) with zero extra
+   polling cycles.
+4. **Fix the whole class once, not one symptom per PR**: Grep the entire
+   repository for every sibling instance of the same flake/timeout/workflow
+   pattern before merging so one fast-tracked PR breaks the loop completely.
+
+**Rationale:** Urgent flake-sweep and CI-unblocker defects are equivalent to
+compiler errors blocking every release and PR in the queue. Paying `ci-full`
+overhead or waiting on advisory review ceremony multiplies latency while the
+root defect continues failing other runs; conversely, mechanically proving
+the fix via a focused RED -> GREEN reproduction, repo-wide sibling sweep,
+scoped lint, and required routine CI keeps `main` safe without reintroducing
+slow-CI loops.
+
+**Consequences:** Bundled skills (`clud-step-back`, `clud-fix-quick`,
+`clud-git`, `clud-tag-release`, `grind-land`) carry and enforce these rules
+with guardrail tests in `crates/clud-bin/src/skills_tests.rs`. Branch
+protection, required checks, and merge-queue enforcement are never weakened
+silently: Rule 3 explicitly restricts `--admin` to repositories where policy
+and user authorization permit it, and routes protected/queued repos straight
+into the merge queue on the first green required check.
+
 ## DD-257: rustfmt, Clippy, Dylint and shellcheck run only through `soldr lint`
 
 **Context:** Lint commands were spelled out in `ci.yml`, `ci/lint.py`,

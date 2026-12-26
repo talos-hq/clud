@@ -58,14 +58,26 @@ fix what fails ([DD-205](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_
      (unresolved checks only; see [Reading CI status](https://github.com/zackees/clud/blob/main/docs/architecture/ci.md#reading-ci-status-without-flooding-context-2312)) and
      `clud tool run github/ci_failure_report.py -- --repo <github-repo> --run <run> --job <job>`
      for the failing job. Use the returned artifact and line-range continuation to inspect more.
-     **Red-base breaker (#2467):** compare each failing required job with
-     `<main>`'s latest `push` and `merge_group` runs (`gh run list --repo
-     <github-repo> --branch <main> --limit 5 --json databaseId,event,conclusion`,
-     then `gh run view --repo <github-repo> <id> --json jobs`). If the same job
-     fails there too, no diff can fix it: return `status=base_red` naming the
-     job and main's run, with no rerun. Otherwise return
-     `status=needs_fix` with the failing job and the relevant log lines in
-     `failure_log`.
+     **Red-base & recurring flake-cluster breaker (#2467, #3498):** query
+     recent runs and job outcomes through `ghd` (cached, batched,
+     rate-limit-safe):
+     `ghd gh run list -R <github-repo> --branch <main> --limit 15 --json databaseId,event,conclusion,createdAt`
+     and `ghd gh run view <id> -R <github-repo> --json jobs --jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | {name, conclusion, databaseId}]'`
+     (or `clud tool run github/ci_flake_scan.py -- --repo <github-repo> --limit 15`).
+     - If the same job fails on `<main>`'s latest `push` or `merge_group` runs
+       too, no PR diff can fix it: return `status=base_red` naming the job and
+       main's run, with no rerun.
+     - If `ghd` reveals a **recurring flake cluster** (`>= 2` recent runs or
+       `>= 2` parallel shards failing on the same test, timeout, or
+       runner-load error), do **not** retry blindly: activate `/clud-step-back`
+       and route to a **full-sweep** flake fixer subagent (grep and fix every
+       sibling instance across the repository in one RED -> GREEN pass) and
+       land the fix under the codified **Relaxed Merge Rules**
+       ([DD-256](https://github.com/talos-hq/clud/blob/main/docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes):
+       routine CI only / never `ci-full`, `--coderabbit-wait 0`, fast-track
+       queue admission on the first green check).
+     - Otherwise return `status=needs_fix` with the failing job and the
+       relevant log lines in `failure_log`.
    - `2` (new review activity): read the unresolved comments with
      `clud tool run github/pr_context.py -- --repo <github-repo> --pr <n>`, then continue with
      its `--section review-comments` / `--section reviews` offsets and the private snapshot.
