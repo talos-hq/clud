@@ -2386,10 +2386,10 @@ fn configure_launch_setup(args: &args::Args, launch: LaunchResolution, backend: 
             eprintln!("[clud] note: could not save global setup preference: {error}");
         }
     }
-    if matches!(setup_scope, launch_setup::LaunchSetupScope::Global) {
+    if !args.dry_run {
         let mut err = io::stderr().lock();
         if let Err(error) = launch_setup::run_setup(setup_scope, backend, args.verbose, &mut err) {
-            eprintln!("[clud] note: global setup failed: {error}");
+            eprintln!("[clud] note: launch setup failed: {error}");
         }
     }
     if args.verbose {

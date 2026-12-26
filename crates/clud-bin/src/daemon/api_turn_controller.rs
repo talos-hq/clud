@@ -218,6 +218,9 @@ pub(super) fn launch_claimed_turn_with_client_env(
             "claimed API turn is no longer current".to_string(),
         ));
     }
+    if let Some(harness) = crate::backend::Backend::from_settings_str(backend.as_str()) {
+        crate::launch_setup::prepare_worker_assets(harness);
+    }
     let overlay = plan.overlay;
     let resurrect_ctx = plan.resurrect_token.map(|token| ResurrectObserveContext {
         token,

@@ -1,17 +1,16 @@
 # Skill System
 
 Skills are slash-command playbooks (`/clud-issue`, `/clud-review`, etc.) that ship
-embedded inside the `clud` binary as compile-time string assets. Persistent
-skill installation happens only during global launch setup. Session-only
-launches do not write agent setup files.
+embedded inside the `clud` binary as compile-time string assets. Every real
+launch installs supported assets before the backend starts (DD-259).
+Dry runs do not install anything.
 
 Claude skills are written under `~/.claude/skills/`. Codex skills are
-written under `~/.codex/skills/`, mirroring Claude's layout (gated on
-`~/.codex` existing); clud-managed copies that an older build wrote to
-`~/.agents/skills/` are purged best-effort during Codex global setup without
+written under `~/.codex/skills/`, mirroring Claude's layout; clud-managed
+copies that an older build wrote to `~/.agents/skills/` are purged
+best-effort during Codex setup without
 touching Antigravity's skills. Antigravity skills are written under
-`~/.gemini/config/skills/` (Antigravity Priority 3 global discovery, gated on
-any Antigravity directory under `~/.gemini/`); clud never mutates
+`~/.gemini/config/skills/` (Antigravity Priority 3 global discovery); clud never mutates
 `~/.gemini/config/skills.json` (DD-049, DD-243).
 
 Each target in `SKILL_TARGETS` declares a `TargetPresence`, a skills directory,
@@ -84,12 +83,11 @@ Read to the installed grind router, using the install registry's absolute
 path and the router's directory for leaf paths. This avoids duplicating the
 router or placing its entire body on the process command line. It requires
 the Claude harness, a foreground interactive launch, Workflow and bundled
-grind agents. Missing capabilities or unreadable assets stop work. The CLI
-does not install persistent assets during session-only setup. Ordinary
+grind agents. Missing capabilities or unreadable assets stop work. Ordinary
 prompt invocation policies are unchanged. See
 [DD-180](../DESIGN_DECISIONS.md#dd-180-explicit-do-launches-render-the-goal-contract-before-the-harness).
 
-## Global Setup Flow
+## Launch Setup Flow
 
 `main()` resolves the backend, asks `launch_setup.rs` for a setup scope, and
 then builds the final `LaunchPlan`. If `~/.clud/settings.json` contains a
@@ -99,7 +97,7 @@ one-shot prompt launches default to session-only. Bare interactive launches can
 opt into global setup; choosing global persists that preference, while choosing
 session-only remains per-launch.
 
-When global setup is selected, `BundledSkillsAction` runs
+Under either scope, `BundledSkillsAction` runs
 `launch_setup::sync_global_skills_at()` for the selected target plus every
 sibling target already opted into `Global` in `~/.clud/settings.json`'s
 `launch_setup` map — a single pass with deduplicated `[clud] updated /<name>`
@@ -111,10 +109,9 @@ staleness drift:
   their `agents/openai.yaml`), writes missing/stale supported skills to
   `~/.codex/skills/`, and writes managed `agents/openai.yaml` policies for
   supported `ExplicitOnly` skills (`do`, `video-use`).
-- For Antigravity it writes the 28 capability-compatible skills into
-  `~/.gemini/config/skills/` when any Antigravity directory is present under
-  `~/.gemini/` (ignoring bare `~/.gemini/`), never writing `skills.json`.
-- For Claude it installs all 39 skills into `~/.claude/skills/` and refreshes
+- For Antigravity it writes compatible skills into `~/.gemini/config/skills/`,
+  never writing `skills.json`.
+- For Claude it installs supported skills into `~/.claude/skills/` and refreshes
   `~/.claude/{agents,workflows}/`.
 - Every target sync sweeps `PURGED_BUNDLED_SKILLS` out of *every* target's
   skills dir, so a retired skill disappears even if the user switched harnesses.
@@ -127,7 +124,8 @@ only one of them writes to an existing file:
 | On-disk state | Action | Report field |
 |---|---|---|
 | Missing | Write the embedded copy | `installed` |
-| Marker stripped (user-owned) | Never touched — deleting `managed-by: clud` is how a user claims a copy | `skipped_existing` |
+| Empty | Repair an interrupted installation | `refreshed` |
+| Nonempty, marker stripped (user-owned) | Never touched — deleting `managed-by: clud` is how a user claims a copy | `skipped_existing` |
 | Marker present, semantically stale | Overwrite with the embedded copy | `refreshed` |
 | Current (modulo whitespace) | **No write at all** | `skipped_existing` |
 

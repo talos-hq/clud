@@ -334,8 +334,8 @@ impl HarnessSetupAction for BundledSkillsAction {
         self.backend
     }
 
-    fn supports(&self, scope: LaunchSetupScope) -> bool {
-        matches!(scope, LaunchSetupScope::Global)
+    fn supports(&self, _scope: LaunchSetupScope) -> bool {
+        true
     }
 
     fn run(&self, ctx: &mut SetupContext<'_>) -> Result<(), SetupError> {
@@ -435,12 +435,29 @@ pub fn setup_actions() -> Vec<Box<dyn HarnessSetupAction>> {
     ]
 }
 
+/// Daemon-created sessions may not have passed through CLI setup. Never
+/// replay global hooks or preference selection in the worker.
+pub(crate) fn prepare_worker_assets(backend: Backend) {
+    if let Err(error) = run_setup(
+        LaunchSetupScope::SessionOnly,
+        backend,
+        false,
+        &mut io::stderr(),
+    ) {
+        eprintln!("[clud] note: installing bundled assets failed: {error}");
+    }
+}
+
 pub fn run_setup(
     scope: LaunchSetupScope,
     backend: Backend,
     verbose: bool,
     out: &mut dyn Write,
 ) -> Result<SetupReport, SetupError> {
+    // Remote sessions seed their isolated config, never the host home.
+    if crate::remote_connect::proxy::active() {
+        return Ok(SetupReport::default());
+    }
     let home = crate::home::user_home().ok_or(SetupError::NoHomeDir)?;
     run_setup_at(&home, scope, backend, verbose, out)
 }
@@ -452,10 +469,6 @@ pub fn run_setup_at(
     verbose: bool,
     out: &mut dyn Write,
 ) -> Result<SetupReport, SetupError> {
-    if matches!(scope, LaunchSetupScope::SessionOnly) {
-        return Ok(SetupReport::default());
-    }
-
     let mut report = SetupReport::default();
     let mut ctx = SetupContext { home, verbose, out };
     for action in setup_actions() {
@@ -733,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn session_only_setup_does_not_write_agent_home_files() {
+    fn session_only_installs_supported_skills_without_preferences_or_hooks() {
         let home = TemporaryDirectory::new().unwrap();
         fs::create_dir_all(home.path().join(".claude")).unwrap();
         fs::create_dir_all(home.path().join(".codex")).unwrap();
@@ -748,7 +761,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(report.ran.is_empty());
+        assert_eq!(report.ran, ["bundled-skills"]);
+        let skills = skills::target_spec(SkillTarget::Codex).skills_dir(home.path());
+        assert!(skills.join("do/SKILL.md").is_file());
+        assert!(!skills.join("grind").exists());
+        assert!(!home.path().join(".codex/hooks.json").exists());
         assert!(!home.path().join(".agents").exists());
         assert!(!home.path().join(".claude/skills").exists()); // skill-source-lint: allow (asserts install state, not a writer)
         assert!(!home.path().join(".clud").exists());

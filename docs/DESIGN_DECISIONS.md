@@ -9667,3 +9667,23 @@ the tool list is already fixed. Interactive delegation can consume additional
 Codex requests; the restriction remains where no user is present to supervise
 it, and child agents continue to route through the loopback Codex bridge
 overlay with ambient Anthropic keys scrubbed.
+
+## DD-259: Skill availability is independent of launch preferences (#3513)
+
+**Context.** The session-only default from #242 left even bare interactive
+launches without slash commands. Plugin namespaces cannot supply plain names
+and the agents and workflows that grind needs.
+
+**Decision.** Superseding the scope and presence gates in DD-013, DD-039 and
+DD-243, every real launch installs the effective harness’s supported bundle
+before spawning it, creating that config root if necessary. Only existing,
+globally opted-in siblings are refreshed. Scope still gates preferences and
+Codex hook actions. Dry runs never install. Remote sessions seed only their
+isolated root. Setup installs the selected bundle; install-assets repairs
+existing targets. Launch failures to install are nonfatal and reported.
+
+**Consequences.** Concurrent launches publish complete files by atomic rename.
+An empty skill is damaged; nonempty unmarked files remain user-owned. As with
+previous global sync, the launching binary supplies its matching managed
+assets even on downgrade: mixing newer workflow instructions with an older
+runtime is less predictable than refreshing on a version switch.

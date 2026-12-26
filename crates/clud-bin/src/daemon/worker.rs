@@ -282,6 +282,7 @@ fn start_worker_session_with_board(
     spec: &WorkerLaunchSpec,
     shared: &Arc<WorkerShared>,
 ) -> Result<StartedWorkerSession, String> {
+    crate::launch_setup::prepare_worker_assets(spec.plan.backend);
     let board_identity = resolve_worker_board_identity(session_id, &spec.client_env);
     let board_presence = WorkerBoardPresence::start(
         state_dir,
