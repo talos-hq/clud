@@ -197,7 +197,7 @@ jobs:
       needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
       (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
     runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 pool-select@cae6f67e (#674) pending forge-quick allowlist rollout
-    timeout-minutes: 2
+    timeout-minutes: 5
     permissions:
       id-token: write
     outputs:
