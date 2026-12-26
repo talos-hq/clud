@@ -240,6 +240,37 @@ fn cache_warn_bytes_defaults_and_parses() {
     );
 }
 
+/// #3521: `repo_docs.warn_bytes` defaults to 16 KiB, `0` disables, malformed falls back.
+#[test]
+fn repo_docs_warn_bytes_defaults_and_parses() {
+    use crate::repo_doc_guard::DEFAULT_WARN_BYTES;
+    assert_eq!(DEFAULT_WARN_BYTES, 16 * 1024);
+    let home = TemporaryDirectory::new().unwrap();
+    assert_eq!(
+        load_repo_docs_warn_bytes_at(home.path()).unwrap(),
+        DEFAULT_WARN_BYTES
+    );
+    assert_eq!(
+        peek_repo_docs_warn_bytes_at(home.path()),
+        DEFAULT_WARN_BYTES
+    );
+    for (doc, want) in [
+        (json!({}), DEFAULT_WARN_BYTES),
+        (json!({"repo_docs": {"warn_bytes": 0}}), 0),
+        (json!({"repo_docs": {"warn_bytes": 24_576}}), 24_576),
+        (
+            json!({"repo_docs": {"warn_bytes": "16384"}}),
+            DEFAULT_WARN_BYTES,
+        ),
+        (json!({"repo_docs": {"warn_bytes": -1}}), DEFAULT_WARN_BYTES),
+        (json!({"cache": {"warn_bytes": 7}}), DEFAULT_WARN_BYTES),
+    ] {
+        assert_eq!(repo_docs_warn_bytes_from(&doc), want, "{doc}");
+    }
+    let seeded = seeded_global_settings_document();
+    assert_eq!(seeded["repo_docs"]["warn_bytes"], json!(DEFAULT_WARN_BYTES));
+}
+
 /// #1691 (DD-145): the uv cache size cap defaults to 32 GiB, `0` disables
 /// it, a malformed value falls back to the default, and it is seeded.
 #[test]

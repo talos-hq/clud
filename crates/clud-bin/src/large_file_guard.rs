@@ -61,7 +61,7 @@ impl ColorMode {
         }
     }
 
-    fn for_stderr() -> Self {
+    pub(crate) fn for_stderr() -> Self {
         use std::io::IsTerminal;
         Self::decide(
             std::io::stderr().is_terminal(),
