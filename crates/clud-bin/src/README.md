@@ -792,6 +792,16 @@ Platform glue:
   `--format='%(objectsize)'` / `ls-tree`, which are 3-12x slower and can
   trigger a network fetch on a partial clone:
   [DD-022](../../../docs/DESIGN_DECISIONS.md#dd-022-the-large-file-guard-reads-the-git-index-in-process-not-the-worktree).
+- `repo_doc_guard.rs` - sub-millisecond startup and `clud doctor` guard for
+  oversized or divergent repo instruction docs (`AGENTS.md`, `CLAUDE.md`,
+  `CODEX.md`, #3521). Runs on default launches via `emit_launch_notices`
+  (outside iteration loops, single-buffer locked stderr write) and surfaces in
+  `clud doctor` (human output and `--json` `repo_doc_warnings`) without
+  affecting exit codes. Deduplicates symlinks by canonical path, flags
+  divergent non-pointer `AGENTS.md` + `CLAUDE.md` pairs, uses
+  `repo_docs.warn_bytes` (default 16 KiB, `0` disables) with tiered severity
+  (yellow warn >= 16 KiB, red truncation alert >= 20 KiB), and prints a
+  one-line `ci.yml` GEN-044 decentralization fix prompt.
 - `path_norm.rs` - fbuild/zccache-style `NormalizedPath` and separator-safe
   path-string helpers for cross-platform path keys, serialization, and
   executable names received from another OS. `canonicalize_plain` strips the

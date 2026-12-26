@@ -3,10 +3,10 @@ use clud::{
     config, console_setup, console_title, cpu_banner, crash_report, ctrl_c_track, daemon, failover,
     gc, graphics, grind, harness_picker, hook_health, job_orphan_reaper, kitty_term,
     large_file_guard, launch_log, launch_setup, log_event, loop_artifacts, loop_spec, multicall,
-    openrouter_catalog, optimize, orphan_reaper, provider_auth, runner, runtime_cache,
-    self_install, settings_tui, skills, soldr_activate, stage_trace, startup, symbols,
-    test_runtime, toast, tool_cli, tool_install, tools, trampoline, trash, ui, uv_run_hook_guard,
-    verbose_log, wasm, webterm, workspace_trust, worktrees,
+    openrouter_catalog, optimize, orphan_reaper, provider_auth, repo_doc_guard, runner,
+    runtime_cache, self_install, settings_tui, skills, soldr_activate, stage_trace, startup,
+    symbols, test_runtime, toast, tool_cli, tool_install, tools, trampoline, trash, ui,
+    uv_run_hook_guard, verbose_log, wasm, webterm, workspace_trust, worktrees,
 };
 
 use std::io::{self, IsTerminal, Write};
@@ -166,7 +166,7 @@ fn run(mut args: args::Args) {
         .unwrap_or_default();
     clud::resurrect::record_launch_binding(&args, launch.target, &binding_cwd, None, None);
     prepare_video_launch(&args);
-    emit_launch_notices(&args, launch.target);
+    emit_launch_notices(&args, launch.target, &binding_cwd);
     let exit_code = launch_and_clean_up(&args, &plan, interrupted.as_ref(), job_orphan_reaper);
     drop(foreground_checkout_presence);
     if let Some(lease) = foreground_client_lease {
@@ -2540,7 +2540,11 @@ fn print_dry_run_and_exit(
     std::process::exit(0);
 }
 
-fn emit_launch_notices(args: &args::Args, launch_target: backend::ResolvedLaunchTarget) {
+fn emit_launch_notices(
+    args: &args::Args,
+    launch_target: backend::ResolvedLaunchTarget,
+    cwd: &std::path::Path,
+) {
     if io::stderr().is_terminal() {
         if let Some(notice) =
             command::mcp_bridge_missing_notice(launch_target.effective_harness, launch_target)
@@ -2562,6 +2566,10 @@ fn emit_launch_notices(args: &args::Args, launch_target: backend::ResolvedLaunch
     ) {
         eprintln!("{notice}");
     }
+
+    // Issue #3521: warn once per launch when AGENTS.md/CLAUDE.md/CODEX.md
+    // exceed prompt truncation thresholds or diverge across harnesses.
+    repo_doc_guard::run(cwd);
 
     // Issue #1610: worktrees size warning from the daemon's cached walk. Reads
     // one small file; no walk, no daemon round trip, silent on any failure.

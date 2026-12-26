@@ -237,8 +237,10 @@ fn hook_skew_count_is_in_json_even_without_alias_findings() {
         &DirReport::default(),
         &[],
         &AntigravityReport::default(),
+        &crate::repo_doc_guard::RepoDocReport::default(),
     );
     assert_eq!(report["hook_skew"]["relayed_invocations"], 0);
+    assert_eq!(report["repo_doc_warnings"], json!([]));
 }
 
 #[test]
@@ -268,6 +270,7 @@ fn hook_skew_count_includes_rotated_log_and_ignores_other_events() {
         &aliases,
         &[],
         &AntigravityReport::default(),
+        &crate::repo_doc_guard::RepoDocReport::default(),
     );
     assert_eq!(report["hook_skew"]["relayed_invocations"], 2);
     assert_eq!(
@@ -321,6 +324,7 @@ fn daemon_version_mismatch_reports_newer_and_older_live_daemons_without_repairin
         &report,
         &[],
         &AntigravityReport::default(),
+        &crate::repo_doc_guard::RepoDocReport::default(),
     );
     assert_eq!(rendered["findings"][0]["kind"], "daemon_version_mismatch");
 
@@ -382,6 +386,7 @@ fn antigravity_doctor_reports_installed_version_and_mcp_health() {
         &DirReport::default(),
         &[],
         &installed,
+        &crate::repo_doc_guard::RepoDocReport::default(),
     );
     assert_eq!(json["antigravity"]["installed"], true);
     assert_eq!(json["antigravity"]["executable"], "/opt/agy");
@@ -453,4 +458,35 @@ fn coverage_report_parses_native_antigravity_named_hooks_and_global_gemini_confi
     assert_eq!(report.len(), 3, "{report:?}");
     assert!(report[1].uncovered.is_empty());
     assert!(report[2].uncovered.is_empty());
+}
+
+#[test]
+fn issue_3521_doctor_json_surfaces_repo_doc_warnings_without_alias_findings() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    std::fs::write(tmp.path().join("CLAUDE.md"), "x".repeat(25 * 1024)).unwrap();
+
+    let repo_docs =
+        crate::repo_doc_guard::inspect_at(tmp.path(), crate::repo_doc_guard::DEFAULT_WARN_BYTES);
+    let aliases = DirReport::default();
+    let json = json_report(
+        "build",
+        Path::new("clud"),
+        None,
+        &aliases,
+        &[],
+        &AntigravityReport::default(),
+        &repo_docs,
+    );
+
+    // Repo-doc warnings appear in `repo_doc_warnings` without polluting `findings`.
+    assert!(aliases.findings.is_empty());
+    assert_eq!(json["findings"], json!([]));
+    let warnings = json["repo_doc_warnings"].as_array().expect("array");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["kind"], "oversized");
+    assert_eq!(warnings[0]["severity"], "critical");
+    assert_eq!(warnings[0]["file"], "CLAUDE.md");
+    assert_eq!(warnings[0]["bytes"], 25 * 1024);
+    assert_eq!(warnings[0]["fix_prompt"], crate::repo_doc_guard::FIX_PROMPT);
 }

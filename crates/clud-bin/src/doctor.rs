@@ -468,6 +468,7 @@ fn json_report(
     aliases: &DirReport,
     coverage: &[Coverage],
     antigravity: &AntigravityReport,
+    repo_docs: &crate::repo_doc_guard::RepoDocReport,
 ) -> Value {
     json!({
         "exe": exe.display().to_string(),
@@ -500,6 +501,7 @@ fn json_report(
                 "workspace_config": antigravity.mcp.workspace_config.as_ref().map(|p| p.display().to_string()),
             },
         },
+        "repo_doc_warnings": crate::repo_doc_guard::doctor_json_warnings(repo_docs),
     })
 }
 
@@ -540,6 +542,7 @@ fn print_report(
     aliases: &DirReport,
     coverage: &[Coverage],
     antigravity: &AntigravityReport,
+    repo_docs: &crate::repo_doc_guard::RepoDocReport,
 ) {
     println!("clud {} (build {own})", exe.display());
     println!(
@@ -558,6 +561,9 @@ fn print_report(
         println!("hook coverage: {}: {gaps}", entry.source);
     }
     for line in format_antigravity_lines(antigravity) {
+        println!("{line}");
+    }
+    for line in crate::repo_doc_guard::format_doctor_lines(repo_docs) {
         println!("{line}");
     }
     for path in &aliases.unknown {
@@ -711,22 +717,44 @@ pub fn run(as_json: bool, fix: bool, state_dir: Option<&Path>) -> i32 {
         ));
     }
     let active = build.as_ref().map(|build| build.root.as_path());
-    let repo = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| crate::block_bad_cmd::nearest_repo_root_public(&cwd));
+    let cwd = std::env::current_dir().ok();
+    let repo = cwd
+        .as_deref()
+        .and_then(crate::block_bad_cmd::nearest_repo_root_public);
     let coverage = coverage_report(home.as_deref(), repo.as_deref());
     let antigravity = inspect_antigravity(home.as_deref(), repo.as_deref());
+    let repo_docs = repo
+        .as_deref()
+        .or(cwd.as_deref())
+        .map(|root| crate::repo_doc_guard::inspect_for_home(root, home.as_deref()))
+        .unwrap_or_default();
     let census = state_dir
         .map(Path::to_path_buf)
         .or_else(|| crate::daemon::default_state_dir().ok())
         .map(|dir| crate::daemon::census(&dir))
         .unwrap_or_default();
     if as_json {
-        let mut report = json_report(&own, &exe, active, &aliases, &coverage, &antigravity);
+        let mut report = json_report(
+            &own,
+            &exe,
+            active,
+            &aliases,
+            &coverage,
+            &antigravity,
+            &repo_docs,
+        );
         report["session_census"] = serde_json::to_value(&census).expect("serializable census");
         println!("{report}");
     } else {
-        print_report(&own, &exe, active, &aliases, &coverage, &antigravity);
+        print_report(
+            &own,
+            &exe,
+            active,
+            &aliases,
+            &coverage,
+            &antigravity,
+            &repo_docs,
+        );
         println!(
             "Session census: {} orphaned children, {} stale records, {} unregistered children",
             census.orphan_count(),
