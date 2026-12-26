@@ -26,10 +26,10 @@ path-sensitive area also runs the `windows` mode; see
 [Automatic Windows lanes](#automatic-windows-lanes-for-path-sensitive-changes-dd-224).
 
 All linting runs in one `lint` job beside the builds, never inside
-`_build-target.yml`. Its static half (Ruff, basedpyright, shellcheck, repo
-guards) comes first, before any Rust toolchain is installed, so a Python or
-shell failure costs no compile. Then one `soldr lint rust --check
---cross-dylint` runs formatting, parallel cross-target Clippy, and Dylint across
+`_build-target.yml`. Its static half (Ruff, basedpyright, repo guards)
+comes first, before any Rust toolchain is installed, so a Python failure costs
+no compile. Then one `soldr lint rust --check --cross-dylint` runs shellcheck,
+formatting, parallel cross-target Clippy, and Dylint across
 every triple in `[workspace.metadata.soldr].targets`, and a last step checks
 `dylints/*` formatting. No build waits for `lint`; `CI OK` requires it. The
 path-filtered `dylint-crates` job tests the lint libraries and is not a lint
@@ -440,8 +440,8 @@ lane behind it:
 
 | Lane | Runs | Gates |
 | --- | --- | --- |
-| `py-static` | `ci/lint.py --static-only --attested-rustfmt` | `python/all/{basedpyright,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
-| `rust` | `soldr lint rust --check --cross-dylint`, then `cargo fmt --check` in each `dylints/*` crate | `rust/all/lint` |
+| `py-static` | `ci/lint.py --static-only --attested-rustfmt` (shellcheck through `soldr lint`) | `python/all/{basedpyright,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
+| `rust` | `soldr lint rust --check --cross-dylint`, then `soldr lint rust --check --host-only --only fmt` in each `dylints/*` crate | `rust/all/lint` |
 
 A Dell gate reads the same policy file, whose lanes run through the `lint`
 script (`bash lint --static-only`, `bash lint --attest-lane rust`): it syncs the
@@ -1730,10 +1730,9 @@ environment has no deployment-branch policy.
 | Rust doc-tests | 6x | 0x (retired; Clippy + Dylint only) |
 
 `ci/lint.py` has `--static-only`, and the checks inside it are ordered
-cheapest-first (ruff → basedpyright → shellcheck → repo guards → `cargo fmt`) so
-the most common failure
-reds out in seconds instead of behind a cargo subprocess. The hosted `lint` job
-runs them before it installs a Rust toolchain. `bash lint` with no
+cheapest-first (ruff → shellcheck and formatting through `soldr lint` → basedpyright → repo
+guards) so the most common failure reds out in seconds. The hosted `lint` job
+runs all but shellcheck and formatting before it installs a Rust toolchain. `bash lint` with no
 flags runs the whole suite including host Dylint after Clippy.
 
 **Clippy runs on two triples, not six.** It is worth stating why, because the
@@ -1749,7 +1748,7 @@ branch. The other four triples would pay a full extra pass for no new coverage.
 
 **Unified Rust Lint (`soldr lint --check --cross-dylint`) is required in every
 mode.** The retired 4-shard `_dylint.yml` matrix, separate `lint-linux-x64` job,
-and per-target build `clippy: true` passes are replaced by one `lint` job on
+and the per-target build Clippy passes are replaced by one `lint` job on
 Signal-leased Dell runners (`lint-pool` -> `clud-linux-x64`). Soldr (>= 0.9.66)
 runs rustfmt, Clippy, and Dylint in parallel across host and all six shipped
 targets declared in `[workspace.metadata.soldr].targets`, sharing one embedded

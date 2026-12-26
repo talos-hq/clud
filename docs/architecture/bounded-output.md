@@ -59,6 +59,7 @@ Audit (#1676):
 | `github/pr_context.py` | bounded pull-request overview and explicit continuation | private pull-request snapshot |
 | `github/pr_status.py` | a bounded line per PR, capped at 12 PRs / 3 failing names / 4 KiB | `--limit`, `--checks`, page footer |
 | `github/ci_failure_report.py` | failure summary and ranged continuation | bounded summary plus private raw-log artifact |
+| `github/ci_flake_scan.py` | recurring CI failure/timeout clusters across recent runs | `--limit`, `--max-clusters`, 8 KiB table / 16 KiB JSON cap |
 | `github/pr_merge_watch.py` | a few lines per check, but `first error:` was one unbounded log line | line capped at 1000 chars with a notice pointing at the log probe |
 | `git/review_range.py`, `git/ci_targets.py`, `github/is_meta_issue.py`, `github/run_watch.py` | < 2 KB fixed-shape JSON | none |
 | `git/clud-git-diff.py` | diff goes to a webview; stdout is a status line | none |

@@ -16,8 +16,10 @@
 //!
 //! ## Configuration
 //!
-//! - `CLUD_MAX_INSTANCES` — overrides the cap (default 32). Setting `0`
+//! - `CLUD_MAX_INSTANCES` — overrides the cap (default 64). Setting `0`
 //!   disables the cap entirely.
+//! - `--no-max-instances` — disables the cap for one launch, whatever the
+//!   environment says. Nested launches do not inherit it (#3474).
 //! - `CLUD_WARN_INSTANCES` — overrides the warn threshold (default
 //!   `cap / 2`).
 //! - `CLUD_SESSION_DB` — overrides the registry path (used by tests). Legacy
@@ -59,7 +61,7 @@ use crate::file_lock::FileExt;
 use serde::{Deserialize, Serialize};
 
 /// Default maximum live sessions before `clud` refuses to launch.
-pub const DEFAULT_MAX_INSTANCES: u64 = 32;
+pub const DEFAULT_MAX_INSTANCES: u64 = 64;
 
 /// Bit value for "cap disabled" (set `CLUD_MAX_INSTANCES=0` to opt out).
 pub const CAP_DISABLED: u64 = 0;
@@ -142,11 +144,24 @@ pub struct CapConfig {
 }
 
 impl CapConfig {
-    /// Default: `max = 32`, `warn = 16`.
+    /// Default: `max = 64`, `warn = 32`.
     pub fn defaults() -> Self {
         Self {
             max: DEFAULT_MAX_INSTANCES,
             warn: DEFAULT_MAX_INSTANCES / 2,
+        }
+    }
+
+    /// The cap for one launch: `--no-max-instances` wins over the
+    /// environment (#3474).
+    pub fn for_launch(no_max_instances: bool) -> Self {
+        if no_max_instances {
+            Self {
+                max: CAP_DISABLED,
+                warn: 0,
+            }
+        } else {
+            SessionRegistry::cap_config_from_env()
         }
     }
 }

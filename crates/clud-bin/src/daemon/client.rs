@@ -1026,23 +1026,36 @@ pub fn gc_client_purge(
     duration: Option<&str>,
     kind: Option<&str>,
     dry_run: bool,
-) -> io::Result<GcPurgeOutcome> {
+    include_recoverable: bool,
+) -> io::Result<(GcPurgeOutcome, Option<usize>)> {
     match send_gc(
         state_dir,
         GcOp::Purge {
             duration: duration.map(String::from),
             kind: kind.map(String::from),
             dry_run,
+            include_recoverable,
         },
     )? {
-        GcReply::PurgeOk { removed, skipped } => Ok(GcPurgeOutcome::Completed { removed, skipped }),
+        GcReply::PurgeOk {
+            removed,
+            skipped,
+            recoverable_kept,
+        } => Ok((
+            GcPurgeOutcome::Completed { removed, skipped },
+            recoverable_kept,
+        )),
         GcReply::PurgeStarted {
             dispatched,
             skipped,
-        } => Ok(GcPurgeOutcome::Started {
-            dispatched,
-            skipped,
-        }),
+            recoverable_kept,
+        } => Ok((
+            GcPurgeOutcome::Started {
+                dispatched,
+                skipped,
+            },
+            recoverable_kept,
+        )),
         GcReply::Error { message } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
     }

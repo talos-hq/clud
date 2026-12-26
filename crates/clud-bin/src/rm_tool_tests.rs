@@ -360,6 +360,14 @@ fn rm_trash_entries_expire_after_the_keep_window_and_quarantine_entries_are_not_
     let entry = w.entries().pop().unwrap();
     let now = SystemTime::now();
     assert!(keep_trash_entry(&entry, now));
+    // #3494 A7: a manifest that cannot be read is not a missing manifest.
+    if crate::platform::host::UNIX {
+        let looped = entry.with_file_name("looped-manifest");
+        std::fs::create_dir_all(&looped).unwrap();
+        let manifest = looped.join(TRASH_MANIFEST);
+        crate::platform::gc_test_fs::symlink(&manifest, manifest.clone()).unwrap();
+        assert!(keep_trash_entry(&looped, now));
+    }
     assert!(expired_trash_entries(&w.trash, now).is_empty());
     let later = now + TRASH_KEEP + Duration::from_secs(60);
     assert!(!keep_trash_entry(&entry, later));

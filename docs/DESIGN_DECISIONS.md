@@ -5951,9 +5951,16 @@ uv sweep (#423) measures the cache; above the cap it runs
 `uv cache clean --cache-dir ~/.clud/cache/uv` (via `running-process`),
 audited as `gc.uv-cache-cap`. The pure `gc::uv_cache::decide_cap` spares when
 the cap is off, the root is not a real `uv` directory directly inside a
-non-symlinked `~/.clud/cache`, the cache is under the cap, **any** process
-named `uv` is running on the host, or `UV_LINK_MODE=symlink`. clud never
-waits more than 15 minutes and never kills the uv it started.
+non-symlinked `~/.clud/cache`, the cache is under the cap, a `uv` on the host
+is still preparing, a live process runs from or names something in the cache,
+or `UV_LINK_MODE=symlink`. clud never waits more than 15 minutes and never
+kills the uv it started.
+
+"Preparing" (#3494, the same rule as the env sweep): a `uv` has finished once
+it has a direct child that is at least 10 s old, is not git and names no path
+under the cache's `builds-*` folders; without such a child it blocks for one
+hour at most. It was "any `uv` running", which on a host with long-lived
+`uv run` scripts meant never.
 
 **Why not the alternatives (checked against docs.astral.sh/uv/concepts/cache):**
 - Deleting `archive-v0`/`sdists-v9` by age: uv says "it's *never* safe to
@@ -5975,8 +5982,9 @@ crossing. `environments-v2` script envs are rebuilt on next use. Symlink-mode
 venvs would break, hence that spare. A user with metered bandwidth sets `0`.
 
 **Consequences:** the cache is bounded to roughly `cache.max_bytes` plus one
-day of growth, deferred while any uv runs at sweep time. A busy host that
-always has some uv running is never cleaned; the warning still shows.
+day of growth, deferred while a uv prepares or a process uses the cache at
+sweep time. A host where some process always runs from the cache is never
+cleaned; the daemon log and the warning say so.
 
 ## DD-146: a force-killed session is restored by a guard process, not by a handler
 
@@ -9600,3 +9608,37 @@ protection, required checks, and merge-queue enforcement are never weakened
 silently: Rule 3 explicitly restricts `--admin` to repositories where policy
 and user authorization permit it, and routes protected/queued repos straight
 into the merge queue on the first green required check.
+
+## DD-257: rustfmt, Clippy, Dylint and shellcheck run only through `soldr lint`
+
+**Context:** Lint commands were spelled out in `ci.yml`, `ci/lint.py`,
+`ci/attest.py` and `clud gate`: `soldr cargo fmt`, Clippy, Dylint. Each copy
+could drift in flags or scope from what `soldr lint` checks
+(forge-ci/soldr#5337). shellcheck had the same problem.
+
+**Decision:** `soldr lint` is the only caller of rustfmt, Clippy, Dylint and
+shellcheck. Ruff and basedpyright are exceptions and stay in `ci/lint.py`. The
+`dylints/*` crates, which sit outside the workspace, are formatted by `soldr
+lint rust --check --host-only --only fmt` run in their own directory. `clud
+gate` runs `soldr lint rust --check --host-only` in a Rust repository.
+
+**Rationale:** `--only fmt` needs no lint table in the crate's manifest, so the
+crate cannot opt itself out. `bash lint` passes `--check` because soldr would
+otherwise rewrite unformatted files and exit 0. The gate keeps calling Ruff
+itself unless the lint table already runs `ruff check`: a Python repository need
+not have soldr, and `soldr lint python` also enforces formatting, import order
+and basedpyright, which that repository never asked for.
+
+Ruff stays direct because the shared policy check in `CI OK` (GEN-004,
+GATE-020) looks for literal Ruff commands and does not read soldr's Python step.
+basedpyright stays direct because it resolves third-party imports in `.venv`: a
+paired worker replays the same `soldr lint` step list without that directory,
+and `--skip` or `--only` turns the delegation off.
+
+**Consequences:** `clud gate lint` runs only rustfmt and Clippy in a Rust
+repository without a `[workspace.metadata.soldr.lint]` table, as before, and all
+of `soldr lint` in one that has it, because those steps are the repository's own
+choice. `--host-only` keeps declared cross targets out in both cases.
+`_build-target.yml` has no lint-only call left, so its `clippy` and `attested`
+inputs and the pass marker are gone. The hosted `lint` job reports a shellcheck
+failure after toolchain setup instead of before it.

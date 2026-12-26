@@ -1,6 +1,19 @@
 schema = 3
 profile = "rust-pypi-app"
-linter  = "forge-ci/ci.yml@0b069625e5be5eaa956b2701434fdc5942d38f76"   # the exact ci-lint commit precheck runs
+# Exact ci-lint commit precheck runs (forge-ci/ci.yml#709 / #710, #708, talos-hq/clud#3501).
+# Carries:
+#   - GEN-041: proactive `ghd` flake-loop circuit-breaker on slow workflows
+#     (query `ghd` history first, dispatch a full-sweep fixer subagent, never
+#     blindly `gh run rerun --failed` against expired `pool-select` leases).
+#   - GEN-042: Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes
+#     (routine CI only / never `ci-full`, skip non-blocking review ceremony when
+#     proven by local RED -> GREEN + scoped lint, fast-track merge per repo
+#     policy, whole-class sibling sweeps).
+#   - pool-select 75s per-job wait budget and reservation release on cancel (#708).
+linter  = "forge-ci/ci.yml@d9f7f1d4129e3ee624cc12e621233dbff9d461ee"
+
+[repo]
+visibility = "public"
 
 # ── Platforms ─────────────────────────────────────────────────────────────
 # Derived from .github/workflows/ci.yml's own `runs-on:` labels and the
@@ -108,9 +121,6 @@ uv         = { via = "setup-uv",                max = "5MB",    per = "platform"
 # Only `main` pushes save them; every other run restores read-only.
 venv-build = { prefix = "venv-build-", max = "80MB",  lockfile = true, per = "none",     evict = "lru" }
 venv-exec  = { prefix = "venv-exec-",  max = "120MB", lockfile = true, per = "platform", evict = "lru" }
-# Pass markers (#2078): empty entries keyed by a lane's input digest; the
-# key is the only metadata. One per lane per passing tree, LRU-trimmed.
-pass-v1    = { prefix = "pass-v1-",    max = "1MB",   min = "0B", per = "platform", evict = "lru" }
 # setup-soldr's verdict ledger (zackees/soldr#3894, #2083): ~230 B pass
 # records and per-job key manifests.
 soldr-verdict          = { prefix = "soldr-verdict-v1-",          max = "1MB", min = "0B", per = "none", evict = "lru" }
@@ -279,6 +289,13 @@ pre-prune = true
 # ci-lint's SEC-002 publisher predicate (Signal pool-select, Forge artifact
 # transfer, GitHub Pages deploy-pages, Azure Trusted Signing, and `publish-pypi`).
 # Top-level permissions in every workflow remain <= { contents: read, actions: read }.
+[[exceptions]]
+rule    = "SEC-002"
+path    = ".github/workflows/_build-target.yml"
+reason  = "jobs.build mints scoped GitHub OIDC tokens for Azure Trusted Signing and ephemeral artifacts.forge-ci.com bundle uploads"
+issue   = "https://github.com/talos-hq/clud/issues/3418"
+expires = "2027-06-23"
+
 [[exceptions]]
 rule    = "SEC-002"
 path    = ".github/workflows/_run-tests.yml"

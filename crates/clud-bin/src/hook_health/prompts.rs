@@ -281,6 +281,7 @@ fn backend_prompt_launch_plan(
         quiet_orphans: false,
         explain_orphans: false,
         no_cpu_banner: false,
+        no_max_instances: false,
         command: None,
         passthrough: args.passthrough.clone(),
         codex_config_overrides: args.codex_config_overrides.clone(),

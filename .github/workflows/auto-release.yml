@@ -211,7 +211,7 @@ jobs:
       - name: Select release static musl builder
         id: static-musl
         if: ${{ !inputs.notarize_only && vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
-        uses: forge-ci/ci.yml/actions/pool-select@0b069625e5be5eaa956b2701434fdc5942d38f76
+        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -259,7 +259,6 @@ jobs:
       # Release builds ship artifacts; they do not need a test bundle, and
       # clippy already ran on this commit in CI.
       bundle: false
-      clippy: false
       wheel-artifact: ${{ matrix.artifact }}
       include-sdist: ${{ matrix['include-sdist'] }}
 
@@ -471,7 +470,6 @@ jobs:
       profile: release
       save-cache: ${{ needs.pool-release.outputs.static_musl_pool == 'true' && 'true' || 'auto' }}
       bundle: false
-      clippy: false
       standalone-artifact: ${{ matrix.artifact }}
 
   verify-static-musl-arm64:

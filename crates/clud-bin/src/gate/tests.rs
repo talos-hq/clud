@@ -122,17 +122,91 @@ fn registry_detects_all_tools_and_orders_lint_first() {
     )
     .unwrap();
     let items = detect(dir.path());
-    for id in [
-        "fmt", "clippy", "ruff", "pytest", "eslint", "vitest", "jest",
-    ] {
+    for id in ["soldr-lint", "ruff", "pytest", "eslint", "vitest", "jest"] {
         assert!(items.iter().any(|item| item.id == id));
     }
     let first_test = items.iter().position(|item| item.kind == "test").unwrap();
     assert!(items[first_test..].iter().all(|item| item.kind == "test"));
     assert!(items
         .iter()
-        .filter(|item| ["fmt", "clippy", "nextest", "cargo-test"].contains(&item.id))
+        .filter(|item| ["soldr-lint", "nextest", "cargo-test"].contains(&item.id))
         .all(|item| item.argv[0] == "soldr"));
+}
+
+/// The lint commands for a repo with this `Cargo.toml` and a `pyproject.toml`.
+fn mixed_repo_lint(manifest: &str) -> Vec<String> {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+    fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+    detect(dir.path())
+        .into_iter()
+        .filter(|item| item.kind == "lint")
+        .map(|item| item.argv.join(" "))
+        .collect()
+}
+
+#[test]
+fn a_rust_repo_without_a_lint_table_gets_only_fmt_clippy_and_ruff() {
+    for manifest in [
+        "[package]\nname = \"x\"\n",
+        "not toml",
+        "[workspace.metadata.dylint]\nlibraries = [{ path = \"lints/*\" }]\n",
+        "[workspace.metadata.soldr]\ntargets = [\"x86_64-pc-windows-msvc\"]\n",
+        // soldr reads the package table only when the workspace has none.
+        "[workspace.metadata.soldr]\ntargets = []\n[package.metadata.soldr.lint]\n",
+    ] {
+        assert_eq!(
+            mixed_repo_lint(manifest),
+            [
+                "soldr lint rust --check --host-only --only fmt --only clippy",
+                "ruff check ."
+            ],
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn a_lint_table_runs_in_full_and_python_is_linted_once() {
+    let full = "soldr lint rust --check --host-only";
+    let table = "[workspace.metadata.soldr.lint]\n";
+    for soldr_runs_ruff in [
+        "",
+        "steps = [\"fmt\", \"python\"]\n",
+        "python = true\n",
+        "python = { basedpyright = { mode = \"off\" } }\n",
+        "steps = [\"fmt\"]\nextra = [[\"ruff\", \"check\", \".\"]]\n",
+        "steps = [\"fmt\"]\nextra = [[\"uvx\", \"ruff@0.12.12\", \"check\"]]\n",
+    ] {
+        let manifest = format!("{table}{soldr_runs_ruff}");
+        assert_eq!(mixed_repo_lint(&manifest), [full], "{manifest}");
+    }
+    for soldr_skips_ruff in [
+        "steps = [\"fmt\", \"clippy\"]\n",
+        "python = false\n",
+        "python = { ruff = { check = false } }\n",
+        "steps = [\"fmt\"]\nextra = [[\"ruff\", \"format\", \"--check\"]]\n",
+    ] {
+        let manifest = format!("{table}{soldr_skips_ruff}");
+        assert_eq!(
+            mixed_repo_lint(&manifest),
+            [full, "ruff check ."],
+            "{manifest}"
+        );
+    }
+    assert_eq!(
+        mixed_repo_lint("[package.metadata.soldr.lint]\nsteps = [\"python\"]\n"),
+        [full]
+    );
+}
+
+#[test]
+fn a_python_repo_without_cargo_needs_no_soldr() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    fs::write(dir.path().join("pyproject.toml"), "").unwrap();
+    let items = detect(dir.path());
+    assert!(items.iter().any(|item| item.id == "ruff"));
+    assert!(items.iter().all(|item| item.argv[0] != "soldr"));
 }
 
 #[test]

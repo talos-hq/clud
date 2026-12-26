@@ -886,6 +886,7 @@ where
             duration: Some(PERIODIC_GC_WORKTREE_STALE_AFTER.to_string()),
             kind: Some(WORKTREE_KIND.to_string()),
             dry_run: false,
+            include_recoverable: false,
         },
         live_cwds_provider(),
         spare_reasons,
@@ -900,6 +901,7 @@ where
             duration: None,
             kind: Some(EXTERN_REPO_KIND.to_string()),
             dry_run: false,
+            include_recoverable: false,
         },
         live_cwds_provider(),
         spare_reasons,
@@ -1832,6 +1834,7 @@ fn process_op(
             duration,
             kind,
             dry_run,
+            include_recoverable,
         } => {
             let candidates_res = match &duration {
                 Some(d) => match worktrees::parse_duration(d) {
@@ -1855,11 +1858,13 @@ fn process_op(
                     };
                 }
             };
-            if dry_run {
+            let (candidates, kept) = split_recoverable(candidates, include_recoverable);
+            let reply = if dry_run {
                 dry_run_purge_entries(candidates, live_cwds, spare_reasons)
             } else {
                 dispatch_purge_entries(pool_tx, completion_tx, candidates, live_cwds, spare_reasons)
-            }
+            };
+            add_skipped(reply, kept)
         }
 
         GcOp::Reconcile { repo_root } => {
@@ -2006,6 +2011,7 @@ fn process_op(
                 return GcReply::PurgeOk {
                     removed: 0,
                     skipped: 0,
+                    recoverable_kept: None,
                 };
             };
             let live_locks = collect_live_lock_paths();
@@ -2014,12 +2020,14 @@ fn process_op(
                 return GcReply::PurgeOk {
                     removed: 0,
                     skipped: 1,
+                    recoverable_kept: None,
                 };
             }
             match remove_entry_and_delete_row(registry, &target) {
                 Ok(()) => GcReply::PurgeOk {
                     removed: 1,
                     skipped: 0,
+                    recoverable_kept: None,
                 },
                 Err(message) => GcReply::Error { message },
             }

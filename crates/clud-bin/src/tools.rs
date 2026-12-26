@@ -178,6 +178,16 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
         quiet_ok: true,
     },
     BundledTool {
+        rel_path: "github/ci_flake_scan.py",
+        body: include_str!("../assets/tools/github/ci_flake_scan.py"),
+        // Read-only ghd/gh query across recent runs (#3500); killing it loses
+        // no state — `Resumable`.
+        kill_semantics: KillSemantics::Resumable,
+        command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
+        progress_timeout: None,
+        quiet_ok: true,
+    },
+    BundledTool {
         rel_path: "github/run_watch.py",
         body: include_str!("../assets/tools/github/run_watch.py"),
         // Waits on one Actions run with no PR (#1941); GitHub owns the run,
@@ -901,6 +911,20 @@ mod tests {
             .find(|t| t.rel_path == "github/ci_failure_report.py")
             .expect("BUNDLED_TOOLS must include github/ci_failure_report.py");
         assert!(tool.body.contains("managed-by: clud"));
+    }
+
+    /// Issue #3500: bounded ghd-backed CI flake/timeout cluster scanner.
+    #[test]
+    fn bundled_includes_ci_flake_scan() {
+        let tool = BUNDLED_TOOLS
+            .iter()
+            .find(|t| t.rel_path == "github/ci_flake_scan.py")
+            .expect("BUNDLED_TOOLS must include github/ci_flake_scan.py");
+        assert!(tool.body.contains("managed-by: clud"));
+        assert!(!tool.body.contains("import subprocess"));
+        assert!(tool.body.contains("MAX_OUTPUT_BYTES"));
+        assert!(tool.body.contains("github/ci_failure_report.py"));
+        assert_eq!(tool.kill_semantics, KillSemantics::Resumable);
     }
 
     /// Issue #1941: non-PR Actions runs have a sanctioned waiter.

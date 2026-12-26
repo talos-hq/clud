@@ -9,13 +9,7 @@ members = [
     "testbins/probe-target",
 ]
 exclude = [
-    "dylints/ban_dirs_home_dir",
-    "dylints/ban_live_tui_stderr",
-    "dylints/ban_manual_slash_normalize",
-    "dylints/ban_sqlite_open_in_loop",
-    "dylints/ban_untimed_blocking",
-    "dylints/enforce_lokr_boundary",
-    "dylints/enforce_platform_boundary",
+    "dylints/clud_dylints",
     # Phase-1 web-terminal fidelity spike (zackees/clud#929). Kept out of the
     # workspace so its Tauri/wry tree + portable-pty spawning don't perturb the
     # shipped build, CI matrix, or `bash lint`.
@@ -49,7 +43,7 @@ create_dir = "deny"
 disallowed_methods = "deny"
 # RUST-037 (forge-ci/ci.yml#641, #3414): ban cyclic rendezvous barriers via
 # root `clippy.toml` `disallowed-types`. Discarded bounded-wait results are
-# enforced by `BAN_DISCARDED_WAIT_RESULT` in `dylints/ban_untimed_blocking`
+# enforced by `BAN_DISCARDED_WAIT_RESULT` in `dylints/clud_dylints`
 # (matching `forge-ci/soldr`), avoiding false positives on best-effort
 # `let _ = fs::remove_file(...)` / `let _ = writeln!(...)` cleanup sites.
 disallowed_types = "deny"
@@ -78,17 +72,20 @@ targets = [
 # `soldr lint rust --check --cross-dylint`, which runs independent host and cross
 # Clippy/Dylint passes concurrently through one shared soldr daemon + zccache.
 # Its Dylint step builds every `[workspace.metadata.dylint]` library with the
-# nightly each one pins in dylints/*/rust-toolchain.toml, including
-# ban_untimed_blocking.
-steps = ["fmt", "clippy", "dylint"]
+# nightly pinned in dylints/clud_dylints/rust-toolchain.toml.
+# shellcheck comes first: it needs no toolchain and fails in seconds.
+steps = ["shell", "fmt", "clippy", "dylint"]
 # Cargo target scope for Dylint passes across all 6 `[workspace.metadata.soldr].targets`
 # triples (`lib`, `bins`, `tests`, `examples`, `benches`, or `all-targets`).
 dylint_targets = ["all-targets"]
-# The static half of the `lint` job (ruff, basedpyright, shellcheck, repo guards:
+# The static half of the `lint` job (Ruff, basedpyright, repo guards:
 # `ci/lint.py --static-only`), so a `soldr lint` pass also covers it. A full `bash
 # lint` and the hosted job already ran it and their soldr child skips this
-# (ci/lint.py STATIC_DONE_ENV).
-extra = [["bash", "lint", "--static-only"]]
+# (ci/lint.py STATIC_DONE_ENV). `--within-soldr-lint`:
+# the steps above already ran shellcheck and rustfmt.
+extra = [["bash", "lint", "--static-only", "--within-soldr-lint"]]
+# The only shellcheck-py pin.
+shell = { version = "0.12.0.1", severity = "info" }
 
 [workspace.metadata.dylint]
 libraries = [{ path = "dylints/*" }]

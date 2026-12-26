@@ -1100,6 +1100,7 @@ pub fn run_centralized_session(args: &Args, plan: &LaunchPlan, interrupted: &Ato
             // Filled by the daemon at admission. The client must never choose
             // the login baseline, or daemon auto-start becomes shell-racy again.
             login_env: Vec::new(),
+            no_max_instances: args.no_max_instances,
         }),
     };
     let sent = crate::stage_trace::scoped(
@@ -1207,6 +1208,9 @@ fn build_repeat_once_command(args: &Args, plan: &LaunchPlan) -> io::Result<Vec<S
     }
     if args.no_soul {
         command.push("--no-soul".to_string());
+    }
+    if args.no_max_instances {
+        command.push("--no-max-instances".to_string());
     }
     if args.subprocess {
         command.push("--subprocess".to_string());

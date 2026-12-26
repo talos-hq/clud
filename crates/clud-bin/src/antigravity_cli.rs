@@ -144,6 +144,7 @@ fn clud_bool_flag(flag: &str) -> bool {
             | "--no-drag-drop"
             | "--no-daemon"
             | "--no-cpu-banner"
+            | "--no-max-instances"
             | "--keep-orphans"
             | "--quiet-orphans"
             | "--explain-orphans"
@@ -1810,6 +1811,7 @@ mod tests {
             "clud",
             "--antigravity",
             "--no-cpu-banner",
+            "--no-max-instances",
             "--name",
             "my-agy-session",
             "--keep-orphans",
@@ -1819,6 +1821,8 @@ mod tests {
             "off",
         ]);
         assert!(args.no_cpu_banner);
+        assert!(args.no_max_instances);
+        assert!(args.passthrough.is_empty());
         assert_eq!(args.session_name.as_deref(), Some("my-agy-session"));
         assert!(args.keep_orphans);
         assert!(args.quiet_orphans);

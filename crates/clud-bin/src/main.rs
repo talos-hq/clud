@@ -2596,7 +2596,7 @@ fn launch_and_clean_up(
     if args.verbose {
         verbose_log::log("[clud] session registry: enforcing cap");
     }
-    let session_guard = startup::enforce_session_cap();
+    let session_guard = startup::enforce_session_cap(args.no_max_instances);
 
     register_gc_watch_roots(args.verbose);
     clear_loop_markers(args.verbose, plan);

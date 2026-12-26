@@ -90,6 +90,7 @@ pub(super) fn log_disk_watchdog_purge_reply(
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             eprintln!(
                 "[clud] gc tick disk: auto-purge checked {low_root_count} low root(s), min age {}h, dispatched {dispatched}, skipped {skipped}",
@@ -97,7 +98,9 @@ pub(super) fn log_disk_watchdog_purge_reply(
             );
             dispatched
         }
-        GcReply::PurgeOk { removed, skipped } => {
+        GcReply::PurgeOk {
+            removed, skipped, ..
+        } => {
             eprintln!(
                 "[clud] gc tick disk: auto-purge checked {low_root_count} low root(s), min age {}h, removed {removed}, skipped {skipped}",
                 config.min_age.as_secs() / (60 * 60)
@@ -157,11 +160,14 @@ pub(super) fn log_periodic_purge_reply(kind: &str, reply: GcReply) -> usize {
         GcReply::PurgeStarted {
             dispatched,
             skipped,
+            ..
         } => {
             eprintln!("[clud] gc tick {kind}: dispatched {dispatched}, skipped {skipped}");
             dispatched
         }
-        GcReply::PurgeOk { removed, skipped } => {
+        GcReply::PurgeOk {
+            removed, skipped, ..
+        } => {
             eprintln!("[clud] gc tick {kind}: removed {removed}, skipped {skipped}");
             0
         }

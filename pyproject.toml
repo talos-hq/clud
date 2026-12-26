@@ -103,7 +103,6 @@ dev = [
     "basedpyright>=1.29.0",
     "cmake>=3.26",
     "ruff>=0.8.0",
-    "shellcheck-py>=0.10.0.1",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
 # (or `./install --global`) which fetches the binary from

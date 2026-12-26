@@ -92,10 +92,13 @@ impl Drop for ScopedSessionGuard {
 /// registry hiccup would be much worse than the rare case where the
 /// guardrail is temporarily missing.
 ///
+/// `no_max_instances` (`--no-max-instances`, #3474) skips the cap for this
+/// launch only; the launch still registers, so siblings count it.
+///
 /// Returns a guard whose Drop removes our per-PID file on graceful exit.
 /// The guard holds no lock between startup and shutdown.
-pub fn enforce_session_cap() -> Option<ScopedSessionGuard> {
-    let cfg = session_registry::SessionRegistry::cap_config_from_env();
+pub fn enforce_session_cap(no_max_instances: bool) -> Option<ScopedSessionGuard> {
+    let cfg = session_registry::CapConfig::for_launch(no_max_instances);
     let info = session_registry::SessionInfo::for_self(None, None);
     let outcome = match session_registry::run_startup_under_lock(&cfg, info) {
         Ok(o) => o,
@@ -109,7 +112,7 @@ pub fn enforce_session_cap() -> Option<ScopedSessionGuard> {
         session_registry::CapDecision::Warn(count) => {
             eprintln!(
                 "[clud] warning: {count} live clud sessions detected (warn threshold {warn}, cap {cap}). \
-                 Set {env_max}=0 to disable, or wind down old sessions.",
+                 Pass --no-max-instances or set {env_max}=0 to disable, or wind down old sessions.",
                 warn = cfg.warn,
                 cap = cfg.max,
                 env_max = session_registry::ENV_MAX_INSTANCES,
@@ -119,8 +122,8 @@ pub fn enforce_session_cap() -> Option<ScopedSessionGuard> {
             eprintln!(
                 "[clud] error: {count} live clud sessions exceed the cap of {cap}. \
                  Refusing to launch (fork-bomb guardrail, issue #73). \
-                 Wind down old sessions, or override via {env_max}=<larger> / \
-                 {env_max}=0 to disable.",
+                 Wind down old sessions, raise the cap via {env_max}=<larger>, or pass \
+                 --no-max-instances (or set {env_max}=0) to disable it.",
                 cap = cfg.max,
                 env_max = session_registry::ENV_MAX_INSTANCES,
             );

@@ -239,12 +239,13 @@ pub(super) fn launch_claimed_turn_with_client_env(
         config.stderr_mode = StderrMode::Pipe;
     }
     let process = Arc::new(NativeProcess::new(config));
-    let admission = super::session_admission::SessionAdmission::acquire().and_then(|admission| {
-        process
-            .start()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        Ok(admission)
-    });
+    let admission =
+        super::session_admission::SessionAdmission::acquire(false).and_then(|admission| {
+            process
+                .start()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(admission)
+        });
     let admission = admission.inspect_err(|_| {
         let _ = store.finish_turn(
             session_id,

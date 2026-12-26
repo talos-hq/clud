@@ -75,7 +75,7 @@ def test_trusted_releases_route_onto_forge_ci_with_caching() -> None:
     """#3178/#3006: trusted Auto Release builds route via pool-select with caching."""
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
     pool = text.split("  pool-release:\n", 1)[1].split("\n  build:\n", 1)[0]
-    assert "forge-ci/ci.yml/actions/pool-select@0b069625e5be5eaa956b2701434fdc5942d38f76" in pool
+    assert "forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee" in pool
     assert "vars.FORGE_POOL_LABELS != ''" in pool
     assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in pool
     assert "!github.event.repository.fork" in pool

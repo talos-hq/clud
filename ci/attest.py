@@ -41,9 +41,6 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "ci-attestations.yml"
 # Each lane's full output; target/ is ignored, so writing here keeps the tree clean.
 LOG_DIR = ROOT / "target" / "attest"
-# Per-lane cargo target directories for the cross Dylint lanes (see below).
-CROSS_TARGET_ROOT = ROOT / "target" / "attest-cross"
-LINUX = "x86_64-unknown-linux-gnu"
 # Must equal `dylint-toolchain` in .github/workflows/ci.yml.
 DYLINT_TOOLCHAIN = "nightly-2026-11-13"
 # Never inherited by a lane: hosted jobs do not set them, and they change what
@@ -77,6 +74,23 @@ _DYLINT_ENV: tuple[EnvVar, ...] = (EnvVar("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS
 _DYLINT_LIBRARY = re.compile(r"Building workspace metadata entry `([^`]+)`")
 _DYLINT_CHECKED = re.compile(r"Checking with toolchain `")
 _DYLINT_EMPTY = "No libraries were found"
+# Every lint `dylints/clud_dylints` registers. Dylint's output names libraries,
+# not lints, so the guard checks this list against the library's source.
+DYLINT_LINTS = frozenset(
+    {
+        "ban_dirs_home_dir",
+        "ban_discarded_wait_result",
+        "ban_live_tui_stderr",
+        "ban_manual_slash_normalize",
+        "ban_sqlite_open_in_loop",
+        "ban_untimed_blocking",
+        "enforce_lokr_boundary",
+        "enforce_platform_boundary",
+    }
+)
+_LINT_MODULE = re.compile(r"^    (\w+)::register_lints\(sess, lint_store\);$", re.MULTILINE)
+_LINT_DECLARED = re.compile(r"^    pub ([A-Z][A-Z0-9_]*),$", re.MULTILINE)
+_LINT_LIST = re.compile(r"^    lint_store\.register_lints\(&\[([^]]*)\]\);$", re.MULTILINE)
 
 
 def dylint_libraries(root: Path = ROOT) -> frozenset[str]:
@@ -84,8 +98,28 @@ def dylint_libraries(root: Path = ROOT) -> frozenset[str]:
     return frozenset(path.parent.name for path in (root / "dylints").glob("*/Cargo.toml"))
 
 
-def dylint_pass_problem(lines: Sequence[str], libraries: frozenset[str]) -> str | None:
-    """Why a successful `soldr dylint --all` run is not evidence, or None."""
+def registered_lints(root: Path = ROOT) -> frozenset[str]:
+    """The lints `clud_dylints`'s `register_lints` registers, read from its source.
+
+    A module registers the lints it declares, unless it writes its own
+    `lint_store.register_lints(&[...])` list; then only the listed ones count.
+    """
+    src = root / "dylints" / "clud_dylints" / "src"
+    names: set[str] = set()
+    for module in _LINT_MODULE.findall((src / "lib.rs").read_text(encoding="utf-8")):
+        text = (src / f"{module}.rs").read_text(encoding="utf-8")
+        declared = set(_LINT_DECLARED.findall(text))
+        listed = _LINT_LIST.search(text)
+        if listed:
+            declared &= {name.strip() for name in listed.group(1).split(",")}
+        names.update(name.lower() for name in declared)
+    return frozenset(names)
+
+
+def dylint_pass_problem(
+    lines: Sequence[str], libraries: frozenset[str], root: Path = ROOT
+) -> str | None:
+    """Why a successful Dylint pass of `soldr lint` is not evidence, or None."""
     if not libraries:
         return "no Dylint libraries under dylints/"
     if any(_DYLINT_EMPTY in line for line in lines):
@@ -96,6 +130,9 @@ def dylint_pass_problem(lines: Sequence[str], libraries: frozenset[str]) -> str 
         return f"Dylint did not load {', '.join(missing)} ({len(built)}/{len(libraries)} libraries)"
     if not any(_DYLINT_CHECKED.search(line) for line in lines):
         return "Dylint loaded its libraries but never ran the check"
+    unregistered = sorted(DYLINT_LINTS - registered_lints(root))
+    if unregistered:
+        return f"the Dylint library does not register {', '.join(unregistered)}"
     return None
 
 
@@ -103,7 +140,7 @@ def dylint_pass_problem(lines: Sequence[str], libraries: frozenset[str]) -> str 
 class Step:
     """One command of a lane: argv, a repo-relative cwd, env to set and unset.
 
-    `dylint_guard` marks a `soldr dylint --all` pass whose output must prove
+    `dylint_guard` marks a `soldr lint` run with a Dylint pass whose output must prove
     it linted (`dylint_pass_problem`).
     """
 
@@ -121,23 +158,6 @@ class Step:
         for pair in self.env:
             env[pair.key] = pair.value
         return env
-
-
-def _soldr_dylint(*args: str, env: tuple[EnvVar, ...] = ()) -> Step:
-    # `env -u RUSTUP_TOOLCHAIN` in the workflow: soldr selects the nightly.
-    return Step(
-        ("soldr", "dylint", *args),
-        env=(*_DYLINT_ENV, *env),
-        unset=("RUSTUP_TOOLCHAIN",),
-        dylint_guard=args[:1] == ("--all",),
-    )
-
-
-def _clippy_lane(python: str) -> tuple[Step, ...]:
-    """`Clippy linux-x64`: _build-target.yml's Clippy step."""
-    xbuild = (python, "-m", "ci.xbuild")
-    common = ("--target", LINUX, "--strategy", "soldr")
-    return (Step((*xbuild, "clippy", *common)),)
 
 
 def dylint_driver_path(environ: Mapping[str, str]) -> Path:
@@ -158,7 +178,7 @@ def dylint_driver_path(environ: Mapping[str, str]) -> Path:
 def check_dylint_driver(environ: Mapping[str, str]) -> int:
     """`_dylint.yml`'s `test -f` checks: the short-name driver dylint_testing asks for.
 
-    Without it, `enforce_platform_boundary`'s UI test builds `dylint_driver`
+    Without it, the library's UI tests build `dylint_driver`
     from crates.io, which fails with "Could not parse toolchain".
     """
     driver = dylint_driver_path(environ) / DYLINT_TOOLCHAIN / "dylint-driver"
@@ -173,41 +193,11 @@ def check_dylint_driver(environ: Mapping[str, str]) -> int:
     return 1
 
 
-def _dylint_host_lane() -> tuple[Step, ...]:
-    """`Dylint (host)`: verified tools and the guarded workspace pass.
-
-    Crate formatting and unit/UI tests belong to the hosted-only `crates`
-    leg. Its result cannot be reduced by a workspace lint attestation.
-    """
-    return (
-        _soldr_dylint("prepare"),
-        _soldr_dylint("--all", "--", "--workspace", "--all-targets"),
-    )
-
-
-def _dylint_cross_lane(target: str) -> tuple[Step, ...]:
-    """`Dylint (<target>)`: the check-only cross pass, warnings denied.
-
-    Each cross lane gets its own target directory. cargo-dylint checks under
-    `<target-dir>/dylint/target/<toolchain>`, and a `--target` build also
-    locks that directory's host layout, so lanes sharing it run one at a
-    time. The hosted legs run on separate runners and never share one.
-    """
-    env = (
-        EnvVar("RUSTFLAGS", "-D warnings"),
-        EnvVar("CARGO_TARGET_DIR", str(CROSS_TARGET_ROOT / target)),
-    )
-    return (
-        _soldr_dylint("prepare", "--target", target, env=env),
-        _soldr_dylint("--all", "--", "--workspace", "--all-targets", "--target", target, env=env),
-    )
-
-
 def _dylint_fmt_steps() -> tuple[Step, ...]:
     """`ci.yml:lint`'s "Check dylint formatting" step.
 
-    The `dylints/*` crates are outside the workspace, so `soldr lint`'s own fmt
-    step never sees them; without these, an attested skip would drop the check.
+    The `dylints/*` crates are outside the workspace, so the root `soldr lint`
+    never formats them; without these, an attested skip would drop the check.
     """
     unset = ("RUSTUP_TOOLCHAIN",)
     add = ("soldr", "rustup", "component", "add", "--toolchain", DYLINT_TOOLCHAIN, "rustfmt")
@@ -215,7 +205,7 @@ def _dylint_fmt_steps() -> tuple[Step, ...]:
         Step(add, unset=unset),
         *(
             Step(
-                ("soldr", "cargo", "fmt", "--all", "--", "--check"),
+                ("soldr", "lint", "rust", "--check", "--host-only", "--only", "fmt"),
                 cwd=f"dylints/{name}",
                 unset=unset,
             )

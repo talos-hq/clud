@@ -1042,7 +1042,7 @@ fn daemon_create_session(
     workers: &Arc<WorkerRegistry>,
     mut spec: WorkerLaunchSpec,
 ) -> io::Result<SessionSnapshot> {
-    let admission = super::session_admission::SessionAdmission::acquire()?;
+    let admission = super::session_admission::SessionAdmission::acquire(spec.no_max_instances)?;
     // Refresh before each admission as the low-latency path after an installer
     // or `setx` update. The timer is only the idle-daemon backstop.
     let admission_started = Instant::now();
@@ -2126,6 +2126,7 @@ mod tests {
                 GcReply::PurgeOk {
                     removed: 0,
                     skipped: 0,
+                    recoverable_kept: None,
                 },
                 true,
             ),
@@ -2133,6 +2134,7 @@ mod tests {
                 GcReply::PurgeStarted {
                     dispatched: 0,
                     skipped: 0,
+                    recoverable_kept: None,
                 },
                 true,
             ),

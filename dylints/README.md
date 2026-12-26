@@ -1,9 +1,16 @@
 # dylints/
 
-Custom Dylint lints for clud. Dylint crates are excluded from the workspace
-build because they use rustc internals (`rustc_private`). They pin the same
-nightly as the root `rust-toolchain.toml`, so Clippy and Dylint share compiler
-artifacts ([DD-254](../docs/DESIGN_DECISIONS.md#dd-254-one-pinned-nightly-builds-lints-tests-and-releases-clud)).
+Custom Dylint lints for clud, in one library crate, `clud_dylints/`: one module
+per lint in `src/<lint>.rs`, its allowlist in `src/<lint>/`, its UI fixtures in
+`ui/<lint>/`. Dylint builds and links a library's `rustc_private` closure once,
+so one library costs one build where seven crates cost seven (#3484). To add a
+lint, follow the list at the top of `clud_dylints/src/lib.rs`; `ui/registered`
+and `ci/attest.py`'s `DYLINT_LINTS` fail when a lint is not registered.
+
+The crate is excluded from the workspace build because it uses rustc internals
+(`rustc_private`). It pins the same nightly as the root `rust-toolchain.toml`,
+so Clippy and Dylint share compiler artifacts
+([DD-254](../docs/DESIGN_DECISIONS.md#dd-254-one-pinned-nightly-builds-lints-tests-and-releases-clud)).
 
 - `ban_live_tui_stderr` denies raw `eprint!`/`eprintln!`/`io::stderr()` inside
   live-TUI, PTY pump, provider bridge, toast, voice, and background worker
@@ -20,7 +27,9 @@ artifacts ([DD-254](../docs/DESIGN_DECISIONS.md#dd-254-one-pinned-nightly-builds
   `clud::home::user_home` (#1836). `ci/banned_home_dir.py` enforces the same
   rule in `bash lint` on every PR, because this lane runs off the PR path.
 - `ban_untimed_blocking` requires production synchronization, subprocess
-  waits, and socket I/O to use deadlines (#3212). It resolves method calls,
+  waits, and socket I/O to use deadlines (#3212). Its module also registers
+  `ban_discarded_wait_result`, which rejects `let _ =` on a bounded wait
+  (RUST-037). It resolves method calls,
   UFCS, and function items to their definitions. Use `clud::sync` for
   blocking operations, including socket adapters under the platform
   boundary, and `tokio::time::timeout` for supported async I/O.
@@ -51,32 +60,28 @@ artifacts ([DD-254](../docs/DESIGN_DECISIONS.md#dd-254-one-pinned-nightly-builds
 Run locally on the host (lint never runs under Bosn):
 
 ```bash
-soldr lint                  # fmt, Clippy, then every library here
+soldr lint                  # fmt, Clippy, then the library here
 soldr lint --cross-dylint   # plus a Dylint pass per declared cross target
 ```
 
 `[workspace.metadata.soldr.lint] steps` in the root `Cargo.toml` includes
-`dylint`, so `soldr lint` (and `bash lint`, which calls it) runs these
-libraries; local-gate.toml's `dylint` lane runs `soldr lint rust --check
---cross-dylint`. Hosted CI (`_dylint.yml`) still calls `soldr dylint` directly.
+`dylint`, so `soldr lint` (and `bash lint`, which calls it) runs the
+library. Hosted CI's `lint` job and the `rust` attestation lane run
+`soldr lint rust --check --cross-dylint`.
 
-A late lint only sees code compiled for the checked target, so CI also runs a
-check-only pass per OS from Linux (`--target x86_64-pc-windows-msvc` and
-`--target aarch64-apple-darwin`). `soldr dylint prepare --target <triple>`
-installs that target's nightly `rust-std` first.
+A late lint only sees code compiled for the checked target, so `--cross-dylint` adds
+a check-only pass per declared target. soldr installs each target's nightly
+`rust-std` first.
 
 Soldr's verified 6.6.0 Dylint lane supplies precompiled `cargo-dylint`,
 `dylint-link`, and the matching nightly driver for each supported host. Keep `dylint_linting` at
 **6.6.0** with those tools, and keep the nightly above matched to
-`ban_manual_slash_normalize/rust-toolchain.toml`. `tests/test_dylint_stack.py`
+`clud_dylints/rust-toolchain.toml`. `tests/test_dylint_stack.py`
 asserts that lockstep.
 
-Each library pins its nightly in `rust-toolchain.toml`, the file Soldr's
+The library pins `nightly-2026-11-13` in `rust-toolchain.toml`, the file Soldr's
 Dylint preparer reads, so `soldr lint` selects the matching verified tool,
-linker and driver set with no extra environment. Hosted CI also sets
-`SOLDR_DYLINT_TOOLCHAIN=nightly-2026-11-13` and clears an inherited
-`RUSTUP_TOOLCHAIN` for `soldr dylint prepare`, so CI's stable selector cannot
-override the pin. (The pre-6.0.4 bare `rust-toolchain` filename is gone:
+linker and driver set with no extra environment. (The pre-6.0.4 bare `rust-toolchain` filename is gone:
 Dylint 6.6.0 reads `rust-toolchain.toml`.)
 
 `.cargo/config.toml` in the lint crate is load-bearing, not boilerplate. It
@@ -112,13 +117,14 @@ rerun the gate for the clean build.
 
 ## Local attestation cost
 
-`./push` runs `ci.attest clippy dylint`. The local `dylint` lane prepares the
-verified tools and runs the guarded workspace pass. Lint-library formatting
-and unit/UI tests belong to `_dylint.yml`'s hosted-only `crates` leg; workspace
-trailers cannot reduce it. This includes `ban_dirs_home_dir`, previously
-missing from the producer's two-entry `DYLINT_CRATES` list and CI's test list.
+The `rust` attestation lane
+([ci.md](../docs/architecture/ci.md#attested-clippy-and-dylint-prooft-dd-225))
+lints the workspace with this library and checks the crate's formatting. The
+crate's unit/UI tests belong to the hosted-only `dylint-crates` job, which no
+attestation can skip.
 
-The November 22 investigation found these distinct costs:
+The November 22 investigation, made when every lint was its own crate, found
+these distinct costs:
 
 - `soldr --version` reported **0.9.54**. `target/attest/dylint.log:1-9`
   promptly resolved prebuilt cargo-dylint/link 6.2.0 and the matching driver.

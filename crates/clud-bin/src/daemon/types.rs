@@ -251,6 +251,11 @@ pub(super) struct WorkerLaunchSpec {
     /// before #933's login-baseline slice.
     #[serde(default)]
     pub(super) login_env: Vec<(String, String)>,
+    /// `--no-max-instances` (#3474): admit this session past the daemon's
+    /// cap. The daemon cannot see the client's flags. Absent from an older
+    /// client's spec, which keeps the cap.
+    #[serde(default)]
+    pub(super) no_max_instances: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -511,6 +516,10 @@ pub(crate) enum GcOp {
         kind: Option<String>,
         #[serde(default)]
         dry_run: bool,
+        /// #3494: also remove `safe-rm` trash entries still inside
+        /// `rm_tool::TRASH_KEEP`. Absent (older client) keeps them.
+        #[serde(default)]
+        include_recoverable: bool,
     },
     Reconcile {
         repo_root: String,
@@ -602,6 +611,10 @@ pub(crate) enum GcReply {
     PurgeOk {
         removed: usize,
         skipped: usize,
+        /// #3494: set by a daemon that honours `include_recoverable`: how
+        /// many `safe-rm` entries it kept. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recoverable_kept: Option<usize>,
     },
     /// Issue #268: a non-dry-run bulk `Purge` returns the moment the
     /// worker has dispatched every purgeable entry onto the parallel
@@ -617,6 +630,9 @@ pub(crate) enum GcReply {
     PurgeStarted {
         dispatched: usize,
         skipped: usize,
+        /// See [`GcReply::PurgeOk`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recoverable_kept: Option<usize>,
     },
     ReconcileOk {
         inserted: usize,
@@ -871,6 +887,20 @@ pub(super) struct BacklogState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3494: a reply from a daemon that predates `include_recoverable`.
+    #[test]
+    fn an_older_daemon_reply_confirms_nothing_about_recoverable_trash() {
+        let reply: GcReply =
+            serde_json::from_str(r#"{"gc_op":"purge_ok","removed":1,"skipped":0}"#).unwrap();
+        assert!(matches!(
+            reply,
+            GcReply::PurgeOk {
+                recoverable_kept: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn shutdown_request_serializes_as_tagged_op() {

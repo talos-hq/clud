@@ -485,6 +485,11 @@ pub struct Args {
     #[arg(long = "no-cpu-banner")]
     pub no_cpu_banner: bool,
 
+    /// Disable the live-session cap (`CLUD_MAX_INSTANCES`, default 64) for
+    /// this launch. Nested `clud` launches keep the cap.
+    #[arg(long = "no-max-instances")]
+    pub no_max_instances: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -1475,6 +1480,10 @@ pub struct GcPruneArgs {
     /// Compatibility alias for the positional `KIND`.
     #[arg(long = "kind", value_name = "KIND")]
     pub kind: Option<String>,
+    /// With `trash` or `all`: also remove `safe-rm` entries that are still
+    /// inside their 72 h restore window.
+    #[arg(long = "include-recoverable")]
+    pub include_recoverable: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -3061,6 +3070,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--detachable",
     "--verbose",
     "--no-cpu-banner",
+    "--no-max-instances",
     "--experimental-daemon-centralized",
     "--all",
     "--last",

@@ -54,6 +54,14 @@ Exit 0 means the log was retrieved, not that the job passed. Empty, unfinished,
 unavailable or unsaved logs produce a nonzero exit. Windows and macOS currently fail
 closed until artifact ACLs can be verified (#2246, #2256); no log is downloaded there.
 
+To detect recurring CI flakes, parallel-shard timeouts, and zero-step
+provisioning cancellations across recent workflow runs, use
+`clud tool run github/ci_flake_scan.py -- --repo OWNER/REPO [--workflow ci.yml] [--limit 15] [--json]`.
+It queries through `ghd gh` when `ghd` is available (falling back to `gh`),
+clusters failures by normalized job name and conclusion, and prints bounded
+table or JSON output with exact `github/ci_failure_report.py` follow-up
+commands for the latest failing instance of each cluster (#3500).
+
 For noisy local test runs, `clud tool run diagnostics/test_report.py -- -- python -m unittest`
 returns a bounded failure-first report and saves combined output privately. It preserves
 the command's exit status, marks timeouts and incomplete capture explicitly, and
