@@ -2095,16 +2095,41 @@ fn clud_tag_release_and_grind_land_break_slow_retry_and_flake_loops() {
 }
 
 #[test]
-fn repairs_empty_skill_with_open_reader() {
+fn repairs_empty_skill_on_first_install() {
     let dir = TemporaryDirectory::new().unwrap();
     let skill = &BUNDLED_SKILLS[0];
     let base = dir.path().join(skill.name);
     std::fs::create_dir_all(&base).unwrap();
     let path = base.join("SKILL.md");
-    let reader = std::fs::File::create(&path).unwrap();
-    install_to(dir.path(), std::slice::from_ref(skill)).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    let report = install_to(dir.path(), std::slice::from_ref(skill)).unwrap();
+    assert_eq!(report.refreshed, [skill.name]);
     assert_eq!(std::fs::read_to_string(path).unwrap(), skill.skill_md);
-    assert_eq!(reader.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn open_destination_is_never_truncated_and_replacement_recovers_after_close() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let path = dir.path().join("SKILL.md");
+    std::fs::write(&path, "previous").unwrap();
+    let mut reader = std::fs::File::open(&path).unwrap();
+    let result = publish_asset(&path, "replacement", false);
+    let mut original = String::new();
+    io::Read::read_to_string(&mut reader, &mut original).unwrap();
+    assert_eq!(original, "previous");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    // MoveFileEx can refuse replacement while the destination is open.
+    // A denial must not delete, truncate or silently skip the old copy.
+    if let Err(error) = result {
+        assert!(
+            crate::platform::host::WINDOWS && error.kind() == io::ErrorKind::PermissionDenied,
+            "unexpected replacement failure: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        drop(reader);
+        publish_asset(&path, "replacement", false).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
 }
 
 #[test]
