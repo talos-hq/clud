@@ -702,15 +702,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--shard",
         default="all",
-        help="unit suite only: all (default) | rust | py<k>of<n>; see ci/pytest_shard.py",
+        help="all (default) | rust (unit only) | py<k>of<n>; see ci/pytest_shard.py",
     )
     parser.add_argument("pytest_args", nargs="*")
     args = parser.parse_args(argv)
     shard = parse_shard(args.shard)
-    if args.suite == "integration" and not shard.python:
+    if args.suite in ("integration", "harness") and not shard.python:
         parser.error("--shard rust applies to the unit suite only")
-    if args.suite not in ("unit", "integration") and args.shard != "all":
-        parser.error("--shard applies to the unit and integration suites only")
 
     bundle = args.bundle.resolve()
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
@@ -729,14 +727,16 @@ def main(argv: list[str] | None = None) -> int:
         env["CLUD_HARNESS_CLUD"] = str(bin_dir / _exe("clud", manifest))
         env["CLUD_HARNESS_MOCK_AGENT"] = str(bin_dir / _exe("mock-agent", manifest))
         env["CLUD_REAL_CLAUDE_TESTS"] = "1"
+        rc = run_pytest(
+            "real_claude",
+            env,
+            ["-v", "tests/harness", *shard_pytest_args(shard, args.pytest_args)],
+            suite="harness",
+        )
         return (
             0
-            if required_harness_result(
-                run_pytest(
-                    "real_claude", env, ["-v", "tests/harness", *args.pytest_args], suite="harness"
-                ),
-                pytest_junit_path("harness"),
-            )
+            if required_harness_result(rc, pytest_junit_path("harness"))
+            and shard_filter_held(shard, "harness")
             else 1
         )
 
