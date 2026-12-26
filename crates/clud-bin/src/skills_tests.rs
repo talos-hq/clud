@@ -523,7 +523,9 @@ fn hermes_install_skill_is_auto_invocable_and_forbids_deleting_user_settings() {
         );
     }
     assert!(
-        crate::remote_connect::proxy::REMOTE_SESSION_SKILLS.contains(&"clud-hermes-install"),
+        supported_skills(target_spec(SkillTarget::Claude))
+            .iter()
+            .any(|skill| skill.name == "clud-hermes-install"),
         "clud remote sessions must seed clud-hermes-install"
     );
     assert!(
