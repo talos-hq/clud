@@ -2091,3 +2091,74 @@ fn clud_tag_release_and_grind_land_break_slow_retry_and_flake_loops() {
         );
     }
 }
+
+#[test]
+fn repairs_empty_skill_with_open_reader() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let skill = &BUNDLED_SKILLS[0];
+    let base = dir.path().join(skill.name);
+    std::fs::create_dir_all(&base).unwrap();
+    let path = base.join("SKILL.md");
+    let reader = std::fs::File::create(&path).unwrap();
+    install_to(dir.path(), std::slice::from_ref(skill)).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), skill.skill_md);
+    assert_eq!(reader.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn failed_asset_write_preserves_previous_file_and_cleans_staging() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let path = dir.path().join("SKILL.md");
+    std::fs::write(&path, "previous").unwrap();
+    stage_asset(&path, false, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("simulated disk failure"))
+    })
+    .unwrap_err();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "previous");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn concurrent_installs_publish_complete_assets() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path().join("skills");
+    let (start, ready) = crossbeam_channel::bounded::<()>(0);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                ready.recv().unwrap_err();
+                install_to(&base, BUNDLED_SKILLS).unwrap();
+                install_explicit_invocation_policies(&base, BUNDLED_SKILLS).unwrap();
+                crate::claude_files::install_to(
+                    dir.path(),
+                    crate::claude_files::BUNDLED_CLAUDE_FILES,
+                )
+                .unwrap();
+            });
+        }
+        drop(start);
+    });
+    for skill in BUNDLED_SKILLS {
+        let root = base.join(skill.name);
+        assert_eq!(
+            std::fs::read_to_string(root.join("SKILL.md")).unwrap(),
+            skill.skill_md
+        );
+        if let InvocationPolicy::ExplicitOnly {
+            codex_policy_yaml: Some(policy),
+        } = skill.invocation_policy
+        {
+            assert_eq!(
+                std::fs::read_to_string(root.join("agents/openai.yaml")).unwrap(),
+                policy
+            );
+        }
+    }
+    for file in crate::claude_files::BUNDLED_CLAUDE_FILES {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(file.rel_path)).unwrap(),
+            file.rendered()
+        );
+    }
+}

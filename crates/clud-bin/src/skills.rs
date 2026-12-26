@@ -730,9 +730,9 @@ fn install_explicit_invocation_policies(
             Ok(existing) if !existing.contains(MANAGED_BY_CLUD_MARKER) => continue,
             Ok(existing) if normalize(&existing) == normalize(policy) => continue,
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => continue,
-            _ => {
+            existing => {
                 std::fs::create_dir_all(&agents_dir)?;
-                std::fs::write(&path, policy)?;
+                publish_asset(&path, policy, existing.is_err())?;
             }
         }
     }
@@ -756,13 +756,37 @@ pub(crate) fn install_selected_under(
     install_to(&root.join("skills"), &selected)
 }
 
+/// Stage beside the destination. A racing first install must not clobber a
+/// file created since the ownership check. Drop cleans up on every error.
+pub(crate) fn publish_asset(path: &Path, body: &str, missing: bool) -> io::Result<()> {
+    stage_asset(path, missing, |file| file.write_all(body.as_bytes()))
+}
+
+fn stage_asset(
+    path: &Path,
+    missing: bool,
+    write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut temp = kernal_api::platform::fs::TemporaryFile::in_directory(parent, ".tmp")?;
+    write(&mut temp)?;
+    if missing {
+        match temp.persist_noclobber(path) {
+            Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => return Err(e.error),
+            _ => return Ok(()),
+        }
+    }
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Install the given skills into `base/<name>/SKILL.md`.
 ///
 /// Four states per skill, and only the third one writes to an existing file:
 /// - **Missing** — write the embedded copy, report `installed`.
 /// - **User-owned** (the `managed-by: clud` marker was stripped, or the file
 ///   was hand-authored) — never touched, reported `skipped_existing`.
-/// - **Ours and semantically stale** — overwrite, reported `refreshed`. The
+/// - **Empty (interrupted install) or managed and stale** — `refreshed`. The
 ///   caller is what surfaces this to the user; see `launch_setup.rs`.
 /// - **Ours and current** — no write at all, reported `skipped_existing`.
 ///   Equality is modulo whitespace, so line-ending drift is not a change.
@@ -778,7 +802,7 @@ pub fn install_to(base: &Path, skills: &[BundledSkill]) -> Result<InstallReport,
             // Never installed here: write it.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(&skill_dir)?;
-                std::fs::write(&skill_md, skill.skill_md)?;
+                publish_asset(&skill_md, skill.skill_md, true)?;
                 report.installed.push(skill.name);
             }
             // Present but unreadable (non-UTF-8, permissions): it is not ours
@@ -788,7 +812,7 @@ pub fn install_to(base: &Path, skills: &[BundledSkill]) -> Result<InstallReport,
             }
             // A copy the user has taken ownership of (marker stripped, or
             // hand-authored): never touch it.
-            Ok(existing) if !clud_owned(&existing) => {
+            Ok(existing) if !existing.is_empty() && !clud_owned(&existing) => {
                 if normalize(&existing) != normalize(skill.skill_md) {
                     report.user_owned_diverged.push(skill.name);
                 }
@@ -798,14 +822,17 @@ pub fn install_to(base: &Path, skills: &[BundledSkill]) -> Result<InstallReport,
             // editor that rewrote LF to CRLF does not read as a real change —
             // otherwise every launch on such a home rewrites the file and
             // reports an update that changed nothing.
-            Ok(existing) if normalize(&existing) == normalize(skill.skill_md) => {
+            Ok(existing)
+                if existing == skill.skill_md
+                    || normalize(&existing) == normalize(skill.skill_md) =>
+            {
                 report.skipped_existing.push(skill.name);
             }
             // Ours, and stale. Without this arm an edit to a bundled skill
             // only ever reaches users who never installed it — every
             // existing home keeps the version it first got, forever.
             Ok(_) => {
-                std::fs::write(&skill_md, skill.skill_md)?;
+                publish_asset(&skill_md, skill.skill_md, false)?;
                 report.refreshed.push(skill.name);
             }
         }

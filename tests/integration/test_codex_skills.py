@@ -106,3 +106,27 @@ def test_clud_install_assets_syncs_clud_meta_issue_across_harnesses(
         assert installed.is_file(), f"missing installed skill: {rel}"
         assert installed.read_text(encoding="utf-8") == expected
     assert not (tmp_path / ".codex/skills/clud-meta-issue/agents/openai.yaml").exists()
+
+
+def test_install_assets_with_open_destination(
+    clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+) -> None:
+    """An exclusive Windows reader can deny replacement, never expose a partial write."""
+    import sys
+
+    path = tmp_path / ".claude/skills/grind/SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    command = [str(clud_binary), "install-assets", "--home", str(tmp_path)]
+    with path.open("rb") as reader:
+        result = process.run(command, capture_output=True, env=mock_env, timeout=30)
+        assert reader.read() == b""
+        if result.returncode:
+            assert sys.platform == "win32", result.stderr
+            assert path.read_bytes() == b""
+        assert list(path.parent.iterdir()) == [path]
+    result = process.run(command, capture_output=True, env=mock_env, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert path.read_text(encoding="utf-8") == (BUNDLED_SKILLS_DIR / "grind/SKILL.md").read_text(
+        encoding="utf-8"
+    )

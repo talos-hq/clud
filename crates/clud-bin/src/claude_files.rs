@@ -184,17 +184,17 @@ pub fn install_to(root: &Path, files: &[BundledClaudeFile]) -> io::Result<Instal
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&path, &body)?;
+                crate::skills::publish_asset(&path, &body, true)?;
                 report.installed.push(file.rel_path);
             }
             Ok(existing) if !existing.contains(MANAGED_BY_CLUD_MARKER) => {
                 report.skipped_existing.push(file.rel_path);
             }
-            Ok(existing) if normalize(&existing) == normalize(&body) => {
+            Ok(existing) if existing == body || normalize(&existing) == normalize(&body) => {
                 report.skipped_existing.push(file.rel_path);
             }
             Ok(_) => {
-                std::fs::write(&path, &body)?;
+                crate::skills::publish_asset(&path, &body, false)?;
                 report.refreshed.push(file.rel_path);
             }
         }
