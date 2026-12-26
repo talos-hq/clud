@@ -274,6 +274,10 @@ fn start_checkout_presence(
 /// Modes that must run before the crash reporter, the runtime-cache hop and
 /// every other piece of launch machinery. `Some` is the process exit code.
 fn dispatch_before_startup(args: &args::Args) -> Option<i32> {
+    if args.dry_run && matches!(args.command, Some(args::Command::InstallAssets { .. })) {
+        println!("Would repair bundled assets for detected harnesses");
+        return Some(0);
+    }
     // Daemon previews need neither launch setup nor a backend resolution.
     if args.dry_run && matches!(args.command, Some(args::Command::Daemon { .. })) {
         return daemon::handle_special_command(args, &std::sync::atomic::AtomicBool::new(false));
@@ -3176,6 +3180,10 @@ fn install_assets(home: Option<&std::path::Path>) -> i32 {
         return 2;
     };
     match skills::ensure_installed_at(&home) {
+        Ok(reports) if reports.is_empty() => {
+            eprintln!("[clud] error: no supported harness directory found under {}; run clud setup or launch a harness first", home.display());
+            return 1;
+        }
         Ok(reports) => {
             for (backend, report) in reports {
                 println!(

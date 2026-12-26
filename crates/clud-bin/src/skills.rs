@@ -11,17 +11,16 @@
 //! tree; the two forked, wrote the same paths with different bytes, and fought
 //! on every launch. See DD-039.
 //!
-//! We install only into a target whose presence check matches under `$HOME` —
-//! that way users who only run one CLI don't get other CLIs' skill directories
-//! created in their home. A skill file the user has taken ownership of (the
+//! A launch or setup creates its selected target. Discovery and sibling
+//! refresh require a matching presence check so no other CLI is created.
+//! A nonempty skill file the user has taken ownership of (the
 //! `managed-by: clud` marker removed) is never overwritten, so user edits
 //! survive; a clud-managed copy that has gone stale is refreshed in place.
 //!
 //! - Claude Code: `~/.claude/skills/` (all capabilities)
-//! - Codex: `~/.codex/skills/` (gated on `~/.codex`; legacy clud-managed copies
-//!   under `~/.agents/skills/` are purged best-effort during Codex global setup)
-//! - Antigravity: `~/.gemini/config/skills/` (Priority 3 global discovery,
-//!   gated on any Antigravity directory under `~/.gemini/`; never mutates
+//! - Codex: `~/.codex/skills/` (legacy clud-managed copies under
+//!   `~/.agents/skills/` are purged best-effort during Codex setup)
+//! - Antigravity: `~/.gemini/config/skills/` (Priority 3 global discovery; never mutates
 //!   `~/.gemini/config/skills.json`)
 //!
 //! The asset files live under `crates/clud-bin/assets/skills/` and are
@@ -666,27 +665,36 @@ pub fn sync_target_at(
     home: &Path,
     target: SkillTarget,
 ) -> Result<Option<TargetSyncReport>, InstallError> {
+    if !target_spec(target).is_present(home) {
+        return Ok(None);
+    }
+    install_primary_at(home, target).map(Some)
+}
+
+/// An explicit launch or setup is proof of intent even on a fresh home.
+/// `install_to` creates the root before Claude companions are installed.
+pub fn install_primary_at(
+    home: &Path,
+    target: SkillTarget,
+) -> Result<TargetSyncReport, InstallError> {
     let spec = target_spec(target);
     if spec.purges_legacy_agents_dir {
         let _ = purge_stale_agents_skills(home, BUNDLED_SKILLS);
     }
     let purged_retired = purge_retired_bundled_skills(home, PURGED_BUNDLED_SKILLS);
-    if !spec.is_present(home) {
-        return Ok(None);
-    }
     let (skills, purged_unsupported) = install_for_spec(home, spec)?;
     let claude_files = if spec.installs_claude_files {
         crate::claude_files::ensure_installed_at(home)?
     } else {
         None
     };
-    Ok(Some(TargetSyncReport {
+    Ok(TargetSyncReport {
         target,
         skills,
         purged_retired,
         purged_unsupported,
         claude_files,
-    }))
+    })
 }
 
 fn install_for_spec(

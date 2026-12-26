@@ -272,7 +272,11 @@ pub fn sync_global_skills_at(
     let mut announced_diverged = HashSet::new();
     let mut reports = Vec::new();
     for target in targets {
-        let Some(report) = skills::sync_target_at(home, target)? else {
+        let report = if target == primary {
+            skills::install_primary_at(home, target)?
+        } else if let Some(report) = skills::sync_target_at(home, target)? {
+            report
+        } else {
             continue;
         };
         emit_skill_sync_notices(
@@ -769,6 +773,54 @@ mod tests {
         assert!(!home.path().join(".agents").exists());
         assert!(!home.path().join(".claude/skills").exists()); // skill-source-lint: allow (asserts install state, not a writer)
         assert!(!home.path().join(".clud").exists());
+    }
+
+    #[test]
+    fn fresh_launch_installs_only_primary_and_repeat_is_silent() {
+        for backend in [Backend::Claude, Backend::Codex, Backend::Antigravity] {
+            for scope in [LaunchSetupScope::SessionOnly, LaunchSetupScope::Global] {
+                let home = TemporaryDirectory::new().unwrap();
+                let home = home.path();
+                let spec = skills::target_for_backend(backend).unwrap();
+                run_setup_at(home, scope, backend, false, &mut Vec::new()).unwrap();
+                let root = spec.skills_dir(home);
+                let installed = skills::supported_skills(spec);
+                for skill in &installed {
+                    assert!(
+                        root.join(skill.name).join("SKILL.md").is_file(),
+                        "{backend:?} {}",
+                        skill.name
+                    );
+                }
+                assert_eq!(root.join("grind").exists(), backend == Backend::Claude);
+                for file in crate::claude_files::BUNDLED_CLAUDE_FILES {
+                    assert_eq!(
+                        home.join(".claude").join(file.rel_path).is_file(),
+                        backend == Backend::Claude
+                    );
+                }
+                for other in skills::SKILL_TARGETS {
+                    if other.target != spec.target {
+                        assert!(!home.join(other.skills_parent_rel).exists());
+                    }
+                }
+                let path = root.join(installed[0].name).join("SKILL.md");
+                let modified = path.metadata().unwrap().modified().unwrap();
+                let mut out = Vec::new();
+                let start = std::time::Instant::now();
+                run_setup_at(
+                    home,
+                    LaunchSetupScope::SessionOnly,
+                    backend,
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+                eprintln!("{backend:?} current bundle sync: {:?}", start.elapsed());
+                assert!(out.is_empty());
+                assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+            }
+        }
     }
 
     #[test]
