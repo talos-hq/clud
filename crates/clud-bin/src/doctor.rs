@@ -675,6 +675,49 @@ pub fn daemon_version_mismatch(state_dir: &Path, cli_version: &str) -> Option<Fi
     })
 }
 
+/// Discovery is read-only: do not create a target merely to diagnose it.
+fn asset_warnings(home: &Path) -> Vec<String> {
+    let targets = crate::skills::active_targets(home);
+    if targets.is_empty() {
+        return vec![
+            "No harness directory found for bundled skills; run clud setup or launch a harness"
+                .into(),
+        ];
+    }
+    let mut warnings = Vec::new();
+    for spec in targets {
+        let root = spec.skills_dir(home);
+        let mut missing: Vec<_> = crate::skills::supported_skills(spec)
+            .into_iter()
+            .filter(|skill| {
+                !root
+                    .join(skill.name)
+                    .join("SKILL.md")
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+            .map(|skill| skill.name)
+            .collect();
+        if spec.installs_claude_files {
+            let config = home.join(spec.skills_parent_rel);
+            missing.extend(
+                crate::claude_files::BUNDLED_CLAUDE_FILES
+                    .iter()
+                    .filter(|file| !config.join(file.rel_path).is_file())
+                    .map(|file| file.rel_path),
+            );
+        }
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "{}: missing bundled skills or companion files: {}; run clud install-assets",
+                spec.display_name,
+                missing.join(", ")
+            ));
+        }
+    }
+    warnings
+}
+
 /// `clud doctor`: print the report; exit 1 when an alias is wrong. With
 /// `fix`, repair first and report what remains.
 pub fn run(as_json: bool, fix: bool, state_dir: Option<&Path>) -> i32 {
@@ -710,6 +753,7 @@ pub fn run(as_json: bool, fix: bool, state_dir: Option<&Path>) -> i32 {
             env!("CARGO_PKG_VERSION"),
         ));
     }
+    let assets = home.as_deref().map(asset_warnings).unwrap_or_default();
     let active = build.as_ref().map(|build| build.root.as_path());
     let repo = std::env::current_dir()
         .ok()
@@ -723,10 +767,14 @@ pub fn run(as_json: bool, fix: bool, state_dir: Option<&Path>) -> i32 {
         .unwrap_or_default();
     if as_json {
         let mut report = json_report(&own, &exe, active, &aliases, &coverage, &antigravity);
+        report["asset_warnings"] = serde_json::json!(assets);
         report["session_census"] = serde_json::to_value(&census).expect("serializable census");
         println!("{report}");
     } else {
         print_report(&own, &exe, active, &aliases, &coverage, &antigravity);
+        for warning in assets {
+            println!("Warning: {warning}");
+        }
         println!(
             "Session census: {} orphaned children, {} stale records, {} unregistered children",
             census.orphan_count(),

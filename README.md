@@ -60,6 +60,15 @@ on native Linux/Windows/macOS runners — see
 
 ## Installation
 
+`clud setup` and every real launch install the bundled slash commands supported
+by the selected harness. **Session only** installs them too, without saving
+launch preferences. `--dry-run` previews without installing.
+
+If a command is missing, run `clud doctor`, then `clud install-assets` to
+repair detected harnesses and restart the session. On a fresh machine with no
+harness directory, run `clud setup` or launch the harness through clud first.
+Nonempty user-owned copies are preserved.
+
 **macOS / Linux**
 
 ```bash
@@ -920,8 +929,11 @@ clud --codex --harness claude grind                 # a Codex model on the Claud
 ```
 
 `clud grind [url]` opens one interactive Claude session seeded with `/grind`.
-Inside a session you can also type `/grind <meta issue | issue list | goal>`
-directly. Before anything runs, `/grind` asks:
+Inside a Claude Code session you can also type `/grind <meta issue | issue list | goal>`
+directly. Launching through clud installs the skill, agents and workflows.
+If they are missing, run `clud install-assets` and restart the session.
+Codex and Antigravity harnesses do not support `/grind`.
+Before anything runs, `/grind` asks:
 
 | Question | Choices |
 |---|---|

@@ -44,7 +44,7 @@ const SCOPE_OPTIONS: [ChoiceOption<LaunchSetupScope>; 2] = [
     ChoiceOption {
         value: LaunchSetupScope::SessionOnly,
         label: "Session only",
-        note: "this launch",
+        note: "use preferences once",
     },
     ChoiceOption {
         value: LaunchSetupScope::Global,
@@ -83,7 +83,7 @@ impl Selector for ScopeSelector {
 
     fn view(&self, _elapsed: Duration) -> View {
         View {
-            title: "Launch setup scope".to_string(),
+            title: "Launch setup scope (skills install either way)".to_string(),
             hints: vec!["Up/Down move, Enter select, Esc session-only".to_string()],
             gap: false,
             rows: self
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(selector.selected(), LaunchSetupScope::SessionOnly);
         assert_eq!(
             selector::render(&selector.view(Duration::ZERO), 0).text(),
-            "Launch setup scope\r\n  Up/Down move, Enter select, Esc session-only\r\n> [x] Session only   this launch\r\n  [ ] Globally       remember launch preferences\r\n"
+            "Launch setup scope (skills install either way)\r\n  Up/Down move, Enter select, Esc session-only\r\n> [x] Session only   use preferences once\r\n  [ ] Globally       remember launch preferences\r\n"
         );
     }
 
