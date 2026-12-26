@@ -1,5 +1,25 @@
 use super::*;
 
+#[test]
+fn missing_assets_are_reported_without_installing_them() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    assert!(asset_warnings(dir.path())[0].contains("clud setup"));
+    let root = dir.path().join(".claude");
+    std::fs::create_dir_all(&root).unwrap();
+    let warnings = asset_warnings(dir.path()).join(" ");
+    for item in [
+        "grind",
+        "agents/grind-editor.md",
+        "workflows/grind-run.js",
+        "clud install-assets",
+    ] {
+        assert!(warnings.contains(item));
+    }
+    assert_eq!(root.read_dir().unwrap().count(), 0);
+    crate::skills::install_primary_at(dir.path(), crate::skills::SkillTarget::Claude).unwrap();
+    assert!(asset_warnings(dir.path()).is_empty());
+}
+
 fn write(path: &Path, len: usize) {
     std::fs::write(path, vec![b'x'; len]).unwrap();
 }

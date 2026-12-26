@@ -586,8 +586,8 @@ The real OpenRouter credential remains on clud.bot.
 Claude and Codex configuration paths point into a session-owned temporary
 configuration directory; no credential is written there. It holds a seeded
 Claude `.claude.json` marking onboarding complete, an explicit empty
-`settings.json` (`{}`), and core bundled skills (`clud-hermes-install`,
-`clud-computer-use`, `clud-secret`) directly under `$CLAUDE_CONFIG_DIR/skills/`
+`settings.json` (`{}`), and the supported Claude bundle directly under
+`$CLAUDE_CONFIG_DIR/{skills,agents,workflows}/` for the session lifetime
 so `--setting-sources user` loads them under their canonical unqualified names
 (without `--plugin-dir` `<plugin>:<skill>` namespacing and without reading
 `$HOME/.claude` or project/local settings; #3378), and appends the remote

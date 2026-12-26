@@ -13,12 +13,6 @@ pub(crate) const MODEL: &str = "CLUD_REMOTE_PROXY_MODEL";
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
 
-/// Bundled skills seeded into every `clud remote` session's isolated
-/// `$CLAUDE_CONFIG_DIR/skills/` directory so the remote agent resolves them
-/// under their canonical unqualified names via `--setting-sources user` (#3378).
-pub(crate) const REMOTE_SESSION_SKILLS: &[&str] =
-    &["clud-hermes-install", "clud-computer-use", "clud-secret"];
-
 /// System-prompt guidance appended inside a `clud remote` Claude launch.
 pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
 
@@ -174,10 +168,9 @@ impl SessionProxy {
     }
 
     /// Mark the session's own Claude configuration as onboarded, write an
-    /// explicit empty `settings.json`, and seed core bundled skills directly
-    /// under `$CLAUDE_CONFIG_DIR/skills/` so Claude Code registers them under
-    /// their canonical unqualified names (`clud-computer-use`,
-    /// `clud-hermes-install`, `clud-secret`) under `--setting-sources user`
+    /// explicit empty `settings.json`, and seed the full Claude bundle directly
+    /// under `$CLAUDE_CONFIG_DIR` so `--setting-sources user` resolves skills
+    /// under their canonical names, alongside agents and workflows,
     /// without consulting `$HOME/.claude` or `$CWD/.claude` (#3378).
     /// The first-run wizard is not needed: the session bearer is the only
     /// credential, and these files hold none.
@@ -189,14 +182,11 @@ impl SessionProxy {
             r#"{"hasCompletedOnboarding":true}"#,
         )?;
         std::fs::write(claude.join("settings.json"), "{}\n")?;
-        crate::skills::install_selected_under(&claude, REMOTE_SESSION_SKILLS).map_err(|err| {
-            match err {
-                crate::skills::InstallError::Io(io) => io,
-                crate::skills::InstallError::NoHomeDir => {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, err.to_string())
-                }
-            }
-        })?;
+        let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
+        let supported = crate::skills::supported_skills(spec);
+        crate::skills::install_to(&claude.join(spec.skills_subdir), &supported)
+            .map_err(std::io::Error::other)?;
+        crate::claude_files::install_to(&claude, crate::claude_files::BUNDLED_CLAUDE_FILES)?;
         Ok(())
     }
 
@@ -432,18 +422,29 @@ mod tests {
             !config.path().join("plugin").exists(),
             "remote skills must be seeded under CLAUDE_CONFIG_DIR/skills, not a namespaced --plugin-dir"
         );
-        for skill in REMOTE_SESSION_SKILLS {
+        let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
+        for bundled in crate::skills::supported_skills(spec) {
+            let skill = bundled.name;
             let skill_path = claude
                 .join("skills") // skill-source-lint: allow (asserts seeded remote skill layout, not a writer)
                 .join(skill)
                 .join("SKILL.md");
             let body = std::fs::read_to_string(&skill_path)
                 .unwrap_or_else(|e| panic!("missing seeded remote skill {skill}: {e}"));
+            assert_eq!(body, bundled.skill_md);
             assert!(
                 !body.contains(BEARER),
                 "seeded remote skill {skill} must hold no credential"
             );
         }
+        for file in crate::claude_files::BUNDLED_CLAUDE_FILES {
+            assert_eq!(
+                std::fs::read_to_string(claude.join(file.rel_path)).unwrap(),
+                file.rendered()
+            );
+        }
+        drop(config);
+        assert!(!claude.exists());
     }
 
     #[test]

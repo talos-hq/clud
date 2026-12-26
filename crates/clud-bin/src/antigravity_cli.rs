@@ -820,17 +820,23 @@ pub fn prepare_launch_runtime_at(
     }
     let scope = override_scope
         .or_else(|| crate::clud_settings::load_launch_setup_scopes_read_only_at(home).antigravity);
-    if should_run_global_setup(args, interactive_terminal, scope) {
+    if prep.ensured_tools {
+        let global = should_run_global_setup(args, interactive_terminal, scope);
+        let effective = if global {
+            crate::launch_setup::LaunchSetupScope::Global
+        } else {
+            crate::launch_setup::LaunchSetupScope::SessionOnly
+        };
         if let Err(error) = crate::launch_setup::run_setup_at(
             home,
-            crate::launch_setup::LaunchSetupScope::Global,
+            effective,
             crate::backend::Backend::Antigravity,
             args.verbose,
             out,
         ) {
-            let _ = writeln!(out, "[clud] note: global setup failed: {error}");
+            let _ = writeln!(out, "[clud] note: launch setup failed: {error}");
         } else {
-            prep.ran_global_setup = true;
+            prep.ran_global_setup = global;
         }
     }
     prep
@@ -1862,7 +1868,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_prep_keeps_dry_run_prompt_piped_and_session_only_launches_read_only_for_skills() {
+    fn runtime_prep_installs_supported_skills_except_on_dry_run() {
         let setup_home = |with_global_scope: bool| {
             let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
             std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
@@ -1877,7 +1883,7 @@ mod tests {
             home
         };
 
-        // --dry-run, -p, piped (non-interactive), and session-only write nothing to ~/.gemini/config/skills/.
+        // Scope controls preferences, not skill availability.
         for (argv, interactive, with_global, override_scope) in [
             (
                 &["clud", "--antigravity", "--dry-run"][..],
@@ -1910,10 +1916,14 @@ mod tests {
                 &mut out,
             );
             assert!(!prep.ran_global_setup, "{argv:?} interactive={interactive}");
-            assert!(
-                !home.path().join(".gemini/config/skills").exists(), // skill-source-lint: allow (asserts install state, not a writer)
-                "{argv:?} must not write skills"
+            let skills = crate::skills::target_spec(crate::skills::SkillTarget::Antigravity)
+                .skills_dir(home.path());
+            assert_eq!(
+                skills.join("clud-git/SKILL.md").exists(),
+                !parse(argv).dry_run,
+                "{argv:?}"
             );
+            assert!(!skills.join("grind").exists());
         }
 
         // Interactive global launch installs Antigravity's 23 supported skills.

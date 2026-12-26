@@ -10,9 +10,9 @@ with `--claude`, `--codex`, or `--harness` prompt on stderr before the harness
 starts:
 
 ```text
-Launch setup scope
+Launch setup scope (skills install either way)
   Up/Down move, Enter select, Esc session-only
-> [x] Session only   this launch
+> [x] Session only   use preferences once
   [ ] Globally       remember launch preferences
 ```
 
@@ -69,28 +69,28 @@ rewriting the settings document. It reports their effective values and sources
 in JSON, while continuing to skip mutable global setup.
 Self-contained maintenance commands exit before launch setup.
 
-Session-only launches skip persistent setup. They must not create or modify
-agent home setup files under `~/.claude`, `~/.codex`, `~/.agents`, or
-`~/.clud` as part of harness setup. Bundled Python tools under
+Session-only launches install the same bundled assets as global launches
+(DD-259), without saving preferences or running global Codex hooks.
+Bundled Python tools under
 `~/.clud/tools/` are outside this launch-setup selector: normal foreground
 startup, daemon startup, and `clud tool run` refresh clud-managed copies by
 comparing the installed file with the embedded `BUNDLED_TOOLS` body and
 replacing divergent managed copies.
 
-## Global Actions
+## Launch Actions
 
-Global setup runs the effective harness's registered actions, and refreshes
-managed skills (plus `~/.claude/{agents,workflows}/` when Claude is opted in)
+Every real launch installs the effective harness's supported skills (plus
+Claude agents and workflows for Claude), and refreshes managed assets
 for every sibling `SkillTarget` whose persisted scope in
 `~/.clud/settings.json::launch_setup` (`LaunchSetupScopes`) is already
 `global`. Non-skill hook actions remain strictly selected-backend-only, and
-unopted targets stay untouched:
+only run under Global, and unopted siblings stay untouched:
 
 | Effective harness | Action | Persistent paths |
 |---|---|---|
 | Claude | bundled skills (+ opted-in siblings) | `~/.claude/skills/`, `~/.claude/{agents,workflows}/` |
-| Codex | bundled skills (+ opted-in siblings) | `~/.codex/skills/` gated by `~/.codex`; stale clud-managed `~/.agents/skills/` and unsupported `grind*` copies are purged without touching `~/.gemini/config/skills/` |
-| Antigravity | bundled skills (+ opted-in siblings) | `~/.gemini/config/skills/` gated by Antigravity dirs under `~/.gemini/` (interactive global launches only; `--dry-run`, `-p`, and piped launches stay session-only) |
+| Codex | bundled skills (+ opted-in siblings) | `~/.codex/skills/`; stale clud-managed `~/.agents/skills/` and unsupported `grind*` copies are purged without touching `~/.gemini/config/skills/` |
+| Antigravity | bundled skills (+ opted-in siblings) | `~/.gemini/config/skills/` |
 | Codex | hook timeout normalization | `~/.codex/hooks.json` and `~/.clud/settings.lock` / `settings.json` |
 | Codex | `clud-cmd-scan` hook install | `~/.codex/hooks.json` |
 | All | persisted global setup preference | `~/.clud/settings.lock` / `settings.json` |
@@ -131,4 +131,4 @@ Provider/harness precedence and the shared typed selector are documented in
 Add a `HarnessSetupAction` implementation in `launch_setup.rs`, give it a
 backend, and make `supports(SessionOnly)` false unless the action is proven not
 to write persistent agent setup state. Tests should cover both session-only
-no-write behavior and selected-backend global behavior.
+asset installation and selected-backend global behavior.

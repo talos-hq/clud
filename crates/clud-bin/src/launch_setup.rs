@@ -44,7 +44,7 @@ const SCOPE_OPTIONS: [ChoiceOption<LaunchSetupScope>; 2] = [
     ChoiceOption {
         value: LaunchSetupScope::SessionOnly,
         label: "Session only",
-        note: "this launch",
+        note: "use preferences once",
     },
     ChoiceOption {
         value: LaunchSetupScope::Global,
@@ -83,7 +83,7 @@ impl Selector for ScopeSelector {
 
     fn view(&self, _elapsed: Duration) -> View {
         View {
-            title: "Launch setup scope".to_string(),
+            title: "Launch setup scope (skills install either way)".to_string(),
             hints: vec!["Up/Down move, Enter select, Esc session-only".to_string()],
             gap: false,
             rows: self
@@ -272,7 +272,11 @@ pub fn sync_global_skills_at(
     let mut announced_diverged = HashSet::new();
     let mut reports = Vec::new();
     for target in targets {
-        let Some(report) = skills::sync_target_at(home, target)? else {
+        let report = if target == primary {
+            skills::install_primary_at(home, target)?
+        } else if let Some(report) = skills::sync_target_at(home, target)? {
+            report
+        } else {
             continue;
         };
         emit_skill_sync_notices(
@@ -334,8 +338,8 @@ impl HarnessSetupAction for BundledSkillsAction {
         self.backend
     }
 
-    fn supports(&self, scope: LaunchSetupScope) -> bool {
-        matches!(scope, LaunchSetupScope::Global)
+    fn supports(&self, _scope: LaunchSetupScope) -> bool {
+        true
     }
 
     fn run(&self, ctx: &mut SetupContext<'_>) -> Result<(), SetupError> {
@@ -435,12 +439,29 @@ pub fn setup_actions() -> Vec<Box<dyn HarnessSetupAction>> {
     ]
 }
 
+/// Daemon-created sessions may not have passed through CLI setup. Never
+/// replay global hooks or preference selection in the worker.
+pub(crate) fn prepare_worker_assets(backend: Backend) {
+    if let Err(error) = run_setup(
+        LaunchSetupScope::SessionOnly,
+        backend,
+        false,
+        &mut io::stderr(),
+    ) {
+        eprintln!("[clud] note: installing bundled assets failed: {error}");
+    }
+}
+
 pub fn run_setup(
     scope: LaunchSetupScope,
     backend: Backend,
     verbose: bool,
     out: &mut dyn Write,
 ) -> Result<SetupReport, SetupError> {
+    // Remote sessions seed their isolated config, never the host home.
+    if crate::remote_connect::proxy::active() {
+        return Ok(SetupReport::default());
+    }
     let home = crate::home::user_home().ok_or(SetupError::NoHomeDir)?;
     run_setup_at(&home, scope, backend, verbose, out)
 }
@@ -452,10 +473,6 @@ pub fn run_setup_at(
     verbose: bool,
     out: &mut dyn Write,
 ) -> Result<SetupReport, SetupError> {
-    if matches!(scope, LaunchSetupScope::SessionOnly) {
-        return Ok(SetupReport::default());
-    }
-
     let mut report = SetupReport::default();
     let mut ctx = SetupContext { home, verbose, out };
     for action in setup_actions() {
@@ -484,7 +501,7 @@ mod tests {
         assert_eq!(selector.selected(), LaunchSetupScope::SessionOnly);
         assert_eq!(
             selector::render(&selector.view(Duration::ZERO), 0).text(),
-            "Launch setup scope\r\n  Up/Down move, Enter select, Esc session-only\r\n> [x] Session only   this launch\r\n  [ ] Globally       remember launch preferences\r\n"
+            "Launch setup scope (skills install either way)\r\n  Up/Down move, Enter select, Esc session-only\r\n> [x] Session only   use preferences once\r\n  [ ] Globally       remember launch preferences\r\n"
         );
     }
 
@@ -733,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn session_only_setup_does_not_write_agent_home_files() {
+    fn session_only_installs_supported_skills_without_preferences_or_hooks() {
         let home = TemporaryDirectory::new().unwrap();
         fs::create_dir_all(home.path().join(".claude")).unwrap();
         fs::create_dir_all(home.path().join(".codex")).unwrap();
@@ -748,10 +765,62 @@ mod tests {
         )
         .unwrap();
 
-        assert!(report.ran.is_empty());
+        assert_eq!(report.ran, ["bundled-skills"]);
+        let skills = skills::target_spec(SkillTarget::Codex).skills_dir(home.path());
+        assert!(skills.join("do/SKILL.md").is_file());
+        assert!(!skills.join("grind").exists());
+        assert!(!home.path().join(".codex/hooks.json").exists());
         assert!(!home.path().join(".agents").exists());
         assert!(!home.path().join(".claude/skills").exists()); // skill-source-lint: allow (asserts install state, not a writer)
         assert!(!home.path().join(".clud").exists());
+    }
+
+    #[test]
+    fn fresh_launch_installs_only_primary_and_repeat_is_silent() {
+        for backend in [Backend::Claude, Backend::Codex, Backend::Antigravity] {
+            for scope in [LaunchSetupScope::SessionOnly, LaunchSetupScope::Global] {
+                let home = TemporaryDirectory::new().unwrap();
+                let home = home.path();
+                let spec = skills::target_for_backend(backend).unwrap();
+                run_setup_at(home, scope, backend, false, &mut Vec::new()).unwrap();
+                let root = spec.skills_dir(home);
+                let installed = skills::supported_skills(spec);
+                for skill in &installed {
+                    assert!(
+                        root.join(skill.name).join("SKILL.md").is_file(),
+                        "{backend:?} {}",
+                        skill.name
+                    );
+                }
+                assert_eq!(root.join("grind").exists(), backend == Backend::Claude);
+                for file in crate::claude_files::BUNDLED_CLAUDE_FILES {
+                    assert_eq!(
+                        home.join(".claude").join(file.rel_path).is_file(),
+                        backend == Backend::Claude
+                    );
+                }
+                for other in skills::SKILL_TARGETS {
+                    if other.target != spec.target {
+                        assert!(!home.join(other.skills_parent_rel).exists());
+                    }
+                }
+                let path = root.join(installed[0].name).join("SKILL.md");
+                let modified = path.metadata().unwrap().modified().unwrap();
+                let mut out = Vec::new();
+                let start = std::time::Instant::now();
+                run_setup_at(
+                    home,
+                    LaunchSetupScope::SessionOnly,
+                    backend,
+                    false,
+                    &mut out,
+                )
+                .unwrap();
+                eprintln!("{backend:?} current bundle sync: {:?}", start.elapsed());
+                assert!(out.is_empty());
+                assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+            }
+        }
     }
 
     #[test]

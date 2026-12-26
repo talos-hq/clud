@@ -1,9 +1,6 @@
 """Integration tests covering Codex bundled-skill install behavior.
 
-The full ``clud --codex`` install path runs only when launch setup elects the
-``Global`` scope, which requires an interactive TTY on both stdin and stderr
-(see ``setup_interactive`` in ``crates/clud-bin/src/main.rs``). Subprocess
-tests cannot easily synthesize that, so the byte-for-byte install assertions
+Both launch scopes install skills. The byte-for-byte install assertions
 live as Rust unit tests in ``crates/clud-bin/src/skills.rs::tests`` and the
 end-to-end launch-setup flow lives in
 ``crates/clud-bin/src/launch_setup.rs::tests``. This file holds the
@@ -18,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_WINDOWS
 from tests import process
 
 pytestmark = pytest.mark.integration
@@ -70,10 +68,8 @@ def test_clud_codex_dry_run_does_not_crash(
     # Dry-run is a non-prompting launch, so no global-setup files should land.
     home_env = mock_env.get("HOME") or mock_env.get("USERPROFILE")
     if home_env:
-        # We did not pre-create ~/.codex, and dry-run uses session-only scope,
-        # so the install path should never touch a real home dir.
-        assert not (tmp_path / ".codex" / "skills").exists()
-        assert not (tmp_path / ".agents" / "skills").exists()
+        assert not (Path(home_env) / ".codex" / "skills").exists()
+        assert not (Path(home_env) / ".agents" / "skills").exists()
 
 
 def test_clud_install_assets_syncs_clud_meta_issue_across_harnesses(
@@ -106,3 +102,25 @@ def test_clud_install_assets_syncs_clud_meta_issue_across_harnesses(
         assert installed.is_file(), f"missing installed skill: {rel}"
         assert installed.read_text(encoding="utf-8") == expected
     assert not (tmp_path / ".codex/skills/clud-meta-issue/agents/openai.yaml").exists()
+
+
+def test_install_assets_with_open_destination(
+    clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
+) -> None:
+    """An exclusive Windows reader can deny replacement, never expose a partial write."""
+    path = tmp_path / ".claude/skills/grind/SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    command = [str(clud_binary), "install-assets", "--home", str(tmp_path)]
+    with path.open("rb") as reader:
+        result = process.run(command, capture_output=True, env=mock_env, timeout=30)
+        assert reader.read() == b""
+        if result.returncode:
+            assert IS_WINDOWS, result.stderr
+            assert path.read_bytes() == b""
+        assert list(path.parent.iterdir()) == [path]
+    result = process.run(command, capture_output=True, env=mock_env, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert path.read_text(encoding="utf-8") == (BUNDLED_SKILLS_DIR / "grind/SKILL.md").read_text(
+        encoding="utf-8"
+    )

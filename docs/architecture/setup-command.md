@@ -8,7 +8,8 @@ another entry point already uses.
 | --- | --- | --- |
 | 1. Aliases | Links the interpreter aliases (`python`, `pip`, ...) under the per-build `shims` directory (DD-203) to the running `clud` | `shim_install::extract_shims_at`, the same call every launch makes |
 | 2. Provider | OpenRouter, Claude, Codex, or Antigravity; stores an OpenRouter key; picks an OpenRouter model; saves the default launch target | `self_install::setup` (the flow drafted in #2223) |
-| 3. Shell activation | Only with `--write-profile`: runs the native installer for this version, which owns every shell-profile and PATH edit | `self_install::entry::install_current_with_profile` |
+| 3. Bundled assets | Installs [supported skills](skill-system.md) for the selected frontend, plus Claude agents and workflows where applicable | `skills::install_primary_at` |
+| 4. Shell activation | Only with `--write-profile`: runs the native installer for this version, which owns every shell-profile and PATH edit | `self_install::entry::install_current_with_profile` |
 
 Code: [`setup_command.rs`](../../crates/clud-bin/src/setup_command.rs),
 [`self_install/setup.rs`](../../crates/clud-bin/src/self_install/setup.rs).

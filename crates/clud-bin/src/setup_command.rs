@@ -206,7 +206,39 @@ fn run_at<H: crate::backend_bootstrap::BackendBootstrapHost>(
             eprintln!("[clud] warning: could not mark Claude onboarding complete: {err}");
         }
     }
+    if let Err(error) = setup_assets(home, target, options.dry_run, out) {
+        eprintln!("[clud] error: installing bundled skills: {error}");
+        return 1;
+    }
     profile_step(options, out)
+}
+
+fn setup_assets(
+    home: &Path,
+    target: SetupTarget,
+    dry_run: bool,
+    out: &mut dyn Write,
+) -> Result<(), crate::skills::InstallError> {
+    let backend = frontend::frontend_for_target(target);
+    let Some(spec) = crate::skills::target_for_backend(backend) else {
+        return Ok(());
+    };
+    let assets = if spec.installs_claude_files {
+        "bundled skills, agents and workflows"
+    } else {
+        "bundled skills"
+    };
+    if dry_run {
+        writeln!(
+            out,
+            "assets: would install {assets} for {}",
+            spec.display_name
+        )?;
+    } else {
+        crate::skills::install_primary_at(home, spec.target)?;
+        writeln!(out, "assets: installed {assets} for {}", spec.display_name)?;
+    }
+    Ok(())
 }
 
 /// Step 0: offer the Hermes import. `Ok(true)` when it was imported.
@@ -601,9 +633,14 @@ mod tests {
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let source = fake_clud(root.path());
         let home = root.path().join("home");
-        let (code, out) = run_capture(&home, &source, &opts(true, false, None), false);
+        let (code, out) = run_capture(
+            &home,
+            &source,
+            &opts(true, false, Some(ModelProvider::Claude)),
+            false,
+        );
         assert_eq!(code, 0, "{out}");
-        assert!(out.contains("would install"), "{out}");
+        assert!(out.contains("would install bundled skills"), "{out}");
         assert!(
             out.contains("would set the default provider to claude"),
             "{out}"
@@ -625,6 +662,23 @@ mod tests {
             let (code, first) = run_capture(&home, &source, &options, false);
             assert_eq!(code, 0, "{first}");
             assert!(first.contains("aliases: installed"), "{first}");
+            let backend = frontend::frontend_for(provider);
+            let spec = crate::skills::target_for_backend(backend).unwrap();
+            for skill in crate::skills::supported_skills(spec) {
+                assert!(spec
+                    .skills_dir(&home)
+                    .join(skill.name)
+                    .join("SKILL.md")
+                    .is_file());
+            }
+            if spec.installs_claude_files {
+                for file in crate::claude_files::BUNDLED_CLAUDE_FILES {
+                    assert!(home
+                        .join(spec.skills_parent_rel)
+                        .join(file.rel_path)
+                        .is_file());
+                }
+            }
             let (code, second) = run_capture(&home, &source, &options, false);
             assert_eq!(code, 0, "{second}");
             assert!(second.contains("already installed"), "{second}");

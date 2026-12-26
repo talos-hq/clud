@@ -1633,7 +1633,7 @@ pub enum Command {
     DshUpdate,
     /// Install clud's aliases and set up a provider in one step: interpreter
     /// aliases, then OpenRouter/Claude/Codex with its credential and saved
-    /// default. Safe to rerun. Never edits shell profiles or PATH without
+    /// default, then bundled skills. Safe to rerun. Never edits shell profiles or PATH without
     /// --write-profile. Exits 0 on success, 2 for a refused request (no
     /// terminal without --yes, missing OpenRouter key), 1 on a failed step.
     Setup(Box<SetupArgs>),
@@ -1645,7 +1645,7 @@ pub enum Command {
     /// pass, record a receipt for `HEAD^{tree}` that unblocks `git push` /
     /// `gh pr create` in the PreToolUse hook (#2720).
     PrCheck,
-    /// Report hook and alias health: stale or retired aliases in clud's own
+    /// Report hook and alias health and missing bundled assets: stale or retired aliases in clud's own
     /// alias dirs, a foreign `clud-cmd-scan` first on PATH, and the hook
     /// matcher's tool coverage (#1954). Exits 1 when anything is wrong.
     Doctor {
@@ -1769,7 +1769,7 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    #[command(hide = true)]
+    /// Repair bundled skills, agents and workflows for detected harnesses.
     InstallAssets {
         #[arg(long = "home", value_name = "DIR")]
         home: Option<std::path::PathBuf>,
