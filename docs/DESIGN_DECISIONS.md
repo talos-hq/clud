@@ -9648,3 +9648,22 @@ choice. `--host-only` keeps declared cross targets out in both cases.
 inputs and the pass marker are gone. The hosted `lint` job reports a Ruff or
 shellcheck failure after toolchain setup instead of before it. The Ruff and
 shellcheck versions are pinned in `Cargo.toml` only.
+
+## DD-258: Keep native agents available on the interactive Codex-to-Claude bridge
+
+**Decision:** Narrow DD-033's subagent restriction to unattended runs,
+`clud loop`, and noninteractive prompts (disallowing both legacy `Task` and
+current `Agent` there), while keeping plan-mode suppression independent.
+Interactive Codex-on-Claude launches keep `Task`/`Agent` and `Workflow`
+available and use the same bounded general-purpose agent definition as other
+Claude sessions by default. `/grind` and `/do` capability checks also
+distinguish a non-Claude harness from an already-Claude-harness session whose
+route disabled a required capability (#2765).
+
+**Why:** Disallowing `Task` also removes Claude Code's `Agent` tool, which
+`/grind` needs for triage before it starts a Workflow. Checking only for the
+`grind` subcommand misses users who type `/grind` or `/do` after launch, when
+the tool list is already fixed. Interactive delegation can consume additional
+Codex requests; the restriction remains where no user is present to supervise
+it, and child agents continue to route through the loopback Codex bridge
+overlay with ambient Anthropic keys scrubbed.

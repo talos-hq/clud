@@ -1313,6 +1313,31 @@ fn grind_skill_renders_scripts_through_clud_grind_scripts() {
     );
 }
 
+/// #2765: missing-capability diagnostics must distinguish a non-Claude harness
+/// from an already-Claude-harness session whose route disabled a required tool.
+#[test]
+fn grind_skill_distinguishes_non_claude_harness_from_disabled_claude_capabilities() {
+    let grind = BUNDLED_SKILLS
+        .iter()
+        .find(|s| s.name == "grind")
+        .expect("grind must be bundled")
+        .skill_md;
+    assert!(
+        grind.contains("/grind requires the Claude harness; relaunch with `--harness claude`."),
+        "non-Claude harnesses must still get the relaunch instruction"
+    );
+    assert!(
+        grind.contains("Agent") && grind.contains("Task") && grind.contains("Workflow"),
+        "grind harness check must name Agent/Task and Workflow capabilities"
+    );
+    assert!(
+        grind.contains("CLUD_ROUTE_CONTEXT")
+            && grind.contains("already")
+            && grind.contains("do **not** tell the user to relaunch with `--harness claude`"),
+        "already-Claude-harness sessions must report the missing capability and route instead of repeating --harness claude"
+    );
+}
+
 fn bundled_skill_md(name: &str) -> &'static str {
     BUNDLED_SKILLS
         .iter()

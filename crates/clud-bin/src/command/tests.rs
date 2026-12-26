@@ -284,7 +284,7 @@ fn test_loop_under_codex_provider_claude_harness_disallows_interactive_tools() {
     assert!(p
         .command
         .iter()
-        .any(|a| a == &disallowed(&["EnterPlanMode", "Task", "AskUserQuestion"])));
+        .any(|a| a == &disallowed(&["EnterPlanMode", "Task", "Agent", "AskUserQuestion"])));
 }
 
 /// Issue #955 acceptance path: Sol stays selected when `loop` turns the
@@ -515,14 +515,41 @@ fn test_bridge_disallows_plan_mode_even_when_interactive() {
     assert!(p
         .command
         .iter()
-        .any(|a| a == &disallowed(&["EnterPlanMode", "Task"])));
+        .any(|a| a == &disallowed(&["EnterPlanMode"])));
 }
 
 #[test]
-fn test_bridge_permanently_disallows_task_subagents() {
-    let args = parse(&["clud", "--allow-plan-mode"]);
+fn test_headless_bridge_still_blocks_subagents_with_plan_mode_allowed() {
+    let args = parse(&["clud", "--allow-plan-mode", "-p", "hi"]);
     let p = build_launch_plan_for_target(&args, bridge_target(), "claude");
-    assert!(p.command.iter().any(|a| a == &disallowed(&["Task"])));
+    assert!(p
+        .command
+        .iter()
+        .any(|a| a == &disallowed_headless(&["Task", "Agent"])));
+    assert!(
+        !p.command.iter().any(|a| a.starts_with("--agents")),
+        "headless bridge launch must not emit --agents: {:?}",
+        p.command
+    );
+
+    // Passthrough `-p` / `--print` on the Codex->Claude bridge is also headless.
+    for argv in [
+        vec!["clud", "--codex", "--", "--print", "hi"],
+        vec!["clud", "--codex", "--", "-p", "hi"],
+    ] {
+        let pt_args = parse(&argv);
+        let pt_plan = build_launch_plan_for_target(&pt_args, bridge_target(), "claude");
+        let dropped = dropped_tools(&pt_plan);
+        assert!(
+            dropped.iter().any(|t| t == "Task") && dropped.iter().any(|t| t == "Agent"),
+            "{argv:?}: passthrough print must block Task and Agent; dropped={dropped:?}"
+        );
+        assert!(
+            !pt_plan.command.iter().any(|a| a.starts_with("--agents")),
+            "{argv:?}: passthrough print must not emit --agents: {:?}",
+            pt_plan.command
+        );
+    }
 }
 
 #[test]
@@ -539,7 +566,7 @@ fn test_allow_plan_mode_restores_plan_mode_on_the_bridge() {
     let args = parse(&["clud", "--allow-plan-mode"]);
     let p = build_launch_plan_for_target(&args, bridge_target(), "claude");
     assert!(p.allow_plan_mode);
-    assert!(p.command.iter().any(|a| a == &disallowed(&["Task"])));
+    assert!(p.command.iter().any(|a| a == &disallowed(&[])));
     // And the flag itself must not leak to the backend as passthrough.
     assert!(!p.command.iter().any(|a| a == "--allow-plan-mode"));
 }
@@ -551,10 +578,9 @@ fn test_allow_plan_mode_does_not_re_enable_it_for_unattended_runs() {
     // that; the bridge rule is the only thing `--allow-plan-mode` turns off.
     let args = parse(&["clud", "--allow-plan-mode", "--unattended", "-p", "hi"]);
     let p = build_launch_plan_for_target(&args, bridge_target(), "claude");
-    assert!(p
-        .command
-        .iter()
-        .any(|a| a == &disallowed_headless(&["EnterPlanMode", "Task", "AskUserQuestion"])));
+    assert!(p.command.iter().any(|a| {
+        a == &disallowed_headless(&["EnterPlanMode", "Task", "Agent", "AskUserQuestion"])
+    }));
 }
 
 #[test]
@@ -715,11 +741,16 @@ fn the_builtin_subagents_flag_restores_the_built_in_definition() {
     );
 }
 
-/// The Codex->Claude bridge strips `Task`, so no subagent can exist there and
-/// the definition would be dead argv.
 #[test]
-fn the_codex_bridge_does_not_ship_an_agent_definition() {
+fn the_interactive_codex_bridge_bounds_the_general_purpose_subagent() {
     let args = parse(&["clud", "--codex"]);
+    let p = build_launch_plan_for_target(&args, bridge_target(), "claude");
+    assert!(p.command.iter().any(|a| a.starts_with("--agents=")));
+}
+
+#[test]
+fn the_unattended_codex_bridge_does_not_ship_an_agent_definition() {
+    let args = parse(&["clud", "--codex", "--unattended"]);
     let p = build_launch_plan_for_target(&args, bridge_target(), "claude");
     assert!(
         !p.command.iter().any(|a| a.starts_with("--agents")),
@@ -869,7 +900,7 @@ fn the_product_tools_flag_restores_them() {
 fn test_deepseek_bridge_disallows_plan_mode() {
     // DeepSeek models driving the Claude harness self-invoke EnterPlanMode
     // the same way Codex models do (zackees/clud#841 follow-up).
-    // Unlike Codex, DeepSeek keeps `Task` — only `EnterPlanMode` is stripped.
+    // DeepSeek keeps `Task` — only `EnterPlanMode` is stripped.
     let args = parse(&["clud"]);
     let p = build_launch_plan_for_target(&args, deepseek_bridge_target(), "claude");
     let disallowed = p

@@ -794,6 +794,57 @@ def test_grind_is_refused_on_the_codex_harness() -> None:
     assert "requires the Claude or Antigravity harness" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["grind", "https://github.com/zackees/clud/issues/1807"],
+        ["do", "https://github.com/zackees/clud/issues/1807"],
+    ],
+)
+def test_codex_claude_keeps_grind_tools(args: list[str]) -> None:
+    # Interactive launches (bare, seeded /grind, or /do meta handoff) need the
+    # native triage Agent/Task tool, Workflow, and bounded worker --agents.
+    result = _run("--dry-run", "--codex", "--harness", "claude", *args)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["effective_harness"] == "claude"
+    blocked = {
+        tool
+        for arg in plan["command"]
+        if arg.startswith("--disallowedTools=")
+        for tool in arg.split("=", 1)[1].split(",")
+    }
+    assert "EnterPlanMode" in blocked
+    assert blocked.isdisjoint({"Task", "Agent", "Workflow", "AskUserQuestion"}), blocked
+    assert any(arg.startswith("--agents=") for arg in plan["command"]), plan["command"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-p", "hi"],
+        ["--unattended", "-p", "hi"],
+        ["loop", "fix the build"],
+    ],
+)
+def test_codex_claude_noninteractive_still_blocks_subagents(args: list[str]) -> None:
+    # Unattended, loop, and headless Codex-on-Claude runs keep subagents blocked
+    # under both legacy Task and current Agent names.
+    result = _run("--dry-run", "--codex", "--harness", "claude", *args)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan["effective_harness"] == "claude"
+    blocked = {
+        tool
+        for arg in plan["command"]
+        if arg.startswith("--disallowedTools=")
+        for tool in arg.split("=", 1)[1].split(",")
+    }
+    assert {"Task", "Agent"}.issubset(blocked), blocked
+    assert not any(arg.startswith("--agents") for arg in plan["command"]), plan["command"]
+
+
 def test_openrouter_grind_dry_run_is_one_credential_free_claude_session() -> None:
     """#1808: `clud --openrouter grind --dry-run` resolves the OpenRouter
     route onto the Claude harness as one interactive `/grind` session, with
