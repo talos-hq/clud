@@ -2094,6 +2094,75 @@ fn clud_tag_release_and_grind_land_break_slow_retry_and_flake_loops() {
     }
 }
 
+/// #3525: `clud-step-back`, `clud-pr-stack`, `clud-git`, and `clud-fix-quick`
+/// must codify Stop-the-Line on red `main`, continuous queue-watch & MQ-eviction
+/// recovery (check-run annotations + re-arming `gh pr merge --auto`), Circular CI
+/// Deadlock -> Pipeline-Unblock Rollup with superseded sub-PR hygiene, and
+/// Draft-PR-First + `GITHUB_EVENT_NAME=merge_group` attestation parity.
+#[test]
+fn clud_skills_codify_queue_watch_deadlock_rollup_and_merge_group_parity() {
+    let step_back = flattened("clud-step-back");
+    for required in [
+        "Queue-Watch & Red-PR Stop-the-Line Protocol",
+        "check-runs/<id>/annotations",
+        "gh pr merge --auto",
+        "silently expire",
+        "starve scarce runners",
+        "Circular CI Deadlock",
+        "/clud-pr-stack",
+    ] {
+        assert!(
+            step_back.contains(required),
+            "clud-step-back missing required #3525 guidance: {required:?}"
+        );
+    }
+
+    let pr_stack = flattened("clud-pr-stack");
+    for required in [
+        "Circular CI Deadlock -> Immediate Pipeline-Unblock Rollup",
+        "zero-overlap",
+        "Superseded by rollup PR",
+        "gh pr ready --undo",
+        "check-runs/<id>/annotations",
+        "gh pr merge --auto",
+        "GITHUB_EVENT_NAME=merge_group",
+        "Python tests",
+    ] {
+        assert!(
+            pr_stack.contains(required),
+            "clud-pr-stack missing required #3525 guidance: {required:?}"
+        );
+    }
+
+    let git = flattened("clud-git");
+    for required in [
+        "Draft-PR-First",
+        "gh pr create --draft",
+        "check-runs/<id>/annotations",
+        "gh pr merge --auto",
+        "silently expire",
+        "GITHUB_EVENT_NAME=merge_group",
+        "Python tests",
+    ] {
+        assert!(
+            git.contains(required),
+            "clud-git missing required #3525 guidance: {required:?}"
+        );
+    }
+
+    let fix_quick = flattened("clud-fix-quick");
+    for required in [
+        "check-runs/<id>/annotations",
+        "gh pr merge --auto",
+        "/clud-pr-stack",
+    ] {
+        assert!(
+            fix_quick.contains(required),
+            "clud-fix-quick missing required #3525 guidance: {required:?}"
+        );
+    }
+}
+
 #[test]
 fn repairs_empty_skill_on_first_install() {
     let dir = TemporaryDirectory::new().unwrap();

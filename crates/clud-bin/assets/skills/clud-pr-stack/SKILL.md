@@ -22,6 +22,7 @@ The launcher exports `CLUD_EXE` as its own absolute path. Examples below use Bas
 **Use `/clud-pr-stack` when:**
 
 - You are catching up a queue of **2–5+ small or medium sequential/dependent PRs** where running `N` serial CI validation and merge-queue cycles is the bottleneck (batching 5 at a time cuts CI runs from `N` down to `N/5`).
+- **Circular CI Deadlock on a red `main`:** two or more open fix PRs unblock separate required gates (PR A fixes Gate 1, PR B fixes Gate 2) so none can clear the merge queue individually — combine them immediately into ONE attested pipeline-unblock rollup PR.
 - Every item in the batch is independently scoped, locally testable, and passes repo lint, tests, and local attestation before stacking.
 - You want clean per-issue PR diffs and auditability without paying N× hosted CI cycles.
 
@@ -35,9 +36,9 @@ The launcher exports `CLUD_EXE` as its own absolute path. Examples below use Bas
 ## Hard rules
 
 1. **Every sub-PR is self-contained, RED -> GREEN verified, and attested before stacking.** Never stack unverified, half-finished, or "will fix in the rollup" branches.
-2. **Every sub-PR opens as a draft PR first.** Draft sub-PRs preserve isolated diffs, per-issue traceability, and clean review history without burning full merge-queue slots.
+2. **Draft-PR-First & Stop-the-Line:** Open every sub-PR as a draft PR (`gh pr create --draft`) at work start for isolated diffs and traceability. Hold marking ready (`gh pr ready`) and halt opening/pushing new feature PRs whenever `main` CI or a shared workflow gate is red across open PRs — unblock the pipeline first so doomed runs do not starve scarce runners.
 3. **Cap each rollup batch at 5 sub-PRs.** Split larger queues into sequential batches.
-4. **Always re-verify and re-attest the combined rollup tip.** Independent sub-PRs can interact (shared registries, imports, counts, fixtures); local gates must pass on the exact combined tree before opening the rollup PR.
+4. **Always re-verify and re-attest the combined rollup tip (with `merge_group` parity).** Independent sub-PRs can interact (shared registries, imports, counts, fixtures); local gates must pass on the exact combined tree before opening the rollup PR. Verify `GITHUB_EVENT_NAME=merge_group` parity and ensure fast required `merge_group`-gating lanes (such as `Python tests` and local lint/unit suites) are locally executed and attested at `./push` so `merge_group`-only failures are caught before merge-queue eviction.
 5. **Every sub-PR and originating issue must appear in the rollup PR's `Closes #...` block.** GitHub only auto-closes references listed in the PR that actually merges to the default branch.
 6. **Keep CI labels narrow.** Never add `ci-full` casually to draft sub-PRs or rollups; default to routine CI and apply the narrowest single-OS label (`ci-windows`, `ci-macos`, `ci-test`) only when a sub-PR in the stack changes OS-specific platform implementation code.
 7. **Never admin-merge (`--admin`).** Stacking exists so normal CI, reviews, and merge queues run **once** for the whole batch — never bypass branch protections or required checks with `gh pr merge --admin`.
@@ -49,6 +50,14 @@ The launcher exports `CLUD_EXE` as its own absolute path. Examples below use Bas
 - **If delivery intent is ambiguous** (the user did not clearly state whether to hold attested draft PRs or land them into the merge queue): **raise an explicit question to the user before finishing**:
 
   > Do you want to push this PR (or PR stack(s)) to the merge queue?
+
+## Circular CI Deadlock -> Immediate Pipeline-Unblock Rollup
+
+When `main` CI is red across multiple required gates — for example PR A fixes Gate 1 and PR B fixes Gate 2 — neither PR can pass all required merge-queue checks individually.
+
+1. **Roll up immediately with zero `--admin` bypass:** Do not wait or retry deadlocked PRs serially. Cherry-pick all zero-overlap unblocking fixes onto a single fresh rollup branch from `origin/<default-branch>`, verify `GITHUB_EVENT_NAME=merge_group` parity (including fast required lanes like `Python tests`), re-attest the combined tip, and push ONE pipeline-unblock rollup PR that clears every required gate through the merge queue.
+2. **Immediate superseded sub-PR hygiene:** As soon as `#<rollup>` is open, immediately post a clear superseded banner (`> **Superseded by rollup PR #<rollup>**`) on every rolled-up sub-PR and convert any ready-for-review superseded sub-PR back to Draft (`gh pr ready --undo <sub-pr>`). Close any remaining open superseded sub-PRs promptly on rollup merge so operators never see a wall of stale red PRs.
+3. **Continuous queue-watch & MQ-eviction re-arming:** Watch the rollup PR continuously until `MERGED` — never let a bounded watcher or cron silently expire while red or queued PRs remain. On any `cancelled`, `startup_failure`, `BLOCKED`, or merge-queue-evicted run, inspect `gh api repos/<owner>/<repo>/check-runs/<id>/annotations` before guessing or rerunning. Because GitHub disables auto-merge on merge-queue eviction, explicitly re-arm `gh pr merge --auto` (or re-enqueue via `pr_merge.py`) after pushing the fix.
 
 ## Phase 1: Prepare and open attested draft sub-PRs (1..N, max 5)
 

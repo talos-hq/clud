@@ -67,6 +67,13 @@ Merge Rules for CI-Unblocker / Flake-Sweep Fixes**
 4. **Fix the whole class once, not one symptom per PR**: Grep the entire
    repository for every sibling instance of the same flake/timeout/workflow
    pattern before merging so one fast-tracked PR breaks the loop completely.
+5. **Stop-the-Line, MQ-eviction recovery & circular deadlocks**: Halt new
+   feature pushes while `main` CI is red; on any `cancelled`, `BLOCKED`, or
+   merge-queue-evicted run inspect
+   `gh api repos/<owner>/<repo>/check-runs/<id>/annotations` before guessing,
+   re-arm `gh pr merge --auto` after pushing an eviction fix (GitHub clears
+   auto-merge on eviction), and roll circular multi-gate deadlocks into a
+   single attested pipeline-unblock rollup via `/clud-pr-stack`.
 
 ## Input
 
