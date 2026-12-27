@@ -86,27 +86,51 @@ impl<V: SecretStore> SecretStore for FallbackSecretStore<V> {
     fn get(&self) -> Result<Option<String>, SecretStoreError> {
         let vault_unavailable = match self.vault.get() {
             Ok(Some(secret)) => {
+                if let Some(path) = &self.file {
+                    write_vault_marker(path);
+                }
                 self.record(CredentialBackend::NativeVault);
                 return Ok(Some(secret));
             }
-            Ok(None) => false,
+            Ok(None) => {
+                if let Some(path) = &self.file {
+                    remove_vault_marker(path);
+                }
+                false
+            }
             Err(SecretStoreError::Unavailable) => true,
             Err(error) => return Err(error),
         };
         if let Some(path) = &self.file {
-            if let Some(secret) = read_file(path)? {
-                self.record(CredentialBackend::File);
-                return Ok(Some(secret));
+            match read_file(path) {
+                Ok(Some(secret)) => {
+                    self.record(CredentialBackend::File);
+                    return Ok(Some(secret));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if error == SecretStoreError::InsecureFile {
+                        self.record(CredentialBackend::File);
+                    }
+                    return Err(error);
+                }
             }
         }
         if let Some(secret) = self.env_value() {
             self.record(CredentialBackend::Env);
             return Ok(Some(secret));
         }
-        // With a usable file fallback, "nothing stored" is the truth and
-        // `clud auth login` will work, so say that instead of failing.
-        if vault_unavailable && self.file.is_none() {
-            return Err(SecretStoreError::Unavailable);
+        // When a key was previously recorded in the native vault (`.vault-present`
+        // marker) or there is no file fallback, an unavailable vault must surface
+        // as `Unavailable` rather than masquerading as unconfigured (#3527).
+        // On a fresh headless host with no marker, "nothing stored" is the truth
+        // and `clud auth login` will use the fallback file (#1891).
+        if vault_unavailable {
+            self.record(CredentialBackend::NativeVault);
+            let vault_recorded = self.file.as_deref().is_some_and(vault_marker_exists);
+            if self.file.is_none() || vault_recorded {
+                return Err(SecretStoreError::Unavailable);
+            }
         }
         // Nothing stored anywhere: report the preferred store.
         self.record(CredentialBackend::NativeVault);
@@ -119,6 +143,7 @@ impl<V: SecretStore> SecretStore for FallbackSecretStore<V> {
                 // A key stored while the vault was locked must not shadow it.
                 if let Some(path) = &self.file {
                     remove_file(path).map_err(|_| SecretStoreError::CleanupFailed)?;
+                    write_vault_marker(path);
                 }
                 self.record(CredentialBackend::NativeVault);
                 Ok(())
@@ -139,6 +164,9 @@ impl<V: SecretStore> SecretStore for FallbackSecretStore<V> {
             return vault;
         };
         remove_file(path).map_err(|_| SecretStoreError::CleanupFailed)?;
+        if vault.is_ok() {
+            remove_vault_marker(path);
+        }
         vault
     }
 
@@ -147,6 +175,33 @@ impl<V: SecretStore> SecretStore for FallbackSecretStore<V> {
             .lock_for(Deadline::after(BACKEND_STATE_BUDGET), BACKEND_STATE_BUDGET)
             .map_or(CredentialBackend::NativeVault, |last| *last)
     }
+}
+
+fn vault_marker_path(path: &Path) -> PathBuf {
+    path.with_extension("vault-present")
+}
+
+fn vault_marker_exists(path: &Path) -> bool {
+    vault_marker_path(path).is_file()
+}
+
+/// Best-effort non-secret marker recording that a credential lives in the
+/// native OS vault (#3527). Never stores any secret bytes.
+fn write_vault_marker(path: &Path) {
+    let marker = vault_marker_path(path);
+    if marker.is_file() {
+        return;
+    }
+    if let Some(dir) = marker.parent() {
+        if crate::platform::credential_file::create_dir(dir).is_err() {
+            return;
+        }
+    }
+    let _ = crate::fs_private::write_private_atomic(&marker, b"1\n");
+}
+
+fn remove_vault_marker(path: &Path) {
+    let _ = remove_file(&vault_marker_path(path));
 }
 
 fn read_file(path: &Path) -> Result<Option<String>, SecretStoreError> {

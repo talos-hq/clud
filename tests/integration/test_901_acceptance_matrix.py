@@ -46,7 +46,7 @@ VAULT_FILES = {
     "kimi": "clud_kimi--api_key_v1.secret",
     "openrouter": "clud_openrouter--api_key_v1.secret",
 }
-KIMI_CANARY = "sk-canary-kimi-937"
+KIMI_CANARY = "sk-canary-kimi-00937"
 
 
 @pytest.fixture

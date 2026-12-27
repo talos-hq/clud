@@ -233,25 +233,121 @@ fn status_row(provider: AuthProvider) -> serde_json::Value {
             let descriptor = anthropic_compat_descriptor(provider)
                 .expect("vault-backed auth provider has an Anthropic-compat descriptor");
             let store =
-                NativeSecretStore::new_for(descriptor.vault_service, descriptor.vault_account).ok();
-            let configured = store
-                .as_ref()
-                .and_then(|store| store.get().ok().flatten())
-                .is_some();
-            let source = store.map_or(CredentialBackend::NativeVault, |store| store.backend());
-            serde_json::json!({
-                "provider": provider.as_str(),
-                "source": source.as_str(),
-                "status": if configured { "configured" } else { "login_required" },
-                "configured": configured,
-            })
+                NativeSecretStore::new_for(descriptor.vault_service, descriptor.vault_account);
+            vault_status_row(
+                provider,
+                store
+                    .as_ref()
+                    .map(|s| s as &dyn SecretStore)
+                    .map_err(|e| *e),
+            )
         }
     }
+}
+
+fn vault_status_row(
+    provider: AuthProvider,
+    store: Result<&dyn SecretStore, crate::provider_auth::SecretStoreError>,
+) -> serde_json::Value {
+    use crate::provider_auth::SecretStoreError;
+    let (source, status, configured) = match store {
+        Ok(store) => {
+            let outcome = store.get();
+            let source = store.backend();
+            let (status, configured) = match outcome {
+                Ok(Some(secret)) => {
+                    let secret = zeroize::Zeroizing::new(secret);
+                    if crate::provider_auth::stored_key_is_well_formed(&secret) {
+                        ("configured", true)
+                    } else {
+                        ("malformed", false)
+                    }
+                }
+                Ok(None) => ("login_required", false),
+                Err(SecretStoreError::Unavailable | SecretStoreError::CleanupFailed) => {
+                    ("vault_unavailable", false)
+                }
+                Err(SecretStoreError::TimedOut) => ("vault_timed_out", false),
+                Err(SecretStoreError::InsecureFile) => ("insecure_file", false),
+                Err(SecretStoreError::Malformed) => ("malformed", false),
+            };
+            (source, status, configured)
+        }
+        Err(SecretStoreError::TimedOut) => {
+            (CredentialBackend::NativeVault, "vault_timed_out", false)
+        }
+        Err(SecretStoreError::InsecureFile) => (CredentialBackend::File, "insecure_file", false),
+        Err(SecretStoreError::Malformed) => (CredentialBackend::NativeVault, "malformed", false),
+        Err(SecretStoreError::Unavailable | SecretStoreError::CleanupFailed) => {
+            (CredentialBackend::NativeVault, "vault_unavailable", false)
+        }
+    };
+    serde_json::json!({
+        "provider": provider.as_str(),
+        "source": source.as_str(),
+        "status": status,
+        "configured": configured,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_auth::SecretStoreError;
+
+    struct StubStore {
+        result: Result<Option<String>, SecretStoreError>,
+        backend: CredentialBackend,
+    }
+
+    impl SecretStore for StubStore {
+        fn get(&self) -> Result<Option<String>, SecretStoreError> {
+            self.result.clone()
+        }
+        fn set(&self, _secret: &str) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), SecretStoreError> {
+            Ok(())
+        }
+        fn backend(&self) -> CredentialBackend {
+            self.backend
+        }
+    }
+
+    #[test]
+    fn vault_status_row_surfaces_vault_errors_and_malformed_keys() {
+        let cases = [
+            (
+                Ok(Some("sk-or-v1-0123456789abcdef".to_string())),
+                "configured",
+                true,
+            ),
+            (
+                Ok(Some(" sk-or-v1-0123456789abcdef\n".to_string())),
+                "malformed",
+                false,
+            ),
+            (Ok(Some("not-a-key".to_string())), "malformed", false),
+            (Ok(None), "login_required", false),
+            (
+                Err(SecretStoreError::Unavailable),
+                "vault_unavailable",
+                false,
+            ),
+            (Err(SecretStoreError::TimedOut), "vault_timed_out", false),
+            (Err(SecretStoreError::InsecureFile), "insecure_file", false),
+        ];
+        for (result, expected_status, expected_configured) in cases {
+            let store = StubStore {
+                result,
+                backend: CredentialBackend::NativeVault,
+            };
+            let row = vault_status_row(AuthProvider::Openrouter, Ok(&store));
+            assert_eq!(row["status"], expected_status, "row={row}");
+            assert_eq!(row["configured"], expected_configured, "row={row}");
+        }
+    }
 
     #[test]
     fn claude_status_is_secret_free_and_externally_managed() {

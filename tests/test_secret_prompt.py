@@ -539,7 +539,7 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
         "pathlib.Path(os.environ['LOKR_ARGV']).write_text(json.dumps(args))\n"
         "assert sys.stdin.read() == ''\n"
         "cmd = args[args.index('--to-command') + 1:]\n"
-        "result = RunningProcess.run(cmd, input='FAKE_LOKR_VAULT_VALUE', "
+        "result = RunningProcess.run(cmd, input='sk-or-v1-fake-lokr-vault-value', "
         "text=True, capture_output=True, timeout=10)\n"
         "sys.exit(result.returncode)\n"
     )
@@ -575,13 +575,16 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "stored"
-        assert "FAKE_LOKR_VAULT_VALUE" not in result.stdout + result.stderr + record.read_text()
+        assert (
+            "sk-or-v1-fake-lokr-vault-value"
+            not in result.stdout + result.stderr + record.read_text()
+        )
         args = json.loads(record.read_text())
         assert "--internal-vault-stdin" in args
         assert args[-2:] == ["--vault", "openrouter"]
         stored = list(vault.iterdir())
         assert len(stored) == 1
-        assert stored[0].read_text() == "FAKE_LOKR_VAULT_VALUE"
+        assert stored[0].read_text() == "sk-or-v1-fake-lokr-vault-value"
     refused = process.run(
         [str(alias), *flags, "--internal-vault-stdin", "--dry-run"],
         env=env,
@@ -591,7 +594,7 @@ def test_secret_lokr_vault_sink_uses_only_stdin(tmp_path: Path) -> None:
         timeout=10,
     )
     assert refused.returncode == 2
-    assert stored[0].read_text() == "FAKE_LOKR_VAULT_VALUE"
+    assert stored[0].read_text() == "sk-or-v1-fake-lokr-vault-value"
 
 
 def test_secret_lokr_file_and_keyring_flag_mapping(tmp_path: Path) -> None:

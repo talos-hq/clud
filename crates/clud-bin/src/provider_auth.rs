@@ -158,12 +158,16 @@ impl NativeSecretStore {
         account: &'static str,
         env_var: Option<&'static str>,
     ) -> Result<Self, SecretStoreError> {
+        let test_vault = current_test_vault();
         // The debug-only test vault already stands in for the native one, and
-        // its tests must not read the developer's real `~/.clud`.
-        let file = (!test_vault_active())
+        // its tests must not read the developer's real `~/.clud`. When a
+        // release binary sees test-vault env vars (`Err`), fail closed with no
+        // file or env fallback (#3527).
+        let file = matches!(test_vault, Ok(None))
             .then(crate::credential_chain::default_credentials_dir)
             .flatten()
             .map(|dir| test_vault_path(&dir, service, account));
+        let env_var = test_vault.is_ok().then_some(env_var).flatten();
         Ok(crate::credential_chain::FallbackSecretStore::from_parts(
             OsVaultStore::new(service, account),
             service,
@@ -178,15 +182,20 @@ impl NativeSecretStore {
 /// `CLUD_TEST_SECRET_STORE_DIR` set in a *debug* build, secrets live in
 /// owner-only files in that directory instead of the OS keyring, so an
 /// integration test can run `clud auth login/status/logout` through the real
-/// binary on a CI runner that has no keyring. Release builds never honour it.
+/// binary on a CI runner that has no keyring. Release builds fail closed
+/// instead of touching the user's real OS keyring (#3527).
 pub const TEST_SECRET_STORE_DIR_ENV: &str = "CLUD_TEST_SECRET_STORE_DIR";
 
-pub fn test_vault_dir() -> Option<std::path::PathBuf> {
-    resolve_test_vault_dir(
+fn current_test_vault() -> Result<Option<std::path::PathBuf>, SecretStoreError> {
+    resolve_test_vault(
         cfg!(debug_assertions),
         std::env::var_os("CLUD_INTEGRATION_TESTS").is_some_and(|value| value == "1"),
         std::env::var_os(TEST_SECRET_STORE_DIR_ENV),
     )
+}
+
+pub fn test_vault_dir() -> Option<std::path::PathBuf> {
+    current_test_vault().ok().flatten()
 }
 
 /// True when the test vault replaces the native one for this process.
@@ -194,15 +203,20 @@ pub fn test_vault_active() -> bool {
     test_vault_dir().is_some()
 }
 
-fn resolve_test_vault_dir(
+fn resolve_test_vault(
     debug_build: bool,
     integration: bool,
     value: Option<std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    (debug_build && integration)
-        .then_some(value?)
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
+) -> Result<Option<std::path::PathBuf>, SecretStoreError> {
+    let dir = integration
+        .then_some(value)
+        .flatten()
+        .filter(|value| !value.is_empty());
+    match (debug_build, dir) {
+        (true, Some(dir)) => Ok(Some(std::path::PathBuf::from(dir))),
+        (false, Some(_)) => Err(SecretStoreError::Unavailable),
+        (_, None) => Ok(None),
+    }
 }
 
 fn test_vault_path(dir: &std::path::Path, service: &str, account: &str) -> std::path::PathBuf {
@@ -214,39 +228,66 @@ fn test_vault_path(dir: &std::path::Path, service: &str, account: &str) -> std::
     dir.join(format!("{}--{}.secret", safe(service), safe(account)))
 }
 
-impl SecretStore for OsVaultStore {
-    fn get(&self) -> Result<Option<String>, SecretStoreError> {
-        if let Some(dir) = test_vault_dir() {
-            return match std::fs::read_to_string(test_vault_path(&dir, self.service, self.account))
-            {
-                Ok(secret) => Ok(Some(secret)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(_) => Err(SecretStoreError::Unavailable),
-            };
+impl OsVaultStore {
+    fn get_with(
+        &self,
+        resolution: Result<Option<std::path::PathBuf>, SecretStoreError>,
+    ) -> Result<Option<String>, SecretStoreError> {
+        match resolution? {
+            Some(dir) => {
+                match std::fs::read_to_string(test_vault_path(&dir, self.service, self.account)) {
+                    Ok(secret) => Ok(Some(secret)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(_) => Err(SecretStoreError::Unavailable),
+                }
+            }
+            None => vault::get(self.service, self.account),
         }
-        vault::get(self.service, self.account)
     }
 
-    fn set(&self, secret: &str) -> Result<(), SecretStoreError> {
-        if let Some(dir) = test_vault_dir() {
-            return crate::fs_private::write_private_atomic(
+    fn set_with(
+        &self,
+        resolution: Result<Option<std::path::PathBuf>, SecretStoreError>,
+        secret: &str,
+    ) -> Result<(), SecretStoreError> {
+        match resolution? {
+            Some(dir) => crate::fs_private::write_private_atomic(
                 &test_vault_path(&dir, self.service, self.account),
                 secret.as_bytes(),
             )
-            .map_err(|_| SecretStoreError::Unavailable);
+            .map_err(|_| SecretStoreError::Unavailable),
+            None => vault::set(self.service, self.account, secret),
         }
-        vault::set(self.service, self.account, secret)
+    }
+
+    fn delete_with(
+        &self,
+        resolution: Result<Option<std::path::PathBuf>, SecretStoreError>,
+    ) -> Result<(), SecretStoreError> {
+        match resolution? {
+            Some(dir) => {
+                match std::fs::remove_file(test_vault_path(&dir, self.service, self.account)) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(_) => Err(SecretStoreError::Unavailable),
+                }
+            }
+            None => vault::delete(self.service, self.account),
+        }
+    }
+}
+
+impl SecretStore for OsVaultStore {
+    fn get(&self) -> Result<Option<String>, SecretStoreError> {
+        self.get_with(current_test_vault())
+    }
+
+    fn set(&self, secret: &str) -> Result<(), SecretStoreError> {
+        self.set_with(current_test_vault(), secret)
     }
 
     fn delete(&self) -> Result<(), SecretStoreError> {
-        if let Some(dir) = test_vault_dir() {
-            return match std::fs::remove_file(test_vault_path(&dir, self.service, self.account)) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(SecretStoreError::Unavailable),
-            };
-        }
-        vault::delete(self.service, self.account)
+        self.delete_with(current_test_vault())
     }
 }
 
@@ -317,7 +358,7 @@ fn key_fingerprint(key: &str) -> String {
     format!("{} chars, sha256 {}", key.chars().count(), &digest[..12])
 }
 
-fn stored_key_is_well_formed(key: &str) -> bool {
+pub(crate) fn stored_key_is_well_formed(key: &str) -> bool {
     key == key.trim() && crate::args::looks_like_api_key(key)
 }
 
@@ -1577,20 +1618,49 @@ mod tests {
         );
     }
 
-    /// #901: the file-backed test vault needs a debug build, the explicit
-    /// integration opt-in and a non-empty directory. A release build ignores
-    /// it even with both variables set.
+    /// #901 + #3527: the file-backed test vault needs a debug build, the
+    /// explicit integration opt-in and a non-empty directory. A release build
+    /// fails closed instead of falling through to the real OS keyring.
     #[test]
     fn test_vault_requires_debug_build_and_integration_opt_in() {
         let dir = Some(std::ffi::OsString::from("/tmp/vault"));
         assert_eq!(
-            resolve_test_vault_dir(true, true, dir.clone()),
-            Some(std::path::PathBuf::from("/tmp/vault"))
+            resolve_test_vault(true, true, dir.clone()),
+            Ok(Some(std::path::PathBuf::from("/tmp/vault")))
         );
-        assert_eq!(resolve_test_vault_dir(false, true, dir.clone()), None);
-        assert_eq!(resolve_test_vault_dir(true, false, dir), None);
-        assert_eq!(resolve_test_vault_dir(true, true, Some("".into())), None);
-        assert_eq!(resolve_test_vault_dir(true, true, None), None);
+        assert_eq!(
+            resolve_test_vault(false, true, dir.clone()),
+            Err(SecretStoreError::Unavailable)
+        );
+        assert_eq!(resolve_test_vault(true, false, dir.clone()), Ok(None));
+        assert_eq!(resolve_test_vault(false, false, dir), Ok(None));
+        assert_eq!(resolve_test_vault(true, true, Some("".into())), Ok(None));
+        assert_eq!(resolve_test_vault(true, true, None), Ok(None));
+        assert_eq!(resolve_test_vault(false, true, Some("".into())), Ok(None));
+        assert_eq!(resolve_test_vault(false, true, None), Ok(None));
+    }
+
+    /// #3527: when a release binary is invoked with test-vault env vars,
+    /// `OsVaultStore` fails closed on get/set/delete instead of touching the
+    /// user's real OS keyring.
+    #[test]
+    fn release_build_with_test_vault_env_fails_closed() {
+        let dir = Some(std::ffi::OsString::from("/tmp/vault"));
+        let refused = resolve_test_vault(false, true, dir);
+        assert_eq!(refused, Err(SecretStoreError::Unavailable));
+        let store = OsVaultStore::new(OPENROUTER_VAULT_SERVICE, OPENROUTER_VAULT_ACCOUNT);
+        assert_eq!(
+            store.get_with(refused.clone()),
+            Err(SecretStoreError::Unavailable)
+        );
+        assert_eq!(
+            store.set_with(refused.clone(), "sk-or-v1-0123456789abcdef"),
+            Err(SecretStoreError::Unavailable)
+        );
+        assert_eq!(
+            store.delete_with(refused),
+            Err(SecretStoreError::Unavailable)
+        );
     }
 
     #[test]

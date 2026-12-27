@@ -144,3 +144,76 @@ fn a_vault_write_reports_failure_to_remove_the_fallback_copy() {
         "stale credential cleanup cannot be ignored"
     );
 }
+
+#[test]
+fn vault_set_records_non_secret_marker_so_locked_read_reports_unavailable() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    // Pre-populate a fallback file to verify set() removes it and records the marker.
+    chain(LockedVault, &dir, no_env).set(KEY).unwrap();
+    let fallback = dir.path().join("credentials").join("openrouter.secret");
+    assert!(fallback.exists());
+
+    chain(WorkingVault::default(), &dir, no_env)
+        .set(KEY)
+        .unwrap();
+    assert!(!fallback.exists());
+    let marker = dir
+        .path()
+        .join("credentials")
+        .join("openrouter.vault-present");
+    assert!(marker.is_file(), "vault presence marker must be written");
+    let marker_contents = std::fs::read_to_string(&marker).unwrap();
+    assert!(
+        !marker_contents.contains(KEY) && !marker_contents.contains("sk-"),
+        "marker must never contain secret bytes"
+    );
+
+    assert_eq!(
+        chain(LockedVault, &dir, no_env).get(),
+        Err(SecretStoreError::Unavailable),
+        "locked vault with recorded presence must not masquerade as Ok(None)"
+    );
+}
+
+#[test]
+fn lazy_read_of_working_vault_records_marker_for_subsequent_locked_read() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let populated = WorkingVault(Mutex::new(Some(KEY.to_string())));
+    assert_eq!(
+        chain(populated, &dir, no_env).get().unwrap().as_deref(),
+        Some(KEY)
+    );
+    assert_eq!(
+        chain(LockedVault, &dir, no_env).get(),
+        Err(SecretStoreError::Unavailable),
+        "lazy read from a populated vault must protect subsequent locked reads"
+    );
+}
+
+#[test]
+fn genuine_empty_vault_or_delete_clears_marker_so_locked_read_returns_none() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let vault = WorkingVault::default();
+    chain(WorkingVault::default(), &dir, no_env)
+        .set(KEY)
+        .unwrap();
+    assert_eq!(
+        chain(LockedVault, &dir, no_env).get(),
+        Err(SecretStoreError::Unavailable)
+    );
+
+    // A genuine Ok(None) from a working vault clears the marker.
+    assert_eq!(chain(vault, &dir, no_env).get(), Ok(None));
+    assert_eq!(chain(LockedVault, &dir, no_env).get(), Ok(None));
+
+    // Re-record via set(), then clear via delete().
+    let working = WorkingVault::default();
+    let store = chain(working, &dir, no_env);
+    store.set(KEY).unwrap();
+    assert_eq!(
+        chain(LockedVault, &dir, no_env).get(),
+        Err(SecretStoreError::Unavailable)
+    );
+    store.delete().unwrap();
+    assert_eq!(chain(LockedVault, &dir, no_env).get(), Ok(None));
+}

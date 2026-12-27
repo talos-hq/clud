@@ -84,3 +84,20 @@ def test_headless_host_falls_back_to_the_env_var(
     assert row["source"] == "env"
     credentials = Path(env["HOME"]) / ".clud" / "credentials"
     assert not credentials.exists(), "env keys are never persisted"
+
+
+def test_headless_host_reports_vault_unavailable_when_marker_exists(
+    clud_binary: Path, mock_env: dict[str, str]
+) -> None:
+    """#3527: a recorded native-vault marker prevents false login_required when D-Bus is down."""
+    env = _headless(mock_env)
+    credentials = Path(env["HOME"]) / ".clud" / "credentials"
+    credentials.mkdir(parents=True, mode=0o700)
+    marker = credentials / "clud_openrouter--api_key_v1.vault-present"
+    marker.write_text("1\n", encoding="utf-8")
+    os.chmod(marker, 0o600)
+
+    row = _openrouter_row(clud_binary, env)
+    assert row["status"] == "vault_unavailable"
+    assert row["configured"] is False
+    assert row["source"] == "native_vault"

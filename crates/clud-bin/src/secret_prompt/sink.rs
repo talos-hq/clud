@@ -22,19 +22,37 @@ pub(super) fn deliver(options: &Options, secret: &Secret) -> Result<(), Failure>
 }
 
 fn store_in_vault(provider: Vault, secret: &str) -> Result<(), Failure> {
-    use crate::provider_auth::SecretStore;
     let provider = match provider {
         Vault::Deepseek => crate::backend::ModelProvider::DeepSeek,
         Vault::Kimi => crate::backend::ModelProvider::Kimi,
         Vault::Openrouter => crate::backend::ModelProvider::OpenRouter,
     };
     let descriptor = crate::provider_registry::descriptor_for(provider).ok_or(Failure::Sink)?;
-    crate::provider_auth::NativeSecretStore::new_for(
+    let store = crate::provider_auth::NativeSecretStore::new_for(
         descriptor.vault_service,
         descriptor.vault_account,
     )
-    .and_then(|store| store.set(secret))
-    .map_err(|_| Failure::Sink)
+    .map_err(|_| Failure::Sink)?;
+    store_in_vault_with(&store, secret)
+}
+
+fn normalize_vault_secret(secret: &str) -> Result<zeroize::Zeroizing<String>, Failure> {
+    if secret.len() > 1024 * 1024 || secret.contains('\0') {
+        return Err(Failure::Invalid);
+    }
+    let trimmed = secret.trim();
+    if !crate::provider_auth::stored_key_is_well_formed(trimmed) {
+        return Err(Failure::Invalid);
+    }
+    Ok(zeroize::Zeroizing::new(trimmed.to_owned()))
+}
+
+fn store_in_vault_with(
+    store: &dyn crate::provider_auth::SecretStore,
+    secret: &str,
+) -> Result<(), Failure> {
+    let normalized = normalize_vault_secret(secret)?;
+    store.set(&normalized).map_err(|_| Failure::Sink)
 }
 
 fn run_command(argv: &[String], secret: &str) -> Result<(), Failure> {
@@ -156,7 +174,11 @@ pub(super) fn vault_from_stdin(options: &Options) -> Result<(), Failure> {
         .take(1024 * 1024 + 1)
         .read_to_string(&mut value)
         .map_err(|_| Failure::Invalid)?;
-    let value = super::validate_secret(value, options.multiline)?;
+    if value.len() > 1024 * 1024 {
+        return Err(Failure::Invalid);
+    }
+    let trimmed = zeroize::Zeroizing::new(value.trim().to_owned());
+    let value = super::validate_secret(trimmed, options.multiline)?;
     store_in_vault(provider, &value)
 }
 
@@ -178,6 +200,48 @@ mod tests {
         }
         for name in ["claude", "codex", "python", "echo", "git-fake"] {
             assert!(!allowed_caller_name(name));
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureStore(std::sync::Mutex<Option<String>>);
+
+    impl crate::provider_auth::SecretStore for CaptureStore {
+        fn get(&self) -> Result<Option<String>, crate::provider_auth::SecretStoreError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set(&self, secret: &str) -> Result<(), crate::provider_auth::SecretStoreError> {
+            *self.0.lock().unwrap() = Some(secret.to_string());
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), crate::provider_auth::SecretStoreError> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vault_sink_trims_surrounding_whitespace_and_rejects_malformed_keys() {
+        let store = CaptureStore::default();
+        let key = "sk-or-v1-0123456789abcdef";
+        store_in_vault_with(&store, &format!("  {key}\r\n")).unwrap();
+        assert_eq!(store.0.lock().unwrap().as_deref(), Some(key));
+
+        let rejected = CaptureStore::default();
+        for bad in [
+            "",
+            "   ",
+            "not-an-api-key",
+            "sk-short",
+            "sk-or-v1-01234\n56789abcdef",
+            "sk-or-v1-0123456789\u{200b}abcdef",
+        ] {
+            assert_eq!(
+                store_in_vault_with(&rejected, bad),
+                Err(Failure::Invalid),
+                "expected Failure::Invalid for {bad:?}"
+            );
+            assert_eq!(*rejected.0.lock().unwrap(), None);
         }
     }
 }

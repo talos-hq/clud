@@ -70,7 +70,17 @@ pub fn check() -> i32 {
     let target = crate::clud_settings::load_launch_preferences_read_only_at(&home)
         .ok()
         .and_then(|snapshot| saved_setup_target(snapshot.global));
-    if needs_setup_target(target, openrouter_key_available()) {
+    let openrouter_key = match target {
+        Some(SetupTarget::Provider(ModelProvider::OpenRouter)) => match openrouter_key_status() {
+            Ok(available) => available,
+            Err(error) => {
+                println!("clud setup: {error}; unlock the vault or check ~/.clud/credentials");
+                return 1;
+            }
+        },
+        _ => false,
+    };
+    if needs_setup_target(target, openrouter_key) {
         println!("clud setup: not set up yet; run `clud setup`");
         EXIT_NEEDS_SETUP
     } else if let Some(missing) = target.filter(|target| {
@@ -411,11 +421,17 @@ fn scripted_provider(current: Option<ModelProvider>, openrouter_key: bool) -> Mo
 }
 
 /// An OpenRouter key in the credential store or `OPENROUTER_API_KEY`.
-fn openrouter_key_available() -> bool {
+fn openrouter_key_status() -> Result<bool, crate::provider_auth::SecretStoreError> {
     let descriptor = crate::provider_registry::descriptor_for(ModelProvider::OpenRouter)
         .expect("OpenRouter descriptor");
-    crate::provider_auth::has_well_formed_persisted_key(descriptor).unwrap_or(false)
-        || std::env::var(descriptor.api_key_env).is_ok_and(|key| !key.trim().is_empty())
+    if std::env::var(descriptor.api_key_env).is_ok_and(|key| !key.trim().is_empty()) {
+        return Ok(true);
+    }
+    crate::provider_auth::has_well_formed_persisted_key(descriptor)
+}
+
+fn openrouter_key_available() -> bool {
+    openrouter_key_status().unwrap_or(false)
 }
 
 fn save_default_target(
@@ -453,36 +469,12 @@ fn save_default_target(
 fn configure_openrouter(home: &Path, dry_run: bool, prompt: bool, out: &mut dyn Write) -> i32 {
     let descriptor = crate::provider_registry::descriptor_for(ModelProvider::OpenRouter)
         .expect("OpenRouter descriptor");
-    let stored = crate::provider_auth::has_well_formed_persisted_key(descriptor).unwrap_or(false);
+    let persisted = crate::provider_auth::has_well_formed_persisted_key(descriptor);
     let env_key = std::env::var(descriptor.api_key_env)
         .ok()
         .filter(|key| !key.trim().is_empty());
-    let code = if stored {
-        let _ = writeln!(out, "credentials: OpenRouter key already stored");
-        0
-    } else if dry_run {
-        let source = if env_key.is_some() {
-            descriptor.api_key_env
-        } else {
-            "the masked prompt"
-        };
-        let _ = writeln!(
-            out,
-            "credentials: would store the OpenRouter key from {source} in the credential store"
-        );
-        0
-    } else if let Some(key) = env_key {
-        let _ = out.flush();
-        crate::provider_auth::login_with_key(descriptor, key)
-    } else if prompt {
-        provider_setup::login_openrouter().err().unwrap_or(0)
-    } else {
-        eprintln!(
-            "clud setup: no OpenRouter key stored; set {} or run `clud auth login openrouter`",
-            descriptor.api_key_env
-        );
-        EXIT_USAGE
-    };
+    let code =
+        configure_openrouter_credentials(descriptor, persisted, env_key, dry_run, prompt, out);
     if code != 0 {
         return code;
     }
@@ -495,6 +487,77 @@ fn configure_openrouter(home: &Path, dry_run: bool, prompt: bool, out: &mut dyn 
             0
         }
         Err(code) => code,
+    }
+}
+
+fn configure_openrouter_credentials(
+    descriptor: &'static crate::provider_registry::AnthropicCompatProvider,
+    persisted: Result<bool, crate::provider_auth::SecretStoreError>,
+    env_key: Option<String>,
+    dry_run: bool,
+    prompt: bool,
+    out: &mut dyn Write,
+) -> i32 {
+    match persisted {
+        Ok(true) => {
+            let _ = writeln!(out, "credentials: OpenRouter key already stored");
+            0
+        }
+        Err(error) if dry_run => {
+            if env_key.is_some() {
+                let _ = writeln!(
+                    out,
+                    "credentials: {error}; would store the OpenRouter key from {} in the fallback credential file",
+                    descriptor.api_key_env
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "credentials: {error}; unlock the vault, check ~/.clud/credentials, or set {}",
+                    descriptor.api_key_env
+                );
+            }
+            0
+        }
+        Err(error) if env_key.is_none() && !prompt => {
+            eprintln!(
+                "clud setup: {error}; unlock the vault, check ~/.clud/credentials, or set {}",
+                descriptor.api_key_env
+            );
+            EXIT_USAGE
+        }
+        Err(error) if env_key.is_none() => {
+            eprintln!(
+                "clud setup: warning: {error}; unlock the vault or enter a key to store in ~/.clud/credentials"
+            );
+            provider_setup::login_openrouter().err().unwrap_or(0)
+        }
+        Ok(false) if dry_run => {
+            let source = if env_key.is_some() {
+                descriptor.api_key_env
+            } else {
+                "the masked prompt"
+            };
+            let _ = writeln!(
+                out,
+                "credentials: would store the OpenRouter key from {source} in the credential store"
+            );
+            0
+        }
+        Ok(false) | Err(_) => {
+            if let Some(key) = env_key {
+                let _ = out.flush();
+                crate::provider_auth::login_with_key(descriptor, key)
+            } else if prompt {
+                provider_setup::login_openrouter().err().unwrap_or(0)
+            } else {
+                eprintln!(
+                    "clud setup: no OpenRouter key stored; set {} or run `clud auth login openrouter`",
+                    descriptor.api_key_env
+                );
+                EXIT_USAGE
+            }
+        }
     }
 }
 
@@ -818,5 +881,35 @@ mod tests {
             "{dry}"
         );
         assert!(!dry_home.exists());
+    }
+
+    #[test]
+    fn openrouter_dry_run_surfaces_unavailable_or_timed_out_vault_honestly() {
+        let descriptor = crate::provider_registry::descriptor_for(ModelProvider::OpenRouter)
+            .expect("OpenRouter descriptor");
+        for error in [
+            crate::provider_auth::SecretStoreError::Unavailable,
+            crate::provider_auth::SecretStoreError::TimedOut,
+        ] {
+            let mut out = Vec::new();
+            let code = configure_openrouter_credentials(
+                descriptor,
+                Err(error),
+                None,
+                true,
+                false,
+                &mut out,
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(code, 0, "{text}");
+            assert!(
+                !text.contains("would store the OpenRouter key from the masked prompt"),
+                "must not claim unconfigured when vault failed: {text}"
+            );
+            assert!(
+                text.contains(&error.to_string()),
+                "must surface vault error: {text}"
+            );
+        }
     }
 }
