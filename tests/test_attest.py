@@ -703,3 +703,19 @@ def test_a_remote_gate_attests_the_same_rust_lane_as_ci() -> None:
     assert 'exec "$VENV_PY" -m ci.attest --exec "${2:?lane name}"' in script
     command = attest.lanes("python")["rust"][0].argv
     assert command == ("soldr", "lint", "rust", "--check", "--cross-dylint")
+
+
+def test_ci_lint_and_attestation_set_no_cargo_profile_env_vars() -> None:
+    """#3482 B4: soldr hashes CARGO_PROFILE_* into verdict and Dylint cache keys."""
+    import yaml
+
+    doc = yaml.safe_load(CI_YML)
+    lint_job = doc["jobs"]["lint"]
+    env_maps = [lint_job.get("env") or {}] + [
+        step.get("env") or {} for step in lint_job.get("steps") or [] if isinstance(step, dict)
+    ]
+    for env_map in env_maps:
+        for key in env_map:
+            assert not str(key).startswith("CARGO_PROFILE_"), key
+    for env_var in (*attest.LANE_ENV, *attest._DYLINT_ENV):
+        assert not env_var.key.startswith("CARGO_PROFILE_"), env_var.key
