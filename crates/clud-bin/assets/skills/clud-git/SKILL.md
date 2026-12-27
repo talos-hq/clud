@@ -39,6 +39,12 @@ For GitHub PR status, use the bounded `pr_merge_watch` tool or
 poll GitHub status in an agent loop. Use `pr_merge_watch --until merged`
 when the task requires confirmation that the merge landed.
 
+### Draft-PR-First, Stop-the-Line, `merge_group` Parity & MQ-Eviction Recovery
+
+- **Draft-PR-First visibility & Stop-the-Line:** Open a Draft PR (`gh pr create --draft`) at work start for visibility and review traceability; hold marking ready (`gh pr ready`) until local gates pass and `main` CI is healthy. When `main` CI or a shared workflow gate is red across open PRs, halt opening or pushing new feature PRs — unblock the pipeline first (via `/clud-step-back` or a `/clud-pr-stack` pipeline-unblock rollup) so doomed runs do not starve scarce runners.
+- **`merge_group` attestation parity:** Before pushing or enqueuing on a merge-queue repo, verify `GITHUB_EVENT_NAME=merge_group` parity and ensure fast required `merge_group`-gating lanes (such as `Python tests` and local lint/unit checks) are executed and attested at `./push` so `merge_group`-only failures are caught locally before queue eviction.
+- **Continuous queue-watch & MQ-eviction recovery:** Never let a bounded watcher or cron silently expire while active PRs remain red or queued — resume observation until landed. On any 0-line, `cancelled`, `startup_failure`, `BLOCKED`, or merge-queue-evicted run, immediately inspect `gh api repos/<owner>/<repo>/check-runs/<id>/annotations` before guessing or rerunning. GitHub clears auto-merge on merge-queue eviction, so always re-arm `gh pr merge --auto` (or re-enqueue via `pr_merge.py`) after pushing the fix.
+
 ### Relaxed Merge Rules for CI-Unblocker / Flake-Sweep Fixes (DD-256)
 
 When publishing or landing an urgent **CI-Unblocker** or **Flake-Sweep** fix

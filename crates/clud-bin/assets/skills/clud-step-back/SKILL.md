@@ -6,6 +6,7 @@ triggers:
   - When a slow workflow (Auto Release, ci-full, schedule, or any run > 15m) hits its first timeout, runner-load failure, startup_failure, or repeated job failure
   - When a "[clud stall-hint]" advisory note fires after sustained CI retries, push+watch churn, narrow edit-verify whack-a-mole, or consecutive tool failures
   - When a PR or release has hit >=2 failures/cancels/dispatches, >=3 fix-push-fail cycles, >=2 `gh run rerun` retries, or repeated symptom-suppression workarounds without root cause
+  - When `main` CI or a shared workflow gate is red across open PRs, PRs are evicted from the merge queue (`cancelled` / `BLOCKED`), or multiple fix PRs hit a circular CI deadlock
 ---
 <!-- managed-by: clud -->
 
@@ -57,6 +58,30 @@ Do **not** activate `/clud-step-back` during normal, healthy progress:
 - One legitimate review fix + push + CI watch cycle (`1-2` pushes, `0`
   reruns) on routine CI.
 - Active forward progress across distinct files, stages, or requirements.
+
+## Queue-Watch & Red-PR Stop-the-Line Protocol
+
+1. **Stop-the-Line when `main` CI or a shared workflow gate is red:** Before
+   opening or pushing new feature/refactor PRs, inspect `main` CI and open PRs.
+   When `main` or a shared gate (e.g. `CI mode`) is failing across open PRs,
+   **halt opening or pushing new feature PRs** — fix and unblock the pipeline
+   first so doomed runs do not starve scarce runners and pile up red PRs.
+2. **Inspect check-run annotations before guessing or rerunning:** On any
+   0-line, `cancelled`, `startup_failure`, `BLOCKED`, or Merge Queue-evicted
+   job, immediately read its annotations before guessing or rerunning:
+   `gh api repos/<owner>/<repo>/check-runs/<id>/annotations`.
+3. **Continuous queue-watch & MQ-eviction recovery:** Monitor active PRs and
+   Merge Queue entries continuously until landed (0 red PRs remaining). Never
+   let a bounded watcher or cron silently expire while red PRs or queued
+   entries remain — resume or renew observation immediately on timeout or
+   iteration cap. Because GitHub clears auto-merge upon Merge Queue eviction,
+   explicitly re-arm `gh pr merge --auto` (or re-enqueue via `pr_merge.py`)
+   immediately after pushing the fix.
+4. **Circular CI Deadlock escalation:** When PR A fixes Gate 1 and PR B fixes
+   Gate 2 on a red `main` so neither can pass all required Merge Queue gates
+   individually, do **not** retry serially — immediately escalate to
+   `/clud-pr-stack`'s **Pipeline-Unblock Rollup** to combine all zero-overlap
+   unblocking fixes into ONE attested rollup PR.
 
 ## Procedure
 
