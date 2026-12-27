@@ -421,6 +421,20 @@ pub enum ToolResultContent {
     Blocks(Vec<ContentBlock>),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSearchUserLocation {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ToolDefinition {
     #[serde(default)]
@@ -429,6 +443,12 @@ pub struct ToolDefinition {
     pub kind: Option<String>,
     pub description: Option<String>,
     pub input_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    #[serde(default)]
+    pub user_location: Option<WebSearchUserLocation>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -669,17 +689,28 @@ pub enum ContentPart {
 pub struct ResponsesTool {
     #[serde(rename = "type")]
     pub kind: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub parameters: serde_json::Value,
-    pub strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filters: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_location: Option<WebSearchUserLocation>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum ResponsesToolChoice {
     Mode(&'static str),
+    WebSearch {
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
     Function {
         #[serde(rename = "type")]
         kind: &'static str,
@@ -1257,7 +1288,9 @@ fn sanitize_tool_name(name: &str) -> String {
     format!("{}_{}", &masked[..boundary], suffix)
 }
 
-/// Anthropic built-in server tools (`advisor_*`, `web_search_*`,
+mod search;
+
+/// Other Anthropic built-in server tools (`advisor_*`,
 /// `tool_search_tool_*`, etc.) carry no function schema and are not callable
 /// on the OpenAI Responses Codex route (#3278).
 fn is_anthropic_server_tool(definition: &ToolDefinition) -> bool {
@@ -1268,6 +1301,34 @@ fn is_anthropic_server_tool(definition: &ToolDefinition) -> bool {
         None | Some("custom" | "function") => false,
         Some(_) => definition.input_schema.is_none(),
     }
+}
+
+fn translate_tools(
+    defs: &[ToolDefinition],
+    paused: bool,
+    names: &mut HashMap<String, String>,
+) -> Result<Vec<ResponsesTool>, TranslateError> {
+    let mut tools = Vec::new();
+    for def in defs {
+        if search::is_native(def) {
+            tools.push(search::native_tool(def)?);
+        } else if !is_anthropic_server_tool(def) && !(paused && def.name == "WebSearch") {
+            let short = sanitize_tool_name(&def.name);
+            if short != def.name {
+                names.insert(short.clone(), def.name.clone());
+            }
+            tools.push(ResponsesTool {
+                kind: "function",
+                name: short,
+                description: def.description.clone(),
+                parameters: normalize_tool_parameters(def.input_schema.as_ref()),
+                strict: Some(false),
+                filters: None,
+                user_location: None,
+            });
+        }
+    }
+    Ok(tools)
 }
 
 fn translate_tool_choice(
@@ -1331,27 +1392,41 @@ pub fn translate_request(
     }
 
     let mut tool_names = HashMap::new();
-    let tools = request.tools.as_ref().map(|definitions| {
-        definitions
-            .iter()
-            .filter(|definition| !is_anthropic_server_tool(definition))
-            .map(|definition| {
-                let short = sanitize_tool_name(&definition.name);
-                if short != definition.name {
-                    tool_names.insert(short.clone(), definition.name.clone());
-                }
-                ResponsesTool {
-                    kind: "function",
-                    name: short,
-                    description: definition.description.clone(),
-                    parameters: normalize_tool_parameters(definition.input_schema.as_ref()),
-                    strict: false,
-                }
-            })
-            .collect::<Vec<_>>()
-    });
-
+    let paused = search::pause_client_search(request);
+    if paused {
+        input.push(InputItem::Message {
+            role: "developer".to_string(),
+            content: vec![ContentPart::InputText { text: "WebSearch stopped after repeated attempts this turn. Do not retry. Use verified sources already available or explain the limitation.".to_string() }],
+        });
+    }
+    let tools = request
+        .tools
+        .as_deref()
+        .map(|defs| translate_tools(defs, paused, &mut tool_names))
+        .transpose()?;
+    let mut include = vec!["reasoning.encrypted_content"];
+    let native_search = tools
+        .as_ref()
+        .is_some_and(|defs| defs.iter().any(|t| t.kind == "web_search"));
+    if native_search {
+        include.push("web_search_call.action.sources");
+    }
     let (tool_choice, parallel_tool_calls) = match &request.tool_choice {
+        Some(choice)
+            if choice.kind == "tool" && paused && choice.name.as_deref() == Some("WebSearch") =>
+        {
+            (None, Some(true))
+        }
+        Some(choice)
+            if choice.kind == "tool"
+                && native_search
+                && choice.name.as_deref() == Some("web_search") =>
+        {
+            (
+                Some(ResponsesToolChoice::WebSearch { kind: "web_search" }),
+                Some(!choice.disable_parallel_tool_use),
+            )
+        }
         Some(choice) => translate_tool_choice(choice, &tool_names),
         // Both references default to allowing parallel calls.
         None => (None, Some(true)),
@@ -1369,7 +1444,7 @@ pub fn translate_request(
             input,
             stream: true,
             store: false,
-            include: vec!["reasoning.encrypted_content"],
+            include,
             instructions,
             tools,
             tool_choice,
@@ -1667,7 +1742,7 @@ mod tests {
             tools[2].parameters,
             json!({"type": "object", "properties": {}})
         );
-        assert!(tools.iter().all(|tool| !tool.strict));
+        assert!(tools.iter().all(|tool| tool.strict == Some(false)));
         assert!(tools.iter().all(|tool| tool.kind == "function"));
     }
 

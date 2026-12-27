@@ -94,7 +94,7 @@ const MAX_JSON_TRAVERSALS_PER_MODULE: &[(&str, usize)] = &[
     ("clud-bin/src/codex_hook_normalize.rs", 1),
     ("clud-bin/src/codex_pipeline.rs", 29),
     ("clud-bin/src/codex_runtime.rs", 26),
-    ("clud-bin/src/codex_sse.rs", 32),
+    ("clud-bin/src/codex_sse.rs", 31),
     ("clud-bin/src/codex_translate.rs", 13),
     ("clud-bin/src/codex_upstream.rs", 1),
     ("clud-bin/src/codex_upstream_credentials.rs", 7),

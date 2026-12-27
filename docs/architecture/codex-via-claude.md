@@ -205,6 +205,31 @@ route's explicit `prompt_cache_key`, when supplied, remains authoritative.
 DeepSeek and other Anthropic-shaped proxy routes do not construct this Codex
 client and therefore do not receive these headers or this identity policy.
 
+## Native WebSearch translation and retry guard
+
+Anthropic's server-side `web_search` tool (`web_search_20250305` /
+`web_search_20260209`) is translated to OpenAI Responses' native `web_search`
+tool (`codex_translate/search.rs`) instead of being stripped. Supported
+constraints (`allowed_domains` and `approximate` `user_location`) are preserved
+and `web_search_call.action.sources` is requested in `include`; unsupported
+filters (`blocked_domains`, non-`approximate` `user_location`) fail explicitly
+with a 400. On the SSE return path (`codex_sse.rs`), completed `web_search_call`
+sources and `url_citation` annotations are deduplicated into
+`server_tool_use` / `web_search_tool_result` blocks, while search-only turns
+that complete without a real `web_search_call` (or with refusal prose) emit
+`web_search_tool_result_error` instead of passing unverified prose off as search
+results.
+
+Because Claude Code wraps its client `WebSearch` sub-call result as a
+non-error tool result even when no links were found, `pause_client_search`
+reconstructs consecutive failed or source-less `WebSearch` outcomes within the
+current user turn directly from `request.messages`. After two consecutive misses
+in the same turn, the bridge temporarily omits `WebSearch` (and any forced
+`tool_choice` targeting it) while keeping unrelated tools available and adding a
+turn-local developer notice not to retry. A verified result with `Links: [{...`
+or a subsequent user prompt resets the guard cleanly; the developer notice is
+never retained in canonical history (#3530).
+
 ## Shell tool-result budget
 
 The Claude-to-Codex translator applies a shell text budget before constructing

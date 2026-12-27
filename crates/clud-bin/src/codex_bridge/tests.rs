@@ -1071,6 +1071,162 @@ fn recovery_success_response() -> Vec<u8> {
     )
 }
 
+#[test]
+fn server_search_round_trips_sources_through_messages() {
+    #[derive(serde::Deserialize)]
+    struct UpstreamTool {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct UpstreamPayload {
+        tools: Vec<UpstreamTool>,
+        include: Vec<String>,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    struct SearchInput {
+        query: String,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    struct SearchResultItem {
+        url: String,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "type")]
+    enum ResponseBlock {
+        #[serde(rename = "server_tool_use")]
+        ServerToolUse { input: SearchInput },
+        #[serde(rename = "web_search_tool_result")]
+        WebSearchToolResult { content: Vec<SearchResultItem> },
+    }
+    #[derive(serde::Deserialize)]
+    struct MessagesResponse {
+        content: Vec<ResponseBlock>,
+    }
+
+    let events = r#"event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"example","sources":[{"type":"url","url":"https://example.org/"}]}}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":1}}}
+
+"#;
+    let upstream = FakeResponses::start_with_response(Some(response_with_events(events)));
+    let bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+    let body = r#"{"model":"claude-x","messages":[{"role":"user","content":"find example"}],"tools":[{"type":"web_search_20250305","name":"web_search"}],"stream":false}"#;
+    let response = request(
+        bridge.socket_addr(),
+        &authorized("POST", "/v1/messages", bridge.bearer_token(), body),
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    let sent = upstream.requests().remove(0);
+    let payload: UpstreamPayload = serde_json::from_str(captured_body(&sent)).unwrap();
+    assert_eq!(payload.tools.len(), 1);
+    assert_eq!(payload.tools[0].kind, "web_search");
+    assert!(payload
+        .include
+        .iter()
+        .any(|item| item == "web_search_call.action.sources"));
+    let result: MessagesResponse = serde_json::from_str(captured_body(&response)).unwrap();
+    assert_eq!(result.content.len(), 2);
+    match &result.content[0] {
+        ResponseBlock::ServerToolUse { input } => assert_eq!(input.query, "example"),
+        other => panic!("expected server_tool_use, got {other:?}"),
+    }
+    match &result.content[1] {
+        ResponseBlock::WebSearchToolResult { content } => {
+            assert_eq!(content.len(), 1);
+            assert_eq!(content[0].url, "https://example.org/");
+        }
+        other => panic!("expected web_search_tool_result, got {other:?}"),
+    }
+}
+
+#[test]
+fn client_web_search_pauses_after_sourceless_failures_and_recovers_next_turn() {
+    #[derive(serde::Deserialize)]
+    struct UpstreamTool {
+        #[serde(default)]
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct UpstreamItem {
+        #[serde(default)]
+        role: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct UpstreamPayload {
+        #[serde(default)]
+        tools: Vec<UpstreamTool>,
+        #[serde(default)]
+        input: Vec<UpstreamItem>,
+    }
+
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(recovery_success_response()),
+        Some(recovery_success_response()),
+    ]);
+    let bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+    let session_headers = [("X-Claude-Code-Session-Id", "search-pause-session")];
+
+    let paused_body = serde_json::json!({
+        "model": "claude-x",
+        "stream": false,
+        "tools": [{"name": "WebSearch"}, {"name": "Read"}],
+        "messages": [
+            {"role": "user", "content": "find docs"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "ws1", "name": "WebSearch", "input": {"query": "q1"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "ws1", "is_error": false, "content": "Web search results for query: q1\n\nSearch unavailable"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "ws2", "name": "WebSearch", "input": {"query": "q2"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "ws2", "is_error": false, "content": "Web search results for query: q2\n\nSearch unavailable"}]}
+        ]
+    });
+    let r1 = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            &paused_body.to_string(),
+            &session_headers,
+        ),
+    );
+    assert_eq!(status(&r1), 200, "{r1}");
+
+    let mut next_turn_body = paused_body;
+    next_turn_body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role": "assistant", "content": "recovered"}));
+    next_turn_body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role": "user", "content": "try searching again"}));
+    let r2 = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            &next_turn_body.to_string(),
+            &session_headers,
+        ),
+    );
+    assert_eq!(status(&r2), 200, "{r2}");
+
+    let reqs = upstream.requests();
+    assert_eq!(reqs.len(), 2);
+    let p1: UpstreamPayload = serde_json::from_str(captured_body(&reqs[0])).unwrap();
+    let p1_names: Vec<&str> = p1.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(p1_names, vec!["Read"]);
+    assert!(p1.input.iter().any(|item| item.role == "developer"));
+
+    let p2: UpstreamPayload = serde_json::from_str(captured_body(&reqs[1])).unwrap();
+    let p2_names: Vec<&str> = p2.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(p2_names, vec!["WebSearch", "Read"]);
+    assert!(!p2.input.iter().any(|item| item.role == "developer"));
+}
+
 fn function_call_response() -> Vec<u8> {
     response_with_events(
         "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
