@@ -345,9 +345,14 @@ CLI surface and backend resolution:
 - `claude_js_fallback.rs` - private Node.js (`v22.23.5`) + pure-JS
   `@anthropic-ai/claude-code@2.1.112` fallback under `~/.clud/harnesses/claude-js/`
   when the native Claude Code binary dies with `SIGILL` or `SIGABRT` on a CPU
-  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039), or when the
-  installed `claude` is a Node.js script whose Node.js runtime cannot run it
-  (Node.js 25 removed `SlowBuffer`, #3306).
+  lacking required x86_64 instructions (SSE4.2/AVX/AVX2; #3039), when macOS is
+  below the native binary's Mach-O `minos` / aborts with `SIGABRT` (`_ubrk_clone`
+  in `libicucore.A.dylib`; #3529), when `CLUD_CLAUDE_JS_FALLBACK=1` is set, or
+  when the installed `claude` is a Node.js script whose Node.js runtime cannot
+  run it (Node.js 25 removed `SlowBuffer`, #3306). Also provides managed
+  private-Node OpenCode installation when global `npm` is absent.
+- `macho_compat.rs` - pure-Rust, zero-spawn Mach-O header reader (`LC_BUILD_VERSION`
+  `minos` and `LC_LOAD_*DYLIB`) and macOS 11.0+ tree audit (#3529).
 - `claude_temp_home_install.rs` - fallback for Claude Code's native installer
   when the home volume is too small or not writable (a live USB such as the
   Arch ISO): `backend_bootstrap.rs` reruns the installer once with `HOME` in

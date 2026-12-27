@@ -119,6 +119,7 @@ pub mod loop_interval;
 pub mod loop_plan_mode;
 pub mod loop_restart;
 pub mod loop_spec;
+pub mod macho_compat;
 pub mod mcp_serve;
 pub mod meta_auth;
 pub mod metered_policy;

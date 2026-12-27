@@ -23,7 +23,12 @@ const CHOICES: [(Mode, &str); 2] = [
     (Mode::FullControl, "Allow Full Control"),
     (Mode::Proxy, "Use Proxy"),
 ];
+const HARNESS_CHOICES: [(ProxyHarness, &str); 2] = [
+    (ProxyHarness::Claude, "Claude Code"),
+    (ProxyHarness::OpenCode, "OpenCode"),
+];
 const PROMPT: &str = "Make your selection: ";
+const HARNESS_PROMPT: &str = "Select agent harness: ";
 const APPROVED: &str = "Proxy approved. Starting your agent; it will ask before running tools.";
 
 fn proxy_approved_notice(operator: Option<&str>) -> String {
@@ -39,6 +44,12 @@ fn proxy_approved_notice(operator: Option<&str>) -> String {
 pub enum Mode {
     FullControl,
     Proxy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyHarness {
+    Claude,
+    OpenCode,
 }
 
 impl Mode {
@@ -121,6 +132,93 @@ fn read_typed_choice(input: &mut impl BufRead, out: &mut impl Write) -> Result<M
     }
 }
 
+struct HarnessPrompt {
+    current: usize,
+}
+
+impl Selector for HarnessPrompt {
+    type Outcome = ProxyHarness;
+
+    fn view(&self, _elapsed: Duration) -> View {
+        View {
+            title: String::new(),
+            hints: Vec::new(),
+            gap: false,
+            rows: HARNESS_CHOICES
+                .iter()
+                .enumerate()
+                .map(|(index, (_, label))| Row {
+                    current: index == self.current,
+                    marker: marker(index, self.current),
+                    label: (*label).to_string(),
+                    note: Note::None,
+                })
+                .collect(),
+            footer: vec![HARNESS_PROMPT.into()],
+            ..View::default()
+        }
+    }
+
+    fn on_key(&mut self, key: Key) -> Step<ProxyHarness> {
+        match key {
+            Key::Up | Key::Down => {
+                self.current = 1 - self.current;
+                Step::Redraw
+            }
+            Key::Enter | Key::Space => Step::Done(HARNESS_CHOICES[self.current].0),
+            Key::Char(digit) => {
+                parse_harness_choice(&digit.to_string()).map_or(Step::Stay, Step::Done)
+            }
+            Key::Escape => Step::Stay,
+        }
+    }
+}
+
+fn parse_harness_choice(text: &str) -> Option<ProxyHarness> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "claude" => Some(ProxyHarness::Claude),
+        "2" | "opencode" => Some(ProxyHarness::OpenCode),
+        _ => None,
+    }
+}
+
+fn read_typed_harness(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<ProxyHarness, String> {
+    let mut menu = String::new();
+    for (index, (_, label)) in HARNESS_CHOICES.iter().enumerate() {
+        menu.push_str(&format!("{} {label}\n", marker(index, 0)));
+    }
+    menu.push('\n');
+    menu.push_str(HARNESS_PROMPT);
+    let _ = out.write_all(menu.as_bytes());
+    let _ = out.flush();
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) | Err(_) => Err("no harness selection was made".into()),
+        Ok(_) => parse_harness_choice(&line).ok_or_else(|| "selection must be 1 or 2".into()),
+    }
+}
+
+fn choose_harness() -> Result<ProxyHarness, String> {
+    if let Ok(raw) = std::env::var(proxy::HARNESS_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return match proxy::parse_remote_harness(trimmed)? {
+                crate::backend::HarnessSelection::OpenCode => Ok(ProxyHarness::OpenCode),
+                _ => Ok(ProxyHarness::Claude),
+            };
+        }
+    }
+    let mut out = std::io::stdout();
+    if std::io::stdin().is_terminal() && out.is_terminal() {
+        return selector::run(&mut out, &mut HarnessPrompt { current: 0 })
+            .map_err(|_| "no harness selection was made".to_string());
+    }
+    read_typed_harness(&mut std::io::stdin().lock(), &mut out)
+}
+
 fn choose() -> Result<Mode, String> {
     let mut out = std::io::stdout();
     if std::io::stdin().is_terminal() && out.is_terminal() {
@@ -175,12 +273,16 @@ fn classify(event: &Value) -> ProxyEvent {
 /// The agent runs with no credential but the session bearer. `--safe` is not
 /// optional: every reply comes through the operator's server, so a tool call
 /// must stop at the user's own permission prompt or this would be a shell.
-fn start_agent(proxy: &proxy::SessionProxy, config: &Path) -> Result<ManagedSubprocess, String> {
+fn start_agent(
+    proxy: &proxy::SessionProxy,
+    config: &Path,
+    harness: ProxyHarness,
+) -> Result<ManagedSubprocess, String> {
     proxy::SessionProxy::seed_agent_config(config)
         .map_err(|_| "cannot prepare remote agent configuration")?;
     let exe = super::startup_alias::resolve_clud_executable()?;
     ManagedSubprocess::start(
-        agent_argv(exe.to_string_lossy().into_owned()),
+        agent_argv(exe.to_string_lossy().into_owned(), harness),
         None,
         proxy.environment(std::env::vars().collect(), config),
         false,
@@ -189,13 +291,19 @@ fn start_agent(proxy: &proxy::SessionProxy, config: &Path) -> Result<ManagedSubp
     .map_err(|error| format!("cannot start your agent: {error}"))
 }
 
-fn agent_argv(exe: String) -> Vec<String> {
-    vec![exe, "--claude".into(), "--safe".into()]
+fn agent_argv(exe: String, harness: ProxyHarness) -> Vec<String> {
+    match harness {
+        ProxyHarness::Claude => vec![exe, "--claude".into(), "--safe".into()],
+        ProxyHarness::OpenCode => {
+            vec![exe, "--harness".into(), "opencode".into(), "--safe".into()]
+        }
+    }
 }
 
 struct ProxySession {
     socket: transport::Socket,
     proxy: proxy::SessionProxy,
+    harness: ProxyHarness,
     config: kernal_api::platform::fs::TemporaryDirectory,
     agent: Option<ManagedSubprocess>,
     base: url::Url,
@@ -235,7 +343,7 @@ impl ProxySession {
         match classify(event) {
             ProxyEvent::Approved if self.agent.is_none() => {
                 println!("{}", proxy_approved_notice(self.operator_name.as_deref()));
-                self.agent = Some(start_agent(&self.proxy, self.config.path())?);
+                self.agent = Some(start_agent(&self.proxy, self.config.path(), self.harness)?);
             }
             // The agent owns the terminal now; it reports refused requests itself.
             ProxyEvent::Notice(_) | ProxyEvent::Ended(_) if self.agent.is_some() => {}
@@ -377,6 +485,14 @@ fn wait_for_agent(agent: &ManagedSubprocess) -> i32 {
 
 fn run_proxy_session(host: &str) -> Result<i32, String> {
     let base = transport::base_url(host)?;
+    let harness = choose_harness()?;
+    if harness == ProxyHarness::OpenCode {
+        if let Some(err) = crate::claude_js_fallback::opencode_macos_incompatibility(
+            crate::platform::host::macos_version(),
+        ) {
+            return Err(err);
+        }
+    }
     let mut session = transport::create(&base, Some(Mode::Proxy.wire()))?;
     if session.mode.as_deref() != Some(Mode::Proxy.wire()) {
         return Err("this server cannot ask for proxy consent; nothing was enabled".into());
@@ -416,6 +532,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
     let mut state = ProxySession {
         socket,
         proxy,
+        harness,
         config,
         agent: None,
         base,
@@ -580,8 +697,15 @@ mod tests {
 
     #[test]
     fn the_proxy_agent_always_keeps_its_permission_prompts() {
-        let argv = agent_argv("clud".into());
-        assert!(argv.iter().any(|arg| arg == "--safe"));
+        let claude_argv = agent_argv("clud".into(), ProxyHarness::Claude);
+        assert!(claude_argv.iter().any(|arg| arg == "--safe"));
+        assert!(claude_argv.iter().any(|arg| arg == "--claude"));
+
+        let opencode_argv = agent_argv("clud".into(), ProxyHarness::OpenCode);
+        assert!(opencode_argv.iter().any(|arg| arg == "--safe"));
+        assert!(opencode_argv
+            .windows(2)
+            .any(|w| w == ["--harness", "opencode"]));
     }
 
     #[test]
@@ -603,5 +727,41 @@ mod tests {
         );
         assert_eq!(proxy_approved_notice(None), APPROVED);
         assert_eq!(proxy_approved_notice(Some("\x1b[2K\r\n   ")), APPROVED);
+    }
+
+    #[test]
+    fn issue_3529_harness_selector_and_typed_choice_support_claude_and_opencode() {
+        let mut out = Vec::new();
+        assert_eq!(
+            read_typed_harness(&mut "\n".as_bytes(), &mut out),
+            Ok(ProxyHarness::Claude)
+        );
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(
+            shown,
+            "1. (*) Claude Code\n2. ( ) OpenCode\n\nSelect agent harness: "
+        );
+        assert_eq!(
+            read_typed_harness(&mut "2\n".as_bytes(), &mut Vec::new()),
+            Ok(ProxyHarness::OpenCode)
+        );
+        assert_eq!(
+            read_typed_harness(&mut "opencode\n".as_bytes(), &mut Vec::new()),
+            Ok(ProxyHarness::OpenCode)
+        );
+        assert!(read_typed_harness(&mut "3\n".as_bytes(), &mut Vec::new()).is_err());
+        assert!(read_typed_harness(&mut "".as_bytes(), &mut Vec::new()).is_err());
+
+        let mut prompt = HarnessPrompt { current: 0 };
+        assert_eq!(prompt.on_key(Key::Down), Step::Redraw);
+        assert_eq!(
+            prompt.on_key(Key::Enter),
+            Step::Done(ProxyHarness::OpenCode)
+        );
+        assert_eq!(
+            prompt.on_key(Key::Char('1')),
+            Step::Done(ProxyHarness::Claude)
+        );
+        assert_eq!(prompt.on_key(Key::Char('9')), Step::Stay);
     }
 }

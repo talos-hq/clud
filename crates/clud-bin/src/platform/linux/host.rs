@@ -12,3 +12,8 @@ pub const AARCH64: bool = cfg!(target_arch = "aarch64");
 pub fn open_fd_count() -> Option<usize> {
     std::fs::read_dir("/proc/self/fd").ok().map(Iterator::count)
 }
+
+/// Running macOS product version (always `None` on Linux; #3529).
+pub fn macos_version() -> Option<(u32, u32, u32)> {
+    None
+}

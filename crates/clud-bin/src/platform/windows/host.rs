@@ -46,3 +46,8 @@ pub fn missing_x86_features() -> Vec<&'static str> {
 pub fn open_fd_count() -> Option<usize> {
     None
 }
+
+/// Running macOS product version (always `None` on Windows; #3529).
+pub fn macos_version() -> Option<(u32, u32, u32)> {
+    None
+}

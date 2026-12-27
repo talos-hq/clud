@@ -428,6 +428,43 @@ pub trait BackendBootstrapHost {
     fn claude_node_incompatible(&mut self, _path: &Path) -> bool {
         false
     }
+    /// Running macOS product version `(major, minor, patch)`, or `None` off macOS (#3529).
+    fn macos_version(&self) -> Option<crate::macho_compat::OsVersion> {
+        None
+    }
+    /// Whether the operator explicitly forced the pure-JS Claude Code fallback
+    /// (`CLUD_CLAUDE_JS_FALLBACK=1`; #3529).
+    fn force_claude_js_fallback(&self) -> bool {
+        false
+    }
+    /// Reason an already-installed `claude` binary cannot run on this host
+    /// (Node 25 script incompatibility #3306, Mach-O `minos` > host macOS #3529,
+    /// or explicit `CLUD_CLAUDE_JS_FALLBACK=1`).
+    fn claude_incompatible_reason(&mut self, path: &Path) -> Option<String> {
+        if self.claude_node_incompatible(path) {
+            return Some(
+                "Claude Code is a Node.js script whose Node.js runtime cannot run it \
+                 (Node.js 25 removed SlowBuffer; #3306)"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = crate::claude_js_fallback::needs_macos_fallback(
+            path,
+            self.macos_version(),
+            host::AARCH64,
+        ) {
+            return Some(reason);
+        }
+        if self.force_claude_js_fallback()
+            && self.claude_js_fallback_path().as_deref() != Some(path)
+        {
+            return Some(format!(
+                "{}=1 requested clud's pinned pure-JS Claude Code runtime",
+                crate::claude_js_fallback::FORCE_ENV
+            ));
+        }
+        None
+    }
     /// An already-installed private Node.js + pure-JS Claude Code fallback.
     fn claude_js_fallback_path(&mut self) -> Option<PathBuf> {
         None
@@ -436,6 +473,11 @@ pub trait BackendBootstrapHost {
     /// its executable path.
     fn install_claude_js_fallback(&mut self) -> Result<PathBuf, String> {
         Err("Node.js fallback is not available".to_string())
+    }
+    /// Install the private Node.js + pure-JS Claude Code fallback with a
+    /// specific compatibility diagnostic (#3529).
+    fn install_claude_js_fallback_with_reason(&mut self, _reason: &str) -> Result<PathBuf, String> {
+        self.install_claude_js_fallback()
     }
 }
 
@@ -463,14 +505,24 @@ impl BackendBootstrapHost for ProductionBackendBootstrapHost {
     }
 
     fn temp_install_path(&self, spec: &BackendInstallSpec) -> Option<PathBuf> {
-        if spec.backend != Backend::Claude {
-            return None;
+        match spec.backend {
+            Backend::Claude => crate::claude_temp_home_install::discover()
+                .or_else(crate::claude_js_fallback::discover),
+            Backend::OpenCode => crate::claude_js_fallback::discover_managed_opencode(),
+            _ => None,
         }
-        crate::claude_temp_home_install::discover().or_else(crate::claude_js_fallback::discover)
     }
 
     fn claude_node_incompatible(&mut self, path: &Path) -> bool {
         crate::claude_js_fallback::needs_node_fallback(path)
+    }
+
+    fn macos_version(&self) -> Option<crate::macho_compat::OsVersion> {
+        host::macos_version()
+    }
+
+    fn force_claude_js_fallback(&self) -> bool {
+        crate::claude_js_fallback::force_requested()
     }
 
     fn claude_js_fallback_path(&mut self) -> Option<PathBuf> {
@@ -479,6 +531,10 @@ impl BackendBootstrapHost for ProductionBackendBootstrapHost {
 
     fn install_claude_js_fallback(&mut self) -> Result<PathBuf, String> {
         install_claude_js_fallback_for_node()
+    }
+
+    fn install_claude_js_fallback_with_reason(&mut self, reason: &str) -> Result<PathBuf, String> {
+        install_claude_js_fallback_with_diagnostic(reason)
     }
 }
 
@@ -513,20 +569,104 @@ where
         return Some(prefer_node_fallback(host, backend, path));
     }
     host.temp_install_path(spec)
+        .map(|path| prefer_node_fallback(host, backend, path))
 }
 
-/// #3306: a Node.js-script `claude` running on an incompatible Node.js is
-/// replaced by the private Node.js fallback once that fallback is installed.
+/// #3306 / #3529: an incompatible `claude` (Node 25 script, Mach-O `minos` >
+/// host macOS, or explicit `CLUD_CLAUDE_JS_FALLBACK=1`) is replaced by the
+/// private Node.js fallback once that fallback is installed.
 fn prefer_node_fallback<H>(host: &mut H, backend: Backend, path: PathBuf) -> PathBuf
 where
     H: BackendBootstrapHost + ?Sized,
 {
-    if backend == Backend::Claude && host.claude_node_incompatible(&path) {
+    if backend == Backend::Claude && host.claude_incompatible_reason(&path).is_some() {
         if let Some(fallback) = host.claude_js_fallback_path() {
             return fallback;
         }
     }
     path
+}
+
+fn proactive_claude_js_reason(
+    macos_version: Option<crate::macho_compat::OsVersion>,
+    force_js: bool,
+) -> Option<String> {
+    if force_js {
+        return Some(format!(
+            "{}=1 requested clud's pinned pure-JS Claude Code runtime",
+            crate::claude_js_fallback::FORCE_ENV
+        ));
+    }
+    let ver = macos_version?;
+    if ver < crate::macho_compat::MACOS_13_0 {
+        return Some(format!(
+            "macOS {} is below macOS 13.0 required by Anthropic's native Claude Code binary \
+             (dyld _ubrk_clone in libicucore.A.dylib)",
+            crate::macho_compat::format_os_version(ver),
+        ));
+    }
+    None
+}
+
+fn check_opencode_macos_compat(
+    backend: Backend,
+    dry_run: bool,
+    macos_version: Option<crate::macho_compat::OsVersion>,
+    spec: &BackendInstallSpec,
+) -> Result<(), BackendBootstrapError> {
+    if !dry_run && backend == Backend::OpenCode {
+        if let Some(message) =
+            crate::claude_js_fallback::opencode_macos_incompatibility(macos_version)
+        {
+            return Err(BackendBootstrapError::BackendInstallerFailed {
+                product_name: spec.product_name,
+                message,
+                install_command: spec.manual_install_command,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_claude_macos_floor(
+    backend: Backend,
+    macos_version: Option<crate::macho_compat::OsVersion>,
+    aarch64: bool,
+    spec: &BackendInstallSpec,
+) -> Result<(), BackendBootstrapError> {
+    if backend == Backend::Claude {
+        if let Some(ver) = macos_version {
+            let floor = crate::macho_compat::min_macos_floor(aarch64);
+            if ver < floor {
+                return Err(BackendBootstrapError::BackendInstallerFailed {
+                    product_name: spec.product_name,
+                    message: format!(
+                        "macOS {} is below the macOS {} minimum required by clud's Node.js \
+                         compatibility fallback",
+                        crate::macho_compat::format_os_version(ver),
+                        crate::macho_compat::format_os_version(floor),
+                    ),
+                    install_command: spec.manual_install_command,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn install_js_fallback_for<H: BackendBootstrapHost>(
+    host: &mut H,
+    spec: &BackendInstallSpec,
+    reason: &str,
+) -> Result<String, BackendBootstrapError> {
+    let fallback = host
+        .install_claude_js_fallback_with_reason(reason)
+        .map_err(|message| BackendBootstrapError::BackendInstallerFailed {
+            product_name: spec.product_name,
+            message,
+            install_command: spec.manual_install_command,
+        })?;
+    Ok(fallback.to_string_lossy().to_string())
 }
 
 pub fn resolve_backend_path<R, W, H>(
@@ -543,23 +683,15 @@ where
     H: BackendBootstrapHost,
 {
     let spec = BackendInstallSpec::for_backend(backend, host.platform());
+    check_opencode_macos_compat(backend, dry_run, host.macos_version(), &spec)?;
 
     // Issue #934: PATH first, then the documented native install location.
-    // Checking only PATH here meant a transient PATH miss (stale shell, an
-    // updater mid-swap) prompted for a full reinstall of a binary already
-    // sitting at the fallback location — which is the very path this
-    // function accepts *after* the installer runs.
     if let Some(path) = locate_backend(host, backend, &spec) {
-        if backend == Backend::Claude && !dry_run && host.claude_node_incompatible(Path::new(&path))
-        {
-            let fallback = host.install_claude_js_fallback().map_err(|message| {
-                BackendBootstrapError::BackendInstallerFailed {
-                    product_name: spec.product_name,
-                    message,
-                    install_command: spec.manual_install_command,
-                }
-            })?;
-            return Ok(fallback.to_string_lossy().to_string());
+        if backend == Backend::Claude && !dry_run {
+            if let Some(reason) = host.claude_incompatible_reason(Path::new(&path)) {
+                check_claude_macos_floor(backend, host.macos_version(), host::AARCH64, &spec)?;
+                return install_js_fallback_for(host, &spec, &reason);
+            }
         }
         return Ok(path.to_string_lossy().to_string());
     }
@@ -567,6 +699,8 @@ where
     if dry_run {
         return Ok(backend.executable_name().to_string());
     }
+
+    check_claude_macos_floor(backend, host.macos_version(), host::AARCH64, &spec)?;
 
     if !interactive {
         return Err(BackendBootstrapError::BackendMissingNonInteractive {
@@ -600,6 +734,14 @@ where
             product_name: spec.product_name,
             install_command: spec.manual_install_command,
         });
+    }
+
+    if backend == Backend::Claude {
+        if let Some(reason) =
+            proactive_claude_js_reason(host.macos_version(), host.force_claude_js_fallback())
+        {
+            return install_js_fallback_for(host, &spec, &reason);
+        }
     }
 
     host.run_backend_installer(&spec).map_err(|message| {
@@ -782,13 +924,28 @@ fn run_backend_installer(spec: &BackendInstallSpec) -> Result<(), String> {
     match spec.installer {
         InstallerPlan::TrustedCodex => trusted_codex_update(),
         InstallerPlan::PosixShell { command } => {
+            if spec.backend == Backend::OpenCode {
+                if let Some(err) =
+                    crate::claude_js_fallback::opencode_macos_incompatibility(host::macos_version())
+                {
+                    return Err(err);
+                }
+            }
             let missing_cpu = host::missing_x86_features();
             match run_posix_installer(command, None) {
                 Err(first)
                     if spec.backend == Backend::Claude
-                        && is_cpu_incompatibility(&first, &missing_cpu) =>
+                        && is_native_binary_incompatibility(&first, &missing_cpu, host::MACOS) =>
                 {
                     install_claude_js_fallback(&first, &missing_cpu)
+                }
+                Err(first)
+                    if spec.backend == Backend::OpenCode
+                        && installer_exit_code(&first) == Some(COMMAND_NOT_FOUND) =>
+                {
+                    let home = crate::home::user_home()
+                        .ok_or("home directory unavailable for managed OpenCode install")?;
+                    crate::claude_js_fallback::install_opencode_managed(&home).map(|_| ())
                 }
                 Err(first) if spec.backend == Backend::Claude && retries_in_temp_home(&first) => {
                     install_claude_in_temp_home(command).map_err(|second| {
@@ -857,14 +1014,20 @@ fn retries_in_temp_home(error: &str) -> bool {
 const CURL_DOWNLOAD_FAILURES: [i32; 7] = [5, 6, 7, 22, 28, 35, 56];
 
 /// Whether the installer failure indicates the native binary cannot execute on
-/// this CPU: `SIGILL` (exit 132 / -4) or `SIGABRT` (exit 134 / -6, e.g. Bun's
-/// SSE4.2 abort) on a host missing required x86_64 instruction set features.
-fn is_cpu_incompatibility(error: &str, missing_cpu: &[&str]) -> bool {
+/// this host: `SIGILL` (exit 132 / -4) anywhere, `SIGABRT` (exit 134 / -6) on
+/// a host missing required x86_64 instruction set features (#3039), OR `SIGABRT`
+/// on macOS (e.g. `dyld: Symbol not found: _ubrk_clone` on older macOS; #3529).
+fn is_native_binary_incompatibility(error: &str, missing_cpu: &[&str], is_macos: bool) -> bool {
     match installer_exit_code(error).and_then(installer_signal) {
         Some(4) => true,
-        Some(6) => !missing_cpu.is_empty(),
+        Some(6) => !missing_cpu.is_empty() || is_macos,
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn is_cpu_incompatibility(error: &str, missing_cpu: &[&str]) -> bool {
+    is_native_binary_incompatibility(error, missing_cpu, false)
 }
 
 fn signal_failure_message(sig: i32, code: i32, missing_cpu: &[&str]) -> String {
@@ -932,13 +1095,18 @@ fn posix_installer_failure_with_cpu(error: String, missing_cpu: &[&str]) -> Stri
 /// installed `claude` is a Node.js script whose Node.js runtime cannot run it
 /// (Node.js 25 removed `SlowBuffer`, crashing claude-code at startup; #3306).
 fn install_claude_js_fallback_for_node() -> Result<PathBuf, String> {
+    install_claude_js_fallback_with_diagnostic(
+        "Claude Code is a Node.js script whose Node.js runtime cannot run it \
+         (Node.js 25 removed SlowBuffer, crashing claude-code at startup; #3306)",
+    )
+}
+
+fn install_claude_js_fallback_with_diagnostic(diag: &str) -> Result<PathBuf, String> {
     use crate::claude_js_fallback as js_fallback;
     let home = crate::home::user_home().ok_or_else(|| {
         "Node.js fallback for Claude Code: home directory unavailable".to_string()
     })?;
     let prefix = js_fallback::managed_prefix(&home);
-    let diag = "Claude Code is a Node.js script whose Node.js runtime cannot run it \
-                (Node.js 25 removed SlowBuffer, crashing claude-code at startup; #3306)";
     eprintln!("{}", js_fallback::engaged_warning(diag, &prefix));
     match js_fallback::install(&home) {
         Ok(done) => {
@@ -954,27 +1122,22 @@ fn install_claude_js_fallback_for_node() -> Result<PathBuf, String> {
 }
 
 /// When the native Claude Code binary crashes with SIGILL (or SIGABRT on a CPU
-/// missing required x86_64 instructions), print the exact CPU-feature
+/// missing required x86_64 instructions or on older macOS dyld), print the
 /// diagnostic and fall back to clud's private Node.js + pure-JS Claude Code
-/// install (#3039).
+/// install (#3039, #3529).
 fn install_claude_js_fallback(first: &str, missing_cpu: &[&str]) -> Result<(), String> {
-    use crate::claude_js_fallback as js_fallback;
-    let diag = posix_installer_failure_with_cpu(first.to_string(), missing_cpu);
-    let real_home = crate::home::user_home()
-        .ok_or_else(|| format!("{diag}; home directory unavailable for Node.js fallback"))?;
-    let prefix = js_fallback::managed_prefix(&real_home);
-    eprintln!("{}", js_fallback::engaged_warning(&diag, &prefix));
-    match js_fallback::install(&real_home) {
-        Ok(done) => {
-            eprintln!("{}", js_fallback::installed_warning(&done));
-            Ok(())
-        }
-        Err(err) => Err(format!(
-            "{diag}; private Node.js fallback ({}@{}) also failed: {err}",
-            js_fallback::CLAUDE_JS_PACKAGE,
-            js_fallback::CLAUDE_JS_VERSION
-        )),
-    }
+    let diag = if host::MACOS && missing_cpu.is_empty() {
+        let os_note = host::macos_version()
+            .map(|v| format!(" on macOS {}", crate::macho_compat::format_os_version(v)))
+            .unwrap_or_default();
+        format!(
+            "the native Claude Code binary aborted{os_note} ({})",
+            posix_installer_failure_with_cpu(first.to_string(), missing_cpu)
+        )
+    } else {
+        posix_installer_failure_with_cpu(first.to_string(), missing_cpu)
+    };
+    install_claude_js_fallback_with_diagnostic(&diag).map(|_| ())
 }
 
 /// `curl … | bash` under pipefail, so a failed download (no curl, no
@@ -1628,6 +1791,9 @@ mod tests {
         js_fallback: Option<PathBuf>,
         js_fallback_install: Option<PathBuf>,
         js_fallback_installs: usize,
+        macos_version: Option<crate::macho_compat::OsVersion>,
+        force_js_fallback: bool,
+        last_fallback_reason: Option<String>,
     }
 
     impl Default for MockHost {
@@ -1647,6 +1813,9 @@ mod tests {
                 js_fallback: None,
                 js_fallback_install: None,
                 js_fallback_installs: 0,
+                macos_version: None,
+                force_js_fallback: false,
+                last_fallback_reason: None,
             }
         }
     }
@@ -1689,6 +1858,14 @@ mod tests {
             self.incompatible_claude.as_deref() == Some(path)
         }
 
+        fn macos_version(&self) -> Option<crate::macho_compat::OsVersion> {
+            self.macos_version
+        }
+
+        fn force_claude_js_fallback(&self) -> bool {
+            self.force_js_fallback
+        }
+
         fn claude_js_fallback_path(&mut self) -> Option<PathBuf> {
             self.js_fallback.clone()
         }
@@ -1698,6 +1875,14 @@ mod tests {
             self.js_fallback_install
                 .clone()
                 .ok_or_else(|| "fallback install failed".to_string())
+        }
+
+        fn install_claude_js_fallback_with_reason(
+            &mut self,
+            reason: &str,
+        ) -> Result<PathBuf, String> {
+            self.last_fallback_reason = Some(reason.to_string());
+            self.install_claude_js_fallback()
         }
     }
 
@@ -2321,5 +2506,153 @@ mod tests {
             resolve_with(Backend::Antigravity, false, true, "y\n", &mut install_host).unwrap();
         assert_eq!(installed, "/usr/local/bin/agy");
         assert_eq!(install_host.installer_runs, vec![Backend::Antigravity]);
+    }
+
+    fn synthetic_macos_13_macho() -> Vec<u8> {
+        let mut out = Vec::with_capacity(56);
+        out.extend_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
+        out.extend_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        out.extend_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        out.extend_from_slice(&24u32.to_le_bytes()); // sizeofcmds
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // LC_BUILD_VERSION: minos 13.0.0, sdk 15.0.0
+        out.extend_from_slice(&0x32u32.to_le_bytes());
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(13u32 << 16).to_le_bytes());
+        out.extend_from_slice(&(15u32 << 16).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn issue_3529_macos_sigabrt_triggers_claude_js_fallback_without_missing_cpu() {
+        assert!(is_native_binary_incompatibility(
+            "command exited with 134",
+            &[],
+            true
+        ));
+        assert!(is_native_binary_incompatibility(
+            "command exited with -6",
+            &[],
+            true
+        ));
+        assert!(!is_native_binary_incompatibility(
+            "command exited with 134",
+            &[],
+            false
+        ));
+    }
+
+    #[test]
+    fn issue_3529_existing_native_claude_with_minos_13_is_bypassed_on_macos_12() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let native = dir.path().join("claude");
+        std::fs::write(&native, synthetic_macos_13_macho()).unwrap();
+        let fallback = PathBuf::from("/Users/rmdg/.clud/harnesses/claude-js/2.1.112/bin/claude");
+
+        let mut host = MockHost {
+            platform: InstallPlatform::MacOs,
+            find_results: VecDeque::from([Some(native)]),
+            macos_version: Some((12, 7, 6)),
+            js_fallback_install: Some(fallback.clone()),
+            ..Default::default()
+        };
+        let (resolved, _) = resolve_with(Backend::Claude, false, true, "", &mut host).unwrap();
+        assert_eq!(resolved, fallback.to_string_lossy());
+        assert_eq!(host.js_fallback_installs, 1);
+        assert!(host.installer_runs.is_empty());
+        assert!(
+            host.last_fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("13.0.0") && r.contains("12.7.6")),
+            "{:?}",
+            host.last_fallback_reason
+        );
+    }
+
+    #[test]
+    fn issue_3529_proactive_macos_12_skips_native_installer_and_uses_js_fallback() {
+        let fallback = PathBuf::from("/Users/rmdg/.clud/harnesses/claude-js/2.1.112/bin/claude");
+        let mut host = MockHost {
+            platform: InstallPlatform::MacOs,
+            find_results: VecDeque::from([None]),
+            macos_version: Some((12, 7, 6)),
+            js_fallback_install: Some(fallback.clone()),
+            ..Default::default()
+        };
+        let (resolved, _) = resolve_with(Backend::Claude, false, true, "y\n", &mut host).unwrap();
+        assert_eq!(resolved, fallback.to_string_lossy());
+        assert_eq!(host.js_fallback_installs, 1);
+        assert!(
+            host.installer_runs.is_empty(),
+            "must skip doomed native installer on macOS < 13.0"
+        );
+    }
+
+    #[test]
+    fn issue_3529_macos_under_floor_fails_fast_before_download() {
+        let spec = BackendInstallSpec::for_backend(Backend::Claude, InstallPlatform::MacOs);
+        // Intel 2017 Mac on 10.15 Catalina is supported; 10.14 Mojave fails fast.
+        assert!(check_claude_macos_floor(Backend::Claude, Some((10, 15, 7)), false, &spec).is_ok());
+        let intel_err =
+            check_claude_macos_floor(Backend::Claude, Some((10, 14, 6)), false, &spec).unwrap_err();
+        assert!(
+            intel_err.to_string().contains("10.14.6") && intel_err.to_string().contains("10.15.0"),
+            "{intel_err}"
+        );
+        // Apple Silicon floor is 11.0.0.
+        let arm_err =
+            check_claude_macos_floor(Backend::Claude, Some((10, 15, 7)), true, &spec).unwrap_err();
+        assert!(
+            arm_err.to_string().contains("10.15.7") && arm_err.to_string().contains("11.0.0"),
+            "{arm_err}"
+        );
+
+        let mut host = MockHost {
+            platform: InstallPlatform::MacOs,
+            find_results: VecDeque::from([None]),
+            macos_version: Some((10, 14, 6)),
+            ..Default::default()
+        };
+        let err = resolve_with(Backend::Claude, false, true, "y\n", &mut host).unwrap_err();
+        assert!(err.to_string().contains("10.14.6"), "{err}");
+        assert!(host.installer_runs.is_empty());
+        assert_eq!(host.js_fallback_installs, 0);
+    }
+
+    #[test]
+    fn issue_3529_force_claude_js_fallback_overrides_existing_claude() {
+        let fallback = PathBuf::from("/home/u/.clud/harnesses/claude-js/2.1.112/bin/claude");
+        let mut host = MockHost {
+            platform: InstallPlatform::Linux,
+            find_results: VecDeque::from([Some(PathBuf::from("/usr/local/bin/claude"))]),
+            force_js_fallback: true,
+            js_fallback_install: Some(fallback.clone()),
+            ..Default::default()
+        };
+        let (resolved, _) = resolve_with(Backend::Claude, false, true, "", &mut host).unwrap();
+        assert_eq!(resolved, fallback.to_string_lossy());
+        assert_eq!(host.js_fallback_installs, 1);
+    }
+
+    #[test]
+    fn issue_3529_opencode_fails_fast_on_macos_under_13_with_guidance() {
+        let mut host = MockHost {
+            platform: InstallPlatform::MacOs,
+            macos_version: Some((12, 7, 6)),
+            ..Default::default()
+        };
+        let err = resolve_with(Backend::OpenCode, false, true, "y\n", &mut host).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("13.0"), "{text}");
+        assert!(text.contains("_ubrk_clone"), "{text}");
+        assert!(
+            text.contains(crate::claude_js_fallback::FORCE_ENV),
+            "{text}"
+        );
     }
 }
