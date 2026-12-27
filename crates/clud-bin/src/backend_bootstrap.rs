@@ -1107,7 +1107,17 @@ fn install_claude_js_fallback_with_diagnostic(diag: &str) -> Result<PathBuf, Str
         "Node.js fallback for Claude Code: home directory unavailable".to_string()
     })?;
     let prefix = js_fallback::managed_prefix(&home);
-    eprintln!("{}", js_fallback::engaged_warning(diag, &prefix));
+    let selected_node = js_fallback::node_archive_for_macos(
+        host::LINUX,
+        host::MACOS,
+        host::AARCH64,
+        host::macos_version(),
+    )
+    .map_or(js_fallback::NODE_VERSION, |archive| archive.node_version);
+    eprintln!(
+        "{}",
+        js_fallback::engaged_warning_for_node(diag, &prefix, selected_node)
+    );
     match js_fallback::install(&home) {
         Ok(done) => {
             eprintln!("{}", js_fallback::installed_warning(&done));

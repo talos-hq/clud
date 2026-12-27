@@ -325,16 +325,16 @@ fn node_major_supported(major: u32) -> bool {
 
 /// Yellow warning printed when engaging the Node.js compatibility fallback.
 pub fn engaged_warning(diagnostic: &str, prefix: &Path) -> String {
-    let selected_node = node_archive_for_macos(
-        host::LINUX,
-        host::MACOS,
-        host::AARCH64,
-        host::macos_version(),
-    )
-    .map_or(NODE_VERSION, |archive| archive.node_version);
+    engaged_warning_for_node(diagnostic, prefix, NODE_VERSION)
+}
+
+/// Yellow warning printed when engaging the Node.js compatibility fallback with
+/// an explicit Node.js version (e.g. `LEGACY_INTEL_MACOS_NODE_VERSION` on
+/// macOS 10.15 Catalina Intel hosts; #3529).
+pub fn engaged_warning_for_node(diagnostic: &str, prefix: &Path, node_version: &str) -> String {
     format!(
         "\x1b[33m[clud] WARNING: {diagnostic}. Falling back to a private Node.js \
-         (v{selected_node}) + pure-JS {CLAUDE_JS_PACKAGE}@{CLAUDE_JS_VERSION} install at {} \
+         (v{node_version}) + pure-JS {CLAUDE_JS_PACKAGE}@{CLAUDE_JS_VERSION} install at {} \
          (slower startup, compatible with older CPUs and macOS 10.15+/11+)\x1b[0m",
         prefix.display()
     )
@@ -1153,6 +1153,14 @@ mod tests {
         assert!(engaged.contains("missing avx2"));
         assert!(engaged.contains(CLAUDE_JS_VERSION));
         assert!(engaged.contains(NODE_VERSION));
+
+        let legacy = engaged_warning_for_node(
+            "macOS 10.15.7",
+            Path::new("/Users/u/.clud/harnesses/claude-js/2.1.112"),
+            LEGACY_INTEL_MACOS_NODE_VERSION,
+        );
+        assert!(legacy.contains(LEGACY_INTEL_MACOS_NODE_VERSION));
+        assert!(legacy.contains("macOS 10.15.7"));
 
         let installed = installed_warning(&JsFallbackInstall {
             prefix: PathBuf::from("/p"),
