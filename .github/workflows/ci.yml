@@ -523,11 +523,11 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       # Lean cargo output on shared 48 GiB Dell tmpfs workspaces (#3175,
-      # forge-ci/gh-runner#1459): excluded `dylints/*` crates do not inherit
-      # root Cargo.toml's `[profile.dev] debug = "line-tables-only"`.
+      # forge-ci/gh-runner#1459). Dev/test `debug = "line-tables-only"` lives in
+      # root Cargo.toml and each excluded manifest (`dylints/clud_dylints`,
+      # `clud-webterm`) rather than `CARGO_PROFILE_*` env vars, which `soldr`
+      # hashes into verdict and Dylint cache keys (#3482 B4).
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
     steps:
@@ -643,8 +643,6 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
     steps:

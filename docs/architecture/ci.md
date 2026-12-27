@@ -446,7 +446,13 @@ lane behind it:
 A Dell gate reads the same policy file, whose lanes run through the `lint`
 script (`bash lint --static-only`, `bash lint --attest-lane rust`): it syncs the
 locked Python tools first, and the `rust` lane is `ci.attest --exec rust`, so a
-remote pass covers Dylint on all six targets as the job does.
+remote pass covers Dylint on all six targets as the job does. Keep dev/test
+Cargo profile settings in manifests (`Cargo.toml`,
+`dylints/clud_dylints/Cargo.toml`, `clud-webterm/Cargo.toml`) rather than
+workflow-only `CARGO_PROFILE_*` environment variables: `soldr` hashes
+`CARGO_PROFILE_*` into both verdict and Dylint cache keys, so setting them
+only in CI stops CI, Dell attestation, and local `soldr lint` from sharing
+cached passes (#3482).
 
 `py-static` declares every tracked file as input, because the repo guards scan
 the whole tree. Its pass is therefore reused only on an identical tree. Unit/UI

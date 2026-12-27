@@ -1221,8 +1221,15 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
         < lint_job.index("uv run --no-project --python 3.13 python -m ci.forge_env release")
     )
     assert 'CARGO_INCREMENTAL: "0"' in lint_job
-    assert "CARGO_PROFILE_DEV_DEBUG: line-tables-only" in lint_job
-    assert "CARGO_PROFILE_TEST_DEBUG: line-tables-only" in lint_job
+    # #3482 B4: keep dev/test debug settings in manifests, not workflow-only
+    # CARGO_PROFILE_* env vars that soldr hashes into verdict and Dylint keys.
+    import yaml
+
+    ci_doc = yaml.safe_load(ci_text)
+    for job_name in ("lint", "dylint-crates"):
+        job_env = ci_doc["jobs"][job_name].get("env") or {}
+        assert "CARGO_PROFILE_DEV_DEBUG" not in job_env, job_name
+        assert "CARGO_PROFILE_TEST_DEBUG" not in job_env, job_name
 
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
@@ -1239,6 +1246,22 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
 
     build_text = BUILD_YML.read_text(encoding="utf-8")
     assert "-m ci.forge_env release" in build_text
+    build_env = yaml.safe_load(build_text)["jobs"]["build"].get("env") or {}
+    assert "CARGO_PROFILE_DEV_DEBUG" not in build_env
+    assert "CARGO_PROFILE_TEST_DEBUG" not in build_env
+
+
+def test_excluded_manifests_own_lean_dev_and_test_profiles() -> None:
+    """#3175/#3482 B4: root and excluded manifests declare lean dev/test debuginfo."""
+    import tomllib
+
+    repo_root = CI_YML.parents[2]
+    for rel in ("Cargo.toml", "dylints/clud_dylints/Cargo.toml", "clud-webterm/Cargo.toml"):
+        manifest = tomllib.loads((repo_root / rel).read_text(encoding="utf-8"))
+        dev = manifest["profile"]["dev"]
+        assert dev["debug"] == "line-tables-only", rel
+        assert dev["package"]["*"]["debug"] is False, rel
+        assert manifest["profile"]["test"]["package"]["*"]["debug"] is False, rel
 
 
 def test_build_target_wires_webterm_companion_cache() -> None:
