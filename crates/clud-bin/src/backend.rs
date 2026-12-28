@@ -359,6 +359,14 @@ impl LaunchMode {
             LaunchMode::Pty => "pty",
         }
     }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "subprocess" => Some(Self::Subprocess),
+            "pty" => Some(Self::Pty),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for LaunchMode {

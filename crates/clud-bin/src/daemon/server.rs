@@ -1584,7 +1584,11 @@ fn spawn_adopt_kill_worker(state_dir: std::path::PathBuf, pids: Vec<u32>, reason
             let mut killed = Vec::new();
             for pid in &pids {
                 let pid = *pid;
-                crate::process_tree::kill_tree(pid);
+                if let Some(target) =
+                    crate::process_identity::ProcessIdentity::observe_killable(pid)
+                {
+                    crate::process_tree::kill_verified_tree(target);
+                }
                 killed.push(pid);
             }
             daemon_events::log_event(

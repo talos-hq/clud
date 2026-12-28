@@ -245,9 +245,11 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
-/// `\\.\pipe\<name>`.
-fn pipe_path(name: &str) -> Vec<u16> {
-    wide(OsStr::new(&format!(r"\\.\pipe\{name}")))
+pub use super::super::WindowsPipeName;
+
+/// Wide-encoded `\\.\pipe\<name>` from a validated [`WindowsPipeName`].
+fn pipe_path(name: &WindowsPipeName) -> Vec<u16> {
+    wide(OsStr::new(&name.pipe_path()))
 }
 
 fn valid_sid(sid: &str) -> bool {
@@ -339,7 +341,8 @@ pub struct Listener {
 
 /// Create the broker's pipe, admitting `client_sid` for read and write.
 pub fn listen(name: &str, client_sid: &str) -> io::Result<Listener> {
-    let path = pipe_path(name);
+    let pipe = WindowsPipeName::parse(name)?;
+    let path = pipe_path(&pipe);
     let descriptor = pipe_descriptor(client_sid)?;
     let first = create_instance(&path, &descriptor, true)?;
     let (tx, incoming) = mpsc::channel();
@@ -375,7 +378,8 @@ pub fn accept(listener: &Listener, timeout: Duration) -> io::Result<Option<File>
 
 /// Open the broker's pipe as a client, without letting it impersonate us.
 pub fn connect(name: &str) -> io::Result<File> {
-    let path = format!(r"\\.\pipe\{name}");
+    let pipe = WindowsPipeName::parse(name)?;
+    let path = pipe.pipe_path();
     for _ in 0..20 {
         let opened = std::fs::OpenOptions::new()
             .access_mode(CLIENT_OPEN)

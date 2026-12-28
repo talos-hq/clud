@@ -22,13 +22,149 @@ pub const ALLOW_METERED_ENV: &str = "CLUD_ALLOW_METERED";
 /// The metered provider being acknowledged; must equal `CLUD_PROVIDER`.
 pub const METERED_PROVIDER_ENV: &str = "CLUD_METERED_PROVIDER";
 
+/// Typed value read from `CLUD_SUBSCRIPTION_PROVIDER`, preserving unrecognised
+/// tokens so [`resolve`] can surface [`PolicyError::UnknownProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscriptionProvider {
+    Known(ModelProvider),
+    Native,
+    Unknown(String),
+}
+
+impl SubscriptionProvider {
+    pub fn from_env_str(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("native") {
+            return Self::Native;
+        }
+        match ModelProvider::from_settings_str(raw) {
+            Some(provider) => Self::Known(provider),
+            None => Self::Unknown(raw.to_owned()),
+        }
+    }
+
+    fn resolve(&self) -> Result<ModelProvider, PolicyError> {
+        match self {
+            Self::Known(provider) => Ok(*provider),
+            Self::Native => Ok(ModelProvider::Claude),
+            Self::Unknown(raw) => Err(PolicyError::UnknownProvider {
+                var: SUBSCRIPTION_PROVIDER_ENV,
+                value: raw.clone(),
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for SubscriptionProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known(provider) => f.write_str(provider.as_str()),
+            Self::Native => f.write_str("native"),
+            Self::Unknown(raw) => f.write_str(raw),
+        }
+    }
+}
+
+impl serde::Serialize for SubscriptionProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SubscriptionProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_env_str(&raw))
+    }
+}
+
+/// Typed value read from `CLUD_METERED_PROVIDER`: a single provider, a
+/// comma-separated provider list, or an unparsed raw value preserved for
+/// [`PolicyError::UnknownProvider`] diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MeteredProvider {
+    Single(ModelProvider),
+    List(Vec<ModelProvider>),
+    Raw(String),
+}
+
+impl MeteredProvider {
+    pub fn from_env_str(raw: &str) -> Self {
+        if !raw.contains(',') {
+            if let Some(provider) = ModelProvider::from_settings_str(raw) {
+                return Self::Single(provider);
+            }
+            return Self::Raw(raw.to_owned());
+        }
+        let mut parsed = Vec::new();
+        for part in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            let Some(provider) = ModelProvider::from_settings_str(part) else {
+                return Self::Raw(raw.to_owned());
+            };
+            parsed.push(provider);
+        }
+        if parsed.is_empty() {
+            Self::Raw(raw.to_owned())
+        } else {
+            Self::List(parsed)
+        }
+    }
+
+    fn resolve_list(&self) -> Result<Vec<ModelProvider>, PolicyError> {
+        match self {
+            Self::Single(provider) => Ok(vec![*provider]),
+            Self::List(providers) => Ok(providers.clone()),
+            Self::Raw(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| parse_provider(METERED_PROVIDER_ENV, name))
+                .collect(),
+        }
+    }
+}
+
+impl std::fmt::Display for MeteredProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single(provider) => f.write_str(provider.as_str()),
+            Self::List(providers) => {
+                for (index, provider) in providers.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(",")?;
+                    }
+                    f.write_str(provider.as_str())?;
+                }
+                Ok(())
+            }
+            Self::Raw(raw) => f.write_str(raw),
+        }
+    }
+}
+
+impl serde::Serialize for MeteredProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MeteredProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_env_str(&raw))
+    }
+}
+
 /// The four policy variables, as read (unset and blank both mean `None`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvSnapshot {
-    pub subscription_provider: Option<String>,
+    pub subscription_provider: Option<SubscriptionProvider>,
     pub provider: Option<String>,
     pub allow_metered: Option<String>,
-    pub metered_provider: Option<String>,
+    pub metered_provider: Option<MeteredProvider>,
 }
 
 impl EnvSnapshot {
@@ -40,10 +176,12 @@ impl EnvSnapshot {
                 .filter(|value| !value.is_empty())
         };
         Self {
-            subscription_provider: read(SUBSCRIPTION_PROVIDER_ENV),
+            subscription_provider: read(SUBSCRIPTION_PROVIDER_ENV)
+                .map(|value| SubscriptionProvider::from_env_str(&value)),
             provider: read(PROVIDER_ENV),
             allow_metered: read(ALLOW_METERED_ENV),
-            metered_provider: read(METERED_PROVIDER_ENV),
+            metered_provider: read(METERED_PROVIDER_ENV)
+                .map(|value| MeteredProvider::from_env_str(&value)),
         }
     }
 }
@@ -198,7 +336,7 @@ pub fn resolve(env: &EnvSnapshot) -> Result<EnvPolicy, PolicyError> {
         Some(value) => {
             // An always-metered provider here is simply the default provider,
             // like a saved setting (#2747, DD-209).
-            (parse_provider(SUBSCRIPTION_PROVIDER_ENV, value)?, false)
+            (value.resolve()?, false)
         }
         None => (ModelProvider::Claude, true),
     };
@@ -209,15 +347,8 @@ pub fn resolve(env: &EnvSnapshot) -> Result<EnvPolicy, PolicyError> {
     };
     let listed = env
         .metered_provider
-        .as_deref()
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(|name| parse_provider(METERED_PROVIDER_ENV, name))
-                .collect::<Result<Vec<_>, _>>()
-        })
+        .as_ref()
+        .map(MeteredProvider::resolve_list)
         .transpose()?
         .unwrap_or_default();
     let selected = env
@@ -257,13 +388,13 @@ pub fn resolve(env: &EnvSnapshot) -> Result<EnvPolicy, PolicyError> {
 /// The one-line note for ignored leftover overrides (#2757): what is set, and
 /// that it does nothing here. No advice to complete the pair.
 fn leftover_note(env: &EnvSnapshot) -> String {
-    let set: Vec<String> = [
-        (ALLOW_METERED_ENV, &env.allow_metered),
-        (METERED_PROVIDER_ENV, &env.metered_provider),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.as_ref().map(|value| format!("{name}={value}")))
-    .collect();
+    let mut set = Vec::new();
+    if let Some(value) = &env.allow_metered {
+        set.push(format!("{ALLOW_METERED_ENV}={value}"));
+    }
+    if let Some(value) = &env.metered_provider {
+        set.push(format!("{METERED_PROVIDER_ENV}={value}"));
+    }
     format!(
         "[clud] note: {} has no effect (only Codex's API-key route uses the metered \
          overrides); unset it to silence this",

@@ -718,16 +718,17 @@ fn candidate_catalog_url(tag: &str) -> Result<(String, &str), String> {
 }
 
 fn host() -> Result<Host, String> {
-    let os = match std::env::consts::OS {
-        "windows" => Os::Windows,
-        "macos" => Os::Darwin,
-        "linux" => Os::Linux,
-        value => return Err(format!("unsupported host OS: {value}")),
+    let os = match crate::platform::host::host_os() {
+        crate::platform::host::HostOs::Windows => Os::Windows,
+        crate::platform::host::HostOs::MacOs => Os::Darwin,
+        crate::platform::host::HostOs::Linux => Os::Linux,
     };
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => Arch::X86_64,
-        "aarch64" => Arch::Aarch64,
-        value => return Err(format!("unsupported host architecture: {value}")),
+    let arch = match crate::platform::host::host_arch() {
+        crate::platform::host::HostArch::X86_64 => Arch::X86_64,
+        crate::platform::host::HostArch::Aarch64 => Arch::Aarch64,
+        crate::platform::host::HostArch::Other(value) => {
+            return Err(format!("unsupported host architecture: {value}"))
+        }
     };
     let gnu = {
         #[cfg(debug_assertions)]

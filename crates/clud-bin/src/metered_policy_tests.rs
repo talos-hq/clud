@@ -5,14 +5,21 @@ type Pairs = &'static [(&'static str, &'static str)];
 fn env(pairs: &[(&str, &str)]) -> EnvSnapshot {
     let mut snapshot = EnvSnapshot::default();
     for (name, value) in pairs {
-        let slot = match *name {
-            SUBSCRIPTION_PROVIDER_ENV => &mut snapshot.subscription_provider,
-            PROVIDER_ENV => &mut snapshot.provider,
-            ALLOW_METERED_ENV => &mut snapshot.allow_metered,
-            METERED_PROVIDER_ENV => &mut snapshot.metered_provider,
+        match *name {
+            SUBSCRIPTION_PROVIDER_ENV => {
+                snapshot.subscription_provider = Some(SubscriptionProvider::from_env_str(value));
+            }
+            PROVIDER_ENV => {
+                snapshot.provider = Some((*value).to_string());
+            }
+            ALLOW_METERED_ENV => {
+                snapshot.allow_metered = Some((*value).to_string());
+            }
+            METERED_PROVIDER_ENV => {
+                snapshot.metered_provider = Some(MeteredProvider::from_env_str(value));
+            }
             other => panic!("unknown policy variable {other}"),
-        };
-        *slot = Some((*value).to_string());
+        }
     }
     snapshot
 }

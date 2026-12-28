@@ -28,6 +28,8 @@ const PERSISTENT_FAILURE_HORIZON_SECS: u64 = 72 * 60 * 60;
 /// one-minute-per-retry backoff, eight failures span about 36 minutes.
 pub(super) const MAX_ITEM_RETRIES: u32 = 8;
 
+use super::session_tmp::SweepPhase;
+
 #[derive(Debug, Default)]
 pub(super) struct TickReport {
     pub(super) advanced_steps: usize,
@@ -37,7 +39,7 @@ pub(super) struct TickReport {
     pub(super) reclaimed_bytes: u64,
     pub(super) pending: usize,
     pub(super) phases: PendingPhases,
-    pub(super) current_phase: Option<&'static str>,
+    pub(super) current_phase: Option<SweepPhase>,
     pub(super) current_path: Option<PathBuf>,
     pub(super) cursor_examined: Option<usize>,
     pub(super) failures: usize,
@@ -135,29 +137,29 @@ pub(super) fn sweep_tick_with_quantum(
     if let Some(item) = state.queue.front() {
         match item {
             WorkItem::Explore { path, .. } => {
-                report.current_phase = Some("explore");
+                report.current_phase = Some(SweepPhase::Explore);
                 report.current_path = Some(path.clone());
             }
             WorkItem::Probe { path, .. } => {
-                report.current_phase = Some("probe");
+                report.current_phase = Some(SweepPhase::Probe);
                 report.current_path = Some(path.clone());
             }
             WorkItem::Scan { cursor, .. } => {
-                report.current_phase = Some("scan");
+                report.current_phase = Some(SweepPhase::Scan);
                 report.current_path = Some(cursor.root.clone());
                 report.cursor_examined = Some(cursor.examined);
             }
             WorkItem::Recheck { cursor, .. } => {
-                report.current_phase = Some("recheck");
+                report.current_phase = Some(SweepPhase::Recheck);
                 report.current_path = Some(cursor.root.clone());
                 report.cursor_examined = Some(cursor.examined);
             }
             WorkItem::FlatFile { path, .. } => {
-                report.current_phase = Some("file-delete");
+                report.current_phase = Some(SweepPhase::FileDelete);
                 report.current_path = Some(path.clone());
             }
             WorkItem::Delete { path, .. } => {
-                report.current_phase = Some("dir-delete");
+                report.current_phase = Some(SweepPhase::DirDelete);
                 report.current_path = Some(path.clone());
             }
         }

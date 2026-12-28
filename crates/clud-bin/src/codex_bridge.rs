@@ -4028,11 +4028,12 @@ fn codex_pre_commit_failover_verdict(error: &PipelineError) -> Option<RouteVerdi
         PipelineError::Upstream(UpstreamError::Transport(_) | UpstreamError::Timeout) => {
             Some(RouteVerdict::ProviderFault)
         }
-        PipelineError::Upstream(UpstreamError::Credentials(reason)) => {
-            if reason.to_ascii_lowercase().contains("temporar") {
-                Some(RouteVerdict::ProviderFault)
-            } else {
-                Some(RouteVerdict::Unauthenticated)
+        PipelineError::Upstream(err @ UpstreamError::Credentials(_)) => {
+            match err.credential_error_kind() {
+                Some(crate::codex_upstream::CredentialErrorKind::TemporaryRefresh) => {
+                    Some(RouteVerdict::ProviderFault)
+                }
+                _ => Some(RouteVerdict::Unauthenticated),
             }
         }
         PipelineError::Provider(failure) => match failure.kind {

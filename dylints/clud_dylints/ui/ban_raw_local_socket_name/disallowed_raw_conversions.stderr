@@ -1,0 +1,22 @@
+error: interprocess `to_ns_name` can normalize an endpoint differently at bind and dial; use `running_process::broker::server::local_socket_name` (#3553)
+  --> $DIR/disallowed_raw_conversions.rs:8:20
+   |
+LL |     let _windows = "resolved-pipe".to_ns_name::<GenericNamespaced>();
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_raw_local_socket_name)]` on by default
+
+error: interprocess `to_fs_name` can normalize an endpoint differently at bind and dial; use `running_process::broker::server::local_socket_name` (#3553)
+  --> $DIR/disallowed_raw_conversions.rs:9:17
+   |
+LL |     let _unix = "resolved.sock".to_fs_name::<GenericFilePath>();
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `/./pipe/` assembly bypasses `WindowsPipeName` validation; construct `crate::platform::WindowsPipeName::parse` and call `.pipe_path()` (#3553)
+  --> $DIR/disallowed_raw_conversions.rs:11:21
+   |
+LL |     let _raw_pipe = format!(r"/./pipe/{name}");
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 3 previous errors
+

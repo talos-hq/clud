@@ -27,6 +27,7 @@ mod exe;
 mod api;
 mod cli;
 mod diagnostics;
+mod guards;
 mod pty;
 mod reaper;
 mod signals;

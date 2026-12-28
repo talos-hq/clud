@@ -631,7 +631,7 @@ pub(super) fn create(base: &Url, mode: Option<&str>) -> Result<Session, String> 
 
 fn build_create_body(expected: bool, mode: Option<&str>, private: &Value) -> Value {
     let mut client = serde_json::json!({
-        "os": std::env::consts::OS,
+        "os": crate::platform::host::host_os().as_str(),
         "clud_version": env!("CARGO_PKG_VERSION"),
     });
     // Sent as `client_info` inside the encrypted socket when it will be one.
@@ -817,9 +817,11 @@ fn validate_socket_url(base: &Url, text: &str) -> Result<(), String> {
 /// Why a WebSocket connection was not made.
 #[derive(Debug)]
 pub(super) enum ConnectError {
-    /// The server answered the handshake with an HTTP error: the token is no
-    /// longer accepted (the session ended) or the request was refused.
+    /// The server answered the handshake with a non-retryable HTTP error: the
+    /// token is no longer accepted (the session ended) or the request was refused.
     Refused(u16),
+    /// The server answered with a retryable HTTP status (e.g. 5xx, 408, 429).
+    HttpStatus(u16),
     /// The server could not be reached or the handshake did not complete.
     Unreachable(String),
     /// The socket would not be end-to-end encrypted as required, or the key
@@ -832,7 +834,7 @@ pub(super) enum ConnectError {
 impl From<&ConnectError> for String {
     fn from(error: &ConnectError) -> Self {
         match error {
-            ConnectError::Refused(status) => {
+            ConnectError::Refused(status) | ConnectError::HttpStatus(status) => {
                 format!("could not connect remote session (HTTP {status})")
             }
             ConnectError::Unreachable(reason)
@@ -869,6 +871,7 @@ pub(super) fn connect(session: &mut Session) -> Result<Socket, String> {
     let mut socket = retrying(&host, || match connect_socket(session) {
         Ok(socket) => Ok(socket),
         Err(ConnectError::Unreachable(reason)) => Err(Failure::Retry(reason)),
+        Err(error @ ConnectError::HttpStatus(_)) => Err(Failure::Retry(String::from(error))),
         Err(error) => Err(Failure::Fatal(String::from(error))),
     })?;
     if socket.encrypted() {
@@ -1030,10 +1033,8 @@ fn transport_mode(value: Option<&str>) -> TransportMode {
 fn should_try_http_fallback(session: &Session, error: &ConnectError) -> bool {
     match error {
         ConnectError::Refused(code) => matches!(code, 400 | 403 | 405 | 426 | 451),
-        ConnectError::Unreachable(reason) => {
-            if reason.contains("(HTTP 5") {
-                return true;
-            }
+        ConnectError::HttpStatus(code) if (500..600).contains(code) => true,
+        ConnectError::HttpStatus(_) | ConnectError::Unreachable(_) => {
             session
                 .ws_unreachable_streak
                 .fetch_add(1, Ordering::Relaxed)
@@ -1117,7 +1118,9 @@ fn dial_with_transport_fallback(
                             | ConnectError::Insecure(_)
                             | ConnectError::Fatal(_)),
                         ) => Err(terminal),
-                        Err(ConnectError::Unreachable(_)) => Err(http_err),
+                        Err(ConnectError::Unreachable(_) | ConnectError::HttpStatus(_)) => {
+                            Err(http_err)
+                        }
                     },
                 };
             }
@@ -1140,7 +1143,9 @@ fn dial_with_transport_fallback(
                             | ConnectError::Insecure(_)
                             | ConnectError::Fatal(_)),
                         ) => Err(http_err),
-                        Err(ConnectError::Unreachable(_)) => Err(ws_err),
+                        Err(ConnectError::Unreachable(_) | ConnectError::HttpStatus(_)) => {
+                            Err(ws_err)
+                        }
                     }
                 }
                 Err(ws_err) => Err(ws_err),
@@ -1169,7 +1174,8 @@ fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, Conn
     };
     match dial_with_transport_fallback(session, mode, Some(&proxy), control, warn_http) {
         Ok(socket) => Ok(socket),
-        Err(ConnectError::Unreachable(proxy_reason)) => {
+        Err(proxy_err @ (ConnectError::Unreachable(_) | ConnectError::HttpStatus(_))) => {
+            let proxy_reason = String::from(&proxy_err);
             match dial_with_transport_fallback(session, mode, None, control, warn_http) {
                 Ok(socket) => {
                     if !session.proxy_bypassed.swap(true, Ordering::Relaxed) {
@@ -1187,7 +1193,7 @@ fn dial(session: &Session, control: Option<&DialControl>) -> Result<Socket, Conn
                     | ConnectError::Refused(_)
                     | ConnectError::Fatal(_)),
                 ) => Err(direct),
-                Err(ConnectError::Unreachable(_)) => Err(ConnectError::Unreachable(proxy_reason)),
+                Err(ConnectError::Unreachable(_) | ConnectError::HttpStatus(_)) => Err(proxy_err),
             }
         }
         Err(other) => Err(other),
@@ -1431,9 +1437,7 @@ fn classify_handshake_error(
             if !response.status().is_server_error() && !matches!(status, 408 | 429) {
                 ConnectError::Refused(status)
             } else {
-                ConnectError::Unreachable(format!(
-                    "could not connect remote session (HTTP {status})"
-                ))
+                ConnectError::HttpStatus(status)
             }
         }
         tungstenite::HandshakeError::Failure(tungstenite::Error::Io(io_err)) => {
@@ -2415,9 +2419,20 @@ mod tests {
         let tcp_drop = ConnectError::Unreachable("connection reset".into());
         assert!(!should_try_http_fallback(&session, &tcp_drop));
         assert!(should_try_http_fallback(&session, &tcp_drop));
-        let gateway_502 =
-            ConnectError::Unreachable("could not connect remote session (HTTP 502)".into());
+        let gateway_502 = ConnectError::HttpStatus(502);
         assert!(should_try_http_fallback(&session, &gateway_502));
+        // Unstructured prose mentioning HTTP 502 must not accidentally match as
+        // a structured server-error status on the first transient drop.
+        let fresh_session: Session = serde_json::from_value(serde_json::json!({
+            "keyword": "ABCDE-FGH23",
+            "ws_url": "ws://127.0.0.1:1/ws/client?token=ct_tok",
+            "client_token": "ct_tok",
+        }))
+        .unwrap();
+        assert!(!should_try_http_fallback(
+            &fresh_session,
+            &ConnectError::Unreachable("unrelated text mentioning (HTTP 502)".into())
+        ));
         assert!(should_try_http_fallback(
             &session,
             &ConnectError::Refused(403)

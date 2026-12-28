@@ -22,11 +22,29 @@ pub(crate) enum Event {
     Error,
 }
 
+/// Evidence degradation state during bounded output capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EvidenceState {
+    OutputLimit,
+    WriteError,
+}
+
+impl EvidenceState {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::OutputLimit => "output_limit",
+            Self::WriteError => "write_error",
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct CaptureResult {
     schema_version: u8,
     pub(crate) artifact: PathBuf,
-    pub(crate) evidence_state: Option<&'static str>,
+    pub(crate) evidence_state: Option<EvidenceState>,
     pub(crate) state: &'static str,
     pub(crate) exit_code: Option<i32>,
     pub(crate) bytes: Option<u64>,
@@ -131,7 +149,7 @@ pub(crate) fn capture_with_writer<W: Write>(
         schema_version: 1,
         artifact: path,
         state: if state == "complete" {
-            retained.reason.unwrap_or(state)
+            retained.reason.map(EvidenceState::as_str).unwrap_or(state)
         } else {
             state
         },
@@ -158,7 +176,7 @@ struct RetainedOutput<W> {
     writer: W,
     bytes: u64,
     limit: u64,
-    reason: Option<&'static str>,
+    reason: Option<EvidenceState>,
 }
 
 impl<W: Write> RetainedOutput<W> {
@@ -180,18 +198,18 @@ impl<W: Write> RetainedOutput<W> {
             .unwrap_or(usize::MAX)
             .min(data.len());
         if self.writer.write_all(&data[..write_len]).is_err() {
-            self.reason = Some("write_error");
+            self.reason = Some(EvidenceState::WriteError);
             return;
         }
         self.bytes += write_len as u64;
         if write_len < data.len() {
-            self.reason = Some("output_limit");
+            self.reason = Some(EvidenceState::OutputLimit);
         }
     }
 
     fn finish(&mut self) {
         if self.writer.flush().is_err() {
-            self.reason = Some("write_error");
+            self.reason = Some(EvidenceState::WriteError);
         }
     }
 }

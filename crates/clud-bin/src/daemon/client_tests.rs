@@ -208,7 +208,7 @@ fn write_unfinished_session(state_dir: &Path, id: &str) {
         id: id.to_string(),
         kind: super::super::types::SessionKind::Subprocess,
         backend: Some("codex".to_string()),
-        launch_mode: Some("subprocess".to_string()),
+        launch_mode: Some(crate::backend::LaunchMode::Subprocess),
         repo_root: None,
         command: vec!["codex".to_string()],
         cwd: None,

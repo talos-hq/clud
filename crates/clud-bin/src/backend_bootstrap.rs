@@ -163,13 +163,44 @@ impl InstallPathEnv {
     }
 }
 
+/// How a backend's executable is provisioned during interactive bootstrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InstallerKind {
+    #[serde(rename = "native")]
+    Native,
+    #[serde(rename = "standalone")]
+    Standalone,
+    #[serde(rename = "clud-managed npm prefix")]
+    CludManagedNpmPrefix,
+    #[serde(rename = "npm")]
+    Npm,
+}
+
+impl InstallerKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Standalone => "standalone",
+            Self::CludManagedNpmPrefix => "clud-managed npm prefix",
+            Self::Npm => "npm",
+        }
+    }
+}
+
+impl std::fmt::Display for InstallerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendInstallSpec {
     pub backend: Backend,
     pub platform: InstallPlatform,
     pub product_name: &'static str,
     pub vendor_name: &'static str,
-    pub installer_kind: &'static str,
+    pub installer_kind: InstallerKind,
     pub prompt_text: &'static str,
     pub manual_install_command: &'static str,
     pub installer: InstallerPlan,
@@ -184,7 +215,7 @@ impl BackendInstallSpec {
                 platform,
                 product_name: "Claude Code",
                 vendor_name: "Anthropic",
-                installer_kind: "native",
+                installer_kind: InstallerKind::Native,
                 prompt_text:
                     "Claude Code is not installed. Install Anthropic's native Claude Code binary now?",
                 manual_install_command: CLAUDE_POSIX_INSTALL_COMMAND,
@@ -200,7 +231,7 @@ impl BackendInstallSpec {
                 platform,
                 product_name: "Claude Code",
                 vendor_name: "Anthropic",
-                installer_kind: "native",
+                installer_kind: InstallerKind::Native,
                 prompt_text:
                     "Claude Code is not installed. Install Anthropic's native Claude Code binary now?",
                 manual_install_command: CLAUDE_WINDOWS_POWERSHELL_INSTALL_COMMAND,
@@ -217,7 +248,7 @@ impl BackendInstallSpec {
                 platform,
                 product_name: "Codex CLI",
                 vendor_name: "OpenAI",
-                installer_kind: "standalone",
+                installer_kind: InstallerKind::Standalone,
                 prompt_text:
                     "Codex CLI is not installed. Install OpenAI's standalone Codex CLI now?",
                 manual_install_command: if platform == InstallPlatform::Linux {
@@ -241,7 +272,7 @@ impl BackendInstallSpec {
                 platform,
                 product_name: "Codex CLI",
                 vendor_name: "OpenAI",
-                installer_kind: "standalone",
+                installer_kind: InstallerKind::Standalone,
                 prompt_text:
                     "Codex CLI is not installed. Install OpenAI's standalone Codex CLI now?",
                 manual_install_command: CODEX_WINDOWS_POWERSHELL_INSTALL_COMMAND,
@@ -258,7 +289,7 @@ impl BackendInstallSpec {
                 platform,
                 product_name: "DeepSeek Harness",
                 vendor_name: "DeepSeek AI",
-                installer_kind: "clud-managed npm prefix",
+                installer_kind: InstallerKind::CludManagedNpmPrefix,
                 prompt_text: DEEPSEEK_PROMPT,
                 manual_install_command: crate::dsh_harness::UPDATE_COMMAND,
                 installer: InstallerPlan::ManagedDsh,
@@ -275,7 +306,7 @@ impl BackendInstallSpec {
             platform,
             product_name: "OpenCode",
             vendor_name: "OpenCode",
-            installer_kind: "npm",
+            installer_kind: InstallerKind::Npm,
             prompt_text: "OpenCode is not installed. Install opencode-ai@1.19.5 with npm now?",
             manual_install_command: "npm install -g opencode-ai@1.19.5",
             installer: if platform == InstallPlatform::Windows {
@@ -305,7 +336,7 @@ impl BackendInstallSpec {
             platform,
             product_name: "Antigravity CLI",
             vendor_name: "Google",
-            installer_kind: "native",
+            installer_kind: InstallerKind::Native,
             prompt_text:
                 "Antigravity CLI (agy) is not installed. Install Google's Antigravity CLI now?",
             manual_install_command: ANTIGRAVITY_INSTALL_COMMAND,

@@ -212,8 +212,8 @@ fn main() {
 
     let report = serde_json::json!({
         "schema": "clud.bench.proc_sampler.v1",
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
+        "os": clud::platform::host::host_os().as_str(),
+        "arch": clud::platform::host::host_arch().as_str(),
         "ticks_per_shape": ticks,
         // Machine-readable so a CI artifact can be filtered rather than
         // silently averaged into a longitudinal record.

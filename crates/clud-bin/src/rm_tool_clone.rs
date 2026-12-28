@@ -24,10 +24,33 @@ pub(crate) struct CloneFacts {
     pub stashes: usize,
 }
 
-/// `Ok` when the clone may be removed, else the failing check.
-pub(crate) fn verdict(facts: &CloneFacts) -> Result<(), String> {
+/// Typed refusal reason when a candidate clone outside allowed roots cannot
+/// be removed safely (#3553).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum CloneRefusal {
+    #[error("origin mismatch (it has no origin)")]
+    MissingOrigin,
+    #[error("origin mismatch")]
+    OriginMismatch,
+    #[error("dirty (modified or untracked files)")]
+    Dirty,
+    #[error("unpushed commits on {}", .0.join(", "))]
+    UnpushedCommits(Vec<String>),
+    #[error("stash ({0} entries)")]
+    Stash(usize),
+}
+
+impl CloneRefusal {
+    #[must_use]
+    pub(crate) fn is_origin_mismatch(&self) -> bool {
+        matches!(self, Self::MissingOrigin | Self::OriginMismatch)
+    }
+}
+
+/// `Ok` when the clone may be removed, else the typed failing check.
+pub(crate) fn verdict(facts: &CloneFacts) -> Result<(), CloneRefusal> {
     let Some(origin) = facts.origin.as_deref() else {
-        return Err("origin mismatch (it has no origin)".into());
+        return Err(CloneRefusal::MissingOrigin);
     };
     let origin = normalize_origin(origin);
     if !facts
@@ -35,17 +58,18 @@ pub(crate) fn verdict(facts: &CloneFacts) -> Result<(), String> {
         .iter()
         .any(|allowed| normalize_origin(allowed) == origin)
     {
-        return Err("origin mismatch".into());
+        return Err(CloneRefusal::OriginMismatch);
     }
     if facts.dirty {
-        return Err("dirty (modified or untracked files)".into());
+        return Err(CloneRefusal::Dirty);
     }
     if !facts.unpushed_branches.is_empty() {
-        let branches = facts.unpushed_branches.join(", ");
-        return Err(format!("unpushed commits on {branches}"));
+        return Err(CloneRefusal::UnpushedCommits(
+            facts.unpushed_branches.clone(),
+        ));
     }
     if facts.stashes > 0 {
-        return Err(format!("stash ({} entries)", facts.stashes));
+        return Err(CloneRefusal::Stash(facts.stashes));
     }
     Ok(())
 }
@@ -104,7 +128,7 @@ pub(crate) fn probe(dir: &Path, allowed_origins: &[String]) -> Result<CloneFacts
         allowed_origins: allowed_origins.to_vec(),
         ..CloneFacts::default()
     };
-    if verdict(&facts).is_err_and(|reason| reason.starts_with("origin mismatch")) {
+    if verdict(&facts).is_err_and(|refusal| refusal.is_origin_mismatch()) {
         return Ok(facts);
     }
     let status = git(&[
@@ -215,7 +239,7 @@ mod tests {
             ),
         ];
         for (facts, want) in cases {
-            let reason = verdict(&facts).unwrap_err();
+            let reason = verdict(&facts).unwrap_err().to_string();
             assert!(reason.starts_with(want), "{facts:?}: {reason}");
         }
     }
@@ -228,6 +252,7 @@ mod tests {
             stashes: 1,
             ..clean()
         };
-        assert!(verdict(&facts).unwrap_err().starts_with("origin mismatch"));
+        assert_eq!(verdict(&facts), Err(CloneRefusal::OriginMismatch));
+        assert!(verdict(&facts).unwrap_err().is_origin_mismatch());
     }
 }

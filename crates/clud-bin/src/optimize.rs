@@ -653,20 +653,16 @@ struct SoldrAsset {
 }
 
 fn soldr_asset_for_current_platform(version: &str) -> Result<SoldrAsset, String> {
-    let arch = match env::consts::ARCH {
-        "x86_64" | "amd64" => "x86_64",
-        "aarch64" | "arm64" => "aarch64",
-        other => return Err(format!("unsupported architecture: {other}")),
-    };
-    let (os, extension, binary_name) = match env::consts::OS {
-        "linux" => ("unknown-linux-gnu", "tar.gz", "soldr"),
-        "macos" => ("apple-darwin", "tar.gz", "soldr"),
-        "windows" => ("pc-windows-msvc", "zip", "soldr.exe"),
-        other => return Err(format!("unsupported OS: {other}")),
+    let triple = crate::target_triple::TargetTriple::host().map_err(|err| err.to_string())?;
+    let extension = triple.archive_ext();
+    let binary_name = if triple.is_windows() {
+        "soldr.exe"
+    } else {
+        "soldr"
     };
     Ok(SoldrAsset {
         version: version.to_string(),
-        file_name: format!("soldr-v{version}-{arch}-{os}.{extension}"),
+        file_name: format!("soldr-v{version}-{triple}.{extension}"),
         extension,
         binary_name,
     })

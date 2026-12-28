@@ -74,6 +74,38 @@ pub struct PendingPhases {
     pub deleting_dirs: usize,
 }
 
+/// Active phase of a bounded session-tmp sweep queue item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SweepPhase {
+    Explore,
+    Probe,
+    Scan,
+    Recheck,
+    FileDelete,
+    DirDelete,
+}
+
+impl SweepPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::Probe => "probe",
+            Self::Scan => "scan",
+            Self::Recheck => "recheck",
+            Self::FileDelete => "file-delete",
+            Self::DirDelete => "dir-delete",
+        }
+    }
+}
+
+impl std::fmt::Display for SweepPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SweepReport {
     /// Candidate operations or phase transitions completed in this pass.
@@ -88,7 +120,7 @@ pub struct SweepReport {
     pub reclaimed_bytes: u64,
     pub pending: usize,
     pub phases: PendingPhases,
-    pub current_phase: Option<&'static str>,
+    pub current_phase: Option<SweepPhase>,
     pub current_path: Option<PathBuf>,
     pub cursor_examined: Option<usize>,
     pub failures: usize,

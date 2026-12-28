@@ -95,6 +95,18 @@ pub(super) enum CheckoutRequest {
     },
 }
 
+/// Machine-readable refusal classification carried alongside the human-readable
+/// `reason` in [`CheckoutReply::Refused`] so retry logic never matches English
+/// prose (#3553).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckoutRefuseReason {
+    UnknownSession,
+    GracePeriod,
+    HeldByOther,
+    RegistryBusy,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "checkout_op", rename_all = "snake_case")]
 pub(super) enum CheckoutReply {
@@ -113,6 +125,8 @@ pub(super) enum CheckoutReply {
     },
     Refused {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<CheckoutRefuseReason>,
         holder: Option<CheckoutOccupant>,
     },
 }
@@ -209,14 +223,17 @@ impl CheckoutClaimRegistry {
                 Ok(()) => CheckoutReply::Claimed,
                 Err(ClaimRefusal::UnknownSession) => CheckoutReply::Refused {
                     reason: "session has no live checkout connection".to_string(),
+                    code: Some(CheckoutRefuseReason::UnknownSession),
                     holder: None,
                 },
                 Err(ClaimRefusal::StartupGrace) => CheckoutReply::Refused {
                     reason: "daemon restart grace period; retry shortly".to_string(),
+                    code: Some(CheckoutRefuseReason::GracePeriod),
                     holder: None,
                 },
                 Err(ClaimRefusal::HeldBy(holder)) => CheckoutReply::Refused {
                     reason: "checkout is already claimed".to_string(),
+                    code: Some(CheckoutRefuseReason::HeldByOther),
                     holder: Some(holder),
                 },
                 Err(ClaimRefusal::Wait(error)) => return Err(error),
@@ -817,15 +834,20 @@ fn claim_until_ready(
             CheckoutReply::Claimed => return Ok(()),
             CheckoutReply::Refused {
                 reason,
+                code: Some(CheckoutRefuseReason::GracePeriod),
                 holder: None,
-            } if reason.contains("grace period") => {
+            } => {
                 let remaining = deadline.remaining();
                 if remaining.is_zero() {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
                 }
                 thread::sleep(Duration::from_millis(100).min(remaining));
             }
-            CheckoutReply::Refused { reason, holder } => {
+            CheckoutReply::Refused {
+                reason,
+                holder,
+                code: _,
+            } => {
                 let kind = if holder.is_some() {
                     io::ErrorKind::AlreadyExists
                 } else {
@@ -870,14 +892,15 @@ fn checkout_rpc_with_deadline(
     let info = read_json_file::<DaemonInfo>(&daemon_info_path(state_dir))?;
     let address = SocketAddr::from(([127, 0, 0, 1], info.port));
     let (stream, reply) = super::client::tcp_rpc::json_line_exchange(&address, request, deadline)?;
-    if let CheckoutReply::Refused {
-        reason,
-        holder: None,
-    } = &reply
-    {
-        if reason == CLAIM_REGISTRY_BUSY {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, CLAIM_REGISTRY_BUSY));
+    if matches!(
+        &reply,
+        CheckoutReply::Refused {
+            code: Some(CheckoutRefuseReason::RegistryBusy),
+            holder: None,
+            ..
         }
+    ) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, CLAIM_REGISTRY_BUSY));
     }
     Ok((stream, reply))
 }

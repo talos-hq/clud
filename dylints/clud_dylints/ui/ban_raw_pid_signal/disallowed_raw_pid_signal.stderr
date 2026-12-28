@@ -1,0 +1,28 @@
+error: direct raw-PID signaling bypasses verified process identity; verify into `VerifiedKillableProcess` and call `kill_verified_tree` / `kill_verified_tree_filtered` / `signal_verified_tree` (#3553)
+  --> $DIR/disallowed_raw_pid_signal.rs:17:5
+   |
+LL |     process_tree::kill_tree(12345);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_raw_pid_signal)]` on by default
+
+error: direct raw-PID signaling bypasses verified process identity; verify into `VerifiedKillableProcess` and call `kill_verified_tree` / `kill_verified_tree_filtered` / `signal_verified_tree` (#3553)
+  --> $DIR/disallowed_raw_pid_signal.rs:18:5
+   |
+LL |     process_tree::kill_tree_filtered(12345, &|_| true);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct raw-PID signaling bypasses verified process identity; verify into `VerifiedKillableProcess` and call `kill_verified_tree` / `kill_verified_tree_filtered` / `signal_verified_tree` (#3553)
+  --> $DIR/disallowed_raw_pid_signal.rs:20:5
+   |
+LL |     snap.kill_tree_filtered(12345, &|_| true);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct raw-PID signaling bypasses verified process identity; verify into `VerifiedKillableProcess` and call `kill_verified_tree` / `kill_verified_tree_filtered` / `signal_verified_tree` (#3553)
+  --> $DIR/disallowed_raw_pid_signal.rs:21:5
+   |
+LL |     process_utils::signal_process_tree(12345, 9);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 4 previous errors
+

@@ -403,7 +403,11 @@ pub fn device_name() -> String {
 
 /// OS/arch string, for the `X-Msh-Device-Model` header.
 pub fn device_model() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    format!(
+        "{}-{}",
+        crate::platform::host::host_os().as_str(),
+        crate::platform::host::host_arch().as_str()
+    )
 }
 
 /// A stable device id. Upstream persists a random UUID; clud deliberately

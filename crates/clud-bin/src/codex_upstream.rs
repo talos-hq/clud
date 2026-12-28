@@ -514,7 +514,36 @@ pub enum UpstreamError {
     Downstream(&'static str),
 }
 
+/// Structured classification of an [`UpstreamError::Credentials`] failure so
+/// failover and preflight logic never substring-match prose (#3553).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialErrorKind {
+    TemporaryRefresh,
+    MalformedRefresh,
+    RejectedRefresh,
+    Expired,
+    Missing,
+    Other,
+}
+
 impl UpstreamError {
+    /// Classify a [`Self::Credentials`] error via structured constants rather
+    /// than prose substring matching (#3553).
+    #[must_use]
+    pub fn credential_error_kind(&self) -> Option<CredentialErrorKind> {
+        let Self::Credentials(reason) = self else {
+            return None;
+        };
+        Some(match *reason {
+            crate::codex_auth::REFRESH_TEMPORARY => CredentialErrorKind::TemporaryRefresh,
+            crate::codex_auth::REFRESH_MALFORMED => CredentialErrorKind::MalformedRefresh,
+            crate::codex_auth::REFRESH_REJECTED => CredentialErrorKind::RejectedRefresh,
+            CLUD_CREDENTIALS_EXPIRED | CREDENTIALS_EXPIRED => CredentialErrorKind::Expired,
+            crate::codex_auth::NO_SUBSCRIPTION_LOGIN => CredentialErrorKind::Missing,
+            _ => CredentialErrorKind::Other,
+        })
+    }
+
     /// Whether this is the provider's exact context-window signal. Status
     /// codes and free-form messages are intentionally not accepted here.
     pub fn is_context_length_exceeded(&self) -> bool {

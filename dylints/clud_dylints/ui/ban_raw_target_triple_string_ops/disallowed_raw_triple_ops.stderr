@@ -1,0 +1,40 @@
+error: raw target-triple string check `"-pc-windows-msvc"` bypasses `TargetTriple`; parse once at the edge with `crate::target_triple::TargetTriple::parse` and use typed predicates (#3553)
+  --> $DIR/disallowed_raw_triple_ops.rs:2:5
+   |
+LL |     target.ends_with("-pc-windows-msvc")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_raw_target_triple_string_ops)]` on by default
+
+error: raw target-triple string check `"-linux-"` bypasses `TargetTriple`; parse once at the edge with `crate::target_triple::TargetTriple::parse` and use typed predicates (#3553)
+  --> $DIR/disallowed_raw_triple_ops.rs:6:5
+   |
+LL |     target.contains("-linux-")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw target-triple string check `"apple-darwin"` bypasses `TargetTriple`; parse once at the edge with `crate::target_triple::TargetTriple::parse` and use typed predicates (#3553)
+  --> $DIR/disallowed_raw_triple_ops.rs:10:5
+   |
+LL |     target.contains("apple-darwin")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw target-triple string check `"aarch64-"` bypasses `TargetTriple`; parse once at the edge with `crate::target_triple::TargetTriple::parse` and use typed predicates (#3553)
+  --> $DIR/disallowed_raw_triple_ops.rs:14:5
+   |
+LL |     target.starts_with("aarch64-")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw target-triple string check `"x86_64-unknown-linux-gnu"` bypasses `TargetTriple`; parse once at the edge with `crate::target_triple::TargetTriple::parse` and use typed predicates (#3553)
+  --> $DIR/disallowed_raw_triple_ops.rs:18:5
+   |
+LL |     target == "x86_64-unknown-linux-gnu"
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw target-triple string check `"aarch64-unknown-linux-musl"` bypasses `TargetTriple`; parse once at the edge with `crate::target_triple::TargetTriple::parse` and use typed predicates (#3553)
+  --> $DIR/disallowed_raw_triple_ops.rs:23:9
+   |
+LL |         "aarch64-unknown-linux-musl" => "linux-arm64-musl",
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 6 previous errors
+

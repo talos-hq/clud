@@ -86,7 +86,7 @@ pub(super) fn run_worker(
         id: session_id.to_string(),
         kind: spec.kind.clone(),
         backend: Some(spec.plan.backend.executable_name().to_string()),
-        launch_mode: Some(spec.plan.launch_mode.as_str().to_string()),
+        launch_mode: Some(spec.plan.launch_mode),
         repo_root: spec
             .plan
             .cwd
@@ -360,7 +360,7 @@ fn run_repeat_worker(
         id: session_id.to_string(),
         kind: SessionKind::Subprocess,
         backend: Some(spec.plan.backend.executable_name().to_string()),
-        launch_mode: Some(spec.plan.launch_mode.as_str().to_string()),
+        launch_mode: Some(spec.plan.launch_mode),
         repo_root: spec
             .plan
             .cwd

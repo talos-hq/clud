@@ -9543,4 +9543,21 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
         diagnostic: None,
     });
     assert_eq!(codex_pre_commit_failover_verdict(&malformed), None);
+
+    // Structured credentials classification: temporary refresh fails over as
+    // ProviderFault, while arbitrary prose mentioning "temporary" stays
+    // Unauthenticated.
+    let temp_refresh = PipelineError::Upstream(UpstreamError::Credentials(
+        crate::codex_auth::REFRESH_TEMPORARY,
+    ));
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&temp_refresh),
+        Some(RouteVerdict::ProviderFault)
+    );
+    let prose_mentioning_temporary =
+        PipelineError::Upstream(UpstreamError::Credentials("unrelated temporary prose"));
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&prose_mentioning_temporary),
+        Some(RouteVerdict::Unauthenticated)
+    );
 }

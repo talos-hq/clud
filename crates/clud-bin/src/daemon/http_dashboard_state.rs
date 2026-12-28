@@ -182,7 +182,7 @@ fn merge_api_sessions(sessions: &mut Vec<SessionView>, state_dir: &Path) {
             kind: "api".to_string(),
             source: "api".to_string(),
             backend: Some(record.backend.as_str().to_string()),
-            launch_mode: Some("subprocess".to_string()),
+            launch_mode: Some(crate::backend::LaunchMode::Subprocess),
             name: record.name,
             cwd: Some(record.cwd.display().to_string()),
             repo_root: None,
@@ -231,7 +231,7 @@ fn merge_registry_sessions(sessions: &mut Vec<SessionView>, live_sessions: Vec<L
             kind: "direct".to_string(),
             source: "registry".to_string(),
             backend: row.backend.clone(),
-            launch_mode: row.launch_mode.clone(),
+            launch_mode: row.launch_mode,
             // Surface the backend selection (`claude` / `codex`) under the
             // session name column so users can tell which agent each
             // direct-runner row corresponds to.
@@ -281,7 +281,7 @@ fn merge_launch_records(sessions: &mut Vec<SessionView>, records: Vec<LaunchReco
             kind: record.source.clone(),
             source: record.source,
             backend: Some(record.backend.clone()),
-            launch_mode: Some(record.launch_mode.clone()),
+            launch_mode: Some(record.launch_mode),
             name: Some(record.backend),
             cwd: record.cwd,
             repo_root: record.repo_root,

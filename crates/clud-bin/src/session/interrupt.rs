@@ -83,7 +83,9 @@ fn interrupt_pty_tail_windows(
     // would otherwise survive close_impl. Declared daemons are spared.
     let daemons = crate::process_scan::scan_env("CLUD").declared_daemons;
     fallback_tree_teardown(pid, &daemons, &mut |p, pred| {
-        crate::process_tree::kill_tree_filtered(p, pred)
+        if let Some(target) = crate::process_identity::ProcessIdentity::observe_killable(p) {
+            crate::process_tree::kill_verified_tree_filtered(target, pred);
+        }
     });
     // Closing the PTY triggers ConPTY's CTRL_CLOSE_EVENT path and
     // tears the child down without writing a second 0x03 byte.

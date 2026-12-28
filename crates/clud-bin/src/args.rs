@@ -4,6 +4,45 @@ use std::path::PathBuf;
 use crate::backend::{HarnessSelection, ModelProvider, RoutingMode};
 use crate::graphics::GraphicsMode;
 
+/// Legacy `--daemon=<MODE>` selector kept for forward compatibility (#135).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonMode {
+    Gc,
+    Session,
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl DaemonMode {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Gc => "gc",
+            Self::Session => "session",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Display for DaemonMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for DaemonMode {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "gc" => Self::Gc,
+            "session" => Self::Session,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
 /// Fast CLI for running supported agent harnesses in YOLO mode.
 /// Shells selectable with the experimental `--shell` flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -453,7 +492,7 @@ pub struct Args {
     /// distinction is no longer required. Kept as an accepted flag so
     /// older clud invocations don't error.
     #[arg(long = "daemon", value_name = "MODE", hide = true)]
-    pub daemon_mode: Option<String>,
+    pub daemon_mode: Option<DaemonMode>,
 
     /// Issue #135: opt out of the GC daemon auto-spawn for this invocation.
     /// `clud gc *` operations fail fast with this flag because they

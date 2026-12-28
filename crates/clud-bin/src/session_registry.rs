@@ -106,7 +106,7 @@ struct SessionRow {
     process_start: u64,
     started_unix: i64,
     backend: Option<String>,
-    launch_mode: Option<String>,
+    launch_mode: Option<crate::backend::LaunchMode>,
     cwd: Option<String>,
 }
 
@@ -188,7 +188,7 @@ pub struct SessionInfo {
     pub pid: u32,
     pub started_unix: i64,
     pub backend: Option<String>,
-    pub launch_mode: Option<String>,
+    pub launch_mode: Option<crate::backend::LaunchMode>,
     pub cwd: Option<String>,
 }
 
@@ -201,14 +201,17 @@ pub struct LiveSession {
     pub pid: u32,
     pub started_unix: i64,
     pub backend: Option<String>,
-    pub launch_mode: Option<String>,
+    pub launch_mode: Option<crate::backend::LaunchMode>,
     pub cwd: Option<String>,
 }
 
 impl SessionInfo {
     /// Build a `SessionInfo` for the current process with `now` as
     /// `started_unix`.
-    pub fn for_self(backend: Option<String>, launch_mode: Option<String>) -> Self {
+    pub fn for_self(
+        backend: Option<String>,
+        launch_mode: Option<crate::backend::LaunchMode>,
+    ) -> Self {
         let started_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)

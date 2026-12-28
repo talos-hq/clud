@@ -132,6 +132,7 @@ pub(super) fn handle_checkout_connection(
         (
             CheckoutReply::Refused {
                 reason: CLAIM_REGISTRY_BUSY.into(),
+                code: Some(super::super::checkout_claims::CheckoutRefuseReason::RegistryBusy),
                 holder: None,
             },
             None,

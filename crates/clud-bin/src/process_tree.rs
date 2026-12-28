@@ -34,8 +34,7 @@ use std::collections::HashMap;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System};
 
-use crate::process_identity::ProcessIdentity;
-use crate::process_identity::UNKNOWN_START_TIME;
+use crate::process_identity::{ProcessIdentity, VerifiedKillableProcess, UNKNOWN_START_TIME};
 
 pub(crate) fn automatic_identity_matches(
     recorded: ProcessIdentity,
@@ -59,6 +58,20 @@ fn automatic_target_allowed(
 /// and orphan scan are fixed in zackees/running-process#1222.
 fn is_console_host_image(name: &str) -> bool {
     name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")
+}
+
+/// Kill the verified process tree rooted at `target`, including the root.
+pub fn kill_verified_tree(target: VerifiedKillableProcess) {
+    kill_verified_tree_filtered(target, &|_| true);
+}
+
+/// Kill the verified process tree rooted at `target`, consulting `may_kill`
+/// for every process.
+pub fn kill_verified_tree_filtered(
+    target: VerifiedKillableProcess,
+    may_kill: &dyn Fn(u32) -> bool,
+) {
+    TopologySnapshot::capture().kill_verified_tree_filtered(target, may_kill);
 }
 
 /// Kill the process tree rooted at `pid`, including the root itself.
@@ -107,7 +120,9 @@ pub fn kill_tree(pid: u32) {
 /// transitively, and a process that spawned itself as a daemon has stripped
 /// it. Matching on image names would misfire on every unrelated build.
 pub fn kill_tree_filtered(pid: u32, may_kill: &dyn Fn(u32) -> bool) {
-    TopologySnapshot::capture().kill_tree_filtered(pid, may_kill);
+    if let Some(target) = ProcessIdentity::observe_killable(pid) {
+        TopologySnapshot::capture().kill_verified_tree_filtered(target, may_kill);
+    }
 }
 
 /// One host process-topology walk, reusable across many kills.
@@ -138,6 +153,12 @@ impl TopologySnapshot {
     /// already gone when the snapshot was taken.
     pub fn identity(&self, pid: u32) -> Option<ProcessIdentity> {
         ProcessIdentity::observe_in(&self.system, pid)
+    }
+
+    /// Verify a recorded [`ProcessIdentity`] against this snapshot before
+    /// terminating its tree.
+    pub fn verify_killable(&self, recorded: ProcessIdentity) -> Option<VerifiedKillableProcess> {
+        recorded.verify_killable_in(&self.system)
     }
 
     /// Validated `child -> parent` map for this snapshot.
@@ -175,6 +196,22 @@ impl TopologySnapshot {
             .collect()
     }
 
+    /// Verified tree kill against this snapshot: refuses to act if the root
+    /// PID is absent or no longer matches `target.identity()`.
+    pub fn kill_verified_tree_filtered(
+        &self,
+        target: VerifiedKillableProcess,
+        may_kill: &dyn Fn(u32) -> bool,
+    ) {
+        let Some(observed) = ProcessIdentity::observe_in(&self.system, target.pid()) else {
+            return;
+        };
+        if !target.identity().matches(&observed) {
+            return;
+        }
+        self.kill_tree_filtered_unchecked(target.pid(), may_kill);
+    }
+
     /// [`kill_tree_filtered`] against this snapshot rather than a fresh walk.
     ///
     /// Selection and termination therefore share one view of the process
@@ -182,6 +219,10 @@ impl TopologySnapshot {
     /// is a narrower window than choosing from one walk and killing from
     /// another.
     pub fn kill_tree_filtered(&self, pid: u32, may_kill: &dyn Fn(u32) -> bool) {
+        self.kill_tree_filtered_unchecked(pid, may_kill);
+    }
+
+    fn kill_tree_filtered_unchecked(&self, pid: u32, may_kill: &dyn Fn(u32) -> bool) {
         let root = Pid::from_u32(pid);
         if self.system.process(root).is_none() {
             // Already dead, or never existed. Nothing to do.

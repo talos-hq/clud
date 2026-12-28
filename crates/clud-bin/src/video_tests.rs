@@ -118,12 +118,15 @@ fn video_seed_prompt_starts_the_skill_and_waits_for_approval() {
 fn video_missing_ffmpeg_is_one_actionable_message() {
     let missing = missing_media_tools(&|tool| tool != "ffmpeg");
     assert_eq!(missing, vec!["ffmpeg"]);
-    let message = missing_media_tools_message(&missing, "macos");
+    let message = missing_media_tools_message(&missing, crate::platform::host::HostOs::MacOs);
     assert!(message.contains("ffmpeg"));
     assert!(message.contains("brew install ffmpeg"));
     assert!(!message.contains('\n'));
     assert!(missing_media_tools(&|_| true).is_empty());
-    assert!(missing_media_tools_message(&["ffprobe"], "linux").contains("ffprobe"));
+    assert!(
+        missing_media_tools_message(&["ffprobe"], crate::platform::host::HostOs::Linux)
+            .contains("ffprobe")
+    );
 }
 
 #[test]
