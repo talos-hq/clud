@@ -458,12 +458,34 @@ def _ci_macos_jobs(skip_hosted_macos: bool) -> list[str]:
 
 
 def _installer_macos_jobs(mode: str) -> list[str]:
+    from ci.installer_plan import (
+        InstallerPlanInput,
+        compute_installer_plan,
+        parse_installer_mode,
+    )
+
     installer = _load_yaml("installer-check.yml")
+    plan = compute_installer_plan(
+        InstallerPlanInput(
+            event_name="workflow_call",
+            mode=parse_installer_mode(mode),
+            release_tag="v2.0.0",
+            pr_labels="",
+            pr_head_sha="",
+            pr_head_repo="",
+            github_sha="a" * 40,
+            github_repository="talos-hq/clud",
+        )
+    )
+    plan_fields = {
+        "public-host": plan.run_public_lanes,
+        "public-host-macos": plan.run_public_macos,
+    }
     found: list[str] = []
     for job_id, job in installer["jobs"].items():
         if not job_id.startswith("public-"):
             continue
-        if "inputs.mode == 'released'" in str(job.get("if", "")) and mode != "released":
+        if job_id in plan_fields and not plan_fields[job_id]:
             continue
         runs_on = str(job.get("runs-on", ""))
         if "macos-" in runs_on:
@@ -517,12 +539,14 @@ def test_every_remaining_macos_job_has_timeout_at_least_45_minutes() -> None:
         assert timeout >= 45, (job_id, timeout)
 
     # _run-tests.yml: macOS suites (darling-unit, kvm-kernel, native apple-darwin) >= 45m
+    from ci.run_tests_plan import TestSuite, compute_timeout_minutes
+
     run_tests_text = (WORKFLOWS / "_run-tests.yml").read_text(encoding="utf-8")
-    assert "inputs.suite == 'kvm-kernel'" in run_tests_text
-    assert "inputs.suite == 'darling-unit'" in run_tests_text
-    assert "contains(inputs.target, 'apple-darwin')" in run_tests_text
-    assert "&& 60" in run_tests_text
-    assert "&& 45" in run_tests_text
+    assert "timeout-minutes: ${{ inputs.timeout-minutes }}" in run_tests_text
+    assert compute_timeout_minutes("x86_64-apple-darwin", TestSuite.KVM_KERNEL) == 60
+    assert compute_timeout_minutes("x86_64-apple-darwin", TestSuite.DARLING_UNIT) == 45
+    assert compute_timeout_minutes("aarch64-apple-darwin", TestSuite.UNIT) == 60
+    assert compute_timeout_minutes("aarch64-apple-darwin", TestSuite.INTEGRATION) == 60
 
 
 def test_ci_wires_tier1_darling_and_tier2_kvm_for_macos_x64_without_hosted_macos() -> None:
@@ -561,7 +585,7 @@ def test_auto_release_retries_zero_step_provisioning_before_rollback() -> None:
     gate_text = yaml.safe_dump(gate)
     assert "ci.macos_provisioning_retry gate" in gate_text
     retry_job = jobs["retry-published-installer"]
-    assert "retry_eligible == 'true'" in str(retry_job.get("if", ""))
+    assert "allow_retry_published_installer" in str(retry_job.get("if", ""))
     assert retry_job["uses"] == "./.github/workflows/installer-check.yml"
 
 

@@ -7,31 +7,15 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('CI full {0}', 
 # Shape: build once per target triple on Linux, then execute the resulting
 # bundle on native runners that have no Rust toolchain at all.
 #
-# ## Why this file is repetitive instead of one build matrix
-#
-# `needs:` on a matrix job is all-or-nothing in GitHub Actions: a single
-# `test` matrix depending on a single `build` matrix would make the Linux
-# tests -- ready first -- wait for the slowest cross-build in the set. GitHub
-# offers no per-leg dependency edge, so each triple gets its own build/test
-# job pair and its own `needs:`. The Linux lane reports red/green ~15 minutes
-# before the slowest lane finishes.
-#
-# The triple -> {build host, cross strategy, exec runner} mapping is still
-# owned by ci/ci_matrix.py; tests/test_ci_matrix.py asserts this file has not
-# drifted from it.
+# All job gating is owned by Stage-1 frozen dataclass planners in `ci/ci_plan.py`
+# and verified statically by `ci/ci_workflow_spec.py --check` (`GEN-043f`).
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   push:
     branches: [main]
-  # The main merge queue (#2048): a group runs the routine lanes a main push
-  # runs (#2125).
   merge_group:
-  # Nightly native run on main (#1849): routine CI is Linux-only, so a
-  # Windows/macOS regression could otherwise sit on main until an unrelated
-  # ci-full PR surfaced it. Off-peak so it does not contend with ci-full PRs
-  # for macOS runners. `nightly-report` below turns a red run into an issue.
   schedule:
     - cron: "41 6 * * *"
   workflow_dispatch:
@@ -40,11 +24,6 @@ on:
         description: Exact reachable commit SHA to validate
         required: true
         type: string
-  # The release (auto-release.yml) runs this whole workflow on the tagged SHA
-  # in its own run. A release recomputes everything: from a tag push the
-  # attestation and reuse steps below never fire (they key on pull_request or
-  # a main push), and a non-empty candidate_sha resolves the full tier exactly
-  # as a manual dispatch does. Nothing earlier is consulted (#2202).
   workflow_call:
     inputs:
       candidate_sha:
@@ -72,12 +51,6 @@ on:
 # Deliberately NO `profile` input anywhere in this file. Release builds are
 # reachable only from auto-release.yml; _build-target.yml enforces that.
 
-# Main pushes serialize without replacing pending runs (#2764): every landed
-# version bump needs its own successful post-merge verification before tagging.
-# GitHub retains up to 100 pending runs; canceled/overflow runs need a rerun.
-# Nightly and SHA-pinned dispatch runs on main stay independent (run_id), and
-# every other ref cancels its superseded run. A candidate run (manual
-# dispatch or the release's call) is always independent and never cancelled.
 concurrency:
   group: ci-${{ inputs.candidate_sha && format('candidate-{0}', github.run_id) || github.ref == 'refs/heads/main' && (github.event_name == 'push' && 'main-push' || github.run_id) || github.ref }}
   queue: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.candidate_sha && 'max' || 'single' }}
@@ -88,21 +61,20 @@ permissions:
   actions: read
 
 jobs:
-  # A queue ref carries the base commit (gh-readonly-queue/main/pr-<N>-<sha>),
-  # so the concurrency group above never pairs a PR's rebuilt queue run with
-  # the one main's movement replaced; this cancels older runs for the same PR
-  # (#2048) as well as live queue runs whose ref GitHub deleted on eviction.
   cancel-superseded:
     name: Cancel superseded queue runs
     if: ${{ !cancelled() && github.event_name == 'merge_group' }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          filter: blob:none
           sparse-checkout: ci
           persist-credentials: false
       - name: Cancel
@@ -112,11 +84,10 @@ jobs:
         run: python3 -m ci.cancel_superseded
 
   # ---------------------------------------------------------------- static --
-  # The mode job every other job needs. It installs nothing beyond the
-  # runner's cached Python (zackees/ci.yml GEN-018): it pins the source SHA,
-  # resolves the CI mode and verified main-push reuse, in about 10 s. All lint
-  # is the one `lint` job below, which runs beside the builds instead of
-  # ahead of them. PRs run the hosted checks without a local Bosn prerequisite.
+  # Root Stage-1 planner on forge-quick (ZERO `needs:`). Runs pure-stdlib
+  # Python with blobless sparse checkout to stay well under forge-quick's
+  # 256 MiB cgroup memory ceiling.
+  # ci-plan: ci/ci_plan.py::CiPlan
   static:
     name: CI mode
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
@@ -128,20 +99,7 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      mode: ${{ steps.mode.outputs.tier }}
-      run_linux_integration: ${{ steps.mode.outputs.run_linux_integration }}
-      run_linux_harness: ${{ steps.mode.outputs.run_linux_harness }}
-      source_ref: ${{ steps.source.outputs.ref }}
-      # #3006 (RUN-007): trusted non-fork refs route onto the Forge-CI Dell pool
-      # through `actions/pool-select`; everything else runs hosted.
-      pool_eligible: >-
-        ${{ vars.FORGE_POOL_LABELS != ''
-            && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'
-            && !github.event.repository.fork
-            && github.event_name != 'pull_request_target'
-            && (github.event_name != 'pull_request'
-                || github.event.pull_request.head.repo.full_name == github.repository)
-            && 'true' || 'false' }}
+      plan: ${{ steps.plan.outputs.plan }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
@@ -149,23 +107,6 @@ jobs:
       reuse_pr: ${{ steps.reuse.outputs.pr }}
       reuse_run_url: ${{ steps.reuse.outputs.run_url }}
       reuse_tree: ${{ steps.reuse.outputs.tree }}
-      # Only a verified byte-identical main push may reuse validation.
-      skip_test-linux-x64-unit: ${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}
-      # Client-optional lint attestation skip (forge-ci/ci.yml#621, #623, GATE-010):
-      # same-repo PRs and single-PR tree-identical merge_group entries whose
-      # `Ci-Attestation:` trailers prove every gate ci-attestations.yml maps to
-      # `ci.yml:lint` (Rust, Python, shellcheck, repo guards) skip that job.
-      # Unattested pushes cleanly run `lint` on the Dell self-hosted runner pool.
-      skip_lint: ${{ steps.gate.outputs.skip_lint }}
-      # Path filter for the sibling `dylint-crates` job (GEN-019): PRs and
-      # merge groups only run dylint crate tests when `dylints/**` changed;
-      # pushes, nightlies, and releases always run them.
-      dylints_changed: ${{ steps.dylints_filter.outputs.changed }}
-      # TEST-006 (#3423): Auto Release handles real macos-15 verification in its
-      # consolidated Tier 3 job; only ci-macos PRs, nightlies, and non-release
-      # dispatches acquire real hosted macos-15 for test-macos-arm. Regular PRs
-      # run 6,700+ real Mach-O tests on Linux via Tier 1 Darling + Tier 2 KVM.
-      run_hosted_macos_arm: ${{ steps.mode.outputs.run_hosted_macos_arm }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,6 +122,7 @@ jobs:
             Cargo.toml
             .github/workflows/ci.yml
             ci/
+            tests/
           sparse-checkout-cone-mode: false
       - name: Cap git memory for forge-quick
         run: |
@@ -201,8 +143,6 @@ jobs:
           CALLER_WORKFLOW: ${{ github.workflow }}
           CALLER_EVENT: ${{ github.event_name }}
           CALLER_REF: ${{ github.ref }}
-          # A release call arrives as the caller's tag push; a candidate SHA
-          # makes it a dispatch for provenance and mode resolution.
           EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}
         run: |
           set -euo pipefail
@@ -212,11 +152,6 @@ jobs:
             git merge-base --is-ancestor "$SOURCE_REF" "$EVENT_SHA" || { echo '::error::candidate is not on selected branch'; exit 1; }
             if [[ -n "$RECOVERY_RUN_ID" ]]; then
               [[ "$RECOVERY_RUN_ID" =~ ^[0-9]+$ && "$CALLER_WORKFLOW" == 'Auto Release' && "$CALLER_EVENT" == workflow_dispatch && "$CALLER_REF" == refs/heads/main ]] || { echo '::error::invalid release recovery caller'; exit 1; }
-              # Auto Release preflight validates the original tag build and
-              # unchanged public asset IDs/digests before calling this job.
-              # Only reviewed harness repairs may differ; application inputs
-              # remain identical except independent model-data refreshes, and
-              # full CI still executes SOURCE_REF with its original data anew.
               git diff --quiet "$SOURCE_REF" "$EVENT_SHA" -- . ':(exclude)ci/**' ':(exclude).github/workflows/**' ':(exclude).github/actions/**' ':(exclude)tests/**' ':(exclude)docs/**' ':(exclude,glob)installer/verify_site.py' ':(exclude,glob)crates/clud-bin/assets/codex-models.json' ':(exclude,glob)crates/clud-bin/assets/openrouter-catalog.json' ':(exclude,glob)crates/clud-bin/assets/server-settings.json' ':(exclude,glob)models/selection-policy.json' || { echo '::error::production inputs changed since release tag'; exit 1; }
             else
               git diff --quiet "$SOURCE_REF" "$EVENT_SHA" -- .github/workflows .github/actions ci || { echo '::error::workflow or CI helpers changed since candidate SHA'; exit 1; }
@@ -244,40 +179,18 @@ jobs:
           git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
           wc -l < "$RUNNER_TEMP/changed-files.txt"
-      - name: Detect dylints crate changes
-        id: dylints_filter
+      - name: Compute static pre-step flags
+        id: preplan
         env:
-          EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}
-          MG_BASE: ${{ github.event.merge_group.base_sha }}
-          MG_HEAD: ${{ github.event.merge_group.head_sha }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = pull_request ]; then
-            if [ -f "$RUNNER_TEMP/changed-files.txt" ] && grep -q '^dylints/' "$RUNNER_TEMP/changed-files.txt"; then
-              echo "changed=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-            fi
-          elif [ "$EVENT_NAME" = merge_group ] && [ -n "$MG_BASE" ] && [ -n "$MG_HEAD" ]; then
-            if git diff --name-only --no-renames "$MG_BASE...$MG_HEAD" | grep -q '^dylints/'; then
-              echo "changed=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-      # Pinned shared verifier for client-optional lint attestations (GATE-010)
-      # and default-branch reuse (GEN-021). Releases (`candidate_sha`) never
-      # consult either mechanism (REL-007).
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
+          CLUD_LINUX_X64_POOL_MODE: ${{ vars.CLUD_LINUX_X64_POOL_MODE }}
+        run: python -m ci.ci_plan preplan
       - name: Checkout ci-lint
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: >-
-          !inputs.candidate_sha
-          && (github.event_name == 'merge_group'
-              || (github.event_name == 'pull_request'
-                  && github.event.pull_request.head.repo.full_name == github.repository)
-              || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        if: ${{ fromJSON(steps.preplan.outputs.preplan).need_ci_lint }}
         with:
           repository: forge-ci/ci.yml
           ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
@@ -286,12 +199,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: ci_lint
       - name: Prune ci-lint tests
-        if: >-
-          !inputs.candidate_sha
-          && (github.event_name == 'merge_group'
-              || (github.event_name == 'pull_request'
-                  && github.event.pull_request.head.repo.full_name == github.repository)
-              || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        if: ${{ fromJSON(steps.preplan.outputs.preplan).need_ci_lint }}
         run: rm -rf .ci-lint/ci_lint/tests
       # Client-optional lint attestation verification (forge-ci/ci.yml#613, #621, #623):
       # reads `ci-attestations.yml` from the PR/queue base. Missing or stale
@@ -299,16 +207,16 @@ jobs:
       # Dell runners; malformed or tampered trailers fail closed.
       - name: Verify lint attestations
         id: gate
-        if: >-
-          !inputs.candidate_sha
-          && (github.event_name == 'merge_group'
-              || (github.event_name == 'pull_request'
-                  && github.event.pull_request.head.repo.full_name == github.repository))
+        if: github.event_name == 'merge_group' || github.event_name == 'pull_request'
         env:
+          VERIFY_ATTESTATIONS: ${{ fromJSON(steps.preplan.outputs.preplan).verify_attestations }}
           GITHUB_TOKEN: ${{ github.token }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
         run: |
           set -euo pipefail
+          if [ "$VERIFY_ATTESTATIONS" != "true" ]; then
+            exit 0
+          fi
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             if [[ "$QUEUE_REF" =~ pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
               git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head" || true
@@ -326,26 +234,18 @@ jobs:
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
           SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
         run: python -m ci.ci_matrix
-      # zackees/ci.yml#157 (GEN-021): byte-identical merged-tree reuse.
-      # zackees/ci.yml#310 + owner directive 2026-10-04: promote immediately.
-      # The shadow quota (100 decisive runs, 30 for low-volume) bought
-      # confidence in the tool rather than soundness in the decision, and
-      # by the rule of three 100 clean runs only bounds the false-reuse
-      # rate at ~3%. `reuse-report` on this workflow since 2026-09-30:
-      # 40 decisive runs, 17 safe skips (42.5%), 0 false-reuse candidates.
-      # --queue-evidence (#2048): a queue merge of a PR that was behind main
-      # leaves the pushed tree != the PR head's; the green merge_group run on
-      # the pushed commit itself then proves it instead.
       - name: Default-branch reuse (enforce)
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
+          CHECK_REUSE: ${{ fromJSON(steps.preplan.outputs.preplan).check_default_branch_reuse }}
           GITHUB_TOKEN: ${{ github.token }}
-          DELL_POOL: >-
-            ${{ vars.FORGE_POOL_LABELS != ''
-                && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' }}
+          DELL_POOL: ${{ fromJSON(steps.preplan.outputs.preplan).dell_pool }}
         run: |
           set -euo pipefail
+          if [ "$CHECK_REUSE" != "true" ]; then
+            exit 0
+          fi
           args=(
             --workflow ci.yml --mode enforce --queue-evidence --github-output --out reuse-check.json
             --max-age-hours 12
@@ -353,9 +253,6 @@ jobs:
             --required-job 'Build linux-x64 / x86_64-unknown-linux-gnu'
             --required-job 'CI OK'
           )
-          # On the self-hosted Dell pool, Build linux-x64 runs the full unit
-          # suite inline and test-linux-x64-unit is skipped; require the four
-          # hosted shard jobs only when running on GitHub-hosted fallback.
           if [ "$DELL_POOL" != "true" ]; then
             args+=(
               --required-job 'Test linux-x64 (unit) (rust) / x86_64-unknown-linux-gnu unit'
@@ -365,96 +262,35 @@ jobs:
             )
           fi
           PYTHONPATH=.ci-lint python -m ci_lint reuse-check "${args[@]}"
-      # GEN-021 strategy (i) from docs/designs/default-branch-verified-reuse.md
-      # section 8: on a reused push, skip the VALIDATION jobs and keep the
-      # CACHE WRITERS. Lint and Build linux-x64 still run, so every main
-      # push keeps refreshing the caches PRs restore from; only the work a
-      # green PR already proved is skipped.
-      #
-      # The reuse drift window is bounded by --max-age-hours 12 above (a
-      # proving run older than 12h forces a full run) plus the live
-      # re-verification reuse-check performs on every job it skips. The
-      # nightly `schedule` run (#1849) is a native-coverage backstop, not a
-      # reuse one: it never skips or reuses anything (guard below).
-      #
-      # Fail-closed by construction: this step emits nothing unless the
-      # decision above set reuse=true, which reuse-check only does after one
-      # merged PR, an identical tree, and a green per-job proving run.
-      - name: Select jobs to skip on a verified reuse
-        id: reuse_skip
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Compute typed CI plan
+        id: plan
         env:
+          CI_MODE: ${{ steps.mode.outputs.tier }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          SOURCE_REF: ${{ steps.source.outputs.ref }}
+          PREPLAN_JSON: ${{ steps.preplan.outputs.preplan }}
+          SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}
           REUSE: ${{ steps.reuse.outputs.reuse }}
-          DELL_POOL: >-
-            ${{ vars.FORGE_POOL_LABELS != ''
-                && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' }}
-        run: |
-          set -euo pipefail
-          if [ "$REUSE" != "true" ]; then
-            echo "reuse is '$REUSE' -- no job is skipped"
-            exit 0
-          fi
-          # Validation only. lint and build-linux-x64 are deliberately
-          # absent: they are the default-branch cache writers. Only skip
-          # test-linux-x64-unit when reuse-check actually proved the four
-          # hosted shards (DELL_POOL != true), so ci-lint gate never rejects
-          # an unproven skip on hosted fallback.
-          for job in test-linux-x64-unit; do
-            if [ "$job" = "test-linux-x64-unit" ] && [ "$DELL_POOL" = "true" ]; then
-              continue
-            fi
-            echo "skip_$job=true" >> "$GITHUB_OUTPUT"
-          done
-          echo "skipping validation jobs on a verified byte-identical merge"
-      # The nightly run exists to execute every lane. The steps above only
-      # compute skips on main pushes, so nothing is set here today;
-      # this makes a future change that waives a lane on schedule fail loudly
-      # instead of quietly turning the backstop into a no-op (#1849).
-      - name: Nightly runs skip nothing
-        if: github.event_name == 'schedule'
-        env:
-          SKIPS: ${{ steps.gate.outputs.skip_lint }}${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}${{ steps.reuse.outputs.reuse }}
-          MODE: ${{ steps.mode.outputs.tier }}
-        run: |
-          set -euo pipefail
-          [ "$MODE" = full ] || { echo "::error::nightly run resolved mode '$MODE', not full"; exit 1; }
-          [ -z "$SKIPS" ] || { echo "::error::nightly run must not skip or reuse a job (got '$SKIPS')"; exit 1; }
+          RUN_LINUX_INTEGRATION: ${{ steps.mode.outputs.run_linux_integration }}
+          RUN_LINUX_HARNESS: ${{ steps.mode.outputs.run_linux_harness }}
+          RUN_HOSTED_MACOS_ARM: ${{ steps.mode.outputs.run_hosted_macos_arm }}
+        run: python -m ci.ci_plan plan
 
   # ------------------------------------------------------------ cache-maint --
-  # zackees/ci.yml CACHE-004 / rule CACHE-034: `[flow.main]` declares
-  # `pre-prune = true`, and that declaration is what waives the lockfile-change
-  # peak from CACHE-004's worst-case arithmetic. The waiver is only honest if
-  # something actually pre-prunes. Until this job existed, nothing did, so the
-  # waiver was free: ci.toml was modelled at its 9.0 GiB steady state while a
-  # lockfile change would really have peaked near 17.6 GiB against a 10 GB cap.
-  #
-  # Writer flows only, and specifically the default branch: ci.toml's
-  # `[cache].write-on = ["main"]` and `[flow.main].cache = "write"` mean a PR
-  # or a tag run must never delete anything. Gated on the event rather than on
-  # the plan's `cache_save` output because this repository's `static` job
-  # predates that output and exposes no plan-driven cache key of its own.
-  #
-  # `actions: write` is required and is granted per job (ci.toml
-  # [allow].permissions."actions: write" = ["cache-maint"]). It is deliberately
-  # NOT on the `static` job: a job-level grant there would arm `actions: write`
-  # for every pull_request run of a job that checks out the PR head.
   cache-maint:
     name: cache-maint
     needs: static
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: ${{ fromJSON(needs.static.outputs.plan).run_cache_maint }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       actions: write
     steps:
-      # A missing push base in this shallow checkout triggers conservative pruning.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.static.outputs.source_ref }}
+          ref: ${{ fromJSON(needs.static.outputs.plan).source_ref }}
           fetch-depth: 2
-      # ci.toml's `linter` pin, the same ci_lint tree the `static` job intends
-      # to check out (CT-004).
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
@@ -467,8 +303,6 @@ jobs:
         uses: ./.github/actions/setup-exec
         with:
           native-window-runtime: false
-      # Pre-pruning spends live deletes, so it must only happen on a push that
-      # actually changed a lockfile.
       - name: Detect a lockfile change
         id: lockfile
         run: '"$VENV_PY" -m ci.cache_lockfile_changed'
@@ -478,30 +312,12 @@ jobs:
           PYTHONPATH: .ci-lint
           GITHUB_TOKEN: ${{ github.token }}
         run: '"$VENV_PY" -m ci_lint cache preprune --repo . --lockfile-changed --max-deletes 50'
-      # The superseded/off-branch/LRU sweep moved to `queue-cache-janitor`,
-      # the run's final job (GEN-022), so it runs after every cache writer.
 
   # ------------------------------------------------------------------ lint --
-  # The only lint job, and the only one lint attestations map to
-  # (forge-ci/ci.yml#621, #623, RUST-034). It runs in two halves, cheapest first
-  # (GEN-036): basedpyright and the repo guards from the synced venv, before any
-  # Rust toolchain is installed; then ONE `soldr lint` pass covering Ruff,
-  # shellcheck, rustfmt, parallel cross-target Clippy, and Dylint across all targets
-  # declared in `[workspace.metadata.soldr].targets`. The builds do not wait for
-  # it; `CI OK` requires it. `dylint-crates` below is a test job, not lint.
-  #
-  # Forge-ci first (forge-ci/ci.yml RUN-007 / #3006): lease a Dell runner for
-  # `lint`. Signal declines every pull request (`allow_pr: false`), so a
-  # declined lease queues on the shared Dell pool, as in soldr (soldr#4654),
-  # never on a hosted runner. Forks and hosted mode stay on `ubuntu-24.04`.
   lint-pool:
     name: Select Lint runner
     needs: static
-    if: >-
-      ${{ !cancelled()
-          && needs.static.result == 'success'
-          && needs.static.outputs.mode != ''
-          && needs.static.outputs.skip_lint != 'true' }}
+    if: ${{ fromJSON(needs.static.outputs.plan).run_lint_pool }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
@@ -511,7 +327,7 @@ jobs:
     steps:
       - name: Route Lint runner via Signal
         id: route
-        if: ${{ needs.static.outputs.pool_eligible == 'true' }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -522,7 +338,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Apply merge-queue priority for Lint
         id: select
-        if: ${{ needs.static.outputs.pool_eligible == 'true' }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           source: merge-queue
@@ -530,32 +346,43 @@ jobs:
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ${{ steps.route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
 
-  # Client-optional: attested same-repo PRs and single-PR tree-identical merge
-  # queue entries skip this job (`skip_lint == 'true'`); unattested pushes, main
-  # pushes, nightlies, and releases run it cleanly on the Dell self-hosted pool.
+  # ci-plan: ci/ci_plan.py::PreLintGatePlan
+  pre-lint-gate:
+    name: Gate Lint lane
+    needs: [static, cache-maint, lint-pool]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+      runner-labels: ${{ steps.gate.outputs.runner_labels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-lint gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.ci_plan gate --stage pre-lint
+
   lint:
     name: Lint
-    needs: [static, cache-maint, lint-pool]
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
-          && (needs.lint-pool.result == 'success' || needs.lint-pool.result == 'skipped')
-          && needs.static.outputs.mode != ''
-          && needs.static.outputs.skip_lint != 'true' }}
-    runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '"ubuntu-24.04"') }}
-    # Allow cold 6-target soldr lint when CI supplies the missing local proof.
+    needs: pre-lint-gate
+    if: ${{ always() && !cancelled() && needs.pre-lint-gate.result == 'success' && fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint }}
+    runs-on: ${{ fromJSON(needs.pre-lint-gate.outputs.runner-labels || '"ubuntu-24.04"') }}
     timeout-minutes: 90
     permissions:
       contents: read
       actions: write
     env:
       CARGO_TERM_COLOR: always
-      # Lean cargo output on shared 48 GiB Dell tmpfs workspaces (#3175,
-      # forge-ci/gh-runner#1459). Dev/test `debug = "line-tables-only"` lives in
-      # root Cargo.toml and each excluded manifest (`dylints/clud_dylints`,
-      # `clud-webterm`) rather than `CARGO_PROFILE_*` env vars, which `soldr`
-      # hashes into verdict and Dylint cache keys (#3482 B4).
       CARGO_INCREMENTAL: "0"
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"
@@ -564,11 +391,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ needs.static.outputs.source_ref }}
-      # ---- static half: no Rust toolchain, so a type or guard failure
-      # stops the job before setup-soldr or any compile (GEN-036).
-      # v5 replaced the runner's warm UV_CACHE_DIR with an empty temp dir;
-      # v10 keeps it, so a Dell does not download the lint tools again.
+          ref: ${{ fromJSON(needs.pre-lint-gate.outputs.plan).source_ref }}
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -584,15 +407,8 @@ jobs:
           cache-suffix: ${{ env.ACT && 'act-unpruned' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '') }}
       - name: Sync lint tools
         run: uv sync --frozen --group dev --no-install-project --python 3.11
-      # `.venv/bin/python` (or `uv run --no-sync`), not bare `uv run`: pyproject
-      # sets build-backend = "soldr", so bare `uv run` (without `--no-project`,
-      # `--no-sync`, or `--no-install-project`) would sync the project and kick
-      # off a full PEP 517 maturin build of the Rust binary. Standalone/stdlib
-      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
-      # Ruff, shellcheck and rustfmt are `soldr lint`'s own first steps below.
       - name: Type check and repo guards
         run: .venv/bin/python ci/lint.py --static-only --within-soldr-lint
-      # ---- Rust half.
       - name: Set up lint toolchain
         uses: ./.github/actions/setup-build
         with:
@@ -613,16 +429,12 @@ jobs:
             aarch64-unknown-linux-gnu,x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-apple-darwin,x86_64-apple-darwin
           cargo-dylint-version: "6.6.0"
           dylint-link-version: "6.6.0"
-          # Not plain `lint`: the Dylint cache key ignores the root toolchain, and
-          # a nightly saved by a stable-root run lacks the clippy component (DD-254).
           cache-key-suffix: lint-nightly
           cache-payload-warn-bytes: 2GiB
       - name: Attach persistent Dylint trees
         run: uv run --no-project --python 3.13 python -m ci.forge_env attach-dylint --runner-temp "${{ runner.temp }}" --workspace "$GITHUB_WORKSPACE"
       - name: Run soldr lint
         env:
-          # `soldr lint`'s repo extra (Cargo.toml) is the static half, which the
-          # steps above already ran; the marker keeps it from running twice.
           CLUD_LINT_STATIC_DONE: "1"
         run: |
           log="$RUNNER_TEMP/soldr-lint.log"
@@ -632,9 +444,6 @@ jobs:
             soldr daemon stop || true
             soldr lint rust --check --cross-dylint
           fi
-      # The `dylints/*` crates sit outside the workspace, so `soldr lint`
-      # formats them only when it runs in their directory. ci/attest.py's `rust`
-      # lane runs the same commands.
       - name: Check dylint formatting
         run: |
           soldr rustup component add --toolchain nightly-2026-11-13 rustfmt
@@ -656,19 +465,163 @@ jobs:
           fi
           uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}" || true
 
-  # Sibling job for `dylints/*` crate tests (GEN-019, TOOL-002): kept outside
-  # `lint` so slow UI tests never delay lint feedback, path-filtered to
-  # `dylints/**` on PRs and merge groups.
+  # ----------------------------------------------------------------- core ---
+  pool-builds:
+    name: Select Build runners
+    needs: static
+    if: ${{ fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    outputs:
+      dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
+      linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
+      windows_x64: ${{ steps.windows-x64.outputs.runs-on || '"ubuntu-24.04"' }}
+      macos_arm: ${{ steps.macos-arm.outputs.runs-on || '"ubuntu-24.04"' }}
+      linux_arm: ${{ steps.linux-arm.outputs.runs-on || '"ubuntu-24.04"' }}
+      windows_arm: ${{ steps.windows-arm.outputs.runs-on || '"ubuntu-24.04"' }}
+      macos_x64: ${{ steps.macos-x64.outputs.runs-on || '"ubuntu-24.04"' }}
+      macos_darling: ${{ steps.macos-darling.outputs.runs-on || '"ubuntu-24.04"' }}
+      macos_kvm: ${{ steps.macos-kvm.outputs.runs-on || '"ubuntu-24.04"' }}
+    steps:
+      - name: Select dylint-crates runner
+        id: dylint-crates
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_dylint_crates }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: dylint-crates
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Route linux-x64 builder
+        id: linux-x64-route
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-linux-x64
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Apply merge-queue priority for linux-x64 builder
+        id: linux-x64
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          source: merge-queue
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          fallback: ${{ steps.linux-x64-route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
+      - name: Select windows-x64 builder
+        id: windows-x64
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_windows_x64 }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-windows-x64
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Select macos-arm builder
+        id: macos-arm
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_arm_build }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-macos-arm
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Select linux-arm builder
+        id: linux-arm
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_linux_arm }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-linux-arm
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Select windows-arm builder
+        id: windows-arm
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_windows_arm }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-windows-arm
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Select macos-x64 builder
+        id: macos-x64
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
+          source: lease
+          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
+          lease-job: build-macos-x64
+          fallback: ${{ vars.FORGE_POOL_LABELS }}
+      - name: Select macos-x64 Tier 1 Darling runner
+        id: macos-darling
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: '["forge-darling"]'
+          onboarded-labels: ${{ vars.FORGE_DARLING_LABELS }}
+          lease-job: test-macos-x64-darling
+          fallback: ubuntu-24.04
+      - name: Select macos-x64 Tier 2 KVM runner
+        id: macos-kvm
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
+        with:
+          labels: '["forge-kvm"]'
+          onboarded-labels: ${{ vars.FORGE_KVM_LABELS }}
+          lease-job: test-macos-x64-kvm
+          fallback: ubuntu-24.04
+
+  # ci-plan: ci/ci_plan.py::PoolBuildsPlan
+  pre-build-gate:
+    name: Gate Build and Dylint lanes
+    needs: [static, cache-maint, pool-builds]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+      dylint_crates_runner: ${{ steps.gate.outputs.dylint_crates_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-build gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.ci_plan gate --stage pre-build
+
   dylint-crates:
     name: Test dylint crates
-    needs: [static, pool-builds]
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.static.outputs.mode != ''
-          && needs.static.outputs.dylints_changed == 'true' }}
-    runs-on: ${{ fromJSON(needs.pool-builds.outputs.dylint_crates || '"ubuntu-24.04"') }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_dylint_crates }}
+    runs-on: ${{ fromJSON(needs.pre-build-gate.outputs.dylint_crates_runner || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
@@ -680,7 +633,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ needs.static.outputs.source_ref }}
+          ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       - name: Set up dylint crate test toolchain
         uses: ./.github/actions/setup-build
         with:
@@ -729,182 +682,10 @@ jobs:
           fi
           uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}" || true
 
-  # ----------------------------------------------------------------- core ---
-  # Minimal runs Linux x64 unit tests. The Linux integration suite alone cost
-  # 6.87 runner-minutes in the measured minimal run (#35845956093), taking it
-  # above the 12.5% routine/full budget; ci-test and full retain that suite.
-  # ci-test also adds Windows x64; ci-full and SHA-pinned dispatches add the
-  # other architectures.
-
-  # #3006/#3181/#3424: lease a Dell runner for each job that starts right away
-  # and queue it on the shared Dell pool when Signal declines. Integration and
-  # harness wait for a build, longer than a lease lives, so they always use the
-  # shared pool. The privileged Darling/KVM lanes fall back to `ubuntu-24.04`.
-  pool-builds:
-    name: Select Build runners
-    needs: static
-    if: >-
-      ${{ !cancelled()
-          && needs.static.result == 'success' }}
-    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 2
-    permissions:
-      id-token: write
-    outputs:
-      dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_x64_pool: ${{ contains(steps.linux-x64.outputs.runs-on, 'self-hosted') && 'true' || 'false' }}
-      linux_x64_integration: ${{ needs.static.outputs.pool_eligible == 'true' && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
-      linux_x64_harness: ${{ needs.static.outputs.pool_eligible == 'true' && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
-      windows_x64: ${{ steps.windows-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_arm: ${{ steps.macos-arm.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_arm: ${{ steps.linux-arm.outputs.runs-on || '"ubuntu-24.04"' }}
-      windows_arm: ${{ steps.windows-arm.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_x64: ${{ steps.macos-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_darling: ${{ steps.macos-darling.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_kvm: ${{ steps.macos-kvm.outputs.runs-on || '"ubuntu-24.04"' }}
-    steps:
-      - name: Select dylint-crates runner
-        id: dylint-crates
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && needs.static.outputs.mode != ''
-              && needs.static.outputs.dylints_changed == 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: dylint-crates
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Route linux-x64 builder
-        id: linux-x64-route
-        if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: build-linux-x64
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Apply merge-queue priority for linux-x64 builder
-        id: linux-x64
-        if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          source: merge-queue
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          fallback: ${{ steps.linux-x64-route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
-      - name: Select windows-x64 builder
-        id: windows-x64
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: build-windows-x64
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Select macos-arm builder
-        id: macos-arm
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: build-macos-arm
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Select linux-arm builder
-        id: linux-arm
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && needs.static.outputs.mode == 'full' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: build-linux-arm
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Select windows-arm builder
-        id: windows-arm
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && needs.static.outputs.mode == 'full' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: build-windows-arm
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Select macos-x64 builder
-        id: macos-x64
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: build-macos-x64
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
-      # #3424 (TEST-006): trusted-ref Dell forge-darling (Tier 1 unit tests)
-      # and forge-kvm (Tier 2 Darwin kernel-surface tests) capability lanes,
-      # both failing open directly to hosted ubuntu-24.04 on PRs or outages.
-      - name: Select macos-x64 Tier 1 Darling runner
-        id: macos-darling
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: '["forge-darling"]'
-          onboarded-labels: ${{ vars.FORGE_DARLING_LABELS }}
-          lease-job: test-macos-x64-darling
-          fallback: ubuntu-24.04
-      - name: Select macos-x64 Tier 2 KVM runner
-        id: macos-kvm
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: '["forge-kvm"]'
-          onboarded-labels: ${{ vars.FORGE_KVM_LABELS }}
-          lease-job: test-macos-x64-kvm
-          fallback: ubuntu-24.04
-
   build-linux-x64:
     name: Build linux-x64
-    # The second of the two default-branch cache writers; `cache-maint` must
-    # precede it for the same reason it precedes `lint` (see above). It runs
-    # beside `lint` rather than after it, so a long Rust lint delays no build.
-    needs: [static, cache-maint, pool-builds]
-    # windows mode keeps these routine lanes too (#1652): without a merge
-    # queue, CI OK green must imply Linux passed on the same head SHA.
-    # `always() && !cancelled()` for the same reason as `lint` above: a
-    # skipped cache-maint must not skip this writer.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.static.outputs.mode != '' }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build_linux_x64 }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -914,49 +695,43 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_x64 }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).linux_x64 }}
       strategy: soldr
-      # On the self-hosted Dell pool, run the full unit suite inline in this
-      # job to eliminate the bundle pack/upload + 4x shard download roundtrip
-      # over WAN. Hosted fallback runs stay sharded in test-linux-x64-unit.
-      run-unit-tests: >-
-        ${{ needs.pool-builds.outputs.linux_x64_pool == 'true'
-            && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
-      # Keep warming the build cache when unit tests reuse the queue proof.
-      # Only pack and upload the bundle when downstream jobs consume it:
-      # hosted unit shards, or extended/full/path-routed integration and harness suites.
-      publish-bundle: >-
-        ${{ (needs.pool-builds.outputs.linux_x64_pool != 'true'
-              && needs.static.outputs.skip_test-linux-x64-unit != 'true')
-            || needs.static.outputs.mode == 'extended'
-            || needs.static.outputs.mode == 'full'
-            || needs.static.outputs.run_linux_integration == 'true'
-            || needs.static.outputs.run_linux_harness == 'true' }}
+      run-unit-tests: ${{ fromJSON(needs.pre-build-gate.outputs.plan).run_inline_unit_tests }}
+      publish-bundle: ${{ fromJSON(needs.pre-build-gate.outputs.plan).publish_linux_x64_bundle }}
 
-  # The unit suite is CPU-bound and a hosted runner is two physical cores, so
-  # in-process parallelism (pytest-xdist) measured slower, not faster. On
-  # GitHub-hosted fallback runners it runs as independent jobs: the Rust
-  # harnesses and each third of the pytest suite (ci/pytest_shard.py). On the
-  # self-hosted Dell pool, build-linux-x64 runs the full unit suite inline and
-  # this sharded job is skipped. LINUX_X64_UNIT_SHARDS in ci/ci_matrix.py owns
-  # the shard names.
+  # ci-plan: ci/ci_plan.py::PostLinuxBuildGatePlan
+  post-linux-build-gate:
+    name: Gate Linux x64 test lanes
+    needs: [static, pre-build-gate, build-linux-x64]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-linux-build gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.ci_plan gate --stage post-linux-build
+
   test-linux-x64-unit:
     name: Test linux-x64 (unit)
-    needs: [static, pool-builds, build-linux-x64]
-    # `always() && !cancelled()` for the same reason as dylint/build-linux-x64:
-    # Only a successful build can provide the bundle consumed by each shard.
-    # Skipped on the self-hosted Dell pool, where build-linux-x64 already ran
-    # the unsharded unit suite inline.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.build-linux-x64.result == 'success'
-          && needs.pool-builds.outputs.linux_x64_pool != 'true'
-          && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
+    needs: post-linux-build-gate
+    if: ${{ always() && !cancelled() && needs.post-linux-build-gate.result == 'success' && fromJSON(needs.post-linux-build-gate.outputs.plan).allow_unit }}
     strategy:
       fail-fast: false
       matrix:
@@ -966,27 +741,17 @@ jobs:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
       suite: unit
       shard: ${{ matrix.shard }}
+      timeout-minutes: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).timeout_unit }}
 
   test-linux-x64-integration:
     name: Test linux-x64 (integration)
-    needs: [static, pool-builds, build-linux-x64]
-    # Survive cache-maint's intentional PR skip, as the unit suite does.
-    # Sharded 3-way (matching test-linux-arm) so Dell forge-pool slots finish
-    # in ~16-18m instead of hitting the 45m ceiling at ~80% (#3399, runs
-    # 51738367916 and 51766306656).
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.build-linux-x64.result == 'success'
-          && (needs.static.outputs.mode == 'extended'
-              || needs.static.outputs.mode == 'full'
-              || needs.static.outputs.run_linux_integration == 'true') }}
+    needs: post-linux-build-gate
+    if: ${{ always() && !cancelled() && needs.post-linux-build-gate.result == 'success' && fromJSON(needs.post-linux-build-gate.outputs.plan).allow_integration }}
     strategy:
       fail-fast: false
       matrix:
@@ -996,31 +761,18 @@ jobs:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_x64_integration }}
+      runner-labels: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).integration_runner }}
       suite: integration
       shard: ${{ matrix.shard }}
+      timeout-minutes: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).timeout_integration }}
 
-  # #1323: real Claude Code on the scripted mock agent backend. Full mode
-  # only (ci-full): it installs Claude Code from npm.
-  # Linux-only, like integration: ci-test runs it, so validating a harness
-  # change never needs ci-full's macOS and Windows targets (#2149).
-  # Sharded 3-way (matching test-linux-x64-integration, #3487) so Build (~25-32m)
-  # + Harness (~12m per shard vs ~34m unsharded) finishes comfortably inside
-  # GitHub's 60m merge-queue check timeout.
   test-linux-x64-harness:
     name: Test linux-x64 (harness)
-    needs: [static, pool-builds, build-linux-x64]
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.build-linux-x64.result == 'success'
-          && (needs.static.outputs.mode == 'extended'
-              || needs.static.outputs.mode == 'full'
-              || needs.static.outputs.run_linux_harness == 'true') }}
+    needs: post-linux-build-gate
+    if: ${{ always() && !cancelled() && needs.post-linux-build-gate.result == 'success' && fromJSON(needs.post-linux-build-gate.outputs.plan).allow_harness }}
     strategy:
       fail-fast: false
       matrix:
@@ -1030,25 +782,18 @@ jobs:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_x64_harness }}
+      runner-labels: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).harness_runner }}
       suite: harness
       shard: ${{ matrix.shard }}
+      timeout-minutes: ${{ fromJSON(needs.post-linux-build-gate.outputs.plan).timeout_harness }}
 
   build-windows-x64:
     name: Build windows-x64
-    needs: [static, pool-builds]
-    # `windows` is the ci-windows iteration mode (#1310).
-    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && (needs.static.outputs.mode == 'extended'
-              || needs.static.outputs.mode == 'full'
-              || needs.static.outputs.mode == 'windows') }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build_windows_x64 }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1058,16 +803,16 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       target: x86_64-pc-windows-msvc
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.windows_x64 }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).windows_x64 }}
       strategy: soldr
 
   test-windows-x64:
     name: Test windows-x64
     needs: [static, build-windows-x64]
-    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
+    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1077,29 +822,16 @@ jobs:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref }}
       target: x86_64-pc-windows-msvc
       runs-on: windows-2025
       suite: ${{ matrix.suite }}
+      timeout-minutes: ${{ fromJSON(needs.static.outputs.plan || '{}').timeout_windows_x64 }}
 
-  # macOS ARM is core because it cross-compiles on Linux like every other
-  # triple. `soldr prepare --target aarch64-apple-darwin` provisions the
-  # target-shaped Apple SDK, which is what supplies the `-framework Accelerate`
-  # that vendor/whisper-rs-sys/build.rs:27-28 emits unconditionally for apple
-  # targets. Before that, darwin needed either a hand-fetched SDK behind a
-  # MACOS_SDK_URL repo variable or a cold C++ build on a native macOS runner --
-  # the scarcest runner class, and a ~20 minute tax on every PR push.
   build-macos-arm:
     name: Build macos-arm
-    needs: [static, pool-builds]
-    # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
-    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && (needs.static.outputs.mode == 'full'
-              || needs.static.outputs.mode == 'macos') }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build_macos_arm }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1109,16 +841,41 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       target: aarch64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.macos_arm }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).macos_arm }}
       strategy: soldr
+
+  # ci-plan: ci/ci_plan.py::PostMacosArmGatePlan
+  post-macos-arm-gate:
+    name: Gate hosted macOS ARM test lane
+    needs: [static, build-macos-arm]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-macos-arm gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.ci_plan gate --stage post-macos-arm
 
   test-macos-arm:
     name: Test macos-arm
-    needs: [static, build-macos-arm]
-    if: ${{ !cancelled() && needs.build-macos-arm.result == 'success' && needs.static.outputs.run_hosted_macos_arm == 'true' }}
+    needs: post-macos-arm-gate
+    if: ${{ always() && !cancelled() && needs.post-macos-arm-gate.result == 'success' && fromJSON(needs.post-macos-arm-gate.outputs.plan).allow_test_macos_arm }}
     strategy:
       fail-fast: false
       matrix:
@@ -1128,24 +885,17 @@ jobs:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.post-macos-arm-gate.outputs.plan).source_ref }}
       target: aarch64-apple-darwin
       runs-on: macos-15
       suite: ${{ matrix.suite }}
+      timeout-minutes: ${{ fromJSON(needs.post-macos-arm-gate.outputs.plan).timeout_macos_arm }}
 
   # ----------------------------------------------------------------- full ---
-  # Second architecture of each OS. Runs only in full mode; release attempts
-  # must request a SHA-pinned full run before publication.
-
   build-linux-arm:
     name: Build linux-arm
-    needs: [static, pool-builds]
-    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.static.outputs.mode == 'full' }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build_linux_arm }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1155,24 +905,22 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       target: aarch64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_arm }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).linux_arm }}
       strategy: soldr
 
   test-linux-arm:
     name: Test linux-arm
     needs: [static, build-linux-arm]
-    if: ${{ !cancelled() && needs.static.outputs.mode == 'full' && needs.build-linux-arm.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
+    if: ${{ !cancelled() && needs.build-linux-arm.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - suite: unit
             shard: all
-          # Unsharded integration takes ~80m on 4-vCPU ubuntu-24.04-arm (54% at
-          # 45m with 0 failures on run 51607160978); 3 shards finish in ~27m.
           - suite: integration
             shard: py1of3
           - suite: integration
@@ -1184,21 +932,17 @@ jobs:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref }}
       target: aarch64-unknown-linux-gnu
       runs-on: ubuntu-24.04-arm
       suite: ${{ matrix.suite }}
       shard: ${{ matrix.shard }}
+      timeout-minutes: ${{ fromJSON(needs.static.outputs.plan || '{}').timeout_linux_arm }}
 
   build-windows-arm:
     name: Build windows-arm
-    needs: [static, pool-builds]
-    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && needs.static.outputs.mode == 'full'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped') }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build_windows_arm }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1208,54 +952,45 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       target: aarch64-pc-windows-msvc
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.windows_arm }}
-      # The cheapest cross in the set: whisper-rs is cfg-excluded on this
-      # triple (crates/clud-bin/Cargo.toml:149), so there is no C++ or CMake
-      # at all -- only ring/blake3 need the MSVC CRT that `soldr prepare`
-      # provisions.
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).windows_arm }}
       strategy: soldr
 
   test-windows-arm:
     name: Test windows-arm
     needs: [static, build-windows-arm]
-    if: ${{ !cancelled() && needs.static.outputs.mode == 'full' && needs.build-windows-arm.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
+    if: ${{ !cancelled() && needs.build-windows-arm.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - suite: unit
             shard: all
-          # Unsharded integration takes ~47m on windows-11-arm (run 51607160978);
-          # 2 shards cut wall time in half (~24m).
+            timeout: 45
           - suite: integration
             shard: py1of2
+            timeout: 60
           - suite: integration
             shard: py2of2
+            timeout: 60
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref }}
       target: aarch64-pc-windows-msvc
       runs-on: windows-11-arm
       suite: ${{ matrix.suite }}
       shard: ${{ matrix.shard }}
+      timeout-minutes: ${{ matrix.timeout }}
 
   build-macos-x64:
     name: Build macos-x64
-    needs: [static, pool-builds]
-    # `macos` is the ci-macos iteration mode: both Darwin lanes, nothing else native.
-    # WF-004 (#3400): explicit status guard so a skipped `pool-builds` falls back cleanly.
-    if: >-
-      ${{ always() && !cancelled()
-          && needs.static.result == 'success'
-          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && (needs.static.outputs.mode == 'macos'
-              || needs.static.outputs.mode == 'full') }}
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build_macos_x64 }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1265,65 +1000,62 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       target: x86_64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.macos_x64 }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).macos_x64 }}
       strategy: soldr
 
   # TEST-006 (#3423): 2-tier Linux execution for x86_64-apple-darwin (zero hosted
-  # macos-15-intel VMs):
-  #   - Tier 1 (`darling-unit`): pure Rust unit tests under Darling on Linux (NO Docker/VM)
-  #   - Tier 2 (`kvm-kernel`): strictly partitioned Darwin kernel-surface tests & binary smoke in KVM
+  # macos-15-intel VMs): Tier 1 Darling unit + Tier 2 KVM Darwin kernel-surface.
   test-macos-x64:
     name: Test macos-x64
-    needs: [static, pool-builds, build-macos-x64]
-    if: ${{ !cancelled() && needs.build-macos-x64.result == 'success' && (needs.static.outputs.mode == 'macos' || needs.static.outputs.mode == 'full') }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
+    needs: [static, pre-build-gate, build-macos-x64]
+    if: ${{ !cancelled() && needs.build-macos-x64.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
-        # MACOS_X64_TIERS in ci/ci_matrix.py owns the tier suite names.
         include:
-          - { suite: darling-unit, shard: rust }
-          - { suite: kvm-kernel, shard: rust }
+          - { suite: darling-unit, shard: rust, runner_key: macos_darling, timeout: 45 }
+          - { suite: kvm-kernel, shard: rust, runner_key: macos_kvm, timeout: 60 }
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
       id-token: write
     with:
-      source_ref: ${{ needs.static.outputs.source_ref }}
+      source_ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref }}
       target: x86_64-apple-darwin
       runs-on: ubuntu-24.04
-      runner-labels: ${{ matrix.suite == 'darling-unit' && needs.pool-builds.outputs.macos_darling || needs.pool-builds.outputs.macos_kvm }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan || '{}')[matrix.runner_key] }}
       suite: ${{ matrix.suite }}
       shard: ${{ matrix.shard }}
+      timeout-minutes: ${{ matrix.timeout }}
 
   # ---------------------------------------------------------------- gate ----
-  # Single required status check. Branch protection points here, so adding or
-  # removing a triple never requires touching branch-protection settings.
-  # `always()` stays (#2273): a skipped required check counts as success, so
-  # a hand-cancelled run must still publish a failing CI OK. Only a run that a
-  # newer run of this workflow on the same head SHA superseded may skip the
-  # shared verifier; the attempt-wide API guard still rejects failed jobs.
+  # Single required status check. Runs on ubuntu-24.04 (full-repo checkout +
+  # uvx ci-lint precheck empirically OOMs forge-quick's 256 MiB cgroup).
+  # ci-plan: ci/ci_plan.py::CiOkPlan
   ci-ok:
     name: CI OK
     if: always()
     outputs:
-      verified: ${{ steps.verify.outputs.verified }}
+      plan: ${{ steps.verify.outputs.plan }}
     needs:
       - static
-      # Its `linux_x64_pool` output is why test-linux-x64-unit may be skipped (the
-      # suite ran inside build-linux-x64). The gate only reads jobs listed here.
       - pool-builds
+      - pre-lint-gate
       - lint
+      - pre-build-gate
       - dylint-crates
       - build-linux-x64
+      - post-linux-build-gate
       - test-linux-x64-unit
       - test-linux-x64-integration
       - test-linux-x64-harness
       - build-windows-x64
       - test-windows-x64
       - build-macos-arm
+      - post-macos-arm-gate
       - test-macos-arm
       - build-linux-arm
       - test-linux-arm
@@ -1388,7 +1120,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ needs.static.outputs.source_ref }}
+          ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref || github.sha }}
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -1417,13 +1149,9 @@ jobs:
               echo 'No job was skipped; every selected job ran in full.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-      # ci.toml schema and policy rules (#3417). Here, not in `lint`: attested PRs
-      # skip `lint`, and no attestation gate covers this check.
       - name: Policy precheck (ci-lint)
         if: steps.superseded.outputs.superseded != 'true'
         run: uvx --from git+https://github.com/forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39 ci-lint precheck --local --repo .
-      # The shared verifier derives required jobs from this workflow and
-      # independently verifies hosted results, lint attestations, and default-branch reuse.
       - name: Check results
         id: verify
         if: steps.superseded.outputs.superseded != 'true'
@@ -1441,26 +1169,23 @@ jobs:
           fi
           printf '%s\n' "$RESULTS" >needs.json
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
+          uv run --no-project --python '>=3.11' python -m ci.ci_plan gate-plan \
+            --needs needs.json --reuse reuse-check.json --out gate-plan.json
           uvx --from git+https://github.com/forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39 ci-lint gate \
-            --repo . --workflow-plan ci.yml --attested-workflow ci.yml --needs needs.json \
+            --repo . --plan gate-plan.json --attested-workflow ci.yml --needs needs.json \
             --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
-          echo 'verified=true' >> "$GITHUB_OUTPUT"
+          uv run --no-project --python '>=3.11' python -m ci.ci_plan ci-ok-plan \
+            --needs needs.json --verified
 
-  # Only the actual post-merge verifier can authorize release intent. A green
-  # superseded shortcut has no verified output; reusable release CI cannot tag.
   auto-tag:
     name: Tag verified version bump
-    needs: [static, ci-ok]
-    if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      !inputs.candidate_sha && needs.ci-ok.result == 'success' &&
-      needs.ci-ok.outputs.verified == 'true'
+    needs: ci-ok
+    if: ${{ always() && !cancelled() && needs.ci-ok.result == 'success' && fromJSON(needs.ci-ok.outputs.plan).allow_auto_tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
       actions: write
-    # Also serialize reruns/concurrent attempts, without dropping pending ones.
     concurrency:
       group: clud-auto-tag
       queue: max
@@ -1468,18 +1193,16 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.static.outputs.source_ref }}
+          ref: ${{ fromJSON(needs.ci-ok.outputs.plan).source_ref }}
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
-      # Reconcile remote state first and retry once on an interrupted
-      # tag-created/dispatch-failed attempt without blind POST retries.
       - name: Reconcile tag and release handoff
         id: handoff
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_VERIFIED: ${{ needs.ci-ok.outputs.verified }}
+          CI_VERIFIED: ${{ fromJSON(needs.ci-ok.outputs.plan).verified }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
           if ! python -m ci.auto_tag; then
@@ -1488,15 +1211,11 @@ jobs:
           fi
 
   # ---------------------------------------------------------- nightly-report --
-  # Turns the nightly run's verdict into one tracking issue (#1849): opened
-  # (or commented on) when CI OK is anything but success -- cancelled and
-  # skipped count as red -- and closed by the next green night. Never runs
-  # on PRs or pushes, and is the only job holding issues: write.
   nightly-report:
     name: Nightly report
-    if: ${{ !cancelled() && github.event_name == 'schedule' }}
     needs: [static, ci-ok]
-    runs-on: ubuntu-24.04
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_nightly_report }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1505,10 +1224,11 @@ jobs:
     steps:
       - name: Open, update or close the nightly-failure issue
         env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RESULT: ${{ needs.ci-ok.result }}
-          SHA: ${{ needs.static.outputs.source_ref || github.sha }}
+          SHA: ${{ fromJSON(needs.static.outputs.plan).source_ref }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_ID: ${{ github.run_id }}
         run: |
@@ -1531,16 +1251,10 @@ jobs:
           fi
 
   # --------------------------------------------------- release-drift-alarm --
-  # forge-ci/ci.yml#632 (#3400): compare `[workspace.package].version` on main
-  # against the latest published non-prerelease GitHub Release and open/update
-  # one pinned `release-drift` issue when drift persists past the grace window.
-  # Never blocks PR merges on main.
   release-drift-alarm:
     name: Release drift alarm
-    if: >-
-      !cancelled() && !inputs.candidate_sha &&
-      (github.event_name == 'schedule' ||
-       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    needs: static
+    if: ${{ fromJSON(needs.static.outputs.plan).run_release_drift_alarm }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1558,18 +1272,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -m ci.release_drift
 
-  # GEN-022 (forge-ci/ci.yml#405): every merge-queue run and main push ends
-  # with the ci-lint cache janitor. It needs every other job and runs on
-  # always(), so it sweeps after every cache writer, even when a job failed:
-  # superseded generations (soldr or config hash changes), entries saved on
-  # other refs, retired families, then LRU down to [cache].budget. Without the
-  # sweep the repo sat at 10.5 GB and GitHub's own LRU evicted main's live
-  # build cache, so PRs restored a day-old fallback at a 67% hit rate (#2037).
-  # The non-cancelling `cache-janitor` group keeps one sweep at a time.
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
-    if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    needs: [cancel-superseded, static, cache-maint, lint-pool, pre-lint-gate, lint, pool-builds, pre-build-gate, dylint-crates, build-linux-x64, post-linux-build-gate, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, post-macos-arm-gate, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_queue_cache_janitor }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -1579,13 +1285,11 @@ jobs:
       contents: read
       actions: write
     steps:
-      # The janitor reads only ci.toml from this repository.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
           sparse-checkout: ci.toml
           sparse-checkout-cone-mode: false
-      # ci.toml's `linter` pin (CT-004).
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml

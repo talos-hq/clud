@@ -22,20 +22,52 @@ def workflow(name):
 
 
 def test_2764_post_merge_ci_hands_off_to_release():
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_ok_plan, compute_ci_plan
+    from ci.workflow_plan_dsl import serialize_typed_plan
+
     jobs = workflow("ci.yml")["jobs"]
     tag = jobs["auto-tag"]
-    assert tag["needs"] == ["static", "ci-ok"]
-    assert "github.event_name == 'push'" in tag["if"]
-    assert "github.ref == 'refs/heads/main'" in tag["if"]
-    assert "!inputs.candidate_sha" in tag["if"]
-    assert "needs.ci-ok.outputs.verified == 'true'" in tag["if"]
+    assert tag["needs"] == "ci-ok"
+    assert "fromJSON(needs.ci-ok.outputs.plan).allow_auto_tag" in tag["if"]
     assert tag["permissions"] == {"contents": "write", "actions": "write"}
-    assert "steps.verify.outputs.verified" in jobs["ci-ok"]["outputs"]["verified"]
+    assert "steps.verify.outputs.plan" in jobs["ci-ok"]["outputs"]["plan"]
     verify = next(s for s in jobs["ci-ok"]["steps"] if s.get("id") == "verify")
     assert "steps.superseded.outputs.superseded != 'true'" in verify["if"]
-    assert verify["run"].index("ci-lint gate") < verify["run"].index("verified=true")
+    assert verify["run"].index("ci-lint gate") < verify["run"].index("ci-ok-plan")
     steps = tag["steps"]
     assert any("python -m ci.auto_tag" in s.get("run", "") for s in steps)
+
+    def _ok_plan(*, event_name: str, ref: str, candidate_sha: str, verified: bool) -> bool:
+        ci_plan = compute_ci_plan(
+            CiPlanInput(
+                mode=CiMode.MINIMAL,
+                event_name=event_name,
+                ref=ref,
+                candidate_sha=candidate_sha,
+                source_ref="a" * 40,
+                pool_eligible=False,
+                dell_pool=False,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        )
+        needs = {
+            "static": {"result": "success", "outputs": {"plan": serialize_typed_plan(ci_plan)}}
+        }
+        return compute_ci_ok_plan(needs, verified=verified).allow_auto_tag
+
+    assert _ok_plan(event_name="push", ref="refs/heads/main", candidate_sha="", verified=True)
+    assert not _ok_plan(
+        event_name="push", ref="refs/heads/main", candidate_sha="a" * 40, verified=True
+    )
+    assert not _ok_plan(
+        event_name="pull_request", ref="refs/pull/1/merge", candidate_sha="", verified=True
+    )
+    assert not _ok_plan(event_name="push", ref="refs/heads/main", candidate_sha="", verified=False)
 
 
 def test_release_caller_covers_even_skipped_nested_job_permissions():

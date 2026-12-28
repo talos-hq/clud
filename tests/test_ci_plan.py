@@ -1,0 +1,436 @@
+"""Unit tests for CI workflow plan modules and `ci/ci_workflow_spec.py`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from ci import build_target_plan, ci_plan, ci_workflow_spec, run_tests_plan
+from ci.ci_plan import (
+    CiMode,
+    CiPlanInput,
+    compute_ci_ok_gate_plan,
+    compute_ci_ok_plan,
+    compute_ci_plan,
+    compute_pool_eligible,
+    compute_static_preplan,
+    evaluate_post_linux_build_gate,
+    evaluate_post_macos_arm_gate,
+    evaluate_pre_build_gate,
+    evaluate_pre_lint_gate,
+)
+from ci.run_tests_plan import compute_run_tests_plan, compute_timeout_minutes
+from ci.workflow_plan_dsl import serialize_typed_plan
+
+
+def _plan_input(**overrides: object) -> CiPlanInput:
+    base: dict[str, object] = {
+        "mode": CiMode.MINIMAL,
+        "event_name": "pull_request",
+        "ref": "refs/pull/42/merge",
+        "candidate_sha": "",
+        "source_ref": "a" * 40,
+        "pool_eligible": True,
+        "dell_pool": True,
+        "dylints_changed": False,
+        "skip_lint": False,
+        "reuse": False,
+        "run_linux_integration": False,
+        "run_linux_harness": False,
+        "run_hosted_macos_arm": False,
+    }
+    base.update(overrides)
+    return CiPlanInput(**base)  # type: ignore[arg-type]
+
+
+def test_ci_plan_minimal_pr_selects_only_linux_x64_and_lint() -> None:
+    plan = compute_ci_plan(_plan_input())
+    assert plan.mode is CiMode.MINIMAL
+    assert plan.run_lint is True
+    assert plan.run_lint_pool is True
+    assert plan.run_build_linux_x64 is True
+    assert plan.run_dylint_crates is False
+    assert plan.run_test_linux_x64_integration is False
+    assert plan.run_test_linux_x64_harness is False
+    assert plan.run_windows_x64 is False
+    assert plan.run_macos_arm_build is False
+    assert plan.run_linux_arm is False
+    assert plan.run_windows_arm is False
+    assert plan.run_macos_x64 is False
+    assert plan.run_cache_maint is False
+    assert plan.run_auto_tag is False
+    assert plan.run_nightly_report is False
+    assert plan.run_release_drift_alarm is False
+    assert plan.run_queue_cache_janitor is False
+
+
+@pytest.mark.parametrize(
+    ("mode", "win_x64", "mac_arm", "lin_arm", "win_arm", "mac_x64", "integ", "harness"),
+    [
+        (CiMode.MINIMAL, False, False, False, False, False, False, False),
+        (CiMode.WINDOWS, True, False, False, False, False, False, False),
+        (CiMode.MACOS, False, True, False, False, True, False, False),
+        (CiMode.EXTENDED, True, False, False, False, False, True, True),
+        (CiMode.FULL, True, True, True, True, True, True, True),
+    ],
+)
+def test_ci_plan_mode_matrix(
+    mode: CiMode,
+    win_x64: bool,
+    mac_arm: bool,
+    lin_arm: bool,
+    win_arm: bool,
+    mac_x64: bool,
+    integ: bool,
+    harness: bool,
+) -> None:
+    plan = compute_ci_plan(_plan_input(mode=mode))
+    assert plan.run_windows_x64 is win_x64
+    assert plan.run_macos_arm_build is mac_arm
+    assert plan.run_linux_arm is lin_arm
+    assert plan.run_windows_arm is win_arm
+    assert plan.run_macos_x64 is mac_x64
+    assert plan.run_test_linux_x64_integration is integ
+    assert plan.run_test_linux_x64_harness is harness
+
+
+def test_ci_plan_attested_skip_lint_and_main_push_flags() -> None:
+    attested = compute_ci_plan(_plan_input(skip_lint=True))
+    assert attested.run_lint is False
+    assert attested.run_lint_pool is False
+    assert attested.run_build_linux_x64 is True
+
+    main_push = compute_ci_plan(
+        _plan_input(
+            event_name="push",
+            ref="refs/heads/main",
+            reuse=True,
+            dell_pool=False,
+        )
+    )
+    assert main_push.skip_unit_reuse is True
+    assert main_push.run_cache_maint is True
+    assert main_push.run_auto_tag is True
+    assert main_push.run_release_drift_alarm is True
+    assert main_push.run_queue_cache_janitor is True
+
+    # On Dell pool, unit reuse is never used because unit runs inline in build-linux-x64.
+    main_dell = compute_ci_plan(
+        _plan_input(event_name="push", ref="refs/heads/main", reuse=True, dell_pool=True)
+    )
+    assert main_dell.skip_unit_reuse is False
+
+    # Candidate release call disables main-only maintenance/tagging/alarm/janitor.
+    release_call = compute_ci_plan(
+        _plan_input(
+            mode=CiMode.FULL,
+            event_name="push",
+            ref="refs/heads/main",
+            candidate_sha="b" * 40,
+        )
+    )
+    assert release_call.run_cache_maint is False
+    assert release_call.run_auto_tag is False
+    assert release_call.run_release_drift_alarm is False
+    assert release_call.run_queue_cache_janitor is False
+
+
+def test_ci_plan_nightly_refuses_non_full_or_skips() -> None:
+    nightly = compute_ci_plan(_plan_input(mode=CiMode.FULL, event_name="schedule"))
+    assert nightly.run_nightly_report is True
+    assert nightly.run_release_drift_alarm is True
+
+    with pytest.raises(ValueError, match="not 'full'"):
+        compute_ci_plan(_plan_input(mode=CiMode.MINIMAL, event_name="schedule"))
+    with pytest.raises(ValueError, match="must not skip"):
+        compute_ci_plan(_plan_input(mode=CiMode.FULL, event_name="schedule", skip_lint=True))
+
+
+def test_pool_eligible_guards_forks_and_hosted_mode() -> None:
+    assert compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="",
+        is_fork=False,
+        event_name="pull_request",
+        pr_head_repo="talos-hq/clud",
+        repository="talos-hq/clud",
+    )
+    assert not compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="hosted",
+        is_fork=False,
+        event_name="push",
+        pr_head_repo="",
+        repository="talos-hq/clud",
+    )
+    assert not compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="",
+        is_fork=False,
+        event_name="pull_request",
+        pr_head_repo="fork/clud",
+        repository="talos-hq/clud",
+    )
+
+
+def test_static_preplan_gates_attestation_and_dylints(tmp_path: Path) -> None:
+    changed = tmp_path / "changed.txt"
+    changed.write_text("dylints/clud_dylints/src/lib.rs\n", encoding="utf-8")
+    pre = compute_static_preplan(
+        {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/1/merge",
+            "GITHUB_REPOSITORY": "talos-hq/clud",
+            "PR_HEAD_REPO": "talos-hq/clud",
+            "IS_FORK": "false",
+            "FORGE_POOL_LABELS": '["self-hosted","forge-pool"]',
+            "CHANGED_FILES": str(changed),
+        }
+    )
+    assert pre.need_ci_lint is True
+    assert pre.verify_attestations is True
+    assert pre.check_default_branch_reuse is False
+    assert pre.dylints_changed is True
+    assert pre.pool_eligible is True
+
+
+def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
+    plan = compute_ci_plan(
+        _plan_input(mode=CiMode.FULL, run_hosted_macos_arm=True, dylints_changed=True)
+    )
+    plan_json = serialize_typed_plan(plan)
+
+    lint_gate = evaluate_pre_lint_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "cache-maint": {"result": "skipped"},
+            "lint-pool": {"result": "success", "outputs": {"runner-labels": '["self-hosted"]'}},
+        }
+    )
+    assert lint_gate.allow_lint is True
+    assert lint_gate.runner_labels == '["self-hosted"]'
+
+    # Failed cache-maint blocks lint
+    lint_blocked = evaluate_pre_lint_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "cache-maint": {"result": "failure"},
+            "lint-pool": {"result": "success"},
+        }
+    )
+    assert lint_blocked.allow_lint is False
+
+    # Pre-build gate survives skipped pool-builds and falls back cleanly
+    pre_build = evaluate_pre_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "cache-maint": {"result": "skipped"},
+            "pool-builds": {"result": "skipped", "outputs": {}},
+        },
+        forge_pool_labels='["self-hosted","forge-pool"]',
+    )
+    assert pre_build.allow_build_linux_x64 is True
+    assert pre_build.allow_build_windows_x64 is True
+    assert pre_build.allow_build_macos_arm is True
+    assert pre_build.allow_build_linux_arm is True
+    assert pre_build.allow_build_windows_arm is True
+    assert pre_build.allow_build_macos_x64 is True
+    assert pre_build.linux_x64 == '"ubuntu-24.04"'
+    assert pre_build.linux_x64_pool is False
+    assert pre_build.run_hosted_linux_x64_unit is True
+
+    # Dell pool runs unit tests inline and skips hosted unit shards
+    pre_build_dell = evaluate_pre_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "cache-maint": {"result": "skipped"},
+            "pool-builds": {
+                "result": "success",
+                "outputs": {"linux_x64": '["self-hosted","forge-pool"]'},
+            },
+        },
+        forge_pool_labels='["self-hosted","forge-pool"]',
+    )
+    assert pre_build_dell.linux_x64_pool is True
+    assert pre_build_dell.run_inline_unit_tests is True
+    assert pre_build_dell.run_hosted_linux_x64_unit is False
+    assert pre_build_dell.publish_linux_x64_bundle is True
+
+    post_linux = evaluate_post_linux_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "pre-build-gate": {
+                "result": "success",
+                "outputs": {"plan": serialize_typed_plan(pre_build_dell)},
+            },
+            "build-linux-x64": {"result": "success"},
+        }
+    )
+    assert post_linux.allow_unit is False
+    assert post_linux.allow_integration is True
+    assert post_linux.allow_harness is True
+
+    post_macos = evaluate_post_macos_arm_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "build-macos-arm": {"result": "success"},
+        }
+    )
+    assert post_macos.allow_test_macos_arm is True
+
+    gate_plan = compute_ci_ok_gate_plan(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "pre-build-gate": {
+                "result": "success",
+                "outputs": {"plan": serialize_typed_plan(pre_build_dell)},
+            },
+        }
+    )
+    req = set(gate_plan["required_jobs"])  # type: ignore[arg-type]
+    assert "test-linux-x64-unit" not in req
+    assert {"lint", "dylint-crates", "build-linux-x64", "test-macos-arm", "test-macos-x64"} <= req
+
+    ci_ok = compute_ci_ok_plan(
+        {"static": {"result": "success", "outputs": {"plan": plan_json}}}, verified=True
+    )
+    assert ci_ok.verified is True
+    assert ci_ok.allow_auto_tag is False
+
+
+def test_run_tests_plan_timeouts_and_flags() -> None:
+    suite = run_tests_plan.TestSuite
+    shard = run_tests_plan.TestShard
+    assert compute_timeout_minutes("x86_64-apple-darwin", suite.KVM_KERNEL) == 60
+    assert compute_timeout_minutes("x86_64-apple-darwin", suite.DARLING_UNIT) == 45
+    assert compute_timeout_minutes("aarch64-apple-darwin", suite.UNIT) == 60
+    assert compute_timeout_minutes("aarch64-pc-windows-msvc", suite.INTEGRATION) == 60
+    assert compute_timeout_minutes("aarch64-pc-windows-msvc", suite.UNIT) == 45
+    assert compute_timeout_minutes("x86_64-pc-windows-msvc", suite.UNIT) == 45
+    assert compute_timeout_minutes("aarch64-unknown-linux-gnu", suite.INTEGRATION) == 45
+    assert (
+        compute_timeout_minutes(
+            "x86_64-unknown-linux-gnu", suite.INTEGRATION, has_runner_labels=True
+        )
+        == 45
+    )
+    assert compute_timeout_minutes("x86_64-unknown-linux-gnu", suite.UNIT) == 20
+
+    plan = compute_run_tests_plan(
+        run_tests_plan.RunTestsPlanInput(
+            target="x86_64-pc-windows-msvc",
+            suite=suite.INTEGRATION,
+            shard=shard.ALL,
+            runner_labels="",
+            runner_os="Windows",
+            runner_env="github-hosted",
+        )
+    )
+    assert plan.run_kitty_gui_smoke is True
+    assert plan.is_standard_bundle is True
+    assert plan.timeout_scale == 3
+    assert plan.bundle_name == "bundle-x86_64-pc-windows-msvc"
+
+
+def test_build_target_plan_guards_and_webterm_cache(tmp_path: Path) -> None:
+    # Rejects release profile from non-Auto-Release caller
+    with pytest.raises(ValueError, match="only Auto Release"):
+        build_target_plan.compute_build_target_plan(
+            build_target_plan.BuildTargetPlanInput(
+                target="x86_64-unknown-linux-gnu",
+                strategy=build_target_plan.BuildStrategy.SOLDR,
+                profile=build_target_plan.BuildProfile.RELEASE,
+                compile_bins=True,
+                bundle=False,
+                publish_bundle=False,
+                run_unit_tests=False,
+                wheel_artifact="wheels-linux-x86",
+                standalone_artifact="",
+                candidate_artifact="",
+                include_sdist=True,
+                sign_windows=False,
+                runner_labels="",
+                save_cache="auto",
+                workflow_ref="talos-hq/clud/.github/workflows/ci.yml@refs/heads/main",
+                repository="talos-hq/clud",
+                ref="refs/heads/main",
+                event_name="push",
+                runner_os="Linux",
+                runner_env="github-hosted",
+            )
+        )
+
+    # Rejects PR candidate mixed with wheel/bundle/release
+    with pytest.raises(ValueError, match="dev-profile direct executable"):
+        build_target_plan.compute_build_target_plan(
+            build_target_plan.BuildTargetPlanInput(
+                target="x86_64-unknown-linux-musl",
+                strategy=build_target_plan.BuildStrategy.SOLDR,
+                profile=build_target_plan.BuildProfile.DEV,
+                compile_bins=True,
+                bundle=True,
+                publish_bundle=False,
+                run_unit_tests=False,
+                wheel_artifact="",
+                standalone_artifact="",
+                candidate_artifact="candidate-x86_64",
+                include_sdist=False,
+                sign_windows=False,
+                runner_labels="",
+                save_cache="auto",
+                workflow_ref="talos-hq/clud/.github/workflows/installer-check.yml@refs/pull/1/merge",
+                repository="talos-hq/clud",
+                ref="refs/pull/1/merge",
+                event_name="pull_request",
+                runner_os="Linux",
+                runner_env="github-hosted",
+            )
+        )
+
+    # Valid Linux x64 Dell inline unit build
+    plan = build_target_plan.compute_build_target_plan(
+        build_target_plan.BuildTargetPlanInput(
+            target="x86_64-unknown-linux-gnu",
+            strategy=build_target_plan.BuildStrategy.SOLDR,
+            profile=build_target_plan.BuildProfile.DEV,
+            compile_bins=True,
+            bundle=True,
+            publish_bundle=False,
+            run_unit_tests=True,
+            wheel_artifact="",
+            standalone_artifact="",
+            candidate_artifact="",
+            include_sdist=False,
+            sign_windows=False,
+            runner_labels='["self-hosted","forge-pool"]',
+            save_cache="auto",
+            workflow_ref="talos-hq/clud/.github/workflows/ci.yml@refs/heads/main",
+            repository="talos-hq/clud",
+            ref="refs/heads/main",
+            event_name="push",
+            runner_os="Linux",
+            runner_env="self-hosted",
+        )
+    )
+    assert plan.run_inline_unit_tests is True
+    assert plan.publish_test_bundle is False
+    assert plan.setup_save_cache == "false"
+    assert plan.setup_local_uv_cache is True
+    assert plan.setup_local_cook_peer is True
+    assert plan.timeout_scale == 6
+
+    cache = build_target_plan.resolve_webterm_cache(
+        {"RUNNER_OS": "Linux", "RUNNER_TEMP": str(tmp_path)}
+    )
+    assert cache.persistent is False
+    assert cache.target_dir == "/tmp/clud-webterm-target"
+    assert Path(cache.cache_dir).is_dir()
+
+
+def test_ci_workflow_spec_is_in_sync() -> None:
+    report = ci_workflow_spec.check_workflow_drift()
+    assert report.in_sync, report.issues
+    assert json.loads(serialize_typed_plan(compute_ci_plan(_plan_input())))["mode"] == "minimal"
+    assert ci_plan.main(["preplan"]) == 0

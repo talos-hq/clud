@@ -82,16 +82,16 @@ def test_rust_lane_matches_the_hosted_lint_job() -> None:
     steps = attest.lanes()["rust"]
     assert steps[0].argv == EXPECTED_LINT_ARGV
     assert steps[0].dylint_guard
-    lint_job = CI_YML.split("\n  lint:\n", 1)[1].split("\n  dylint-crates:\n", 1)[0]
+    lint_job = CI_YML.split("\n  lint:\n", 1)[1].split("\n  # ---", 1)[0]
     assert " ".join(EXPECTED_LINT_ARGV) in lint_job
     assert f"dylint-toolchain: {attest.DYLINT_TOOLCHAIN}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
-    assert "needs.static.outputs.skip_lint != 'true'" in lint_job
+    assert "fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint" in lint_job
 
 
 def _hosted_lint_job() -> str:
-    return CI_YML.split("\n  lint:\n", 1)[1].split("\n  dylint-crates:\n", 1)[0]
+    return CI_YML.split("\n  lint:\n", 1)[1].split("\n  # ---", 1)[0]
 
 
 def test_rust_lane_formats_the_dylint_crates_the_hosted_job_formats() -> None:
@@ -665,7 +665,8 @@ def test_ci_consumes_every_policy_job_output() -> None:
     static = _static_block()
     for job in _policy().jobs:
         name = job.split(":", 1)[1]
-        assert f"skip_{name}: ${{{{ steps.gate.outputs.skip_{name} }}}}" in static, job
+        assert f"SKIP_{name.upper()}: ${{{{ steps.gate.outputs.skip_{name} }}}}" in static, job
+    assert "# ci-plan: ci/ci_plan.py::CiPlan" in CI_YML
 
 
 def test_verifier_uses_pinned_forge_ci_local_gate_verify() -> None:
@@ -679,10 +680,12 @@ def test_verifier_uses_pinned_forge_ci_local_gate_verify() -> None:
     assert "repository: forge-ci/ci.yml" in static
     assert f"ref: {sha}" in static
     step = static.split("- name: Verify lint attestations", 1)[1].split("\n      - name:", 1)[0]
-    assert "!inputs.candidate_sha" in step
     assert "github.event_name == 'merge_group'" in step
     assert "github.event_name == 'pull_request'" in step
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in step
+    assert (
+        "VERIFY_ATTESTATIONS: ${{ fromJSON(steps.preplan.outputs.preplan).verify_attestations }}"
+        in step
+    )
     assert "continue-on-error" not in step
     assert "ci_lint local-gate verify --repo . --trust --github-output" in step
     assert "forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451" in (

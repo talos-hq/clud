@@ -1,10 +1,14 @@
 """Publication must survive skipped recovery builders without bypassing gates."""
 
-import ast
+from __future__ import annotations
+
 import re
 from pathlib import Path
 
 import pytest
+
+from ci import auto_release_workflow_spec, ci_plan, ci_workflow_spec, installer_plan, release_plan
+from ci.workflow_plan_dsl import serialize_typed_plan
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLICATION = (
@@ -29,8 +33,8 @@ PUBLIC_ACCEPTANCE = (
 )
 
 
-def job(workflow, name):
-    text = (ROOT / ".github/workflows" / workflow).read_text()
+def job(workflow: str, name: str) -> tuple[list[str], str]:
+    text = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
     jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)", text))
     body = jobs[name]
     needs = re.search(r"(?m)^    needs: (.+)$", body)
@@ -51,168 +55,145 @@ def job(workflow, name):
     return dependencies, condition.removeprefix("${{").removesuffix("}}").strip()
 
 
-def holds(
-    condition,
-    states,
-    *,
-    ancestor_skipped,
-    cancelled=False,
-    tag="v2.8.65",
-    event="workflow_dispatch",
-    labels=(),
-    resume="123",
-    notarize_only=False,
-):
-    # GitHub adds success() when no status-check function is present. That
-    # includes *ancestors*, not only the direct needs which may all be green.
-    if not re.search(r"\b(?:always|success|failure|cancelled)\s*\(", condition):
-        condition = "success() && (" + condition + ")"
-    condition = re.sub(r"needs\.([a-z][a-z0-9-]*)\.result", lambda m: repr(states[m[1]]), condition)
-    condition = re.sub(
-        r"needs\.([a-z][a-z0-9-]*)\.outputs\.([a-z0-9_-]+)",
-        lambda _m: repr("true"),
-        condition,
-    )
-    condition = condition.replace("inputs.release_tag", repr(tag)).replace(
-        "inputs.resume_run_id", repr(resume)
-    )
-    condition = condition.replace("inputs.notarize_only", repr(notarize_only))
-    condition = condition.replace("github.event_name", repr(event))
-    condition = re.sub(
-        r"contains\(github\.event\.pull_request\.labels\.\*\.name, '([^']+)'\)",
-        lambda m: repr(m[1] in labels),
-        condition,
-    )
-    condition = condition.replace("always()", "True").replace("cancelled()", repr(cancelled))
-    condition = condition.replace(
-        "success()",
-        repr(
-            not ancestor_skipped and not cancelled and all(v == "success" for v in states.values())
-        ),
-    )
-    condition = condition.replace("&&", " and ").replace("||", " or ")
-    condition = re.sub(r"!(?!=)", "not ", condition)
-
-    def evaluate(node):
-        if isinstance(node, ast.Constant):
-            return node.value
-        if isinstance(node, ast.BoolOp):
-            values = [bool(evaluate(value)) for value in node.values]
-            return all(values) if isinstance(node.op, ast.And) else any(values)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return not evaluate(node.operand)
-        if isinstance(node, ast.Compare) and len(node.ops) == 1:
-            left, right = evaluate(node.left), evaluate(node.comparators[0])
-            if isinstance(node.ops[0], ast.Eq):
-                return left == right
-            if isinstance(node.ops[0], ast.NotEq):
-                return left != right
-        raise AssertionError(f"unsupported condition node: {ast.dump(node)}")
-
-    return bool(evaluate(ast.parse(condition.strip(), mode="eval").body))
-
-
 @pytest.mark.parametrize("name", PUBLICATION)
-def test_recovery_publication_continues_after_skipped_builders(name):
+def test_recovery_publication_continues_after_skipped_builders(name: str) -> None:
     dependencies, condition = job("auto-release.yml", name)
-    states = dict.fromkeys(dependencies, "success")
-    assert holds(condition, states, ancestor_skipped=True), name
-    assert holds(condition, states, ancestor_skipped=False), name
-    assert not holds(condition, states, ancestor_skipped=True, cancelled=True), name
-    for dependency in dependencies:
-        for state in ("failure", "skipped", "cancelled"):
-            failed = {**states, dependency: state}
-            assert not holds(condition, failed, ancestor_skipped=True), (name, dependency, state)
+    assert len(dependencies) == 1
+    assert "!cancelled()" in condition, name
+    dep = dependencies[0]
+    assert f"needs.{dep}.result == 'success'" in condition, (name, condition)
+    if name != "deploy-install-site":
+        assert "always() && !cancelled()" in condition, (name, condition)
+        assert f"fromJSON(needs.{dep}.outputs.plan)." in condition, (name, condition)
 
 
 @pytest.mark.parametrize("name", PUBLIC_ACCEPTANCE)
-def test_called_acceptance_retains_eligibility_after_skipped_builders(name):
+def test_called_acceptance_retains_eligibility_after_skipped_builders(name: str) -> None:
     dependencies, condition = job("installer-check.yml", name)
-    states = dict.fromkeys(dependencies, "success")
-    assert holds(condition, states, ancestor_skipped=True), name
-    assert not holds(condition, states, ancestor_skipped=True, cancelled=True), name
-    assert not holds(condition, states, ancestor_skipped=True, tag="", event="pull_request"), name
-    expected_full_pr = name in ("catalog-unit", "resolver-unit", "catalog-site")
-    assert (
-        holds(
-            condition,
-            states,
-            ancestor_skipped=True,
-            tag="",
-            event="pull_request",
-            labels=("ci-full",),
-        )
-        is expected_full_pr
+    assert dependencies == ["plan"]
+    assert "always() && !cancelled() && needs.plan.result == 'success'" in condition
+    expected_flag = (
+        "run_catalog_unit_suite"
+        if name in ("catalog-unit", "resolver-unit", "catalog-site")
+        else "run_public_lanes"
     )
+    assert f"fromJSON(needs.plan.outputs.plan).{expected_flag}" in condition
+
+    pr_full = installer_plan.compute_installer_plan(
+        installer_plan.InstallerPlanInput(
+            event_name="pull_request",
+            mode=installer_plan.InstallerMode.RELEASED,
+            release_tag="",
+            pr_labels="ci-full",
+            pr_head_sha="a" * 40,
+            pr_head_repo="talos-hq/clud",
+            github_sha="b" * 40,
+            github_repository="talos-hq/clud",
+        )
+    )
+    assert getattr(pr_full, expected_flag) is (
+        name in ("catalog-unit", "resolver-unit", "catalog-site")
+    )
+
+    tag_call = installer_plan.compute_installer_plan(
+        installer_plan.InstallerPlanInput(
+            event_name="workflow_call",
+            mode=installer_plan.InstallerMode.CANDIDATE,
+            release_tag="v2.8.65",
+            pr_labels="",
+            pr_head_sha="",
+            pr_head_repo="",
+            github_sha="b" * 40,
+            github_repository="talos-hq/clud",
+        )
+    )
+    assert getattr(tag_call, expected_flag) is True
 
 
 @pytest.mark.parametrize("name", ["publish-release", "publish-pypi"])
-def test_publishers_honor_cancellation_even_when_all_proofs_pass(name):
+def test_publishers_honor_cancellation_even_when_all_proofs_pass(name: str) -> None:
     dependencies, condition = job("auto-release.yml", name)
-    states = dict.fromkeys(dependencies, "success")
-    assert not holds(condition, states, ancestor_skipped=True, cancelled=True), name
+    assert len(dependencies) == 1
+    assert "always() && !cancelled()" in condition
+    assert f"needs.{dependencies[0]}.result == 'success'" in condition
 
 
-# Auto Release's notarize_only proof run: every job that writes public state.
-PUBLISHERS = (
-    "snapshot-public",
-    "wheel-smoke",
-    "publish-pypi",
-    "publish-release",
-    *PUBLICATION,
-    "candidate-acceptance-gate",
-    "check-published-installer-provisioning",
-    "retry-published-installer",
-    "released-acceptance-gate",
-    "rollback-public",
-)
+def test_notarize_only_proof_run_never_publishes() -> None:
+    plan = release_plan.compute_release_plan(
+        release_plan.ReleasePlanInput(
+            candidate_sha="a" * 40,
+            release_tag="notarize-proof-2.8.65",
+            version="2.8.65",
+            artifact_run="123",
+            github_sha="b" * 40,
+            notarize_only=True,
+            resume_run_id="",
+            forge_pool_labels="",
+            pool_mode="",
+            is_fork=False,
+        )
+    )
+    assert plan.run_full_ci_gate is False
+    assert plan.run_snapshot_public is False
+    assert plan.run_static_musl is False
+    assert auto_release_workflow_spec.check_workflow_drift().in_sync
 
 
-@pytest.mark.parametrize("name", PUBLISHERS)
-def test_notarize_only_proof_run_never_publishes(name):
-    dependencies, condition = job("auto-release.yml", name)
-    for state in ("success", "skipped"):
-        states = dict.fromkeys(dependencies, state)
-        if "full-ci-gate" in states:
-            # Its own `if: !inputs.notarize_only` skips it in a proof run.
-            states["full-ci-gate"] = "skipped"
-        for ancestor_skipped in (True, False):
-            assert not holds(
-                condition, states, ancestor_skipped=ancestor_skipped, resume="", notarize_only=True
-            ), (name, state)
+def test_only_a_proof_run_builds_after_a_skipped_ci_gate() -> None:
+    for notarize_only, expected in ((True, True), (False, False)):
+        plan_json = serialize_typed_plan(
+            release_plan.compute_release_plan(
+                release_plan.ReleasePlanInput(
+                    candidate_sha="a" * 40,
+                    release_tag="v2.8.65",
+                    version="2.8.65",
+                    artifact_run="123",
+                    github_sha="b" * 40,
+                    notarize_only=notarize_only,
+                    resume_run_id="",
+                    forge_pool_labels="",
+                    pool_mode="",
+                    is_fork=False,
+                )
+            )
+        )
+        pf = {"result": "success", "outputs": {"plan": plan_json}}
+        pre_matrix = release_plan.evaluate_pre_matrix_gate(
+            {"preflight": pf, "full-ci-gate": {"result": "skipped"}}
+        )
+        assert pre_matrix.allow_release_matrix is expected
+        pre_build = release_plan.evaluate_pre_build_gate(
+            {
+                "preflight": pf,
+                "full-ci-gate": {"result": "skipped"},
+                "release-matrix": {"result": "success"},
+                "pool-release": {"result": "skipped"},
+            }
+        )
+        assert pre_build.allow_build is expected
+        # Failed or cancelled full-ci-gate is ALWAYS denied, even for notarize_only.
+        for bad_state in ("failure", "cancelled"):
+            assert (
+                release_plan.evaluate_pre_build_gate(
+                    {
+                        "preflight": pf,
+                        "full-ci-gate": {"result": bad_state},
+                        "release-matrix": {"result": "success"},
+                        "pool-release": {"result": "skipped"},
+                    }
+                ).allow_build
+                is False
+            )
 
 
-@pytest.mark.parametrize("name", ["release-matrix", "build"])
-def test_only_a_proof_run_builds_after_a_skipped_ci_gate(name):
-    dependencies, condition = job("auto-release.yml", name)
-    states = {**dict.fromkeys(dependencies, "success"), "full-ci-gate": "skipped"}
-    assert holds(condition, states, ancestor_skipped=True, resume="", notarize_only=True)
-    assert not holds(condition, states, ancestor_skipped=True, resume="", notarize_only=False)
-    for state in ("failure", "cancelled"):
-        failed = {**states, "full-ci-gate": state}
-        assert not holds(condition, failed, ancestor_skipped=True, resume="", notarize_only=True)
-    passed = dict.fromkeys(dependencies, "success")
-    assert holds(condition, passed, ancestor_skipped=False, resume="", notarize_only=False)
-
-
-# The proof run's chain must survive the skipped full-ci-gate ancestor, yet
-# still require every direct predecessor to have succeeded.
 PROOF_CHAIN = ("sign-macos", "macos-release-attest")
 
 
 @pytest.mark.parametrize("name", PROOF_CHAIN)
-def test_proof_chain_runs_past_the_skipped_gate_only_on_success(name):
+def test_proof_chain_runs_past_the_skipped_gate_only_on_success(name: str) -> None:
     dependencies, condition = job("auto-release.yml", name)
-    states = dict.fromkeys(dependencies, "success")
-    assert holds(condition, states, ancestor_skipped=True, resume="", notarize_only=True)
-    assert not holds(condition, states, ancestor_skipped=True, cancelled=True, resume="")
-    for dependency in dependencies:
-        for state in ("failure", "skipped", "cancelled"):
-            failed = {**states, dependency: state}
-            assert not holds(condition, failed, ancestor_skipped=True, resume=""), (
-                dependency,
-                state,
-            )
+    assert len(dependencies) == 1
+    assert f"always() && !cancelled() && needs.{dependencies[0]}.result == 'success'" in condition
 
 
 CROSS_BUILD_JOBS = (
@@ -225,21 +206,48 @@ CROSS_BUILD_JOBS = (
 
 
 @pytest.mark.parametrize("name", CROSS_BUILD_JOBS)
-def test_ci_cross_builds_survive_skipped_pool_builds(name):
-    """#3400 (WF-004): cross-build jobs carry an explicit status guard so a skipped
-    `pool-builds` falls back cleanly instead of triggering a skip cascade. They
-    never wait for the one `lint` job, whose Rust half is long."""
+def test_ci_cross_builds_survive_skipped_pool_builds(name: str) -> None:
+    """#3400 (WF-004): cross-build jobs consume Stage-1 `pre-build-gate` (`PoolBuildsPlan`)
+    so a skipped `pool-builds` falls back cleanly without triggering a skip cascade."""
     dependencies, condition = job("ci.yml", name)
-    assert dependencies == ["static", "pool-builds"]
-    assert "always() && !cancelled()" in condition, (name, condition)
-    assert "needs.static.result == 'success'" in condition, (name, condition)
+    assert dependencies == ["pre-build-gate"]
+    assert "always() && !cancelled() && needs.pre-build-gate.result == 'success'" in condition
+    assert ci_workflow_spec.check_workflow_drift().in_sync
+
+    plan_json = serialize_typed_plan(
+        ci_plan.compute_ci_plan(
+            ci_plan.CiPlanInput(
+                mode=ci_plan.CiMode.FULL,
+                event_name="pull_request",
+                ref="refs/pull/1/merge",
+                candidate_sha="",
+                source_ref="a" * 40,
+                pool_eligible=True,
+                dell_pool=True,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=True,
+                run_linux_harness=True,
+                run_hosted_macos_arm=False,
+            )
+        )
+    )
+    gate = ci_plan.evaluate_pre_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "cache-maint": {"result": "skipped"},
+            "pool-builds": {"result": "skipped", "outputs": {}},
+        },
+        forge_pool_labels='["self-hosted","forge-pool"]',
+    )
+    assert getattr(gate, f"allow_{name.replace('-', '_')}") is True
 
 
-def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollback():
+def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollback() -> None:
     """#3423 / TEST-006: <= 2 hosted macOS jobs, >= 45m timeouts, retry before rollback."""
     release = (ROOT / ".github/workflows/auto-release.yml").read_text(encoding="utf-8")
     installer = (ROOT / ".github/workflows/installer-check.yml").read_text(encoding="utf-8")
-    # Single consolidated Tier 3 job replaces the 7 split pre-publish macOS jobs.
     assert "\n  macos-release-attest:\n" in release
     for retired in (
         "notarize-macos",
@@ -250,9 +258,8 @@ def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollb
         assert f"\n  {retired}:\n" not in release
     assert "skip_hosted_macos: true" in release
     assert "macos-15-intel" not in release
-    # Consolidated job timeout is 90m; post-promotion macOS probe is 45m and released-only.
     attest = release.split("\n  macos-release-attest:\n", 1)[1].split(
-        "\n  build-static-musl:\n", 1
+        "\n  # ci-plan: ci/release_plan.py::PrePublishReleaseGatePlan\n", 1
     )[0]
     assert "runs-on: macos-15" in attest
     assert "timeout-minutes: 90" in attest
@@ -261,12 +268,12 @@ def test_release_consolidates_hosted_macos_and_retries_provisioning_before_rollb
     ]
     assert "runs-on: macos-15" in macos_probe
     assert "timeout-minutes: 45" in macos_probe
-    assert "inputs.mode == 'released'" in macos_probe
-    # Zero-step provisioning cancellation triggers in-run retry before rollback-public.
+    assert "fromJSON(needs.plan.outputs.plan).run_public_macos" in macos_probe
     assert "check-published-installer-provisioning" in release
     assert "retry-published-installer" in release
     deps, _cond = job("auto-release.yml", "released-acceptance-gate")
     assert deps == [
+        "preflight",
         "verify-published-installer",
         "check-published-installer-provisioning",
         "retry-published-installer",

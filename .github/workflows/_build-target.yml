@@ -126,35 +126,17 @@ jobs:
       id-token: write
     env:
       RUST_BACKTRACE: "1"
-      # Incremental buys nothing on a fresh-checkout CI job -- there is no prior
-      # incremental state to reuse -- while costing compile time and inflating
-      # target/ by gigabytes, which directly worsens cache eviction pressure.
-      # Dev/test `debug = "line-tables-only"` lives in root Cargo.toml and each
-      # excluded manifest (`dylints/clud_dylints`, `clud-webterm`) rather than
-      # `CARGO_PROFILE_*` env vars so CI and attestation share soldr keys (#3482).
       CARGO_INCREMENTAL: "0"
-      # See zackees/soldr#1879. Set at job level so every step, including the
-      # composite's setup-soldr and the maturin-spawned cargo, sees it.
       SOLDR_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # whisper-rs-sys vendors `std::filesystem::path`, which requires macOS
-      # 10.15+. Rust on stable defaults to 10.12, which fails the vendored C++
-      # build. No-op off darwin. (Issue #13 follow-up.)
       MACOSX_DEPLOYMENT_TARGET: "10.15"
-      # Strip DWARF from C/C++ deps to lower per-process RSS during compile.
-      # Rust debuginfo is already trimmed in Cargo.toml [profile.*].
       CFLAGS: "-g0"
       CXXFLAGS: "-g0"
       CLUD_USE_SOLDR_SHIMS: "1"
       CARGO_TERM_COLOR: always
-      # soldr#4186: the no-progress detector counts only admissions and
-      # completions, so one long compile on a loaded Dell is killed while
-      # alive. Widen the window until the CPU-aware fix ships in soldr.
       SOLDR_COMPILE_STALL_DUMP_SECS: "1800"
     steps:
       # Requirement (4): release builds belong to the release pipeline only.
-      # `github.workflow_ref` identifies the calling workflow by repository,
-      # path, and ref. Unlike the mutable display name, that makes the
-      # containment rule unambiguous for future callers.
+      # Evaluated before checkout so untrusted PR code can never bypass it.
       - name: Guard release profile
         if: >-
           ${{ inputs.profile == 'release'
@@ -166,20 +148,41 @@ jobs:
           echo "Only the Auto Release workflow may build --release. CI builds dev."
           exit 1
 
-      - name: Guard PR candidate isolation
-        if: >-
-          ${{ inputs.candidate-artifact != '' &&
-              (inputs.profile != 'dev' || inputs.standalone-artifact != '' ||
-               inputs.bundle || inputs.run-unit-tests || inputs.wheel-artifact != '' || inputs.include-sdist) }}
-        run: |
-          echo '::error::A PR candidate must be one dev-profile direct executable.'
-          exit 1
-
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_ref || github.sha }}
+
+      # Enforces PR candidate isolation + release containment and emits one
+      # frozen `BuildTargetPlan` JSON consumed by every step below.
+      - name: Compute typed build plan
+        id: plan
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ inputs.target }}
+          BUILD_STRATEGY: ${{ inputs.strategy }}
+          BUILD_PROFILE: ${{ inputs.profile }}
+          BUILD_COMPILE: ${{ inputs.compile }}
+          BUILD_BUNDLE: ${{ inputs.bundle }}
+          BUILD_PUBLISH_BUNDLE: ${{ inputs.publish-bundle }}
+          BUILD_RUN_UNIT_TESTS: ${{ inputs.run-unit-tests }}
+          BUILD_WHEEL_ARTIFACT: ${{ inputs.wheel-artifact }}
+          BUILD_STANDALONE_ARTIFACT: ${{ inputs.standalone-artifact }}
+          BUILD_CANDIDATE_ARTIFACT: ${{ inputs.candidate-artifact }}
+          BUILD_INCLUDE_SDIST: ${{ inputs.include-sdist }}
+          BUILD_SIGN_WINDOWS: ${{ inputs.sign-windows }}
+          BUILD_RUNNER_LABELS: ${{ inputs.runner-labels }}
+          BUILD_SAVE_CACHE: ${{ inputs.save-cache }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.build_target_plan plan
 
       - name: Set up build
         uses: ./.github/actions/setup-build
@@ -190,41 +193,22 @@ jobs:
           soldr-token: ${{ secrets.GITHUB_TOKEN }}
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
-          save-cache: ${{ runner.environment == 'self-hosted' && 'false' || inputs.save-cache }}
+          save-cache: ${{ fromJSON(steps.plan.outputs.plan).setup_save_cache }}
           save-cache-remote: ${{ inputs.save-cache }}
-          # A hosted call that does not compile skips the cook: restoring the
-          # ~1 GB cook base costs more than it saves (#2071). On a forge-ci
-          # Dell runner the persistent node cache makes that restore free.
-          cook: ${{ inputs.compile || (inputs.runner-labels != '' && runner.environment == 'self-hosted') }}
-          cook-all-targets: ${{ inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' }}
-          local-uv-cache: >-
-            ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
-                && runner.os == 'Linux' }}
-          local-cook-peer: >-
-            ${{ inputs.runner-labels != '' && runner.environment == 'self-hosted'
-                && runner.os == 'Linux' && inputs.compile }}
+          cook: ${{ fromJSON(steps.plan.outputs.plan).setup_cook }}
+          cook-all-targets: ${{ fromJSON(steps.plan.outputs.plan).setup_cook_all_targets }}
+          local-uv-cache: ${{ fromJSON(steps.plan.outputs.plan).setup_local_uv_cache }}
+          local-cook-peer: ${{ fromJSON(steps.plan.outputs.plan).setup_local_cook_peer }}
 
-      # Every cargo/maturin invocation goes through ci/xbuild.py so the
-      # per-strategy environment (zig wrappers, the SDKROOT/CMake plumbing on
-      # top of what `soldr prepare` exported, the whisper-rs-sys host-cfg
-      # workarounds documented in docs/architecture/ci.md) lives in one
-      # testable place instead of being smeared across YAML.
-      #
-      # `$VENV_PY` (or `uv run --no-sync`) rather than bare `uv run`:
-      # pyproject.toml:1-3 sets build-backend = "soldr", so bare `uv run`
-      # (without `--no-project`, `--no-sync`, or `--no-install-project`) syncs
-      # the project and triggers a full PEP 517 maturin build of a HOST wheel
-      # before the TARGET build even starts. Standalone/stdlib scripts use
-      # `uv run --no-project --python 3.13`. See lint:12-35.
       - name: Build binaries and test harnesses
-        if: ${{ inputs.compile && inputs.standalone-artifact == '' && inputs.candidate-artifact == '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_binaries }}
         shell: bash
         env:
           BUILD_TARGET: ${{ inputs.target }}
           BUILD_STRATEGY: ${{ inputs.strategy }}
           BUILD_PROFILE: ${{ inputs.profile }}
           WITH_TESTS: ${{ inputs.bundle }}
-          ON_DELL_RUNNER: ${{ runner.environment == 'self-hosted' && inputs.runner-labels != '' }}
+          ON_DELL_RUNNER: ${{ fromJSON(steps.plan.outputs.plan).on_dell_runner }}
         run: |
           args=(-m ci.xbuild compile --target "$BUILD_TARGET" --strategy "$BUILD_STRATEGY" --profile "$BUILD_PROFILE")
           if [[ "$WITH_TESTS" == true ]]; then
@@ -246,16 +230,16 @@ jobs:
           exec "$VENV_PY" "${args[@]}"
 
       - name: Build static musl clud
-        if: ${{ inputs.standalone-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_standalone }}
         run: >
           "$VENV_PY" -m ci.xbuild standalone
           --target ${{ inputs.target }}
           --strategy ${{ inputs.strategy }}
           --profile ${{ inputs.profile }}
-          ${{ inputs.target == 'aarch64-unknown-linux-musl' && '--defer-native-version-check' || '' }}
+          ${{ fromJSON(steps.plan.outputs.plan).defer_native_version_flag }}
 
       - name: Upload static musl clud
-        if: ${{ inputs.standalone-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_standalone }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.standalone-artifact }}
@@ -265,7 +249,7 @@ jobs:
           compression-level: 6
 
       - name: Build native PR candidate
-        if: ${{ github.event_name == 'pull_request' && inputs.candidate-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_candidate }}
         run: >
           "$VENV_PY" -m ci.xbuild candidate
           --target ${{ inputs.target }}
@@ -273,7 +257,7 @@ jobs:
           --profile ${{ inputs.profile }}
 
       - name: Upload native PR candidate
-        if: ${{ github.event_name == 'pull_request' && inputs.candidate-artifact != '' }}
+        if: ${{ github.event_name == 'pull_request' && fromJSON(steps.plan.outputs.plan).build_candidate }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.candidate-artifact }}
@@ -283,11 +267,8 @@ jobs:
           retention-days: 3
           compression-level: 6
 
-      # This ZIP is the pinned portable build of zackees/wezterm at
-      # 9b39ad5eb8552b20932323fe2afefdb0fa9ad68d. The fetcher checks both
-      # the archive digest and its SOURCE_REVISION before exposing the bundle.
       - name: Fetch Kitty Windows x64 bundle
-        if: ${{ inputs.target == 'x86_64-pc-windows-msvc' && (inputs.bundle || inputs.wheel-artifact != '') }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).fetch_kitty_bundle }}
         run: |
           "$VENV_PY" -m ci.fetch_kitty_bundle \
             --url https://github.com/zackees/wezterm/releases/download/kitty-windows-compat-9b39ad5e/WezTerm-windows-portable.zip \
@@ -300,37 +281,13 @@ jobs:
       # build. Reuse a verified content-hashed companion binary across runs.
       - name: Prepare clud-webterm binary cache
         id: webterm-cache
-        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).use_webterm_cache }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${RUNNER_OS:-}" = "Linux" ]; then
-            printf 'CLUD_WEBTERM_TARGET_DIR=/tmp/clud-webterm-target\n' >> "$GITHUB_ENV"
-          fi
-          if [ "${FORGE_CACHE_MODE:-}" = "node" ]; then
-            # Prefer SOLDR_CACHE_DIR (persistent NVMe /opt/forge-cache/soldr) over
-            # FORGE_CACHE_ROOT, which can sit on a per-job ephemeral zccache overlay.
-            for base in "${SOLDR_CACHE_DIR:-}" "${FORGE_CACHE_ROOT:+$(dirname "$FORGE_CACHE_ROOT")}"; do
-              [ -n "$base" ] || continue
-              cache_dir="$base/clud-webterm-cache"
-              if mkdir -p "$cache_dir" && [ -w "$cache_dir" ]; then
-                printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
-                printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
-                printf 'persistent=true\n' >> "$GITHUB_OUTPUT"
-                echo "Using persistent Forge-CI clud-webterm cache: $cache_dir"
-                exit 0
-              fi
-            done
-          fi
-          cache_dir="$RUNNER_TEMP/clud-webterm-cache"
-          mkdir -p "$cache_dir"
-          printf 'CLUD_WEBTERM_CACHE_DIR=%s\n' "$cache_dir" >> "$GITHUB_ENV"
-          printf 'dir=%s\n' "$cache_dir" >> "$GITHUB_OUTPUT"
-          printf 'persistent=false\n' >> "$GITHUB_OUTPUT"
+        run: '"$VENV_PY" -m ci.build_target_plan prepare-webterm-cache'
 
       - name: Restore clud-webterm cache
         id: webterm-cache-restore
-        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).use_webterm_cache && steps.webterm-cache.outputs.persistent != 'true' }}
         uses: ./.github/actions/cache
         with:
           mode: restore
@@ -338,7 +295,7 @@ jobs:
           key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
       - name: Build wheel
-        if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_wheel }}
         run: >
           "$VENV_PY" -m ci.xbuild wheel
           --target ${{ inputs.target }}
@@ -348,29 +305,19 @@ jobs:
       # PKG-007: verify *-unknown-linux-gnu release wheels require no symbol
       # above GLIBC_2.17 and carry a matching manylinux_2_17 / manylinux2014 tag.
       - name: Verify Linux release wheel glibc floor
-        if: ${{ inputs.profile == 'release' && endsWith(inputs.target, '-unknown-linux-gnu') && inputs.wheel-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).verify_linux_glibc }}
         run: '"$VENV_PY" -m ci.check_wheel_glibc --dist-dir dist/ --max-glibc 2.17'
 
       - name: Save clud-webterm cache
-        if: ${{ success() && (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ success() && fromJSON(steps.plan.outputs.plan).save_webterm_cache_eligible && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' }}
         uses: ./.github/actions/cache
         with:
           mode: save
           path: ${{ steps.webterm-cache.outputs.dir }}
           key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
-      # Azure Artifact Signing (Authenticode), OIDC only -- no client secret.
-      # Windows wheels cross-build on Linux, so the signer is a SHA-256-pinned
-      # jsign jar (ci/sign_windows_release.py). It signs every PE in the wheel
-      # that has no signature yet (clud.exe, clud-webterm.exe, the Kitty
-      # terminal binaries) and keeps vendor-signed ones (Microsoft conpty.dll /
-      # OpenConsole.exe), then rewrites RECORD. Runs before the size/RECORD
-      # checks and the upload, so PyPI, the standalone .exe assets extracted
-      # from these wheels and SHA256SUMS all carry signed bytes. Fail-closed:
-      # any PE left unsigned fails the step. Azure trusts this repo's OIDC
-      # subject on refs/heads/main and tags only; releases run on tag pushes.
       - name: Azure login for Authenticode signing
-        if: ${{ inputs.sign-windows && inputs.profile == 'release' && github.event_name != 'pull_request' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).sign_windows_release }}
         uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -378,7 +325,7 @@ jobs:
           allow-no-subscriptions: true
 
       - name: Authenticode-sign Windows wheel binaries
-        if: ${{ inputs.sign-windows && inputs.profile == 'release' && github.event_name != 'pull_request' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).sign_windows_release }}
         env:
           AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
@@ -386,54 +333,32 @@ jobs:
           AZURE_SIGN_PUBLISHER: ${{ secrets.AZURE_SIGN_PUBLISHER }}
         run: '"$VENV_PY" -m ci.sign_windows_release sign --dist-dir dist/'
 
-      # Issue #1017: 2.7.2, 2.7.3 and 2.7.4 were tagged and built green, and
-      # none of them published -- a linux wheel had grown past PyPI's 100 MB
-      # per-file limit, and because `publish-release` is skipped when
-      # `publish-pypi` fails, the tag produced nothing and looked like it had
-      # succeeded. Nothing measured the wheels, so nothing said so.
-      #
-      # The cap is enforced only for `release`, because PyPI only ever sees
-      # release wheels and a dev wheel's size says nothing about theirs.
-      # Sizes are printed either way, so growth is visible in any build log.
       - name: Check wheel size
-        if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_wheel }}
         run: >
           "$VENV_PY" -m ci.check_wheel_size --dist-dir dist/
-          ${{ inputs.profile == 'release' && inputs.target == 'x86_64-unknown-linux-gnu' && '--max-mb 20' || inputs.profile == 'release' && '--max-mb 90' || '' }}
+          ${{ fromJSON(steps.plan.outputs.plan).wheel_max_mb_flag }}
 
-      # #1544/#1545: pip installs `.data/scripts/*` with the zip entry's mode,
-      # and 2.8.14/2.8.20 shipped them 0644. Same condition as the size check,
-      # so the release (`wheel-artifact`) path is gated too.
       - name: Check wheel script modes
-        if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_wheel }}
         run: '"$VENV_PY" -m ci.check_wheel_modes --dist-dir dist/'
 
       - name: Build sdist
-        if: ${{ inputs.include-sdist }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).build_sdist }}
         run: uv build --sdist --out-dir dist --no-create-gitignore
 
-      # Guards a real regression class: the shipped Windows exes must not import
-      # the MinGW runtime (ci/check_windows_wheel.py:29-35). The soldr cross
-      # path targets MSVC, but the check is cheap and now also catches a
-      # mis-selected -gnu target, which is a new failure mode the native build
-      # could not have had.
       - name: Verify Windows wheel has no MinGW runtime imports
-        if: ${{ contains(inputs.target, 'windows') && (inputs.bundle || inputs.wheel-artifact != '') }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).verify_windows_wheel }}
         run: >
           "$VENV_PY" -m ci.check_windows_wheel --dist-dir dist/
-          ${{ inputs.profile == 'release' && '--no-debug-symbols' || '' }}
+          ${{ fromJSON(steps.plan.outputs.plan).windows_no_debug_flag }}
 
-      # REL-009 (forge-ci/ci.yml#574): universal exclusion check rejecting
-      # leaked debug symbols (.dSYM/.debug/.pdb/.dwp/-symbols.tar.*) and
-      # embedded debug sections across all release wheels and the sdist.
       - name: Verify release dist has no debug symbols
-        if: ${{ inputs.profile == 'release' && inputs.wheel-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).verify_release_dist_symbols }}
         run: '"$VENV_PY" -m ci.check_dist_symbols --dist-dir dist/'
 
-      # REL-009: ensure every release target (all 6 wheel targets + both static
-      # musl targets) staged its post-link debug-symbol sidecar before upload.
       - name: Stage release debug symbols
-        if: ${{ inputs.profile == 'release' && (inputs.wheel-artifact != '' || inputs.standalone-artifact != '') }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).stage_debuginfo }}
         run: >
           PYTHONPATH=. "$VENV_PY" ci/stage_release_binaries.py
           --target ${{ inputs.target }}
@@ -444,11 +369,11 @@ jobs:
       # right after compiling instead of packing, uploading, queuing 4 shards,
       # and downloading the bundle over WAN.
       - name: Set up Linux native window runtime
-        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         uses: ./.github/actions/setup-linux-gui-runtime
 
       - name: Install pinned GitLab CLI for secret acceptance
-        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
         run: >-
           "$VENV_PY" -m ci.install_glab
@@ -457,7 +382,7 @@ jobs:
           --github-env "$GITHUB_ENV"
 
       - name: Stage local test bundle
-        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
         env:
           PUBLISH_BUNDLE: ${{ inputs.publish-bundle }}
@@ -476,15 +401,14 @@ jobs:
           fi
 
       - name: Run unit suite
-        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
         env:
           PYTHONUTF8: "1"
           CLUD_TEST_NO_SECRET_UI: "1"
           CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
-          SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
-          # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
-          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (runner.os == 'Windows' && '3' || '1') }}
+          SELF_HOSTED_LINUX: ${{ fromJSON(steps.plan.outputs.plan).self_hosted_linux }}
+          CLUD_TEST_TIMEOUT_SCALE: ${{ fromJSON(steps.plan.outputs.plan).timeout_scale }}
         run: |
           set -euo pipefail
           if [[ "$SELF_HOSTED_LINUX" == true ]]; then
@@ -508,12 +432,12 @@ jobs:
           "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all
 
       - name: Verify unit suite executed tests (TEST-001 / TEST-002)
-        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
         run: '"$VENV_PY" -m ci.suite_check --suite unit --shard all --logs-dir logs'
 
       - name: Pack bundle
-        if: ${{ inputs.bundle && inputs.publish-bundle }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}
         run: >
           "$VENV_PY" -m ci.bundle pack
           --target ${{ inputs.target }}
@@ -522,7 +446,7 @@ jobs:
           --prefer-zstd
 
       - name: Upload bundle
-        if: ${{ inputs.bundle && inputs.publish-bundle }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}
         id: forge-bundle-upload
         shell: bash
         env:
@@ -555,7 +479,7 @@ jobs:
           fi
 
       - name: Upload bundle (GitHub Artifacts fallback)
-        if: ${{ inputs.bundle && inputs.publish-bundle && steps.forge-bundle-upload.outputs.uploaded != 'true' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle && steps.forge-bundle-upload.outputs.uploaded != 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bundle-${{ inputs.target }}
@@ -565,7 +489,7 @@ jobs:
           compression-level: 0 # already compressed by ci.bundle
 
       - name: Upload dist artifacts
-        if: ${{ inputs.wheel-artifact != '' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).upload_wheel_artifact }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ inputs.wheel-artifact }}
@@ -573,13 +497,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # Debug-symbol sidecar input (REL-009): Linux `clud-<triple>.debug`,
-      # MSVC `.pdb`, Apple `.dSYM`, staged by ci/xbuild.py::collect_debuginfo
-      # and ci/stage_release_binaries.py into dist-debuginfo/ rather than dist/.
-      # That separation keeps symbols off PyPI: only dist/* becomes a `wheels-*`
-      # artifact, and `wheels-*` is the only pattern publish-pypi downloads.
       - name: Upload debug info
-        if: ${{ inputs.profile == 'release' && (inputs.wheel-artifact != '' || inputs.standalone-artifact != '') }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).stage_debuginfo }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: debuginfo-${{ inputs.target }}

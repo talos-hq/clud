@@ -1,118 +1,124 @@
-"""An attested PR skips the single `lint` job cleanly at the job level (forge-ci/ci.yml#623).
-
-`ci-lint gate --attested-workflow ci.yml` re-verifies the PR/queue attestation
-directly, so an attested `lint` job skips without allocating a runner at all
-(`if: ... && needs.static.outputs.skip_lint != 'true'`), while unattested PRs,
-main pushes, nightlies, and releases execute `soldr lint --check --cross-dylint`.
-"""
+"""An attested PR skips the single `lint` job cleanly via Stage-1 `CiPlan` / `PreLintGatePlan`."""
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan, evaluate_pre_lint_gate
+from ci.workflow_plan_dsl import serialize_typed_plan
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
-
-_TOKEN = re.compile(r"\s+|'(?:[^']|'')*'|&&|\|\||==|!=|!|\(|\)|,|[A-Za-z_][A-Za-z0-9_.\-]*")
 
 
 def _load(name: str) -> dict[str, Any]:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
-class _Expr:
-    """Evaluate the GitHub expression subset these workflows' `if:` use."""
-
-    def __init__(self, context: dict[str, Any]) -> None:
-        self.context = context
-
-    def value(self, name: str) -> Any:
-        if name == "true":
-            return True
-        if name == "false":
-            return False
-        return self.context.get(name, "")
-
-    def _translate_token(self, token: str, functions: dict[str, Any], names: dict[str, Any]) -> str:
-        ops = {"&&": "and", "||": "or", "!": "not "}
-        if token.isspace():
-            return " "
-        if token in ops:
-            return ops[token]
-        if token in ("==", "!=", "(", ")", ",") or token.startswith("'") or token in functions:
-            return token
-        ident = f"_v{len(names)}"
-        names[ident] = self.value(token)
-        return ident
-
-    def truthy(self, expression: str | bool | None) -> bool:
-        if expression is None:
-            return True
-        if isinstance(expression, bool):
-            return expression
-        text = expression.strip()
-        if text.startswith("${{") and text.endswith("}}"):
-            text = text[3:-2].strip()
-        parts: list[str] = []
-        names: dict[str, Any] = {}
-        functions = {
-            "always": lambda: True,
-            "cancelled": lambda: False,
-            "success": lambda: True,
-            "contains": lambda a, b: str(b).lower() in str(a).lower(),
-            "format": lambda fmt, *args: fmt.format(*args),
-        }
-        position = 0
-        for match in _TOKEN.finditer(text):
-            assert match.start() == position, f"unsupported syntax in {text!r} at {position}"
-            position = match.end()
-            parts.append(self._translate_token(match.group(0), functions, names))
-        assert position == len(text), f"trailing syntax in {text!r}"
-        return bool(eval("".join(parts), {"__builtins__": {}}, {**functions, **names}))
+def _minimal_plan_json(*, skip_lint: bool) -> str:
+    plan = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="pull_request",
+            ref="refs/pull/1/merge",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=True,
+            dell_pool=True,
+            dylints_changed=False,
+            skip_lint=skip_lint,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    return serialize_typed_plan(plan)
 
 
 @pytest.mark.parametrize(
     ("skip_lint", "cache_maint", "lint_pool", "expected"),
     [
-        ("true", "skipped", "skipped", False),
-        ("true", "success", "skipped", False),
-        ("false", "skipped", "success", True),
-        ("false", "skipped", "skipped", True),
-        ("", "skipped", "success", True),
-        ("", "success", "success", True),
-        ("false", "failure", "success", False),
-        ("false", "skipped", "failure", False),
+        (True, "skipped", "skipped", False),
+        (True, "success", "skipped", False),
+        (False, "skipped", "success", True),
+        (False, "skipped", "skipped", True),
+        (False, "success", "success", True),
+        (False, "failure", "success", False),
+        (False, "skipped", "failure", False),
     ],
 )
 def test_lint_job_skips_only_when_attested_and_otherwise_runs(
-    skip_lint: str, cache_maint: str, lint_pool: str, expected: bool
+    skip_lint: bool, cache_maint: str, lint_pool: str, expected: bool
 ) -> None:
-    lint = _load("ci.yml")["jobs"]["lint"]
-    context = {
-        "needs.static.result": "success",
-        "needs.cache-maint.result": cache_maint,
-        "needs.lint-pool.result": lint_pool,
-        "needs.static.outputs.mode": "minimal",
-        "needs.static.outputs.skip_lint": skip_lint,
-    }
-    assert _Expr(context).truthy(lint["if"]) is expected
+    ci = _load("ci.yml")
+    lint = ci["jobs"]["lint"]
+    assert lint["needs"] == "pre-lint-gate"
+    assert (
+        lint["if"] == "${{ always() && !cancelled() && needs.pre-lint-gate.result == 'success' "
+        "&& fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint }}"
+    )
+    gate = evaluate_pre_lint_gate(
+        {
+            "static": {
+                "result": "success",
+                "outputs": {"plan": _minimal_plan_json(skip_lint=skip_lint)},
+            },
+            "cache-maint": {"result": cache_maint},
+            "lint-pool": {"result": lint_pool, "outputs": {"runner-labels": '["self-hosted"]'}},
+        }
+    )
+    assert gate.allow_lint is expected
 
 
 def test_lint_pool_skips_when_attested_and_runs_when_unattested() -> None:
     lint_pool = _load("ci.yml")["jobs"]["lint-pool"]
-    base = {
-        "needs.static.result": "success",
-        "needs.static.outputs.mode": "minimal",
-    }
-    cond = lint_pool["if"]
-    assert _Expr({**base, "needs.static.outputs.skip_lint": "true"}).truthy(cond) is False
-    assert _Expr({**base, "needs.static.outputs.skip_lint": "false"}).truthy(cond) is True
-    assert _Expr({**base, "needs.static.outputs.skip_lint": ""}).truthy(cond) is True
+    assert lint_pool["needs"] == "static"
+    assert lint_pool["if"] == "${{ fromJSON(needs.static.outputs.plan).run_lint_pool }}"
+    assert (
+        compute_ci_plan(
+            CiPlanInput(
+                mode=CiMode.MINIMAL,
+                event_name="pull_request",
+                ref="refs/pull/1/merge",
+                candidate_sha="",
+                source_ref="a" * 40,
+                pool_eligible=True,
+                dell_pool=True,
+                dylints_changed=False,
+                skip_lint=True,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        ).run_lint_pool
+        is False
+    )
+    assert (
+        compute_ci_plan(
+            CiPlanInput(
+                mode=CiMode.MINIMAL,
+                event_name="pull_request",
+                ref="refs/pull/1/merge",
+                candidate_sha="",
+                source_ref="a" * 40,
+                pool_eligible=True,
+                dell_pool=True,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        ).run_lint_pool
+        is True
+    )
 
 
 def test_lint_job_runs_single_soldr_lint_pass_and_retired_dylint_workflow_is_gone() -> None:

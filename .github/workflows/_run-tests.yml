@@ -43,6 +43,13 @@ on:
         required: false
         type: string
         default: ""
+      timeout-minutes:
+        description: >-
+          Precomputed job timeout in minutes from ci/run_tests_plan.py
+          (replaces the 31-op inline YAML ternary).
+        required: false
+        type: number
+        default: 45
 
 concurrency:
   group: run-tests-${{ inputs.target }}-${{ inputs.suite }}-${{ inputs.shard }}-${{ github.run_id }}
@@ -58,36 +65,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Tighter than the old 45: this job only executes prebuilt binaries, and
-    # pytest's own per-test `timeout = 90` (pyproject.toml) should catch a
-    # hang long before this does. A lower ceiling halves what a wedged job
-    # costs in scarce macOS/Windows runner time. When it does fire, the
-    # per-line tee in ci/run_bundle.py plus the always()-uploaded artifact
-    # below are what name the wedged test (#1168).
-    # Windows x64/ARM64 and Intel macOS execute both all native Rust harnesses
-    # (6,500+ tests) and the unsharded Python unit/integration suites; Windows
-    # x64 reached 92-97% with zero failures at the 20-minute ceiling on both
-    # unit (run 49517116722) and integration (run 49979391827 with linked lokr),
-    # matching the steady-progress pattern already seen on Windows ARM64 and
-    # Intel macOS (nightly run 46037807327 at 91%).
-    # Self-hosted Dell slots (and their hosted ubuntu-24.04 fallback when Dell
-    # hosts are asleep overnight) run the unsharded Linux integration and
-    # harness suites on 4 vCPUs; integration reached 51-56% and harness reached
-    # 72% at the 20-minute ceiling with zero test failures (PR #3037 run
-    # 46709672322; PR #3464 run 51540240640 on ubuntu-24.04). Give pool-routed
-    # Linux integration/harness jobs 45 minutes while keeping scarce hosted
-    # macOS/Windows runners at 20/35.
-    # Hosted Linux arm64 integration now runs about 19 minutes of pytest
-    # alone: every clud launch got about 1.2 s slower than in nightly
-    # 50066720359 (16:26). Two green attempts of run 50236175877 were
-    # cancelled at the 20-minute ceiling, at 100% and 97% (#3319), so
-    # it joins the 35-minute tier.
-    # TEST-006 (#3423): every remaining macOS / Darwin job gets generous
-    # execution headroom (45-60m: Tier 1 Darling = 45m, Tier 2 KVM = 60m,
-    # native macOS = 60m). Unsharded Linux ARM64 unit/integration (cancelled at
-    # 20m on #3443/#3454/#3457) and Windows x64/ARM64 unit/integration
-    # (cancelled at 35m on #3443/#3454) also step up to 45/60m.
-    timeout-minutes: ${{ inputs.suite == 'kvm-kernel' && 60 || inputs.suite == 'darling-unit' && 45 || contains(inputs.target, 'apple-darwin') && 60 || (inputs.target == 'aarch64-pc-windows-msvc' && inputs.suite == 'integration') && 60 || (inputs.runner-labels != '' && (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45 || ((inputs.target == 'x86_64-pc-windows-msvc' || inputs.target == 'aarch64-pc-windows-msvc' || inputs.target == 'aarch64-unknown-linux-gnu') && (inputs.suite == 'unit' || inputs.suite == 'integration')) && 45 || 20 }}
+    # Precomputed by callers via ci/run_tests_plan.py::compute_timeout_minutes
+    # (20m Linux x64 unit/wheel-smoke, 45m Dell/ARM/Windows/Darling, 60m KVM/macOS/Win-ARM-int).
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       RUST_BACKTRACE: "1"
       PYTHONUTF8: "1"
@@ -98,17 +78,31 @@ jobs:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ inputs.source_ref || github.sha }}
 
+      - name: Compute typed test plan
+        id: plan
+        shell: bash
+        env:
+          TEST_TARGET: ${{ inputs.target }}
+          TEST_SUITE: ${{ inputs.suite }}
+          TEST_SHARD: ${{ inputs.shard }}
+          RUNNER_LABELS: ${{ inputs.runner-labels }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.run_tests_plan
+
       - name: Set up execution
         uses: ./.github/actions/setup-exec
         with:
-          bundle-name: ${{ inputs.suite != 'wheel-smoke' && format('bundle-{0}', inputs.target) || '' }}
+          bundle-name: ${{ fromJSON(steps.plan.outputs.plan).bundle_name }}
           # Only the Python GUI tests use the native-window packages, and
           # ci/pytest_shard.py pins them to the first shard, so the other
           # shards skip the 117 MB apt install (#2054).
-          native-window-runtime: ${{ inputs.shard == 'all' || inputs.shard == 'py1of3' }}
+          native-window-runtime: ${{ fromJSON(steps.plan.outputs.plan).native_window_runtime }}
 
       - name: Download release wheel
-        if: inputs.suite == 'wheel-smoke'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_wheel_smoke }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.wheel-artifact }}
@@ -116,36 +110,16 @@ jobs:
 
       # Real pip in a fresh venv, on the exact bytes that publish (#1545).
       - name: Install-smoke release wheel
-        if: inputs.suite == 'wheel-smoke'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_wheel_smoke }}
         shell: bash
         run: '"$VENV_PY" -m ci.wheel_smoke --wheel-dir release-wheel'
 
-      # ci/run_bundle.py reconstructs the layout the existing tests already
-      # expect rather than making the tests learn a new one:
-      #   CLUD_TEST_BINARY / _BLOCK_BAD_CMD_BINARY / _MOCK_AGENT_BINARY
-      #     -> honored first by every Python test
-      #        (tests/test_hello.py:58, tests/integration/conftest.py:181-200)
-      #   CARGO_TARGET_DIR -> read at *runtime* by
-      #        crates/clud-bin/tests/integration/common/mod.rs:33, so mock_agent_path()
-      #        resolves for pty_pump/pty_behavior/orphan_reap with no source
-      #        change, and the zombie-scan fixture stops no-oping.
-      #   CLUD_TEST_BIN_DIR -> the runtime override for the CARGO_BIN_EXE_*
-      #        paths baked in at compile time (see docs/architecture/ci.md).
-      #
-      # `$VENV_PY` (or `uv run --no-sync`) rather than bare `uv run`:
-      # pyproject.toml:1-3 sets build-backend = "soldr", so bare `uv run`
-      # (without `--no-project`, `--no-sync`, or `--no-install-project`) would
-      # sync the project and trigger a PEP 517 maturin build -- which on this
-      # runner hits the removed toolchain and fails every job. Standalone/stdlib
-      # scripts use `uv run --no-project --python 3.13`. See lint:12-35.
       # #1323: the harness suite drives the real Claude Code, pinned so the
       # request shapes the mock backend speaks stay fixed.
       # zackees/ci.yml#404: install into a job-private prefix, never the
-      # Node toolcache. The toolcache is shared, read-only state that a job
-      # need not own (non-root local runners get EACCES there); a
-      # $RUNNER_TEMP prefix behaves identically on every runner.
+      # Node toolcache.
       - name: Install pinned Claude Code
-        if: inputs.suite == 'harness'
+        if: ${{ fromJSON(steps.plan.outputs.plan).install_claude_code }}
         shell: bash
         run: |
           prefix="$RUNNER_TEMP/clud-npm-global"
@@ -173,7 +147,7 @@ jobs:
           "$prefix/bin/claude" --version
 
       - name: Install pinned GitLab CLI for secret acceptance
-        if: inputs.suite == 'unit'
+        if: ${{ fromJSON(steps.plan.outputs.plan).install_glab }}
         shell: bash
         run: >-
           "$VENV_PY" -m ci.install_glab
@@ -184,7 +158,7 @@ jobs:
       # Run the focused GUI check before the broad integration suite, which can
       # hang independently. setup-exec has unpacked the wheel into bundle/dist.
       - name: Smoke installed Kitty GUI headlessly
-        if: ${{ inputs.target == 'x86_64-pc-windows-msvc' && inputs.suite == 'integration' }}
+        if: ${{ fromJSON(steps.plan.outputs.plan).run_kitty_gui_smoke }}
         shell: pwsh
         run: |
           $wheels = @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'bundle/dist') -Filter '*.whl' -File)
@@ -200,17 +174,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Kitty GUI smoke failed with exit $LASTEXITCODE" }
 
       - name: Run ${{ inputs.suite }} suite
-        if: inputs.suite != 'wheel-smoke' && inputs.suite != 'darling-unit' && inputs.suite != 'kvm-kernel'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_standard_bundle }}
         shell: bash
         env:
-          SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
-          # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
-          # Hosted Linux ARM64 copies the ~700 MiB debug binary on cold daemon bringup; give it scale=4.
-          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (inputs.target == 'aarch64-unknown-linux-gnu' && '4' || (runner.os == 'Windows' && '3' || '1')) }}
+          USE_PRIVATE_HOME: ${{ fromJSON(steps.plan.outputs.plan).use_private_home }}
+          CLUD_TEST_TIMEOUT_SCALE: ${{ fromJSON(steps.plan.outputs.plan).timeout_scale }}
           SUITE: ${{ inputs.suite }}
           SHARD: ${{ inputs.shard }}
         run: |
-          if [[ "$SELF_HOSTED_LINUX" == true && ( "$SHARD" == rust || "$SHARD" == all ) ]]; then
+          if [[ "$USE_PRIVATE_HOME" == true ]]; then
             # Installer tests exercise user-owned paths under a private home.
             HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
             export HOME
@@ -218,7 +190,7 @@ jobs:
           "$VENV_PY" -m ci.run_bundle --bundle bundle --suite "$SUITE" --shard "$SHARD"
 
       - name: Verify suite executed tests (TEST-001 / TEST-002)
-        if: inputs.suite != 'wheel-smoke' && inputs.suite != 'darling-unit' && inputs.suite != 'kvm-kernel'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_standard_bundle }}
         shell: bash
         env:
           SUITE: ${{ inputs.suite }}
@@ -226,12 +198,9 @@ jobs:
         run: '"$VENV_PY" -m ci.suite_check --suite "$SUITE" --shard "$SHARD" --logs-dir logs'
 
       # TEST-006 Tier 1 (#3423): pure x86_64-apple-darwin Rust unit tests under
-      # Darling on Linux — NO Docker/VM boot. Preinstalled on forge-darling Dell
-      # runners (#3424); falls back to pinned Darling v0.1.20260608 debs zip
-      # (matching forge-ci/gh-runner#1801) on ubuntu-24.04. Runs single-threaded
-      # (--test-threads=1) with HOME/DPREFIX on tmpfs.
+      # Darling on Linux — NO Docker/VM boot.
       - name: Ensure pinned Darling runtime (Tier 1 macOS unit lane)
-        if: inputs.suite == 'darling-unit'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_darling_unit }}
         shell: bash
         run: |
           set -euo pipefail
@@ -258,7 +227,7 @@ jobs:
           command -v darling
 
       - name: Run Tier 1 macOS unit tests under Darling
-        if: inputs.suite == 'darling-unit'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_darling_unit }}
         shell: bash
         run: '"$VENV_PY" -m ci.macos_test_tiers run-darling --bundle bundle'
 
@@ -267,7 +236,7 @@ jobs:
       # x86_64-apple-darwin binary smoke that Darling cannot emulate.
       - name: Prepare Tier 2 KVM macOS guest share and script
         id: kvm_prep
-        if: inputs.suite == 'kvm-kernel'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_kvm_kernel }}
         shell: bash
         run: >-
           "$VENV_PY" -m ci.macos_test_tiers prepare-kvm
@@ -278,7 +247,7 @@ jobs:
 
       - name: Run Tier 2 Darwin kernel-surface tests in KVM macOS guest
         id: macos_kvm
-        if: inputs.suite == 'kvm-kernel'
+        if: ${{ fromJSON(steps.plan.outputs.plan).is_kvm_kernel }}
         uses: zackees/docker-mac-x64@0769c0bcc9367c6516da39c0a3aa4cb55988ec79 # main
         with:
           share-dir: ${{ runner.temp }}/macos-kvm-share
@@ -295,7 +264,7 @@ jobs:
       # and copied into logs/macos-kvm/ even when macos_kvm exits non-zero.
       - name: Verify Tier 2 KVM macOS results
         id: kvm_verify
-        if: ${{ always() && !cancelled() && inputs.suite == 'kvm-kernel' && steps.kvm_prep.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && steps.kvm_prep.outcome == 'success' }}
         shell: bash
         run: >-
           "$VENV_PY" -m ci.macos_test_tiers verify-kvm
@@ -314,15 +283,11 @@ jobs:
           echo "::endgroup::"
           echo "::group::Memory snapshot"; free -h; echo "::endgroup::"
 
-      # `always()`, not `failure()`: a job cancelled at the ceiling above is
-      # neither, and its step log is discarded, so `logs/pytest-<suite>.log`
-      # (teed by ci/run_bundle.py) is the only record of which test wedged
-      # (#1168). Skips itself when there is nothing to upload.
       - name: Upload failure logs
         if: ${{ always() && (failure() || cancelled()) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: failure-logs-${{ inputs.suite }}-${{ inputs.target }}${{ inputs.shard != 'all' && format('-{0}', inputs.shard) || '' }}
+          name: ${{ fromJSON(steps.plan.outputs.plan || '{}').failure_log_name || format('failure-logs-{0}-{1}', inputs.suite, inputs.target) }}
           path: |
             logs/*
             bundle/manifest.json

@@ -309,12 +309,45 @@ def test_ci_setup_soldr_cooks_only_with_the_build_target() -> None:
     assert "prebuild-deps: ${{ inputs.cook == 'true' && 'soldr-cook' || 'none' }}" in text
     # Forge-ci first: compile lanes and self-hosted Dell runs cook; a hosted
     # call that does not compile skips the ~1 GB cook restore (#2071).
-    reusable = (ROOT / ".github" / "workflows" / "_build-target.yml").read_text(encoding="utf-8")
-    expected_cook = (
-        "cook: ${{ inputs.compile || "
-        "(inputs.runner-labels != '' && runner.environment == 'self-hosted') }}"
+    from ci.build_target_plan import (
+        BuildProfile,
+        BuildStrategy,
+        BuildTargetPlanInput,
+        compute_build_target_plan,
     )
-    assert expected_cook in reusable
+
+    reusable = (ROOT / ".github" / "workflows" / "_build-target.yml").read_text(encoding="utf-8")
+    assert "cook: ${{ fromJSON(steps.plan.outputs.plan).setup_cook }}" in reusable
+
+    def _plan(*, compile_bins: bool, runner_labels: str, runner_env: str) -> bool:
+        return compute_build_target_plan(
+            BuildTargetPlanInput(
+                target="x86_64-unknown-linux-gnu",
+                strategy=BuildStrategy.SOLDR,
+                profile=BuildProfile.DEV,
+                compile_bins=compile_bins,
+                bundle=True,
+                publish_bundle=True,
+                run_unit_tests=False,
+                wheel_artifact="",
+                standalone_artifact="",
+                candidate_artifact="",
+                include_sdist=False,
+                sign_windows=False,
+                runner_labels=runner_labels,
+                save_cache="auto",
+                workflow_ref="talos-hq/clud/.github/workflows/ci.yml@refs/heads/main",
+                repository="talos-hq/clud",
+                ref="refs/heads/main",
+                event_name="push",
+                runner_os="Linux",
+                runner_env=runner_env,
+            )
+        ).setup_cook
+
+    assert _plan(compile_bins=True, runner_labels="", runner_env="github-hosted")
+    assert _plan(compile_bins=False, runner_labels='["self-hosted"]', runner_env="self-hosted")
+    assert not _plan(compile_bins=False, runner_labels="", runner_env="github-hosted")
     assert (
         "prebuild-deps-flags: --target ${{ inputs.target }} --workspace"
         "${{ inputs.profile == 'release' && ' --release' || '' }}"

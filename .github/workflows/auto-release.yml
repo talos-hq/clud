@@ -15,11 +15,6 @@ on:
         description: "Resume an immutable public prerelease from a failed Auto Release run after acceptance-harness repair (main only)."
         required: false
         type: string
-      # Proof run for the macOS signing chain on any ref: build the two macOS
-      # wheels, then sign-macos -> notarize-macos -> macos-signature-smoke and
-      # wheel-smoke. Skips the full CI gate and every snapshot, publish,
-      # promote and Pages job (each one's `if:` is checked in
-      # tests/test_sign_macos_release.py). Nothing it builds is published.
       notarize_only:
         description: "Proof run only: build, sign, notarize and smoke the macOS wheels; publish nothing."
         required: false
@@ -28,8 +23,6 @@ on:
 
 # Serialize Auto Release runs; GitHub Pages deployments serialize on deploy jobs.
 concurrency:
-  # A notarize_only proof run publishes nothing, so it never queues behind (or
-  # in front of) a real release.
   group: ${{ inputs.notarize_only && format('clud-notarize-proof-{0}', github.run_id) || 'clud-auto-release' }}
   queue: max
   cancel-in-progress: false
@@ -39,21 +32,16 @@ permissions:
   actions: read
 
 jobs:
+  # ci-plan: ci/release_plan.py::ReleasePlan
   preflight:
     name: Preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
-      candidate_sha: ${{ steps.meta.outputs.candidate_sha }}
-      release_tag: ${{ steps.meta.outputs.release_tag }}
-      version: ${{ steps.meta.outputs.version }}
-      artifact_run: ${{ steps.meta.outputs.artifact_run }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # Tag-ref dispatch pins both the workflow definition and source even
-          # when main advances. Recovery deliberately uses its main harness.
           ref: ${{ github.sha }}
           fetch-depth: 0
 
@@ -80,6 +68,7 @@ jobs:
           path: original-release-state
           run-id: ${{ steps.meta.outputs.artifact_run }}
           github-token: ${{ github.token }}
+
       - name: Refuse changed assets or prior stable state during recovery
         if: inputs.resume_run_id != ''
         env:
@@ -87,36 +76,32 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
         run: python -m ci.release_resume "$RELEASE_TAG" original-release-state/candidate-public-state.json
 
-  # A release recomputes its own proof (#2202): the complete full-tier CI
-  # workflow runs on the exact tagged SHA inside this run. No attestation,
-  # reuse decision or earlier run is consulted, so a tag never waits on a
-  # manual pre-dispatch. ci.yml's `CI OK` fails unless every selected job
-  # passed, which fails this job and blocks every builder and publisher.
-  # Recovery also recomputes full CI on that exact immutable tag, using only
-  # an approved main-branch harness repair. Original build and asset proofs
-  # establish byte provenance; they never waive this fresh full CI execution.
+      - name: Compute typed release plan
+        id: plan
+        env:
+          CANDIDATE_SHA: ${{ steps.meta.outputs.candidate_sha }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          ARTIFACT_RUN: ${{ steps.meta.outputs.artifact_run }}
+          NOTARIZE_ONLY: ${{ inputs.notarize_only }}
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
+          CLUD_LINUX_X64_POOL_MODE: ${{ vars.CLUD_LINUX_X64_POOL_MODE }}
+          IS_FORK: ${{ github.event.repository.fork }}
+        run: python -m ci.release_plan plan
+
   full-ci-gate:
     name: Exact SHA full CI
     needs: preflight
-    # Skipped only by the notarize_only proof run, which publishes nothing;
-    # a skipped gate fails every publish job's `== 'success'` check.
-    if: ${{ !inputs.notarize_only }}
+    if: ${{ fromJSON(needs.preflight.outputs.plan).run_full_ci_gate }}
     uses: ./.github/workflows/ci.yml
-    # Reusable workflows get no secrets by default; forward only S3 build cache keys.
     secrets:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}
+      candidate_sha: ${{ fromJSON(needs.preflight.outputs.plan).candidate_sha }}
       recovery_run_id: ${{ inputs.resume_run_id }}
-      # TEST-006 (#3423): Auto Release consolidates real macOS execution into
-      # Tier 3 (`macos-release-attest` + 1 post-promotion probe); full-ci-gate
-      # cross-builds both macOS targets and runs Tier 1 Darling + Tier 2 KVM on Linux.
       skip_hosted_macos: true
-    # The union ci.yml's jobs request; a called workflow cannot exceed it.
-    # GitHub validates even skipped jobs. Only ci.yml's main-push auto-tag job
-    # requests contents:write; it cannot execute during this candidate call.
-    # The runner reservation job requests id-token:write and is also skipped.
     permissions:
       contents: write
       actions: write
@@ -124,35 +109,58 @@ jobs:
       issues: write
       id-token: write
 
+  # ci-plan: ci/release_plan.py::PreMatrixGatePlan
+  pre-matrix-gate:
+    name: Gate snapshot, matrix, and pool lanes
+    needs: [preflight, full-ci-gate]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-matrix gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-matrix
+
   snapshot-public:
     name: Snapshot prior public stable release and Pages pointer
-    needs: [preflight, full-ci-gate]
+    needs: pre-matrix-gate
+    if: ${{ always() && !cancelled() && needs.pre-matrix-gate.result == 'success' && fromJSON(needs.pre-matrix-gate.outputs.plan).allow_snapshot_public }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       actions: read
-    outputs:
-      prior_tag: ${{ steps.snapshot.outputs.prior_tag }}
-      prior_id: ${{ steps.snapshot.outputs.prior_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).candidate_sha }}
       - name: Restore the original prior stable snapshot
-        if: inputs.resume_run_id != ''
+        if: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).is_resume }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prior-public-state
           path: .
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
       - name: Refuse an existing tag and record previous public stable state
-        if: inputs.resume_run_id == ''
+        if: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).is_fresh_release }}
         id: snapshot
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).release_tag }}
         run: python -m ci.public_release snapshot "$RELEASE_TAG" prior-public-state.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -161,16 +169,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The release matrix comes from ci/ci_matrix.py, the same table CI uses, so
-  # release wheels are produced by the same cross-compile strategy CI exercised.
-  # Shipping natively-built wheels while CI only ever tested cross-built
-  # binaries would mean CI never validated the artifact that ships.
   release-matrix:
     name: Resolve release matrix
-    needs: [preflight, full-ci-gate]
-    if: >-
-      always() && !cancelled() && needs.preflight.result == 'success' &&
-      (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
+    needs: pre-matrix-gate
+    if: ${{ always() && !cancelled() && needs.pre-matrix-gate.result == 'success' && fromJSON(needs.pre-matrix-gate.outputs.plan).allow_release_matrix }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -180,37 +182,28 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).candidate_sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - id: matrix
-        run: python -m ci.ci_matrix --release ${{ inputs.notarize_only && '--macos-only' || '' }}
+        run: python -m ci.ci_matrix --release ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).matrix_macos_only_flag }}
 
-  # #3006 (RUN-007): route release builds onto Dell Forge-CI runners via
-  # Signal pool-select with automatic ubuntu-24.04 fail-open fallback.
+  # #3006 (RUN-007): pure pool-select lease selector (SEC-002 clean).
   pool-release:
     name: Select Release build runners
-    needs: [preflight, full-ci-gate, release-matrix]
-    if: >-
-      always() && !cancelled() && !inputs.resume_run_id &&
-      needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
-      (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
+    needs: pre-matrix-gate
+    if: ${{ always() && !cancelled() && needs.pre-matrix-gate.result == 'success' && fromJSON(needs.pre-matrix-gate.outputs.plan).allow_pool_release }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
       id-token: write
     outputs:
-      # The wheel matrix is several jobs and a lease is one runner, so these
-      # queue on the shared Dell pool instead of leasing.
-      build: ${{ vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
-      build_pool: ${{ vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork && 'true' || 'false' }}
       static_musl: ${{ steps.static-musl.outputs.runs-on || '"ubuntu-24.04"' }}
-      static_musl_pool: ${{ contains(steps.static-musl.outputs.runs-on, 'self-hosted') && 'true' || 'false' }}
     steps:
       - name: Select release static musl builder
         id: static-musl
-        if: ${{ !inputs.notarize_only && vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
+        if: ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).pool_eligible && fromJSON(needs.pre-matrix-gate.outputs.plan).run_static_musl }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -220,19 +213,40 @@ jobs:
           lease-job: release-static-musl
           fallback: ${{ vars.FORGE_POOL_LABELS }}
 
+  # ci-plan: ci/release_plan.py::PoolReleasePlan
+  pre-build-gate:
+    name: Gate Release build lanes
+    needs: [preflight, full-ci-gate, release-matrix, pool-release]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+      build_matrix: ${{ steps.gate.outputs.build_matrix }}
+      static_musl_matrix: ${{ steps.gate.outputs.static_musl_matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-build gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-build
+
   build:
     name: Build wheels
-    needs: [preflight, full-ci-gate, release-matrix, pool-release]
-    if: >-
-      always() && !cancelled() && !inputs.resume_run_id &&
-      needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
-      (needs.pool-release.result == 'success' || needs.pool-release.result == 'skipped') &&
-      (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_build }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.release-matrix.outputs.build) }}
-    # This is the ONLY caller in the repo permitted to pass profile: release.
-    # _build-target.yml enforces that with a guard on github.workflow.
+      matrix: ${{ fromJSON(needs.pre-build-gate.outputs.build_matrix) }}
     uses: ./.github/workflows/_build-target.yml
     secrets:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
@@ -243,57 +257,78 @@ jobs:
       AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
       AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
       AZURE_SIGN_PUBLISHER: ${{ secrets.AZURE_SIGN_PUBLISHER }}
-    # id-token: Authenticode signing of the Windows wheels via OIDC azure/login.
     permissions:
       contents: read
       actions: write
       id-token: write
     with:
-      source_ref: ${{ needs.preflight.outputs.candidate_sha }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).candidate_sha }}
       target: ${{ matrix.target }}
       runs-on: ${{ matrix.runs-on }}
-      runner-labels: ${{ needs.pool-release.outputs.build }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).build_runner_labels }}
       strategy: ${{ matrix.strategy }}
       profile: release
-      save-cache: ${{ needs.pool-release.outputs.build_pool == 'true' && 'true' || 'auto' }}
+      save-cache: ${{ fromJSON(needs.pre-build-gate.outputs.plan).build_save_cache }}
       sign-windows: ${{ contains(matrix.target, 'windows') }}
-      # Release builds ship artifacts; they do not need a test bundle, and
-      # clippy already ran on this commit in CI.
       bundle: false
       wheel-artifact: ${{ matrix.artifact }}
       include-sdist: ${{ matrix['include-sdist'] }}
 
-  # #1545: pip-install the exact Linux release wheels into a fresh venv on each
-  # native Linux exec runner before anything publishes. macOS release wheel smoke
-  # is consolidated into Tier 3 `macos-release-attest` on `macos-15` (#3423).
-  wheel-smoke:
-    name: Install-smoke release wheels
-    needs: [preflight, release-matrix, build, sign-macos]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' &&
-      needs.release-matrix.result == 'success' && needs.build.result == 'success' &&
-      needs.sign-macos.result == 'success'
+  build-static-musl:
+    name: Build static musl clud
+    needs: pre-build-gate
+    if: ${{ always() && !cancelled() && needs.pre-build-gate.result == 'success' && fromJSON(needs.pre-build-gate.outputs.plan).allow_static_musl }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.release-matrix.outputs.smoke) }}
-    uses: ./.github/workflows/_run-tests.yml
+      matrix: ${{ fromJSON(needs.pre-build-gate.outputs.static_musl_matrix) }}
+    uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
+      actions: write
       id-token: write
+    secrets:
+      SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
+      SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ needs.preflight.outputs.candidate_sha }}
+      source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).candidate_sha }}
       target: ${{ matrix.target }}
       runs-on: ${{ matrix.runs-on }}
-      suite: wheel-smoke
-      wheel-artifact: ${{ matrix.artifact }}
+      runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).static_musl_runner_labels }}
+      strategy: ${{ matrix.strategy }}
+      profile: release
+      save-cache: ${{ fromJSON(needs.pre-build-gate.outputs.plan).static_musl_save_cache }}
+      bundle: false
+      standalone-artifact: ${{ matrix.artifact }}
 
-  # The Windows wheels are signed on Linux, where only a structural check is
-  # possible; this is Windows' own chain/timestamp/hash verdict on every PE in
-  # the exact wheels PyPI and the standalone .exe release assets come from.
+  # ci-plan: ci/release_plan.py::PreSignGatePlan
+  pre-sign-gate:
+    name: Gate signing and static musl verification
+    needs: [preflight, build, build-static-musl]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-sign gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-sign
+
   windows-signature-smoke:
     name: Verify Authenticode (${{ matrix.artifact }})
-    needs: [preflight, build]
-    if: ${{ always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' && needs.build.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed release plan deferred to #3548
+    needs: pre-sign-gate
+    if: ${{ always() && !cancelled() && needs.pre-sign-gate.result == 'success' && fromJSON(needs.pre-sign-gate.outputs.plan).allow_windows_signature_smoke }}
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 15
     strategy:
@@ -307,7 +342,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-sign-gate.outputs.plan).candidate_sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -319,25 +354,12 @@ jobs:
         run: python -m pip install running-process==4.10.1
       - name: Require Valid Authenticode and execute clud.exe
         shell: pwsh
-        run: python -m ci.sign_windows_release smoke --dist-dir wheels --version '${{ needs.preflight.outputs.version }}'
+        run: python -m ci.sign_windows_release smoke --dist-dir wheels --version '${{ fromJSON(needs.pre-sign-gate.outputs.plan).version }}'
 
-  # Developer ID signing of the macOS wheels (DD-214, DD-220). They
-  # cross-build on Linux, so a SHA-256-pinned rcodesign signs them on Linux too
-  # (ci/sign_macos_release.py): every Mach-O gets the Developer ID Application
-  # identity, the hardened runtime and a secure timestamp. The re-written wheel
-  # replaces the build's artifact under the same name before wheel-smoke,
-  # notarize-macos, both publish jobs and installer.release_assets read it, so
-  # PyPI, the standalone macOS assets, SHA256SUMS, the Pages catalog and the
-  # Homebrew formula carry signed bytes. Only the sign, notarize and smoke jobs
-  # declare the `release-signing` environment; the Rust build job that runs
-  # third-party build scripts never sees its secrets. Missing secrets fail the
-  # job, naming each one.
   sign-macos:
     name: Sign macOS (${{ matrix.artifact }})
-    needs: [preflight, build]
-    # always(): a notarize_only proof run skips full-ci-gate, and GitHub's implicit
-    # success() fails on any skipped ancestor. build itself succeeds only past the gate.
-    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.build.result == 'success'
+    needs: pre-sign-gate
+    if: ${{ always() && !cancelled() && needs.pre-sign-gate.result == 'success' && fromJSON(needs.pre-sign-gate.outputs.plan).allow_sign_macos }}
     runs-on: ubuntu-24.04
     environment: release-signing
     timeout-minutes: 30
@@ -348,7 +370,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-sign-gate.outputs.plan).candidate_sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -372,29 +394,85 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # TEST-006 Tier 3 (#3423): consolidate all real-macOS pre-publish signing,
-  # notarization, universal packaging, wheel smoke, signature verification, and
-  # offline Gatekeeper acceptance into ONE `macos-15` acquisition (timeout 90m).
-  # Slashes 9 separate hosted macOS jobs -> 1 while preserving every proof:
-  #   1. `ci.sign_macos_release notarize` on both signed wheels (arm64 + x86_64)
-  #   2. `ci.sign_macos_release smoke` (codesign --verify --strict + spctl
-  #      Notarized Developer ID on every Mach-O in both wheels + clud --version)
-  #   3. `ci.wheel_smoke` (pip-install exact signed arm64 wheel in fresh venv)
-  #   4. `ci.macos_package build` (lipo universal binary + sign/notarize/staple
-  #      Install clud.app + .dmg)
-  #   5. `ci.macos_package gate` (offline Gatekeeper negative control + stapled
-  #      .dmg/.app + native install + fresh zsh login shell lookup — NO secrets)
+  verify-static-musl-arm64:
+    name: Execute release static musl ARM64
+    needs: pre-sign-gate
+    if: ${{ always() && !cancelled() && needs.pre-sign-gate.result == 'success' && fromJSON(needs.pre-sign-gate.outputs.plan).allow_verify_static_musl_arm64 }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ fromJSON(needs.pre-sign-gate.outputs.plan).candidate_sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: standalone-musl-aarch64
+          path: standalone
+      - name: Verify and execute uploaded ARM64 bytes
+        env:
+          RELEASE_VERSION: ${{ fromJSON(needs.pre-sign-gate.outputs.plan).version }}
+        run: |
+          python -m installer.verify_native_assets "$RELEASE_VERSION" standalone aarch64-unknown-linux-musl
+          binary="standalone/clud-$RELEASE_VERSION-aarch64-unknown-linux-musl"
+          chmod +x "$binary"
+          test "$("$binary" --version)" = "clud $RELEASE_VERSION"
+
+  # ci-plan: ci/release_plan.py::PreSmokeGatePlan
+  pre-smoke-gate:
+    name: Gate wheel smoke and macOS release attestation
+    needs: [preflight, release-matrix, build, sign-macos]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+      smoke_matrix: ${{ steps.gate.outputs.smoke_matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-smoke gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-smoke
+
+  wheel-smoke:
+    name: Install-smoke release wheels
+    needs: pre-smoke-gate
+    if: ${{ always() && !cancelled() && needs.pre-smoke-gate.result == 'success' && fromJSON(needs.pre-smoke-gate.outputs.plan).allow_wheel_smoke }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.pre-smoke-gate.outputs.smoke_matrix) }}
+    uses: ./.github/workflows/_run-tests.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      source_ref: ${{ fromJSON(needs.pre-smoke-gate.outputs.plan).candidate_sha }}
+      target: ${{ matrix.target }}
+      runs-on: ${{ matrix.runs-on }}
+      suite: wheel-smoke
+      wheel-artifact: ${{ matrix.artifact }}
+      timeout-minutes: ${{ fromJSON(needs.pre-smoke-gate.outputs.plan).wheel_smoke_timeout }}
+
   macos-release-attest:
     name: Notarize, package, and attest macOS release
-    needs: [preflight, sign-macos]
-    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.sign-macos.result == 'success'
+    needs: pre-smoke-gate
+    if: ${{ always() && !cancelled() && needs.pre-smoke-gate.result == 'success' && fromJSON(needs.pre-smoke-gate.outputs.plan).allow_macos_release_attest }}
     runs-on: macos-15
     environment: release-signing
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-smoke-gate.outputs.plan).candidate_sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -424,7 +502,7 @@ jobs:
       - name: Require notarized Developer ID signatures and execute clud
         env:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-        run: python -m ci.sign_macos_release smoke --dist-dir dist --version '${{ needs.preflight.outputs.version }}'
+        run: python -m ci.sign_macos_release smoke --dist-dir dist --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
       - name: Install-smoke signed macOS release wheel
         run: python -m ci.wheel_smoke --wheel-dir dist-arm
       - name: Build, sign, notarize and staple the universal installer
@@ -435,10 +513,9 @@ jobs:
           APPLE_NOTARY_USER: ${{ secrets.APPLE_NOTARY_USER }}
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: python -m ci.macos_package build --dist-dir dist --out-dir macos-installer --version '${{ needs.preflight.outputs.version }}'
+        run: python -m ci.macos_package build --dist-dir dist --out-dir macos-installer --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
       - name: Stapled disk image and app pass Gatekeeper offline and install clud
-        # Runs without Apple secrets in env: proves what any browser downloader sees.
-        run: python -m ci.macos_package gate --dir macos-installer --version '${{ needs.preflight.outputs.version }}'
+        run: python -m ci.macos_package gate --dir macos-installer --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-installer
@@ -446,120 +523,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-
-  build-static-musl:
-    name: Build static musl clud
-    needs: [preflight, full-ci-gate, release-matrix, pool-release]
-    if: ${{ always() && !cancelled() && !inputs.notarize_only && !inputs.resume_run_id && needs.preflight.result == 'success' && needs.full-ci-gate.result == 'success' && needs.release-matrix.result == 'success' && (needs.pool-release.result == 'success' || needs.pool-release.result == 'skipped') }}  # ci-lint: allow GEN-043 Stage-1 typed release plan deferred to #3548
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.release-matrix.outputs.static_musl) }}
-    uses: ./.github/workflows/_build-target.yml
-    permissions:
-      contents: read
-      actions: write
-      id-token: write
-    secrets:
-      SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
-      SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
-    with:
-      source_ref: ${{ needs.preflight.outputs.candidate_sha }}
-      target: ${{ matrix.target }}
-      runs-on: ${{ matrix.runs-on }}
-      runner-labels: ${{ needs.pool-release.outputs.static_musl }}
-      strategy: ${{ matrix.strategy }}
-      profile: release
-      save-cache: ${{ needs.pool-release.outputs.static_musl_pool == 'true' && 'true' || 'auto' }}
-      bundle: false
-      standalone-artifact: ${{ matrix.artifact }}
-
-  verify-static-musl-arm64:
-    name: Execute release static musl ARM64
-    needs: [preflight, build-static-musl]
-    if: ${{ !cancelled() && needs.build-static-musl.result == 'success' }}
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+  # ci-plan: ci/release_plan.py::PrePublishReleaseGatePlan
+  pre-publish-release-gate:
+    name: Gate GitHub prerelease publication
+    needs: [preflight, full-ci-gate, snapshot-public, build, wheel-smoke, windows-signature-smoke, sign-macos, macos-release-attest, build-static-musl, verify-static-musl-arm64]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: standalone-musl-aarch64
-          path: standalone
-      - name: Verify and execute uploaded ARM64 bytes
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-publish-release gate
+        id: gate
         env:
-          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          python -m installer.verify_native_assets "$RELEASE_VERSION" standalone aarch64-unknown-linux-musl
-          binary="standalone/clud-$RELEASE_VERSION-aarch64-unknown-linux-musl"
-          chmod +x "$binary"
-          test "$("$binary" --version)" = "clud $RELEASE_VERSION"
-
-  publish-pypi:
-    name: Publish to PyPI
-    needs: [preflight, full-ci-gate, build, wheel-smoke, windows-signature-smoke, sign-macos, macos-release-attest, candidate-acceptance-gate, verify-prior-public]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' && needs.full-ci-gate.result == 'success' &&
-      needs.candidate-acceptance-gate.result == 'success' && needs.verify-prior-public.result == 'success' &&
-      (inputs.resume_run_id || (needs.build.result == 'success' && needs.wheel-smoke.result == 'success' && needs.windows-signature-smoke.result == 'success' &&
-      needs.sign-macos.result == 'success' && needs.macos-release-attest.result == 'success'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: pypi
-    permissions:
-      contents: read
-      id-token: write
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: wheels-*
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
-          github-token: ${{ github.token }}
-          path: dist
-          merge-multiple: true
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-manifest
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
-          github-token: ${{ github.token }}
-          path: release-manifest
-
-      - name: List artifacts
-        shell: bash
-        run: ls -la dist/
-
-      - name: Verify wheels and sdist contain no debug symbols (REL-009)
-        run: python -m ci.check_dist_symbols --dist-dir dist/
-
-      - name: Verify frozen release manifest matches PyPI dist bytes (REL-004)
-        run: >-
-          python -m ci.release_manifest verify
-          --dist-dir dist
-          --manifest release-manifest/release-manifest.json
-          --sha "${{ needs.preflight.outputs.candidate_sha }}"
-
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-        with:
-          packages-dir: dist/
-          print-hash: true
-          skip-existing: true
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-publish-release
 
   publish-release:
     name: Publish final bytes as public prerelease
-    needs: [preflight, full-ci-gate, snapshot-public, build, wheel-smoke, windows-signature-smoke, sign-macos, macos-release-attest, build-static-musl, verify-static-musl-arm64]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' && needs.full-ci-gate.result == 'success' &&
-      needs.snapshot-public.result == 'success' &&
-      (inputs.resume_run_id || (needs.build.result == 'success' && needs.wheel-smoke.result == 'success' && needs.windows-signature-smoke.result == 'success' &&
-      needs.sign-macos.result == 'success' && needs.macos-release-attest.result == 'success' &&
-      needs.build-static-musl.result == 'success' && needs.verify-static-musl-arm64.result == 'success'))
+    needs: pre-publish-release-gate
+    if: ${{ always() && !cancelled() && needs.pre-publish-release-gate.result == 'success' && fromJSON(needs.pre-publish-release-gate.outputs.plan).allow_publish_release }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -568,58 +560,39 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
-
+          ref: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).candidate_sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: wheels-*
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: dist
           merge-multiple: true
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: standalone-musl-*
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: standalone
           merge-multiple: true
-
-      # #2863: the universal macOS binary and the stapled installer disk image.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos-installer
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: standalone
-
-      # Debug-symbol sidecars (REL-009, #2995; see Cargo.toml [profile.release]
-      # and ci/symbols.py). Downloaded into its own directory -- never dist/ --
-      # and only here, so it can never reach publish-pypi's packages-dir. Not
-      # continue-on-error: the "Pack debug-symbol sidecars" step below fails
-      # the release when a required target staged no symbols.
       - name: Download debug info
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: debuginfo-*
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: debuginfo
           merge-multiple: true
-
       - name: Extract Windows clud executables from release wheels
-        run: python -m installer.release_assets '${{ needs.preflight.outputs.version }}' dist standalone
-
+        run: python -m installer.release_assets '${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}' dist standalone
       - name: Verify the native download assets
-        run: python -m installer.verify_native_assets '${{ needs.preflight.outputs.version }}' standalone
-
-      # #1016: each Linux build job staged a one-line `clud-<triple>.build-id`
-      # fragment beside its `.debug`, read from the shipped binary. This is the
-      # only job where every triple's fragments meet, so fold them into one
-      # BUILD-IDS.txt asset here -- before the checksum step, so SHA256SUMS
-      # covers it. `clud symbols install` fetches a sidecar only when the crash
-      # report's build-id matches this file's entry for its triple.
+        run: python -m installer.verify_native_assets '${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}' standalone
       - name: Combine build-ids
         shell: bash
         run: |
@@ -627,55 +600,34 @@ jobs:
           if [ -d debuginfo ]; then
             python -m ci.build_ids combine debuginfo
           fi
-
-      # REL-009: one `clud-v<version>-<triple>-symbols.tar.zst` per target,
-      # before the checksum step so SHA256SUMS lists every sidecar. A required
-      # target (ci.symbols.REQUIRED_TARGETS) with no staged symbols fails here.
-      # ci.symbols runs zstd through ci.process (running-process only, PY-003);
-      # a managed interpreter, since the runner's system Python refuses pip.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - name: Install running-process
         run: python -m pip install running-process==4.10.1
-
       - name: Pack debug-symbol sidecars
         shell: bash
-        run: python -m ci.symbols pack debuginfo --version '${{ needs.preflight.outputs.version }}'
-
+        run: python -m ci.symbols pack debuginfo --version '${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}'
       - name: Write schema-1 frozen release manifest (REL-004)
-        if: ${{ !inputs.resume_run_id }}
+        if: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).is_fresh_release }}
         run: >-
           python -m ci.release_manifest write
           --dist-dir dist
-          --sha "${{ needs.preflight.outputs.candidate_sha }}"
+          --sha "${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).candidate_sha }}"
           --output release-manifest/release-manifest.json
-
       - name: Upload frozen release manifest
-        if: ${{ !inputs.resume_run_id }}
+        if: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).is_fresh_release }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-manifest
           path: release-manifest/release-manifest.json
           if-no-files-found: error
           retention-days: 7
-
       - name: Generate checksums
         shell: bash
         run: |
           set -euo pipefail
-          # `fail_on_unmatched_files` below is relaxed for the optional asset
-          # directories, so assert the load-bearing half of it here instead: a release
-          # with no wheels is always a bug.
           ls dist/*.whl > /dev/null
-          # Spans `debuginfo/` as well as `dist/`: a sidecar is fetched over the
-          # network and fed to a symbolizer, which is exactly the asset that
-          # wants a checksum, and #1016 builds on SHA256SUMS covering every
-          # attached file. Hashing happens inside each directory so the entries
-          # stay bare `./<name>` -- assets attach flat to the release, so a
-          # `dist/` or `debuginfo/` prefix would break `sha256sum -c` for
-          # anyone who downloads them into one directory. Exclude any
-          # pre-existing SHA256SUMS sidecars from the uploaded input dirs.
           checksum_file="$RUNNER_TEMP/clud-release-SHA256SUMS"
           for dir in dist debuginfo standalone; do
             [ -d "$dir" ] || continue
@@ -684,19 +636,18 @@ jobs:
           done > "$checksum_file"
           mv "$checksum_file" dist/SHA256SUMS
           cat dist/SHA256SUMS
-
-      - if: ${{ !inputs.resume_run_id }}
+      - if: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).is_fresh_release }}
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ needs.preflight.outputs.release_tag }}
-          name: clud ${{ needs.preflight.outputs.version }}
+          tag_name: ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).release_tag }}
+          name: clud ${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}
           prerelease: true
           make_latest: false
           generate_release_notes: true
           body: |
             ## Install
 
-            **macOS (double-click):** download `clud-${{ needs.preflight.outputs.version }}-macos.dmg`, open it and double-click **Install clud**. The disk image is notarized and stapled, so it opens without a warning, even offline. `clud-${{ needs.preflight.outputs.version }}-universal-apple-darwin` is the same universal (Apple Silicon + Intel) binary on its own.
+            **macOS (double-click):** download `clud-${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}-macos.dmg`, open it and double-click **Install clud**. The disk image is notarized and stapled, so it opens without a warning, even offline. `clud-${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}-universal-apple-darwin` is the same universal (Apple Silicon + Intel) binary on its own.
 
             **macOS / Linux:**
 
@@ -710,14 +661,14 @@ jobs:
             irm https://raw.githubusercontent.com/talos-hq/clud/main/install.ps1 | iex
             ```
 
-            Pin this exact version with `CLUD_VERSION=${{ needs.preflight.outputs.version }}` (POSIX) or `$env:CLUD_VERSION = '${{ needs.preflight.outputs.version }}'` (PowerShell) before piping into `sh` / `iex`.
+            Pin this exact version with `CLUD_VERSION=${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}` (POSIX) or `$env:CLUD_VERSION = '${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}'` (PowerShell) before piping into `sh` / `iex`.
 
             Already managing Python tools? Equivalent:
 
             ```bash
-            uv tool install clud==${{ needs.preflight.outputs.version }}
-            pipx install clud==${{ needs.preflight.outputs.version }}
-            pip install clud==${{ needs.preflight.outputs.version }}
+            uv tool install clud==${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}
+            pipx install clud==${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}
+            pip install clud==${{ fromJSON(needs.pre-publish-release-gate.outputs.plan).version }}
             ```
 
             Pre-built wheels for Linux (x86/ARM), Windows (x86/ARM), and macOS (x86/ARM) are attached below and available on PyPI.
@@ -725,18 +676,37 @@ jobs:
             dist/*
             debuginfo/*
             standalone/*
-          # False so a missing optional asset directory does not fail the
-          # upload. The "dist must not be empty" guard is asserted by the
-          # checksums step, and the sidecars by "Pack debug-symbol sidecars".
           fail_on_unmatched_files: false
+
+  # ci-plan: ci/release_plan.py::PreCandidateGatePlan
+  pre-candidate-gate:
+    name: Gate candidate catalog publication
+    needs: [preflight, snapshot-public, publish-release]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-candidate gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-candidate
 
   publish-candidate-catalog:
     name: Attach versioned public candidate catalog
-    needs: [preflight, publish-release]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.publish-release.result == 'success'
+    needs: pre-candidate-gate
+    if: ${{ always() && !cancelled() && needs.pre-candidate-gate.result == 'success' && fromJSON(needs.pre-candidate-gate.outputs.plan).allow_publish_candidate_catalog }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -744,32 +714,52 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-candidate-gate.outputs.plan).candidate_sha }}
       - name: Generate from anonymous published bytes while keeping prior stable
-        if: ${{ !inputs.resume_run_id }}
+        if: ${{ fromJSON(needs.pre-candidate-gate.outputs.plan).is_fresh_release }}
         env:
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
-          # Authenticated API metadata only (installer/catalog.py fetch); asset bytes stay anonymous.
+          RELEASE_TAG: ${{ fromJSON(needs.pre-candidate-gate.outputs.plan).release_tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python -m installer.candidate_catalog "$RELEASE_TAG" installer-candidate-manifest.json
           python -m pip install 'git+https://github.com/zackees/manifest.json@main'
           manifest-validate installer-candidate-manifest.json
       - name: Attach immutable candidate catalog to the same release
-        if: ${{ !inputs.resume_run_id }}
+        if: ${{ fromJSON(needs.pre-candidate-gate.outputs.plan).is_fresh_release }}
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.pre-candidate-gate.outputs.plan).release_tag }}
         run: gh release upload "$RELEASE_TAG" installer-candidate-manifest.json
+
+  # ci-plan: ci/release_plan.py::PostCandidateCatalogGatePlan
+  post-candidate-catalog-gate:
+    name: Gate candidate public verification
+    needs: [preflight, snapshot-public, publish-candidate-catalog]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-candidate-catalog gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage post-candidate-catalog
 
   verify-candidate-public:
     name: Verify anonymous final bytes and prerelease asset identity
-    needs: [preflight, snapshot-public, publish-candidate-catalog]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.snapshot-public.result == 'success' &&
-      needs.publish-candidate-catalog.result == 'success'
+    needs: post-candidate-catalog-gate
+    if: ${{ always() && !cancelled() && needs.post-candidate-catalog-gate.result == 'success' && fromJSON(needs.post-candidate-catalog-gate.outputs.plan).allow_verify_candidate_public }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -778,7 +768,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.resume_run_id && github.sha || needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).site_checkout_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prior-public-state
@@ -786,50 +776,48 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: standalone-musl-*
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: standalone
           merge-multiple: true
-
-      # #2863: the universal macOS binary and the stapled installer disk image.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: macos-installer
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: standalone
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: wheels-*
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
           path: dist
           merge-multiple: true
       - name: Reconstruct the exact final native files
         env:
-          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          RELEASE_VERSION: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).version }}
         run: python -m installer.release_assets "$RELEASE_VERSION" dist standalone
       - name: Compare anonymous HTTPS assets to final build bytes
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).release_tag }}
         run: |
           python -m ci.public_release verify-prerelease \
             "$RELEASE_TAG" standalone release-state/prior-public-state.json \
             release-state/candidate-public-state.json
       - name: Download original asset identity for recovery comparison
-        if: inputs.resume_run_id != ''
+        if: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).is_resume }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-public-state
           path: original-release-state
-          run-id: ${{ needs.preflight.outputs.artifact_run }}
+          run-id: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).artifact_run }}
           github-token: ${{ github.token }}
       - name: Bind the fresh anonymous proof to the original asset IDs
-        if: inputs.resume_run_id != ''
+        if: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).is_resume }}
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.post-candidate-catalog-gate.outputs.plan).release_tag }}
         run: >-
           python -m ci.release_resume "$RELEASE_TAG" original-release-state/candidate-public-state.json
           --current-snapshot release-state/candidate-public-state.json
@@ -840,13 +828,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # ci-plan: ci/release_plan.py::PreCandidateInstallerGatePlan
+  pre-candidate-installer-gate:
+    name: Gate candidate installer acceptance
+    needs: [preflight, verify-candidate-public]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-candidate-installer gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-candidate-installer
+
   verify-candidate-installer:
     name: Verify public prerelease on every native host and guest
-    needs: [preflight, verify-candidate-public]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.verify-candidate-public.result == 'success'
+    needs: pre-candidate-installer-gate
+    if: ${{ always() && !cancelled() && needs.pre-candidate-installer-gate.result == 'success' && fromJSON(needs.pre-candidate-installer-gate.outputs.plan).allow_verify_candidate_installer }}
     permissions:
       contents: read
       actions: write
@@ -856,28 +866,42 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      release_tag: ${{ needs.preflight.outputs.release_tag }}
+      release_tag: ${{ fromJSON(needs.pre-candidate-installer-gate.outputs.plan).release_tag }}
       mode: candidate
 
+  # ci-plan: ci/release_plan.py::CandidateAcceptanceGatePlan
   candidate-acceptance-gate:
     name: Require executed public candidate acceptance
-    if: ${{ always() && !inputs.notarize_only }}
-    needs: verify-candidate-installer
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    needs: [preflight, verify-candidate-installer]
+    if: ${{ always() && !cancelled() && needs.preflight.result == 'success' && fromJSON(needs.preflight.outputs.plan).run_full_ci_gate }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
       - name: Reject a failed or skipped reusable matrix
         env:
           RESULT: ${{ needs.verify-candidate-installer.result }}
         run: test "$RESULT" = success
+      - name: Emit candidate acceptance gate plan
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage candidate-acceptance
 
   verify-prior-public:
     name: Prove failed candidate cannot move previous stable
-    needs: [preflight, candidate-acceptance-gate]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.candidate-acceptance-gate.result == 'success'
+    needs: candidate-acceptance-gate
+    if: ${{ always() && !cancelled() && needs.candidate-acceptance-gate.result == 'success' && fromJSON(needs.candidate-acceptance-gate.outputs.plan).allow_verify_prior_public }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -885,7 +909,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.candidate-acceptance-gate.outputs.plan).candidate_sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-public-state
@@ -895,14 +919,105 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -m ci.public_release verify-prior release-state/candidate-public-state.json
 
+  # ci-plan: ci/release_plan.py::PrePublishPypiGatePlan
+  pre-publish-pypi-gate:
+    name: Gate PyPI publication
+    needs: [preflight, full-ci-gate, build, wheel-smoke, windows-signature-smoke, sign-macos, macos-release-attest, candidate-acceptance-gate, verify-prior-public]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-publish-pypi gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-publish-pypi
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: pre-publish-pypi-gate
+    if: ${{ always() && !cancelled() && needs.pre-publish-pypi-gate.result == 'success' && fromJSON(needs.pre-publish-pypi-gate.outputs.plan).allow_publish_pypi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ fromJSON(needs.pre-publish-pypi-gate.outputs.plan).candidate_sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: wheels-*
+          run-id: ${{ fromJSON(needs.pre-publish-pypi-gate.outputs.plan).artifact_run }}
+          github-token: ${{ github.token }}
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-manifest
+          run-id: ${{ fromJSON(needs.pre-publish-pypi-gate.outputs.plan).artifact_run }}
+          github-token: ${{ github.token }}
+          path: release-manifest
+      - name: List artifacts
+        shell: bash
+        run: ls -la dist/
+      - name: Verify wheels and sdist contain no debug symbols (REL-009)
+        run: python -m ci.check_dist_symbols --dist-dir dist/
+      - name: Verify frozen release manifest matches PyPI dist bytes (REL-004)
+        run: >-
+          python -m ci.release_manifest verify
+          --dist-dir dist
+          --manifest release-manifest/release-manifest.json
+          --sha "${{ fromJSON(needs.pre-publish-pypi-gate.outputs.plan).candidate_sha }}"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist/
+          print-hash: true
+          skip-existing: true
+
+  # ci-plan: ci/release_plan.py::PrePromoteGatePlan
+  pre-promote-gate:
+    name: Gate stable release promotion
+    needs: [preflight, publish-pypi, verify-prior-public]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-promote gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-promote
+
   promote-release:
     name: Promote the same public asset IDs to stable
-    needs: [preflight, publish-pypi, verify-prior-public]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.publish-pypi.result == 'success' &&
-      needs.verify-prior-public.result == 'success'
+    needs: pre-promote-gate
+    if: ${{ always() && !cancelled() && needs.pre-promote-gate.result == 'success' && fromJSON(needs.pre-promote-gate.outputs.plan).allow_promote_release }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -910,7 +1025,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.pre-promote-gate.outputs.plan).candidate_sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-public-state
@@ -920,13 +1035,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -m ci.public_release promote release-state/candidate-public-state.json
 
+  # ci-plan: ci/release_plan.py::PostPromoteGatePlan
+  post-promote-gate:
+    name: Gate installer Pages build
+    needs: [preflight, promote-release]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-promote gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage post-promote
+
   build-install-site:
     name: Build and validate installer Pages
-    needs: [preflight, promote-release]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.promote-release.result == 'success'
+    needs: post-promote-gate
+    if: ${{ always() && !cancelled() && needs.post-promote-gate.result == 'success' && fromJSON(needs.post-promote-gate.outputs.plan).allow_build_install_site }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -938,13 +1075,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.resume_run_id && github.sha || needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.post-promote-gate.outputs.plan).site_checkout_ref }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Generate catalog and site from published release assets
         env:
-          # Authenticated API metadata only (installer/catalog.py fetch); asset bytes stay anonymous.
           GH_TOKEN: ${{ github.token }}
         run: python -m installer.site site
       - name: Preserve published model document
@@ -960,16 +1096,13 @@ jobs:
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
-          # deploy-pages selects by name across every attempt of this run.
           name: github-pages-${{ github.run_attempt }}
           path: site
 
   deploy-install-site:
     name: Deploy installer Pages
     needs: build-install-site
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.build-install-site.result == 'success'
+    if: ${{ !cancelled() && needs.build-install-site.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     concurrency:
@@ -993,18 +1126,37 @@ jobs:
           --mode install
           --expected-digest '${{ needs.build-install-site.outputs.public_digest }}'
       - name: Let cached installer catalogs expire across regions
-        # Pages serves the catalog with max-age=600. The deployment runner can
-        # see the new bytes while a native acceptance runner still sees the old
-        # catalog. Give those caches one lifetime before testing the public URL.
         run: sleep 600
+
+  # ci-plan: ci/release_plan.py::PostDeployGatePlan
+  post-deploy-gate:
+    name: Gate post-promotion verification
+    needs: [preflight, deploy-install-site]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-deploy gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage post-deploy
 
   verify-promoted-public:
     name: Prove promoted release is canonical latest stable
-    needs: [preflight, deploy-install-site]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.deploy-install-site.result == 'success'
+    needs: post-deploy-gate
+    if: ${{ always() && !cancelled() && needs.post-deploy-gate.result == 'success' && fromJSON(needs.post-deploy-gate.outputs.plan).allow_verify_promoted_public }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1012,7 +1164,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.post-deploy-gate.outputs.plan).candidate_sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-public-state
@@ -1022,13 +1174,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -m ci.public_release verify-promoted release-state/candidate-public-state.json
 
+  # ci-plan: ci/release_plan.py::PrePublishedInstallerGatePlan
+  pre-published-installer-gate:
+    name: Gate published installer acceptance
+    needs: [preflight, verify-promoted-public]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-published-installer gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-published-installer
+
   verify-published-installer:
     name: Verify promoted public bytes on all host platforms and guests
-    needs: [preflight, verify-promoted-public]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.verify-promoted-public.result == 'success'
+    needs: pre-published-installer-gate
+    if: ${{ always() && !cancelled() && needs.pre-published-installer-gate.result == 'success' && fromJSON(needs.pre-published-installer-gate.outputs.plan).allow_verify_published_installer }}
     permissions:
       contents: read
       actions: write
@@ -1038,21 +1212,38 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      release_tag: ${{ needs.preflight.outputs.release_tag }}
+      release_tag: ${{ fromJSON(needs.pre-published-installer-gate.outputs.plan).release_tag }}
       mode: released
 
-  # #3423: distinguish zero-step GitHub hosted runner-acquisition cancellations
-  # (`runner_name == ""`, `steps == []` at 15m01s) from real binary test failures.
-  # Only zero-step provisioning cancellations trigger a bounded in-run retry;
-  # real failures proceed immediately to `rollback-public`.
+  # ci-plan: ci/release_plan.py::PostVerifyGatePlan
+  post-verify-gate:
+    name: Gate post-promotion provisioning failure inspection
+    needs: [preflight, verify-published-installer]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-verify gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage post-verify
+
   check-published-installer-provisioning:
     name: Inspect post-promotion acceptance failure for zero-step provisioning cancellation
-    needs: [preflight, verify-published-installer]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.verify-published-installer.result != 'success' &&
-      needs.verify-published-installer.result != 'skipped'
+    needs: post-verify-gate
+    if: ${{ always() && !cancelled() && needs.post-verify-gate.result == 'success' && fromJSON(needs.post-verify-gate.outputs.plan).allow_check_provisioning }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1065,7 +1256,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.resume_run_id && github.sha || needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.post-verify-gate.outputs.plan).site_checkout_ref }}
       - name: Classify failed/cancelled acceptance jobs
         id: inspect
         env:
@@ -1078,14 +1269,35 @@ jobs:
           --max-attempts 2
           --github-output "$GITHUB_OUTPUT"
 
+  # ci-plan: ci/release_plan.py::PreRetryGatePlan
+  pre-retry-gate:
+    name: Gate bounded provisioning retry
+    needs: [preflight, check-published-installer-provisioning]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate pre-retry gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage pre-retry
+
   retry-published-installer:
     name: Retry promoted public acceptance after zero-step provisioning cancellation
-    needs: [preflight, check-published-installer-provisioning]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.check-published-installer-provisioning.result == 'success' &&
-      needs.check-published-installer-provisioning.outputs.retry_eligible == 'true'
+    needs: pre-retry-gate
+    if: ${{ always() && !cancelled() && needs.pre-retry-gate.result == 'success' && fromJSON(needs.pre-retry-gate.outputs.plan).allow_retry_published_installer }}
     permissions:
       contents: read
       actions: write
@@ -1095,40 +1307,65 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      release_tag: ${{ needs.preflight.outputs.release_tag }}
+      release_tag: ${{ fromJSON(needs.pre-retry-gate.outputs.plan).release_tag }}
       mode: released
 
   released-acceptance-gate:
     name: Require executed public released acceptance
-    if: ${{ always() && !inputs.notarize_only }}
-    needs: [verify-published-installer, check-published-installer-provisioning, retry-published-installer]
-    runs-on: ubuntu-24.04
+    needs: [preflight, verify-published-installer, check-published-installer-provisioning, retry-published-installer]
+    if: ${{ always() && !cancelled() && needs.preflight.result == 'success' && fromJSON(needs.preflight.outputs.plan).run_full_ci_gate }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
       - name: Reject a failed or skipped reusable matrix after optional provisioning retry
         env:
           INITIAL_RESULT: ${{ needs.verify-published-installer.result }}
           RETRY_ELIGIBLE: ${{ needs.check-published-installer-provisioning.outputs.retry_eligible }}
           RETRY_RESULT: ${{ needs.retry-published-installer.result }}
-        run: >-
-          python -m ci.macos_provisioning_retry gate
-          --initial-result "$INITIAL_RESULT"
-          --retry-eligible "${RETRY_ELIGIBLE:-false}"
-          --retry-result "$RETRY_RESULT"
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.macos_provisioning_retry gate \
+            --initial-result "$INITIAL_RESULT" \
+            --retry-eligible "${RETRY_ELIGIBLE:-false}" \
+            --retry-result "$RETRY_RESULT"
 
-  # Channel-agnostic post-acceptance signal (DD-223): downstream consumers
-  # subscribe to `stable-release-accepted` in their own workflows so Auto
-  # Release never references or depends on any external package channel.
+  # ci-plan: ci/release_plan.py::PostAcceptanceGatePlan
+  post-acceptance-gate:
+    name: Gate stable release notification and rollback
+    needs: [preflight, publish-pypi, promote-release, deploy-install-site, verify-promoted-public, verify-published-installer, released-acceptance-gate]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate post-acceptance gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.release_plan gate --stage post-acceptance
+
   notify-stable-release:
     name: Emit stable-release-accepted repository dispatch
-    needs: [preflight, released-acceptance-gate]
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.released-acceptance-gate.result == 'success'
+    needs: post-acceptance-gate
+    if: ${{ always() && !cancelled() && needs.post-acceptance-gate.result == 'success' && fromJSON(needs.post-acceptance-gate.outputs.plan).allow_notify_stable_release }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1147,7 +1384,7 @@ jobs:
         if: steps.dispatch-app.outputs.token != ''
         env:
           GH_TOKEN: ${{ steps.dispatch-app.outputs.token }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.post-acceptance-gate.outputs.plan).release_tag }}
         run: |
           if ! jq -n --arg tag "$RELEASE_TAG" \
             '{event_type: "stable-release-accepted", client_payload: {tag: $tag}}' \
@@ -1157,16 +1394,8 @@ jobs:
 
   rollback-public:
     name: Restore previous public stable after post-promotion failure
-    if: >-
-      always() && !cancelled() && !inputs.notarize_only &&
-      needs.preflight.result == 'success' &&
-      needs.publish-pypi.result == 'success' &&
-      needs.promote-release.result != '' &&
-      needs.deploy-install-site.result != '' &&
-      needs.verify-promoted-public.result != '' &&
-      needs.verify-published-installer.result != '' &&
-      needs.released-acceptance-gate.result != 'success'
-    needs: [preflight, publish-pypi, promote-release, deploy-install-site, verify-promoted-public, verify-published-installer, released-acceptance-gate]
+    needs: post-acceptance-gate
+    if: ${{ always() && !cancelled() && needs.post-acceptance-gate.result == 'success' && fromJSON(needs.post-acceptance-gate.outputs.plan).allow_rollback_public }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     concurrency:
@@ -1181,7 +1410,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.preflight.outputs.candidate_sha }}
+          ref: ${{ fromJSON(needs.post-acceptance-gate.outputs.plan).candidate_sha }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
@@ -1191,13 +1420,9 @@ jobs:
           path: release-state
       - name: Rebuild previous canonical installer Pages and preserve models
         env:
-          # Authenticated API metadata only (installer/catalog.py fetch); asset bytes stay anonymous.
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.post-acceptance-gate.outputs.plan).release_tag }}
         run: |
-          # Build, validate, upload, and deploy the rollback Pages site BEFORE
-          # demoting GitHub Releases (#3116) so a Pages failure never leaves
-          # GitHub /releases/latest and Pages out of sync.
           python -m installer.site site --exclude-tag "$RELEASE_TAG"
           python -m models.preserve site
           python -m pip install 'git+https://github.com/zackees/manifest.json@main'

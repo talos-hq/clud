@@ -395,24 +395,38 @@ def test_native_candidate_installs_by_name_and_writes_host_evidence(
 
 
 @pytest.mark.parametrize(
-    ("job", "parent"),
+    ("job", "gate", "parent", "plan_field"),
     [
-        ("candidate-catalog", "candidate-build"),
-        ("candidate-host", "candidate-catalog"),
-        ("candidate-nixos", "candidate-catalog"),
-        ("candidate-distros", "candidate-catalog"),
-        ("candidate-dsh", "candidate-build"),
+        ("candidate-catalog", "candidate-build-gate", "candidate-build", "allow_candidate_catalog"),
+        ("candidate-host", "candidate-catalog-gate", "candidate-catalog", "allow_candidate_hosts"),
+        ("candidate-nixos", "candidate-catalog-gate", "candidate-catalog", "allow_candidate_hosts"),
+        (
+            "candidate-distros",
+            "candidate-catalog-gate",
+            "candidate-catalog",
+            "allow_candidate_hosts",
+        ),
+        ("candidate-dsh", "candidate-build-gate", "candidate-build", "allow_candidate_dsh"),
     ],
 )
 def test_candidate_chain_follows_its_parent_result_not_an_inherited_skip(
-    job: str, parent: str
+    job: str, gate: str, parent: str, plan_field: str
 ) -> None:
-    """#1806: only `candidate-build` is label-gated. Without `always()` a
+    """#1806 / #3548: only `candidate-build` is label-gated. Without `always()` a
     dependent inherits a skipped `needs:` whatever its own `if:` says, so each
-    link runs exactly when its parent succeeded."""
-    workflow = (
-        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "installer-check.yml"
-    ).read_text(encoding="utf-8")
-    body = workflow.split(f"\n  {job}:\n", 1)[1].split("\n  candidate-", 1)[0]
-    assert f"    needs: {parent}\n" in body
-    assert f"    if: always() && !cancelled() && needs.{parent}.result == 'success'\n" in body
+    link runs through its Stage-1 gate exactly when its parent succeeded."""
+    import yaml
+
+    workflow = yaml.safe_load(
+        (
+            Path(__file__).resolve().parent.parent / ".github" / "workflows" / "installer-check.yml"
+        ).read_text(encoding="utf-8")
+    )
+    jobs = workflow["jobs"]
+    assert parent in jobs[gate]["needs"]
+    assert jobs[gate]["if"] == "${{ always() && !cancelled() }}"
+    assert jobs[job]["needs"] == gate
+    assert (
+        jobs[job]["if"] == f"${{{{ always() && !cancelled() && needs.{gate}.result == 'success'"
+        f" && fromJSON(needs.{gate}.outputs.plan).{plan_field} }}}}"
+    )

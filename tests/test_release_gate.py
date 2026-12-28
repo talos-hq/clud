@@ -59,91 +59,95 @@ def test_ci_is_callable_with_a_candidate_that_resolves_the_full_tier() -> None:
     assert "candidate_sha:" in call
     assert "required: true" in call
     # A call arrives as the caller's tag push; the candidate makes it a
-    # dispatch for provenance, dylints change filtering, and mode resolution,
-    # which selects full.
+    # dispatch for provenance and mode resolution, which selects full.
     mapping = "EVENT_NAME: ${{ inputs.candidate_sha && 'workflow_dispatch' || github.event_name }}"
-    assert text.count(mapping) == 3
-    routing = text.split("pool_eligible: >-", 1)[1].split("reuse:", 1)[0]
-    # #3178/#3006: trusted releases route onto Forge-CI Dell runners via pool-select;
-    # attestation/reuse bypasses remain forbidden via !inputs.candidate_sha below.
-    assert "!inputs.candidate_sha" not in routing
-    assert "!github.event.repository.fork" in routing
+    assert text.count(mapping) == 2
+    assert "# ci-plan: ci/ci_plan.py::CiPlan" in text
+    assert "IS_FORK: ${{ github.event.repository.fork }}" in text
     assert "github.event_name == 'workflow_dispatch'" not in text.split("\njobs:", 1)[1]
 
 
 def test_trusted_releases_route_onto_forge_ci_with_caching() -> None:
     """#3178/#3006: trusted Auto Release builds route via pool-select with caching."""
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
-    pool = text.split("  pool-release:\n", 1)[1].split("\n  build:\n", 1)[0]
+    preflight = text.split("  preflight:\n", 1)[1].split("\n  full-ci-gate:\n", 1)[0]
+    assert "FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}" in preflight
+    assert "CLUD_LINUX_X64_POOL_MODE: ${{ vars.CLUD_LINUX_X64_POOL_MODE }}" in preflight
+    assert "IS_FORK: ${{ github.event.repository.fork }}" in preflight
+
+    pool = text.split("  pool-release:\n", 1)[1].split(
+        "\n  # ci-plan: ci/release_plan.py::PoolReleasePlan\n", 1
+    )[0]
     assert "forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8" in pool
-    assert "vars.FORGE_POOL_LABELS != ''" in pool
-    assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in pool
-    assert "!github.event.repository.fork" in pool
     # A declined lease stays on the Dells instead of moving to a hosted runner.
     assert "fallback: ${{ vars.FORGE_POOL_LABELS }}" in pool
     assert "fallback: ubuntu-24.04" not in pool
 
-    build = text.split("  build:\n", 1)[1].split("\n  wheel-smoke:\n", 1)[0]
-    musl = text.split("  build-static-musl:\n", 1)[1].split("\n  verify-static-musl-arm64:\n", 1)[0]
-    assert "runner-labels: ${{ needs.pool-release.outputs.build }}" in build
+    build = text.split("  build:\n", 1)[1].split("\n  build-static-musl:\n", 1)[0]
+    musl = text.split("  build-static-musl:\n", 1)[1].split(
+        "\n  # ci-plan: ci/release_plan.py::PreSignGatePlan\n", 1
+    )[0]
     assert (
-        "save-cache: ${{ needs.pool-release.outputs.build_pool == 'true' && 'true' || 'auto' }}"
+        "runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).build_runner_labels }}"
         in build
     )
-    assert "runner-labels: ${{ needs.pool-release.outputs.static_musl }}" in musl
     assert (
-        "save-cache: ${{ needs.pool-release.outputs.static_musl_pool == 'true' "
-        "&& 'true' || 'auto' }}" in musl
+        "save-cache: ${{ fromJSON(needs.pre-build-gate.outputs.plan).build_save_cache }}" in build
+    )
+    expected_musl_runner = (
+        "runner-labels: "
+        "${{ fromJSON(needs.pre-build-gate.outputs.plan).static_musl_runner_labels }}"
+    )
+    assert expected_musl_runner in musl
+    assert (
+        "save-cache: ${{ fromJSON(needs.pre-build-gate.outputs.plan).static_musl_save_cache }}"
+        in musl
     )
 
 
 def test_a_release_run_consults_no_attestation_or_reuse() -> None:
     # #2202: release ignores attestations, always. Every step that can waive
-    # a job keys on a PR or a main push and guards on `!inputs.candidate_sha`,
+    # a job keys on a PR or a main push and guards via `preplan` (`!candidate_sha`),
     # which a release tag-push call never satisfies.
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     verify = text.split("- name: Verify lint attestations\n", 1)[1].split("\n      - ", 1)[0]
-    assert "!inputs.candidate_sha" in verify
     assert "github.event_name == 'merge_group'" in verify
     assert "github.event_name == 'pull_request'" in verify
-    for step in (
-        "Default-branch reuse (enforce)",
-        "Select jobs to skip on a verified reuse",
-    ):
-        body = text.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
-        condition = body.split("if: ", 1)[1].split("\n", 1)[0]
-        assert condition in ("github.event_name == 'push' && github.ref == 'refs/heads/main'",), (
-            step,
-            condition,
-        )
+    assert (
+        "VERIFY_ATTESTATIONS: ${{ fromJSON(steps.preplan.outputs.preplan).verify_attestations }}"
+        in verify
+    )
+    reuse = text.split("- name: Default-branch reuse (enforce)\n", 1)[1].split("\n      - ", 1)[0]
+    condition = reuse.split("if: ", 1)[1].split("\n", 1)[0]
+    assert condition == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
 
 def test_release_workflow_gates_every_publish_path() -> None:
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
-    assert "candidate_sha: ${{ steps.meta.outputs.candidate_sha }}" in text
+    assert "# ci-plan: ci/release_plan.py::ReleasePlan" in text
+    assert "CANDIDATE_SHA: ${{ steps.meta.outputs.candidate_sha }}" in text
     gate = text.split("  full-ci-gate:\n", 1)[1].split("\n\n", 1)[0]
     assert "uses: ./.github/workflows/ci.yml" in gate
-    assert "candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}" in gate
+    assert "candidate_sha: ${{ fromJSON(needs.preflight.outputs.plan).candidate_sha }}" in gate
     assert "ci.release_gate" not in text
     assert "needs: [preflight, full-ci-gate]" in text
-    assert "needs: [preflight, full-ci-gate, release-matrix]" in text
-    publish_needs = (
+    assert "needs: [preflight, full-ci-gate, release-matrix, pool-release]" in text
+    publish_gate_needs = (
         "needs: [preflight, full-ci-gate, snapshot-public, build, wheel-smoke, "
         "windows-signature-smoke, sign-macos, macos-release-attest, "
         "build-static-musl, verify-static-musl-arm64]"
     )
-    assert publish_needs in text
+    assert publish_gate_needs in text
     assert "name: Publish final bytes as public prerelease" in text
     assert "prerelease: true" in text
     assert "make_latest: false" in text
-    pypi_needs = (
+    pypi_gate_needs = (
         "needs: [preflight, full-ci-gate, build, wheel-smoke, windows-signature-smoke, "
         "sign-macos, macos-release-attest, candidate-acceptance-gate, verify-prior-public]"
     )
-    assert pypi_needs in text
-    # #1545: the release wheel is pip-installed and run before either publish.
+    assert pypi_gate_needs in text
     smoke = text.split("  wheel-smoke:\n", 1)[1].split("\n\n", 1)[0]
-    assert "needs: [preflight, release-matrix, build, sign-macos]" in smoke
+    assert "needs: pre-smoke-gate" in smoke
     assert "uses: ./.github/workflows/_run-tests.yml" in smoke
     assert "suite: wheel-smoke" in smoke
     assert "needs: [preflight, publish-pypi, verify-prior-public]" in text
@@ -153,10 +157,7 @@ def test_release_workflow_gates_every_publish_path() -> None:
     assert "rollback-public:" in text
     assert "python -m ci.public_release verify-rollback" in text
     rollback_block = text.split("  rollback-public:\n", 1)[1]
-    # #3390: verify-rollback must cover Fastly's 600s max-age TTL instead of a 60s loop.
     assert "--timeout-secs 660" in rollback_block
-    # #3116: Pages rollback must stage & deploy BEFORE demoting GitHub Releases,
-    # pass the deploy outcome to rollback, and always report channel sync state.
     assert "--exclude-tag" in rollback_block
     assert rollback_block.index(
         "uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e"
@@ -165,23 +166,21 @@ def test_release_workflow_gates_every_publish_path() -> None:
     assert "python -m ci.public_release report-channels" in rollback_block
     assert "name: Execute release static musl ARM64" in text
     installer = (WORKFLOWS / "installer-check.yml").read_text(encoding="utf-8")
+    assert "# ci-plan: ci/installer_plan.py::InstallerPlan" in installer
     assert "candidate-build:" in installer
     assert "candidate-host:" in installer
     assert "candidate-aggregate:" in installer
     assert "public-host:" in installer
     assert "public-nixos:" in installer
     assert "public-distros:" in installer
-    assert "if: ${{ !cancelled() && github.event_name == 'pull_request' &&" in installer
-    assert "contains(github.event.pull_request.labels.*.name, 'ci-full')" in installer
-    assert "contains(github.event.pull_request.labels.*.name, 'ci:full')" in installer
+    assert "fromJSON(needs.plan.outputs.plan).run_candidate_lanes" in installer
     assert "build-installer:" not in text
     assert "clud-installer-ape" not in text
     assert "build-ape:" not in installer
     assert "ape-host:" not in installer
     assert "ape-core-tests:" not in installer
     assert "linux-distro:" not in installer
-    assert "source_ref: ${{ needs.preflight.outputs.candidate_sha }}" in text
-    assert "ref: ${{ needs.preflight.outputs.candidate_sha }}" in text
+    assert "source_ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).candidate_sha }}" in text
     assert "branches: [main]" not in text  # Main CI dispatches on an immutable tag ref.
 
 
@@ -193,27 +192,28 @@ def test_candidate_proof_is_bound_to_dispatch_title() -> None:
 def test_tag_push_runs_public_reusable_jobs_and_fails_if_they_skip() -> None:
     installer = (WORKFLOWS / "installer-check.yml").read_text(encoding="utf-8")
     release = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
-    # Reusable jobs inherit the caller's event (a tag push), so event_name
-    # cannot identify a workflow_call inside the called workflow.
     assert "github.event_name == 'workflow_call'" not in installer
     assert "github.event_name != 'workflow_call'" not in installer
     assert "candidate-acceptance-gate:" in release
     assert "released-acceptance-gate:" in release
     assert "needs.verify-candidate-installer.result" in release
     assert "needs.verify-published-installer.result" in release
+    expected_if = (
+        "if: ${{ always() && !cancelled() && needs.preflight.result == 'success' "
+        "&& fromJSON(needs.preflight.outputs.plan).run_full_ci_gate }}"
+    )
     for job in ("candidate-acceptance-gate", "released-acceptance-gate"):
         match = re.search(
-            rf"(?ms)^  {job}:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
+            rf"(?ms)^  {job}:\n(.*?)(?=^  [a-z#][a-z0-9-]*|\Z)",
             release,
         )
         assert match is not None
         block = match.group(1)
-        # Only Auto Release's notarize_only proof run (which publishes nothing) skips it.
-        assert "if: ${{ always() && !inputs.notarize_only }}" in block
+        assert expected_if in block
         if job == "candidate-acceptance-gate":
             assert 'run: test "$RESULT" = success' in block
         else:
-            assert "python -m ci.macos_provisioning_retry gate" in block
+            assert "ci.macos_provisioning_retry gate" in block
 
 
 def test_public_guest_evidence_capture_uses_runner_tools() -> None:

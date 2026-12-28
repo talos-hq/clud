@@ -136,15 +136,52 @@ def test_jsign_command_keeps_token_off_argv() -> None:
 
 
 def test_release_workflow_signs_windows_wheels_before_publish() -> None:
+    import yaml
+
+    from ci.build_target_plan import (
+        BuildProfile,
+        BuildStrategy,
+        BuildTargetPlanInput,
+        compute_build_target_plan,
+    )
+
     build = (WORKFLOWS / "_build-target.yml").read_text(encoding="utf-8")
     release = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
     assert "azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5" in build
     assert "client-secret" not in build
     sign_step = build.index("ci.sign_windows_release sign")
     assert build.index("name: Build wheel") < sign_step < build.index("name: Upload dist artifacts")
-    assert "github.event_name != 'pull_request'" in build
+    assert "fromJSON(steps.plan.outputs.plan).sign_windows_release" in build
+    assert not compute_build_target_plan(
+        BuildTargetPlanInput(
+            target="x86_64-pc-windows-msvc",
+            strategy=BuildStrategy.SOLDR,
+            profile=BuildProfile.DEV,
+            compile_bins=True,
+            bundle=False,
+            publish_bundle=True,
+            run_unit_tests=False,
+            wheel_artifact="wheels-windows-x64",
+            standalone_artifact="",
+            candidate_artifact="",
+            include_sdist=False,
+            sign_windows=True,
+            runner_labels="",
+            save_cache="false",
+            workflow_ref="talos-hq/clud/.github/workflows/ci.yml@refs/pull/1/merge",
+            repository="talos-hq/clud",
+            ref="refs/pull/1/merge",
+            event_name="pull_request",
+            runner_os="Linux",
+            runner_env="github-hosted",
+        )
+    ).sign_windows_release
     assert "sign-windows: ${{ contains(matrix.target, 'windows') }}" in release
     assert "id-token: write" in release
-    for job in ("publish-pypi", "publish-release"):
-        needs = release[release.index(f"  {job}:") :].split("needs:", 1)[1].split("\n", 1)[0]
-        assert "windows-signature-smoke" in needs, job
+    release_doc = yaml.safe_load(release)["jobs"]
+    for job, gate in (
+        ("publish-pypi", "pre-publish-pypi-gate"),
+        ("publish-release", "pre-publish-release-gate"),
+    ):
+        assert release_doc[job]["needs"] == gate, job
+        assert "windows-signature-smoke" in release_doc[gate]["needs"], (job, gate)

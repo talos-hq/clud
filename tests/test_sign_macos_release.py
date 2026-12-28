@@ -312,7 +312,8 @@ def test_release_workflow_signs_and_notarizes_macos_wheels_before_publish() -> N
     signer = _job(release, "sign-macos")
     assert "environment: release-signing" in signer
     assert "runs-on: ubuntu-24.04" in signer
-    assert "needs: [preflight, build]" in signer
+    assert "needs: pre-sign-gate" in signer
+    assert "needs: [preflight, build, build-static-musl]" in _job(release, "pre-sign-gate")
     assert f"artifact: [{', '.join(darwin)}]" in signer
     assert "python -m ci.sign_macos_release sign --dist-dir dist" in signer
     assert "overwrite: true" in signer
@@ -324,7 +325,10 @@ def test_release_workflow_signs_and_notarizes_macos_wheels_before_publish() -> N
     assert "environment: release-signing" in attest
     assert "runs-on: macos-15" in attest
     assert "timeout-minutes: 90" in attest
-    assert "needs: [preflight, sign-macos]" in attest
+    assert "needs: pre-smoke-gate" in attest
+    assert "needs: [preflight, release-matrix, build, sign-macos]" in _job(
+        release, "pre-smoke-gate"
+    )
     for artifact in darwin:
         assert f"name: {artifact}" in attest
     assert "python -m ci.sign_macos_release notarize --dist-dir dist" in attest
@@ -333,14 +337,15 @@ def test_release_workflow_signs_and_notarizes_macos_wheels_before_publish() -> N
     for name in (*sign.CERT_SECRETS, *sign.NOTARY_SECRETS):
         assert f"{name}: ${{{{ secrets.{name} }}}}" in attest
     assert "APPLE_API" not in release
-    assert "needs: [preflight, release-matrix, build, sign-macos]" in release
-    for job in ("publish-pypi", "publish-release"):
-        body = release[release.index(f"  {job}:") :]
-        needs = body.split("needs:", 1)[1].split("\n", 1)[0]
-        condition = body.split("    if: >-", 1)[1].split("    runs-on:", 1)[0]
+    for job, gate_job in (
+        ("publish-pypi", "pre-publish-pypi-gate"),
+        ("publish-release", "pre-publish-release-gate"),
+    ):
+        gate_body = _job(release, gate_job)
+        needs = gate_body.split("needs:", 1)[1].split("\n", 1)[0]
         for proof in ("sign-macos", "macos-release-attest"):
             assert proof in needs, job
-            assert f"needs.{proof}.result == 'success'" in condition, job
+        assert f"needs: {gate_job}" in _job(release, job)
     # Only the signing chain declares the secrets environment.
     holders = [
         name
@@ -354,10 +359,11 @@ def test_release_workflow_signs_and_notarizes_macos_wheels_before_publish() -> N
         assert name not in build
 
 
-# Jobs a notarize_only proof run executes. Every other job must be skipped.
+# Jobs a notarize_only proof run executes (plus Stage-1 forge-quick gate evaluators).
 PROOF_JOBS = {
     "preflight",
     "release-matrix",
+    "pool-release",
     "build",
     "sign-macos",
     "macos-release-attest",
@@ -371,27 +377,20 @@ def test_notarize_only_proof_run_publishes_nothing() -> None:
     jobs = re.findall(r"^  ([a-z0-9-]+):$", release.split("\njobs:\n", 1)[1], re.MULTILINE)
     assert set(PROOF_JOBS) <= set(jobs)
     for name in jobs:
-        body = _job(release, name)
-        if name in PROOF_JOBS:
+        if name in PROOF_JOBS or name.endswith("-gate"):
             continue
-        # A job runs in the proof run only when it opts out of the implicit
-        # success() check (always()); every such job names the input. Jobs
-        # without always() are skipped because the gate they need is skipped.
-        if "always()" in body.split("    steps:", 1)[0]:
-            assert "!inputs.notarize_only" in body, name
-        else:
-            assert re.search(r"needs: .*(full-ci-gate|build-static-musl)", body) or (
-                "if: ${{ !inputs.notarize_only }}" in body
-            ), name
-    gate = _job(release, "full-ci-gate")
-    assert "if: ${{ !inputs.notarize_only }}" in gate
-    # The build may follow a skipped gate only in notarize_only mode.
-    for name in ("release-matrix", "build"):
+        body = _job(release, name)
+        # Every non-proof consumer job is gated by a typed Stage-1 gate or its
+        # direct non-proof predecessor (`deploy-install-site` -> `build-install-site`).
         assert (
-            "needs.full-ci-gate.result == 'success' || "
-            "(inputs.notarize_only && needs.full-ci-gate.result == 'skipped')"
-        ) in _job(release, name)
-    assert "--release ${{ inputs.notarize_only && '--macos-only' || '' }}" in release
+            "fromJSON(needs." in body or "needs.build-install-site.result == 'success'" in body
+        ), name
+    gate = _job(release, "full-ci-gate")
+    assert "if: ${{ fromJSON(needs.preflight.outputs.plan).run_full_ci_gate }}" in gate
+    assert (
+        "--release ${{ fromJSON(needs.pre-matrix-gate.outputs.plan).matrix_macos_only_flag }}"
+        in release
+    )
     assert "clud-notarize-proof-" in release
 
 
@@ -404,7 +403,7 @@ def test_release_packages_and_gates_the_stapled_macos_installer() -> None:
     """#2863 + #3423: universal binary + stapled dmg gated offline in consolidated macos-15 job."""
     release = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
     attest = _job(release, "macos-release-attest")
-    assert "needs: [preflight, sign-macos]" in attest
+    assert "needs: pre-smoke-gate" in attest
     assert "runs-on: macos-15" in attest
     assert "environment: release-signing" in attest
     assert "python -m ci.macos_package build --dist-dir dist --out-dir macos-installer" in attest
