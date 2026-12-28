@@ -52,6 +52,133 @@ fn bodies(frames: &[String]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[test]
+fn native_search_merges_replayed_sources_and_late_citations_once() {
+    let call = json!({"type":"web_search_call", "id":"ws_1", "status":"completed",
+        "action":{"type":"search","query":"rust", "sources":[
+            {"type":"url","url":"https://example.org/a"},
+            {"type":"url","url":"javascript:bad"}]}});
+    let citation = json!({"type":"url_citation","url":"https://example.org/a","title":"A"});
+    let stream = [
+        upstream("response.output_item.done", json!({"item":call})),
+        upstream(
+            "response.output_text.annotation.added",
+            json!({"annotation":citation}),
+        ),
+        upstream(
+            "response.completed",
+            json!({"response":{"output":[call,
+            {"type":"message","content":[{"type":"output_text","annotations":[citation,
+                {"type":"url_citation","url":"https://example.org/b","title":"B"}]}]}]}}),
+        ),
+    ]
+    .concat();
+    let frames = bodies(&run(&stream, 1));
+    let blocks: Vec<_> = frames
+        .iter()
+        .filter_map(|v| v.get("content_block"))
+        .collect();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "server_tool_use");
+    assert_eq!(blocks[0]["name"], "web_search");
+    assert_eq!(blocks[1]["type"], "web_search_tool_result");
+    assert_eq!(blocks[1]["tool_use_id"], blocks[0]["id"]);
+    assert_eq!(blocks[1]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(blocks[1]["content"][0]["title"], "A");
+    assert_eq!(blocks[1]["content"][1]["url"], "https://example.org/b");
+    assert_eq!(frames[2]["delta"]["partial_json"], r#"{"query":"rust"}"#);
+    assert_eq!(frames[frames.len() - 2]["delta"]["stop_reason"], "end_turn");
+}
+
+#[test]
+fn search_only_emits_citation_results_before_the_answer_without_replay() {
+    let mut translator = StreamTranslator::new("m", "msg");
+    translator.search.only = true;
+    let message = json!({"type":"message","content":[{"type":"output_text","text":"Found it",
+        "annotations":[{"type":"url_citation","url":"https://example.org/","title":"Example"}]}]});
+    let stream = [
+        upstream("response.output_text.delta", json!({"delta":"Found it"})),
+        upstream("response.output_item.done",json!({"item":message})),
+        upstream("response.completed",json!({"response":{"output":[
+            {"type":"web_search_call","id":"ws_2","status":"completed","action":{"query":"example"}}, message]}})),
+    ].concat();
+    let frames: Vec<_> = FrameDecoder::new()
+        .push(stream.as_bytes())
+        .iter()
+        .flat_map(|frame| translator.push(frame))
+        .collect();
+    assert_eq!(frames.concat().matches("Found it").count(), 1);
+    let values = bodies(&frames);
+    assert_eq!(
+        values[4]["content_block"]["content"][0]["url"],
+        "https://example.org/"
+    );
+    assert_eq!(values[7]["delta"]["text"], "Found it");
+}
+
+#[test]
+fn search_only_does_not_pass_prose_off_as_search_results() {
+    for output in [
+        json!([]),
+        json!([{"type":"web_search_call","id":"ws_1","status":"failed"}]),
+    ] {
+        let mut translator = StreamTranslator::new("m", "msg");
+        translator.search.only = true;
+        let stream = [
+            upstream(
+                "response.output_text.delta",
+                json!({"delta":"unverified answer"}),
+            ),
+            upstream("response.completed", json!({"response":{"output":output}})),
+        ]
+        .concat();
+        let frames: Vec<_> = FrameDecoder::new()
+            .push(stream.as_bytes())
+            .iter()
+            .flat_map(|frame| translator.push(frame))
+            .collect();
+        assert!(!frames.concat().contains("unverified answer"));
+        assert_eq!(
+            bodies(&frames)[4]["content_block"]["content"]["type"],
+            "web_search_tool_result_error"
+        );
+    }
+}
+
+#[test]
+fn search_only_suppresses_refusal_frames_and_incomplete_calls() {
+    let refusal_stream = [
+        upstream(
+            "response.refusal.delta",
+            json!({"delta": "I cannot browse the web right now"}),
+        ),
+        upstream(
+            "response.refusal.done",
+            json!({"refusal": "I cannot browse the web right now"}),
+        ),
+        upstream(
+            "response.completed",
+            json!({"response": {"output": [{"type": "web_search_call", "id": "ws_inc", "status": "incomplete"}]}}),
+        ),
+    ]
+    .concat();
+    let mut translator = StreamTranslator::new("m", "msg");
+    translator.search.only = true;
+    let frames: Vec<_> = FrameDecoder::new()
+        .push(refusal_stream.as_bytes())
+        .iter()
+        .flat_map(|frame| translator.push(frame))
+        .collect();
+    assert!(!frames.concat().contains("cannot browse"));
+    let blocks: Vec<_> = bodies(&frames)
+        .into_iter()
+        .filter_map(|v| v.get("content_block").cloned())
+        .collect();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1]["type"], "web_search_tool_result");
+    assert_eq!(blocks[1]["content"]["type"], "web_search_tool_result_error");
+}
+
 fn text_stream() -> String {
     [
         upstream("response.created", json!({})),

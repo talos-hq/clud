@@ -223,6 +223,263 @@ struct ThinkingState {
 mod error;
 pub use error::{Category, ErrorCode, InBandFailure, ProviderKind};
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchSource {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchAnnotation {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchPart {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    annotations: Option<Vec<SearchAnnotation>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchAction {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    queries: Option<Vec<String>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    sources: Option<Vec<SearchSource>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchItem {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    action: Option<SearchAction>,
+    #[serde(default)]
+    content: Option<Vec<SearchPart>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    output: Option<Vec<SearchItem>>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SearchEvent {
+    #[serde(default)]
+    output_index: Option<u64>,
+    #[serde(default)]
+    item: Option<SearchItem>,
+    #[serde(default)]
+    annotation: Option<SearchAnnotation>,
+    #[serde(default)]
+    part: Option<SearchPart>,
+    #[serde(default)]
+    annotations: Option<Vec<SearchAnnotation>>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    response: Option<SearchResponse>,
+}
+
+#[derive(Debug, Default)]
+struct SearchCall {
+    id: String,
+    query: String,
+    completed: bool,
+    urls: Vec<String>,
+}
+
+/// Sources can arrive on the call, but their titles often only arrive on the
+/// following message. Collect through response.completed before closing results.
+#[derive(Debug, Default)]
+struct WebSearch {
+    only: bool,
+    calls: Vec<SearchCall>,
+    citations: Vec<String>,
+    titles: HashMap<String, String>,
+    answer: String,
+}
+
+impl WebSearch {
+    fn link(&mut self, url_raw: Option<&str>, title: Option<&str>) -> Option<String> {
+        let raw = url_raw?.trim();
+        let url = url::Url::parse(raw).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return None;
+        }
+        if let Some(title) = title.filter(|s| !s.is_empty()) {
+            self.titles.insert(raw.to_owned(), title.to_owned());
+        }
+        Some(raw.to_owned())
+    }
+
+    fn annotation(&mut self, annotation: &SearchAnnotation) {
+        if annotation.kind == "url_citation" {
+            if let Some(url) = self.link(annotation.url.as_deref(), annotation.title.as_deref()) {
+                self.citations.push(url);
+            }
+        }
+    }
+
+    fn annotations(&mut self, annotations: Option<&[SearchAnnotation]>) {
+        for annotation in annotations.into_iter().flatten() {
+            self.annotation(annotation);
+        }
+    }
+
+    fn item(&mut self, item: &SearchItem, index: u64) {
+        if item.kind == "message" {
+            for part in item.content.as_deref().into_iter().flatten() {
+                self.annotations(part.annotations.as_deref());
+            }
+            return;
+        }
+        if item.kind != "web_search_call" {
+            return;
+        }
+        let id = item.id.clone().unwrap_or_else(|| format!("ws_{index}"));
+        let urls: Vec<_> = item
+            .action
+            .as_ref()
+            .and_then(|action| action.sources.as_deref())
+            .into_iter()
+            .flatten()
+            .filter_map(|s| self.link(s.url.as_deref(), s.title.as_deref()))
+            .collect();
+        let slot = self
+            .calls
+            .iter()
+            .position(|c| c.id == id)
+            .unwrap_or_else(|| {
+                self.calls.push(SearchCall {
+                    id,
+                    ..Default::default()
+                });
+                self.calls.len() - 1
+            });
+        let call = &mut self.calls[slot];
+        if let Some(status) = item.status.as_deref() {
+            call.completed = status == "completed";
+        }
+        if let Some(action) = item.action.as_ref() {
+            if let Some(query) = action
+                .query
+                .as_deref()
+                .or_else(|| {
+                    action
+                        .queries
+                        .as_deref()
+                        .and_then(|q| q.first())
+                        .map(String::as_str)
+                })
+                .or(action.url.as_deref())
+            {
+                call.query = query.to_owned();
+            }
+        }
+        call.urls.extend(urls);
+    }
+
+    fn observe(&mut self, kind: &str, data: &str) -> bool {
+        if self.only && matches!(kind, "response.refusal.delta" | "response.refusal.done") {
+            return true;
+        }
+        let relevant = matches!(
+            kind,
+            "response.output_item.added"
+                | "response.output_item.done"
+                | "response.output_text.annotation.added"
+                | "response.content_part.done"
+                | "response.output_text.done"
+                | "response.completed"
+                | "response.incomplete"
+        ) || (self.only && kind == "response.output_text.delta");
+        if !relevant {
+            return false;
+        }
+        let Ok(event) = serde_json::from_str::<SearchEvent>(data) else {
+            return false;
+        };
+        match kind {
+            "response.output_item.added" | "response.output_item.done" => {
+                if let Some(item) = event.item.as_ref() {
+                    self.item(item, event.output_index.unwrap_or_default());
+                    if self.only && item.kind == "message" && kind == "response.output_item.done" {
+                        if self.answer.is_empty() {
+                            self.answer = item
+                                .content
+                                .as_deref()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|p| p.text.as_deref())
+                                .collect();
+                        }
+                        return true;
+                    }
+                }
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(annotation) = event.annotation.as_ref() {
+                    self.annotation(annotation);
+                }
+            }
+            "response.content_part.done" => {
+                if let Some(part) = event.part.as_ref() {
+                    self.annotations(part.annotations.as_deref());
+                }
+            }
+            "response.output_text.done" => {
+                self.annotations(event.annotations.as_deref());
+                if self.only && self.answer.is_empty() {
+                    if let Some(text) = event.text {
+                        self.answer = text;
+                    }
+                }
+            }
+            "response.output_text.delta" if self.only => {
+                if let Some(delta) = event.delta.as_deref() {
+                    self.answer.push_str(delta);
+                }
+                return true;
+            }
+            "response.completed" | "response.incomplete" => {
+                for (index, item) in event
+                    .response
+                    .as_ref()
+                    .and_then(|r| r.output.as_deref())
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    self.item(item, index as u64);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
 /// Responses events -> Anthropic events.
 ///
 /// Emits complete SSE frames as strings so the caller can write and flush each
@@ -237,6 +494,7 @@ pub struct StreamTranslator {
     text_indices: HashMap<(i64, i64), u32>,
     open_blocks: Vec<u32>,
     calls: Vec<CallState>,
+    search: WebSearch,
     /// Upstream events do not all carry the same identifier, so a call is
     /// reachable by output index, call id, or item id.
     aliases: HashMap<String, usize>,
@@ -276,6 +534,7 @@ impl StreamTranslator {
             text_indices: HashMap::new(),
             open_blocks: Vec::new(),
             calls: Vec::new(),
+            search: WebSearch::default(),
             aliases: HashMap::new(),
             thinking: None,
             saw_tool_call: false,
@@ -294,10 +553,16 @@ impl StreamTranslator {
         }
     }
 
-    /// Supply the shortening map produced by the request translator.
-    pub fn with_tool_names(mut self, tool_names: HashMap<String, String>) -> Self {
-        self.tool_names = tool_names;
-        self
+    pub fn for_request(
+        request: &codex_translate::ResponsesRequest,
+        message_id: &str,
+        tool_names: HashMap<String, String>,
+    ) -> Self {
+        let mut translator = Self::new(&request.model, message_id);
+        translator.tool_names = tool_names;
+        translator.search.only =
+            matches!(request.tools.as_deref(), Some([tool]) if tool.kind == "web_search");
+        translator
     }
 
     /// Terminal Responses usage in the provider's native accounting
@@ -320,21 +585,20 @@ impl StreamTranslator {
         if self.finished {
             return Vec::new();
         }
-        let value: serde_json::Value = match serde_json::from_str(&frame.data) {
-            Ok(value) => value,
-            // `[DONE]` sentinels and other non-JSON payloads carry nothing to
-            // translate; they are not errors.
-            Err(_) => return Vec::new(),
+        // Ignore non-JSON sentinels (`[DONE]`). Search-only text/refusals are
+        // buffered until we know whether the provider actually ran a search.
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+            return Vec::new();
         };
-        let kind = value
-            .get("type")
-            .and_then(serde_json::Value::as_str)
+        let kind = value["type"]
+            .as_str()
             .or(frame.event.as_deref())
-            .unwrap_or("")
-            .to_string();
-
+            .unwrap_or("");
+        if self.search.observe(kind, &frame.data) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        match kind.as_str() {
+        match kind {
             "response.created" | "response.in_progress" => self.ensure_started(&mut out),
 
             "response.output_text.delta" | "response.refusal.delta" => {
@@ -354,7 +618,7 @@ impl StreamTranslator {
             "response.content_part.done"
             | "response.output_text.done"
             | "response.refusal.done" => {
-                self.handle_text_part_done(&kind, &value, &mut out);
+                self.handle_text_part_done(kind, &value, &mut out);
             }
 
             // --- reasoning -------------------------------------------------
@@ -480,7 +744,7 @@ impl StreamTranslator {
             "response.completed" | "response.incomplete" => {
                 self.absorb_usage(&value);
                 if self.stop_reason.is_none() {
-                    self.stop_reason = Some(map_stop_reason(&kind, &value, self.saw_tool_call));
+                    self.stop_reason = Some(map_stop_reason(kind, &value, self.saw_tool_call));
                 }
                 out.extend(self.finish());
             }
@@ -504,6 +768,7 @@ impl StreamTranslator {
         for index in std::mem::take(&mut self.open_blocks) {
             out.push(content_block_stop_frame(index));
         }
+        self.finish_search(&mut out);
         let stop_reason = self.stop_reason.clone().unwrap_or_else(|| {
             if self.saw_tool_call {
                 "tool_use".to_string()
@@ -535,6 +800,58 @@ impl StreamTranslator {
         ));
         self.finished = true;
         out
+    }
+
+    fn finish_search(&mut self, out: &mut Vec<String>) {
+        use serde_json::json;
+        let mut search = std::mem::take(&mut self.search);
+        if search.only && search.calls.is_empty() {
+            // A text-only completion is not evidence that a search ran.
+            search.calls.push(SearchCall {
+                id: self.message_id.clone(),
+                ..Default::default()
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some(last) = search.calls.iter_mut().rev().find(|call| call.completed) {
+            // Message citations have no call ID. Append only previously unseen
+            // links to the final successful call, after its own sources.
+            last.urls.extend(search.citations);
+        } else {
+            search.answer.clear();
+        }
+        for call in search.calls {
+            let id = sanitize_tool_id(&format!("srvtoolu_{}", call.id));
+            let content = if call.completed {
+                serde_json::Value::Array(call.urls.into_iter().filter(|url|seen.insert(url.clone())).map(|url| {
+                    let title = search.titles.get(&url).unwrap_or(&url);
+                    json!({"type":"web_search_result", "url":url,"title":title, "encrypted_content":"", "page_age":null})
+                }).collect())
+            } else {
+                json!({"type":"web_search_tool_result_error", "error_code":"unavailable"})
+            };
+            let index = self.allocate_index();
+            out.push(anthropic_frame("content_block_start", json!({
+                "type":"content_block_start", "index":index,
+                "content_block":{"type":"server_tool_use","name":"web_search","id":id,"input":{}}
+            })));
+            out.push(anthropic_frame("content_block_delta",json!({
+                "type":"content_block_delta", "index":index,
+                "delta":{"type":"input_json_delta","partial_json":json!({"query":call.query}).to_string()}
+            })));
+            out.push(content_block_stop_frame(index));
+            let index = self.allocate_index();
+            out.push(anthropic_frame("content_block_start",json!({
+                "type":"content_block_start", "index":index,
+                "content_block":{"type":"web_search_tool_result","tool_use_id":id,"content":content}
+            })));
+            out.push(content_block_stop_frame(index));
+        }
+        if !search.answer.is_empty() {
+            let index = self.ensure_text_block((-1, -1), out);
+            out.push(text_delta_frame(index, &search.answer));
+            self.close_block(index, out);
+        }
     }
 
     /// Terminate with a sanitized error.

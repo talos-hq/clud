@@ -572,7 +572,7 @@ impl MessageAggregator {
                     entry.block["signature"] = serde_json::json!(signature);
                 }
             }
-            Some("tool_use") if !json.is_empty() => {
+            Some("tool_use" | "server_tool_use") if !json.is_empty() => {
                 entry.block["input"] = serde_json::from_str(&json).unwrap_or(serde_json::json!({}));
             }
             _ => {}
@@ -1301,7 +1301,6 @@ impl<C: CredentialSource> Pipeline<C> {
         sink: &mut dyn FnMut(&str) -> Result<(), UpstreamError>,
         tool_names: std::collections::HashMap<String, String>,
     ) -> Result<AttemptOutcome, PipelineError> {
-        let model = request.model.clone();
         let upstream_body = if let Some(input) = upstream_input {
             let mut request = serde_json::to_value(request).map_err(|error| {
                 PipelineError::Translate(TranslateError::Invalid(error.to_string()))
@@ -1316,7 +1315,7 @@ impl<C: CredentialSource> Pipeline<C> {
             })?
         };
         let mut decoder = FrameDecoder::new();
-        let mut translator = StreamTranslator::new(model, message_id).with_tool_names(tool_names);
+        let mut translator = StreamTranslator::for_request(request, message_id, tool_names);
         let mut output_items = Vec::new();
         let mut completed = false;
         let mut response_incomplete = false;
