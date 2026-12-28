@@ -1,7 +1,6 @@
 """Recovery retains source, asset and acceptance gates; it never republishes bytes."""
 
 import os
-import textwrap
 from copy import deepcopy
 from pathlib import Path
 
@@ -262,11 +261,15 @@ def provenance_repo(tmp_path):
     git("commit", "-m", "production change")
     production = git("rev-parse", "HEAD")
     git("checkout", "--detach", source)
-    text = Path(".github/workflows/ci.yml").read_text()
-    block = text.split("      - name: Verify source and workflow provenance", 1)[1].split(
-        "      - name: Set up Python", 1
-    )[0]
-    script = textwrap.dedent(block.split("        run: |\n", 1)[1])
+    import yaml
+
+    doc = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    step = next(
+        s
+        for s in doc["jobs"]["static"]["steps"]
+        if s.get("name") == "Verify source and workflow provenance"
+    )
+    script = str(step["run"])
     env.update(
         SOURCE_REF=source,
         EVENT_SHA=harness,
