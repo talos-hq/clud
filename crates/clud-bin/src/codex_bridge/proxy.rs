@@ -325,18 +325,14 @@ pub(super) fn strip_advisor_capability(
 /// Unified token counting has one Anthropic-compatible contract: ordinary
 /// Claude model IDs proxy upstream, while synthetic provider routes return an
 /// explicit 404 so Claude Code falls back to its documented local estimation.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn serve_unified_count_tokens(
     stream: &mut BridgeSocket,
-    config: &BridgeConfig,
-    shutdown: &AtomicBool,
-    conversations: &ConversationStore,
+    connection: &ConnectionContext<'_>,
     body: &[u8],
     conversation_key: &ConversationKey,
     headers: &[(String, String)],
-    cache_health: &SharedCacheHealth,
 ) {
-    let GatewayMode::Unified(unified) = &config.gateway_mode else {
+    let GatewayMode::Unified(unified) = &connection.config.gateway_mode else {
         unreachable!("unified token-count dispatch is guarded by the caller");
     };
     let request: serde_json::Value = match serde_json::from_slice(body) {
@@ -357,6 +353,7 @@ pub(super) fn serve_unified_count_tokens(
         return;
     }
     if catalog.is_some() {
+        record_token_counting_unsupported(connection.log);
         let response = br#"{"error":{"type":"not_found_error","message":"token counting is not supported for this unified provider route"}}"#;
         let _ = write_response(stream, 404, "application/json", response, false);
         return;
@@ -367,8 +364,8 @@ pub(super) fn serve_unified_count_tokens(
     serve_unified_anthropic_proxy(
         stream,
         UnifiedAnthropicProxyRequest {
-            config,
-            conversations,
+            config: connection.config,
+            conversations: connection.conversations,
             conversation_key,
             route: ConversationRoute::Claude,
             selected_route: ConversationRoute::Claude,
@@ -377,11 +374,11 @@ pub(super) fn serve_unified_count_tokens(
             body,
             headers,
             injected_api_key: None,
-            idle_timeout: config.stream_idle_timeout,
-            shutdown,
+            idle_timeout: connection.config.stream_idle_timeout,
+            shutdown: connection.shutdown,
             probe: false,
-            cache_health,
-            status_usage: &config.status_usage,
+            cache_health: connection.cache_health,
+            status_usage: &connection.config.status_usage,
             redaction: unified.redactor_for(ModelProvider::Claude, Some(model)),
             chat: None,
         },

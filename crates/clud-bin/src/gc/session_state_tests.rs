@@ -56,6 +56,19 @@ fn a_log_of_pure_ambient_chatter_is_ambient() {
 }
 
 #[test]
+fn catalog_advertised_and_token_counting_unsupported_classify_as_ambient() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let body = [
+        r#"{"ts_ms":1,"event":"catalog_advertised","model_ids":["gpt-5.4"]}"#,
+        r#"{"ts_ms":2,"event":"token_counting_unsupported","downstream_status":404}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let dir = session(tmp.path(), "1__1", Some(&body));
+    assert_eq!(classify(&dir), Retention::Ambient);
+}
+
+#[test]
 fn one_non_ambient_record_makes_the_whole_log_notable() {
     let tmp = TemporaryDirectory::new().unwrap();
     let body = ambient_log() + r#"{"ts_ms":4,"event":"model_refused","model":"gpt-9"}"#;

@@ -10362,3 +10362,127 @@ fn error_type_for_and_http_status_preserve_provider_kind_distinctions() {
         Some(RouteVerdict::ProviderFault)
     );
 }
+
+#[derive(serde::Deserialize)]
+struct CountTokensErrorResponse {
+    error: AnthropicErrorBody,
+}
+
+#[derive(serde::Deserialize)]
+struct AmbientBridgeLogLine {
+    ts_ms: u64,
+    event: String,
+    downstream_status: Option<u16>,
+}
+
+fn parse_ambient_bridge_lines(text: &str) -> Vec<AmbientBridgeLogLine> {
+    text.lines()
+        .map(|line| serde_json::from_str::<AmbientBridgeLogLine>(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn codex_count_tokens_404_is_ambient_and_keeps_log_non_notable() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(BridgeConfig::default().with_log_path(log_path.clone())).unwrap();
+    let token = bridge.bearer_token().to_string();
+
+    let response = request(
+        bridge.socket_addr(),
+        &authorized("POST", "/v1/messages/count_tokens", &token, "{}"),
+    );
+    assert_eq!(status(&response), 404, "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    let parsed: CountTokensErrorResponse =
+        serde_json::from_str(body).expect("documented DD-043 JSON error body");
+    assert_eq!(parsed.error.kind, "not_found_error");
+    assert_eq!(
+        parsed.error.message,
+        "token counting is not supported by the Codex bridge"
+    );
+
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(
+        !lock_log(log).unwrap().has_notable_records(),
+        "DD-043 count_tokens 404 in Codex mode must not mark BridgeLog notable"
+    );
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!text.contains(r#""event":"request_rejected""#), "{text}");
+    let lines = parse_ambient_bridge_lines(&text);
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].ts_ms > 0, "{text}");
+    assert_eq!(lines[0].event, "token_counting_unsupported");
+    assert_eq!(lines[0].downstream_status, Some(404));
+    assert_eq!(
+        crate::gc::session_state::classify(tmp.path()),
+        crate::gc::session_state::Retention::Ambient,
+        "Codex count_tokens 404 alone must retain as Retention::Ambient"
+    );
+}
+
+#[test]
+fn unified_synthetic_count_tokens_404_is_ambient_and_keeps_log_non_notable() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(unified_test_bridge_config(log_path.clone())).unwrap();
+    let token = bridge.bearer_token().to_string();
+
+    let models = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "GET",
+            "/v1/models?limit=1000",
+            "native-claude-credential",
+            "",
+            &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+        ),
+    );
+    assert_eq!(status(&models), 200, "{models}");
+
+    let response = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages/count_tokens",
+            "native-claude-credential",
+            r#"{"model":"clud-claude-kimi-k3","messages":[{"role":"user","content":"hi"}]}"#,
+            &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+        ),
+    );
+    assert_eq!(status(&response), 404, "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    let parsed: CountTokensErrorResponse =
+        serde_json::from_str(body).expect("documented DD-043 JSON error body");
+    assert_eq!(parsed.error.kind, "not_found_error");
+    assert_eq!(
+        parsed.error.message,
+        "token counting is not supported for this unified provider route"
+    );
+
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(
+        !lock_log(log).unwrap().has_notable_records(),
+        "DD-043 count_tokens 404 in Unified mode must not mark BridgeLog notable"
+    );
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!text.contains(r#""event":"request_rejected""#), "{text}");
+    let lines = parse_ambient_bridge_lines(&text);
+    let count_tokens_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.event == "token_counting_unsupported")
+        .collect();
+    assert_eq!(count_tokens_lines.len(), 1, "{text}");
+    assert!(count_tokens_lines[0].ts_ms > 0, "{text}");
+    assert_eq!(count_tokens_lines[0].downstream_status, Some(404));
+    assert_eq!(
+        crate::gc::session_state::classify(tmp.path()),
+        crate::gc::session_state::Retention::Ambient,
+        "catalog_advertised + token_counting_unsupported must retain as Retention::Ambient"
+    );
+}

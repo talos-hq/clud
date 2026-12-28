@@ -1473,7 +1473,7 @@ fn route_count_tokens(
     conversation_key: &ConversationKey,
 ) {
     if !matches!(connection.config.gateway_mode, GatewayMode::Unified(_)) {
-        record_rejection(connection.log, 404, "token_counting_unsupported");
+        record_token_counting_unsupported(connection.log);
         let _ = write_response(
             stream,
             404,
@@ -1486,16 +1486,7 @@ fn route_count_tokens(
     let Some(body) = read_request_body(stream, connection, parsed, "request_body") else {
         return;
     };
-    serve_unified_count_tokens(
-        stream,
-        connection.config,
-        connection.shutdown,
-        connection.conversations,
-        &body,
-        conversation_key,
-        &parsed.headers,
-        connection.cache_health,
-    );
+    serve_unified_count_tokens(stream, connection, &body, conversation_key, &parsed.headers);
 }
 
 /// `POST /v1/messages`: one model turn, through the unified gateway or the
@@ -4838,6 +4829,24 @@ fn record_admission_queued(log: Option<&SharedBridgeLog>) {
             log.record_ambient(serde_json::json!({
                 "ts_ms": unix_ms(),
                 "event": "admission_queued",
+            }))
+        });
+    }
+}
+
+/// Record an intentional DD-043 HTTP 404 on `POST /v1/messages/count_tokens`
+/// for synthetic provider routes that do not support token counting (#3587).
+///
+/// Recorded as ambient context rather than a notable rejection so Claude Code's
+/// expected fallback to its local token estimator does not trigger the shutdown
+/// notable-log hint or promote otherwise healthy sessions to notable retention.
+fn record_token_counting_unsupported(log: Option<&SharedBridgeLog>) {
+    if let Some(log) = log {
+        with_log(log, |log| {
+            log.record_ambient(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "token_counting_unsupported",
+                "downstream_status": 404,
             }))
         });
     }

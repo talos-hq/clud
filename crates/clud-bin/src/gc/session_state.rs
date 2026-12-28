@@ -61,6 +61,9 @@ const AMBIENT_EVENTS: &[&str] = &[
     "catalog_advertised",
     // #1007: a `/model` pick the bridge served with the launch selection.
     "model_substituted",
+    // #3587: intentional DD-043 404 on `/v1/messages/count_tokens` so Claude
+    // Code falls back to its local token estimator.
+    "token_counting_unsupported",
 ];
 
 /// Read-only view of [`AMBIENT_EVENTS`], so the daemon-side drift test can
