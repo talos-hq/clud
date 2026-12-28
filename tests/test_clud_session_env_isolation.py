@@ -41,6 +41,7 @@ def test_session_vars_are_scrubbed(name: str) -> None:
         "CLUD_TEST_BLOCK_BAD_CMD_BINARY",
         "CLUD_HARNESS_CLUD",
         "CLUD_INTEGRATION_TESTS",
+        "CLUD_PYTEST_WORKERS",
         "CLUD_REAL_CLAUDE_TESTS",
         "CLUD_USE_SOLDR_SHIMS",
         "CLUD_NO_UNLOCK",

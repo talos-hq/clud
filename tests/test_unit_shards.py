@@ -411,3 +411,50 @@ def test_the_reusable_workflow_forwards_the_shard() -> None:
     assert '--shard "$SHARD"' in text
     # Matrix shards upload concurrently; a shared artifact name would collide.
     assert "inputs.shard != 'all'" in text
+
+
+def test_shard_plugin_announces_marker_and_filters_under_xdist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3565: controller hook must emit applied_marker so shard_filter_held passes under -n."""
+    import os
+
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    suite_dir = tmp_path / "suite"
+    suite_dir.mkdir()
+    ran_log = tmp_path / "ran.txt"
+    for name in ("test_alpha.py", "test_beta.py", "test_gamma.py", "test_delta.py"):
+        (suite_dir / name).write_text(
+            f"from pathlib import Path\n\n"
+            f"def test_ok():\n"
+            f"    with Path({str(ran_log)!r}).open('a', encoding='utf-8') as f:\n"
+            f"        f.write({name!r} + '\\n')\n",
+            encoding="utf-8",
+        )
+
+    rc = run_bundle.run_pytest(
+        "not integration",
+        dict(os.environ),
+        [
+            "-p",
+            "ci.pytest_shard",
+            SHARD_OPTION,
+            "1/2",
+            "-n",
+            "2",
+            "--dist",
+            "worksteal",
+            "-o",
+            "addopts=",
+            str(suite_dir),
+        ],
+        suite="unit",
+    )
+    assert rc == 0
+    assert shard_was_applied("1/2", "unit")
+    assert run_bundle.shard_filter_held(parse_shard("py1of2"), "unit")
+
+    ran_files = set(ran_log.read_text(encoding="utf-8").splitlines())
+    assert 0 < len(ran_files) < 4, f"expected shard 1/2 to run a strict subset, got {ran_files}"
+    log_text = run_bundle.pytest_log_path("unit").read_text(encoding="utf-8")
+    assert log_text.count(applied_marker("1/2")) == 1

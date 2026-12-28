@@ -131,3 +131,52 @@ def test_prepare_pytest_binaries_builds_clud_without_installed_script(
     assert guard.samefile(clud)
     assert env["CLUD_TEST_MOCK_AGENT_BINARY"] == str(mock_agent)
     assert captured == [["cargo", "build", "-p", "clud", "-p", "mock-agent", "-p", "daemon-stub"]]
+
+
+def test_run_host_tier_passes_xdist_args_before_caller_args(monkeypatch) -> None:
+    """Tier 0 pytest uses shared pytest_xdist_args and lets caller flags override."""
+    captured: list[list[str]] = []
+
+    monkeypatch.setattr(ci_test, "_cargo", lambda sub, env=None: ["cargo", *sub])
+    monkeypatch.setattr(ci_test.tracked_files, "snapshot", lambda root: None)
+    monkeypatch.setattr(ci_test, "run", lambda cmd, env=None: captured.append(list(cmd)) or 0)
+
+    assert ci_test.run_host_tier({"CLUD_PYTEST_WORKERS": "4"}, ["-k", "smoke"]) == 0
+    pytest_cmd = captured[-1]
+    assert pytest_cmd[pytest_cmd.index("-n") + 1] == "4"
+    assert pytest_cmd[pytest_cmd.index("--dist") + 1] == "worksteal"
+    assert pytest_cmd.index("-n") < pytest_cmd.index("-k")
+
+    assert ci_test.run_host_tier({"CLUD_PYTEST_WORKERS": "1"}, ["-k", "smoke"]) == 0
+    assert "-n" not in captured[-1]
+
+
+def test_run_suites_passes_xdist_args_to_unit_and_integration(monkeypatch) -> None:
+    """Unit and integration pytest lanes in ci/test.py both apply pytest_xdist_args."""
+    unit_cmds: list[list[str]] = []
+    int_cmds: list[list[str]] = []
+
+    monkeypatch.setattr(ci_test, "_prepare_pytest_binaries", lambda env, **kw: dict(env))
+    monkeypatch.setattr(ci_test, "_cargo", lambda sub, env=None: ["cargo", *sub])
+    monkeypatch.setattr(ci_test.tracked_files, "snapshot", lambda root: None)
+    monkeypatch.setattr(ci_test, "run", lambda cmd, env=None: unit_cmds.append(list(cmd)) or 0)
+
+    class _Done:
+        returncode = 0
+
+    def fake_process_run(cmd: list[str], **_kwargs: object) -> _Done:
+        int_cmds.append(list(cmd))
+        return _Done()
+
+    monkeypatch.setattr(ci_test.process, "run", fake_process_run)
+
+    assert ci_test._run_suites({"CLUD_PYTEST_WORKERS": "3"}, ["--full", "-k", "fast"]) == 0
+    unit_pytest = next(cmd for cmd in unit_cmds if "pytest" in cmd)
+    assert unit_pytest[unit_pytest.index("-n") + 1] == "3"
+    assert unit_pytest[unit_pytest.index("--dist") + 1] == "worksteal"
+    assert unit_pytest.index("-n") < unit_pytest.index("-k")
+
+    int_pytest = int_cmds[-1]
+    assert int_pytest[int_pytest.index("-n") + 1] == "3"
+    assert int_pytest[int_pytest.index("--dist") + 1] == "worksteal"
+    assert int_pytest.index("-n") < int_pytest.index("-k")
