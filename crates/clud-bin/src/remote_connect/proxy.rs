@@ -889,6 +889,30 @@ mod tests {
         );
     }
 
+    #[derive(serde::Deserialize)]
+    struct OpenCodeProviderOptions {
+        #[serde(rename = "baseURL")]
+        base_url: String,
+        #[serde(rename = "apiKey")]
+        api_key: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeProvider {
+        options: OpenCodeProviderOptions,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeProviders {
+        clud: OpenCodeProvider,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeConfig {
+        provider: OpenCodeProviders,
+        model: String,
+    }
+
     /// #3529: remote sessions allow selecting OpenCode via `--harness opencode`
     /// or `CLUD_REMOTE_HARNESS=opencode`, omit Claude-only `--setting-sources`,
     /// scrub ambient OpenCode config/XDG vars, reject macOS < 13.0, and build
@@ -981,12 +1005,12 @@ mod tests {
             .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
             .map(|(_, v)| v.as_str())
             .expect("OPENCODE_CONFIG_CONTENT set");
-        let parsed: serde_json::Value = serde_json::from_str(oc_json).unwrap();
+        let parsed: OpenCodeConfig = serde_json::from_str(oc_json).unwrap();
         assert_eq!(
-            parsed["provider"]["clud"]["options"]["baseURL"],
+            parsed.provider.clud.options.base_url,
             "https://clud.bot/api/proxy/v1"
         );
-        assert_eq!(parsed["provider"]["clud"]["options"]["apiKey"], BEARER);
-        assert_eq!(parsed["model"], "clud/deepseek/deepseek-v4.1-flash-1017");
+        assert_eq!(parsed.provider.clud.options.api_key, BEARER);
+        assert_eq!(parsed.model, "clud/deepseek/deepseek-v4.1-flash-1017");
     }
 }
