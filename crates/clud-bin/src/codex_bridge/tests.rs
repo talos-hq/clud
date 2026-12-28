@@ -6419,6 +6419,10 @@ fn canonical_compaction_reply() -> Vec<u8> {
 fn automatic_compaction_fallback_preserves_canonical_prefix_after_503() {
     let upstream = FakeResponses::start_with_responses(vec![
         Some(canonical_compaction_reply()),
+        // #3591 classifies 503 as Transient, so `compact()` retries up to its
+        // clamped 3-attempt cap before falling back to harness compaction.
+        Some(raw_response(503, "Service Unavailable", "{}")),
+        Some(raw_response(503, "Service Unavailable", "{}")),
         Some(raw_response(503, "Service Unavailable", "{}")),
         None,
         None,
@@ -6482,12 +6486,12 @@ fn automatic_compaction_fallback_preserves_canonical_prefix_after_503() {
             .iter()
             .filter(|request| request.starts_with("POST /v1/responses/compact HTTP/1.1"))
             .count(),
-        1
+        3
     );
     let compact_body: serde_json::Value =
         serde_json::from_str(captured_body(&requests[1])).unwrap();
     let summarize_body: serde_json::Value =
-        serde_json::from_str(captured_body(&requests[2])).unwrap();
+        serde_json::from_str(captured_body(&requests[4])).unwrap();
     let prefix = compact_body["input"].as_array().unwrap();
     assert!(prefix.iter().any(|item| item["id"] == "rs_canonical"));
     assert!(
