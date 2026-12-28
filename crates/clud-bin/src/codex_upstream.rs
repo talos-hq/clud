@@ -243,8 +243,9 @@ impl UpstreamFailure {
             .map(Duration::from_secs)
             .map(|value| value.min(max_retry_delay));
         let resets_in = parse_resets_in(body_prefix);
-        let class = classify(status, body_prefix);
         let parsed = serde_json::from_str::<serde_json::Value>(body_prefix).ok();
+        let edge_only_non_json = cf_ray.is_some() && request_id.is_none() && parsed.is_none();
+        let class = classify(status, body_prefix, edge_only_non_json);
         let has_code = |code| {
             parsed.as_ref().is_some_and(|value| {
                 ["/error/code", "/code"].iter().any(|pointer| {
@@ -333,7 +334,8 @@ const POLICY_REJECTED_SIGNATURES: &[&str] = &[
 ];
 
 /// Body signatures that positively mark a 5xx as an outage rather than a
-/// rejection. Anything else at 5xx is [`FailureClass::Unknown`].
+/// rejection. Anything else at 5xx — other than inherently transient
+/// availability/edge statuses — is [`FailureClass::Unknown`].
 const TRANSIENT_SIGNATURES: &[&str] = &[
     "bad gateway",
     "gateway timeout",
@@ -347,12 +349,25 @@ const TRANSIENT_SIGNATURES: &[&str] = &[
     "internal server error",
     "server_error",
     "timeout",
+    "upstream connect error",
+    "disconnect/reset before headers",
+    "error code: 52",
+    "error code: 502",
+    "error code: 503",
+    "error code: 504",
 ];
 
 /// Statuses the bridge passes through untouched; retrying them cannot help.
 const NON_RETRYABLE_STATUSES: &[u16] = &[400, 401, 403, 404, 405, 409, 413, 422];
 
-fn classify(status: u16, body_prefix: &str) -> FailureClass {
+/// Availability, gateway-timeout, and Cloudflare edge/origin statuses that are
+/// inherently transient once permanent, policy, and exhaustion signatures have
+/// been ruled out (#3591).
+const fn is_inherently_transient_status(status: u16) -> bool {
+    matches!(status, 503 | 504 | 520..=524 | 529)
+}
+
+fn classify(status: u16, body_prefix: &str, edge_only_non_json: bool) -> FailureClass {
     let body = body_prefix.to_ascii_lowercase();
     // #3278: a genuine 5xx server outage whose body carries a transient marker
     // (or is empty) must not be misclassified as a permanent/policy rejection
@@ -393,6 +408,12 @@ fn classify(status: u16, body_prefix: &str) -> FailureClass {
     // 408 and 429 are retryable by definition; 429 additionally carries a reset
     // hint that the retry loop honours.
     if status == 408 || status == 429 {
+        return FailureClass::Transient;
+    }
+    // #3591: availability/gateway/Cloudflare-edge statuses (and non-JSON edge
+    // 502s that never reached the application) earn the full transient retry
+    // budget once permanent/policy/exhausted signatures have been ruled out.
+    if is_inherently_transient_status(status) || (status == 502 && edge_only_non_json) {
         return FailureClass::Transient;
     }
     if status >= 500 {
@@ -2929,6 +2950,145 @@ mod tests {
             server.hits(),
             2,
             "an unrecognised 5xx must use the reduced budget, not max_attempts"
+        );
+    }
+
+    #[test]
+    fn edge_503_504_and_cloudflare_52x_classify_as_transient_with_full_budget() {
+        let default_config = UpstreamConfig::default();
+
+        // Issue #3591: real Cloudflare/Envoy 503 blips with cf-ray and plain-text bodies
+        // must earn the full transient retry budget (4), not Unknown (2).
+        for body in [
+            "error code: 503",
+            "upstream connect error or disconnect/reset before headers",
+        ] {
+            let failure = UpstreamFailure::from_parts(
+                503,
+                |name| (name == "cf-ray").then(|| "a70428743eea7ad6-SJC".to_string()),
+                body,
+                DEFAULT_MAX_RETRY_DELAY,
+            );
+            assert_eq!(
+                failure.class(),
+                FailureClass::Transient,
+                "503 with {body:?}"
+            );
+            assert_eq!(
+                failure.max_attempts(&default_config),
+                DEFAULT_MAX_ATTEMPTS,
+                "503 with {body:?} should earn full retry budget"
+            );
+        }
+
+        // Inherently transient availability/gateway/Cloudflare-edge statuses with
+        // plain-text bodies (both Cloudflare "error code: NNN" and arbitrary edge text).
+        for status in [503_u16, 504, 520, 521, 522, 523, 524, 529] {
+            for body in [
+                format!("error code: {status}"),
+                "edge proxy fault".to_string(),
+            ] {
+                let failure = UpstreamFailure::from_parts(
+                    status,
+                    |name| (name == "cf-ray").then(|| "a6d2fba1de9a707f-SJC".to_string()),
+                    &body,
+                    DEFAULT_MAX_RETRY_DELAY,
+                );
+                assert_eq!(
+                    failure.class(),
+                    FailureClass::Transient,
+                    "status {status} with {body:?}"
+                );
+                assert_eq!(
+                    failure.max_attempts(&default_config),
+                    DEFAULT_MAX_ATTEMPTS,
+                    "status {status} with {body:?} should earn full retry budget"
+                );
+            }
+        }
+
+        // Non-JSON 502 with cf-ray and no x-request-id is edge-originated and transient;
+        // a 502 with JSON body, with x-request-id, or without cf-ray stays Unknown.
+        let edge_502 = UpstreamFailure::from_parts(
+            502,
+            |name| (name == "cf-ray").then(|| "a6d2fba1de9a707f-SJC".to_string()),
+            "edge proxy fault",
+            DEFAULT_MAX_RETRY_DELAY,
+        );
+        assert_eq!(edge_502.class(), FailureClass::Transient);
+        assert_eq!(edge_502.max_attempts(&default_config), DEFAULT_MAX_ATTEMPTS);
+
+        let app_502_json = UpstreamFailure::from_parts(
+            502,
+            |name| (name == "cf-ray").then(|| "a6d2fba1de9a707f-SJC".to_string()),
+            r#"{"error":{"message":"something we have never seen"}}"#,
+            DEFAULT_MAX_RETRY_DELAY,
+        );
+        assert_eq!(app_502_json.class(), FailureClass::Unknown);
+        assert_eq!(
+            app_502_json.max_attempts(&default_config),
+            DEFAULT_UNKNOWN_MAX_ATTEMPTS
+        );
+
+        let app_502_with_req_id = UpstreamFailure::from_parts(
+            502,
+            |name| match name {
+                "cf-ray" => Some("a6d2fba1de9a707f-SJC".to_string()),
+                "x-request-id" => Some("req_123".to_string()),
+                _ => None,
+            },
+            "edge proxy fault",
+            DEFAULT_MAX_RETRY_DELAY,
+        );
+        assert_eq!(app_502_with_req_id.class(), FailureClass::Unknown);
+        assert_eq!(
+            app_502_with_req_id.max_attempts(&default_config),
+            DEFAULT_UNKNOWN_MAX_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn edge_transient_status_rules_preserve_permanent_policy_exhausted_and_unknown_500() {
+        let default_config = UpstreamConfig::default();
+
+        // Permanent rejection wrapped in 502 or 503/520 remains Permanent (budget = 1).
+        for status in [502_u16, 503, 520] {
+            let failure = failure_from(
+                status,
+                r#"{"error":{"message":"requires a newer version of Codex"}}"#,
+            );
+            assert_eq!(failure.class(), FailureClass::Permanent, "status {status}");
+            assert_eq!(failure.max_attempts(&default_config), 1, "status {status}");
+        }
+
+        // Policy rejection wrapped in 502 or 503 remains PolicyRejected (budget = 1).
+        let policy_body = "0 endpoints out of 1 requested are available matching your guardrail restrictions and data policy (ZDR)";
+        for status in [502_u16, 503] {
+            let failure = failure_from(status, policy_body);
+            assert_eq!(
+                failure.class(),
+                FailureClass::PolicyRejected,
+                "status {status}"
+            );
+            assert_eq!(failure.max_attempts(&default_config), 1, "status {status}");
+        }
+
+        // Exhaustion wrapped in 503 or 520 remains Exhausted (budget = 1).
+        for status in [503_u16, 520] {
+            let failure = failure_from(status, r#"{"error":{"code":"insufficient_quota"}}"#);
+            assert_eq!(failure.class(), FailureClass::Exhausted, "status {status}");
+            assert_eq!(failure.max_attempts(&default_config), 1, "status {status}");
+        }
+
+        // Unrecognized 500 with opaque JSON application body remains Unknown (budget = 2).
+        let opaque_500 = failure_from(
+            500,
+            r#"{"error":{"message":"something we have never seen"}}"#,
+        );
+        assert_eq!(opaque_500.class(), FailureClass::Unknown);
+        assert_eq!(
+            opaque_500.max_attempts(&default_config),
+            DEFAULT_UNKNOWN_MAX_ATTEMPTS
         );
     }
 
