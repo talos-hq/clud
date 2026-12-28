@@ -93,34 +93,46 @@ def test_build_wheel_command_routes_through_soldr_wheel(
 
 
 @pytest.mark.parametrize(
-    ("target", "profile", "expected_flags", "expected_compat"),
+    ("target", "strategy", "profile", "expected_flags", "expected_compat"),
     [
         (
             "x86_64-unknown-linux-gnu",
+            "native",
             "dev",
             ["wheel", "--target", "x86_64-unknown-linux-gnu"],
             "linux",
         ),
         (
             "x86_64-unknown-linux-gnu",
+            "soldr",
             "release",
             ["wheel", "--release", "--target", "x86_64-unknown-linux-gnu"],
             None,
         ),
         (
             "aarch64-unknown-linux-gnu",
+            "soldr",
             "release",
             ["wheel", "--release", "--target", "aarch64-unknown-linux-gnu"],
             None,
         ),
         (
             "aarch64-apple-darwin",
+            "soldr",
             "release",
             ["wheel", "--release", "--target", "aarch64-apple-darwin"],
             "pypi",
         ),
         (
             "x86_64-apple-darwin",
+            "soldr",
+            "release",
+            ["wheel", "--release", "--target", "x86_64-apple-darwin"],
+            "pypi",
+        ),
+        (
+            "x86_64-apple-darwin",
+            "native",
             "dev",
             ["wheel", "--target", "x86_64-apple-darwin"],
             None,
@@ -130,6 +142,7 @@ def test_build_wheel_command_routes_through_soldr_wheel(
 def test_cmd_wheel_routes_through_soldr_wheel_and_strips_porcelain(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
+    strategy: str,
     profile: str,
     expected_flags: list[str],
     expected_compat: str | None,
@@ -145,7 +158,7 @@ def test_cmd_wheel_routes_through_soldr_wheel_and_strips_porcelain(
         return 1
 
     monkeypatch.setattr(xbuild, "run", fake_run)
-    args = argparse.Namespace(target=target, strategy="soldr", profile=profile)
+    args = argparse.Namespace(target=target, strategy=strategy, profile=profile)
     assert xbuild.cmd_wheel(args) == 1
 
     wheel_calls = [(argv, env) for argv, env in calls if argv[1] == "wheel"]

@@ -287,7 +287,7 @@ jobs:
       # 9b39ad5eb8552b20932323fe2afefdb0fa9ad68d. The fetcher checks both
       # the archive digest and its SOURCE_REVISION before exposing the bundle.
       - name: Fetch Kitty Windows x64 bundle
-        if: ${{ inputs.target == 'x86_64-pc-windows-msvc' && (inputs.bundle || inputs.wheel-artifact != '') }}
+        if: ${{ inputs.target == 'x86_64-pc-windows-msvc' && (inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle)) }}
         run: |
           "$VENV_PY" -m ci.fetch_kitty_bundle \
             --url https://github.com/zackees/wezterm/releases/download/kitty-windows-compat-9b39ad5e/WezTerm-windows-portable.zip \
@@ -300,7 +300,7 @@ jobs:
       # build. Reuse a verified content-hashed companion binary across runs.
       - name: Prepare clud-webterm binary cache
         id: webterm-cache
-        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) }}
+        if: ${{ (inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle)) && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -330,7 +330,7 @@ jobs:
 
       - name: Restore clud-webterm cache
         id: webterm-cache-restore
-        if: ${{ (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' }}
+        if: ${{ (inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle)) && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' }}
         uses: ./.github/actions/cache
         with:
           mode: restore
@@ -338,7 +338,7 @@ jobs:
           key: clud-webterm-v1-${{ inputs.target }}-${{ inputs.profile }}-${{ hashFiles('clud-webterm/**', 'rust-toolchain.toml') }}
 
       - name: Build wheel
-        if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
+        if: ${{ inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle) }}
         run: >
           "$VENV_PY" -m ci.xbuild wheel
           --target ${{ inputs.target }}
@@ -352,7 +352,7 @@ jobs:
         run: '"$VENV_PY" -m ci.check_wheel_glibc --dist-dir dist/ --max-glibc 2.17'
 
       - name: Save clud-webterm cache
-        if: ${{ success() && (inputs.bundle || inputs.wheel-artifact != '') && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ success() && (inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle)) && (contains(inputs.target, 'windows') || contains(inputs.target, 'apple-darwin')) && steps.webterm-cache.outputs.persistent != 'true' && steps.webterm-cache-restore.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: ./.github/actions/cache
         with:
           mode: save
@@ -396,7 +396,7 @@ jobs:
       # release wheels and a dev wheel's size says nothing about theirs.
       # Sizes are printed either way, so growth is visible in any build log.
       - name: Check wheel size
-        if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
+        if: ${{ inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle) }}
         run: >
           "$VENV_PY" -m ci.check_wheel_size --dist-dir dist/
           ${{ inputs.profile == 'release' && inputs.target == 'x86_64-unknown-linux-gnu' && '--max-mb 20' || inputs.profile == 'release' && '--max-mb 90' || '' }}
@@ -405,7 +405,7 @@ jobs:
       # and 2.8.14/2.8.20 shipped them 0644. Same condition as the size check,
       # so the release (`wheel-artifact`) path is gated too.
       - name: Check wheel script modes
-        if: ${{ inputs.bundle || inputs.wheel-artifact != '' }}
+        if: ${{ inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle) }}
         run: '"$VENV_PY" -m ci.check_wheel_modes --dist-dir dist/'
 
       - name: Build sdist
@@ -418,7 +418,7 @@ jobs:
       # mis-selected -gnu target, which is a new failure mode the native build
       # could not have had.
       - name: Verify Windows wheel has no MinGW runtime imports
-        if: ${{ contains(inputs.target, 'windows') && (inputs.bundle || inputs.wheel-artifact != '') }}
+        if: ${{ contains(inputs.target, 'windows') && (inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle)) }}
         run: >
           "$VENV_PY" -m ci.check_windows_wheel --dist-dir dist/
           ${{ inputs.profile == 'release' && '--no-debug-symbols' || '' }}

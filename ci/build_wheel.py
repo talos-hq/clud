@@ -301,35 +301,60 @@ def build_command(mode: BuildMode, env: dict[str, str] | None = None) -> list[st
     )
 
 
-def build_windows_wheel_from_binaries(
+#: PEP 427 wheel platform tags for direct prebuilt-binary wheel packaging.
+#: Windows always uses this path (avoiding maturin's duplicate xwin setup), and
+#: all CI `--profile dev` builds use it to package the already-compiled debug
+#: binary at Deflate level 1 without re-invoking `soldr wheel` / maturin (#3571).
+WHEEL_PLATFORM_TAGS: dict[str, str] = {
+    "x86_64-unknown-linux-gnu": "linux_x86_64",
+    "aarch64-unknown-linux-gnu": "linux_aarch64",
+    "x86_64-apple-darwin": "macosx_10_15_x86_64",
+    "aarch64-apple-darwin": "macosx_11_0_arm64",
+    "x86_64-pc-windows-msvc": "win_amd64",
+    "aarch64-pc-windows-msvc": "win_arm64",
+}
+
+
+def _collect_wheel_scripts(binaries: Path, distribution: str, exe_suffix: str) -> list[WheelMember]:
+    members: list[WheelMember] = []
+    for name in REQUIRED_SCRIPTS:
+        filename = f"{name}{exe_suffix}"
+        binary = binaries / filename
+        if not binary.is_file():
+            raise RuntimeError(f"soldr-built executable is missing: {binary}")
+        members.append(WheelMember(f"{distribution}.data/scripts/{filename}", binary.read_bytes()))
+    return members
+
+
+def build_wheel_from_binaries(
     *,
     target: str,
     profile: str,
     target_dir: Path,
     dist_dir: Path,
     version: str,
+    compresslevel: int | None = None,
 ) -> Path:
-    """Package executables already built by soldr into a Windows wheel.
+    """Package executables already built by soldr into a PEP 427 wheel.
 
-    Maturin's Linux-to-MSVC path brings its own xwin downloader, duplicating
-    the SDK preparation that soldr already owns. The binaries in this wheel
-    have therefore been built exclusively by the preceding soldr invocation.
+    Used for Windows (avoiding maturin's duplicate xwin setup) and all CI
+    ``--profile dev`` builds (packaging the already-compiled debug binary
+    directly without re-invoking ``soldr wheel`` / maturin, #3571).
     """
+    platform_tag = WHEEL_PLATFORM_TAGS.get(target)
+    if platform_tag is None:
+        raise ValueError(f"unsupported wheel target: {target}")
     # Resolve before writing a wheel, so an absent fork artifact cannot leave
     # behind a plausible but incomplete distributable in dist/.
     kitty_bundle = resolve_kitty_bundle() if target == KITTY_TARGET else None
-    platform_tag = {"x86_64": "win_amd64", "aarch64": "win_arm64"}[target.split("-", 1)[0]]
+    exe_suffix = ".exe" if "windows" in target else ""
+    profile_dir = "debug" if profile == "dev" else profile
     distribution = f"clud-{version}"
     wheel = dist_dir / f"{distribution}-py3-none-{platform_tag}.whl"
-    binaries = target_dir / target / profile
+    binaries = target_dir / target / profile_dir
     if kitty_bundle is not None:
         read_kitty_paste_helper(binaries / KITTY_PASTE_HELPER)
-    scripts = []
-    for name in REQUIRED_SCRIPTS:
-        binary = binaries / f"{name}.exe"
-        if not binary.is_file():
-            raise RuntimeError(f"soldr-built Windows executable is missing: {binary}")
-        scripts.append((f"{distribution}.data/scripts/{name}.exe", binary.read_bytes()))
+    script_members = _collect_wheel_scripts(binaries, distribution, exe_suffix)
 
     metadata = (
         "Metadata-Version: 2.1\n"
@@ -354,12 +379,12 @@ def build_windows_wheel_from_binaries(
     ]
     members = [
         *package_members,
-        *(WheelMember(name, data, None) for name, data in scripts),
+        *script_members,
         WheelMember(f"{distribution}.dist-info/METADATA", metadata, 0o644),
         WheelMember(f"{distribution}.dist-info/WHEEL", wheel_metadata, 0o644),
     ]
     dist_dir.mkdir(parents=True, exist_ok=True)
-    write_wheel(wheel, members)
+    write_wheel(wheel, members, compresslevel=compresslevel)
     if kitty_bundle is not None:
         add_kitty_bundle(
             wheel,
@@ -369,6 +394,26 @@ def build_windows_wheel_from_binaries(
             binaries / KITTY_PASTE_HELPER,
         )
     return wheel
+
+
+def build_windows_wheel_from_binaries(
+    *,
+    target: str,
+    profile: str,
+    target_dir: Path,
+    dist_dir: Path,
+    version: str,
+    compresslevel: int | None = None,
+) -> Path:
+    """Backwards-compatible wrapper around :func:`build_wheel_from_binaries`."""
+    return build_wheel_from_binaries(
+        target=target,
+        profile=profile,
+        target_dir=target_dir,
+        dist_dir=dist_dir,
+        version=version,
+        compresslevel=compresslevel,
+    )
 
 
 def built_wheels() -> list[Path]:

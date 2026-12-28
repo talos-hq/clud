@@ -1722,3 +1722,24 @@ def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:
                         f"{caller_name}:{jid} grants {scope}={got} < {callee_name} needs {level}"
                     )
     assert errors == []
+
+
+def test_build_target_gates_wheel_steps_on_publish_bundle_or_wheel_artifact() -> None:
+    """#3571: inline-unit-only Dell runs (publish-bundle: false) skip wheel build & checks."""
+    doc = yaml.safe_load(BUILD_YML.read_text(encoding="utf-8"))
+    steps = {step["name"]: step for step in doc["jobs"]["build"]["steps"] if "name" in step}
+    required_gate = "inputs.wheel-artifact != '' || (inputs.bundle && inputs.publish-bundle)"
+    gated_steps = (
+        "Fetch Kitty Windows x64 bundle",
+        "Prepare clud-webterm binary cache",
+        "Restore clud-webterm cache",
+        "Build wheel",
+        "Save clud-webterm cache",
+        "Check wheel size",
+        "Check wheel script modes",
+        "Verify Windows wheel has no MinGW runtime imports",
+    )
+    for name in gated_steps:
+        condition = str(steps[name].get("if", ""))
+        assert required_gate in condition, f"{name}: expected {required_gate!r} in {condition!r}"
+        assert "inputs.bundle || inputs.wheel-artifact != ''" not in condition, name

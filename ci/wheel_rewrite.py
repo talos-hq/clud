@@ -158,8 +158,13 @@ def rewrite_wheel(
     _write(wheel, [*kept, *added], record_info, compresslevel)
 
 
-def write_wheel(destination: Path, members: Iterable[WheelMember]) -> None:
+def write_wheel(
+    destination: Path,
+    members: Iterable[WheelMember],
+    *,
+    compresslevel: int | None = None,
+) -> None:
     """Create a wheel from `WheelMember` records; RECORD is generated."""
     entries = [new_entry(member.name, member.data, member.mode) for member in members]
     record_name = f"{dist_info_dir(entry.info.filename for entry in entries)}/RECORD"
-    _write(destination, entries, new_entry(record_name, b"", 0o644).info)
+    _write(destination, entries, new_entry(record_name, b"", 0o644).info, compresslevel)
