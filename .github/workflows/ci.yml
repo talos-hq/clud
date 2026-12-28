@@ -142,6 +142,14 @@ jobs:
             && (github.event_name != 'pull_request'
                 || github.event.pull_request.head.repo.full_name == github.repository)
             && 'true' || 'false' }}
+      # #3568: Signal declines every pull_request (allow_pr: false), so routine
+      # minimal same-repo PRs bypass the two serial forge-quick pool-selector
+      # jobs unless opted in via vars.FORGE_POOL_PR_LEASES == 'true'. Non-minimal
+      # PRs (Darling/KVM or cross-target leases), push, merge_group, schedule,
+      # and dispatch keep lint-pool / pool-builds unchanged.
+      pr_pool_bypass: ${{ steps.pr_pool.outputs.bypass }}
+      pool_labels: ${{ steps.pr_pool.outputs.labels }}
+      lockfile_changed: ${{ steps.lockfile.outputs.changed }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
@@ -172,7 +180,7 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate_sha || github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !inputs.candidate_sha && 2 || 0 }}
           filter: blob:none
           sparse-checkout: |
             ci.toml
@@ -226,11 +234,25 @@ jobs:
           echo "ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"
       - name: Expose python on PATH
         run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v python3)" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }  # python-name-lint: allow
+      # Pre-compute lockfile/toolchain drift on main pushes so cache-maint skips
+      # its hosted ubuntu-24.04 VM on ~95% of pushes while staying fail-closed (#3568).
+      - name: Detect lockfile changes
+        id: lockfile
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          base="$(python -m ci.cache_lockfile_changed --print-base || true)"
+          if [[ -n "$base" ]] && git diff --name-only "$base" HEAD > "$RUNNER_TEMP/push-changed-files.txt" 2>/dev/null; then
+            python -m ci.cache_lockfile_changed --changed-files "$RUNNER_TEMP/push-changed-files.txt"
+          else
+            python -m ci.cache_lockfile_changed --force-changed
+          fi
       # TEST-004 (#3402, DD-224): classify changed files on pull_request (OS +
       # Linux integration/harness suites) and merge_group (cheap Dell Linux
       # integration/harness suites so merge-skew regressions cannot land on main).
-      # The three-dot diff is the branch/queue change against its base; a fork's
-      # checkout may lack the base commit, so fetch it from this repository.
+      # The three-dot diff is the branch/queue change against its base; a shallow
+      # or fork checkout may lack the base commit or merge-base, so fetch/unshallow
+      # on demand.
       - name: List the pull request's changed files
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
@@ -239,7 +261,13 @@ jobs:
         run: |
           set -euo pipefail
           if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
+            git fetch --no-tags --quiet --filter=blob:none "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
+          fi
+          if ! git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1; then
+            if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+              git fetch --no-tags --quiet --filter=blob:none --unshallow origin || true
+            fi
+            git fetch --no-tags --quiet --filter=blob:none "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA" || true
           fi
           git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
@@ -326,6 +354,33 @@ jobs:
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
           SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
         run: python -m ci.ci_matrix
+      - name: Resolve pool routing defaults
+        id: pr_pool
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TIER: ${{ steps.mode.outputs.tier }}
+          FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
+          POOL_MODE: ${{ vars.CLUD_LINUX_X64_POOL_MODE }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          PR_LEASES: ${{ vars.FORGE_POOL_PR_LEASES }}
+        run: |
+          set -euo pipefail
+          eligible=false
+          if [[ -n "$FORGE_POOL_LABELS" && "$POOL_MODE" != "hosted" && "$IS_FORK" != "true" && "$EVENT_NAME" != "pull_request_target" && ( "$EVENT_NAME" != "pull_request" || "$HEAD_REPO" == "$BASE_REPO" ) ]]; then
+            eligible=true
+          fi
+          if [[ "$eligible" == "true" ]]; then
+            printf 'labels=%s\n' "$FORGE_POOL_LABELS" >> "$GITHUB_OUTPUT"
+          else
+            printf 'labels="ubuntu-24.04"\n' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$eligible" == "true" && "$EVENT_NAME" == "pull_request" && "$TIER" == "minimal" && "$FORGE_POOL_LABELS" == *"self-hosted"* && "$PR_LEASES" != "true" ]]; then
+            echo 'bypass=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'bypass=false' >> "$GITHUB_OUTPUT"
+          fi
       # zackees/ci.yml#157 (GEN-021): byte-identical merged-tree reuse.
       # zackees/ci.yml#310 + owner directive 2026-10-04: promote immediately.
       # The shadow quota (100 decisive runs, 30 for low-volume) bought
@@ -441,7 +496,7 @@ jobs:
   cache-maint:
     name: cache-maint
     needs: static
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: ${{ needs.static.outputs.lockfile_changed == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -501,13 +556,14 @@ jobs:
       ${{ !cancelled()
           && needs.static.result == 'success'
           && needs.static.outputs.mode != ''
-          && needs.static.outputs.skip_lint != 'true' }}
+          && needs.static.outputs.skip_lint != 'true'
+          && needs.static.outputs.pr_pool_bypass != 'true' }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
       id-token: write
     outputs:
-      runner-labels: ${{ steps.select.outputs.runs-on || '"ubuntu-24.04"' }}
+      runner-labels: ${{ steps.route.outputs.runs-on || '"ubuntu-24.04"' }}
     steps:
       - name: Route Lint runner via Signal
         id: route
@@ -520,15 +576,6 @@ jobs:
           lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: lint
           fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Apply merge-queue priority for Lint
-        id: select
-        if: ${{ needs.static.outputs.pool_eligible == 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          source: merge-queue
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          fallback: ${{ steps.route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
 
   # Client-optional: attested same-repo PRs and single-PR tree-identical merge
   # queue entries skip this job (`skip_lint == 'true'`); unattested pushes, main
@@ -543,7 +590,7 @@ jobs:
           && (needs.lint-pool.result == 'success' || needs.lint-pool.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
-    runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || needs.static.outputs.pool_labels || '"ubuntu-24.04"') }}
     # Allow cold 6-target soldr lint when CI supplies the missing local proof.
     timeout-minutes: 90
     permissions:
@@ -668,7 +715,7 @@ jobs:
           && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.dylints_changed == 'true' }}
-    runs-on: ${{ fromJSON(needs.pool-builds.outputs.dylint_crates || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(needs.pool-builds.outputs.dylint_crates || needs.static.outputs.pool_labels || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
@@ -743,15 +790,13 @@ jobs:
   pool-builds:
     name: Select Build runners
     needs: static
-    if: >-
-      ${{ !cancelled()
-          && needs.static.result == 'success' }}
+    if: ${{ needs.static.outputs.pr_pool_bypass != 'true' }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
       id-token: write
     outputs:
-      dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
+      dylint_crates: ${{ needs.static.outputs.pool_labels }}
       linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
       linux_x64_pool: ${{ contains(steps.linux-x64.outputs.runs-on, 'self-hosted') && 'true' || 'false' }}
       linux_x64_integration: ${{ needs.static.outputs.pool_eligible == 'true' && vars.FORGE_POOL_LABELS || '"ubuntu-24.04"' }}
@@ -764,22 +809,8 @@ jobs:
       macos_darling: ${{ steps.macos-darling.outputs.runs-on || '"ubuntu-24.04"' }}
       macos_kvm: ${{ steps.macos-kvm.outputs.runs-on || '"ubuntu-24.04"' }}
     steps:
-      - name: Select dylint-crates runner
-        id: dylint-crates
-        if: >-
-          ${{ needs.static.outputs.pool_eligible == 'true'
-              && needs.static.outputs.mode != ''
-              && needs.static.outputs.dylints_changed == 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          source: lease
-          lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
-          lease-job: dylint-crates
-          fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Route linux-x64 builder
-        id: linux-x64-route
+        id: linux-x64
         if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
@@ -789,15 +820,6 @@ jobs:
           lease-class: ${{ vars.FORGE_POOL_LEASE_CLASS }}
           lease-job: build-linux-x64
           fallback: ${{ vars.FORGE_POOL_LABELS }}
-      - name: Apply merge-queue priority for linux-x64 builder
-        id: linux-x64
-        if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
-        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
-        with:
-          source: merge-queue
-          labels: ${{ vars.FORGE_POOL_LABELS }}
-          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
-          fallback: ${{ steps.linux-x64-route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
       - name: Select windows-x64 builder
         id: windows-x64
         if: >-
@@ -917,19 +939,21 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_x64 }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_x64 || needs.static.outputs.pool_labels || '"ubuntu-24.04"' }}
       strategy: soldr
       # On the self-hosted Dell pool, run the full unit suite inline in this
       # job to eliminate the bundle pack/upload + 4x shard download roundtrip
       # over WAN. Hosted fallback runs stay sharded in test-linux-x64-unit.
       run-unit-tests: >-
-        ${{ needs.pool-builds.outputs.linux_x64_pool == 'true'
+        ${{ (needs.pool-builds.outputs.linux_x64_pool == 'true'
+              || needs.static.outputs.pr_pool_bypass == 'true')
             && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
       # Keep warming the build cache when unit tests reuse the queue proof.
       # Only pack and upload the bundle when downstream jobs consume it:
       # hosted unit shards, or extended/full/path-routed integration and harness suites.
       publish-bundle: >-
         ${{ (needs.pool-builds.outputs.linux_x64_pool != 'true'
+              && needs.static.outputs.pr_pool_bypass != 'true'
               && needs.static.outputs.skip_test-linux-x64-unit != 'true')
             || needs.static.outputs.mode == 'extended'
             || needs.static.outputs.mode == 'full'
@@ -956,6 +980,7 @@ jobs:
           && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.build-linux-x64.result == 'success'
           && needs.pool-builds.outputs.linux_x64_pool != 'true'
+          && needs.static.outputs.pr_pool_bypass != 'true'
           && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
     strategy:
       fail-fast: false
@@ -999,7 +1024,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_x64_integration }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_x64_integration || needs.static.outputs.pool_labels || '"ubuntu-24.04"' }}
       suite: integration
       shard: ${{ matrix.shard }}
 
@@ -1033,7 +1058,7 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_ref }}
       target: x86_64-unknown-linux-gnu
       runs-on: ubuntu-24.04
-      runner-labels: ${{ needs.pool-builds.outputs.linux_x64_harness }}
+      runner-labels: ${{ needs.pool-builds.outputs.linux_x64_harness || needs.static.outputs.pool_labels || '"ubuntu-24.04"' }}
       suite: harness
       shard: ${{ matrix.shard }}
 
