@@ -849,8 +849,18 @@ def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> 
 
 def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() -> None:
     text = CI_YML.read_text(encoding="utf-8")
+    static = _job_block(text, "static")
+    assert "lockfile_changed: ${{ steps.lockfile.outputs.changed }}" in static
+    assert "python -m ci.cache_lockfile_changed --print-base" in static
+    assert "python -m ci.cache_lockfile_changed --changed-files" in static
+    assert "python -m ci.cache_lockfile_changed --force-changed" in static
+    lockfile_step = static.split("- name: Detect lockfile changes", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in lockfile_step
+
     maintenance = text.split("\n  cache-maint:\n", 1)[1].split("\n  lint-pool:\n", 1)[0]
-    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in maintenance
+    assert "if: ${{ needs.static.outputs.lockfile_changed == 'true' }}" in maintenance
     assert "actions: write" in maintenance
     assert "uses: ./.github/actions/setup-exec" in maintenance
     assert '"$VENV_PY" -m ci.cache_lockfile_changed' in maintenance
@@ -880,29 +890,36 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     pool_action = "forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8"
 
-    # Forge-ci first (#3006): `lint-pool` leases a Dell and, when Signal declines
-    # (it always does for a pull request), queues on the shared Dell pool.
+    # Forge-ci first (#3006/#3568): `lint-pool` leases a Dell and, when Signal
+    # declines, queues on the shared Dell pool. Dead `source: merge-queue`
+    # steps (no-op outside forge-ci org) are removed, and routine minimal
+    # same-repo PRs bypass the declined Signal lease via `pr_pool_bypass`.
     lint_pool = _job_block(text, "lint-pool")
     assert pool_action in lint_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in lint_pool
-    assert "source: merge-queue" in lint_pool
+    assert "source: merge-queue" not in lint_pool
     assert "lease-job: lint" in lint_pool
     assert "source: lease" in lint_pool
     assert "fallback: ${{ vars.FORGE_POOL_LABELS }}" in lint_pool
     assert "fallback: ubuntu-24.04" not in lint_pool
+    assert "needs.static.outputs.pr_pool_bypass != 'true'" in lint_pool
     lint = _job_block(text, "lint")
     assert (
-        "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '\"ubuntu-24.04\"') }}"
-        in lint
-    )
+        "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || "
+        "needs.static.outputs.pool_labels || '\"ubuntu-24.04\"') }}"
+    ) in lint
 
-    # #3006/#3181/#3424: `pool-builds` routes all Linux x64 compute jobs plus
+    # #3006/#3181/#3424/#3568: `pool-builds` routes Linux x64 compute jobs plus
     # trusted-ref `forge-darling` / `forge-kvm` capability lanes via Signal
-    # `pool-select` with `ubuntu-24.04` fail-open fallback.
+    # `pool-select` with `ubuntu-24.04` fail-open fallback. `dylint-crates`
+    # uses `FORGE_POOL_LABELS` directly without a blocking Signal lease.
     build_pool = _job_block(text, "pool-builds")
     assert pool_action in build_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in build_pool
-    assert "source: merge-queue" in build_pool
+    assert "source: merge-queue" not in build_pool
+    assert "lease-job: dylint-crates" not in build_pool
+    assert "dylint_crates: ${{ needs.static.outputs.pool_labels }}" in build_pool
+    assert "needs.static.outputs.pr_pool_bypass != 'true'" in build_pool
     # Only the privileged Darling and KVM lanes may fall back to hosted.
     assert build_pool.count("fallback: ubuntu-24.04") == 2
     assert build_pool.count("source: lease") == build_pool.count(
@@ -929,7 +946,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     for job, output_key in build_lanes.items():
         assert f"lease-job: {job}" in build_pool, job
         block = _job_block(text, job)
-        assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
+        assert f"needs.pool-builds.outputs.{output_key}" in block, job
 
     # The one lint job is routed by `lint-pool`, never by `pool-builds`.
     assert "lease-job: lint" not in build_pool
@@ -939,12 +956,13 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         ("test-linux-x64-harness", "linux_x64_harness"),
     ):
         block = _job_block(text, job)
-        assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
+        assert f"needs.pool-builds.outputs.{output_key}" in block, job
 
     # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
     # suite inline and test-linux-x64-unit stays hosted-only.
     unit_block = _job_block(text, "test-linux-x64-unit")
     assert "needs.pool-builds.outputs.linux_x64_pool != 'true'" in unit_block
+    assert "needs.static.outputs.pr_pool_bypass != 'true'" in unit_block
     assert "runner-labels:" not in unit_block
 
     # Auto Release also routes build and build-static-musl through Signal pool-select (#3006).
@@ -1133,11 +1151,13 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
         text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:", 1)[0].split()
     )
     assert (
-        "run-unit-tests: >- ${{ needs.pool-builds.outputs.linux_x64_pool == 'true' "
+        "run-unit-tests: >- ${{ (needs.pool-builds.outputs.linux_x64_pool == 'true' "
+        "|| needs.static.outputs.pr_pool_bypass == 'true') "
         "&& needs.static.outputs.skip_test-linux-x64-unit != 'true' }}" in build
     )
     assert (
         "publish-bundle: >- ${{ (needs.pool-builds.outputs.linux_x64_pool != 'true' "
+        "&& needs.static.outputs.pr_pool_bypass != 'true' "
         "&& needs.static.outputs.skip_test-linux-x64-unit != 'true') "
         "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' "
         "|| needs.static.outputs.run_linux_integration == 'true' "
@@ -1722,3 +1742,34 @@ def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:
                         f"{caller_name}:{jid} grants {scope}={got} < {callee_name} needs {level}"
                     )
     assert errors == []
+
+
+def test_preflight_trims_shallow_pr_checkout_and_bypasses_declined_pr_leases() -> None:
+    """#3568: shallow checkout for PR/merge_group with unshallow fallback, and PR lease bypass."""
+    text = CI_YML.read_text(encoding="utf-8")
+    static = _job_block(text, "static")
+    assert (
+        "fetch-depth: ${{ (github.event_name == 'pull_request' "
+        "|| github.event_name == 'merge_group') && !inputs.candidate_sha && 2 || 0 }}"
+    ) in static
+    assert "--unshallow" in static
+    assert "pr_pool_bypass: ${{ steps.pr_pool.outputs.bypass }}" in static
+    assert "pool_labels: ${{ steps.pr_pool.outputs.labels }}" in static
+    pr_pool_step = static.split("- name: Resolve pool routing defaults", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "PR_LEASES: ${{ vars.FORGE_POOL_PR_LEASES }}" in pr_pool_step
+    assert '"$EVENT_NAME" == "pull_request"' in pr_pool_step
+    assert '"$TIER" == "minimal"' in pr_pool_step
+    assert '*"self-hosted"*' in pr_pool_step
+    assert '"$PR_LEASES" != "true"' in pr_pool_step
+
+    # Every pool consumer falls back to pool_labels when pool-builds skips on minimal PRs.
+    for job in (
+        "dylint-crates",
+        "build-linux-x64",
+        "test-linux-x64-integration",
+        "test-linux-x64-harness",
+    ):
+        block = _job_block(text, job)
+        assert "needs.static.outputs.pool_labels" in block, job
