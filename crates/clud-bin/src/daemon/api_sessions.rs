@@ -115,11 +115,11 @@ pub struct ResolvedApiSessionSettings {
     #[serde(default)]
     pub safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_provider: Option<String>,
+    pub model_provider: Option<crate::backend::ModelProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_mode: Option<String>,
+    pub routing_mode: Option<crate::backend::RoutingMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -909,9 +909,9 @@ mod tests {
             resolved_settings: ResolvedApiSessionSettings {
                 model: Some("test".to_string()),
                 safe: true,
-                model_provider: Some("claude".to_string()),
+                model_provider: Some(crate::backend::ModelProvider::Claude),
                 harness: Some("claude".to_string()),
-                routing_mode: Some("direct".to_string()),
+                routing_mode: Some(crate::backend::RoutingMode::Direct),
             },
         }
     }

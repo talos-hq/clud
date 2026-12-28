@@ -343,8 +343,11 @@ fn parse_verdict(text: &str) -> Result<Verdict, String> {
 }
 
 fn stop_verifier(child: &NativeProcess) {
-    if let Some(pid) = child.pid() {
-        crate::process_tree::kill_tree(pid);
+    if let Some(target) = child
+        .pid()
+        .and_then(crate::process_identity::ProcessIdentity::observe_killable)
+    {
+        crate::process_tree::kill_verified_tree(target);
     }
     let _ = child.kill();
     let _ = child.wait(Some(Duration::from_secs(2)));

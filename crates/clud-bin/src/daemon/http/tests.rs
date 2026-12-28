@@ -37,7 +37,7 @@ fn fake_snapshot(id: &str, name: &str, cwd: &str) -> SessionSnapshot {
         id: id.to_string(),
         kind: SessionKind::Pty,
         backend: Some("codex".to_string()),
-        launch_mode: Some("pty".to_string()),
+        launch_mode: Some(crate::backend::LaunchMode::Pty),
         repo_root: Some("/dev".to_string()),
         command: vec!["codex".to_string(), "exec".to_string()],
         cwd: Some(cwd.to_string()),
@@ -475,7 +475,7 @@ fn dashboard_state_surfaces_api_sessions_as_nonattachable_rows() {
             resolved_settings: ResolvedApiSessionSettings {
                 model: None,
                 safe: false,
-                model_provider: Some("codex".to_string()),
+                model_provider: Some(crate::backend::ModelProvider::Codex),
                 harness: Some("codex".to_string()),
                 routing_mode: None,
             },
@@ -1225,7 +1225,7 @@ fn build_state_surfaces_direct_runner_registry_rows() {
         pid: 4242,
         started_unix: 1_700_000_000,
         backend: Some("claude".to_string()),
-        launch_mode: Some("subprocess".to_string()),
+        launch_mode: Some(crate::backend::LaunchMode::Subprocess),
         cwd: Some("/dev/repo".to_string()),
     }];
 
@@ -1261,7 +1261,7 @@ fn build_state_surfaces_completed_foreground_launch_records() {
         source: "direct".to_string(),
         clud_pid: 4242,
         backend: "codex".to_string(),
-        launch_mode: "subprocess".to_string(),
+        launch_mode: crate::backend::LaunchMode::Subprocess,
         cwd: Some("/dev/fastled5".to_string()),
         repo_root: Some("/dev/fastled5".to_string()),
         command: vec!["codex".to_string(), "exec".to_string()],
@@ -1306,7 +1306,10 @@ fn build_state_surfaces_completed_foreground_launch_records() {
     );
     assert!(DASHBOARD_HTML.contains("data-tab=\"souls\""));
     assert!(DASHBOARD_HTML.contains("session-soul-card"));
-    assert_eq!(session.launch_mode.as_deref(), Some("subprocess"));
+    assert_eq!(
+        session.launch_mode,
+        Some(crate::backend::LaunchMode::Subprocess)
+    );
     assert_eq!(session.cwd.as_deref(), Some("/dev/fastled5"));
     assert_eq!(session.repo_root.as_deref(), Some("/dev/fastled5"));
     assert_eq!(session.command, vec!["codex", "exec"]);

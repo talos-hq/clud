@@ -49,6 +49,32 @@ pub struct ProcessIdentity {
     pub start_time: u64,
 }
 
+/// Proof that a process's live OS identity was verified before sending any
+/// termination signal (#3553).
+///
+/// The inner [`ProcessIdentity`] field is private so callers cannot forge a
+/// verified kill target from a bare `u32` PID; it must be constructed through
+/// [`ProcessIdentity::verify_killable`], [`ProcessIdentity::verify_killable_in`],
+/// or [`ProcessIdentity::observe_killable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedKillableProcess {
+    identity: ProcessIdentity,
+}
+
+impl VerifiedKillableProcess {
+    /// The verified process identity.
+    #[must_use]
+    pub const fn identity(self) -> ProcessIdentity {
+        self.identity
+    }
+
+    /// The verified numeric PID.
+    #[must_use]
+    pub const fn pid(self) -> u32 {
+        self.identity.pid
+    }
+}
+
 impl ProcessIdentity {
     pub fn new(pid: u32, start_time: u64) -> Self {
         Self { pid, start_time }
@@ -116,6 +142,29 @@ impl ProcessIdentity {
             Some(observed) => self.matches(&observed),
             None => false,
         }
+    }
+
+    /// Verify that this recorded identity still matches the live OS process
+    /// holding `self.pid`, minting a [`VerifiedKillableProcess`] token.
+    pub fn verify_killable(self) -> Option<VerifiedKillableProcess> {
+        let observed = Self::observe(self.pid)?;
+        self.matches(&observed)
+            .then_some(VerifiedKillableProcess { identity: observed })
+    }
+
+    /// Verify that this recorded identity matches the process observed in an
+    /// already-refreshed `System` snapshot, minting a [`VerifiedKillableProcess`].
+    pub fn verify_killable_in(self, system: &System) -> Option<VerifiedKillableProcess> {
+        let observed = Self::observe_in(system, self.pid)?;
+        self.matches(&observed)
+            .then_some(VerifiedKillableProcess { identity: observed })
+    }
+
+    /// Observe a live process owned directly by the caller (e.g. a live child
+    /// handle) and anchor a [`VerifiedKillableProcess`] token to its OS start
+    /// time.
+    pub fn observe_killable(pid: u32) -> Option<VerifiedKillableProcess> {
+        Self::observe(pid).map(|identity| VerifiedKillableProcess { identity })
     }
 
     /// Has the OS released this identity's process entry?

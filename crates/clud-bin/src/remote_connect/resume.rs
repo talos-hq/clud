@@ -309,6 +309,7 @@ impl Reconnector {
                 }
                 Err(
                     ConnectError::Unreachable(_)
+                    | ConnectError::HttpStatus(_)
                     | ConnectError::Refused(_)
                     | ConnectError::Fatal(_),
                 ) => Attempt::Failed,

@@ -1,6 +1,6 @@
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System};
 
-use crate::process_identity::ProcessIdentity;
+use crate::process_identity::{ProcessIdentity, VerifiedKillableProcess};
 
 /// Minimal sysinfo refresh: just the parent-PID graph, no CPU/memory/cmdline.
 /// `System::new_all()` enumerates every process's full metadata and takes
@@ -47,7 +47,7 @@ pub(super) fn identity_alive_in(system: &System, identity: &ProcessIdentity) -> 
         .is_some_and(|observed| identity.matches(&observed))
 }
 
-/// Identity-guarded [`signal_process_tree`].
+/// Identity-guarded [`signal_verified_tree`].
 ///
 /// Does nothing at all if the recorded process is gone — including when a
 /// different process has since inherited its PID. This is the variant every
@@ -55,12 +55,17 @@ pub(super) fn identity_alive_in(system: &System, identity: &ProcessIdentity) -> 
 /// unrecoverable in a way that failing to signal is not.
 pub(super) fn signal_process_tree_as(identity: &ProcessIdentity, signal: Signal) {
     let system = fresh_minimal_system();
-    let live = ProcessIdentity::observe_in(&system, identity.pid)
-        .is_some_and(|observed| identity.matches(&observed));
-    if !live {
+    let Some(verified) = identity.verify_killable_in(&system) else {
         return;
-    }
-    signal_tree_in(&system, Pid::from_u32(identity.pid), signal);
+    };
+    signal_tree_in(&system, Pid::from_u32(verified.pid()), signal);
+}
+
+/// Signal a process tree whose root identity was verified into a
+/// [`VerifiedKillableProcess`]. Re-checks the identity against the refreshed
+/// snapshot before signalling.
+pub(super) fn signal_verified_tree(target: VerifiedKillableProcess, signal: Signal) {
+    signal_process_tree_as(&target.identity(), signal);
 }
 
 /// Identity-guarded signal to exactly one process, never its descendants.
@@ -82,18 +87,9 @@ pub(super) fn signal_process_as(identity: &ProcessIdentity, signal: Signal) -> b
     process.kill_with(signal).unwrap_or(false)
 }
 
-pub(super) fn signal_process_tree(root_pid: u32, signal: Signal) {
-    let system = fresh_minimal_system();
-    let root = Pid::from_u32(root_pid);
-    if system.process(root).is_none() {
-        return;
-    }
-    signal_tree_in(&system, root, signal);
-}
-
-/// Shared tail of both signal helpers: walk the recorded tree leaves-first and
-/// signal it. `system` must already be refreshed, and the caller owns whatever
-/// liveness or identity check applies.
+/// Shared tail of verified signal helpers: walk the recorded tree leaves-first
+/// and signal it. `system` must already be refreshed, and the caller owns the
+/// live identity verification check.
 fn signal_tree_in(system: &System, root: Pid, signal: Signal) {
     let mut descendants = descendant_pids(system, root);
     descendants.reverse();

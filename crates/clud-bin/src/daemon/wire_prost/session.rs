@@ -12,7 +12,7 @@ pub(in crate::daemon::wire_prost) fn session_to_proto(
         id: session.id.clone(),
         kind: session_kind_to_proto(&session.kind),
         backend: session.backend.clone(),
-        launch_mode: session.launch_mode.clone(),
+        launch_mode: session.launch_mode.map(|mode| mode.as_str().to_string()),
         repo_root: session.repo_root.clone(),
         command: session.command.clone(),
         cwd: session.cwd.clone(),
@@ -44,7 +44,12 @@ pub(in crate::daemon::wire_prost) fn session_from_proto(
         id: session.id,
         kind: session_kind_from_proto(session.kind)?,
         backend: session.backend,
-        launch_mode: session.launch_mode,
+        launch_mode: session
+            .launch_mode
+            .map(|raw| {
+                crate::backend::LaunchMode::from_wire(&raw).ok_or(WireError::InvalidLaunchMode(raw))
+            })
+            .transpose()?,
         repo_root: session.repo_root,
         command: session.command,
         cwd: session.cwd,

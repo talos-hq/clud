@@ -342,8 +342,6 @@ pub(super) fn turn_plan(
     let provider = record
         .resolved_settings
         .model_provider
-        .as_deref()
-        .and_then(ModelProvider::from_settings_str)
         .unwrap_or_else(|| backend.as_model_provider());
     let harness = record
         .resolved_settings
@@ -351,10 +349,10 @@ pub(super) fn turn_plan(
         .as_deref()
         .and_then(HarnessSelection::from_settings_str)
         .unwrap_or_else(|| HarnessSelection::for_backend(backend));
-    let routing_mode = match record.resolved_settings.routing_mode.as_deref() {
-        Some("unified") => RoutingMode::Unified,
-        _ => RoutingMode::Direct,
-    };
+    let routing_mode = record
+        .resolved_settings
+        .routing_mode
+        .unwrap_or(RoutingMode::Direct);
     if provider == ModelProvider::Codex && routing_mode == RoutingMode::Direct {
         apply_codex_daemon_selection(&mut args, provider);
     }

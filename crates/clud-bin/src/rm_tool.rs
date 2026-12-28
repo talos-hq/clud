@@ -623,7 +623,7 @@ impl Roots {
         let origins = self.origins().to_vec();
         let verdict = clone::probe(&dir, &origins)
             .map_err(|error| format!("cannot inspect it: {error}"))
-            .and_then(|facts| clone::verdict(&facts));
+            .and_then(|facts| clone::verdict(&facts).map_err(|refusal| refusal.to_string()));
         Some(verdict.map(|()| dir))
     }
 

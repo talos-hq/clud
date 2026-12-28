@@ -170,9 +170,7 @@ pub(super) fn classify_stream_open_error(error: ureq::Error) -> ConnectError {
             ConnectError::Fatal("proxy requires authentication (HTTP 407)".into())
         }
         ureq::Error::Status(code @ (401 | 403), _) => ConnectError::Refused(code),
-        ureq::Error::Status(code, _) => ConnectError::Unreachable(format!(
-            "HTTPS chunked streaming fallback unavailable (HTTP {code})"
-        )),
+        ureq::Error::Status(code, _) => ConnectError::HttpStatus(code),
         ureq::Error::Transport(transport) => {
             let reason = format!(
                 "HTTPS chunked streaming failed ({})",

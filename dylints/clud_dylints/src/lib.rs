@@ -18,10 +18,16 @@ extern crate rustc_span;
 mod ban_dirs_home_dir;
 mod ban_live_tui_stderr;
 mod ban_manual_slash_normalize;
+mod ban_raw_local_socket_name;
+mod ban_raw_pid_signal;
+mod ban_raw_std_env_consts_cmp;
+mod ban_raw_target_triple_string_ops;
 mod ban_sqlite_open_in_loop;
+mod ban_stringly_closed_set_struct_field;
 mod ban_untimed_blocking;
 mod enforce_lokr_boundary;
 mod enforce_platform_boundary;
+mod path_utils;
 
 dylint_linting::dylint_library!();
 
@@ -31,7 +37,12 @@ pub fn register_lints(sess: &rustc_session::Session, lint_store: &mut rustc_lint
     ban_dirs_home_dir::register_lints(sess, lint_store);
     ban_live_tui_stderr::register_lints(sess, lint_store);
     ban_manual_slash_normalize::register_lints(sess, lint_store);
+    ban_raw_local_socket_name::register_lints(sess, lint_store);
+    ban_raw_pid_signal::register_lints(sess, lint_store);
+    ban_raw_std_env_consts_cmp::register_lints(sess, lint_store);
+    ban_raw_target_triple_string_ops::register_lints(sess, lint_store);
     ban_sqlite_open_in_loop::register_lints(sess, lint_store);
+    ban_stringly_closed_set_struct_field::register_lints(sess, lint_store);
     ban_untimed_blocking::register_lints(sess, lint_store);
     enforce_lokr_boundary::register_lints(sess, lint_store);
     enforce_platform_boundary::register_lints(sess, lint_store);

@@ -15,7 +15,7 @@ use crate::command::LaunchPlan;
 pub use crate::gc::RepoVisit;
 use crate::process_identity::ProcessIdentity;
 
-use super::process_utils::signal_process_tree;
+use super::process_utils::signal_verified_tree;
 
 pub(super) const ENV_FEATURE_FLAG: &str = "CLUD_EXPERIMENTAL_DAEMON";
 /// Widened to `pub(crate)` for `gc::delete_audit` (#893): the audit log
@@ -102,7 +102,7 @@ pub(super) struct SessionSnapshot {
     #[serde(default)]
     pub(super) backend: Option<String>,
     #[serde(default)]
-    pub(super) launch_mode: Option<String>,
+    pub(super) launch_mode: Option<crate::backend::LaunchMode>,
     #[serde(default)]
     pub(super) repo_root: Option<String>,
     #[serde(default)]
@@ -799,10 +799,12 @@ impl SessionRuntime {
     }
 
     pub(super) fn cleanup_tree(&self) {
-        if let Some(pid) = self.root_pid() {
-            signal_process_tree(pid, Signal::Term);
+        if let Some(target) = self.root_pid().and_then(ProcessIdentity::observe_killable) {
+            signal_verified_tree(target, Signal::Term);
             thread::sleep(Duration::from_millis(150));
-            signal_process_tree(pid, Signal::Kill);
+            if let Some(still_target) = target.identity().verify_killable() {
+                signal_verified_tree(still_target, Signal::Kill);
+            }
         }
         match self {
             Self::Subprocess(process) => {

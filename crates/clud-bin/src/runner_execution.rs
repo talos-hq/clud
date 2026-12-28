@@ -830,8 +830,11 @@ pub(super) fn wait_loop_child(
 fn restart_child(process: &subprocess::ManagedSubprocess) -> ProcessOutcome {
     // Restart must reap synchronously: a delayed daemon kill could otherwise
     // race the replacement child or leave an old writer creating DONE.
-    if let Some(pid) = process.pid() {
-        process_tree::kill_tree(pid);
+    if let Some(target) = process
+        .pid()
+        .and_then(crate::process_identity::ProcessIdentity::observe_killable)
+    {
+        process_tree::kill_verified_tree(target);
     }
     let _ = process.kill();
     match process.wait(Some(std::time::Duration::from_secs(2))) {

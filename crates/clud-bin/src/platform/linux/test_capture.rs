@@ -176,7 +176,10 @@ mod tests {
             .unwrap();
             assert!(marker.exists());
             assert_eq!(result.state, "write_error");
-            assert_eq!(result.evidence_state, Some("write_error"));
+            assert_eq!(
+                result.evidence_state,
+                Some(crate::test_runtime::capture::EvidenceState::WriteError)
+            );
             assert_eq!(result.exit_code, Some(expected));
             assert!(result.pipe_eof);
             assert_eq!(result.termination_requested, None);
@@ -201,7 +204,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.state, "timeout");
-        assert_eq!(result.evidence_state, Some("output_limit"));
+        assert_eq!(
+            result.evidence_state,
+            Some(crate::test_runtime::capture::EvidenceState::OutputLimit)
+        );
         assert_eq!(result.termination_requested, Some(true));
         assert_eq!(result.bytes, Some(5));
     }

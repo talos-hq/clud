@@ -156,9 +156,36 @@ pub enum ProbeVerdict {
     Blocked(String),
 }
 
+/// Structured category for an OpenRouter endpoint-exclusion reason (#3553).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRouterRefusalKind {
+    Guardrail,
+    DataPolicy,
+    Other,
+}
+
+impl OpenRouterRefusalKind {
+    /// Classify a raw OpenRouter `metadata.ineligibility_reasons[].reason`
+    /// token at wire-ingestion time.
+    #[must_use]
+    pub fn from_wire_reason(raw: &str) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("guardrail") {
+            Self::Guardrail
+        } else if lower.contains("data") && lower.contains("policy") {
+            Self::DataPolicy
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// One reason OpenRouter gave for excluding endpoints, as it sent it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExclusionReason {
+    /// Typed classification derived at wire-parsing time so callers never
+    /// substring-match display prose.
+    pub kind: OpenRouterRefusalKind,
     /// Machine reason, e.g. `free-model-training-violation-by-guardrail`.
     pub reason: String,
     /// Where OpenRouter says the setting lives.
@@ -220,8 +247,10 @@ pub fn classify(status: u16, body: &str) -> Option<Refusal> {
             reasons
                 .iter()
                 .filter_map(|entry| {
+                    let raw_reason = entry.get("reason")?.as_str()?;
                     Some(ExclusionReason {
-                        reason: entry.get("reason")?.as_str()?.to_string(),
+                        kind: OpenRouterRefusalKind::from_wire_reason(raw_reason),
+                        reason: raw_reason.to_string(),
                         configure_url: entry
                             .get("configure_url")
                             .and_then(serde_json::Value::as_str)
@@ -322,7 +351,7 @@ pub fn explain(
         if refusal
             .reasons
             .iter()
-            .any(|reason| reason.reason.contains("guardrail"))
+            .any(|reason| reason.kind == OpenRouterRefusalKind::Guardrail)
         {
             lines.push(
                 "Open the guardrail's edit view (not the list) and enable free endpoints that \
@@ -506,6 +535,7 @@ mod tests {
         assert_eq!(
             refusal.reasons,
             [ExclusionReason {
+                kind: OpenRouterRefusalKind::Guardrail,
                 reason: "free-model-training-violation-by-guardrail".into(),
                 configure_url: Some(GUARDRAILS_URL.into()),
             }]

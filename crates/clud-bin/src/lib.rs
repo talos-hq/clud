@@ -198,6 +198,7 @@ pub mod kitty_term;
 pub mod resurrect;
 pub mod symbols;
 pub mod sync;
+pub mod target_triple;
 pub(crate) mod terminal_queries;
 pub mod test_runtime;
 pub mod toast;

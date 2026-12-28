@@ -27,7 +27,10 @@ pub fn handle(args: &Args) -> Option<i32> {
         eprintln!("[clud] --kitty-term cannot launch inside an existing desktop terminal");
         return Some(2);
     }
-    if let Some(error) = platform_error(crate::platform::host::WINDOWS, std::env::consts::ARCH) {
+    if let Some(error) = platform_error(
+        crate::platform::host::WINDOWS,
+        crate::platform::host::host_arch(),
+    ) {
         eprintln!("[clud] {error}");
         return Some(1);
     }
@@ -61,7 +64,7 @@ fn handle_shell(args: &Args) -> Option<i32> {
         eprintln!("[clud] --shell cannot launch inside an existing desktop terminal");
         return Some(2);
     }
-    if let Some(error) = platform_error(true, std::env::consts::ARCH) {
+    if let Some(error) = platform_error(true, crate::platform::host::host_arch()) {
         eprintln!("[clud] {}", error.replace("--kitty-term", "--shell bash"));
         return Some(1);
     }
@@ -217,19 +220,22 @@ fn shell_argv_with_token(
     argv
 }
 
-fn platform_error(is_windows: bool, architecture: &str) -> Option<&'static str> {
+fn platform_error(
+    is_windows: bool,
+    architecture: crate::platform::host::HostArch,
+) -> Option<&'static str> {
     if !is_windows {
         return Some("--kitty-term is currently supported on Windows only");
     }
-    if architecture == "aarch64" {
-        return Some(
+    match architecture {
+        crate::platform::host::HostArch::Aarch64 => Some(
             "--kitty-term does not support Windows ARM64; no ARM64 WezTerm GUI bundle is packaged",
-        );
+        ),
+        crate::platform::host::HostArch::X86_64 => None,
+        crate::platform::host::HostArch::Other(_) => {
+            Some("--kitty-term currently requires x86_64 Windows")
+        }
     }
-    if architecture != "x86_64" {
-        return Some("--kitty-term currently requires x86_64 Windows");
-    }
-    None
 }
 
 fn launch(args: &Args) -> Result<i32, String> {
@@ -432,13 +438,14 @@ mod tests {
 
     #[test]
     fn windows_arm64_reports_unsupported_architecture_before_bundle_lookup() {
+        use crate::platform::host::HostArch;
         assert_eq!(
-            platform_error(true, "aarch64"),
+            platform_error(true, HostArch::Aarch64),
             Some("--kitty-term does not support Windows ARM64; no ARM64 WezTerm GUI bundle is packaged")
         );
-        assert_eq!(platform_error(true, "x86_64"), None);
+        assert_eq!(platform_error(true, HostArch::X86_64), None);
         assert_eq!(
-            platform_error(false, "x86_64"),
+            platform_error(false, HostArch::X86_64),
             Some("--kitty-term is currently supported on Windows only")
         );
     }

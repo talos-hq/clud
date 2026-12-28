@@ -1312,7 +1312,9 @@ fn teardown_interrupted_child(process: &subprocess::ManagedSubprocess, batch_wra
         if process_tree::should_cooperative_break(batch_wrapped) {
             let _ = process_tree::try_break_group(pid);
         }
-        process_tree::kill_tree(pid);
+        if let Some(target) = crate::process_identity::ProcessIdentity::observe_killable(pid) {
+            process_tree::kill_verified_tree(target);
+        }
     } else {
         crate::ctrl_c_track::record_handoff(false, Some("no_child_pid"));
         crate::ctrl_c_track::record_forensics(None);

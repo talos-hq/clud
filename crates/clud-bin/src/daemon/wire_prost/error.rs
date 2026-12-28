@@ -16,6 +16,8 @@ pub(in crate::daemon) enum WireError {
     Decode(prost::DecodeError),
     #[error("invalid session kind enum value {0}")]
     InvalidSessionKind(i32),
+    #[error("invalid launch_mode value {0:?}")]
+    InvalidLaunchMode(String),
     #[error("{field} value {value} exceeds u16::MAX")]
     U16OutOfRange { field: &'static str, value: u32 },
 }

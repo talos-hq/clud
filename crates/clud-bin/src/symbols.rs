@@ -70,9 +70,10 @@ pub const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/zackees/clud/release
 /// exist, which is worse than saying there is nothing to fetch.
 #[must_use]
 pub fn sidecar_asset_name(target: &str) -> Option<String> {
-    target
-        .contains("-linux-")
-        .then(|| format!("clud-{target}.dwp"))
+    crate::target_triple::TargetTriple::parse(target)
+        .ok()
+        .filter(|triple| triple.is_linux())
+        .map(|triple| format!("clud-{triple}.dwp"))
 }
 
 /// The full download URL for `version`'s sidecar for `target`.
@@ -91,9 +92,10 @@ pub fn sidecar_url(version: &str, target: &str) -> Option<String> {
 /// [`sidecar_asset_name`] `.dwp`, which [`install_with`] still falls back to.
 #[must_use]
 pub fn symbols_asset_name(version: &str, target: &str) -> Option<String> {
-    target
-        .contains("-linux-")
-        .then(|| format!("clud-v{version}-{target}-symbols.tar.zst"))
+    crate::target_triple::TargetTriple::parse(target)
+        .ok()
+        .filter(|triple| triple.is_linux())
+        .map(|triple| format!("clud-v{version}-{triple}-symbols.tar.zst"))
 }
 
 /// The debug file inside a [`symbols_asset_name`] archive, and the name it is

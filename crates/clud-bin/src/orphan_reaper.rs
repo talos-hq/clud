@@ -529,6 +529,7 @@ fn declared_daemon_pids() -> HashSet<u32> {
 /// the same fallback [`ProcessIdentity::matches`] documents, and failing closed
 /// instead would silently disable orphan reaping wholesale on any host whose
 /// OS declines to report creation times, rather than on the one PID in question.
+#[cfg(test)]
 fn kill_target_is_current(recorded: ProcessIdentity, observed: Option<ProcessIdentity>) -> bool {
     match observed {
         Some(observed) => recorded.matches(&observed),
@@ -880,11 +881,11 @@ fn report_and_reap(
         // creation time and refuse if it moved. The check reads from the same
         // snapshot the kill acts on, so selection and termination cannot
         // disagree about which process holds the number.
-        if !kill_target_is_current(d.identity(), topology.identity(d.pid)) {
+        let Some(verified) = topology.verify_killable(d.identity()) else {
             skipped_recycled += 1;
             continue;
-        }
-        topology.kill_tree_filtered(d.pid, &admit);
+        };
+        topology.kill_verified_tree_filtered(verified, &admit);
         reaped += 1;
         reaped_pids.push(d.pid);
     }

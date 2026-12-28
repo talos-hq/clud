@@ -1,0 +1,40 @@
+error: struct field `launch_mode` has closed-set suffix `_mode` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_stringly_fields.rs:5:5
+   |
+LL |     launch_mode: String,
+   |     ^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_stringly_closed_set_struct_field)]` on by default
+
+error: struct field `installer_kind` has closed-set suffix `_kind` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_stringly_fields.rs:6:5
+   |
+LL |     installer_kind: &'static str,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `service_tier` has closed-set suffix `_tier` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_stringly_fields.rs:7:5
+   |
+LL |     service_tier: Option<String>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `current_phase` has closed-set suffix `_phase` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_stringly_fields.rs:8:5
+   |
+LL |     current_phase: Option<&'static str>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `model_provider` has closed-set suffix `_provider` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_stringly_fields.rs:9:5
+   |
+LL |     model_provider: Cow<'a, str>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `target_triple` has closed-set suffix `_triple` with a stringly type; use `crate::target_triple::TargetTriple` (#3553)
+  --> $DIR/disallowed_stringly_fields.rs:10:5
+   |
+LL |     target_triple: String,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 6 previous errors
+

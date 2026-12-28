@@ -249,6 +249,37 @@ pub fn default_model_spec() -> ModelSpec {
     }
 }
 
+/// OpenAI Responses API service tier (`"auto"`, `"default"`, `"flex"`,
+/// `"priority"`, `"scale"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTier {
+    Auto,
+    Default,
+    Flex,
+    Priority,
+    Scale,
+}
+
+impl ServiceTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Default => "default",
+            Self::Flex => "flex",
+            Self::Priority => "priority",
+            Self::Scale => "scale",
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslateOptions {
     /// Model *and* optional effort. Carried as one value because the two are
@@ -258,7 +289,7 @@ pub struct TranslateOptions {
     /// Buys prompt-cache hits across turns. Omitting it silently pays full
     /// input price on every request.
     pub prompt_cache_key: Option<String>,
-    pub service_tier: Option<String>,
+    pub service_tier: Option<ServiceTier>,
 }
 
 impl Default for TranslateOptions {
@@ -446,7 +477,7 @@ pub struct ResponsesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    pub service_tier: Option<ServiceTier>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -465,7 +496,7 @@ pub struct CompactRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_tier: Option<String>,
+    pub service_tier: Option<ServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
     /// Codex sends this object even when no text-specific option is selected.
@@ -512,7 +543,7 @@ impl ResponsesRequest {
             tools: self.tools.clone(),
             parallel_tool_calls: self.parallel_tool_calls.unwrap_or(true),
             reasoning: self.reasoning.clone(),
-            service_tier: self.service_tier.clone(),
+            service_tier: self.service_tier,
             prompt_cache_key: self.prompt_cache_key.clone(),
             text: serde_json::json!({}),
         })
@@ -550,7 +581,7 @@ impl ResponsesRequest {
             tools: self.tools.clone(),
             parallel_tool_calls: self.parallel_tool_calls.unwrap_or(true),
             reasoning: self.reasoning.clone(),
-            service_tier: self.service_tier.clone(),
+            service_tier: self.service_tier,
             prompt_cache_key: self.prompt_cache_key.clone(),
             text: serde_json::json!({}),
         })
@@ -1347,7 +1378,7 @@ pub fn translate_request(
                 effort: effort.as_str(),
             }),
             prompt_cache_key: options.prompt_cache_key.clone(),
-            service_tier: options.service_tier.clone(),
+            service_tier: options.service_tier,
         },
         tool_names,
     })
@@ -2104,14 +2135,14 @@ mod tests {
                 .as_bytes(),
             &TranslateOptions {
                 prompt_cache_key: Some("session-1".into()),
-                service_tier: Some("priority".into()),
+                service_tier: Some(ServiceTier::Priority),
                 ..options()
             },
         )
         .unwrap()
         .request;
         assert_eq!(out.prompt_cache_key.as_deref(), Some("session-1"));
-        assert_eq!(out.service_tier.as_deref(), Some("priority"));
+        assert_eq!(out.service_tier, Some(ServiceTier::Priority));
     }
 
     #[test]
@@ -2249,7 +2280,7 @@ mod tests {
             "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
             "tool_choice": {"type": "auto"}
         }));
-        request.service_tier = Some("priority".into());
+        request.service_tier = Some(ServiceTier::Priority);
         request.prompt_cache_key = Some("session-1".into());
         let compact = request
             .compact_request()

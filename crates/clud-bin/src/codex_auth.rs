@@ -30,10 +30,42 @@ const OAUTH_ISSUER: &str = "https://auth.openai.com";
 // Compatibility contract researched from openai/codex `codex-rs/login`.
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CALLBACK_PATH: &str = "/auth/callback";
+pub const NO_SUBSCRIPTION_LOGIN: &str = "no clud ChatGPT subscription login";
 pub const REFRESH_TEMPORARY: &str = "Codex credential refresh is temporarily unavailable";
 pub const REFRESH_REJECTED: &str =
     "the Codex refresh token was rejected -- run `clud auth login codex`";
 pub const REFRESH_MALFORMED: &str = "Codex credential refresh returned an invalid response";
+
+/// Structured error from loading or refreshing clud-managed ChatGPT
+/// subscription credentials so callers classify by variant rather than
+/// matching formatted prose (#3553).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CodexAuthLoadError {
+    #[error("{NO_SUBSCRIPTION_LOGIN}")]
+    Missing,
+    #[error("{REFRESH_TEMPORARY}")]
+    RefreshTemporary,
+    #[error("{REFRESH_MALFORMED}")]
+    RefreshMalformed,
+    #[error("{REFRESH_REJECTED}")]
+    RefreshRejected,
+    #[error("clud subscription credentials are corrupted; run `clud auth logout codex`")]
+    Corrupt,
+    #[error("{0}")]
+    Unreadable(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<RefreshFailure> for CodexAuthLoadError {
+    fn from(value: RefreshFailure) -> Self {
+        match value {
+            RefreshFailure::Temporary | RefreshFailure::Ambiguous => Self::RefreshTemporary,
+            RefreshFailure::Rejected => Self::RefreshRejected,
+            RefreshFailure::Malformed => Self::RefreshMalformed,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefreshFailure {
@@ -41,16 +73,6 @@ enum RefreshFailure {
     Ambiguous,
     Rejected,
     Malformed,
-}
-
-impl RefreshFailure {
-    fn message(self) -> &'static str {
-        match self {
-            Self::Temporary | Self::Ambiguous => REFRESH_TEMPORARY,
-            Self::Rejected => REFRESH_REJECTED,
-            Self::Malformed => REFRESH_MALFORMED,
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,35 +115,49 @@ fn lock_path_at(home: &Path) -> PathBuf {
 }
 
 fn acquire_lock(home: &Path) -> Result<File, String> {
+    acquire_lock_typed(home).map_err(|error| error.to_string())
+}
+
+fn acquire_lock_typed(home: &Path) -> Result<File, CodexAuthLoadError> {
     let path = lock_path_at(home);
     fs::create_dir_all(
         path.parent()
             .expect("credential lock path always has a parent"),
     )
-    .map_err(|error| format!("could not create clud auth directory: {error}"))?;
+    .map_err(|error| {
+        CodexAuthLoadError::Unreadable(format!("could not create clud auth directory: {error}"))
+    })?;
     let lock = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(path)
-        .map_err(|error| format!("could not open clud credential lock: {error}"))?;
+        .map_err(|error| {
+            CodexAuthLoadError::Unreadable(format!("could not open clud credential lock: {error}"))
+        })?;
     lock.lock_exclusive_until(crate::sync::Deadline::after(
         std::time::Duration::from_secs(5),
     ))
-    .map_err(|error| format!("could not lock clud credentials: {error}"))?;
+    .map_err(|error| {
+        CodexAuthLoadError::Unreadable(format!("could not lock clud credentials: {error}"))
+    })?;
     Ok(lock)
 }
 
 pub fn load_at(home: &Path) -> Result<Option<SubscriptionCredentials>, String> {
+    load_typed_at(home).map_err(|error| error.to_string())
+}
+
+fn load_typed_at(home: &Path) -> Result<Option<SubscriptionCredentials>, CodexAuthLoadError> {
     let path = credentials_path_at(home);
     match fs::read(&path) {
-        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|_| {
-            "clud subscription credentials are corrupted; run `clud auth logout codex`".to_string()
-        }),
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|_| CodexAuthLoadError::Corrupt),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!(
+        Err(error) => Err(CodexAuthLoadError::Unreadable(format!(
             "could not read clud subscription credentials: {error}"
-        )),
+        ))),
     }
 }
 
@@ -219,7 +255,42 @@ pub fn refresh_after_rejection(
     home: &Path,
     rejected_access_token: &str,
 ) -> Result<SubscriptionCredentials, String> {
-    refresh_after_rejection_at(home, rejected_access_token, refresh_remote)
+    refresh_after_rejection_typed(home, rejected_access_token).map_err(|error| error.to_string())
+}
+
+/// Typed variant of [`refresh_after_rejection`] preserving structured error
+/// variants for callers that classify without matching prose (#3553).
+pub fn refresh_after_rejection_typed(
+    home: &Path,
+    rejected_access_token: &str,
+) -> Result<SubscriptionCredentials, CodexAuthLoadError> {
+    let _lock = acquire_lock_typed(home)?;
+    let current = load_typed_at(home)?.ok_or(CodexAuthLoadError::Missing)?;
+    if current.access_token != rejected_access_token {
+        return Ok(current);
+    }
+    refresh_locked_typed(home, current, refresh_remote_typed)
+}
+
+fn refresh_locked_typed(
+    home: &Path,
+    current: SubscriptionCredentials,
+    refresh: impl FnOnce(&str) -> Result<(String, String, Option<u64>), CodexAuthLoadError>,
+) -> Result<SubscriptionCredentials, CodexAuthLoadError> {
+    let (access_token, refresh_token, expires_at_unix) = refresh(&current.refresh_token)?;
+    if access_token.trim().is_empty() || refresh_token.trim().is_empty() {
+        return Err(CodexAuthLoadError::RefreshMalformed);
+    }
+    let replacement = SubscriptionCredentials {
+        expires_at_unix: expires_at_unix.or_else(|| {
+            safe_identity_claims(&access_token).and_then(|claims| claims.expires_at_unix)
+        }),
+        access_token,
+        refresh_token,
+        ..current
+    };
+    save_locked(home, &replacement).map_err(CodexAuthLoadError::Unreadable)?;
+    Ok(replacement)
 }
 
 fn refresh_locked(
@@ -244,15 +315,31 @@ fn refresh_locked(
 }
 
 pub fn load_fresh_at(home: &Path) -> Result<SubscriptionCredentials, String> {
+    load_fresh_typed_at(home).map_err(|error| error.to_string())
+}
+
+/// Typed variant of [`load_fresh_at`] preserving structured error variants
+/// (#3553).
+pub fn load_fresh_typed_at(home: &Path) -> Result<SubscriptionCredentials, CodexAuthLoadError> {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    refresh_if_needed_at(home, now_unix, refresh_remote)
+    let _lock = acquire_lock_typed(home)?;
+    let current = load_typed_at(home)?.ok_or(CodexAuthLoadError::Missing)?;
+    if current
+        .expires_at_unix
+        .is_none_or(|expiry| expiry > now_unix.saturating_add(60))
+    {
+        return Ok(current);
+    }
+    refresh_locked_typed(home, current, refresh_remote_typed)
 }
 
-fn refresh_remote(refresh_token: &str) -> Result<(String, String, Option<u64>), String> {
-    retry_refresh(refresh_token, refresh_remote_once).map_err(|error| error.message().to_string())
+fn refresh_remote_typed(
+    refresh_token: &str,
+) -> Result<(String, String, Option<u64>), CodexAuthLoadError> {
+    retry_refresh(refresh_token, refresh_remote_once).map_err(CodexAuthLoadError::from)
 }
 
 fn retry_refresh(

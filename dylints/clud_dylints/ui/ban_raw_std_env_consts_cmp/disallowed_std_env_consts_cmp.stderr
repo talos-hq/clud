@@ -1,0 +1,40 @@
+error: raw `std::env::consts::OS` bypasses typed host facts; use `crate::platform::host::{host_os, host_arch, HostOs, HostArch}` (#3553)
+  --> $DIR/disallowed_std_env_consts_cmp.rs:2:5
+   |
+LL |     std::env::consts::OS == "windows"
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_raw_std_env_consts_cmp)]` on by default
+
+error: raw `std::env::consts::ARCH` bypasses typed host facts; use `crate::platform::host::{host_os, host_arch, HostOs, HostArch}` (#3553)
+  --> $DIR/disallowed_std_env_consts_cmp.rs:6:5
+   |
+LL |     std::env::consts::ARCH != "x86_64"
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::env::consts::FAMILY` bypasses typed host facts; use `crate::platform::host::{host_os, host_arch, HostOs, HostArch}` (#3553)
+  --> $DIR/disallowed_std_env_consts_cmp.rs:10:5
+   |
+LL |     std::env::consts::FAMILY == "unix"
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::env::consts::OS` bypasses typed host facts; use `crate::platform::host::{host_os, host_arch, HostOs, HostArch}` (#3553)
+  --> $DIR/disallowed_std_env_consts_cmp.rs:14:11
+   |
+LL |     match std::env::consts::OS {
+   |           ^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::env::consts::OS` bypasses typed host facts; use `crate::platform::host::{host_os, host_arch, HostOs, HostArch}` (#3553)
+  --> $DIR/disallowed_std_env_consts_cmp.rs:22:22
+   |
+LL |     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+   |                      ^^^^^^^^^^^^^^^^^^^^
+
+error: raw `std::env::consts::ARCH` bypasses typed host facts; use `crate::platform::host::{host_os, host_arch, HostOs, HostArch}` (#3553)
+  --> $DIR/disallowed_std_env_consts_cmp.rs:22:44
+   |
+LL |     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 6 previous errors
+

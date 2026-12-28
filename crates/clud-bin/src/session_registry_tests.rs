@@ -157,7 +157,7 @@ fn register_then_drop_round_trips() {
             pid: std::process::id(),
             started_unix: 1234,
             backend: Some("claude".into()),
-            launch_mode: Some("subprocess".into()),
+            launch_mode: Some(crate::backend::LaunchMode::Subprocess),
             cwd: Some("/tmp/x".into()),
         };
         reg.register_self(info).unwrap();
@@ -386,7 +386,10 @@ fn os_liveness_probe_recognizes_self() {
 
 #[test]
 fn session_info_for_self_uses_current_pid_and_cwd() {
-    let info = SessionInfo::for_self(Some("claude".into()), Some("subprocess".into()));
+    let info = SessionInfo::for_self(
+        Some("claude".into()),
+        Some(crate::backend::LaunchMode::Subprocess),
+    );
     assert_eq!(info.pid, std::process::id());
     assert!(info.started_unix > 0);
     assert!(info.cwd.is_some());
@@ -672,7 +675,7 @@ fn two_handles_open_same_registry_concurrently_without_lock_conflict() {
             pid: pid_a,
             started_unix: 10,
             backend: Some("claude".into()),
-            launch_mode: Some("direct".into()),
+            launch_mode: Some(crate::backend::LaunchMode::Subprocess),
             cwd: Some("/tmp/a".into()),
         })
         .unwrap();
@@ -681,7 +684,7 @@ fn two_handles_open_same_registry_concurrently_without_lock_conflict() {
             pid: pid_b,
             started_unix: 20,
             backend: Some("codex".into()),
-            launch_mode: Some("direct".into()),
+            launch_mode: Some(crate::backend::LaunchMode::Subprocess),
             cwd: Some("/tmp/b".into()),
         })
         .unwrap();

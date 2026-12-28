@@ -18,6 +18,30 @@ use std::path::{Path, PathBuf};
 use super::products::Product;
 use crate::provider_auth::SecretStore;
 
+/// Wire protocol for a product provider entry in `config.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiMode {
+    ChatCompletions,
+    AnthropicMessages,
+}
+
+impl ApiMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::AnthropicMessages => "anthropic_messages",
+        }
+    }
+}
+
+impl std::fmt::Display for ApiMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One provider credential clud holds and can hand to a product.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credential {
@@ -31,7 +55,7 @@ pub struct Credential {
     /// The product's wire protocol for this provider, written explicitly when
     /// set (`chat_completions` for the Codex gateway, so a product never has
     /// to guess it from the URL).
-    pub api_mode: Option<&'static str>,
+    pub api_mode: Option<ApiMode>,
 }
 
 /// The provider id the Codex gateway is written under.
@@ -50,7 +74,7 @@ fn codex_gateway(token: String) -> Credential {
         display: "Codex via clud serve",
         base_url: CODEX_GATEWAY_BASE_URL.to_string(),
         key: token,
-        api_mode: Some("chat_completions"),
+        api_mode: Some(ApiMode::ChatCompletions),
     }
 }
 
@@ -193,13 +217,13 @@ pub fn plan(document: &str, credentials: &[Credential]) -> Result<String, Config
                 credential.id
             )));
         }
-        if credential.api_mode.is_some()
-            && value.get("api_mode").and_then(|v| v.as_str()) != credential.api_mode
-        {
-            return Err(ConfigError(format!(
-                "providers.{}.api_mode did not land",
-                credential.id
-            )));
+        if let Some(expected_mode) = credential.api_mode {
+            if value.get("api_mode").and_then(|v| v.as_str()) != Some(expected_mode.as_str()) {
+                return Err(ConfigError(format!(
+                    "providers.{}.api_mode did not land",
+                    credential.id
+                )));
+            }
         }
         if added_provider_key && value.get("api_key").and_then(|v| v.as_str()).is_none() {
             return Err(ConfigError(format!(

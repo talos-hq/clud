@@ -184,11 +184,11 @@ impl CludSubscriptionCredentials {
     pub fn from_home() -> Result<Self, UpstreamError> {
         let home =
             crate::home::user_home().ok_or(UpstreamError::Credentials("no home directory"))?;
-        let credentials = match codex_auth::load_fresh_at(&home) {
+        let credentials = match codex_auth::load_fresh_typed_at(&home) {
             Ok(credentials) => credentials,
-            Err(error) if error == "no clud ChatGPT subscription login" => {
+            Err(codex_auth::CodexAuthLoadError::Missing) => {
                 return Err(UpstreamError::Credentials(
-                    "no clud ChatGPT subscription login",
+                    codex_auth::NO_SUBSCRIPTION_LOGIN,
                 ));
             }
             Err(error) => return Err(subscription_upstream_error(&error)),
@@ -221,37 +221,47 @@ impl CludSubscriptionCredentials {
     }
 }
 
-fn subscription_upstream_error(error: &str) -> UpstreamError {
+fn subscription_upstream_error(error: &codex_auth::CodexAuthLoadError) -> UpstreamError {
     let message = match error {
-        codex_auth::REFRESH_TEMPORARY => codex_auth::REFRESH_TEMPORARY,
-        codex_auth::REFRESH_REJECTED => codex_auth::REFRESH_REJECTED,
-        codex_auth::REFRESH_MALFORMED => codex_auth::REFRESH_MALFORMED,
-        _ => "the Codex login has expired -- run `clud auth login codex`",
+        codex_auth::CodexAuthLoadError::RefreshTemporary => codex_auth::REFRESH_TEMPORARY,
+        codex_auth::CodexAuthLoadError::RefreshRejected => codex_auth::REFRESH_REJECTED,
+        codex_auth::CodexAuthLoadError::RefreshMalformed => codex_auth::REFRESH_MALFORMED,
+        codex_auth::CodexAuthLoadError::Missing => codex_auth::NO_SUBSCRIPTION_LOGIN,
+        codex_auth::CodexAuthLoadError::Corrupt
+        | codex_auth::CodexAuthLoadError::Unreadable(_)
+        | codex_auth::CodexAuthLoadError::Other(_) => CLUD_CREDENTIALS_EXPIRED,
     };
     UpstreamError::Credentials(message)
 }
 
-fn classify_subscription_load_error(error: &str) -> CodexBridgeCredentialError {
-    if error == "no clud ChatGPT subscription login" {
-        CodexBridgeCredentialError::Missing
-    } else if error == codex_auth::REFRESH_TEMPORARY {
-        CodexBridgeCredentialError::RefreshTemporary
-    } else if error == codex_auth::REFRESH_MALFORMED {
-        CodexBridgeCredentialError::RefreshMalformed
-    } else if error == codex_auth::REFRESH_REJECTED {
-        CodexBridgeCredentialError::RefreshRejected
-    } else if error.starts_with("clud subscription credentials are corrupted")
-        || error == "clud subscription credentials have no access token"
-    {
-        CodexBridgeCredentialError::Corrupt
-    } else if error.starts_with("could not read clud subscription credentials")
-        || error.starts_with("could not create clud auth directory")
-        || error.starts_with("could not open clud credential lock")
-        || error.starts_with("could not lock clud credentials")
-    {
-        CodexBridgeCredentialError::Unreadable
-    } else {
-        CodexBridgeCredentialError::ExpiredOrRevoked
+fn classify_subscription_load_error(
+    error: &codex_auth::CodexAuthLoadError,
+) -> CodexBridgeCredentialError {
+    match error {
+        codex_auth::CodexAuthLoadError::Missing => CodexBridgeCredentialError::Missing,
+        codex_auth::CodexAuthLoadError::RefreshTemporary => {
+            CodexBridgeCredentialError::RefreshTemporary
+        }
+        codex_auth::CodexAuthLoadError::RefreshMalformed => {
+            CodexBridgeCredentialError::RefreshMalformed
+        }
+        codex_auth::CodexAuthLoadError::RefreshRejected => {
+            CodexBridgeCredentialError::RefreshRejected
+        }
+        codex_auth::CodexAuthLoadError::Corrupt => CodexBridgeCredentialError::Corrupt,
+        codex_auth::CodexAuthLoadError::Unreadable(_) => CodexBridgeCredentialError::Unreadable,
+        codex_auth::CodexAuthLoadError::Other(_) => CodexBridgeCredentialError::ExpiredOrRevoked,
+    }
+}
+
+fn classify_record_validation_error(error: &UpstreamError) -> CodexBridgeCredentialError {
+    match error.credential_error_kind() {
+        Some(CredentialErrorKind::Expired) => CodexBridgeCredentialError::ExpiredOrRevoked,
+        Some(CredentialErrorKind::Missing) => CodexBridgeCredentialError::Missing,
+        Some(CredentialErrorKind::TemporaryRefresh) => CodexBridgeCredentialError::RefreshTemporary,
+        Some(CredentialErrorKind::MalformedRefresh) => CodexBridgeCredentialError::RefreshMalformed,
+        Some(CredentialErrorKind::RejectedRefresh) => CodexBridgeCredentialError::RefreshRejected,
+        Some(CredentialErrorKind::Other) | None => CodexBridgeCredentialError::Corrupt,
     }
 }
 
@@ -283,7 +293,7 @@ impl CredentialSource for CludSubscriptionCredentials {
         let Some(access_token) = rejected.authorization.strip_prefix("Bearer ") else {
             return Ok(None);
         };
-        let replacement = codex_auth::refresh_after_rejection(home, access_token)
+        let replacement = codex_auth::refresh_after_rejection_typed(home, access_token)
             .map_err(|error| subscription_upstream_error(&error))?;
         if replacement.account_id != self.target.account_id || replacement.email != self.email {
             return Err(UpstreamError::Credentials(
@@ -453,30 +463,23 @@ impl ResolvedCredentials {
         let Some(home) = crate::home::user_home() else {
             return Err(CodexBridgeCredentialError::Unreadable);
         };
-        Self::preflight_with(codex_auth::load_fresh_at(&home), metered_api_key_from_env)
+        Self::preflight_with(
+            codex_auth::load_fresh_typed_at(&home),
+            metered_api_key_from_env,
+        )
     }
 
     fn preflight_with(
-        subscription: Result<SubscriptionCredentials, String>,
+        subscription: Result<SubscriptionCredentials, codex_auth::CodexAuthLoadError>,
         api_key: impl FnOnce() -> Result<ApiKeyCredentials, UpstreamError>,
     ) -> Result<(), CodexBridgeCredentialError> {
         match subscription {
             Ok(credentials) => CludSubscriptionCredentials::from_record(credentials)
                 .map(|_| ())
-                .map_err(|error| match error {
-                    UpstreamError::Credentials(message) => {
-                        classify_subscription_load_error(message)
-                    }
-                    _ => CodexBridgeCredentialError::Corrupt,
-                }),
-            Err(error)
-                if classify_subscription_load_error(&error)
-                    == CodexBridgeCredentialError::Missing =>
-            {
-                api_key()
-                    .map(|_| ())
-                    .map_err(|_| CodexBridgeCredentialError::Missing)
-            }
+                .map_err(|error| classify_record_validation_error(&error)),
+            Err(codex_auth::CodexAuthLoadError::Missing) => api_key()
+                .map(|_| ())
+                .map_err(|_| CodexBridgeCredentialError::Missing),
             Err(error) => Err(classify_subscription_load_error(&error)),
         }
     }
@@ -595,7 +598,7 @@ mod preflight_tests {
         assert!(METERED_API_KEY_REFUSED.contains("CLUD_ALLOW_METERED=1"));
         assert!(METERED_API_KEY_REFUSED.contains("CLUD_METERED_PROVIDER=codex"));
         let missing = ResolvedCredentials::preflight_with(
-            Err("no clud ChatGPT subscription login".to_string()),
+            Err(codex_auth::CodexAuthLoadError::Missing),
             || metered_api_key_gate(false, || unreachable!("key must not be read")),
         );
         assert_eq!(missing, Err(CodexBridgeCredentialError::Missing));
@@ -628,26 +631,28 @@ mod preflight_tests {
 
     #[test]
     fn preflight_classifies_clud_owned_state_without_echoing_details() {
+        use codex_auth::CodexAuthLoadError;
+
         assert_eq!(
-            classify_subscription_load_error("no clud ChatGPT subscription login"),
+            classify_subscription_load_error(&CodexAuthLoadError::Missing),
             CodexBridgeCredentialError::Missing
         );
         assert_eq!(
-            classify_subscription_load_error(
-                "clud subscription credentials are corrupted; run `clud auth logout codex`"
-            ),
+            classify_subscription_load_error(&CodexAuthLoadError::Corrupt),
             CodexBridgeCredentialError::Corrupt
         );
+        // Arbitrary wording inside `Unreadable` still classifies as `Unreadable`,
+        // proving prose edits cannot flip classification to `ExpiredOrRevoked`.
         assert_eq!(
-            classify_subscription_load_error(
-                "could not read clud subscription credentials: permission denied"
-            ),
+            classify_subscription_load_error(&CodexAuthLoadError::Unreadable(
+                "completely reworded filesystem fault".into()
+            )),
             CodexBridgeCredentialError::Unreadable
         );
         assert_eq!(
-            classify_subscription_load_error(
-                "the Codex login has expired -- run `clud auth login codex`"
-            ),
+            classify_subscription_load_error(&CodexAuthLoadError::Other(
+                "arbitrary revocation detail".into()
+            )),
             CodexBridgeCredentialError::ExpiredOrRevoked
         );
     }
@@ -663,7 +668,7 @@ mod preflight_tests {
         };
         assert!(ResolvedCredentials::preflight_with(Ok(subscription), || unreachable!()).is_ok());
         assert!(ResolvedCredentials::preflight_with(
-            Err("no clud ChatGPT subscription login".to_string()),
+            Err(codex_auth::CodexAuthLoadError::Missing),
             || ApiKeyCredentials::new("test-api-key", None),
         )
         .is_ok());
@@ -671,22 +676,28 @@ mod preflight_tests {
 
     #[test]
     fn preflight_reports_expired_corrupt_and_unreadable_owned_records() {
+        use codex_auth::CodexAuthLoadError;
+
         for (raw, expected) in [
             (
-                "the Codex login has expired -- run `clud auth login codex`",
+                CodexAuthLoadError::Other(
+                    "the Codex login has expired -- run `clud auth login codex`".into(),
+                ),
                 CodexBridgeCredentialError::ExpiredOrRevoked,
             ),
             (
-                "clud subscription credentials are corrupted; run `clud auth logout codex`",
+                CodexAuthLoadError::Corrupt,
                 CodexBridgeCredentialError::Corrupt,
             ),
             (
-                "could not read clud subscription credentials: permission denied",
+                CodexAuthLoadError::Unreadable(
+                    "could not read clud subscription credentials: permission denied".into(),
+                ),
                 CodexBridgeCredentialError::Unreadable,
             ),
         ] {
             assert_eq!(
-                ResolvedCredentials::preflight_with(Err(raw.to_string()), || unreachable!()),
+                ResolvedCredentials::preflight_with(Err(raw), || unreachable!()),
                 Err(expected)
             );
         }

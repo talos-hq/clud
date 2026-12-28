@@ -84,12 +84,11 @@ fn is_valid_sha256(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn binary_for_os(os: &str) -> Result<&'static str, String> {
+fn binary_for_os(os: host::HostOs) -> &'static str {
     match os {
-        "darwin" => Ok("ComputerUse.app/Contents/MacOS/cua-driver"),
-        "windows" => Ok("cua-driver.exe"),
-        "linux" => Ok("cua-driver"),
-        other => Err(format!("unsupported computer-use OS in catalog: {other}")),
+        host::HostOs::MacOs => "ComputerUse.app/Contents/MacOS/cua-driver",
+        host::HostOs::Windows => "cua-driver.exe",
+        host::HostOs::Linux => "cua-driver",
     }
 }
 
@@ -127,7 +126,12 @@ fn validate_catalog_header(doc: &Value) -> Result<String, String> {
     Ok(version.to_string())
 }
 
-fn find_platform_entry<'a>(platforms: &'a [Value], os: &str, arch: &str) -> Option<&'a Value> {
+fn find_platform_entry<'a>(
+    platforms: &'a [Value],
+    os: &str,
+    host_os: host::HostOs,
+    arch: &str,
+) -> Option<&'a Value> {
     let matches = |entry: &&Value, wanted_arch: &str| {
         let platform = entry.get("platform");
         platform.and_then(|p| p.get("os")).and_then(Value::as_str) == Some(os)
@@ -137,7 +141,7 @@ fn find_platform_entry<'a>(platforms: &'a [Value], os: &str, arch: &str) -> Opti
         .iter()
         .find(|entry| matches(entry, arch))
         .or_else(|| {
-            (os == "darwin")
+            (host_os == host::HostOs::MacOs)
                 .then(|| platforms.iter().find(|entry| matches(entry, "universal")))
                 .flatten()
         })
@@ -169,15 +173,17 @@ pub fn parse_and_resolve(
         .get("platforms")
         .and_then(Value::as_array)
         .ok_or("computer-use release missing platforms array")?;
-    let entry = find_platform_entry(platforms, os, arch)
+    let host_os = host::HostOs::parse(os)
+        .ok_or_else(|| format!("unsupported computer-use OS in catalog: {os}"))?;
+    let entry = find_platform_entry(platforms, os, host_os, arch)
         .ok_or_else(|| format!("computer-use release {version} has no build for {os}/{arch}"))?;
-    parse_asset(entry, &version, os, target)
+    parse_asset(entry, &version, host_os, target)
 }
 
 fn parse_asset(
     entry: &Value,
     version: &str,
-    os: &str,
+    host_os: host::HostOs,
     target: &str,
 ) -> Result<ResolvedArtifact, String> {
     let asset = entry
@@ -221,7 +227,7 @@ fn parse_asset(
         sha256: sha256.to_string(),
         size,
         kind,
-        binary: binary_for_os(os)?.to_string(),
+        binary: binary_for_os(host_os).to_string(),
     })
 }
 

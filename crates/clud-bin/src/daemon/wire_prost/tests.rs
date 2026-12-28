@@ -84,7 +84,7 @@ fn sample_snapshot() -> SessionSnapshot {
         id: "sess-test".to_string(),
         kind: SessionKind::Subprocess,
         backend: Some("codex".to_string()),
-        launch_mode: Some("subprocess".to_string()),
+        launch_mode: Some(LaunchMode::Subprocess),
         repo_root: Some("C:/work/repo".to_string()),
         command: vec!["codex".to_string(), "exec".to_string()],
         cwd: Some("C:/work/repo".to_string()),

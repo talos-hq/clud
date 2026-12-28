@@ -159,11 +159,13 @@ pub fn missing_media_tools(on_path: &dyn Fn(&str) -> bool) -> Vec<&'static str> 
 
 /// One actionable line for missing ffmpeg/ffprobe. clud never installs
 /// system packages itself (and never runs sudo).
-pub fn missing_media_tools_message(missing: &[&str], os: &str) -> String {
+pub fn missing_media_tools_message(missing: &[&str], os: crate::platform::host::HostOs) -> String {
     let hint = match os {
-        "macos" => "brew install ffmpeg",
-        "windows" => "winget install --id Gyan.FFmpeg",
-        _ => "install your distro's ffmpeg package (e.g. `sudo apt install ffmpeg`)",
+        crate::platform::host::HostOs::MacOs => "brew install ffmpeg",
+        crate::platform::host::HostOs::Windows => "winget install --id Gyan.FFmpeg",
+        crate::platform::host::HostOs::Linux => {
+            "install your distro's ffmpeg package (e.g. `sudo apt install ffmpeg`)"
+        }
     };
     format!(
         "`clud video` needs {} on PATH; {hint}, then retry",
@@ -373,7 +375,7 @@ pub fn checkout_for_path(
     if !missing_tools.is_empty() {
         return Err(missing_media_tools_message(
             missing_tools,
-            std::env::consts::OS,
+            crate::platform::host::host_os(),
         ));
     }
     installer(home)?;
@@ -417,7 +419,10 @@ pub fn run_path() -> i32 {
 pub fn prepare_launch(interactive: bool) -> Result<String, String> {
     let missing = missing_media_tools(&|tool| which::which(tool).is_ok());
     if !missing.is_empty() {
-        return Err(missing_media_tools_message(&missing, std::env::consts::OS));
+        return Err(missing_media_tools_message(
+            &missing,
+            crate::platform::host::host_os(),
+        ));
     }
     let home = crate::home::user_home().ok_or("home directory unavailable")?;
     if !is_installed(&home) {

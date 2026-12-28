@@ -463,7 +463,7 @@ pub struct SessionView {
     pub kind: String,
     pub source: String,
     pub backend: Option<String>,
-    pub launch_mode: Option<String>,
+    pub launch_mode: Option<crate::backend::LaunchMode>,
     pub name: Option<String>,
     pub cwd: Option<String>,
     pub repo_root: Option<String>,
