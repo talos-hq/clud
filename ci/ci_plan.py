@@ -1,0 +1,678 @@
+# pyright: strict
+"""Two-stage typed CI planner, gate evaluator, and `ci-ok` plan builder (#3548).
+
+Binds `# ci-plan: ci/ci_plan.py::CiPlan` on `ci.yml:static`,
+`# ci-plan: ci/ci_plan.py::PreLintGatePlan` on `ci.yml:pre-lint-gate`,
+`# ci-plan: ci/ci_plan.py::PoolBuildsPlan` on `ci.yml:pre-build-gate`,
+`# ci-plan: ci/ci_plan.py::PostLinuxBuildGatePlan` on `ci.yml:post-linux-build-gate`,
+`# ci-plan: ci/ci_plan.py::PostMacosArmGatePlan` on `ci.yml:post-macos-arm-gate`, and
+`# ci-plan: ci/ci_plan.py::CiOkPlan` on `ci.yml:ci-ok`.
+
+Stdlib-only and `# pyright: strict` so every `forge-quick` container executes
+with zero installs and stays well inside the 256 MiB cgroup memory ceiling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import cast
+
+from ci.run_tests_plan import TestSuite, compute_timeout_minutes
+from ci.workflow_plan_dsl import append_github_file, write_typed_plan
+
+
+class CiMode(Enum):
+    MINIMAL = "minimal"
+    EXTENDED = "extended"
+    FULL = "full"
+    WINDOWS = "windows"
+    MACOS = "macos"
+
+
+class CiGateStage(Enum):
+    PRE_LINT = "pre-lint"
+    PRE_BUILD = "pre-build"
+    POST_LINUX_BUILD = "post-linux-build"
+    POST_MACOS_ARM = "post-macos-arm"
+
+
+def parse_ci_mode(raw: str) -> CiMode:
+    cleaned = raw.strip().lower()
+    for member in CiMode:
+        if member.value == cleaned:
+            return member
+    raise ValueError(f"unknown CI mode: {raw!r}")
+
+
+def parse_gate_stage(raw: str) -> CiGateStage:
+    cleaned = raw.strip().lower()
+    for member in CiGateStage:
+        if member.value == cleaned:
+            return member
+    raise ValueError(f"unknown CI gate stage: {raw!r}")
+
+
+def _parse_bool(raw: str) -> bool:
+    return raw.strip().lower() == "true"
+
+
+@dataclass(frozen=True)
+class StaticPreplan:
+    """Internal Stage-0 step flags inside `ci.yml:static`."""
+
+    need_ci_lint: bool
+    verify_attestations: bool
+    check_default_branch_reuse: bool
+    dell_pool: bool
+    pool_eligible: bool
+    dylints_changed: bool
+
+
+@dataclass(frozen=True)
+class CiPlanInput:
+    mode: CiMode
+    event_name: str
+    ref: str
+    candidate_sha: str
+    source_ref: str
+    pool_eligible: bool
+    dell_pool: bool
+    dylints_changed: bool
+    skip_lint: bool
+    reuse: bool
+    run_linux_integration: bool
+    run_linux_harness: bool
+    run_hosted_macos_arm: bool
+
+
+@dataclass(frozen=True)
+class CiPlan:
+    mode: CiMode
+    source_ref: str
+    pool_eligible: bool
+    dylints_changed: bool
+    skip_lint: bool
+    skip_unit_reuse: bool
+    run_cache_maint: bool
+    run_lint_pool: bool
+    run_lint: bool
+    run_dylint_crates: bool
+    run_build_linux_x64: bool
+    run_test_linux_x64_integration: bool
+    run_test_linux_x64_harness: bool
+    run_windows_x64: bool
+    run_macos_arm_build: bool
+    run_hosted_macos_arm: bool
+    run_linux_arm: bool
+    run_windows_arm: bool
+    run_macos_x64: bool
+    run_auto_tag: bool
+    run_nightly_report: bool
+    run_release_drift_alarm: bool
+    run_queue_cache_janitor: bool
+    timeout_linux_x64_unit: int
+    timeout_linux_x64_integration: int
+    timeout_linux_x64_harness: int
+    timeout_windows_x64: int
+    timeout_macos_arm: int
+    timeout_linux_arm: int
+
+
+@dataclass(frozen=True)
+class PreLintGatePlan:
+    allow_lint: bool
+    source_ref: str
+    runner_labels: str
+
+
+@dataclass(frozen=True)
+class PoolBuildsPlan:
+    source_ref: str
+    linux_x64_pool: bool
+    run_inline_unit_tests: bool
+    publish_linux_x64_bundle: bool
+    run_hosted_linux_x64_unit: bool
+    allow_dylint_crates: bool
+    allow_build_linux_x64: bool
+    allow_build_windows_x64: bool
+    allow_build_macos_arm: bool
+    allow_build_linux_arm: bool
+    allow_build_windows_arm: bool
+    allow_build_macos_x64: bool
+    dylint_crates: str
+    linux_x64: str
+    linux_x64_integration: str
+    linux_x64_harness: str
+    windows_x64: str
+    macos_arm: str
+    linux_arm: str
+    windows_arm: str
+    macos_x64: str
+    macos_darling: str
+    macos_kvm: str
+
+
+@dataclass(frozen=True)
+class PostLinuxBuildGatePlan:
+    allow_unit: bool
+    allow_integration: bool
+    allow_harness: bool
+    source_ref: str
+    integration_runner: str
+    harness_runner: str
+    timeout_unit: int
+    timeout_integration: int
+    timeout_harness: int
+
+
+@dataclass(frozen=True)
+class PostMacosArmGatePlan:
+    allow_test_macos_arm: bool
+    source_ref: str
+    timeout_macos_arm: int
+
+
+@dataclass(frozen=True)
+class CiOkPlan:
+    verified: bool
+    allow_auto_tag: bool
+    source_ref: str
+
+
+def compute_pool_eligible(
+    *,
+    forge_pool_labels: str,
+    pool_mode: str,
+    is_fork: bool,
+    event_name: str,
+    pr_head_repo: str,
+    repository: str,
+) -> bool:
+    """RUN-007 / #3006: trusted non-fork refs route onto the Forge-CI Dell pool."""
+    if not forge_pool_labels.strip():
+        return False
+    if pool_mode.strip().lower() == "hosted":
+        return False
+    if is_fork or event_name == "pull_request_target":
+        return False
+    return event_name != "pull_request" or pr_head_repo.strip() == repository.strip()
+
+
+def detect_dylints_changed(*, effective_event: str, changed_files_path: str) -> bool:
+    """GEN-019: PRs and merge groups run `dylint-crates` only when `dylints/` changed."""
+    if effective_event not in ("pull_request", "merge_group"):
+        return True
+    if not changed_files_path.strip():
+        return False
+    path = Path(changed_files_path)
+    if not path.is_file():
+        return False
+    return any(
+        line.strip().startswith("dylints/")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    )
+
+
+def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
+    """Compute step-level gates inside `ci.yml:static` before mode/reuse steps."""
+    raw_event = env.get("GITHUB_EVENT_NAME", "").strip()
+    candidate_sha = env.get("CANDIDATE_SHA", "").strip()
+    effective_event = "workflow_dispatch" if candidate_sha else raw_event
+    ref = env.get("GITHUB_REF", "").strip()
+    repo = env.get("GITHUB_REPOSITORY", "").strip()
+    pr_head_repo = env.get("PR_HEAD_REPO", "").strip()
+    is_fork = _parse_bool(env.get("IS_FORK", "false"))
+    forge_pool_labels = env.get("FORGE_POOL_LABELS", "").strip()
+    pool_mode = env.get("CLUD_LINUX_X64_POOL_MODE", "").strip()
+
+    is_main_push = raw_event == "push" and ref == "refs/heads/main"
+    is_same_repo_pr = raw_event == "pull_request" and pr_head_repo == repo
+    verify_attestations = (not candidate_sha) and (raw_event == "merge_group" or is_same_repo_pr)
+    check_default_branch_reuse = is_main_push and (not candidate_sha)
+    need_ci_lint = verify_attestations or check_default_branch_reuse
+    dell_pool = bool(forge_pool_labels) and pool_mode.lower() != "hosted"
+    pool_eligible = compute_pool_eligible(
+        forge_pool_labels=forge_pool_labels,
+        pool_mode=pool_mode,
+        is_fork=is_fork,
+        event_name=raw_event,
+        pr_head_repo=pr_head_repo,
+        repository=repo,
+    )
+    dylints_changed = detect_dylints_changed(
+        effective_event=effective_event,
+        changed_files_path=env.get("CHANGED_FILES", ""),
+    )
+    return StaticPreplan(
+        need_ci_lint=need_ci_lint,
+        verify_attestations=verify_attestations,
+        check_default_branch_reuse=check_default_branch_reuse,
+        dell_pool=dell_pool,
+        pool_eligible=pool_eligible,
+        dylints_changed=dylints_changed,
+    )
+
+
+def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
+    """Compute all Stage-2 lane booleans and test timeouts once."""
+    if inp.event_name == "schedule":
+        if inp.mode is not CiMode.FULL:
+            raise ValueError(f"nightly run resolved mode {inp.mode.value!r}, not 'full'")
+        if inp.skip_lint or inp.reuse:
+            raise ValueError("nightly run must not skip or reuse any job")
+
+    is_main_push = inp.event_name == "push" and inp.ref == "refs/heads/main"
+    is_candidate = bool(inp.candidate_sha.strip())
+    skip_unit_reuse = is_main_push and inp.reuse and (not inp.dell_pool)
+
+    run_lint = not inp.skip_lint
+    run_integration = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_integration
+    run_harness = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_harness
+    run_windows_x64 = inp.mode in (CiMode.EXTENDED, CiMode.FULL, CiMode.WINDOWS)
+    run_macos_arm_build = inp.mode in (CiMode.FULL, CiMode.MACOS)
+    run_linux_arm = inp.mode is CiMode.FULL
+    run_windows_arm = inp.mode is CiMode.FULL
+    run_macos_x64 = inp.mode in (CiMode.FULL, CiMode.MACOS)
+
+    return CiPlan(
+        mode=inp.mode,
+        source_ref=inp.source_ref.strip(),
+        pool_eligible=inp.pool_eligible,
+        dylints_changed=inp.dylints_changed,
+        skip_lint=inp.skip_lint,
+        skip_unit_reuse=skip_unit_reuse,
+        run_cache_maint=is_main_push and (not is_candidate),
+        run_lint_pool=run_lint,
+        run_lint=run_lint,
+        run_dylint_crates=inp.dylints_changed,
+        run_build_linux_x64=True,
+        run_test_linux_x64_integration=run_integration,
+        run_test_linux_x64_harness=run_harness,
+        run_windows_x64=run_windows_x64,
+        run_macos_arm_build=run_macos_arm_build,
+        run_hosted_macos_arm=inp.run_hosted_macos_arm,
+        run_linux_arm=run_linux_arm,
+        run_windows_arm=run_windows_arm,
+        run_macos_x64=run_macos_x64,
+        run_auto_tag=is_main_push and (not is_candidate),
+        run_nightly_report=inp.event_name == "schedule",
+        run_release_drift_alarm=(not is_candidate)
+        and (inp.event_name == "schedule" or is_main_push),
+        run_queue_cache_janitor=(not is_candidate)
+        and (inp.event_name == "merge_group" or is_main_push),
+        timeout_linux_x64_unit=compute_timeout_minutes(
+            "x86_64-unknown-linux-gnu", TestSuite.UNIT, has_runner_labels=False
+        ),
+        timeout_linux_x64_integration=compute_timeout_minutes(
+            "x86_64-unknown-linux-gnu", TestSuite.INTEGRATION, has_runner_labels=True
+        ),
+        timeout_linux_x64_harness=compute_timeout_minutes(
+            "x86_64-unknown-linux-gnu", TestSuite.HARNESS, has_runner_labels=True
+        ),
+        timeout_windows_x64=compute_timeout_minutes(
+            "x86_64-pc-windows-msvc", TestSuite.UNIT, has_runner_labels=False
+        ),
+        timeout_macos_arm=compute_timeout_minutes(
+            "aarch64-apple-darwin", TestSuite.UNIT, has_runner_labels=False
+        ),
+        timeout_linux_arm=compute_timeout_minutes(
+            "aarch64-unknown-linux-gnu", TestSuite.UNIT, has_runner_labels=False
+        ),
+    )
+
+
+def _need_entry(needs: Mapping[str, object], job_id: str) -> Mapping[str, object]:
+    raw = needs.get(job_id)
+    return cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else {}
+
+
+def _need_result(needs: Mapping[str, object], job_id: str) -> str:
+    result = _need_entry(needs, job_id).get("result")
+    return result.strip().lower() if isinstance(result, str) else ""
+
+
+def _need_outputs(needs: Mapping[str, object], job_id: str) -> Mapping[str, object]:
+    outputs = _need_entry(needs, job_id).get("outputs")
+    return cast(Mapping[str, object], outputs) if isinstance(outputs, Mapping) else {}
+
+
+def _need_plan(needs: Mapping[str, object], job_id: str) -> Mapping[str, object]:
+    raw = _need_outputs(needs, job_id).get("plan")
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    parsed: object = json.loads(raw)
+    return cast(Mapping[str, object], parsed) if isinstance(parsed, Mapping) else {}
+
+
+def _runner_output(outputs: Mapping[str, object], key: str) -> str:
+    raw = outputs.get(key)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return '"ubuntu-24.04"'
+
+
+def evaluate_pre_lint_gate(needs: Mapping[str, object]) -> PreLintGatePlan:
+    static_ok = _need_result(needs, "static") == "success"
+    cache_ok = _need_result(needs, "cache-maint") in ("success", "skipped")
+    pool_ok = _need_result(needs, "lint-pool") in ("success", "skipped")
+    plan = _need_plan(needs, "static")
+    allow = static_ok and cache_ok and pool_ok and bool(plan.get("run_lint", False))
+    runner_labels = _runner_output(_need_outputs(needs, "lint-pool"), "runner-labels")
+    return PreLintGatePlan(
+        allow_lint=allow,
+        source_ref=str(plan.get("source_ref") or ""),
+        runner_labels=runner_labels,
+    )
+
+
+def evaluate_pre_build_gate(
+    needs: Mapping[str, object], *, forge_pool_labels: str
+) -> PoolBuildsPlan:
+    static_ok = _need_result(needs, "static") == "success"
+    cache_ok = _need_result(needs, "cache-maint") in ("success", "skipped")
+    pool_ok = _need_result(needs, "pool-builds") in ("success", "skipped")
+    plan = _need_plan(needs, "static")
+    pool_out = _need_outputs(needs, "pool-builds")
+
+    pool_eligible = bool(plan.get("pool_eligible", False))
+    shared_pool_runner = (
+        forge_pool_labels.strip()
+        if (pool_eligible and forge_pool_labels.strip())
+        else '"ubuntu-24.04"'
+    )
+    linux_x64 = _runner_output(pool_out, "linux_x64")
+    linux_x64_pool = "self-hosted" in linux_x64
+    skip_unit_reuse = bool(plan.get("skip_unit_reuse", False))
+    run_inline_unit = linux_x64_pool and (not skip_unit_reuse)
+    run_hosted_unit = (not linux_x64_pool) and (not skip_unit_reuse)
+    publish_bundle = (
+        run_hosted_unit
+        or bool(plan.get("run_test_linux_x64_integration", False))
+        or bool(plan.get("run_test_linux_x64_harness", False))
+    )
+
+    base_ok = static_ok and pool_ok
+    return PoolBuildsPlan(
+        source_ref=str(plan.get("source_ref") or ""),
+        linux_x64_pool=linux_x64_pool,
+        run_inline_unit_tests=run_inline_unit,
+        publish_linux_x64_bundle=publish_bundle,
+        run_hosted_linux_x64_unit=run_hosted_unit,
+        allow_dylint_crates=base_ok and bool(plan.get("run_dylint_crates", False)),
+        allow_build_linux_x64=base_ok and cache_ok and bool(plan.get("run_build_linux_x64", False)),
+        allow_build_windows_x64=base_ok and bool(plan.get("run_windows_x64", False)),
+        allow_build_macos_arm=base_ok and bool(plan.get("run_macos_arm_build", False)),
+        allow_build_linux_arm=base_ok and bool(plan.get("run_linux_arm", False)),
+        allow_build_windows_arm=base_ok and bool(plan.get("run_windows_arm", False)),
+        allow_build_macos_x64=base_ok and bool(plan.get("run_macos_x64", False)),
+        dylint_crates=_runner_output(pool_out, "dylint_crates"),
+        linux_x64=linux_x64,
+        linux_x64_integration=shared_pool_runner,
+        linux_x64_harness=shared_pool_runner,
+        windows_x64=_runner_output(pool_out, "windows_x64"),
+        macos_arm=_runner_output(pool_out, "macos_arm"),
+        linux_arm=_runner_output(pool_out, "linux_arm"),
+        windows_arm=_runner_output(pool_out, "windows_arm"),
+        macos_x64=_runner_output(pool_out, "macos_x64"),
+        macos_darling=_runner_output(pool_out, "macos_darling"),
+        macos_kvm=_runner_output(pool_out, "macos_kvm"),
+    )
+
+
+def evaluate_post_linux_build_gate(needs: Mapping[str, object]) -> PostLinuxBuildGatePlan:
+    static_ok = _need_result(needs, "static") == "success"
+    pre_ok = _need_result(needs, "pre-build-gate") == "success"
+    build_ok = _need_result(needs, "build-linux-x64") == "success"
+    plan = _need_plan(needs, "static")
+    pre_plan = _need_plan(needs, "pre-build-gate")
+    ready = static_ok and pre_ok and build_ok
+    return PostLinuxBuildGatePlan(
+        allow_unit=ready and bool(pre_plan.get("run_hosted_linux_x64_unit", False)),
+        allow_integration=ready and bool(plan.get("run_test_linux_x64_integration", False)),
+        allow_harness=ready and bool(plan.get("run_test_linux_x64_harness", False)),
+        source_ref=str(plan.get("source_ref") or ""),
+        integration_runner=str(pre_plan.get("linux_x64_integration") or '"ubuntu-24.04"'),
+        harness_runner=str(pre_plan.get("linux_x64_harness") or '"ubuntu-24.04"'),
+        timeout_unit=int(cast(int, plan.get("timeout_linux_x64_unit", 20))),
+        timeout_integration=int(cast(int, plan.get("timeout_linux_x64_integration", 45))),
+        timeout_harness=int(cast(int, plan.get("timeout_linux_x64_harness", 45))),
+    )
+
+
+def evaluate_post_macos_arm_gate(needs: Mapping[str, object]) -> PostMacosArmGatePlan:
+    static_ok = _need_result(needs, "static") == "success"
+    build_ok = _need_result(needs, "build-macos-arm") == "success"
+    plan = _need_plan(needs, "static")
+    return PostMacosArmGatePlan(
+        allow_test_macos_arm=static_ok
+        and build_ok
+        and bool(plan.get("run_hosted_macos_arm", False)),
+        source_ref=str(plan.get("source_ref") or ""),
+        timeout_macos_arm=int(cast(int, plan.get("timeout_macos_arm", 60))),
+    )
+
+
+_HOSTED_UNIT_SHARD_NAMES: frozenset[str] = frozenset(
+    {
+        "Test linux-x64 (unit) (rust) / x86_64-unknown-linux-gnu unit",
+        "Test linux-x64 (unit) (py1of3) / x86_64-unknown-linux-gnu unit",
+        "Test linux-x64 (unit) (py2of3) / x86_64-unknown-linux-gnu unit",
+        "Test linux-x64 (unit) (py3of3) / x86_64-unknown-linux-gnu unit",
+    }
+)
+
+
+def _hosted_unit_reuse_verified(reuse_doc: object, push_sha: str) -> bool:
+    if not isinstance(reuse_doc, Mapping):
+        return False
+    doc = cast(Mapping[str, object], reuse_doc)
+    if doc.get("reuse") is not True or doc.get("event") != "push":
+        return False
+    if push_sha and doc.get("sha") != push_sha:
+        return False
+    raw_jobs = doc.get("jobs")
+    if not isinstance(raw_jobs, list):
+        return False
+    proved: set[str] = set()
+    for item in cast(list[object], raw_jobs):
+        if not isinstance(item, Mapping):
+            continue
+        row = cast(Mapping[str, object], item)
+        name = row.get("name")
+        if isinstance(name, str) and row.get("conclusion") == "success":
+            proved.add(name)
+    return _HOSTED_UNIT_SHARD_NAMES <= proved
+
+
+_CONDITIONAL_REQUIRED_JOBS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("run_dylint_crates", ("dylint-crates",)),
+    ("run_test_linux_x64_integration", ("test-linux-x64-integration",)),
+    ("run_test_linux_x64_harness", ("test-linux-x64-harness",)),
+    ("run_windows_x64", ("build-windows-x64", "test-windows-x64")),
+    ("run_macos_arm_build", ("build-macos-arm", "post-macos-arm-gate")),
+    ("run_linux_arm", ("build-linux-arm", "test-linux-arm")),
+    ("run_windows_arm", ("build-windows-arm", "test-windows-arm")),
+    ("run_macos_x64", ("build-macos-x64", "test-macos-x64")),
+)
+
+
+def compute_ci_ok_gate_plan(
+    needs: Mapping[str, object],
+    *,
+    reuse_doc: object = None,
+    push_sha: str = "",
+) -> dict[str, object]:
+    """Compute the exact `required_jobs` list for `ci-lint gate --plan`."""
+    plan = _need_plan(needs, "static")
+    pre_plan = _need_plan(needs, "pre-build-gate")
+
+    required: list[str] = [
+        "static",
+        "pool-builds",
+        "pre-lint-gate",
+        "lint",
+        "pre-build-gate",
+        "build-linux-x64",
+        "post-linux-build-gate",
+    ]
+    skip_unit = bool(pre_plan.get("linux_x64_pool", False)) or (
+        bool(plan.get("skip_unit_reuse", False))
+        and _hosted_unit_reuse_verified(reuse_doc, push_sha)
+    )
+    if not skip_unit:
+        required.append("test-linux-x64-unit")
+    for flag, job_ids in _CONDITIONAL_REQUIRED_JOBS:
+        if bool(plan.get(flag, False)):
+            required.extend(job_ids)
+    if bool(plan.get("run_macos_arm_build", False)) and bool(
+        plan.get("run_hosted_macos_arm", False)
+    ):
+        required.append("test-macos-arm")
+
+    # Any failed or cancelled job in `needs` is ALWAYS required so failures
+    # remain visible regardless of plan flags.
+    seen = set(required)
+    for job_id in sorted(needs):
+        if job_id not in seen and _need_result(needs, job_id) in ("failure", "cancelled"):
+            required.append(job_id)
+            seen.add(job_id)
+
+    return {"required_jobs": required, "mergeable": True}
+
+
+def compute_ci_ok_plan(needs: Mapping[str, object], *, verified: bool) -> CiOkPlan:
+    plan = _need_plan(needs, "static")
+    return CiOkPlan(
+        verified=verified,
+        allow_auto_tag=verified and bool(plan.get("run_auto_tag", False)),
+        source_ref=str(plan.get("source_ref") or ""),
+    )
+
+
+def _cmd_preplan(out_path: str | None) -> int:
+    preplan = compute_static_preplan(os.environ)
+    encoded = write_typed_plan(preplan, out_path, key="preplan")
+    print(f"preplan={encoded}")
+    return 0
+
+
+def _cmd_plan(out_path: str | None) -> int:
+    preplan_raw = os.environ.get("PREPLAN_JSON", "{}") or "{}"
+    parsed: object = json.loads(preplan_raw)
+    preplan: Mapping[str, object] = (
+        cast(Mapping[str, object], parsed) if isinstance(parsed, Mapping) else {}
+    )
+    inp = CiPlanInput(
+        mode=parse_ci_mode(os.environ["CI_MODE"]),
+        event_name=os.environ.get("GITHUB_EVENT_NAME", "").strip(),
+        ref=os.environ.get("GITHUB_REF", "").strip(),
+        candidate_sha=os.environ.get("CANDIDATE_SHA", "").strip(),
+        source_ref=os.environ["SOURCE_REF"].strip(),
+        pool_eligible=bool(preplan.get("pool_eligible", False)),
+        dell_pool=bool(preplan.get("dell_pool", False)),
+        dylints_changed=bool(preplan.get("dylints_changed", False)),
+        skip_lint=_parse_bool(os.environ.get("SKIP_LINT", "false")),
+        reuse=_parse_bool(os.environ.get("REUSE", "false")),
+        run_linux_integration=_parse_bool(os.environ.get("RUN_LINUX_INTEGRATION", "false")),
+        run_linux_harness=_parse_bool(os.environ.get("RUN_LINUX_HARNESS", "false")),
+        run_hosted_macos_arm=_parse_bool(os.environ.get("RUN_HOSTED_MACOS_ARM", "false")),
+    )
+    plan = compute_ci_plan(inp)
+    encoded = write_typed_plan(plan, out_path)
+    print(f"plan={encoded}")
+    return 0
+
+
+def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
+    stage = parse_gate_stage(stage_raw)
+    needs_raw: object = json.loads(os.environ.get("NEEDS_JSON", "{}") or "{}")
+    needs: Mapping[str, object] = (
+        cast(Mapping[str, object], needs_raw) if isinstance(needs_raw, Mapping) else {}
+    )
+    if stage is CiGateStage.PRE_LINT:
+        res = evaluate_pre_lint_gate(needs)
+        encoded = write_typed_plan(res, out_path)
+        append_github_file(out_path, [("runner_labels", res.runner_labels)])
+        print(f"plan={encoded}")
+        return 0
+    if stage is CiGateStage.PRE_BUILD:
+        res_build = evaluate_pre_build_gate(
+            needs, forge_pool_labels=os.environ.get("FORGE_POOL_LABELS", "")
+        )
+        encoded = write_typed_plan(res_build, out_path)
+        append_github_file(out_path, [("dylint_crates_runner", res_build.dylint_crates)])
+        print(f"plan={encoded}")
+        return 0
+    if stage is CiGateStage.POST_LINUX_BUILD:
+        encoded = write_typed_plan(evaluate_post_linux_build_gate(needs), out_path)
+        print(f"plan={encoded}")
+        return 0
+    encoded = write_typed_plan(evaluate_post_macos_arm_gate(needs), out_path)
+    print(f"plan={encoded}")
+    return 0
+
+
+def _cmd_gate_plan(needs_path: Path, reuse_path: Path | None, out_path: Path) -> int:
+    needs_raw: object = json.loads(needs_path.read_text(encoding="utf-8"))
+    needs: Mapping[str, object] = (
+        cast(Mapping[str, object], needs_raw) if isinstance(needs_raw, Mapping) else {}
+    )
+    reuse_doc: object = None
+    if reuse_path is not None and reuse_path.is_file():
+        text = reuse_path.read_text(encoding="utf-8").strip()
+        if text and text != "null":
+            reuse_doc = json.loads(text)
+    gate_plan = compute_ci_ok_gate_plan(
+        needs, reuse_doc=reuse_doc, push_sha=os.environ.get("GITHUB_SHA", "").strip()
+    )
+    out_path.write_text(json.dumps(gate_plan, separators=(",", ":")) + "\n", encoding="utf-8")
+    return 0
+
+
+def _cmd_ci_ok_plan(needs_path: Path, verified: bool, out_path: str | None) -> int:
+    needs_raw: object = json.loads(needs_path.read_text(encoding="utf-8"))
+    needs: Mapping[str, object] = (
+        cast(Mapping[str, object], needs_raw) if isinstance(needs_raw, Mapping) else {}
+    )
+    encoded = write_typed_plan(compute_ci_ok_plan(needs, verified=verified), out_path)
+    print(f"plan={encoded}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("preplan", help="compute static pre-step flags")
+    sub.add_parser("plan", help="emit CiPlan JSON to GITHUB_OUTPUT")
+    gate_cmd = sub.add_parser("gate", help="evaluate a Stage-1 CI gate")
+    gate_cmd.add_argument("--stage", required=True, choices=[s.value for s in CiGateStage])
+    gp_cmd = sub.add_parser("gate-plan", help="write required_jobs plan.json for ci-lint gate")
+    gp_cmd.add_argument("--needs", required=True, type=Path)
+    gp_cmd.add_argument("--reuse", type=Path, default=None)
+    gp_cmd.add_argument("--out", required=True, type=Path)
+    ok_cmd = sub.add_parser("ci-ok-plan", help="emit CiOkPlan JSON to GITHUB_OUTPUT")
+    ok_cmd.add_argument("--needs", required=True, type=Path)
+    ok_cmd.add_argument("--verified", action="store_true")
+    args = parser.parse_args(argv)
+
+    out_path = os.environ.get("GITHUB_OUTPUT")
+    if args.command == "preplan":
+        return _cmd_preplan(out_path)
+    if args.command == "plan":
+        return _cmd_plan(out_path)
+    if args.command == "gate":
+        return _cmd_gate(args.stage, out_path)
+    if args.command == "gate-plan":
+        return _cmd_gate_plan(args.needs, args.reuse, args.out)
+    return _cmd_ci_ok_plan(args.needs, args.verified, out_path)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

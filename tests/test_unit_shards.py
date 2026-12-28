@@ -138,10 +138,37 @@ def test_native_window_files_exist() -> None:
 
 
 def test_only_the_first_python_shard_installs_the_native_window_runtime() -> None:
+    from ci.run_tests_plan import (
+        RunTestsPlanInput,
+        TestShard,
+        TestSuite,
+        compute_run_tests_plan,
+    )
+
     root = Path(__file__).resolve().parent.parent
     workflow = (root / ".github/workflows/_run-tests.yml").read_text(encoding="utf-8")
-    expected = "native-window-runtime: ${{ inputs.shard == 'all' || inputs.shard == 'py1of3' }}"
-    assert expected in workflow
+    assert (
+        "native-window-runtime: ${{ fromJSON(steps.plan.outputs.plan).native_window_runtime }}"
+        in workflow
+    )
+    for shard, expected in (
+        (TestShard.ALL, True),
+        (TestShard.PY1OF3, True),
+        (TestShard.PY2OF3, False),
+        (TestShard.PY3OF3, False),
+        (TestShard.RUST, False),
+    ):
+        plan = compute_run_tests_plan(
+            RunTestsPlanInput(
+                target="x86_64-unknown-linux-gnu",
+                suite=TestSuite.UNIT,
+                shard=shard,
+                runner_labels="",
+                runner_os="Linux",
+                runner_env="github-hosted",
+            )
+        )
+        assert plan.native_window_runtime is expected, shard
 
 
 def test_checked_in_weights_split_the_suite_into_balanced_halves() -> None:
@@ -406,8 +433,37 @@ def test_the_unit_job_is_a_matrix_over_exactly_the_declared_shards() -> None:
 
 
 def test_the_reusable_workflow_forwards_the_shard() -> None:
+    from ci.run_tests_plan import (
+        RunTestsPlanInput,
+        TestShard,
+        TestSuite,
+        compute_run_tests_plan,
+    )
+
     text = RUN_TESTS.read_text(encoding="utf-8")
     assert "SHARD: ${{ inputs.shard }}" in text
     assert '--shard "$SHARD"' in text
     # Matrix shards upload concurrently; a shared artifact name would collide.
-    assert "inputs.shard != 'all'" in text
+    assert "failure_log_name" in text
+    all_plan = compute_run_tests_plan(
+        RunTestsPlanInput(
+            target="x86_64-unknown-linux-gnu",
+            suite=TestSuite.UNIT,
+            shard=TestShard.ALL,
+            runner_labels="",
+            runner_os="Linux",
+            runner_env="github-hosted",
+        )
+    )
+    shard_plan = compute_run_tests_plan(
+        RunTestsPlanInput(
+            target="x86_64-unknown-linux-gnu",
+            suite=TestSuite.UNIT,
+            shard=TestShard.PY2OF3,
+            runner_labels="",
+            runner_os="Linux",
+            runner_env="github-hosted",
+        )
+    )
+    assert all_plan.failure_log_name != shard_plan.failure_log_name
+    assert "py2of3" in shard_plan.failure_log_name

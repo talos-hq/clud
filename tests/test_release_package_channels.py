@@ -199,7 +199,10 @@ def test_homebrew_tap_triggers_only_after_a_stable_release_or_by_dispatch():
 def test_auto_release_emits_channel_agnostic_stable_release_dispatch():
     release = load(WORKFLOWS / "auto-release.yml")
     job = release["jobs"]["notify-stable-release"]
-    assert job["needs"] == ["preflight", "released-acceptance-gate"]
+    assert job["needs"] == "post-acceptance-gate"
+    post_gate = release["jobs"]["post-acceptance-gate"]
+    assert "preflight" in post_gate["needs"]
+    assert "released-acceptance-gate" in post_gate["needs"]
     assert "continue-on-error" not in job
     assert not channel_hits(job), "dispatch job must remain channel-agnostic (DD-223)"
     token_step = next(s for s in job["steps"] if s.get("id") == "dispatch-app")
@@ -208,7 +211,10 @@ def test_auto_release_emits_channel_agnostic_stable_release_dispatch():
     assert token_step["with"]["private-key"] == "${{ secrets.CLUD_REFRESH_APP_PRIVATE_KEY }}"
     assert token_step["with"]["repositories"] == "clud"
     dispatch_step = next(s for s in job["steps"] if "dispatches" in s.get("run", ""))
-    assert dispatch_step["env"]["RELEASE_TAG"] == "${{ needs.preflight.outputs.release_tag }}"
+    assert (
+        dispatch_step["env"]["RELEASE_TAG"]
+        == "${{ fromJSON(needs.post-acceptance-gate.outputs.plan).release_tag }}"
+    )
     assert "stable-release-accepted" in dispatch_step["run"]
 
 

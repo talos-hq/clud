@@ -157,17 +157,14 @@ def test_workflow_resume_still_runs_full_ci_and_public_acceptance():
     assert "python -m ci.release_preflight" in text
     assert "release_resume.validate_run" in preflight
     assert "python -m ci.release_resume" in text
-    assert "artifact_run: ${{ steps.meta.outputs.artifact_run }}" in text
-    assert "candidate_sha: ${{ needs.preflight.outputs.candidate_sha }}" in text
+    assert "ARTIFACT_RUN: ${{ steps.meta.outputs.artifact_run }}" in text
+    assert "candidate_sha: ${{ fromJSON(needs.preflight.outputs.plan).candidate_sha }}" in text
     assert "mode: candidate" in text
     assert "mode: released" in text
-    assert "needs.candidate-acceptance-gate.result == 'success'" in text
-    assert "needs.verify-prior-public.result == 'success'" in text
+    assert "candidate-acceptance-gate" in text
+    assert "verify-prior-public" in text
     build = text.split("  build-install-site:\n", 1)[1].split("\n  deploy-install-site:", 1)[0]
-    assert (
-        "ref: ${{ inputs.resume_run_id && github.sha || needs.preflight.outputs.candidate_sha }}"
-        in build
-    )
+    assert "ref: ${{ fromJSON(needs.post-promote-gate.outputs.plan).site_checkout_ref }}" in build
 
 
 @pytest.mark.parametrize(

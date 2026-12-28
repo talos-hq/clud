@@ -39,9 +39,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # ci-plan: ci/installer_plan.py::InstallerPlan
+  plan:
+    name: Resolve installer acceptance plan
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Compute typed installer plan
+        id: plan
+        env:
+          INSTALLER_MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.installer_plan plan
+
   candidate-build:
     name: Build exact PR candidate ${{ matrix.target }}
-    if: github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run_candidate_lanes }}
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +90,7 @@ jobs:
       SOLDR_S3_CACHE_ACCESS_KEY: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
       SOLDR_S3_CACHE_SECRET_KEY: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
     with:
-      source_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      source_ref: ${{ fromJSON(needs.plan.outputs.plan).source_ref }}
       target: ${{ matrix.target }}
       runs-on: ubuntu-24.04
       strategy: soldr
@@ -70,24 +98,49 @@ jobs:
       bundle: false
       candidate-artifact: candidate-${{ matrix.target }}
 
+  # ci-plan: ci/installer_plan.py::CandidateGatePlan
+  candidate-build-gate:
+    name: Gate candidate catalog and dsh lanes
+    needs: [plan, candidate-build]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate candidate-build gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.installer_plan gate --stage candidate-build
+
   candidate-catalog:
     name: Bind all six candidate assets into one catalog
-    needs: candidate-build
-    if: always() && !cancelled() && needs.candidate-build.result == 'success'
+    needs: candidate-build-gate
+    if: ${{ always() && !cancelled() && needs.candidate-build-gate.result == 'success' && fromJSON(needs.candidate-build-gate.outputs.plan).allow_candidate_catalog }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.candidate-build-gate.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.candidate-build-gate.outputs.plan).source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: candidate-*
           path: candidate-artifacts
       - name: Verify exact source and build candidate catalog
         env:
-          SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SOURCE_SHA: ${{ fromJSON(needs.candidate-build-gate.outputs.plan).source_ref }}
         run: |
           version=$(python -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
           python -m ci.installer_candidate build-fixture candidate-artifacts candidate-fixture "$SOURCE_SHA" "$version"
@@ -98,10 +151,35 @@ jobs:
           path: candidate-fixture/catalog.json
           if-no-files-found: error
 
+  # ci-plan: ci/installer_plan.py::CandidateCatalogGatePlan
+  candidate-catalog-gate:
+    name: Gate candidate host, NixOS, and distro lanes
+    needs: [plan, candidate-catalog]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 2
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      plan: ${{ steps.gate.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Evaluate candidate-catalog gate
+        id: gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          py=$(command -v python || command -v python3)  # python-name-lint: allow
+          "$py" -m ci.installer_plan gate --stage candidate-catalog
+
   candidate-host:
     name: Run exact PR candidate on ${{ matrix.runner }}
-    needs: candidate-catalog
-    if: always() && !cancelled() && needs.candidate-catalog.result == 'success'
+    needs: candidate-catalog-gate
+    if: ${{ always() && !cancelled() && needs.candidate-catalog-gate.result == 'success' && fromJSON(needs.candidate-catalog-gate.outputs.plan).allow_candidate_hosts }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -121,14 +199,14 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     env:
-      CLUD_CANDIDATE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      CLUD_CANDIDATE_SHA: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_ref }}
       CLUD_CANDIDATE_TARGET: ${{ matrix.target }}
       CLUD_TEST_REQUIRE_INSTALLER_SHELLS: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-${{ matrix.target }}
@@ -219,8 +297,8 @@ jobs:
 
   candidate-nixos:
     name: Real NixOS VM ${{ matrix.target }} nix-ld=${{ matrix.nix_ld }}
-    needs: candidate-catalog
-    if: always() && !cancelled() && needs.candidate-catalog.result == 'success'
+    needs: candidate-catalog-gate
+    if: ${{ always() && !cancelled() && needs.candidate-catalog-gate.result == 'success' && fromJSON(needs.candidate-catalog-gate.outputs.plan).allow_candidate_hosts }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -242,8 +320,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-${{ matrix.target }}
@@ -254,7 +332,7 @@ jobs:
           path: candidate-fixture
       - name: Verify and stage identical candidate bytes
         env:
-          SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SOURCE_SHA: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_ref }}
           TARGET: ${{ matrix.target }}
         run: |
           python - <<'PY'
@@ -289,8 +367,8 @@ jobs:
 
   candidate-distros:
     name: Same musl bytes on ${{ matrix.distro }} ${{ matrix.arch }}
-    needs: candidate-catalog
-    if: always() && !cancelled() && needs.candidate-catalog.result == 'success'
+    needs: candidate-catalog-gate
+    if: ${{ always() && !cancelled() && needs.candidate-catalog-gate.result == 'success' && fromJSON(needs.candidate-catalog-gate.outputs.plan).allow_candidate_hosts }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -348,8 +426,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-${{ matrix.target }}
@@ -360,7 +438,7 @@ jobs:
           path: candidate-fixture
       - name: Verify exact shared asset and stage fixture
         env:
-          SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SOURCE_SHA: ${{ fromJSON(needs.candidate-catalog-gate.outputs.plan).source_ref }}
           CANDIDATE_TARGET: ${{ matrix.target }}
         run: |
           python - <<'PY'
@@ -389,8 +467,8 @@ jobs:
     # #1829: clud installs DeepSeek Harness into its private prefix from an
     # empty HOME and drives the real dsh against a mock OpenRouter endpoint.
     name: Managed DeepSeek Harness on ${{ matrix.runner }} (system Node ${{ matrix.node }})
-    needs: candidate-build
-    if: always() && !cancelled() && needs.candidate-build.result == 'success'
+    needs: candidate-build-gate
+    if: ${{ always() && !cancelled() && needs.candidate-build-gate.result == 'success' && fromJSON(needs.candidate-build-gate.outputs.plan).allow_candidate_dsh }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -412,15 +490,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.candidate-build-gate.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.candidate-build-gate.outputs.plan).source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: candidate-${{ matrix.target }}
           path: candidate
-      # The system Node only has to supply npm: dsh runs on the private
-      # Node 24 clud installs beside it, even where the system has Node 20
-      # (below dsh's floor) or Node 26 (which fails dsh's native addon).
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node }}
@@ -449,15 +524,15 @@ jobs:
 
   candidate-aggregate:
     name: Require six exact PR candidate hosts
-    needs: [catalog-unit, resolver-unit, catalog-site, candidate-build, candidate-catalog, candidate-host, candidate-nixos, candidate-distros, candidate-dsh]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+    needs: [plan, catalog-unit, resolver-unit, catalog-site, candidate-build, candidate-catalog, candidate-host, candidate-nixos, candidate-distros, candidate-dsh]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_candidate_lanes }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.plan.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.plan.outputs.plan).source_ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: candidate-evidence-*
@@ -469,6 +544,7 @@ jobs:
           path: candidate-artifacts
       - name: Reject failed or missing lanes and evidence
         env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
           CATALOG_UNIT: ${{ needs.catalog-unit.result }}
           RESOLVER_UNIT: ${{ needs.resolver-unit.result }}
           CATALOG_SITE: ${{ needs.catalog-site.result }}
@@ -478,7 +554,7 @@ jobs:
           CANDIDATE_NIXOS: ${{ needs.candidate-nixos.result }}
           CANDIDATE_DISTROS: ${{ needs.candidate-distros.result }}
           CANDIDATE_DSH: ${{ needs.candidate-dsh.result }}
-          SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SOURCE_SHA: ${{ fromJSON(needs.plan.outputs.plan).source_ref }}
         run: |
           for result in "$CATALOG_UNIT" "$RESOLVER_UNIT" "$CATALOG_SITE" "$CANDIDATE_BUILD" "$CANDIDATE_CATALOG" "$CANDIDATE_HOST" "$CANDIDATE_NIXOS" "$CANDIDATE_DISTROS" "$CANDIDATE_DSH"; do
             test "$result" = success
@@ -488,9 +564,8 @@ jobs:
 
   public-host:
     name: Public ${{ inputs.mode }} native install on ${{ matrix.runner }}
-    if: >-
-      always() && !cancelled() &&
-      (inputs.release_tag != '')
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_public_lanes }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -518,15 +593,15 @@ jobs:
       - name: Fetch anonymous HTTPS catalog and final binary, install by name
         shell: bash
         env:
-          CLUD_PUBLIC_MODE: ${{ inputs.mode }}
-          CLUD_PUBLIC_RELEASE_TAG: ${{ inputs.release_tag }}
+          CLUD_PUBLIC_MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
+          CLUD_PUBLIC_RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
           CLUD_PUBLIC_EVIDENCE: public-evidence/${{ matrix.target }}.json
         run: python -m pytest -q tests/test_installer_public_ci.py::test_public_release_installs_by_name
       - name: Retain public host evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: public-evidence-${{ inputs.mode }}-${{ matrix.target }}
+          name: public-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-${{ matrix.target }}
           overwrite: true
           path: public-evidence/
           if-no-files-found: error
@@ -537,10 +612,8 @@ jobs:
   # `macos-15` native install probe (`timeout-minutes: 45`).
   public-host-macos:
     name: Public ${{ inputs.mode }} native install on macos-15
-    if: >-
-      always() && !cancelled() &&
-      inputs.release_tag != '' &&
-      inputs.mode == 'released'
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_public_macos }}
     timeout-minutes: 45
     runs-on: macos-15
     steps:
@@ -554,24 +627,23 @@ jobs:
       - name: Fetch anonymous HTTPS catalog and final binary, install by name
         shell: bash
         env:
-          CLUD_PUBLIC_MODE: ${{ inputs.mode }}
-          CLUD_PUBLIC_RELEASE_TAG: ${{ inputs.release_tag }}
+          CLUD_PUBLIC_MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
+          CLUD_PUBLIC_RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
           CLUD_PUBLIC_EVIDENCE: public-evidence/aarch64-apple-darwin.json
         run: python -m pytest -q tests/test_installer_public_ci.py::test_public_release_installs_by_name
       - name: Retain public host evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: public-evidence-${{ inputs.mode }}-aarch64-apple-darwin
+          name: public-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-aarch64-apple-darwin
           overwrite: true
           path: public-evidence/
           if-no-files-found: error
 
   public-nixos:
     name: Public ${{ inputs.mode }} NixOS VM ${{ matrix.target }} nix-ld=${{ matrix.nix_ld }}
-    if: >-
-      always() && !cancelled() &&
-      (inputs.release_tag != '')
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_public_lanes }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -594,8 +666,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Resolve exact anonymous public asset digest
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
+          MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
           TARGET: ${{ matrix.target }}
         run: |
           python - <<'PY'
@@ -614,8 +686,8 @@ jobs:
       - name: Fetch public HTTPS catalog and binary inside matching NixOS guest
         timeout-minutes: 25
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
+          MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = "${{ matrix.target == 'aarch64-unknown-linux-musl' && 'aarch64' || 'x86_64' }}"
@@ -634,16 +706,15 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: public-nixos-evidence-${{ inputs.mode }}-${{ matrix.target }}-${{ matrix.nix_ld }}
+          name: public-nixos-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-${{ matrix.target }}-${{ matrix.nix_ld }}
           overwrite: true
           path: public-nixos-evidence.txt
           if-no-files-found: warn
 
   public-distros:
     name: Public ${{ inputs.mode }} on ${{ matrix.distro }} ${{ matrix.arch }}
-    if: >-
-      always() && !cancelled() &&
-      (inputs.release_tag != '')
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_public_lanes }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -702,8 +773,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Resolve exact anonymous public musl digest
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
+          MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
           HOST_ARCH: ${{ matrix.arch }}
         run: |
           python - <<'PY'
@@ -717,8 +788,8 @@ jobs:
           PY
       - name: Fetch public HTTPS catalog and same musl bytes inside fresh distribution
         env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
+          MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
           HOST_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
@@ -732,23 +803,22 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: public-distro-evidence-${{ inputs.mode }}-${{ matrix.distro }}-${{ matrix.arch }}
+          name: public-distro-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-${{ matrix.distro }}-${{ matrix.arch }}
           overwrite: true
           path: public-distro-evidence.txt
           if-no-files-found: warn
 
   catalog-unit:
     name: Native catalog and release wiring unit tests
-    if: >-
-      always() && !cancelled() &&
-      (inputs.release_tag != '' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full'))))
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_catalog_unit_suite }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.plan.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.plan.outputs.plan).source_ref }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
@@ -771,9 +841,8 @@ jobs:
 
   resolver-unit:
     name: Native Rust self-installer unit tests
-    if: >-
-      always() && !cancelled() &&
-      (inputs.release_tag != '' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full'))))
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_catalog_unit_suite }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -782,8 +851,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.plan.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.plan.outputs.plan).source_ref }}
       - uses: ./.github/actions/setup-build
         with:
           target: x86_64-unknown-linux-gnu
@@ -798,16 +867,15 @@ jobs:
 
   catalog-site:
     name: Published release to catalog and Pages
-    if: >-
-      always() && !cancelled() &&
-      (inputs.release_tag != '' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full'))))
+    needs: plan
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_catalog_unit_suite }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          repository: ${{ fromJSON(needs.plan.outputs.plan).source_repo }}
+          ref: ${{ fromJSON(needs.plan.outputs.plan).source_ref }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
@@ -831,8 +899,8 @@ jobs:
 
   installer-acceptance:
     name: Installer acceptance aggregate
-    needs: [catalog-unit, resolver-unit, catalog-site, public-host, public-host-macos, public-nixos, public-distros]
-    if: ${{ !cancelled() && inputs.release_tag != '' }}
+    needs: [plan, catalog-unit, resolver-unit, catalog-site, public-host, public-host-macos, public-nixos, public-distros]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).run_public_lanes }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -842,19 +910,20 @@ jobs:
           python-version: '3.13'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: public-evidence-${{ inputs.mode }}-*
+          pattern: public-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-*
           path: public-evidence
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: public-nixos-evidence-${{ inputs.mode }}-*
+          pattern: public-nixos-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-*
           path: public-nixos-evidence
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: public-distro-evidence-${{ inputs.mode }}-*
+          pattern: public-distro-evidence-${{ fromJSON(needs.plan.outputs.plan).mode }}-*
           path: public-distro-evidence
       - name: Reject missing, skipped, or failed coverage
         env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
           CATALOG: ${{ needs.catalog-site.result }}
           CATALOG_UNIT: ${{ needs.catalog-unit.result }}
           RESOLVER_UNIT: ${{ needs.resolver-unit.result }}
@@ -862,8 +931,8 @@ jobs:
           PUBLIC_HOST_MACOS: ${{ needs.public-host-macos.result }}
           PUBLIC_NIXOS: ${{ needs.public-nixos.result }}
           PUBLIC_DISTROS: ${{ needs.public-distros.result }}
-          MODE: ${{ inputs.mode }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          MODE: ${{ fromJSON(needs.plan.outputs.plan).mode }}
+          RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.plan).release_tag }}
         run: |
           test "$CATALOG" = success
           test "$CATALOG_UNIT" = success

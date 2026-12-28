@@ -73,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
 
     activate()
 
+    from ci.auto_release_workflow_spec import main as check_auto_release_workflow_spec
     from ci.banned_cross_tools import main as check_banned_cross_tools
     from ci.banned_empty_harnesses import main as check_banned_empty_harnesses
     from ci.banned_home_dir import main as check_banned_home_dir
@@ -83,9 +84,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     from ci.banned_skill_sources import main as check_banned_skill_sources
     from ci.banned_untyped_json import main as check_untyped_json
     from ci.banned_wheel_writes import main as check_banned_wheel_writes
+    from ci.ci_workflow_spec import main as check_ci_workflow_spec
     from ci.env import soldr_path
     from ci.fetch_fallbacks import main as check_fetch_fallbacks
     from ci.harness_budget import main as check_harness_budget
+    from ci.installer_workflow_spec import main as check_installer_workflow_spec
 
     soldr = soldr_path()
     if soldr is None and not (static_only and within_soldr_lint):
@@ -143,6 +146,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     # #1726: the `clud` package builds two harnesses, its lib unit tests and
     # the one `integration` target; each extra one links the whole workspace.
     if check_harness_budget() != 0:
+        return 1
+    # #3548 (GEN-043f): enforce machine-checked typed workflow plan specs.
+    if check_ci_workflow_spec(["--check"]) != 0:
+        return 1
+    if check_auto_release_workflow_spec(["--check"]) != 0:
+        return 1
+    if check_installer_workflow_spec(["--check"]) != 0:
         return 1
     if static_only or soldr is None:
         return 0

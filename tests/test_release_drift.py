@@ -141,11 +141,36 @@ def test_reconcile_opens_updates_and_closes_single_pinned_issue(
 
 
 def test_ci_yml_wires_release_drift_alarm_without_blocking_prs() -> None:
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
     ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     alarm = ci["jobs"]["release-drift-alarm"]
-    assert "schedule" in alarm["if"]
-    assert "refs/heads/main" in alarm["if"]
-    assert "!inputs.candidate_sha" in alarm["if"]
+    assert alarm["needs"] == "static"
+    assert "fromJSON(needs.static.outputs.plan).run_release_drift_alarm" in alarm["if"]
     assert alarm["permissions"] == {"contents": "read", "issues": "write"}
     assert "release-drift-alarm" not in ci["jobs"]["ci-ok"]["needs"]
     assert any("ci.release_drift" in step.get("run", "") for step in alarm["steps"])
+
+    def _runs(*, event_name: str, ref: str, candidate_sha: str) -> bool:
+        return compute_ci_plan(
+            CiPlanInput(
+                mode=CiMode.FULL if event_name == "schedule" else CiMode.MINIMAL,
+                event_name=event_name,
+                ref=ref,
+                candidate_sha=candidate_sha,
+                source_ref="a" * 40,
+                pool_eligible=False,
+                dell_pool=False,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        ).run_release_drift_alarm
+
+    assert _runs(event_name="schedule", ref="refs/heads/main", candidate_sha="")
+    assert _runs(event_name="push", ref="refs/heads/main", candidate_sha="")
+    assert not _runs(event_name="push", ref="refs/heads/main", candidate_sha="a" * 40)
+    assert not _runs(event_name="pull_request", ref="refs/pull/1/merge", candidate_sha="")

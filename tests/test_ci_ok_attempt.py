@@ -16,12 +16,14 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 
 
 def test_ci_ok_wires_attempt_verifier_without_github_script() -> None:
-    """`ci-ok` runs `ci.ci_ok_attempt` under `if: always()`; `static` runs on forge-quick."""
+    """`ci-ok` runs `ci.ci_ok_attempt` on ubuntu-24.04; `static` runs on forge-quick."""
     import yaml
 
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     assert "vars.FORGE_QUICK_LABELS" in str(doc["jobs"]["static"]["runs-on"])
     ci_ok = doc["jobs"]["ci-ok"]
+    # Full-repo checkout + uvx ci-lint precheck exceeds forge-quick's 256 MiB cgroup (#3549).
+    assert ci_ok["runs-on"] == "ubuntu-24.04"
     steps = ci_ok["steps"]
     assert all("actions/github-script" not in str(s.get("uses", "")) for s in steps)
     guard = next(s for s in steps if s.get("name") == "Reject failed jobs in this run attempt")

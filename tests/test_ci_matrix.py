@@ -37,11 +37,13 @@ BUILD_YML = CI_YML.with_name("_build-target.yml")
 
 
 def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
-    """#362: the adopter declares policy; ci-lint owns skip acceptance."""
+    """#362 / #3548: the adopter declares typed policy; ci-lint owns skip acceptance."""
     text = CI_YML.read_text(encoding="utf-8")
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "ci-lint gate" in gate
-    assert "--workflow-plan ci.yml" in gate
+    assert "python -m ci.ci_plan gate-plan" in gate
+    assert "--needs needs.json --reuse reuse-check.json --out gate-plan.json" in gate
+    assert "--plan gate-plan.json" in gate
     assert "--attested-workflow ci.yml" in gate
     assert "--default-branch-reuse reuse-check.json" in gate
     assert '--event "$GITHUB_EVENT_PATH"' in gate
@@ -77,15 +79,37 @@ def test_core_tier_avoids_hosted_macos():
 
 
 def test_full_and_release_include_both_hosted_macos_architectures():
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
     full = {target.triple for target in selected("full")}
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= full
     release = {entry["target"] for entry in release_matrix()["include"]}
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= release
     workflow = CI_YML.read_text(encoding="utf-8")
-    arm = workflow.split("\n  build-macos-arm:\n", 1)[1].split("\n  test-macos-arm:\n", 1)[0]
-    assert "needs.static.outputs.mode == 'full'" in arm
+    arm = _job_block(workflow, "build-macos-arm")
+    assert "needs: pre-build-gate" in arm
     assert "!cancelled()" in arm
-    assert "needs.static.result == 'success'" in arm
+    assert "needs.pre-build-gate.result == 'success'" in arm
+    assert "fromJSON(needs.pre-build-gate.outputs.plan).allow_build_macos_arm" in arm
+    full_plan = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.FULL,
+            event_name="schedule",
+            ref="refs/heads/main",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=True,
+        )
+    )
+    assert full_plan.run_macos_arm_build
+    assert full_plan.run_macos_x64
     gate = workflow.split("\n  ci-ok:\n", 1)[1]
     assert "- test-macos-arm" in gate
     assert "- test-macos-x64" in gate
@@ -155,28 +179,57 @@ def test_pr_and_dispatch_source_ref_is_pinned_in_every_job():
         reusable = CI_YML.with_name(name).read_text(encoding="utf-8")
         assert "source_ref:" in reusable, name
         assert "ref: ${{ inputs.source_ref || github.sha }}" in reusable, name
-    # 13 build/test jobs + the #1323 real-harness job.
-    assert text.count("source_ref: ${{ needs.static.outputs.source_ref }}") == 14
+    # Every build/test reusable-workflow caller pins source_ref from a typed plan output.
+    jobs = _ci_jobs()
+    reusable_callers = [
+        name
+        for name, job in jobs.items()
+        if str(job.get("uses", "")).startswith("./.github/workflows/_")
+    ]
+    assert len(reusable_callers) == 14
+    for caller in reusable_callers:
+        src_ref = str(jobs[caller].get("with", {}).get("source_ref", ""))
+        assert ".outputs.plan" in src_ref, (caller, src_ref)
+        assert ".source_ref" in src_ref, (caller, src_ref)
     # The one lint job and the dylint crate test job check out the same pinned SHA.
     for direct in ("lint", "dylint-crates"):
         block = _job_block(text, direct)
-        assert "ref: ${{ needs.static.outputs.source_ref }}" in block, direct
+        assert ".outputs.plan).source_ref }}" in block, direct
 
 
 def test_harness_suite_runs_in_extended_and_full_mode_and_is_gated():
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
     text = CI_YML.read_text(encoding="utf-8")
-    after = text.split("\n  test-linux-x64-harness:\n", 1)[1]
-    block = after.split("\n  build-windows-x64:\n", 1)[0]
-    assert "needs.static.outputs.mode == 'extended'" in block
-    assert "needs.static.outputs.mode == 'full'" in block
+    block = _job_block(text, "test-linux-x64-harness")
+    assert "needs: post-linux-build-gate" in block
+    assert "fromJSON(needs.post-linux-build-gate.outputs.plan).allow_harness" in block
     assert "suite: harness" in block
     assert "shard: [py1of3, py2of3, py3of3]" in block
     assert "shard: ${{ matrix.shard }}" in block
+    for mode in (CiMode.EXTENDED, CiMode.FULL):
+        assert compute_ci_plan(
+            CiPlanInput(
+                mode=mode,
+                event_name="pull_request",
+                ref="refs/pull/1/merge",
+                candidate_sha="",
+                source_ref="a" * 40,
+                pool_eligible=False,
+                dell_pool=False,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        ).run_test_linux_x64_harness
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "- test-linux-x64-harness" in gate
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert "@anthropic-ai/claude-code@" in run_tests
-    assert "if: inputs.suite == 'harness'" in run_tests
+    assert "fromJSON(steps.plan.outputs.plan).install_claude_code" in run_tests
 
 
 def test_pinned_claude_code_never_installs_into_the_node_toolcache():
@@ -229,8 +282,7 @@ def test_each_target_executes_both_test_suites_and_gate_checks_every_target():
     assert "suite: integration" in integration
     assert "shard: [py1of3, py2of3, py3of3]" in integration
     assert "shard: ${{ matrix.shard }}" in integration
-    assert "needs.static.outputs.mode == 'extended'" in integration
-    assert "needs.static.outputs.mode == 'full'" in integration
+    assert "fromJSON(needs.post-linux-build-gate.outputs.plan).allow_integration" in integration
     assert "- test-linux-x64-unit" in gate
     assert "- test-linux-x64-integration" in gate
 
@@ -247,8 +299,9 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
     assert "CANDIDATE_SHA: ${{ inputs.candidate_sha }}" in text
     assert "EVENT_SHA: ${{ github.sha }}" in text
     assert "run: python -m ci.ci_matrix" in text
-    assert "mode: ${{ steps.mode.outputs.tier }}" in text
-    assert "--workflow-plan ci.yml" in text
+    assert "plan: ${{ steps.plan.outputs.plan }}" in text
+    assert "python -m ci.ci_plan plan" in text
+    assert "--plan gate-plan.json" in text
 
 
 def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
@@ -308,19 +361,13 @@ def test_every_build_waits_for_mode_and_full_is_complete():
     assert "- dylint-crates" in text.split("\n  ci-ok:\n", 1)[1]
     assert not (CI_YML.parent / "_dylint.yml").exists()
     for name in ("linux-x64", "windows-x64", "macos-arm", "linux-arm", "windows-arm", "macos-x64"):
-        block = text.split(f"\n  build-{name}:\n", 1)[1].split("\n  test-", 1)[0]
-        # Accept either `needs: static` or `needs: [static, ...]`: the
-        # property under test is that every build WAITS FOR static's mode
-        # output, not the exact scalar-vs-list spelling. `build-linux-x64`
-        # legitimately lists `cache-maint` as a second dependency (the
-        # pre-prune must precede its cache save), which a substring match on
-        # the scalar form rejected while the behaviour was correct.
-        assert "needs: static" in block or "needs: [static," in block, name
-        # Same for the `if:` -- the property is that it consults static's
-        # mode output. `always() && !cancelled() && ...` (needed to survive a
-        # skipped `cache-maint`) no longer starts with `if: needs.static...`.
-        assert "needs.static.outputs.mode" in block, name
-    assert "--workflow-plan ci.yml" in text
+        block = _job_block(text, f"build-{name}")
+        assert "needs: pre-build-gate" in block, name
+        field = f"allow_build_{name.replace('-', '_')}"
+        assert f"fromJSON(needs.pre-build-gate.outputs.plan).{field}" in block, name
+    pre_build = _job_block(text, "pre-build-gate")
+    assert "needs: [static, cache-maint, pool-builds]" in pre_build
+    assert "--plan gate-plan.json" in text
 
 
 def test_every_target_cross_compiles_on_linux():
@@ -442,6 +489,8 @@ def test_macos_only_release_matrix_keeps_both_darwin_wheels(capsys, monkeypatch)
 
 def test_macos_three_tier_ci_and_timeout_floors() -> None:
     """#3423 / TEST-006: macos-x64 runs on Linux (Darling + KVM) and macOS timeouts >= 45m."""
+    from ci.run_tests_plan import TestSuite, compute_timeout_minutes
+
     text = CI_YML.read_text(encoding="utf-8")
     x64 = _job_block(text, "test-macos-x64")
     assert "runs-on: ubuntu-24.04" in x64
@@ -449,14 +498,17 @@ def test_macos_three_tier_ci_and_timeout_floors() -> None:
     assert "suite: darling-unit" in x64
     assert "suite: kvm-kernel" in x64
     arm = _job_block(text, "test-macos-arm")
-    assert "needs.static.outputs.run_hosted_macos_arm == 'true'" in arm
+    assert "needs: post-macos-arm-gate" in arm
+    assert "fromJSON(needs.post-macos-arm-gate.outputs.plan).allow_test_macos_arm" in arm
     static_block = _job_block(text, "static")
-    assert "run_hosted_macos_arm: ${{ steps.mode.outputs.run_hosted_macos_arm }}" in static_block
+    assert "RUN_HOSTED_MACOS_ARM: ${{ steps.mode.outputs.run_hosted_macos_arm }}" in static_block
     assert "SKIP_HOSTED_MACOS:" in static_block
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
-    assert "inputs.suite == 'kvm-kernel' && 60" in run_tests
-    assert "inputs.suite == 'darling-unit' && 45" in run_tests
-    assert "contains(inputs.target, 'apple-darwin') && 60" in run_tests
+    assert "timeout-minutes: ${{ inputs.timeout-minutes }}" in run_tests
+    assert compute_timeout_minutes("x86_64-apple-darwin", TestSuite.KVM_KERNEL) == 60
+    assert compute_timeout_minutes("x86_64-apple-darwin", TestSuite.DARLING_UNIT) == 45
+    assert compute_timeout_minutes("aarch64-apple-darwin", TestSuite.UNIT) == 60
+    assert compute_timeout_minutes("aarch64-apple-darwin", TestSuite.INTEGRATION) == 60
 
 
 def test_release_matrix_artifact_names_are_unique_and_complete():
@@ -501,15 +553,35 @@ def test_ci_yml_covers_exactly_the_targets_table():
     declared = set(re.findall(r"^      target: (\S+)$", text, re.MULTILINE))
     assert declared == {target.triple for target in TARGETS}
 
-    # Every build job must have a matching test job that depends on it, or the
-    # triple gets compiled and then never exercised.
-    build_jobs = set(re.findall(r"^  build-([a-z0-9-]+):$", text, re.MULTILINE))
-    test_needs = set(
-        re.findall(
-            r"^    needs: \[static,(?: pool-builds,)? build-([a-z0-9-]+)\]$", text, re.MULTILINE
-        )
-    )
-    assert build_jobs == test_needs
+    # Every build job must have a matching test job that depends on it (directly or via its
+    # Stage-1 post-build gate), or the triple gets compiled and then never exercised.
+    jobs = _ci_jobs()
+    build_jobs = {name.removeprefix("build-") for name in jobs if name.startswith("build-")}
+
+    def _transitive_needs(job_id: str) -> set[str]:
+        seen: set[str] = set()
+        raw = jobs[job_id].get("needs")
+        stack = [raw] if isinstance(raw, str) else list(raw or [])
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            parent = jobs.get(cur, {}).get("needs")
+            if isinstance(parent, str):
+                stack.append(parent)
+            elif isinstance(parent, list):
+                stack.extend(parent)
+        return seen
+
+    test_builds = {
+        dep.removeprefix("build-")
+        for name in jobs
+        if name.startswith("test-")
+        for dep in _transitive_needs(name)
+        if dep.startswith("build-")
+    }
+    assert build_jobs == test_builds
     assert len(build_jobs) == len(TARGETS)
 
 
@@ -597,32 +669,62 @@ def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
     ]
     assert resolve_tier("pull_request", "", "ci-macos,ci-test") == "extended"
     assert resolve_tier("pull_request", "", "ci-macos,ci-full") == "full"
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
     with pytest.raises(ValueError, match="ci-full"):
         resolve_tier("pull_request", "", "ci-macos,ci-windows")
-    text = CI_YML.read_text(encoding="utf-8")
-    for job in ("build-macos-arm", "build-macos-x64"):
-        block = text.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
-        assert "needs.static.outputs.mode == 'macos'" in block, job
-    for job in ("build-windows-x64", "build-windows-arm", "build-linux-arm"):
-        block = text.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
-        assert "'macos'" not in block, job
-    integration = text.split("\n  test-linux-x64-integration:\n", 1)[1].split("\n\n", 1)[0]
-    assert "'macos'" not in integration
+    plan = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MACOS,
+            event_name="pull_request",
+            ref="refs/pull/1/merge",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=True,
+        )
+    )
+    assert plan.run_macos_arm_build
+    assert plan.run_macos_x64
+    assert not plan.run_windows_x64
+    assert not plan.run_windows_arm
+    assert not plan.run_linux_arm
+    assert not plan.run_test_linux_x64_integration
 
 
 def test_ci_windows_mode_runs_and_gates_on_the_routine_linux_lanes():
     """#1652: with no merge queue, a green `CI OK` in windows mode must imply the
     routine (minimal) Linux lanes passed on the same run, hence the same SHA."""
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
+    plan = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.WINDOWS,
+            event_name="pull_request",
+            ref="refs/pull/1/merge",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    assert plan.run_lint
+    assert plan.run_build_linux_x64
+    assert plan.run_windows_x64
+    assert not plan.run_test_linux_x64_integration
     text = CI_YML.read_text(encoding="utf-8")
-    for job in ("lint", "build-linux-x64", "test-linux-x64-unit"):
-        block = _job_block(text, job)
-        assert "mode != 'windows'" not in block, job
-    integration = text.split("\n  test-linux-x64-integration:\n", 1)[1].split("\n\n", 1)[0]
-    assert "needs.static.outputs.mode == 'extended'" in integration
-    assert "needs.static.outputs.mode == 'full'" in integration
-    assert "needs.static.outputs.mode == 'windows'" not in integration
-    windows = text.split("\n  build-windows-x64:\n", 1)[1].split("\n\n", 1)[0]
-    assert "needs.static.outputs.mode == 'windows'" in windows
     gate = text.split("\n  ci-ok:\n", 1)[1]
     for job in (
         "static",
@@ -647,7 +749,7 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
     assert "\n  dylint:\n" not in text
     lint = _job_block(text, "lint")
     assert "soldr lint rust --check --cross-dylint" in lint
-    assert "needs.static.outputs.mode != ''" in lint
+    assert "fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint" in lint
     for build_job in (
         "build-linux-x64",
         "build-windows-x64",
@@ -661,7 +763,7 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "- lint" in gate
     reusable = (CI_YML.parent / "_build-target.yml").read_text(encoding="utf-8")
-    assert "inputs.compile &&" in reusable
+    assert "fromJSON(steps.plan.outputs.plan).build_binaries" in reusable
     assert "clippy" not in reusable.lower()
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
@@ -784,6 +886,8 @@ def test_hosted_pr_checks_use_client_optional_standalone_attestation() -> None:
     `ci-ok` independently re-verifies any skipped `lint` job via
     `--attested-workflow ci.yml`.
     """
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
     root = CI_YML.parent.parent.parent
     text = CI_YML.read_text(encoding="utf-8")
     assert not (root / "local-gate.toml").exists()
@@ -792,24 +896,32 @@ def test_hosted_pr_checks_use_client_optional_standalone_attestation() -> None:
     assert "rust/all/lint" in attestations
     static = text.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
     assert "python -m ci_lint local-gate verify --repo . --trust --github-output" in static
-    assert "skip_lint: ${{ steps.gate.outputs.skip_lint }}" in static
+    assert "SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}" in static
     gate = _job_block(text, "ci-ok")
-    assert "--workflow-plan ci.yml --attested-workflow ci.yml --needs needs.json" in gate
+    assert "--plan gate-plan.json --attested-workflow ci.yml --needs needs.json" in gate
     assert "continue-on-error" not in static
     assert "continue-on-error" not in gate
+    # Valid standalone attestation skips only `lint`, never `build-linux-x64`.
+    attested_plan = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="pull_request",
+            ref="refs/pull/1/merge",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=True,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    assert not attested_plan.run_lint
+    assert attested_plan.run_build_linux_x64
     for job in ROUTINE_PR_JOBS:
-        block = _job_block(text, job)
-        cond_match = re.search(r"^    if:(.*?)(?=^    [a-z][a-z0-9-]*:|\Z)", block, re.M | re.S)
-        condition = cond_match.group(1) if cond_match else ""
-        if job == "lint":
-            assert "needs.static.outputs.skip_lint != 'true'" in condition
-        else:
-            assert "skip_lint" not in condition, job
-        if job in REUSE_SKIP_JOBS:
-            output = f"skip_{job}: ${{{{ steps.reuse_skip.outputs.skip_{job} }}}}"
-            assert output in static, job
-        else:
-            assert f"steps.reuse_skip.outputs.skip_{job}" not in static, job
         assert f"- {job}" in gate, job
         assert f"skip_{job}" not in gate, job
 
@@ -817,64 +929,169 @@ def test_hosted_pr_checks_use_client_optional_standalone_attestation() -> None:
 def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> None:
     """zackees/ci.yml GEN-021 strategy (i).
 
-    The whole point of keeping Dylint and Build linux-x64 out of the reuse
+    The whole point of keeping Lint and Build linux-x64 out of the reuse
     skip list is that they are the default-branch cache writers: every main
     push refreshes the caches that PRs restore from. If reuse could skip
     them, the caches would go stale for every downstream PR and the saving
     on the push would be paid back many times over on the PRs.
-
-    So this asserts the negative directly -- the writers appear nowhere in
-    the reuse-skip step -- rather than trusting the comment above it."""
+    """
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
 
     text = CI_YML.read_text(encoding="utf-8")
     static = text.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
-    step = static.split("- name: Select jobs to skip on a verified reuse", 1)[1]
-    step = step.split("\n      - name:", 1)[0]
-
-    for job in REUSE_SKIP_JOBS:
-        assert job in step.split("for job in", 1)[1].split("; do", 1)[0], job
-    for job in WRITER_JOBS:
-        assert job not in step.split("for job in", 1)[1].split("; do", 1)[0], (
-            f"{job} is a cache writer and must always run"
-        )
-        assert f"steps.reuse_skip.outputs.skip_{job}" not in static, job
-
-    # And the step is fail-closed: it emits nothing unless the decision said so.
-    assert 'if [ "$REUSE" != "true" ]; then' in step
-    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in step
+    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in static
     # Enforcement, not shadow, or the skips would never happen.
     assert "--mode enforce" in static
     assert "--mode shadow" not in static
 
+    # Verified reuse on hosted main push skips validation (`skip_unit_reuse=True`)
+    # but NEVER skips cache writers (`run_lint=True`, `run_build_linux_x64=True`).
+    reused = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="push",
+            ref="refs/heads/main",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=True,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    assert reused.skip_unit_reuse is True
+    assert reused.run_lint is True
+    assert reused.run_build_linux_x64 is True
+    # Fail-closed: when reuse is false, validation is never skipped.
+    not_reused = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="push",
+            ref="refs/heads/main",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    assert not_reused.skip_unit_reuse is False
+
 
 def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() -> None:
+    from ci.ci_plan import (
+        CiMode,
+        CiPlanInput,
+        compute_ci_plan,
+        evaluate_pre_build_gate,
+        evaluate_pre_lint_gate,
+    )
+    from ci.workflow_plan_dsl import serialize_typed_plan
+
     text = CI_YML.read_text(encoding="utf-8")
-    maintenance = text.split("\n  cache-maint:\n", 1)[1].split("\n  lint-pool:\n", 1)[0]
-    assert "if: github.event_name == 'push' && github.ref == 'refs/heads/main'" in maintenance
+    maintenance = _job_block(text, "cache-maint")
+    assert "fromJSON(needs.static.outputs.plan).run_cache_maint" in maintenance
     assert "actions: write" in maintenance
     assert "uses: ./.github/actions/setup-exec" in maintenance
     assert '"$VENV_PY" -m ci.cache_lockfile_changed' in maintenance
     assert "--lockfile-changed --max-deletes 50" in maintenance
-    for job, expected_needs in (
-        ("lint", "needs: [static, cache-maint, lint-pool]"),
-        ("build-linux-x64", "needs: [static, cache-maint, pool-builds]"),
-    ):
-        block = _job_block(text, job)
-        assert expected_needs in block, job
-        assert "always() && !cancelled()" in block, job
-        assert "needs.static.result == 'success'" in block, job
-        assert "needs.cache-maint.result == 'success'" in block, job
-        assert "needs.cache-maint.result == 'skipped'" in block, job
+
+    jobs = _ci_jobs()
+    assert jobs["lint"]["needs"] == "pre-lint-gate"
+    assert jobs["pre-lint-gate"]["needs"] == ["static", "cache-maint", "lint-pool"]
+    assert jobs["build-linux-x64"]["needs"] == "pre-build-gate"
+    assert jobs["pre-build-gate"]["needs"] == ["static", "cache-maint", "pool-builds"]
+
+    plan_json = serialize_typed_plan(
+        compute_ci_plan(
+            CiPlanInput(
+                mode=CiMode.MINIMAL,
+                event_name="push",
+                ref="refs/heads/main",
+                candidate_sha="",
+                source_ref="a" * 40,
+                pool_eligible=False,
+                dell_pool=False,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        )
+    )
+    for cm_result, expected in (("success", True), ("skipped", True), ("failure", False)):
+        lint_gate = evaluate_pre_lint_gate(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": cm_result, "outputs": {}},
+                "lint-pool": {"result": "skipped", "outputs": {}},
+            }
+        )
+        assert lint_gate.allow_lint is expected, cm_result
+        build_gate = evaluate_pre_build_gate(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": cm_result, "outputs": {}},
+                "pool-builds": {"result": "skipped", "outputs": {}},
+            },
+            forge_pool_labels="",
+        )
+        assert build_gate.allow_build_linux_x64 is expected, cm_result
 
 
 def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
+    from ci.ci_plan import compute_pool_eligible
+    from ci.run_tests_plan import TestSuite, compute_timeout_minutes
+
     text = CI_YML.read_text(encoding="utf-8")
     static = _job_block(text, "static")
-    assert "vars.FORGE_POOL_LABELS != ''" in static
-    assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in static
-    assert "!github.event.repository.fork" in static
-    assert "github.event_name != 'pull_request_target'" in static
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in static
+    assert "FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}" in static
+    assert "CLUD_LINUX_X64_POOL_MODE: ${{ vars.CLUD_LINUX_X64_POOL_MODE }}" in static
+    assert "IS_FORK: ${{ github.event.repository.fork }}" in static
+    assert "PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}" in static
+    assert compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="",
+        is_fork=False,
+        event_name="pull_request",
+        pr_head_repo="talos-hq/clud",
+        repository="talos-hq/clud",
+    )
+    assert not compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="hosted",
+        is_fork=False,
+        event_name="pull_request",
+        pr_head_repo="talos-hq/clud",
+        repository="talos-hq/clud",
+    )
+    assert not compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="",
+        is_fork=True,
+        event_name="pull_request",
+        pr_head_repo="other/clud",
+        repository="talos-hq/clud",
+    )
+    assert not compute_pool_eligible(
+        forge_pool_labels='["self-hosted","forge-pool"]',
+        pool_mode="",
+        is_fork=False,
+        event_name="pull_request_target",
+        pr_head_repo="talos-hq/clud",
+        repository="talos-hq/clud",
+    )
     # No legacy unleased JIT Dell labels remain anywhere in ci.yml or auto-release.yml (#3006).
     assert "clud-linux-x64" not in text
 
@@ -892,7 +1109,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "fallback: ubuntu-24.04" not in lint_pool
     lint = _job_block(text, "lint")
     assert (
-        "runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '\"ubuntu-24.04\"') }}"
+        "runs-on: ${{ fromJSON(needs.pre-lint-gate.outputs.runner-labels || '\"ubuntu-24.04\"') }}"
         in lint
     )
 
@@ -908,7 +1125,6 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert build_pool.count("source: lease") == build_pool.count(
         "fallback: ${{ vars.FORGE_POOL_LABELS }}"
     )
-    assert "contains(steps.linux-x64.outputs.runs-on, 'self-hosted')" in build_pool
     # A lease expires after about two minutes, so jobs that wait for a build
     # must queue on the pool instead of holding one.
     assert "lease-job: test-linux-x64-" not in build_pool
@@ -929,22 +1145,29 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     for job, output_key in build_lanes.items():
         assert f"lease-job: {job}" in build_pool, job
         block = _job_block(text, job)
-        assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
+        assert (
+            f"runner-labels: ${{{{ fromJSON(needs.pre-build-gate.outputs.plan).{output_key} }}}}"
+            in block
+        ), job
 
     # The one lint job is routed by `lint-pool`, never by `pool-builds`.
     assert "lease-job: lint" not in build_pool
     assert "lease-job: static" not in build_pool
     for job, output_key in (
-        ("test-linux-x64-integration", "linux_x64_integration"),
-        ("test-linux-x64-harness", "linux_x64_harness"),
+        ("test-linux-x64-integration", "integration_runner"),
+        ("test-linux-x64-harness", "harness_runner"),
     ):
         block = _job_block(text, job)
-        assert f"runner-labels: ${{{{ needs.pool-builds.outputs.{output_key} }}}}" in block, job
+        expected_runner = (
+            "runner-labels: "
+            f"${{{{ fromJSON(needs.post-linux-build-gate.outputs.plan).{output_key} }}}}"
+        )
+        assert expected_runner in block, job
 
     # On the self-hosted Dell pool, build-linux-x64 runs the unsharded unit
     # suite inline and test-linux-x64-unit stays hosted-only.
     unit_block = _job_block(text, "test-linux-x64-unit")
-    assert "needs.pool-builds.outputs.linux_x64_pool != 'true'" in unit_block
+    assert "fromJSON(needs.post-linux-build-gate.outputs.plan).allow_unit" in unit_block
     assert "runner-labels:" not in unit_block
 
     # Auto Release also routes build and build-static-musl through Signal pool-select (#3006).
@@ -956,12 +1179,15 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     # A lease is one runner, so the matrix of wheel builds cannot share one.
     assert "lease-job: release-build" not in release_pool
     assert "fallback: ${{ vars.FORGE_POOL_LABELS }}" in release_pool
-    assert "runner-labels: ${{ needs.pool-release.outputs.build }}" in _job_block(
-        release_text, "build"
+    assert (
+        "runner-labels: ${{ fromJSON(needs.pre-build-gate.outputs.plan).build_runner_labels }}"
+        in _job_block(release_text, "build")
     )
-    assert "runner-labels: ${{ needs.pool-release.outputs.static_musl }}" in _job_block(
-        release_text, "build-static-musl"
+    expected_musl = (
+        "runner-labels: "
+        "${{ fromJSON(needs.pre-build-gate.outputs.plan).static_musl_runner_labels }}"
     )
+    assert expected_musl in _job_block(release_text, "build-static-musl")
 
     assert not CI_YML.with_name("_dylint.yml").exists()
 
@@ -979,39 +1205,35 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert re.findall(r"^  (\w[\w-]*):$", reusable.split("\njobs:\n", 1)[1], re.M) == ["build"]
 
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    assert "timeout-minutes: ${{ inputs.timeout-minutes }}" in run_tests
     assert (
-        "(inputs.runner-labels != '' "
-        "&& (inputs.suite == 'integration' || inputs.suite == 'harness')) && 45" in run_tests
+        compute_timeout_minutes(
+            "x86_64-unknown-linux-gnu", TestSuite.INTEGRATION, has_runner_labels=True
+        )
+        == 45
     )
-    assert "!contains(inputs.runner-labels, 'ubuntu-24.04')" not in run_tests
+    assert (
+        compute_timeout_minutes(
+            "x86_64-unknown-linux-gnu", TestSuite.HARNESS, has_runner_labels=True
+        )
+        == 45
+    )
 
 
 def test_run_tests_timeout_gives_ubuntu_fallback_integration_and_harness_45_minutes() -> None:
     """When Dell pool-select falls back to ubuntu-24.04, unsharded Linux integration
     and harness still need the 45-minute budget (4-vCPU ubuntu-24.04 hit 56% at 20m)."""
+    from ci.run_tests_plan import compute_timeout_minutes, parse_test_suite
+
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
-    match = re.search(r"^\s*timeout-minutes:\s*\$\{\{\s*(.+?)\s*\}\}$", run_tests, re.M)
-    assert match is not None
-    expr = match.group(1)
+    assert "timeout-minutes: ${{ inputs.timeout-minutes }}" in run_tests
 
     def eval_timeout(*, runner_labels: str, target: str, suite: str) -> int:
-        py_expr = (
-            expr.replace("&&", " and ")
-            .replace("||", " or ")
-            .replace("!contains(", "not contains(")
-            .replace("inputs.runner-labels", "runner_labels")
-            .replace("inputs.target", "target")
-            .replace("inputs.suite", "suite")
+        return compute_timeout_minutes(
+            target,
+            parse_test_suite(suite),
+            has_runner_labels=bool(runner_labels),
         )
-        ns = {
-            "runner_labels": runner_labels,
-            "target": target,
-            "suite": suite,
-            "contains": lambda haystack, needle: needle in haystack,
-        }
-        result = eval(py_expr, {"__builtins__": {}}, ns)
-        assert isinstance(result, int)
-        return result
 
     assert (
         eval_timeout(
@@ -1120,29 +1342,75 @@ def test_run_tests_timeout_gives_ubuntu_fallback_integration_and_harness_45_minu
 
 
 def test_linux_x64_unit_shards_require_the_bundle_producer_to_pass() -> None:
-    text = CI_YML.read_text(encoding="utf-8")
-    unit = text.split("\n  test-linux-x64-unit:\n", 1)[1].split(
-        "\n  test-linux-x64-integration:", 1
-    )[0]
-    assert "needs.build-linux-x64.result == 'success'" in unit
+    from ci.ci_plan import (
+        CiMode,
+        CiPlanInput,
+        compute_ci_plan,
+        evaluate_post_linux_build_gate,
+        evaluate_pre_build_gate,
+    )
+    from ci.workflow_plan_dsl import serialize_typed_plan
+
+    jobs = _ci_jobs()
+    assert jobs["test-linux-x64-unit"]["needs"] == "post-linux-build-gate"
+    assert "build-linux-x64" in jobs["post-linux-build-gate"]["needs"]
+    static_json = serialize_typed_plan(
+        compute_ci_plan(
+            CiPlanInput(
+                mode=CiMode.MINIMAL,
+                event_name="pull_request",
+                ref="refs/pull/1/merge",
+                candidate_sha="",
+                source_ref="a" * 40,
+                pool_eligible=False,
+                dell_pool=False,
+                dylints_changed=False,
+                skip_lint=False,
+                reuse=False,
+                run_linux_integration=False,
+                run_linux_harness=False,
+                run_hosted_macos_arm=False,
+            )
+        )
+    )
+    pre_build_json = serialize_typed_plan(
+        evaluate_pre_build_gate(
+            {
+                "static": {"result": "success", "outputs": {"plan": static_json}},
+                "cache-maint": {"result": "skipped", "outputs": {}},
+                "pool-builds": {"result": "skipped", "outputs": {}},
+            },
+            forge_pool_labels="",
+        )
+    )
+    assert evaluate_post_linux_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": static_json}},
+            "pre-build-gate": {"result": "success", "outputs": {"plan": pre_build_json}},
+            "build-linux-x64": {"result": "success", "outputs": {}},
+        }
+    ).allow_unit
+    assert not evaluate_post_linux_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": static_json}},
+            "pre-build-gate": {"result": "success", "outputs": {"plan": pre_build_json}},
+            "build-linux-x64": {"result": "failure", "outputs": {}},
+        }
+    ).allow_unit
 
 
 def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
     text = CI_YML.read_text(encoding="utf-8")
-    build = " ".join(
-        text.split("\n  build-linux-x64:\n", 1)[1].split("\n  test-linux-x64-unit:", 1)[0].split()
-    )
+    build = _job_block(text, "build-linux-x64")
     assert (
-        "run-unit-tests: >- ${{ needs.pool-builds.outputs.linux_x64_pool == 'true' "
-        "&& needs.static.outputs.skip_test-linux-x64-unit != 'true' }}" in build
+        "run-unit-tests: ${{ fromJSON(needs.pre-build-gate.outputs.plan).run_inline_unit_tests }}"
+        in build
     )
-    assert (
-        "publish-bundle: >- ${{ (needs.pool-builds.outputs.linux_x64_pool != 'true' "
-        "&& needs.static.outputs.skip_test-linux-x64-unit != 'true') "
-        "|| needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' "
-        "|| needs.static.outputs.run_linux_integration == 'true' "
-        "|| needs.static.outputs.run_linux_harness == 'true' }}" in build
+    expected_publish = (
+        "publish-bundle: "
+        "${{ fromJSON(needs.pre-build-gate.outputs.plan).publish_linux_x64_bundle }}"
     )
+    assert expected_publish in build
     reusable = BUILD_YML.read_text(encoding="utf-8")
     publish_input = reusable.split("\n      publish-bundle:\n", 1)[1].split(
         "\n      run-unit-tests:", 1
@@ -1152,10 +1420,7 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
         "\n      wheel-artifact:", 1
     )[0]
     assert "default: false" in inline_input
-    inline_condition = (
-        "if: ${{ inputs.run-unit-tests && inputs.bundle "
-        "&& inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}"
-    )
+    inline_condition = "if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}"
     for step in (
         "Set up Linux native window runtime",
         "Install pinned GitLab CLI for secret acceptance",
@@ -1167,17 +1432,14 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
     assert 'CLUD_TEST_NO_SECRET_UI: "1"' in reusable
     assert 'CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"' in reusable
     assert reusable.index("- name: Run unit suite") < reusable.index("- name: Pack bundle")
-    publish_condition = "if: ${{ inputs.bundle && inputs.publish-bundle }}"
+    publish_condition = "if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}"
     for step in ("Pack bundle", "Upload bundle"):
         assert f"- name: {step}\n        {publish_condition}" in reusable
 
 
 def test_dell_linux_build_uses_local_packages_instead_of_a_remote_venv() -> None:
-    build = " ".join(BUILD_YML.read_text(encoding="utf-8").split())
-    assert (
-        "local-uv-cache: >- ${{ inputs.runner-labels != '' "
-        "&& runner.environment == 'self-hosted' && runner.os == 'Linux' }}" in build
-    )
+    build = BUILD_YML.read_text(encoding="utf-8")
+    assert "local-uv-cache: ${{ fromJSON(steps.plan.outputs.plan).setup_local_uv_cache }}" in build
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
     )
@@ -1189,15 +1451,12 @@ def test_dell_linux_build_uses_local_packages_instead_of_a_remote_venv() -> None
 
 
 def test_only_dell_linux_compiles_opt_in_to_a_local_cook_peer() -> None:
-    build = " ".join(BUILD_YML.read_text(encoding="utf-8").split())
+    build = BUILD_YML.read_text(encoding="utf-8")
     assert (
-        "local-cook-peer: >- ${{ inputs.runner-labels != '' "
-        "&& runner.environment == 'self-hosted' && runner.os == 'Linux' "
-        "&& inputs.compile }}" in build
+        "local-cook-peer: ${{ fromJSON(steps.plan.outputs.plan).setup_local_cook_peer }}" in build
     )
     assert (
-        "cook-all-targets: ${{ inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' }}"
-        in build
+        "cook-all-targets: ${{ fromJSON(steps.plan.outputs.plan).setup_cook_all_targets }}" in build
     )
     setup = (CI_YML.parent.parent / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
@@ -1268,10 +1527,12 @@ def test_excluded_manifests_own_lean_dev_and_test_profiles() -> None:
 def test_build_target_wires_webterm_companion_cache() -> None:
     """#3179: desktop target wheel builds wire CLUD_WEBTERM_CACHE_DIR before Build wheel."""
     build_text = BUILD_YML.read_text(encoding="utf-8")
-    assert "CLUD_WEBTERM_CACHE_DIR=" in build_text
+    assert "-m ci.build_target_plan prepare-webterm-cache" in build_text
     assert build_text.index("Prepare clud-webterm binary cache") < build_text.index(
         "- name: Build wheel"
     )
+    plan_mod = (CI_YML.parents[2] / "ci" / "build_target_plan.py").read_text(encoding="utf-8")
+    assert "CLUD_WEBTERM_CACHE_DIR" in plan_mod
 
 
 def test_cancel_superseded_runs_on_forge_quick_with_allowlisted_actions() -> None:
@@ -1609,16 +1870,19 @@ def test_test_004_workflow_wiring_and_suite_check() -> None:
     static = _job_block(ci_text, "static")
     assert "github.event_name == 'merge_group'" in static
     assert "github.event.merge_group.base_sha" in static
-    assert "run_linux_integration: ${{ steps.mode.outputs.run_linux_integration }}" in static
-    assert "run_linux_harness: ${{ steps.mode.outputs.run_linux_harness }}" in static
+    assert "RUN_LINUX_INTEGRATION: ${{ steps.mode.outputs.run_linux_integration }}" in static
+    assert "RUN_LINUX_HARNESS: ${{ steps.mode.outputs.run_linux_harness }}" in static
 
     integration = _job_block(ci_text, "test-linux-x64-integration")
-    assert "needs.static.outputs.run_linux_integration == 'true'" in integration
+    assert "fromJSON(needs.post-linux-build-gate.outputs.plan).allow_integration" in integration
     harness = _job_block(ci_text, "test-linux-x64-harness")
-    assert "needs.static.outputs.run_linux_harness == 'true'" in harness
+    assert "fromJSON(needs.post-linux-build-gate.outputs.plan).allow_harness" in harness
     build_linux = _job_block(ci_text, "build-linux-x64")
-    assert "needs.static.outputs.run_linux_integration == 'true'" in build_linux
-    assert "needs.static.outputs.run_linux_harness == 'true'" in build_linux
+    expected_publish = (
+        "publish-bundle: "
+        "${{ fromJSON(needs.pre-build-gate.outputs.plan).publish_linux_x64_bundle }}"
+    )
+    assert expected_publish in build_linux
 
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert "-m ci.suite_check" in run_tests
@@ -1657,17 +1921,51 @@ def test_test_004_every_routing_pattern_matches_a_tracked_file() -> None:
 def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() -> None:
     """Default-branch reuse must match pool_eligible (FORGE_POOL_LABELS) so ci-lint gate
     never rejects a skipped test-linux-x64-unit when hosted fallback runs on main push."""
+    from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
+
     text = CI_YML.read_text(encoding="utf-8")
     assert "CLUD_LINUX_X64_BUILD_RUNNER" not in text
-    reuse_step = text.split("- name: Default-branch reuse (enforce)\n", 1)[1].split(
-        "- name: Select jobs to skip on a verified reuse\n", 1
-    )[0]
-    assert "vars.FORGE_POOL_LABELS != ''" in reuse_step
-    reuse_skip = text.split("- name: Select jobs to skip on a verified reuse\n", 1)[1].split(
-        "# The nightly run exists to execute every lane.", 1
-    )[0]
-    assert "vars.FORGE_POOL_LABELS != ''" in reuse_skip
-    assert 'if [ "$job" = "test-linux-x64-unit" ] && [ "$DELL_POOL" = "true" ]; then' in reuse_skip
+    static = _job_block(text, "static")
+    assert "FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}" in static
+    assert "DELL_POOL: ${{ fromJSON(steps.preplan.outputs.preplan).dell_pool }}" in static
+    # When Dell pool is active, reuse does not skip unit via reuse flag (inline unit handles it).
+    dell_reused = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="push",
+            ref="refs/heads/main",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=True,
+            dell_pool=True,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=True,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    assert dell_reused.skip_unit_reuse is False
+    # When hosted fallback runs on main push, verified reuse skips test-linux-x64-unit.
+    hosted_reused = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="push",
+            ref="refs/heads/main",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=False,
+            dell_pool=False,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=True,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+        )
+    )
+    assert hosted_reused.skip_unit_reuse is True
 
 
 def _callee_required_permissions(doc: dict[str, object]) -> dict[str, str]:

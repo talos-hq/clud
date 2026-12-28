@@ -23,18 +23,67 @@ PINNED_SHA256 = "8ba9d0c7a79ce9380108a09cc91bf415ac6c92da669483ee740820fb34556bf
 
 
 def test_windows_x64_wheel_fetches_pinned_bundle_before_build() -> None:
+    from ci.build_target_plan import (
+        BuildProfile,
+        BuildStrategy,
+        BuildTargetPlanInput,
+        compute_build_target_plan,
+    )
+
     workflow = (ROOT / ".github/workflows/_build-target.yml").read_text(encoding="utf-8")
     assert PINNED_URL in workflow
     assert PINNED_SHA256 in workflow
-    assert "inputs.target == 'x86_64-pc-windows-msvc'" in workflow
+    assert "fromJSON(steps.plan.outputs.plan).fetch_kitty_bundle" in workflow
     assert '"$VENV_PY" -m ci.fetch_kitty_bundle' in workflow
     assert 'echo "CLUD_KITTYTERM_BUNDLE_DIR=' in workflow
     assert workflow.index("-m ci.fetch_kitty_bundle") < workflow.index("-m ci.xbuild wheel")
+    win_plan = compute_build_target_plan(
+        BuildTargetPlanInput(
+            target="x86_64-pc-windows-msvc",
+            strategy=BuildStrategy.SOLDR,
+            profile=BuildProfile.DEV,
+            compile_bins=True,
+            bundle=True,
+            publish_bundle=True,
+            run_unit_tests=False,
+            wheel_artifact="wheels-windows-x64",
+            standalone_artifact="",
+            candidate_artifact="",
+            include_sdist=False,
+            sign_windows=False,
+            runner_labels="",
+            save_cache="false",
+            workflow_ref="talos-hq/clud/.github/workflows/ci.yml@refs/pull/1/merge",
+            repository="talos-hq/clud",
+            ref="refs/pull/1/merge",
+            event_name="pull_request",
+            runner_os="Linux",
+            runner_env="github-hosted",
+        )
+    )
+    assert win_plan.fetch_kitty_bundle
 
 
 def test_native_windows_integration_smokes_installed_gui() -> None:
+    from ci.run_tests_plan import (
+        RunTestsPlanInput,
+        TestShard,
+        TestSuite,
+        compute_run_tests_plan,
+    )
+
     workflow = (ROOT / ".github/workflows/_run-tests.yml").read_text(encoding="utf-8")
-    assert "inputs.target == 'x86_64-pc-windows-msvc' && inputs.suite == 'integration'" in workflow
+    assert "fromJSON(steps.plan.outputs.plan).run_kitty_gui_smoke" in workflow
+    assert compute_run_tests_plan(
+        RunTestsPlanInput(
+            target="x86_64-pc-windows-msvc",
+            suite=TestSuite.INTEGRATION,
+            shard=TestShard.ALL,
+            runner_labels="",
+            runner_os="Windows",
+            runner_env="github-hosted",
+        )
+    ).run_kitty_gui_smoke
     assert "pwsh -NoProfile -File ci/kitty_windows_smoke.ps1" in workflow
     assert "-ScriptsDir (Join-Path $env:GITHUB_WORKSPACE '.venv/Scripts')" in workflow
     assert "bundle/manifest.json" in workflow
