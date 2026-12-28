@@ -242,6 +242,9 @@ fn only_setup_hermes_module_names_hermes_paths_or_env() {
         src.join("install/command.rs"),
         src.join("install/configure.rs"),
         src.join("install/products.rs"),
+        // Central declarative GEN-035 `EnvKey` metadata table (#3552); declares
+        // key names/schemas only and never reads or mutates Hermes config/env.
+        src.join("env_keys.rs"),
     ];
     let needles = [".hermes", "HERMES_HOME", "HERMES_"];
     let mut stack = vec![src.clone()];
