@@ -20,14 +20,16 @@ use crate::cache_health::TokenUsage;
 use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_history::{ConversationHistory, HistoryError};
 use crate::codex_model::ModelSpec;
-use crate::codex_sse::{ErrorCode, FrameDecoder, InBandFailure, ProviderKind, StreamTranslator};
+use crate::codex_sse::{
+    ErrorCode, FrameDecoder, InBandFailure, ProviderKind, SseFrame, StreamTranslator,
+};
 use crate::codex_translate::{
     default_model_spec, translate_bytes, CompactResponse, CompactionError, ResponsesRequest,
     SystemPlacement, TranslateError, TranslateOptions,
 };
 use crate::codex_upstream::{
-    CredentialSource, FailureClass, UpstreamClient, UpstreamError, UpstreamFailure, UpstreamTarget,
-    CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED,
+    CredentialSource, FailureClass, StreamSink, UpstreamClient, UpstreamError, UpstreamFailure,
+    UpstreamTarget, CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
 };
 
 /// "Client Closed Request". Not in the RFC status registry, but the
@@ -652,6 +654,121 @@ struct AttemptOutcome {
     /// output. It is retained as a control-flow signal so the pipeline can
     /// compact and retry without first emitting a misleading error frame.
     pre_output_failure: Option<UpstreamError>,
+}
+
+/// Per-attempt parser, translator, and pre-commit frame buffer owned by
+/// [`Pipeline::stream_attempt`] and driven by [`UpstreamClient::stream_with_commit`].
+struct AttemptStream<'a> {
+    request: &'a ResponsesRequest,
+    message_id: &'a str,
+    tool_names: HashMap<String, String>,
+    sink: &'a mut dyn FnMut(&str) -> Result<(), UpstreamError>,
+    delivered: &'a AtomicBool,
+    decoder: FrameDecoder,
+    translator: StreamTranslator,
+    output_items: Vec<serde_json::Value>,
+    completed: bool,
+    response_incomplete: bool,
+    visible: bool,
+    deferred_frames: Vec<String>,
+}
+
+impl<'a> AttemptStream<'a> {
+    fn new(
+        request: &'a ResponsesRequest,
+        message_id: &'a str,
+        tool_names: HashMap<String, String>,
+        sink: &'a mut dyn FnMut(&str) -> Result<(), UpstreamError>,
+        delivered: &'a AtomicBool,
+    ) -> Self {
+        let translator = StreamTranslator::for_request(request, message_id, tool_names.clone());
+        Self {
+            request,
+            message_id,
+            tool_names,
+            sink,
+            delivered,
+            decoder: FrameDecoder::new(),
+            translator,
+            output_items: Vec::new(),
+            completed: false,
+            response_incomplete: false,
+            visible: false,
+            deferred_frames: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decoder = FrameDecoder::new();
+        self.translator =
+            StreamTranslator::for_request(self.request, self.message_id, self.tool_names.clone());
+        self.output_items.clear();
+        self.completed = false;
+        self.response_incomplete = false;
+        self.visible = false;
+        self.deferred_frames.clear();
+    }
+
+    fn forward(&mut self, frames: Vec<String>) -> Result<(), UpstreamError> {
+        if anthropic_frames_have_visible_output(&frames) && !self.visible {
+            self.visible = true;
+            for frame in std::mem::take(&mut self.deferred_frames) {
+                // Commit before calling the writer: an I/O error may occur
+                // after it has flushed bytes downstream, where replay would
+                // duplicate a visible frame.
+                self.delivered.store(true, Ordering::Release);
+                (self.sink)(&frame)?;
+            }
+        }
+        for frame in frames {
+            if self.visible {
+                // See the deferred-frame commit boundary above.
+                self.delivered.store(true, Ordering::Release);
+                (self.sink)(&frame)?;
+            } else {
+                self.deferred_frames.push(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn process_frames(&mut self, frames: Vec<SseFrame>) -> Result<(), UpstreamError> {
+        for frame in frames {
+            self.completed |= response_terminated(&frame);
+            self.response_incomplete |= response_is_incomplete(&frame);
+            capture_output_item(&frame, &mut self.output_items);
+            let translated = self.translator.push(&frame);
+            self.forward(translated)?;
+        }
+        Ok(())
+    }
+}
+
+impl StreamSink for AttemptStream<'_> {
+    fn on_attempt_start(&mut self) {
+        if !self.delivered.load(Ordering::Acquire) {
+            self.reset();
+        }
+    }
+
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError> {
+        let frames = self.decoder.push(chunk);
+        self.process_frames(frames)
+    }
+
+    fn on_eof(&mut self) -> Result<(), UpstreamError> {
+        let frames = self.decoder.finish();
+        self.process_frames(frames)?;
+        if self.completed {
+            let tail = self.translator.finish();
+            self.forward(tail)?;
+            return Ok(());
+        }
+        if self.translator.has_in_band_provider_failure() {
+            return Ok(());
+        }
+        Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+    }
 }
 
 fn emit_deferred_frames(
@@ -1352,10 +1469,6 @@ impl<C: CredentialSource> Pipeline<C> {
         self.stream_inner(request_body, message_id, cancel, sink, Some(history))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-    )]
     fn stream_attempt(
         &self,
         request: &ResponsesRequest,
@@ -1378,111 +1491,45 @@ impl<C: CredentialSource> Pipeline<C> {
                 PipelineError::Translate(TranslateError::Invalid(error.to_string()))
             })?
         };
-        let mut decoder = FrameDecoder::new();
-        let mut translator = StreamTranslator::for_request(request, message_id, tool_names);
-        let mut output_items = Vec::new();
-        let mut completed = false;
-        let mut response_incomplete = false;
-        let mut visible = false;
-        let mut deferred_frames: Vec<String> = Vec::new();
         let delivered = AtomicBool::new(false);
-        let mut forward = |frames: Vec<String>| -> Result<(), UpstreamError> {
-            if anthropic_frames_have_visible_output(&frames) && !visible {
-                visible = true;
-                for frame in std::mem::take(&mut deferred_frames) {
-                    // Commit before calling the writer: an I/O error may occur
-                    // after it has flushed bytes downstream, where replay would
-                    // duplicate a visible frame.
-                    delivered.store(true, Ordering::Release);
-                    sink(&frame)?;
-                }
+        let mut state = AttemptStream::new(request, message_id, tool_names, sink, &delivered);
+        let result = self
+            .client
+            .stream_with_commit(&upstream_body, cancel, &mut state, &delivered);
+        if let Err(error) = result {
+            // `delivered` is the commit boundary shared with the upstream
+            // client. It is equivalent to `!state.visible` here, and governs
+            // whether pre-output context compaction may recover.
+            if !delivered.load(Ordering::Acquire) && error.is_context_length_exceeded() {
+                return Ok(AttemptOutcome {
+                    usage: state.translator.terminal_usage(),
+                    terminal_account_failure: false,
+                    authentication_failure: false,
+                    in_band_failure: None,
+                    in_band_provider_failure: false,
+                    response_incomplete: state.response_incomplete,
+                    output_items: state.output_items,
+                    visible: state.visible,
+                    deferred_frames: state.deferred_frames,
+                    pre_output_failure: Some(error),
+                });
             }
-            for frame in frames {
-                if visible {
-                    // See the deferred-frame commit boundary above.
-                    delivered.store(true, Ordering::Release);
-                    sink(&frame)?;
-                } else {
-                    deferred_frames.push(frame);
-                }
+            if !state.translator.is_finished() {
+                let opaque = state.translator.fail_opaque();
+                state.forward(opaque).map_err(PipelineError::Upstream)?;
             }
-            Ok(())
-        };
-        let result = {
-            let mut pump = |chunk: &[u8]| -> Result<(), UpstreamError> {
-                for frame in decoder.push(chunk) {
-                    completed |= response_terminated(&frame);
-                    response_incomplete |= response_is_incomplete(&frame);
-                    capture_output_item(&frame, &mut output_items);
-                    forward(translator.push(&frame))?;
-                }
-                Ok(())
-            };
-            self.client
-                .stream_with_commit(&upstream_body, cancel, &mut pump, &delivered)
-        };
-        match result {
-            Ok(_) => {
-                for frame in decoder.finish() {
-                    completed |= response_terminated(&frame);
-                    response_incomplete |= response_is_incomplete(&frame);
-                    capture_output_item(&frame, &mut output_items);
-                    forward(translator.push(&frame)).map_err(PipelineError::Upstream)?;
-                }
-                if completed {
-                    forward(translator.finish()).map_err(PipelineError::Upstream)?;
-                }
-            }
-            Err(error) => {
-                // `delivered` is the commit boundary shared with the
-                // upstream client. It is equivalent to `!visible` here, but
-                // avoids borrowing the frame-forwarding closure while its
-                // error path is still being examined.
-                if !delivered.load(Ordering::Acquire) && error.is_context_length_exceeded() {
-                    return Ok(AttemptOutcome {
-                        usage: translator.terminal_usage(),
-                        terminal_account_failure: false,
-                        authentication_failure: false,
-                        in_band_failure: None,
-                        in_band_provider_failure: false,
-                        response_incomplete,
-                        output_items,
-                        visible,
-                        deferred_frames,
-                        pre_output_failure: Some(error),
-                    });
-                }
-                if !translator.is_finished() {
-                    forward(translator.fail_opaque()).map_err(PipelineError::Upstream)?;
-                }
-                return Err(PipelineError::Upstream(error));
-            }
-        }
-        let in_band_failure = translator.in_band_failure().cloned();
-        let in_band_provider_failure = translator.has_in_band_provider_failure();
-        let terminal_account_failure = translator.terminal_account_failure();
-        let authentication_failure = translator.authentication_failure();
-        let usage = translator.terminal_usage();
-        if !completed {
-            if !in_band_provider_failure && !translator.is_finished() {
-                forward(translator.fail_opaque()).map_err(PipelineError::Upstream)?;
-            }
-            if !in_band_provider_failure {
-                return Err(PipelineError::Upstream(UpstreamError::Transport(
-                    "stream ended before a terminal response event",
-                )));
-            }
+            return Err(PipelineError::Upstream(error));
         }
         Ok(AttemptOutcome {
-            usage,
-            terminal_account_failure,
-            authentication_failure,
-            in_band_failure,
-            in_band_provider_failure,
-            response_incomplete,
-            output_items,
-            visible,
-            deferred_frames,
+            usage: state.translator.terminal_usage(),
+            terminal_account_failure: state.translator.terminal_account_failure(),
+            authentication_failure: state.translator.authentication_failure(),
+            in_band_failure: state.translator.in_band_failure().cloned(),
+            in_band_provider_failure: state.translator.has_in_band_provider_failure(),
+            response_incomplete: state.response_incomplete,
+            output_items: state.output_items,
+            visible: state.visible,
+            deferred_frames: state.deferred_frames,
             pre_output_failure: None,
         })
     }
@@ -1887,12 +1934,26 @@ mod tests {
 
     impl FakeResponses {
         fn start(reply: Vec<u8>) -> Self {
+            Self::start_with_replies(Vec::new(), Some(reply))
+        }
+
+        fn start_sequence(replies: Vec<Vec<u8>>) -> Self {
+            Self::start_with_replies(replies, None)
+        }
+
+        fn start_with_replies(replies: Vec<Vec<u8>>, fallback: Option<Vec<u8>>) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let scripted = Arc::new(Mutex::new(
+                replies
+                    .into_iter()
+                    .collect::<std::collections::VecDeque<Vec<u8>>>(),
+            ));
             let shutdown = Arc::new(AtomicBool::new(false));
             let thread_requests = Arc::clone(&requests);
+            let thread_scripted = Arc::clone(&scripted);
             let thread_shutdown = Arc::clone(&shutdown);
             let handle = std::thread::spawn(move || {
                 while !thread_shutdown.load(Ordering::Acquire) {
@@ -1933,8 +1994,15 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&body).to_string());
-                    let _ = stream.write_all(&reply);
-                    let _ = stream.flush();
+                    let next_reply = thread_scripted
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .or_else(|| fallback.clone());
+                    if let Some(reply) = next_reply {
+                        let _ = stream.write_all(&reply);
+                        let _ = stream.flush();
+                    }
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
             });
@@ -3228,5 +3296,97 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn truncated_chunked_sse(partial_body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{partial_body}\r\n",
+            partial_body.len()
+        )
+        .into_bytes()
+    }
+
+    /// #3593: a pre-commit retry after `response.created` + non-visible output
+    /// item + truncated SSE line must reset decoder, translator, deferred
+    /// frames, and `output_items` so attempt 2 yields a clean turn.
+    #[test]
+    fn pre_commit_retry_resets_parser_translator_and_output_items_3593() {
+        let attempt_1 = truncated_chunked_sse(concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_stale\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+            "data: {\"type\":\"truncated_partial_line",
+        ));
+        let attempt_2 = sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "clean retry reply"}),
+            json!({"type": "response.output_item.done", "item": {"id": "msg_2", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "clean retry reply"}]}}),
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 5, "output_tokens": 3}}}),
+        ]);
+        let server = FakeResponses::start_sequence(vec![attempt_1, attempt_2]);
+        let pipeline = pipeline(&server.base_url);
+        let body = messages_body(&[json!({"role": "user", "content": "hi"})]);
+        let cancel = AtomicBool::new(false);
+        let mut frames = Vec::new();
+
+        let summary = pipeline
+            .stream(&body, "msg_retry_reset", &cancel, &mut |frame| {
+                frames.push(frame.to_string());
+                Ok(())
+            })
+            .expect("attempt 2 must succeed cleanly after attempt 1 pre-commit read failure");
+
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        let message_starts = frames
+            .iter()
+            .filter(|frame| frame.starts_with("event: message_start\n"))
+            .count();
+        assert_eq!(
+            message_starts, 1,
+            "must emit exactly one message_start: {frames:?}"
+        );
+        let joined = frames.join("");
+        assert!(
+            joined.contains("clean retry reply"),
+            "attempt 2 text must arrive intact: {joined}"
+        );
+        assert!(
+            !joined.contains("truncated_partial_line"),
+            "attempt 1 partial bytes must not leak: {joined}"
+        );
+        assert_eq!(
+            summary.output_items.len(),
+            1,
+            "attempt 1 non-visible output items must not leak: {:?}",
+            summary.output_items
+        );
+        assert_eq!(summary.output_items[0]["id"], json!("msg_2"));
+    }
+
+    /// #3593: a clean EOF before any visible output or terminal event must
+    /// retry within the transient budget and succeed on attempt 2.
+    #[test]
+    fn pre_commit_premature_eof_retries_within_budget_3593() {
+        let attempt_1 = sse(&[json!({"type": "response.created"})]);
+        let attempt_2 = text_reply();
+        let server = FakeResponses::start_sequence(vec![attempt_1, attempt_2]);
+        let pipeline = pipeline(&server.base_url);
+        let body = messages_body(&[json!({"role": "user", "content": "hi"})]);
+        let cancel = AtomicBool::new(false);
+        let mut frames = Vec::new();
+
+        pipeline
+            .stream(&body, "msg_eof_retry", &cancel, &mut |frame| {
+                frames.push(frame.to_string());
+                Ok(())
+            })
+            .expect("pre-commit premature EOF must retry and succeed on attempt 2");
+
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        let message_starts = frames
+            .iter()
+            .filter(|frame| frame.starts_with("event: message_start\n"))
+            .count();
+        assert_eq!(message_starts, 1, "{frames:?}");
+        assert!(frames.join("").contains("Hello "), "{frames:?}");
     }
 }

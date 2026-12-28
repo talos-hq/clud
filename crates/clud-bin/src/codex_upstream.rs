@@ -92,6 +92,38 @@ pub const CREDENTIALS_EXPIRED: &str = "the Codex login has expired -- run `codex
 /// Expiry guidance for clud's separately-managed subscription credential.
 pub const CLUD_CREDENTIALS_EXPIRED: &str =
     "the Codex login has expired -- run `clud auth login codex`";
+/// Transport reason when an HTTP 200 SSE stream closes before emitting a
+/// terminal response event (`response.completed`, `response.incomplete`, or an
+/// in-band failure).
+pub const STREAM_ENDED_BEFORE_TERMINAL: &str = "stream ended before a terminal response event";
+
+/// Per-attempt streaming lifecycle hooks for [`UpstreamClient::stream_with_commit`].
+///
+/// Separating attempt start, chunk delivery, and EOF validation lets the
+/// pipeline reset parser/translator state before every pre-commit retry and
+/// report premature SSE EOF back into the retry loop without violating DD-029
+/// after downstream output is committed.
+pub(crate) trait StreamSink {
+    /// Called at the start of each pre-commit upstream attempt before sending.
+    fn on_attempt_start(&mut self) {}
+
+    /// Called for each non-empty body chunk read from the upstream response.
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError>;
+
+    /// Called when the upstream response reaches clean EOF (`Ok(0)`).
+    fn on_eof(&mut self) -> Result<(), UpstreamError> {
+        Ok(())
+    }
+}
+
+impl<F> StreamSink for F
+where
+    F: FnMut(&[u8]) -> Result<(), UpstreamError>,
+{
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError> {
+        self(chunk)
+    }
+}
 
 /// Whether a failure could ever succeed on a fresh attempt.
 ///
@@ -1102,7 +1134,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
         &self,
         body: &[u8],
         cancel: &AtomicBool,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), UpstreamError>,
+        sink: &mut dyn StreamSink,
         delivered: &AtomicBool,
     ) -> Result<StreamOutcome, UpstreamError> {
         if cancel.load(Ordering::Acquire) {
@@ -1570,9 +1602,12 @@ impl<C: CredentialSource> UpstreamClient<C> {
         body: &[u8],
         cancel: &AtomicBool,
         deadline: Instant,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), UpstreamError>,
+        sink: &mut dyn StreamSink,
         delivered: &AtomicBool,
     ) -> Result<usize, UpstreamError> {
+        if !delivered.load(Ordering::Acquire) {
+            sink.on_attempt_start();
+        }
         let body = self.redacted_body(body, target)?;
         let attempt_deadline = self
             .config
@@ -1669,8 +1704,9 @@ impl<C: CredentialSource> UpstreamClient<C> {
             }
             // The pipeline alone knows whether the chunk became a complete,
             // downstream-visible frame, so it owns the commit marker.
-            sink(&buffer[..count])?;
+            sink.on_chunk(&buffer[..count])?;
         }
+        sink.on_eof()?;
         Ok(total)
     }
 }
@@ -2533,7 +2569,7 @@ mod tests {
                 .stream_with_commit(
                     b"{}",
                     &AtomicBool::new(false),
-                    &mut |_| panic!("no response stream expected"),
+                    &mut |_: &[u8]| panic!("no response stream expected"),
                     &AtomicBool::new(committed),
                 )
                 .unwrap_err();
@@ -2544,6 +2580,89 @@ mod tests {
                 "{body} {official} {committed} {updated}"
             );
         }
+    }
+
+    #[test]
+    fn stream_with_commit_resets_before_retry_and_retries_pre_commit_eof_3593() {
+        struct LifecycleSink<'a> {
+            delivered: &'a AtomicBool,
+            starts: usize,
+            buffered: Vec<u8>,
+            commit_on_chunk: bool,
+        }
+
+        impl StreamSink for LifecycleSink<'_> {
+            fn on_attempt_start(&mut self) {
+                self.starts += 1;
+                self.buffered.clear();
+            }
+
+            fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError> {
+                if self.commit_on_chunk {
+                    self.delivered.store(true, Ordering::Release);
+                }
+                self.buffered.extend_from_slice(chunk);
+                Ok(())
+            }
+
+            fn on_eof(&mut self) -> Result<(), UpstreamError> {
+                if self.buffered == b"complete" {
+                    Ok(())
+                } else {
+                    Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+                }
+            }
+        }
+
+        // Pre-commit premature EOF retries and invokes `on_attempt_start` on attempt 2.
+        let server = FakeUpstream::start(vec![
+            body_response(200, "partial", &[]),
+            body_response(200, "complete", &[]),
+        ]);
+        let client = UpstreamClient::new(
+            TestTarget(UpstreamTarget::new(&server.base_url, "Bearer test")),
+            fast_config(),
+        );
+        let delivered = AtomicBool::new(false);
+        let mut sink = LifecycleSink {
+            delivered: &delivered,
+            starts: 0,
+            buffered: Vec::new(),
+            commit_on_chunk: false,
+        };
+        let outcome = client
+            .stream_with_commit(b"{}", &AtomicBool::new(false), &mut sink, &delivered)
+            .expect("pre-commit premature EOF must retry and succeed");
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(sink.starts, 2);
+        assert_eq!(sink.buffered, b"complete");
+        assert_eq!(server.hits(), 2);
+
+        // Post-commit premature EOF stops immediately without retrying (DD-029).
+        let server = FakeUpstream::start(vec![
+            body_response(200, "partial", &[]),
+            body_response(200, "complete", &[]),
+        ]);
+        let client = UpstreamClient::new(
+            TestTarget(UpstreamTarget::new(&server.base_url, "Bearer test")),
+            fast_config(),
+        );
+        let delivered = AtomicBool::new(false);
+        let mut sink = LifecycleSink {
+            delivered: &delivered,
+            starts: 0,
+            buffered: Vec::new(),
+            commit_on_chunk: true,
+        };
+        let error = client
+            .stream_with_commit(b"{}", &AtomicBool::new(false), &mut sink, &delivered)
+            .expect_err("post-commit premature EOF must not retry");
+        assert_eq!(
+            error,
+            UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL)
+        );
+        assert_eq!(sink.starts, 1);
+        assert_eq!(server.hits(), 1);
     }
 
     #[test]

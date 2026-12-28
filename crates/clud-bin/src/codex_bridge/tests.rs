@@ -3311,6 +3311,10 @@ fn hardening_non_http_reasons() {
         (Transport("connection failed"), Reason::Connect),
         (Transport("read failed"), Reason::Read),
         (Transport("read timed out"), Reason::ReadTimeout),
+        (
+            Transport(crate::codex_upstream::STREAM_ENDED_BEFORE_TERMINAL),
+            Reason::PrematureEof,
+        ),
         (Transport("canary"), Reason::Unknown),
     ];
     for (error, _) in &cases {
@@ -11494,4 +11498,165 @@ fn pre_output_transient_in_band_failures_do_not_emit_x_should_retry_false() {
             "{code}: transient failure must not set x-should-retry: {headers}"
         );
     }
+}
+
+#[test]
+fn pre_commit_retry_resets_parser_and_translator_state_3593() {
+    let partial = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+        "data: {\"type\":\"truncated_partial_line",
+    );
+    let attempt_1 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{partial}\r\n",
+        partial.len()
+    )
+    .into_bytes();
+    let attempt_2 = response_with_events(concat!(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"recovered \"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"cleanly\"}\n\n",
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+    ));
+    let upstream = FakeResponses::start_with_responses(vec![Some(attempt_1), Some(attempt_2)]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(upstream.requests().len(), 2);
+    let body = decode_chunked_body(&response);
+    assert_eq!(
+        body.matches("event: message_start\n").count(),
+        1,
+        "must emit exactly one message_start: {body}"
+    );
+    assert!(
+        body.contains("recovered "),
+        "first delta must not be corrupted by attempt 1 partial line: {body}"
+    );
+    assert!(body.contains("cleanly"), "{body}");
+    assert!(!body.contains("truncated_partial_line"), "{body}");
+}
+
+#[test]
+fn pre_commit_premature_eof_retries_within_budget_and_logs_premature_eof_3593() {
+    let attempt_1 =
+        response_with_events("event: response.created\ndata: {\"type\":\"response.created\"}\n\n");
+    let attempt_2 = recovery_success_response();
+    let upstream = FakeResponses::start_with_responses(vec![Some(attempt_1), Some(attempt_2)]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(upstream.requests().len(), 2);
+    let body = decode_chunked_body(&response);
+    assert_eq!(body.matches("event: message_start\n").count(), 1, "{body}");
+    assert!(body.contains("recovered"), "{body}");
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(
+        text.contains(r#""event":"upstream_attempt""#)
+            && text.contains(r#""reason":"premature_eof""#)
+            && text.contains(r#""decision":"retry""#),
+        "expected upstream_attempt retry with reason=premature_eof: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                reason: Some(Reason::PrematureEof),
+                decision: diagnostics::Decision::Retry,
+                ..
+            }
+        )),
+        "expected typed UpstreamAttempt with Reason::PrematureEof and Decision::Retry: {text}"
+    );
+    assert_eq!(terminal_failures(&text).count(), 0, "{text}");
+}
+
+#[test]
+fn post_commit_premature_eof_stops_without_retrying_and_logs_premature_eof_3593() {
+    let attempt_1 = response_with_events(concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial visible output\"}\n\n",
+    ));
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(attempt_1),
+        Some(recovery_success_response()),
+    ]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(
+        upstream.requests().len(),
+        1,
+        "post-commit premature EOF must not retry"
+    );
+    let body = decode_chunked_body(&response);
+    assert!(body.contains("partial visible output"), "{body}");
+    assert!(
+        body.contains("event: error\n"),
+        "post-commit premature EOF must emit opaque SSE error frame: {body}"
+    );
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(
+        text.contains(r#""event":"pipeline_failure""#)
+            && text.contains(r#""committed":true"#)
+            && text.contains(r#""reason":"premature_eof""#),
+        "expected committed pipeline_failure with reason=premature_eof: {text}"
+    );
+    let failures: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    assert!(failures[0].committed);
+    assert_eq!(failures[0].downstream_status, 200);
+    assert_eq!(failures[0].trace.attempt, 1);
+    assert_eq!(failures[0].reason, Some(Reason::PrematureEof));
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                reason: Some(Reason::PrematureEof),
+                decision: diagnostics::Decision::Stop,
+                ..
+            }
+        )),
+        "expected typed UpstreamAttempt with Reason::PrematureEof and Decision::Stop: {text}"
+    );
 }

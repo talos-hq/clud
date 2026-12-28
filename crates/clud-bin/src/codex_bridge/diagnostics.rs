@@ -3,7 +3,9 @@
 use super::{new_message_id, SharedBridgeLog, UpstreamError};
 use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_sse::ProviderKind;
-use crate::codex_upstream::{CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED};
+use crate::codex_upstream::{
+    CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -30,6 +32,7 @@ pub(super) enum Reason {
     Connect,
     Read,
     ReadTimeout,
+    PrematureEof,
     Unknown,
 }
 
@@ -44,6 +47,7 @@ pub(super) fn reason(error: &UpstreamError) -> Option<Reason> {
         Transport("connection failed") => Reason::Connect,
         Transport("read failed") => Reason::Read,
         Transport("read timed out") => Reason::ReadTimeout,
+        Transport(STREAM_ENDED_BEFORE_TERMINAL) => Reason::PrematureEof,
         Credentials(_) | Transport(_) => Reason::Unknown,
         _ => return None,
     })
@@ -130,7 +134,7 @@ pub(super) enum Phase {
     Unknown,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Decision {
     Retry,
