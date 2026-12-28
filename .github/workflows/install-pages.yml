@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: clud-pages-publication
+  group: clud-install-pages
   queue: max
   cancel-in-progress: false
 
@@ -67,6 +67,9 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      group: clud-pages-publication  # ci-lint: allow WF-CONC-001 serialize GitHub Pages deploy-pages across publishers (cancel-in-progress: false)
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

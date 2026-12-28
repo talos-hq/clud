@@ -79,7 +79,7 @@ on:
 # every other ref cancels its superseded run. A candidate run (manual
 # dispatch or the release's call) is always independent and never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.candidate_sha && format('candidate-{0}', github.run_id) || github.ref == 'refs/heads/main' && (github.event_name == 'push' && 'main-push' || github.run_id) || github.ref }}
+  group: ci-${{ inputs.candidate_sha && format('candidate-{0}', github.run_id) || github.ref == 'refs/heads/main' && (github.event_name == 'push' && 'main-push' || github.run_id) || github.ref }}
   queue: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.candidate_sha && 'max' || 'single' }}
   cancel-in-progress: ${{ !inputs.candidate_sha && github.ref != 'refs/heads/main' }}
 
@@ -119,8 +119,10 @@ jobs:
   # ahead of them. PRs run the hosted checks without a local Bosn prerequisite.
   static:
     name: CI mode
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     permissions:
       contents: read
       actions: read
@@ -166,11 +168,29 @@ jobs:
       run_hosted_macos_arm: ${{ steps.mode.outputs.run_hosted_macos_arm }}
     steps:
       - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate_sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            ci.toml
+            ci-attestations.yml
+            pyproject.toml
+            Cargo.toml
+            .github/workflows/ci.yml
+            ci/
+          sparse-checkout-cone-mode: false
+      - name: Cap git memory for forge-quick
+        run: |
+          git config --local core.packedGitWindowSize 1m
+          git config --local core.packedGitLimit 4m
+          git config --local pack.windowMemory 1m
+          git config --local core.deltaBaseCacheLimit 1m
+          git config --local grep.threads 1
+          git config --local gc.auto 0
+          git config --local maintenance.auto false
       - name: Verify source and workflow provenance
         id: source
         shell: bash
@@ -204,10 +224,8 @@ jobs:
             echo 'PROVENANCE_VERIFIED=true' >> "$GITHUB_ENV"
           fi
           echo "ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.11"
+      - name: Expose python on PATH
+        run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v python3)" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }  # python-name-lint: allow
       # TEST-004 (#3402, DD-224): classify changed files on pull_request (OS +
       # Linux integration/harness suites) and merge_group (cheap Dell Linux
       # integration/harness suites so merge-skew regressions cannot land on main).
@@ -253,7 +271,7 @@ jobs:
       # and default-branch reuse (GEN-021). Releases (`candidate_sha`) never
       # consult either mechanism (REL-007).
       - name: Checkout ci-lint
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: >-
           !inputs.candidate_sha
           && (github.event_name == 'merge_group'
@@ -262,10 +280,19 @@ jobs:
               || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         with:
           repository: forge-ci/ci.yml
-          ref: 699b5093db7dadc1afc682e7a53d8bdaba6b0505
+          ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
           path: .ci-lint
+          filter: blob:none
           persist-credentials: false
           sparse-checkout: ci_lint
+      - name: Prune ci-lint tests
+        if: >-
+          !inputs.candidate_sha
+          && (github.event_name == 'merge_group'
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository)
+              || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        run: rm -rf .ci-lint/ci_lint/tests
       # Client-optional lint attestation verification (forge-ci/ci.yml#613, #621, #623):
       # reads `ci-attestations.yml` from the PR/queue base. Missing or stale
       # attestations exit 0 with `skip_lint=false` so CI cleanly runs `lint` on
@@ -431,8 +458,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
-          ref: 699b5093db7dadc1afc682e7a53d8bdaba6b0505
+          ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
           path: .ci-lint
+          filter: blob:none
           persist-credentials: false
           sparse-checkout: ci_lint
       - name: Set up maintenance runtime
@@ -474,7 +502,7 @@ jobs:
           && needs.static.result == 'success'
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
-    runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 pool-select@cae6f67e (#674) pending forge-quick allowlist rollout
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
       id-token: write
@@ -484,7 +512,7 @@ jobs:
       - name: Route Lint runner via Signal
         id: route
         if: ${{ needs.static.outputs.pool_eligible == 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -495,7 +523,7 @@ jobs:
       - name: Apply merge-queue priority for Lint
         id: select
         if: ${{ needs.static.outputs.pool_eligible == 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           source: merge-queue
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -512,6 +540,7 @@ jobs:
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
+          && (needs.lint-pool.result == 'success' || needs.lint-pool.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.skip_lint != 'true' }}
     runs-on: ${{ fromJSON(needs.lint-pool.outputs.runner-labels || '"ubuntu-24.04"') }}
@@ -636,6 +665,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.static.outputs.mode != ''
           && needs.static.outputs.dylints_changed == 'true' }}
     runs-on: ${{ fromJSON(needs.pool-builds.outputs.dylint_crates || '"ubuntu-24.04"') }}
@@ -716,7 +746,7 @@ jobs:
     if: >-
       ${{ !cancelled()
           && needs.static.result == 'success' }}
-    runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 pool-select@cae6f67e (#674) pending forge-quick allowlist rollout
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
       id-token: write
@@ -740,7 +770,7 @@ jobs:
           ${{ needs.static.outputs.pool_eligible == 'true'
               && needs.static.outputs.mode != ''
               && needs.static.outputs.dylints_changed == 'true' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -751,7 +781,7 @@ jobs:
       - name: Route linux-x64 builder
         id: linux-x64-route
         if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -762,7 +792,7 @@ jobs:
       - name: Apply merge-queue priority for linux-x64 builder
         id: linux-x64
         if: ${{ needs.static.outputs.pool_eligible == 'true' && needs.static.outputs.mode != '' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           source: merge-queue
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -773,7 +803,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -786,7 +816,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -799,7 +829,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && needs.static.outputs.mode == 'full' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -812,7 +842,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && needs.static.outputs.mode == 'full' }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -825,7 +855,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -841,7 +871,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: '["forge-darling"]'
           onboarded-labels: ${{ vars.FORGE_DARLING_LABELS }}
@@ -852,7 +882,7 @@ jobs:
         if: >-
           ${{ needs.static.outputs.pool_eligible == 'true'
               && (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: '["forge-kvm"]'
           onboarded-labels: ${{ vars.FORGE_KVM_LABELS }}
@@ -873,6 +903,7 @@ jobs:
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.static.outputs.mode != '' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
@@ -921,6 +952,8 @@ jobs:
     # the unsharded unit suite inline.
     if: >-
       ${{ always() && !cancelled()
+          && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.build-linux-x64.result == 'success'
           && needs.pool-builds.outputs.linux_x64_pool != 'true'
           && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
@@ -949,6 +982,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.build-linux-x64.result == 'success'
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
@@ -982,6 +1016,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.build-linux-x64.result == 'success'
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
@@ -1010,6 +1045,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && (needs.static.outputs.mode == 'extended'
               || needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'windows') }}
@@ -1031,6 +1067,7 @@ jobs:
   test-windows-x64:
     name: Test windows-x64
     needs: [static, build-windows-x64]
+    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1060,6 +1097,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && (needs.static.outputs.mode == 'full'
               || needs.static.outputs.mode == 'macos') }}
     uses: ./.github/workflows/_build-target.yml
@@ -1080,7 +1118,7 @@ jobs:
   test-macos-arm:
     name: Test macos-arm
     needs: [static, build-macos-arm]
-    if: (needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'macos') && needs.static.outputs.run_hosted_macos_arm == 'true'
+    if: ${{ !cancelled() && needs.build-macos-arm.result == 'success' && needs.static.outputs.run_hosted_macos_arm == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1106,6 +1144,7 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.static.outputs.mode == 'full' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
@@ -1125,6 +1164,7 @@ jobs:
   test-linux-arm:
     name: Test linux-arm
     needs: [static, build-linux-arm]
+    if: ${{ !cancelled() && needs.static.outputs.mode == 'full' && needs.build-linux-arm.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1157,7 +1197,8 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && needs.static.outputs.mode == 'full' }}
+          && needs.static.outputs.mode == 'full'
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped') }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1180,6 +1221,7 @@ jobs:
   test-windows-arm:
     name: Test windows-arm
     needs: [static, build-windows-arm]
+    if: ${{ !cancelled() && needs.static.outputs.mode == 'full' && needs.build-windows-arm.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1211,8 +1253,9 @@ jobs:
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
-          && (needs.static.outputs.mode == 'full'
-              || needs.static.outputs.mode == 'macos') }}
+          && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
+          && (needs.static.outputs.mode == 'macos'
+              || needs.static.outputs.mode == 'full') }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -1235,6 +1278,7 @@ jobs:
   test-macos-x64:
     name: Test macos-x64
     needs: [static, pool-builds, build-macos-x64]
+    if: ${{ !cancelled() && needs.build-macos-x64.result == 'success' && (needs.static.outputs.mode == 'macos' || needs.static.outputs.mode == 'full') }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1287,12 +1331,23 @@ jobs:
       - test-windows-arm
       - build-macos-x64
       - test-macos-x64
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 ci-ok runs full-repo checkout and uvx ci-lint precheck --local which exceeds forge-quick 256 MiB memguard (run 52214531974)
     timeout-minutes: 5
     permissions:
       contents: read
       actions: read
     steps:
+      - name: Checkout attempt verifier
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .ci-attempt
+          filter: blob:none
+          sparse-checkout: ci
+          persist-credentials: false
+      - name: Expose python on PATH
+        if: always()
+        run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v python3)" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }  # python-name-lint: allow
       # Inspect the entire current attempt, including jobs absent from needs.
       # Hard failures always fail even on a superseded run; cancelled jobs are
       # treated as no-evidence when a newer run of this workflow exists on the
@@ -1300,70 +1355,11 @@ jobs:
       - name: Reject failed jobs in this run attempt
         if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          retries: 3
-          script: |
-            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
-            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
-              ...context.repo,
-              run_id: context.runId,
-              attempt_number: attempt,
-              per_page: 100,
-            });
-            if (jobs.length === 0) {
-              core.setFailed(`No jobs returned for run ${context.runId} attempt ${attempt}`);
-            }
-            const hardFailures = new Set([
-              'failure', 'timed_out', 'startup_failure', 'action_required',
-            ]);
-            const cancelledJobs = [];
-            for (const job of jobs) {
-              if (hardFailures.has(job.conclusion)) {
-                core.setFailed(
-                  `${job.name}: ${job.conclusion} (run ${context.runId} attempt ${attempt}; ${job.html_url})`
-                );
-              } else if (job.conclusion === 'cancelled') {
-                cancelledJobs.push(job);
-              }
-            }
-            if (cancelledJobs.length > 0) {
-              let newerRuns = [];
-              const headSha = process.env.HEAD_SHA || '';
-              if (
-                headSha &&
-                github.rest.actions.getWorkflowRun &&
-                github.rest.actions.listWorkflowRuns
-              ) {
-                const {data: currentRun} = await github.rest.actions.getWorkflowRun({
-                  ...context.repo,
-                  run_id: context.runId,
-                });
-                const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-                  ...context.repo,
-                  workflow_id: currentRun.workflow_id,
-                  head_sha: headSha,
-                  per_page: 100,
-                });
-                newerRuns = runs.filter(run => run.id > context.runId);
-              }
-              if (newerRuns.length > 0) {
-                const newerIds = newerRuns.map(run => run.id).join(', ');
-                for (const job of cancelledJobs) {
-                  core.notice(
-                    `${job.name}: cancelled in run ${context.runId} attempt ${attempt}, ` +
-                    `superseded by newer run(s) [${newerIds}] on ${headSha}`
-                  );
-                }
-              } else {
-                for (const job of cancelledJobs) {
-                  core.setFailed(
-                    `${job.name}: uncovered (cancelled in run ${context.runId} attempt ${attempt}; ${job.html_url})`
-                  );
-                }
-              }
-            }
+          ALLOW_SUPERSEDED: ${{ !inputs.candidate_sha }}
+          PYTHONPATH: .ci-attempt
+        run: python -m ci.ci_ok_attempt
       # cache-maint is NOT listed in this job's `needs:`. It is not a gate: it
       # runs only on a default-branch push, and its own step is skipped unless
       # a lockfile changed. Listing it would put a `skipped` result into the
@@ -1389,7 +1385,7 @@ jobs:
           fi
       - name: Checkout verified source
         if: steps.superseded.outputs.superseded != 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ needs.static.outputs.source_ref }}
@@ -1425,7 +1421,7 @@ jobs:
       # skip `lint`, and no attestation gate covers this check.
       - name: Policy precheck (ci-lint)
         if: steps.superseded.outputs.superseded != 'true'
-        run: uvx --from git+https://github.com/forge-ci/ci.yml@699b5093db7dadc1afc682e7a53d8bdaba6b0505 ci-lint precheck --local --repo .
+        run: uvx --from git+https://github.com/forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39 ci-lint precheck --local --repo .
       # The shared verifier derives required jobs from this workflow and
       # independently verifies hosted results, lint attestations, and default-branch reuse.
       - name: Check results
@@ -1445,7 +1441,9 @@ jobs:
           fi
           printf '%s\n' "$RESULTS" >needs.json
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
-          uvx --from git+https://github.com/forge-ci/ci.yml@699b5093db7dadc1afc682e7a53d8bdaba6b0505 ci-lint gate --repo . --workflow-plan ci.yml --attested-workflow ci.yml --needs needs.json --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
+          uvx --from git+https://github.com/forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39 ci-lint gate \
+            --repo . --workflow-plan ci.yml --attested-workflow ci.yml --needs needs.json \
+            --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
           echo 'verified=true' >> "$GITHUB_OUTPUT"
 
   # Only the actual post-merge verifier can authorize release intent. A green
@@ -1496,7 +1494,7 @@ jobs:
   # on PRs or pushes, and is the only job holding issues: write.
   nightly-report:
     name: Nightly report
-    if: always() && github.event_name == 'schedule'
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
     needs: [static, ci-ok]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1591,8 +1589,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
-          ref: 699b5093db7dadc1afc682e7a53d8bdaba6b0505
+          ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
           path: .ci-lint
+          filter: blob:none
           persist-credentials: false
           sparse-checkout: ci_lint
       - name: Sweep superseded and off-branch cache entries

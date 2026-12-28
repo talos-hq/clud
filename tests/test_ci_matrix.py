@@ -254,9 +254,12 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
 def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     import tomllib
 
-    sha = "699b5093db7dadc1afc682e7a53d8bdaba6b0505"
+    ci_toml_text = (CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8")
+    ci_toml = tomllib.loads(ci_toml_text)
+    pin = str(ci_toml["linter"])
+    assert re.fullmatch(r"forge-ci/ci\.yml@[0-9a-f]{40}", pin), pin
+    sha = pin.removeprefix("forge-ci/ci.yml@")
     text = CI_YML.read_text(encoding="utf-8")
-    pin = f"forge-ci/ci.yml@{sha}"
     precheck = f"uvx --from git+https://github.com/{pin} ci-lint precheck --local --repo ."
     gate_cmd = f"uvx --from git+https://github.com/{pin} ci-lint gate"
     # `CI OK` always runs; an attested PR skips `lint`, so the check cannot live there.
@@ -279,12 +282,10 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
         ):
             assert match.group(1) == sha, f"{workflow.name} checkout ref mismatch: {match.group(1)}"
 
-    ci_toml_text = (CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8")
-    # Fleet policy alignment (forge-ci/ci.yml#709 / #710, talos-hq/clud#3501).
+    # Fleet policy alignment (forge-ci/ci.yml#709 / #710, talos-hq/clud#3501, #3549).
     assert "GEN-039" in ci_toml_text
     assert "GEN-041" in ci_toml_text
     assert "GEN-042" in ci_toml_text
-    ci_toml = tomllib.loads(ci_toml_text)
     assert ci_toml["schema"] == 3
     assert ci_toml["profile"] == "rust-pypi-app"
     assert ci_toml["linter"] == pin
@@ -877,7 +878,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     # No legacy unleased JIT Dell labels remain anywhere in ci.yml or auto-release.yml (#3006).
     assert "clud-linux-x64" not in text
 
-    pool_action = "forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee"
+    pool_action = "forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8"
 
     # Forge-ci first (#3006): `lint-pool` leases a Dell and, when Signal declines
     # (it always does for a pull request), queues on the shared Dell pool.

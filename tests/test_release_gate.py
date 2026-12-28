@@ -75,7 +75,7 @@ def test_trusted_releases_route_onto_forge_ci_with_caching() -> None:
     """#3178/#3006: trusted Auto Release builds route via pool-select with caching."""
     text = (WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")
     pool = text.split("  pool-release:\n", 1)[1].split("\n  build:\n", 1)[0]
-    assert "forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee" in pool
+    assert "forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8" in pool
     assert "vars.FORGE_POOL_LABELS != ''" in pool
     assert "vars.CLUD_LINUX_X64_POOL_MODE != 'hosted'" in pool
     assert "!github.event.repository.fork" in pool
@@ -171,7 +171,7 @@ def test_release_workflow_gates_every_publish_path() -> None:
     assert "public-host:" in installer
     assert "public-nixos:" in installer
     assert "public-distros:" in installer
-    assert "if: always() && github.event_name == 'pull_request' &&" in installer
+    assert "if: ${{ !cancelled() && github.event_name == 'pull_request' &&" in installer
     assert "contains(github.event.pull_request.labels.*.name, 'ci-full')" in installer
     assert "contains(github.event.pull_request.labels.*.name, 'ci:full')" in installer
     assert "build-installer:" not in text

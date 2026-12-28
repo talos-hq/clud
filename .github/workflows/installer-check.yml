@@ -450,7 +450,7 @@ jobs:
   candidate-aggregate:
     name: Require six exact PR candidate hosts
     needs: [catalog-unit, resolver-unit, catalog-site, candidate-build, candidate-catalog, candidate-host, candidate-nixos, candidate-distros, candidate-dsh]
-    if: always() && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'ci-full') || contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -832,7 +832,7 @@ jobs:
   installer-acceptance:
     name: Installer acceptance aggregate
     needs: [catalog-unit, resolver-unit, catalog-site, public-host, public-host-macos, public-nixos, public-distros]
-    if: always() && inputs.release_tag != ''
+    if: ${{ !cancelled() && inputs.release_tag != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

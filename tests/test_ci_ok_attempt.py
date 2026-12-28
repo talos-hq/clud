@@ -1,193 +1,231 @@
-"""Execute CI OK's independent run-attempt guard against hosted job results."""
+"""Unit tests for `ci/ci_ok_attempt.py`."""
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 
-from tests import process
+from ci import ci_ok_attempt as attempt
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 
 
-def _guard() -> str:
-    gate = WORKFLOW.read_text(encoding="utf-8").split("\n  ci-ok:\n", 1)[1]
-    step = gate.split("- name: Reject failed jobs in this run attempt\n", 1)[1]
-    config, script = step.split("          script: |\n", 1)
-    assert "if: always()" in config
-    assert "retries: 3" in config
-    assert "superseded" not in config
-    lines = script.splitlines()
-    end = next(i for i, line in enumerate(lines) if not line.startswith("            "))
-    return "\n".join(line[12:] for line in lines[:end])
+def test_ci_ok_wires_attempt_verifier_without_github_script() -> None:
+    """`ci-ok` runs `ci.ci_ok_attempt` under `if: always()`; `static` runs on forge-quick."""
+    import yaml
+
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert "vars.FORGE_QUICK_LABELS" in str(doc["jobs"]["static"]["runs-on"])
+    ci_ok = doc["jobs"]["ci-ok"]
+    steps = ci_ok["steps"]
+    assert all("actions/github-script" not in str(s.get("uses", "")) for s in steps)
+    guard = next(s for s in steps if s.get("name") == "Reject failed jobs in this run attempt")
+    assert guard["if"] == "always()"
+    assert guard["env"]["ALLOW_SUPERSEDED"] == "${{ !inputs.candidate_sha }}"
+    assert "python -m ci.ci_ok_attempt" in str(guard["run"])
+
+
+def _config(**overrides: Any) -> attempt.AttemptConfig:
+    defaults: dict[str, Any] = {
+        "repo": "talos-hq/clud",
+        "run_id": 1000,
+        "attempt": 1,
+        "head_sha": "a" * 40,
+        "token": "tok",
+    }
+    defaults.update(overrides)
+    return attempt.AttemptConfig(**defaults)
+
+
+def test_all_green_jobs_pass() -> None:
+    cfg = _config()
+
+    def fetch(path: str) -> dict[str, Any]:
+        assert path == "actions/runs/1000/attempts/1/jobs?per_page=100&page=1"
+        return {
+            "jobs": [
+                {"name": "Lint", "conclusion": "success", "html_url": "https://example/1"},
+                {"name": "Build", "conclusion": "skipped", "html_url": "https://example/2"},
+                {"name": "CI OK", "conclusion": None, "html_url": "https://example/3"},
+            ]
+        }
+
+    verdict = attempt.evaluate_attempt(cfg, fetch)
+    assert verdict.ok
+    assert verdict.errors == ()
+    assert verdict.notices == ()
+
+
+def test_empty_jobs_fails() -> None:
+    verdict = attempt.evaluate_attempt(_config(), lambda _path: {"jobs": []})
+    assert not verdict.ok
+    assert verdict.errors == ("No jobs returned for run 1000 attempt 1",)
 
 
 @pytest.mark.parametrize(
     "conclusion",
-    [
-        "failure",
-        "cancelled",
-        "timed_out",
-        "startup_failure",
-        "action_required",
-        "success",
-        "skipped",
-        None,
-        "empty",
-        "api-error",
-    ],
+    ["failure", "timed_out", "startup_failure", "action_required"],
 )
-def test_attempt_guard_rejects_bad_jobs_outside_needs(conclusion: str | None) -> None:
-    # Put the extra job past page one's boundary; it has no needs entry.
-    jobs = [{"name": "selected", "conclusion": "success"}] * 100
-    jobs.append({"name": "unlisted", "conclusion": conclusion, "html_url": "job-url"})
-    if conclusion == "empty":
-        jobs = []
-    harness = """
-const assert = require('node:assert/strict');
-const failures = [];
-const endpoint = {};
-const github = {
-  rest: {actions: {listJobsForWorkflowRunAttempt: endpoint}},
-  paginate: async (method, params) => {
-    assert.equal(method, endpoint);
-    assert.deepEqual(params, {
-      owner: 'talos-hq', repo: 'clud', run_id: 42, attempt_number: 2, per_page: 100,
-    });
-    if (CONCLUSION === 'api-error') throw new Error('API unavailable');
-    return JOBS;
-  },
-};
-const context = {repo: {owner: 'talos-hq', repo: 'clud'}, runId: 42};
-const core = {setFailed: message => failures.push(message)};
-process.env.GITHUB_RUN_ATTEMPT = '2';
-(async () => { SCRIPT })().catch(error => failures.push(error.message)).then(() => {
-  assert.equal(failures.length > 0, !['success', 'skipped', null].includes(CONCLUSION));
-});
-"""
-    harness = harness.replace("CONCLUSION", json.dumps(conclusion))
-    harness = harness.replace("JOBS", json.dumps(jobs))
-    # Hang ceiling only: node start-up is slow on a loaded runner.
-    result = process.run(
-        ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True,
-        text=True,
-        timeout=120,
+def test_hard_failures_always_fail_even_when_superseded(conclusion: str) -> None:
+    cfg = _config()
+
+    def fetch(path: str) -> dict[str, Any]:
+        if path.startswith("actions/runs/1000/attempts/1/jobs"):
+            return {
+                "jobs": [
+                    {
+                        "name": "Build linux-x64",
+                        "conclusion": conclusion,
+                        "html_url": "https://example/fail",
+                    },
+                    {
+                        "name": "Test linux-x64",
+                        "conclusion": "cancelled",
+                        "html_url": "https://example/cancel",
+                    },
+                ]
+            }
+        if path == "actions/runs/1000":
+            return {"workflow_id": 42}
+        if path.startswith("actions/workflows/42/runs"):
+            return {"workflow_runs": [{"id": 1000}, {"id": 1005}]}
+        raise AssertionError(f"unexpected path: {path}")
+
+    verdict = attempt.evaluate_attempt(cfg, fetch)
+    assert not verdict.ok
+    assert verdict.errors == (
+        f"Build linux-x64: {conclusion} (run 1000 attempt 1; https://example/fail)",
     )
-    assert result.returncode == 0, result.stderr
+    assert len(verdict.notices) == 1
+    assert "superseded by newer run(s) [1005]" in verdict.notices[0]
 
 
-@pytest.mark.parametrize("conclusion", ["cancelled", "failure"])
-def test_attempt_guard_ignores_cancelled_when_superseded_by_later_run_but_keeps_failures(
-    conclusion: str,
-) -> None:
-    """#3305: a cancelled lane on a superseded push/PR run must not poison CI OK
-    once a later run on the same SHA exists; real failures still fail."""
-    jobs = [
-        {"name": "CI mode", "conclusion": "success", "html_url": "https://example.test/j/1"},
-        {
-            "name": "Build linux-x64 / x86_64-unknown-linux-gnu",
-            "conclusion": conclusion,
-            "html_url": "https://example.test/j/2",
-        },
-    ]
-    harness = """
-const assert = require('node:assert/strict');
-const failures = [];
-const notices = [];
-const github = {
-  rest: {
-    actions: {
-      listJobsForWorkflowRunAttempt: 'listJobs',
-      getWorkflowRun: async () => ({data: {workflow_id: 777}}),
-      listWorkflowRuns: 'listRuns',
-    },
-  },
-  paginate: async (method, params) => {
-    if (method === 'listJobs') return JOBS;
-    if (method === 'listRuns') {
-      assert.equal(params.workflow_id, 777);
-      assert.equal(params.head_sha, '8f417566e4a09d8d9e745c2e8b55baf20c9d9370');
-      return [
-        {id: 42, status: 'completed', conclusion: 'cancelled'},
-        {id: 99, status: 'completed', conclusion: 'success'},
-      ];
+def test_cancelled_without_newer_run_fails_as_uncovered() -> None:
+    cfg = _config()
+
+    def fetch(path: str) -> dict[str, Any]:
+        if path.startswith("actions/runs/1000/attempts/1/jobs"):
+            return {
+                "jobs": [
+                    {
+                        "name": "Test windows-x64",
+                        "conclusion": "cancelled",
+                        "html_url": "https://example/win",
+                    }
+                ]
+            }
+        if path == "actions/runs/1000":
+            return {"workflow_id": 7}
+        if path.startswith("actions/workflows/7/runs"):
+            return {"workflow_runs": [{"id": 999}, {"id": 1000}]}
+        raise AssertionError(f"unexpected path: {path}")
+
+    verdict = attempt.evaluate_attempt(cfg, fetch)
+    assert not verdict.ok
+    assert verdict.notices == ()
+    assert verdict.errors == (
+        "Test windows-x64: uncovered (cancelled in run 1000 attempt 1; https://example/win)",
+    )
+
+
+def test_cancelled_with_newer_run_passes_with_notice() -> None:
+    cfg = _config()
+
+    def fetch(path: str) -> dict[str, Any]:
+        if path.startswith("actions/runs/1000/attempts/1/jobs"):
+            return {
+                "jobs": [
+                    {
+                        "name": "Test windows-x64",
+                        "conclusion": "cancelled",
+                        "html_url": "https://example/win",
+                    }
+                ]
+            }
+        if path == "actions/runs/1000":
+            return {"workflow_id": 7}
+        if path.startswith("actions/workflows/7/runs"):
+            return {"workflow_runs": [{"id": 1000}, {"id": 1002}, {"id": 1003}]}
+        raise AssertionError(f"unexpected path: {path}")
+
+    verdict = attempt.evaluate_attempt(cfg, fetch)
+    assert verdict.ok
+    assert verdict.errors == ()
+    assert verdict.notices == (
+        "Test windows-x64: cancelled in run 1000 attempt 1, "
+        f"superseded by newer run(s) [1002, 1003] on {'a' * 40}",
+    )
+
+
+def test_release_mode_never_queries_other_runs() -> None:
+    cfg = _config(allow_superseded=False)
+
+    def fetch(path: str) -> dict[str, Any]:
+        assert path.startswith("actions/runs/1000/attempts/1/jobs"), path
+        return {
+            "jobs": [
+                {
+                    "name": "Build linux-x64",
+                    "conclusion": "cancelled",
+                    "html_url": "https://example/rel",
+                }
+            ]
+        }
+
+    verdict = attempt.evaluate_attempt(cfg, fetch)
+    assert not verdict.ok
+    assert verdict.notices == ()
+    assert verdict.errors == (
+        "Build linux-x64: uncovered (cancelled in run 1000 attempt 1; https://example/rel)",
+    )
+
+
+def test_paginate_items_fetches_all_pages() -> None:
+    pages = {
+        1: {"jobs": [{"name": f"j{i}", "conclusion": "success"} for i in range(100)]},
+        2: {"jobs": [{"name": "j100", "conclusion": "failure", "html_url": "https://example/100"}]},
     }
-    throw new Error('unexpected paginate method ' + method);
-  },
-};
-const context = {repo: {owner: 'talos-hq', repo: 'clud'}, runId: 42};
-const core = {
-  setFailed: message => failures.push(message),
-  notice: message => notices.push(message),
-};
-process.env.GITHUB_RUN_ATTEMPT = '1';
-process.env.HEAD_SHA = '8f417566e4a09d8d9e745c2e8b55baf20c9d9370';
-(async () => { SCRIPT })().catch(error => failures.push(error.message)).then(() => {
-  if (CONCLUSION === 'cancelled') {
-    assert.deepEqual(failures, []);
-    const matched = notices.some(n => n.includes('attempt 1') && n.includes('99'));
-    assert.ok(matched, JSON.stringify(notices));
-  } else {
-    assert.equal(failures.length, 1);
-    assert.ok(failures[0].includes('attempt 1'), failures[0]);
-  }
-});
-"""
-    harness = harness.replace("CONCLUSION", json.dumps(conclusion))
-    harness = harness.replace("JOBS", json.dumps(jobs))
-    result = process.run(
-        ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
+
+    def fetch(path: str) -> dict[str, Any]:
+        page = int(path.rsplit("page=", 1)[1])
+        return pages[page]
+
+    verdict = attempt.evaluate_attempt(_config(), fetch)
+    assert not verdict.ok
+    assert verdict.errors == ("j100: failure (run 1000 attempt 1; https://example/100)",)
 
 
-def test_attempt_guard_reports_uncovered_and_attempt_for_unsuperseded_cancel() -> None:
-    """#3305: an unsuperseded cancelled lane reads as uncovered and cites its attempt."""
-    jobs = [
-        {
-            "name": "Build linux-x64 / x86_64-unknown-linux-gnu",
-            "conclusion": "cancelled",
-            "html_url": "https://example.test/j/2",
-        },
-    ]
-    harness = """
-const assert = require('node:assert/strict');
-const failures = [];
-const github = {
-  rest: {
-    actions: {
-      listJobsForWorkflowRunAttempt: 'listJobs',
-      getWorkflowRun: async () => ({data: {workflow_id: 777}}),
-      listWorkflowRuns: 'listRuns',
-    },
-  },
-  paginate: async (method) => {
-    if (method === 'listJobs') return JOBS;
-    if (method === 'listRuns') return [{id: 42, status: 'completed', conclusion: 'cancelled'}];
-    throw new Error('unexpected method');
-  },
-};
-const context = {repo: {owner: 'talos-hq', repo: 'clud'}, runId: 42};
-const core = {setFailed: message => failures.push(message), notice: () => {}};
-process.env.GITHUB_RUN_ATTEMPT = '3';
-process.env.HEAD_SHA = '8f417566e4a09d8d9e745c2e8b55baf20c9d9370';
-(async () => { SCRIPT })().catch(error => failures.push(error.message)).then(() => {
-  assert.equal(failures.length, 1);
-  assert.ok(failures[0].includes('uncovered'), failures[0]);
-  assert.ok(failures[0].includes('attempt 3'), failures[0]);
-});
-"""
-    harness = harness.replace("JOBS", json.dumps(jobs))
-    result = process.run(
-        ["node", "-e", harness.replace("SCRIPT", _guard())],
-        capture_output=True,
-        text=True,
-        timeout=120,
+def test_fetch_repo_json_retries_transient_502(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    class _Resp:
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"ok": True}).encode("utf-8")
+
+    def fake_urlopen(_req: object, timeout: int = 30) -> _Resp:
+        nonlocal calls
+        assert timeout == 30
+        calls += 1
+        if calls < 2:
+            raise HTTPError("https://api.github.com/x", 502, "Bad Gateway", {}, io.BytesIO(b""))
+        return _Resp()
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(attempt, "urlopen", fake_urlopen)
+    data = attempt.fetch_repo_json(
+        _config(), "actions/runs/1000", retries=3, sleep_fn=sleeps.append
     )
-    assert result.returncode == 0, result.stderr
+    assert data == {"ok": True}
+    assert calls == 2
+    assert sleeps == [1.0]
