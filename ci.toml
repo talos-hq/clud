@@ -1,6 +1,6 @@
 schema = 3
 profile = "rust-pypi-app"
-# Exact ci-lint commit precheck runs (forge-ci/ci.yml#709 / #710, #708, talos-hq/clud#3501).
+# Exact ci-lint commit precheck runs (forge-ci/ci.yml@cfced7d, talos-hq/clud#3549).
 # Carries:
 #   - GEN-039: a new direct linter call outside `soldr lint` fails (DD-257);
 #     GEN-004 and GATE-020 accept Ruff run by soldr.
@@ -11,9 +11,10 @@ profile = "rust-pypi-app"
 #     (routine CI only / never `ci-full`, skip non-blocking review ceremony when
 #     proven by local RED -> GREEN + scoped lint, fast-track merge per repo
 #     policy, whole-class sibling sweeps).
+#   - WF-CONC-001, RUN-006 summary/aggregator enforcement, GEN-043a..f DAG safety.
 # `pool-select` is pinned separately in the workflows: the Dell runners allowlist
 # that commit.
-linter  = "forge-ci/ci.yml@699b5093db7dadc1afc682e7a53d8bdaba6b0505"
+linter  = "forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39"
 
 [repo]
 visibility = "public"
@@ -227,6 +228,7 @@ platform-code     = [
   "verify-candidate-installer",
   "verify-published-installer",
 ]
+"checks: read" = ["check-published-installer-provisioning"]
 "contents: write" = [
   "auto-tag",
   "full-ci-gate",
@@ -268,7 +270,7 @@ platform-code     = [
   "verify-published-installer",
   "wheel-smoke",
 ]
-"issues: write" = ["full-ci-gate", "nightly-report"]
+"issues: write" = ["full-ci-gate", "nightly-report", "release-drift-alarm"]
 "pages: write" = ["build-install-site", "build-site", "deploy-install-site", "deploy-site", "rollback-public"]
 "pull-requests: read" = ["full-ci-gate", "static"]
 

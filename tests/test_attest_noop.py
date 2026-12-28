@@ -77,23 +77,26 @@ class _Expr:
 
 
 @pytest.mark.parametrize(
-    ("skip_lint", "cache_maint", "expected"),
+    ("skip_lint", "cache_maint", "lint_pool", "expected"),
     [
-        ("true", "skipped", False),
-        ("true", "success", False),
-        ("false", "skipped", True),
-        ("", "skipped", True),
-        ("", "success", True),
-        ("false", "failure", False),
+        ("true", "skipped", "skipped", False),
+        ("true", "success", "skipped", False),
+        ("false", "skipped", "success", True),
+        ("false", "skipped", "skipped", True),
+        ("", "skipped", "success", True),
+        ("", "success", "success", True),
+        ("false", "failure", "success", False),
+        ("false", "skipped", "failure", False),
     ],
 )
 def test_lint_job_skips_only_when_attested_and_otherwise_runs(
-    skip_lint: str, cache_maint: str, expected: bool
+    skip_lint: str, cache_maint: str, lint_pool: str, expected: bool
 ) -> None:
     lint = _load("ci.yml")["jobs"]["lint"]
     context = {
         "needs.static.result": "success",
         "needs.cache-maint.result": cache_maint,
+        "needs.lint-pool.result": lint_pool,
         "needs.static.outputs.mode": "minimal",
         "needs.static.outputs.skip_lint": skip_lint,
     }

@@ -24,7 +24,7 @@ on:
     - cron: '23 5 * * *'
 
 concurrency:
-  group: clud-pages-publication
+  group: clud-model-pages
   queue: max
   cancel-in-progress: false
 
@@ -91,6 +91,9 @@ jobs:
     if: needs.build-site.outputs.result == 'publish'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      group: clud-pages-publication  # ci-lint: allow WF-CONC-001 serialize GitHub Pages deploy-pages across publishers (cancel-in-progress: false)
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

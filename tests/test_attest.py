@@ -669,9 +669,15 @@ def test_ci_consumes_every_policy_job_output() -> None:
 
 
 def test_verifier_uses_pinned_forge_ci_local_gate_verify() -> None:
+    import tomllib
+
+    ci_toml = tomllib.loads((ROOT / "ci.toml").read_text(encoding="utf-8"))
+    linter = str(ci_toml["linter"])
+    assert linter.startswith("forge-ci/ci.yml@"), linter
+    sha = linter.removeprefix("forge-ci/ci.yml@")
     static = _static_block()
     assert "repository: forge-ci/ci.yml" in static
-    assert "ref: 699b5093db7dadc1afc682e7a53d8bdaba6b0505" in static
+    assert f"ref: {sha}" in static
     step = static.split("- name: Verify lint attestations", 1)[1].split("\n      - name:", 1)[0]
     assert "!inputs.candidate_sha" in step
     assert "github.event_name == 'merge_group'" in step

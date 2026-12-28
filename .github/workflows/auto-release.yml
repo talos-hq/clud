@@ -26,11 +26,11 @@ on:
         type: boolean
         default: false
 
-# Serialize release publication with both Pages publishers.
+# Serialize Auto Release runs; GitHub Pages deployments serialize on deploy jobs.
 concurrency:
   # A notarize_only proof run publishes nothing, so it never queues behind (or
   # in front of) a real release.
-  group: ${{ inputs.notarize_only && format('clud-notarize-proof-{0}', github.run_id) || 'clud-pages-publication' }}
+  group: ${{ inputs.notarize_only && format('clud-notarize-proof-{0}', github.run_id) || 'clud-auto-release' }}
   queue: max
   cancel-in-progress: false
 
@@ -196,7 +196,7 @@ jobs:
       always() && !cancelled() && !inputs.resume_run_id &&
       needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
       (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
-    runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 pool-select@cae6f67e (#674) pending forge-quick allowlist rollout
+    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && !github.event.repository.fork && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
       id-token: write
@@ -211,7 +211,7 @@ jobs:
       - name: Select release static musl builder
         id: static-musl
         if: ${{ !inputs.notarize_only && vars.FORGE_POOL_LABELS != '' && vars.CLUD_LINUX_X64_POOL_MODE != 'hosted' && !github.event.repository.fork }}
-        uses: forge-ci/ci.yml/actions/pool-select@d9f7f1d4129e3ee624cc12e621233dbff9d461ee
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -226,6 +226,7 @@ jobs:
     if: >-
       always() && !cancelled() && !inputs.resume_run_id &&
       needs.preflight.result == 'success' && needs.release-matrix.result == 'success' &&
+      (needs.pool-release.result == 'success' || needs.pool-release.result == 'skipped') &&
       (needs.full-ci-gate.result == 'success' || (inputs.notarize_only && needs.full-ci-gate.result == 'skipped'))
     strategy:
       fail-fast: false
@@ -292,7 +293,7 @@ jobs:
   windows-signature-smoke:
     name: Verify Authenticode (${{ matrix.artifact }})
     needs: [preflight, build]
-    if: ${{ !inputs.notarize_only }}
+    if: ${{ always() && !cancelled() && !inputs.notarize_only && needs.preflight.result == 'success' && needs.build.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed release plan deferred to #3548
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 15
     strategy:
@@ -449,7 +450,7 @@ jobs:
   build-static-musl:
     name: Build static musl clud
     needs: [preflight, full-ci-gate, release-matrix, pool-release]
-    if: ${{ !inputs.resume_run_id }}
+    if: ${{ always() && !cancelled() && !inputs.notarize_only && !inputs.resume_run_id && needs.preflight.result == 'success' && needs.full-ci-gate.result == 'success' && needs.release-matrix.result == 'success' && (needs.pool-release.result == 'success' || needs.pool-release.result == 'skipped') }}  # ci-lint: allow GEN-043 Stage-1 typed release plan deferred to #3548
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.release-matrix.outputs.static_musl) }}
@@ -475,6 +476,7 @@ jobs:
   verify-static-musl-arm64:
     name: Execute release static musl ARM64
     needs: [preflight, build-static-musl]
+    if: ${{ !cancelled() && needs.build-static-musl.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -970,6 +972,9 @@ jobs:
       needs.build-install-site.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    concurrency:
+      group: clud-pages-publication  # ci-lint: allow WF-CONC-001 serialize GitHub Pages deploy-pages across publishers (cancel-in-progress: false)
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write
@@ -1079,6 +1084,7 @@ jobs:
     if: >-
       always() && !cancelled() && !inputs.notarize_only &&
       needs.preflight.result == 'success' &&
+      needs.check-published-installer-provisioning.result == 'success' &&
       needs.check-published-installer-provisioning.outputs.retry_eligible == 'true'
     permissions:
       contents: read
@@ -1151,10 +1157,21 @@ jobs:
 
   rollback-public:
     name: Restore previous public stable after post-promotion failure
-    if: always() && !inputs.notarize_only && needs.publish-pypi.result == 'success' && needs.released-acceptance-gate.result != 'success'
+    if: >-
+      always() && !cancelled() && !inputs.notarize_only &&
+      needs.preflight.result == 'success' &&
+      needs.publish-pypi.result == 'success' &&
+      needs.promote-release.result != '' &&
+      needs.deploy-install-site.result != '' &&
+      needs.verify-promoted-public.result != '' &&
+      needs.verify-published-installer.result != '' &&
+      needs.released-acceptance-gate.result != 'success'
     needs: [preflight, publish-pypi, promote-release, deploy-install-site, verify-promoted-public, verify-published-installer, released-acceptance-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    concurrency:
+      group: clud-pages-publication  # ci-lint: allow WF-CONC-001 serialize GitHub Pages deploy-pages across publishers (cancel-in-progress: false)
+      cancel-in-progress: false
     permissions:
       contents: write
       pages: write
