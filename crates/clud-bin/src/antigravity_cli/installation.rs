@@ -101,8 +101,9 @@ fn installer_config(
             .join("WindowsPowerShell/v1.0/powershell.exe")
             .to_string_lossy()
             .into_owned();
-        let env =
-            crate::env::ChildEnv::windows_baseline(&home, system.to_string_lossy())?.into_pairs();
+        let env = crate::env::ChildEnv::windows_baseline(&home, system.to_string_lossy())
+            .map_err(|error| error.to_string())?
+            .into_pairs();
         (
             vec![
                 shell,

@@ -88,6 +88,7 @@ env_keys! {
     CludAllowGrindAgents = "CLUD_ALLOW_GRIND_AGENTS": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_ALLOW_GRIND_AGENTS`.";
     CludAllowMetered = "CLUD_ALLOW_METERED": String, owned, internal, CludSession, "Clud internal variable `CLUD_ALLOW_METERED`.";
     CludAllowPlanMode = "CLUD_ALLOW_PLAN_MODE": Bool, owned, internal, CludSession, "Clud internal variable `CLUD_ALLOW_PLAN_MODE`.";
+    CludAllowRedMain = "CLUD_ALLOW_RED_MAIN": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_ALLOW_RED_MAIN`.";
     CludAllowWorktrees = "CLUD_ALLOW_WORKTREES": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_ALLOW_WORKTREES`.";
     CludAttestSoldrRemote = "CLUD_ATTEST_SOLDR_REMOTE": Bool, owned, internal, CludSession, "Clud internal variable `CLUD_ATTEST_SOLDR_REMOTE`.";
     CludAzureSigningToken = "CLUD_AZURE_SIGNING_TOKEN": String, owned, internal, Secret, "Credential or token `CLUD_AZURE_SIGNING_TOKEN` (redacted in `clud env list`).";
@@ -246,6 +247,7 @@ env_keys! {
     CludOutputAscii = "CLUD_OUTPUT_ASCII": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_OUTPUT_ASCII`.";
     CludPayloadRules = "CLUD_PAYLOAD_RULES": String, owned, internal, CludSession, "Clud internal variable `CLUD_PAYLOAD_RULES`.";
     CludPersistedReadGuard = "CLUD_PERSISTED_READ_GUARD": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_PERSISTED_READ_GUARD`.";
+    CludPipelineGuardChecked = "CLUD_PIPELINE_GUARD_CHECKED": Bool, owned, internal, CludSession, "Clud internal variable `CLUD_PIPELINE_GUARD_CHECKED`.";
     CludPollCallLimit = "CLUD_POLL_CALL_LIMIT": Int, owned, public, CludSession, "Clud configuration variable `CLUD_POLL_CALL_LIMIT`.";
     CludPrevBashEnv = "CLUD_PREV_BASH_ENV": String, owned, internal, ShellStartup, "Shell startup or hook injection variable `CLUD_PREV_BASH_ENV`.";
     CludProbeDllSink = "CLUD_PROBE_DLL_SINK": String, owned, internal, CludSession, "Clud internal variable `CLUD_PROBE_DLL_SINK`.";
@@ -262,6 +264,7 @@ env_keys! {
     CludPublicEvidence = "CLUD_PUBLIC_EVIDENCE": String, owned, internal, CludSession, "Clud internal variable `CLUD_PUBLIC_EVIDENCE`.";
     CludPublicMode = "CLUD_PUBLIC_MODE": String, owned, internal, CludSession, "Clud internal variable `CLUD_PUBLIC_MODE`.";
     CludPublicReleaseTag = "CLUD_PUBLIC_RELEASE_TAG": String, owned, internal, CludSession, "Clud internal variable `CLUD_PUBLIC_RELEASE_TAG`.";
+    CludPushAllowRedMain = "CLUD_PUSH_ALLOW_RED_MAIN": Bool, owned, internal, CludSession, "Clud internal variable `CLUD_PUSH_ALLOW_RED_MAIN`.";
     CludPytestProgressLog = "CLUD_PYTEST_PROGRESS_LOG": String, owned, public, CludSession, "Clud configuration variable `CLUD_PYTEST_PROGRESS_LOG`.";
     CludPytestShard = "CLUD_PYTEST_SHARD": String, owned, internal, CludSession, "Clud internal variable `CLUD_PYTEST_SHARD`.";
     CludPythonShimTarget = "CLUD_PYTHON_SHIM_TARGET": String, owned, public, CludSession, "Clud configuration variable `CLUD_PYTHON_SHIM_TARGET`.";
@@ -664,6 +667,7 @@ env_keys! {
     SoldrHome = "SOLDR_HOME": Path, foreign, internal, Standard, "Foreign variable `SOLDR_HOME` read from or forwarded to external tools.";
     SoldrPorcelain = "SOLDR_PORCELAIN": String, foreign, internal, Standard, "Foreign variable `SOLDR_PORCELAIN` read from or forwarded to external tools.";
     SoldrPushLocal = "SOLDR_PUSH_LOCAL": String, foreign, internal, Standard, "Foreign variable `SOLDR_PUSH_LOCAL` read from or forwarded to external tools.";
+    SoldrRemoteBuild = "SOLDR_REMOTE_BUILD": Bool, foreign, internal, Standard, "Foreign variable `SOLDR_REMOTE_BUILD` read from or forwarded to external tools.";
     SoldrRemoteGate = "SOLDR_REMOTE_GATE": String, foreign, internal, Standard, "Foreign variable `SOLDR_REMOTE_GATE` read from or forwarded to external tools.";
     SoldrRemoteGateHost = "SOLDR_REMOTE_GATE_HOST": String, foreign, internal, Standard, "Foreign variable `SOLDR_REMOTE_GATE_HOST` read from or forwarded to external tools.";
     SoldrS3CacheAccessKey = "SOLDR_S3_CACHE_ACCESS_KEY": String, foreign, internal, Secret, "Credential or token `SOLDR_S3_CACHE_ACCESS_KEY` (redacted in `clud env list`).";

@@ -23,6 +23,7 @@ from enum import Enum
 from pathlib import Path
 
 from ci import pipeline_health, process
+from clud import _env as clud_env
 
 GUARD_TIMEOUT_SECS = 5.0
 EXIT_ALLOW = 0
@@ -37,7 +38,6 @@ PIPELINE_FIX_BRANCH_PREFIXES: tuple[str, ...] = (
     "fix/release-",
     "fix/pipeline-",
 )
-_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 class GuardOutcome(Enum):
@@ -95,7 +95,7 @@ class GuardRequest:
 
 
 def _is_truthy(raw: str) -> bool:
-    return raw.strip().lower() in _TRUTHY
+    return clud_env.flag_value(raw)
 
 
 def load_guard_env(env: Mapping[str, str] | None = None) -> GuardEnvConfig:

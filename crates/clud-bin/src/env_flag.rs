@@ -30,8 +30,8 @@ const EXPLICIT_OFF: &[&str] = &["0", "false", "no", "off"];
 /// Pure, trimmed, and ASCII case-insensitive; anything unrecognised is off.
 #[must_use]
 pub fn flag_value(value: &str) -> bool {
-    let normalized = value.trim().to_ascii_lowercase();
-    OWNED_ON.contains(&normalized.as_str())
+    let trimmed = value.trim();
+    OWNED_ON.iter().any(|&s| s.eq_ignore_ascii_case(trimmed))
 }
 
 /// Is `value` an explicit "off" spelling?
@@ -39,8 +39,10 @@ pub fn flag_value(value: &str) -> bool {
 /// Pure, trimmed, and ASCII case-insensitive. Empty/whitespace is absent, not off.
 #[must_use]
 pub fn is_off_value(value: &str) -> bool {
-    let normalized = value.trim().to_ascii_lowercase();
-    EXPLICIT_OFF.contains(&normalized.as_str())
+    let trimmed = value.trim();
+    EXPLICIT_OFF
+        .iter()
+        .any(|&s| s.eq_ignore_ascii_case(trimmed))
 }
 
 /// Is `value` an "on" spelling for a foreign environment variable?

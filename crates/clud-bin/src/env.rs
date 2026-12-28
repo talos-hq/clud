@@ -32,7 +32,7 @@ pub enum EnvOwner {
 
 impl EnvOwner {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Owned => "owned",
             Self::Foreign => "foreign",
@@ -50,7 +50,7 @@ pub enum EnvVisibility {
 
 impl EnvVisibility {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Public => "public",
             Self::Internal => "internal",
@@ -74,7 +74,7 @@ pub enum EnvValueKind {
 
 impl EnvValueKind {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Bool => "bool",
             Self::String => "string",
@@ -110,7 +110,7 @@ pub enum EnvScrubClass {
 
 impl EnvScrubClass {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::OsBaseline => "os_baseline",
             Self::CludSession => "clud_session",
@@ -121,6 +121,13 @@ impl EnvScrubClass {
             Self::Standard => "standard",
         }
     }
+}
+
+/// Typed error returned when constructing a required OS baseline child environment.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EnvBaselineError {
+    #[error("SystemRoot is not set")]
+    MissingSystemRoot,
 }
 
 /// Static metadata for one declared [`EnvKey`].
@@ -463,7 +470,7 @@ pub fn is_secret_name(name: &str) -> bool {
         || upper.ends_with("_SECRET")
         || upper.ends_with("_PASSWORD")
         || matches!(
-            upper.as_str(),
+            &*upper,
             "ALL_PROXY"
                 | "HTTP_PROXY"
                 | "HTTPS_PROXY"
@@ -597,8 +604,8 @@ impl ChildEnv {
         home: &Path,
         path: impl Into<String>,
         lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Self, String> {
-        let root = lookup("SystemRoot").ok_or_else(|| "SystemRoot is not set".to_string())?;
+    ) -> Result<Self, EnvBaselineError> {
+        let root = lookup("SystemRoot").ok_or(EnvBaselineError::MissingSystemRoot)?;
         let mut builder = Self::empty();
         builder.set_raw("SystemRoot", root);
         builder.set_raw("USERPROFILE", home.to_string_lossy().into_owned());
@@ -613,7 +620,10 @@ impl ChildEnv {
 
     /// Build a minimal, complete Windows baseline child environment from the
     /// current process environment (#3460, #3552).
-    pub fn windows_baseline(home: &Path, path: impl Into<String>) -> Result<Self, String> {
+    pub fn windows_baseline(
+        home: &Path,
+        path: impl Into<String>,
+    ) -> Result<Self, EnvBaselineError> {
         Self::windows_baseline_from(home, path, &lookup_process_var_case_tolerant)
     }
 
@@ -689,7 +699,7 @@ pub fn is_shell_startup_key(key: &str) -> bool {
         }
     }
     matches!(
-        upper.as_str(),
+        &*upper,
         "BASH_ENV"
             | "ENV"
             | "ZDOTDIR"
@@ -733,7 +743,7 @@ pub fn is_remote_proxy_scrubbed_key(key: &str) -> bool {
         }
     }
     matches!(
-        upper.as_str(),
+        &*upper,
         "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
             | "CLAUDE_CODE_API_KEY_HELPER"
             | "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
@@ -812,12 +822,12 @@ pub fn render_registry_schema_json() -> String {
             serde_json::json!({
                 "name": meta.name,
                 "symbol": meta.symbol,
-                "type": meta.kind.as_str(),
-                "kind": meta.kind.as_str(),
+                "type": meta.kind.label(),
+                "kind": meta.kind.label(),
                 "default": meta.default,
-                "owner": meta.owner.as_str(),
-                "visibility": meta.visibility.as_str(),
-                "scrub_class": meta.scrub_class.as_str(),
+                "owner": meta.owner.label(),
+                "visibility": meta.visibility.label(),
+                "scrub_class": meta.scrub_class.label(),
                 "help": meta.help,
             })
         })
@@ -911,12 +921,12 @@ fn list_json_row(key: EnvKey) -> serde_json::Value {
     serde_json::json!({
         "name": meta.name,
         "symbol": meta.symbol,
-        "type": meta.kind.as_str(),
-        "kind": meta.kind.as_str(),
+        "type": meta.kind.label(),
+        "kind": meta.kind.label(),
         "default": meta.default,
-        "owner": meta.owner.as_str(),
-        "visibility": meta.visibility.as_str(),
-        "scrub_class": meta.scrub_class.as_str(),
+        "owner": meta.owner.label(),
+        "visibility": meta.visibility.label(),
+        "scrub_class": meta.scrub_class.label(),
         "help": meta.help,
         "set": raw.is_some(),
         "value": raw,
@@ -940,9 +950,9 @@ fn print_list_text_row(key: EnvKey) {
     println!(
         "{}  [type={} owner={} vis={} default={}]  {}  -- {}",
         meta.name,
-        meta.kind.as_str(),
-        meta.owner.as_str(),
-        meta.visibility.as_str(),
+        meta.kind.label(),
+        meta.owner.label(),
+        meta.visibility.label(),
         default,
         status,
         meta.help
