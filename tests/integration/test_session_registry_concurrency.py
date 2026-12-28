@@ -22,13 +22,12 @@ from __future__ import annotations
 
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 import pytest
 
 from tests import process
-from tests._timeouts import scaled
+from tests._timeouts import poll_until, scaled
 
 from ._daemon_helpers import copy_launcher, wait_for_file
 
@@ -167,8 +166,10 @@ class TestConcurrentLaunchesNoWarning:
 
         t = threading.Thread(target=first_target)
         t.start()
-        # Give the first launch time to register itself.
-        time.sleep(0.6)
+        # Poll until the first launch has created/updated the session registry
+        # file (or completed) rather than sleeping a fixed 0.6s.
+        db_path = tmp_path / "sessions.redb"
+        poll_until(lambda: db_path.exists() or first_done.is_set(), timeout=5.0)
         second = _launch_clud(clud_binary, env, sleep_ms=100)
         t.join(timeout=_scaled_timeout(30))
 

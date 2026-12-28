@@ -73,7 +73,8 @@ def test_readme_mcp_table_lists_every_mcp_tool() -> None:
 
 
 def test_agent_entry_points_link_the_index_and_grammar() -> None:
-    for name in ("README.md", "CLAUDE.md", "AGENTS.md"):
+    assert _text(ROOT / "CLAUDE.md").strip() == "@AGENTS.md"
+    for name in ("README.md", "AGENTS.md"):
         text = _text(ROOT / name)
         assert "llms.txt" in text, name
         assert GRAMMAR in text, name

@@ -80,15 +80,11 @@ pub(super) fn load(path: &Path) -> ScanQueue {
         .unwrap_or_default()
 }
 
-/// Atomic write (temp + rename), so a kill never leaves a torn queue.
+/// Atomic write (unique temp + sync_all + rename), so a kill or concurrent
+/// writer never leaves a torn queue.
 pub(super) fn save(path: &Path, queue: &ScanQueue) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let text = serde_json::to_string(queue).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::daemon::io_helpers::write_bytes_atomic(path, text.as_bytes())
 }
 
 /// What probing one root produced.
@@ -327,5 +323,58 @@ mod tests {
         assert_eq!(load(&path), q);
         std::fs::write(&path, "{bad").unwrap();
         assert_eq!(load(&path), ScanQueue::default());
+    }
+
+    #[test]
+    fn concurrent_save_never_publishes_partial_json_or_leftover_tmps() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = queue_path(dir.path());
+        let q = ScanQueue {
+            items: (0..256)
+                .map(|i| Item {
+                    repo_root: format!("/repo/worktree/{i}"),
+                    timeouts: 0,
+                    paths: vec![format!("/repo/worktree/{i}/wt")],
+                })
+                .collect(),
+        };
+        save(&path, &q).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let q = q.clone();
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = save(&path, &q);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..300 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let parsed: ScanQueue = serde_json::from_str(&text)
+                    .unwrap_or_else(|e| panic!("partial scan-queue.json: {e}"));
+                assert_eq!(parsed.items.len(), 256);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path() != path)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 }

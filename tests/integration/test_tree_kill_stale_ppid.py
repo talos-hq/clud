@@ -18,6 +18,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import scaled_deadline
 
 from ._daemon_helpers import kill_process
 
@@ -67,7 +68,7 @@ def _ancestry() -> str:
 
 
 def _wait_until(predicate, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         if predicate():
             return True
@@ -141,7 +142,7 @@ def _orphan_with_stale_parent() -> tuple[process.RunningChild, int, psutil.Proce
 
 def _recycle(pid: int) -> process.RunningChild | None:
     """Spawn processes until one is handed `pid`; release the others at once."""
-    deadline = time.monotonic() + _RECYCLE_BUDGET_SECS
+    deadline = scaled_deadline(_RECYCLE_BUDGET_SECS)
     while time.monotonic() < deadline:
         candidate = process.Popen(
             ["ping", "-n", "120", "127.0.0.1"],

@@ -1,0 +1,14 @@
+{
+  "_comment": "GEN-046 version-gated feature-flag promotion & GC manifest (checked by ci/version_ratchet.py). Once Cargo.toml/pyproject.toml reaches promote_at, CI fails until the flag is promoted to always-on or removed and its entry is deleted.",
+  "feature_gates": [
+    {
+      "id": "CLUD_EXPERIMENTAL_DAEMON",
+      "introduced_at": "2.8.0",
+      "promote_at": "2.9.0",
+      "owner_issue": "talos-hq/clud#3551",
+      "paths": [
+        "crates/clud-bin/src/daemon/types.rs"
+      ]
+    }
+  ]
+}

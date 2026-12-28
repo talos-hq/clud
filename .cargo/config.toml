@@ -1,0 +1,4 @@
+# RUST-042 (forge-ci/soldr#5346): fleet-wide global `--cfg tokio_unstable` so
+# third-party crates share identical rustc/zccache keys across sister repos.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

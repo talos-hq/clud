@@ -1276,24 +1276,41 @@ fn flush_pending_user_input(
     }
 }
 
+struct UserInputPipeline<'a> {
+    observer: &'a mut F3Observer,
+    paste: &'a mut BracketedPasteNormalizer,
+    mouse: &'a mut crate::toast::mouse::MouseFilter,
+    toast_input: Option<&'a crate::toast::compositor::ToastInput>,
+    toast_hub: Option<&'a crate::toast::ToastHub>,
+    ctrl_v: crate::paste_image::CtrlVExpandOptions,
+    clipboard_format: crate::paste_image::ClipboardPasteFormat,
+}
+
+struct UserInputChunk<'a> {
+    chunk: &'a [u8],
+    source: &'a str,
+}
+
 /// Issue #1350: the single post-read pipeline shared by the byte-stream
 /// stdin arm and the `console_input` / drag-drop (`extra_rx`) arm, so the
 /// two input sources cannot drift apart again: paste + toast mouse filter,
 /// toast side effects, the PTY write, then F3 voice-hotkey observation.
-#[allow(clippy::too_many_arguments)]
 fn forward_user_input<H: InteractiveHooks>(
     process: &NativePtyProcess,
     hooks: &mut H,
-    observer: &mut F3Observer,
-    paste: &mut BracketedPasteNormalizer,
-    mouse: &mut crate::toast::mouse::MouseFilter,
-    toast_input: Option<&crate::toast::compositor::ToastInput>,
-    toast_hub: Option<&crate::toast::ToastHub>,
-    chunk: &[u8],
-    source: &str,
-    ctrl_v: crate::paste_image::CtrlVExpandOptions,
-    clipboard_format: crate::paste_image::ClipboardPasteFormat,
+    pipeline: UserInputPipeline<'_>,
+    input: UserInputChunk<'_>,
 ) {
+    let UserInputPipeline {
+        observer,
+        paste,
+        mouse,
+        toast_input,
+        toast_hub,
+        ctrl_v,
+        clipboard_format,
+    } = pipeline;
+    let UserInputChunk { chunk, source } = input;
     let targets = toast_input.map(|input| ToastHitTargets {
         gear: input.gear_rect(),
         close: input.close_rect(),
@@ -1871,15 +1888,16 @@ impl PumpInputState {
         forward_user_input(
             process,
             hooks,
-            &mut self.observer,
-            &mut self.paste,
-            &mut self.mouse,
-            self.toast_input.as_deref(),
-            self.toast_hub.as_deref(),
-            chunk,
-            source,
-            ctrl_v,
-            self.paste_options.clipboard_format,
+            UserInputPipeline {
+                observer: &mut self.observer,
+                paste: &mut self.paste,
+                mouse: &mut self.mouse,
+                toast_input: self.toast_input.as_deref(),
+                toast_hub: self.toast_hub.as_deref(),
+                ctrl_v,
+                clipboard_format: self.paste_options.clipboard_format,
+            },
+            UserInputChunk { chunk, source },
         );
     }
 

@@ -18,4 +18,7 @@ else
     echo "push: could not find .venv/{Scripts,bin}/python after uv sync" >&2
     exit 1
 fi
+# PIPE-001: Stop-the-Line pre-push pipeline circuit-breaker (CB-1..CB-6).
+"$VENV_PY" -m ci.push_pipeline_guard "$@"
+export CLUD_PIPELINE_GUARD_CHECKED=1
 exec "$VENV_PY" -m ci.push "$@"

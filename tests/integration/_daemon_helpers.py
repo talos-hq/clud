@@ -24,7 +24,7 @@ import psutil
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-from tests._timeouts import scale, scaled
+from tests._timeouts import scale, scaled, scaled_float
 
 
 def copy_launcher(src: Path, dest: Path, *, attempts: int = 12, delay: float = 0.25) -> Path:
@@ -648,9 +648,9 @@ def _wait_for_recorded_process_exit(recorded: psutil.Process | None) -> str:
     if recorded is None:
         return "no verified handle retained before stop"
     try:
-        recorded.wait(timeout=5)
+        recorded.wait(timeout=scaled_float(5))
     except psutil.TimeoutExpired:
-        return "TimeoutExpired after 5s"
+        return f"TimeoutExpired after {scaled_float(5):g}s"
     except psutil.Error as error:
         # The final identity check remains authoritative, including access denial.
         return f"raised {error!r}"

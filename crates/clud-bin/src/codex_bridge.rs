@@ -1507,16 +1507,14 @@ fn route_messages(
     if matches!(config.gateway_mode, GatewayMode::Unified(_)) {
         serve_unified_messages(
             stream,
-            config,
-            connection.shutdown,
-            connection.conversations,
-            &body,
-            streaming,
-            conversation_key,
-            &parsed.headers,
-            log,
-            connection.cache_health,
-            None,
+            connection,
+            UnifiedMessagesRequest {
+                body: &body,
+                streaming,
+                conversation_key,
+                headers: &parsed.headers,
+                chat: None,
+            },
         );
     } else {
         serve_codex_discovery_messages(
@@ -1611,19 +1609,17 @@ fn route_chat_completions(
     }
     serve_unified_messages(
         stream,
-        config,
-        connection.shutdown,
-        connection.conversations,
-        &translated,
-        streaming,
-        conversation_key,
-        &parsed.headers,
-        log,
-        connection.cache_health,
-        Some(ChatTranslation {
-            model: &model,
-            dialect: ClientDialect::OpenAi,
-        }),
+        connection,
+        UnifiedMessagesRequest {
+            body: &translated,
+            streaming,
+            conversation_key,
+            headers: &parsed.headers,
+            chat: Some(ChatTranslation {
+                model: &model,
+                dialect: ClientDialect::OpenAi,
+            }),
+        },
     );
 }
 
@@ -1708,19 +1704,17 @@ fn route_generate_content(
     let translated = serde_json::to_vec(&translated).unwrap_or_default();
     serve_unified_messages(
         stream,
-        config,
-        connection.shutdown,
-        connection.conversations,
-        &translated,
-        call.stream,
-        conversation_key,
-        &parsed.headers,
-        log,
-        connection.cache_health,
-        Some(ChatTranslation {
-            model: call.model,
-            dialect: ClientDialect::Gemini,
-        }),
+        connection,
+        UnifiedMessagesRequest {
+            body: &translated,
+            streaming: call.stream,
+            conversation_key,
+            headers: &parsed.headers,
+            chat: Some(ChatTranslation {
+                model: call.model,
+                dialect: ClientDialect::Gemini,
+            }),
+        },
     );
 }
 
@@ -1800,19 +1794,17 @@ fn route_responses(
     let translated = serde_json::to_vec(&translated).unwrap_or_default();
     serve_unified_messages(
         stream,
-        config,
-        connection.shutdown,
-        connection.conversations,
-        &translated,
-        streaming,
-        conversation_key,
-        &parsed.headers,
-        log,
-        connection.cache_health,
-        Some(ChatTranslation {
-            model: &model,
-            dialect: ClientDialect::Responses,
-        }),
+        connection,
+        UnifiedMessagesRequest {
+            body: &translated,
+            streaming,
+            conversation_key,
+            headers: &parsed.headers,
+            chat: Some(ChatTranslation {
+                model: &model,
+                dialect: ClientDialect::Responses,
+            }),
+        },
     );
 }
 
@@ -1978,19 +1970,17 @@ fn route_completions(
     let translated = serde_json::to_vec(&translated).unwrap_or_default();
     serve_unified_messages(
         stream,
-        config,
-        connection.shutdown,
-        connection.conversations,
-        &translated,
-        streaming,
-        conversation_key,
-        &parsed.headers,
-        log,
-        connection.cache_health,
-        Some(ChatTranslation {
-            model: &model,
-            dialect: ClientDialect::Completions,
-        }),
+        connection,
+        UnifiedMessagesRequest {
+            body: &translated,
+            streaming,
+            conversation_key,
+            headers: &parsed.headers,
+            chat: Some(ChatTranslation {
+                model: &model,
+                dialect: ClientDialect::Completions,
+            }),
+        },
     );
 }
 
@@ -3064,21 +3054,35 @@ fn mark_auth_recheck(
     }
 }
 
+struct UnifiedMessagesRequest<'a> {
+    body: &'a [u8],
+    streaming: bool,
+    conversation_key: &'a ConversationKey,
+    headers: &'a [(String, String)],
+    chat: Option<ChatTranslation<'a>>,
+}
+
 /// Route one unified request before the legacy Codex translator sees it.
-#[allow(clippy::too_many_arguments)]
 fn serve_unified_messages(
     stream: &mut BridgeSocket,
-    config: &BridgeConfig,
-    shutdown: &AtomicBool,
-    conversations: &ConversationStore,
-    body: &[u8],
-    streaming: bool,
-    conversation_key: &ConversationKey,
-    headers: &[(String, String)],
-    log: Option<&SharedBridgeLog>,
-    cache_health: &SharedCacheHealth,
-    chat: Option<ChatTranslation<'_>>,
+    connection: &ConnectionContext<'_>,
+    req: UnifiedMessagesRequest<'_>,
 ) {
+    let ConnectionContext {
+        config,
+        shutdown,
+        conversations,
+        log,
+        cache_health,
+        ..
+    } = *connection;
+    let UnifiedMessagesRequest {
+        body,
+        streaming,
+        conversation_key,
+        headers,
+        chat,
+    } = req;
     let GatewayMode::Unified(unified) = &config.gateway_mode else {
         unreachable!("unified request dispatch is guarded by the caller");
     };
@@ -3201,21 +3205,7 @@ fn dispatch_unified_messages(
                         write_provider_fault(stream, attempt.route);
                         return;
                     }
-                    return finish_without_failover(
-                        stream,
-                        turn.config,
-                        turn.unified,
-                        turn.conversations,
-                        turn.conversation_key,
-                        turn.headers,
-                        &payload,
-                        attempt.route,
-                        turn.selected_route,
-                        turn.shutdown,
-                        turn.cache_health,
-                        turn.redaction,
-                        turn.chat,
-                    );
+                    return finish_without_failover(stream, turn, &payload, attempt.route);
                 };
                 warn_route_exhausted(
                     &turn.config.status_usage,
@@ -3442,24 +3432,26 @@ fn dispatch_unified_attempt(
     let (config, unified) = (turn.config, turn.unified);
     match attempt.provider {
         ModelProvider::Claude => serve_unified_anthropic_proxy(
-            config,
             stream,
-            turn.conversations,
-            turn.conversation_key,
-            ConversationRoute::Claude,
-            turn.selected_route,
-            &unified.anthropic_base_url,
-            "/v1/messages",
-            payload,
-            turn.headers,
-            None,
-            config.stream_idle_timeout,
-            turn.shutdown,
-            probe,
-            turn.cache_health,
-            &config.status_usage,
-            turn.redaction,
-            turn.chat,
+            UnifiedAnthropicProxyRequest {
+                config,
+                conversations: turn.conversations,
+                conversation_key: turn.conversation_key,
+                route: ConversationRoute::Claude,
+                selected_route: turn.selected_route,
+                base_url: &unified.anthropic_base_url,
+                path: "/v1/messages",
+                body: payload,
+                headers: turn.headers,
+                injected_api_key: None,
+                idle_timeout: config.stream_idle_timeout,
+                shutdown: turn.shutdown,
+                probe,
+                cache_health: turn.cache_health,
+                status_usage: &config.status_usage,
+                redaction: turn.redaction,
+                chat: turn.chat,
+            },
         ),
         provider @ (ModelProvider::DeepSeek | ModelProvider::Kimi | ModelProvider::OpenRouter)
             if unified.route_for(provider).is_some() =>
@@ -3471,24 +3463,26 @@ fn dispatch_unified_attempt(
             // it owns the request path.
             let routed = unified.routed_body(provider, payload);
             serve_unified_anthropic_proxy(
-                config,
                 stream,
-                turn.conversations,
-                turn.conversation_key,
-                attempt.route,
-                turn.selected_route,
-                &route.base_url,
-                "/v1/messages",
-                routed.as_deref().unwrap_or(payload),
-                turn.headers,
-                Some(&route.api_key),
-                config.stream_idle_timeout,
-                turn.shutdown,
-                probe,
-                turn.cache_health,
-                &config.status_usage,
-                turn.redaction,
-                turn.chat,
+                UnifiedAnthropicProxyRequest {
+                    config,
+                    conversations: turn.conversations,
+                    conversation_key: turn.conversation_key,
+                    route: attempt.route,
+                    selected_route: turn.selected_route,
+                    base_url: &route.base_url,
+                    path: "/v1/messages",
+                    body: routed.as_deref().unwrap_or(payload),
+                    headers: turn.headers,
+                    injected_api_key: Some(&route.api_key),
+                    idle_timeout: config.stream_idle_timeout,
+                    shutdown: turn.shutdown,
+                    probe,
+                    cache_health: turn.cache_health,
+                    status_usage: &config.status_usage,
+                    redaction: turn.redaction,
+                    chat: turn.chat,
+                },
             )
         }
         ModelProvider::Codex if unified.codex_available && turn.chat.is_some() => {
@@ -3503,17 +3497,19 @@ fn dispatch_unified_attempt(
             // pre-commit 429/5xx/exhausted failures.
             serve_messages(
                 stream,
-                config,
-                turn.shutdown,
-                turn.conversations,
-                payload,
-                turn.streaming,
-                turn.conversation_key,
-                Some(turn.selected_route),
-                turn.log,
-                turn.cache_health,
-                turn.redaction,
-                probe,
+                ServeMessagesRequest {
+                    config,
+                    shutdown: turn.shutdown,
+                    conversations: turn.conversations,
+                    body: payload,
+                    streaming: turn.streaming,
+                    conversation_key: turn.conversation_key,
+                    unified_route: Some(turn.selected_route),
+                    log: turn.log,
+                    cache_health: turn.cache_health,
+                    redaction: turn.redaction,
+                    probe,
+                },
             )
         }
         // Only a registry provider whose key this launch lacks, or Codex
@@ -3605,22 +3601,25 @@ fn warn_route_exhausted(
 
 /// Replay the last attempt with probing disabled so the client sees the real
 /// upstream response. Only reached once the ladder is spent.
-#[allow(clippy::too_many_arguments)]
 fn finish_without_failover(
     stream: &mut BridgeSocket,
-    config: &BridgeConfig,
-    unified: &UnifiedGatewayConfig,
-    conversations: &ConversationStore,
-    conversation_key: &ConversationKey,
-    headers: &[(String, String)],
+    turn: &UnifiedTurn<'_>,
     payload: &[u8],
     route: ConversationRoute,
-    selected_route: ConversationRoute,
-    shutdown: &AtomicBool,
-    cache_health: &SharedCacheHealth,
-    redaction: Option<&SharedSession>,
-    chat: Option<ChatTranslation<'_>>,
 ) {
+    let UnifiedTurn {
+        config,
+        unified,
+        conversations,
+        conversation_key,
+        headers,
+        selected_route,
+        shutdown,
+        cache_health,
+        redaction,
+        chat,
+        ..
+    } = *turn;
     let direct = match route {
         ConversationRoute::DeepSeek => unified.route_for(ModelProvider::DeepSeek),
         ConversationRoute::Kimi => unified.route_for(ModelProvider::Kimi),
@@ -3639,24 +3638,26 @@ fn finish_without_failover(
     };
     let routed = unified.routed_body(provider, payload);
     serve_unified_anthropic_proxy(
-        config,
         stream,
-        conversations,
-        conversation_key,
-        route,
-        selected_route,
-        base_url,
-        "/v1/messages",
-        routed.as_deref().unwrap_or(payload),
-        headers,
-        key,
-        config.stream_idle_timeout,
-        shutdown,
-        false,
-        cache_health,
-        &config.status_usage,
-        redaction,
-        chat,
+        UnifiedAnthropicProxyRequest {
+            config,
+            conversations,
+            conversation_key,
+            route,
+            selected_route,
+            base_url,
+            path: "/v1/messages",
+            body: routed.as_deref().unwrap_or(payload),
+            headers,
+            injected_api_key: key,
+            idle_timeout: config.stream_idle_timeout,
+            shutdown,
+            probe: false,
+            cache_health,
+            status_usage: &config.status_usage,
+            redaction,
+            chat,
+        },
     );
 }
 
@@ -3833,17 +3834,19 @@ fn serve_codex_discovery_messages(
     let rewritten = serde_json::to_vec(&request).unwrap_or_default();
     serve_messages(
         stream,
-        config,
-        shutdown,
-        conversations,
-        &rewritten,
-        streaming,
-        conversation_key,
-        None,
-        log,
-        cache_health,
-        None,
-        false,
+        ServeMessagesRequest {
+            config,
+            shutdown,
+            conversations,
+            body: &rewritten,
+            streaming,
+            conversation_key,
+            unified_route: None,
+            log,
+            cache_health,
+            redaction: None,
+            probe: false,
+        },
     );
 }
 
@@ -3863,27 +3866,40 @@ fn codex_discovery_wire_model(
     )
 }
 
+pub(super) struct ServeMessagesRequest<'a> {
+    pub(super) config: &'a BridgeConfig,
+    pub(super) shutdown: &'a AtomicBool,
+    pub(super) conversations: &'a ConversationStore,
+    pub(super) body: &'a [u8],
+    pub(super) streaming: bool,
+    pub(super) conversation_key: &'a ConversationKey,
+    pub(super) unified_route: Option<ConversationRoute>,
+    pub(super) log: Option<&'a SharedBridgeLog>,
+    pub(super) cache_health: &'a SharedCacheHealth,
+    pub(super) redaction: Option<&'a SharedSession>,
+    pub(super) probe: bool,
+}
+
 /// Serve one `POST /v1/messages`.
 ///
 /// The status is chosen only while nothing has been written. Once the writer
 /// has emitted a frame the response is committed, so a later failure is
 /// reported in-band by the translator's own `error` event (already appended by
 /// the pipeline) and the chunked body is simply terminated.
-#[allow(clippy::too_many_arguments)]
-fn serve_messages(
-    stream: &mut BridgeSocket,
-    config: &BridgeConfig,
-    shutdown: &AtomicBool,
-    conversations: &ConversationStore,
-    body: &[u8],
-    streaming: bool,
-    conversation_key: &ConversationKey,
-    unified_route: Option<ConversationRoute>,
-    log: Option<&SharedBridgeLog>,
-    cache_health: &SharedCacheHealth,
-    redaction: Option<&SharedSession>,
-    probe: bool,
-) -> ProxyOutcome {
+fn serve_messages(stream: &mut BridgeSocket, req: ServeMessagesRequest<'_>) -> ProxyOutcome {
+    let ServeMessagesRequest {
+        config,
+        shutdown,
+        conversations,
+        body,
+        streaming,
+        conversation_key,
+        unified_route,
+        log,
+        cache_health,
+        redaction,
+        probe,
+    } = req;
     let redacted = match redact_request(body, redaction) {
         Ok(body) => body,
         Err(_) => {

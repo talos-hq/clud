@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES = [
     ROOT / ".github" / "workflows" / "ci.yml",
     ROOT / "docs" / "architecture" / "ci.md",
+    ROOT / "AGENTS.md",
     ROOT / "CLAUDE.md",
 ]
 STALE_CLAIM = re.compile(

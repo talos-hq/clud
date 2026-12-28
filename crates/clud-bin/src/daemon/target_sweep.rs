@@ -134,14 +134,11 @@ fn read_sentinel(path: &std::path::Path) -> Option<SystemTime> {
 }
 
 fn write_sentinel(path: &std::path::Path, now: SystemTime) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let secs = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| std::io::Error::other("system clock before UNIX epoch"))?
         .as_secs();
-    fs::write(path, secs.to_string())
+    super::io_helpers::write_bytes_atomic(path, secs.to_string().as_bytes())
 }
 
 #[cfg(test)]

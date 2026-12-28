@@ -10,7 +10,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-from tests._timeouts import scaled
+from tests._timeouts import poll_until, scaled, scaled_deadline, scaled_float
 
 from . import _daemon_helpers
 from ._daemon_helpers import (
@@ -35,7 +35,7 @@ def wait_for_ctrl_c_profile(
     read_metadata: Callable[[], dict], timeout: float = 10.0
 ) -> tuple[dict, dict] | None:
     """Poll one nonblocking metadata read per turn within a single deadline."""
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         try:
             metadata = read_metadata()
@@ -163,7 +163,7 @@ def test_wait_for_ctrl_c_profile_respects_one_deadline_for_absent_metadata() -> 
         timeout=0.05,
     )
     assert result is None
-    assert time.monotonic() - started < 0.25
+    assert time.monotonic() - started < scaled_float(0.25)
 
 
 def test_ctrl_c_metadata_diagnostics_identifies_retired_snapshot(tmp_path: Path) -> None:
@@ -535,7 +535,10 @@ class TestDaemonManagedSessionFlags:
 
         try:
             session_id = read_session_id(proc)
-            time.sleep(0.5)
+            assert poll_until(
+                lambda: session_metadata(state_dir, session_id).get("root_pid") is not None,
+                timeout=5.0,
+            ), "worker root_pid never recorded before detach signal"
             if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
@@ -605,7 +608,12 @@ class TestDaemonManagedSessionFlags:
             session_id = ""
             try:
                 session_id = read_session_id(proc)
-                time.sleep(0.5)
+                assert poll_until(
+                    lambda sd=state_dir, sid=session_id: (
+                        session_metadata(sd, sid).get("root_pid") is not None
+                    ),
+                    timeout=5.0,
+                ), "worker root_pid never recorded before Ctrl-C"
                 started = time.perf_counter()
                 if IS_WINDOWS:
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -692,8 +700,8 @@ class TestDaemonManagedSessionFlags:
         assert result.returncode == 0, f"stderr: {result.stderr}"
         session_id = read_session_id_from_text(result.stderr)
 
-        deadline = time.time() + 10
-        while time.time() < deadline:
+        deadline = scaled_deadline(10)
+        while time.monotonic() < deadline:
             metadata = session_metadata(state_dir, session_id)
             if metadata["repeat_interval_secs"] == 1:
                 break
@@ -742,7 +750,16 @@ class TestDaemonManagedSessionFlags:
 
         try:
             wait_for_exit(proc, timeout=10)
-            time.sleep(1.0)
+
+            def _first_attach_registered() -> bool:
+                if first_attach.poll() is not None:
+                    return True
+                try:
+                    return session_metadata(state_dir, session_id).get("background") is False
+                except (AssertionError, FileNotFoundError, json.JSONDecodeError, OSError):
+                    return False
+
+            assert poll_until(_first_attach_registered, timeout=5.0, interval=0.05)
             assert first_attach.poll() is None
 
             second_attach = process.run(
@@ -793,7 +810,10 @@ class TestDaemonManagedSessionFlags:
 
         try:
             session_id = read_session_id(proc)
-            time.sleep(0.5)
+            assert poll_until(
+                lambda: session_metadata(state_dir, session_id).get("root_pid") is not None,
+                timeout=5.0,
+            ), "worker root_pid never recorded before detach signal"
             if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:

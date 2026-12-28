@@ -60,7 +60,12 @@ EXIT_USAGE = 64
 EXIT_TIMEOUT = 124
 PAGE_SIZE = 30
 MAX_PAGES = 200
+MAX_TERMINAL_CACHE = 64
+MAX_RATE_LIMIT_BACKOFF = 300.0
 _ETAGS: dict[str, tuple[str, object]] = {}
+_TERMINAL_RUNS: dict[str, dict] = {}
+_RATE_LIMIT_UNTIL: float = 0.0
+_RATE_LIMIT_STREAK: int = 0
 _WATCH_DEADLINE: float | None = None
 MIN_INTERVAL = 30.0
 LOG_TAIL_LINES = 40
@@ -193,10 +198,8 @@ def report_failed_job(job: dict, repo: str | None) -> None:
     job_id = job.get("id") or job.get("databaseId")
     if not job_id:
         return
-    args = ["run", "view", "--job", str(job_id), "--log-failed"]
-    if repo:
-        args += ["--repo", repo]
-    code, out, err = gh(*args)
+    repo_args = ["--repo", repo] if repo else []
+    code, out, err = gh("run", "view", "--job", str(job_id), "--log-failed", *repo_args)  # ci-lint: allow GHAPI-001 terminal-only failed-step log fetch on exit
     tail = log_tail(out) if code == 0 else ""
     if tail:
         print(f"  --- last {LOG_TAIL_LINES} lines of the failed-step log ---")
@@ -232,6 +235,113 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return ns
 
 
+def _parse_repo_target(repo: str) -> tuple[str | None, str]:
+    """Split an optional GitHub Enterprise hostname prefix from `owner/repo`."""
+    parts = repo.split("/")
+    if len(parts) == 3:
+        return parts[0], "/".join(parts[1:])
+    return None, repo
+
+
+def _record_rate_limit_backoff(
+    status: int, headers: dict[str, str], err: str, body: str = ""
+) -> bool:
+    """Detect HTTP 403/429 rate-limit signals and advance bounded backoff."""
+    global _RATE_LIMIT_UNTIL, _RATE_LIMIT_STREAK
+    lower_headers = {k.lower(): v.strip() for k, v in headers.items()}
+    remaining = lower_headers.get("x-ratelimit-remaining", "")
+    low_text = f"{err}\n{body}".lower()
+    rate_limited = (
+        status == 429
+        or (status == 403 and (remaining == "0" or "rate limit" in low_text))
+        or "rate limit exceeded" in low_text
+        or "secondary rate limit" in low_text
+    )
+    if not rate_limited:
+        return False
+    _RATE_LIMIT_STREAK += 1
+    retry_after = lower_headers.get("retry-after", "")
+    if retry_after.isdigit():
+        delay = min(MAX_RATE_LIMIT_BACKOFF, max(MIN_INTERVAL, float(retry_after)))
+    else:
+        delay = min(MAX_RATE_LIMIT_BACKOFF, MIN_INTERVAL * (2 ** min(_RATE_LIMIT_STREAK - 1, 4)))
+    _RATE_LIMIT_UNTIL = max(_RATE_LIMIT_UNTIL, time.monotonic() + delay)
+    sys.stderr.write(f"run_watch: GitHub API rate limit hit; backing off {delay:.0f}s\n")
+    return True
+
+
+def _clear_rate_limit_backoff() -> None:
+    global _RATE_LIMIT_STREAK, _RATE_LIMIT_UNTIL
+    _RATE_LIMIT_STREAK = 0
+    _RATE_LIMIT_UNTIL = 0.0
+
+
+def _cache_terminal_run(cache_key: str, normalized: dict) -> None:
+    if normalized.get("status") != "completed":
+        return
+    conclusion = normalized.get("conclusion")
+    if not isinstance(conclusion, str) or conclusion not in (
+        FAILED | {"success", "neutral", "skipped"}
+    ):
+        return
+    if len(_TERMINAL_RUNS) >= MAX_TERMINAL_CACHE and cache_key not in _TERMINAL_RUNS:
+        oldest = next(iter(_TERMINAL_RUNS))
+        _TERMINAL_RUNS.pop(oldest, None)
+    _TERMINAL_RUNS[cache_key] = dict(normalized)
+
+
+def _parse_http_response(
+    out: str, cached: tuple[str, object] | None, err: str
+) -> tuple[str | None, str | None, object | None, bool]:
+    """Parse HTTP headers/body from `gh api -i`; returns (body, etag, replay, failed)."""
+    header, _, body = out.replace("\r\n", "\n").partition("\n\n")
+    lines = header.splitlines()
+    parts = lines[0].split()
+    status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    headers = dict(line.split(":", 1) for line in lines[1:] if ":" in line)
+    if status == 304 and cached:
+        _clear_rate_limit_backoff()
+        return None, None, cached[1], False
+    if status in (403, 429) and _record_rate_limit_backoff(status, headers, err, body):
+        return None, None, None, True
+    if status != 200:
+        return None, None, None, True
+    etag = next((v.strip() for k, v in headers.items() if k.lower() == "etag"), None)
+    return body, etag, None, False
+
+
+def _decode_api_response(
+    cache_key: str,
+    broker: bool,
+    cached: tuple[str, object] | None,
+    result: tuple[int, str, str],
+) -> object | None:
+    code, out, err = result
+    if "clud: gh read broker: rate-limit reserve" in err:
+        return None
+    if not broker and out.startswith("HTTP/"):
+        body, etag, replay, failed = _parse_http_response(out, cached, err)
+        if replay is not None:
+            return replay
+        if failed or body is None:
+            return None
+    else:
+        body, etag = out, None
+        if code != 0 and _record_rate_limit_backoff(403, {}, err, body):
+            return None
+    if code != 0:
+        sys.stderr.write(f"run_watch: REST page unavailable: {err.strip()[:300]}\n")
+        return None
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    _clear_rate_limit_backoff()
+    if etag:
+        _ETAGS[cache_key] = (etag, data)
+    return data
+
+
 def api_get(path: str, hostname: str | None = None) -> object | None:
     """Fetch one conditional REST page, using the session broker when present."""
     broker = os.environ.get("CLUD_GH_READ_BROKER") == "1" and bool(
@@ -239,52 +349,39 @@ def api_get(path: str, hostname: str | None = None) -> object | None:
     )
     cache_key = f"{hostname or 'github.com'}:{path}"
     cached = _ETAGS.get(cache_key)
-    args = ["api", path] if broker else ["api", "-i", path]
+    api_args = [path] if broker else ["-i", path]
     if hostname:
-        args += ["--hostname", hostname]
+        api_args += ["--hostname", hostname]
     if not broker and cached:
-        args += ["-H", f"If-None-Match: {cached[0]}"]
-    code, out, err = gh(*args)
-    if "clud: gh read broker: rate-limit reserve" in err:
-        return None
-    if not broker and out.startswith("HTTP/"):
-        header, _, body = out.replace("\r\n", "\n").partition("\n\n")
-        lines = header.splitlines()
-        parts = lines[0].split()
-        status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-        if status == 304 and cached:
-            return cached[1]
-        if status != 200:
-            return None
-        headers = dict(line.split(":", 1) for line in lines[1:] if ":" in line)
-        etag = next((v.strip() for k, v in headers.items() if k.lower() == "etag"), None)
-    else:
-        body, etag = out, None
-    if code != 0:
-        sys.stderr.write(f"run_watch: job page unavailable: {err.strip()[:300]}\n")
-        return None
-    try:
-        data = json.loads(body)
-    except json.JSONDecodeError:
-        return None
-    if etag:
-        _ETAGS[cache_key] = (etag, data)
-    return data
+        api_args += ["-H", f"If-None-Match: {cached[0]}"]
+    return _decode_api_response(cache_key, broker, cached, gh("api", *api_args))
 
 
 def run_metadata(run_id: int, repo: str | None) -> dict | None:
-    args = ["run", "view", str(run_id), "--json", "status,conclusion,attempt,url,event"]
-    if repo:
-        args += ["--repo", repo]
-    code, out, err = gh(*args)
-    if code != 0 or "clud: gh read broker: rate-limit reserve" in err:
-        sys.stderr.write(f"run_watch: run metadata unavailable: {err.strip()[:300]}\n")
+    """Read workflow run metadata via conditional brokered REST GET (`GHAPI-001`)."""
+    resolved_repo = repo or resolve_repo()
+    if not resolved_repo:
         return None
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
+    cache_key = f"{resolved_repo}:{run_id}"
+    cached_terminal = _TERMINAL_RUNS.get(cache_key)
+    if cached_terminal is not None:
+        return dict(cached_terminal)
+    hostname, owner_repo = _parse_repo_target(resolved_repo)
+    path = f"repos/{owner_repo}/actions/runs/{run_id}"
+    data = api_get(path, hostname) if hostname else api_get(path)
+    if not isinstance(data, dict):
         return None
-    return data if isinstance(data, dict) else None
+    conclusion = data.get("conclusion")
+    attempt = data.get("run_attempt") if "run_attempt" in data else data.get("attempt")
+    normalized = {
+        "status": data.get("status"),
+        "conclusion": "" if conclusion is None else conclusion,
+        "attempt": attempt,
+        "url": data.get("html_url") or data.get("url") or "",
+        "event": data.get("event") or "",
+    }
+    _cache_terminal_run(cache_key, normalized)
+    return normalized
 
 
 def valid_job(job: object, seen: set[int]) -> bool:
@@ -443,10 +540,8 @@ def report_terminal(
     for job in failed[:MAX_FAILED_REPORTS]:
         report_failed_job(job, repo)
     if cancel_requested and run.get("status") != "completed":
-        cancel = ["run", "cancel", str(run_id)]
-        if repo:
-            cancel += ["--repo", repo]
-        code, _, err = gh(*cancel)
+        cancel_extra = ["--repo", repo] if repo else []
+        code, _, err = gh("run", "cancel", str(run_id), *cancel_extra)
         if code == 0:
             print(f"cancelled run {run_id}")
         else:
@@ -490,7 +585,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"TIMEOUT run {ns.run_id}: watch deadline reached; re-run with the same arguments"
             )
             return EXIT_TIMEOUT
-        time.sleep(min(ns.interval, max(1.0, deadline - time.monotonic())))
+        wait_secs = max(ns.interval, _RATE_LIMIT_UNTIL - time.monotonic())
+        time.sleep(min(wait_secs, max(1.0, deadline - time.monotonic())))
 
 
 if __name__ == "__main__":

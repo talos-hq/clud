@@ -276,6 +276,9 @@ platform-code     = [
 
 [publish]
 pypi = { auth = "oidc", environment = "pypi", mode = "mock" }
+
+[publish.release]
+channels = ["github-release", "pypi"]
 # The default-branch writer flow: `cache = "write"` marks it as a writer, and
 # `pre-prune = true` is what waives the lockfile-change peak in CACHE-004.
 # Without it the peak doubles a 9.3 GiB steady state and the declared shape
@@ -345,6 +348,20 @@ expires = "2027-06-23"
 
 # Non-ci.yml release/installer workflows have no `precheck` job; their macOS
 # attestation/verification lanes are gated on release tags and inputs.
+[[exceptions]]
+rule    = "CACHE-038"
+path    = ".github/workflows/_build-target.yml"
+reason  = "jobs.build uses dynamic pool-select runs-on but sets an explicit per-target cache-key-suffix (build-<target>), disjoint from ci.yml jobs.lint (lint-nightly)"
+issue   = "https://github.com/talos-hq/clud/issues/3551"
+expires = "2027-06-23"
+
+[[exceptions]]
+rule    = "CACHE-038"
+path    = ".github/workflows/ci.yml"
+reason  = "jobs.lint uses dynamic pool-select runs-on but sets an explicit cache-key-suffix (lint-nightly), disjoint from _build-target.yml jobs.build (build-<target>)"
+issue   = "https://github.com/talos-hq/clud/issues/3551"
+expires = "2027-06-23"
+
 [[exceptions]]
 rule    = "GEN-002"
 path    = ".github/workflows/auto-release.yml"

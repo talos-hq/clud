@@ -11,6 +11,7 @@ import psutil
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_deadline
 
 from ._daemon_helpers import (
     kill_process,
@@ -24,8 +25,8 @@ pytestmark = pytest.mark.integration
 
 def _read_daemon_info(state_dir: Path, timeout: float = 10.0) -> dict:
     info_path = state_dir / "daemon.json"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = scaled_deadline(timeout)
+    while time.monotonic() < deadline:
         if info_path.is_file():
             try:
                 return json.loads(info_path.read_text(encoding="utf-8"))
@@ -185,7 +186,7 @@ def test_daemon_stop_falls_back_when_old_daemon_rejects_shutdown(
         text=True,
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = scaled_deadline(10)
         while not port_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert port_file.exists(), "fake daemon failed to start"

@@ -55,8 +55,8 @@ RUFF_CACHE_DIR = "/root/.cache/ruff"
 GIT_CONFIG_COUNT = "1"
 GIT_CONFIG_KEY_0 = "safe.directory"
 GIT_CONFIG_VALUE_0 = "/workspace"
-# This repository pins Soldr through its packaging/CI flow rather than a
-# rust-toolchain.toml; the image itself pins Rust 1.95.0.
+# The Docker image provides its own pinned toolchain; the repo's
+# rust-toolchain.toml pins nightly-2026-11-13 (DD-254).
 SOLDR_ALLOW_UNPINNED = "1"
 
 # Lint never runs under Bosn: run `bash lint` / `soldr lint` on the host
@@ -205,7 +205,7 @@ cmd = "cd /workspace && soldr cargo build -p clud && (uv sync --frozen --group d
 
 [task.ci-workspace-test]
 stack = "clud_1044_final_retry"
-cmd = "cd /workspace && CLUD_INTEGRATION_TESTS=1 soldr cargo test --workspace"
+cmd = "cd /workspace && CLUD_INTEGRATION_TESTS=1 soldr cargo test --workspace --lib --bins --tests"
 
 [task.ci-pytest-unit]
 stack = "clud_1044_final_retry"

@@ -94,14 +94,16 @@ def env(watcher, tmp_path, monkeypatch):
 def run(watcher, env, *, timeout=600, no_checks_grace=60, require=None):
     with pytest.raises(SystemExit) as exc:
         watcher.watch(
-            4409,
-            "forge-ci/soldr",
-            20,
-            timeout,
-            require,
-            opts(watcher),
-            env["log"],
-            no_checks_grace=no_checks_grace,
+            watcher.WatchConfig(
+                4409,
+                "forge-ci/soldr",
+                20,
+                timeout,
+                require,
+                opts(watcher),
+                env["log"],
+                no_checks_grace=no_checks_grace,
+            )
         )
     return exc.value.code
 

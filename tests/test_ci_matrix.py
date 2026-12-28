@@ -1512,7 +1512,7 @@ def test_forge_env_node_cache_domain_is_wired_into_lint_and_builds() -> None:
 
 
 def test_excluded_manifests_own_lean_dev_and_test_profiles() -> None:
-    """#3175/#3482 B4: root and excluded manifests declare lean dev/test debuginfo."""
+    """#3175/#3482/#3551: root inherits test from dev (RUST-041); excluded keep lean profiles."""
     import tomllib
 
     repo_root = CI_YML.parents[2]
@@ -1521,7 +1521,11 @@ def test_excluded_manifests_own_lean_dev_and_test_profiles() -> None:
         dev = manifest["profile"]["dev"]
         assert dev["debug"] == "line-tables-only", rel
         assert dev["package"]["*"]["debug"] is False, rel
-        assert manifest["profile"]["test"]["package"]["*"]["debug"] is False, rel
+        if rel == "Cargo.toml":
+            # RUST-041: Cargo's [profile.test] inherits [profile.dev]; avoid redundant overrides.
+            assert "test" not in manifest["profile"], rel
+        else:
+            assert manifest["profile"]["test"]["package"]["*"]["debug"] is False, rel
 
 
 def test_build_target_wires_webterm_companion_cache() -> None:

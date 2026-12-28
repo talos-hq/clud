@@ -38,6 +38,18 @@ BUILD_YML = (WORKFLOWS / "_build-target.yml").read_text(encoding="utf-8")
 POLICY_TEXT = attest.POLICY.read_text(encoding="utf-8")
 LINT_JOB = "ci.yml:lint"
 LINT_GATE = "rust/all/lint"
+SHIPPED_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+)
+RUST_GATES = (
+    LINT_GATE,
+    *(f"rust/{target}/{check}" for target in SHIPPED_TARGETS for check in ("clippy", "dylint")),
+)
 PY_GATES = (
     "python/all/basedpyright",
     "python/all/ruff-check",
@@ -45,7 +57,7 @@ PY_GATES = (
 )
 # The rest of the static half: shellcheck and `ci/lint.py`'s repo guards.
 STATIC_GATES = ("general/all/shellcheck", "general/all/repo-guards")
-ALL_LINT_GATES = (LINT_GATE, *PY_GATES, *STATIC_GATES)
+ALL_LINT_GATES = (*RUST_GATES, *PY_GATES, *STATIC_GATES)
 
 
 def _policy() -> Policy:
@@ -494,13 +506,13 @@ def test_a_ledger_hit_skips_the_lane_but_still_stamps_head(repo: Path) -> None:
     first = _Counting()
     assert attest.attest(["rust"], root=repo, run=first, ledger_root=ledger) == 0
     assert first.ran == ["rust"]
-    assert _stamps(repo) == {LINT_GATE: "run"}
+    assert _stamps(repo) == {gate: "run" for gate in RUST_GATES}
     _commit(repo, "README.md", "not a lane input\n", "docs only")
     assert not _stamps(repo)
     second = _Counting()
     assert attest.attest(["rust"], root=repo, run=second, ledger_root=ledger) == 0
     assert second.ran == []
-    assert _stamps(repo) == {LINT_GATE: "reused"}
+    assert _stamps(repo) == {gate: "reused" for gate in RUST_GATES}
     assert str(Repo(repo).verify().state(LINT_GATE)) == "valid"
 
 
@@ -512,7 +524,7 @@ def test_a_changed_input_misses_the_ledger(repo: Path) -> None:
     again = _Counting()
     assert attest.attest(["rust"], root=repo, run=again, ledger_root=ledger) == 0
     assert again.ran == ["rust"]
-    assert _stamps(repo) == {LINT_GATE: "run"}
+    assert _stamps(repo) == {gate: "run" for gate in RUST_GATES}
 
 
 @pytestmark_git

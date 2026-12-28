@@ -99,17 +99,19 @@ fn capture_messages(turn: &UnifiedTurn<'_>, payload: &[u8]) -> io::Result<Captur
         scope.spawn(move || {
             serve_messages(
                 &mut writer,
-                config,
-                shutdown,
-                conversations,
-                payload,
-                streaming,
-                conversation_key,
-                Some(route),
-                log,
-                cache_health,
-                redaction,
-                false,
+                ServeMessagesRequest {
+                    config,
+                    shutdown,
+                    conversations,
+                    body: payload,
+                    streaming,
+                    conversation_key,
+                    unified_route: Some(route),
+                    log,
+                    cache_health,
+                    redaction,
+                    probe: false,
+                },
             );
         });
         let mut chunk = [0; 8192];

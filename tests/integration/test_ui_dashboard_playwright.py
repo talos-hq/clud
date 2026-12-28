@@ -33,6 +33,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import scaled_float
 
 from ._daemon_helpers import copy_launcher, stop_daemon
 
@@ -73,7 +74,7 @@ def _dashboard_env(base: dict[str, str], state_dir: Path, registry_dir: Path) ->
 
 def _wait_for_dashboard_port(state_dir: Path, timeout: float = 30.0) -> int:
     """Poll daemon.json until it advertises a dashboard port."""
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled_float(timeout)
     info_path = state_dir / "daemon.json"
     while time.time() < deadline:
         if info_path.is_file():
@@ -91,14 +92,14 @@ def _wait_for_dashboard_port(state_dir: Path, timeout: float = 30.0) -> int:
 
 def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> bool:
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((host, port), timeout=scaled_float(timeout)):
             return True
     except OSError:
         return False
 
 
 def _wait_for_port_open(port: int, timeout: float = 10.0) -> None:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled_float(timeout)
     while time.time() < deadline:
         if _port_open(port):
             return

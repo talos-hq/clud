@@ -10,7 +10,6 @@ than told the server is up.
 
 from __future__ import annotations
 
-import http.client
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +17,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_http_conn
 
 pytestmark = pytest.mark.integration
 
@@ -60,7 +60,7 @@ def test_serve_health_probe_is_token_gated_and_provider_free(
         assert address.port is not None
 
         def probe(method: str, token: str | None) -> tuple[int, bytes]:
-            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
             headers = {} if token is None else {"x-api-key": token}
             connection.request(method, "/healthz", headers=headers)
             response = connection.getresponse()
@@ -86,7 +86,7 @@ def test_serve_health_probe_is_token_gated_and_provider_free(
         assert wrong_status == 401
 
         # The probe is a liveness door, not a second provider surface.
-        unrouted = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        unrouted = scaled_http_conn(address.hostname, address.port, timeout=15)
         unrouted.request("POST", "/healthz", body="{}", headers={"x-api-key": client_token})
         unrouted_response = unrouted.getresponse()
         assert unrouted_response.status == 404

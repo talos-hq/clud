@@ -14,46 +14,81 @@ pub(super) fn proxy_request_model(body: &[u8]) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn serve_unified_anthropic_proxy(
-    config: &BridgeConfig,
-    stream: &mut BridgeSocket,
-    conversations: &ConversationStore,
-    conversation_key: &ConversationKey,
-    route: ConversationRoute,
-    selected_route: ConversationRoute,
-    base_url: &str,
-    path: &str,
-    body: &[u8],
-    headers: &[(String, String)],
-    injected_api_key: Option<&str>,
-    idle_timeout: Duration,
-    shutdown: &AtomicBool,
-    probe: bool,
-    cache_health: &SharedCacheHealth,
-    status_usage: &SharedStatusUsage,
-    redaction: Option<&SharedSession>,
-    chat: Option<ChatTranslation<'_>>,
-) -> ProxyOutcome {
-    let managed_headers = match standalone_claude_headers(config, route, headers) {
-        Ok(headers) => headers,
-        Err(()) => return write_missing_upstream_credential_error(stream, chat, idle_timeout),
-    };
-    let headers = managed_headers.as_deref().unwrap_or(headers);
-    let provider = match route {
+pub(super) struct UnifiedAnthropicProxyRequest<'a> {
+    pub(super) config: &'a BridgeConfig,
+    pub(super) conversations: &'a ConversationStore,
+    pub(super) conversation_key: &'a ConversationKey,
+    pub(super) route: ConversationRoute,
+    pub(super) selected_route: ConversationRoute,
+    pub(super) base_url: &'a str,
+    pub(super) path: &'a str,
+    pub(super) body: &'a [u8],
+    pub(super) headers: &'a [(String, String)],
+    pub(super) injected_api_key: Option<&'a str>,
+    pub(super) idle_timeout: Duration,
+    pub(super) shutdown: &'a AtomicBool,
+    pub(super) probe: bool,
+    pub(super) cache_health: &'a SharedCacheHealth,
+    pub(super) status_usage: &'a SharedStatusUsage,
+    pub(super) redaction: Option<&'a SharedSession>,
+    pub(super) chat: Option<ChatTranslation<'a>>,
+}
+
+fn anthropic_usage_provider(route: ConversationRoute) -> AnthropicUsageProvider {
+    match route {
         ConversationRoute::Claude => AnthropicUsageProvider::Claude,
         ConversationRoute::DeepSeek => AnthropicUsageProvider::DeepSeek,
         ConversationRoute::Kimi => AnthropicUsageProvider::Kimi,
         ConversationRoute::OpenRouter => AnthropicUsageProvider::OpenRouter,
         ConversationRoute::Codex => unreachable!("Codex does not use the Anthropic proxy"),
+    }
+}
+
+fn finish_proxy_heartbeat(
+    heartbeat: Option<crate::cache_heartbeat::Flight<'_>>,
+    outcome: &ProxyOutcome,
+    req: &UnifiedAnthropicProxyRequest<'_>,
+    body: &[u8],
+    headers: &[(String, String)],
+) {
+    let Some(flight) = heartbeat else {
+        return;
     };
-    let cached_body = ingress_cached_body(body, route, chat);
-    let body = cached_body.as_deref().unwrap_or(body);
+    let succeeded = matches!(outcome, ProxyOutcome::Committed { status } if *status < 400);
+    let target = succeeded
+        .then(|| {
+            heartbeat_replay(
+                req.base_url,
+                req.path,
+                body,
+                headers,
+                req.injected_api_key,
+                req.redaction,
+            )
+        })
+        .flatten();
+    let _ = flight.finish(target, Instant::now());
+}
+
+pub(super) fn serve_unified_anthropic_proxy(
+    stream: &mut BridgeSocket,
+    req: UnifiedAnthropicProxyRequest<'_>,
+) -> ProxyOutcome {
+    let managed_headers = match standalone_claude_headers(req.config, req.route, req.headers) {
+        Ok(headers) => headers,
+        Err(()) => {
+            return write_missing_upstream_credential_error(stream, req.chat, req.idle_timeout)
+        }
+    };
+    let headers = managed_headers.as_deref().unwrap_or(req.headers);
+    let provider = anthropic_usage_provider(req.route);
+    let cached_body = ingress_cached_body(req.body, req.route, req.chat);
+    let body = cached_body.as_deref().unwrap_or(req.body);
     let model = proxy_request_model(body);
     // #1529: the advisor is an Anthropic server tool that no compat upstream
     // runs. Its two halves travel together or not at all.
     let stripped;
-    let (body, headers) = if route == ConversationRoute::Claude {
+    let (body, headers) = if req.route == ConversationRoute::Claude {
         (body, headers)
     } else {
         stripped = strip_advisor_capability(body, headers);
@@ -61,65 +96,67 @@ pub(super) fn serve_unified_anthropic_proxy(
     };
     let mut outcome = ProxyOutcome::local(500);
     // #2046: compat routes get an out-of-band cache heartbeat while idle.
-    let heartbeat = (route != ConversationRoute::Claude && path == "/v1/messages")
+    let heartbeat = (req.route != ConversationRoute::Claude && req.path == "/v1/messages")
         .then(crate::cache_heartbeat::shared)
         .flatten()
-        .and_then(|beats| beats.begin(&conversation_key.id, Instant::now()).ok());
+        .and_then(|beats| beats.begin(&req.conversation_key.id, Instant::now()).ok());
     let routed = with_conversation_history(
-        conversations,
-        cache_health,
-        status_usage,
+        req.conversations,
+        req.cache_health,
+        req.status_usage,
         None,
-        &conversation_key.id,
+        &req.conversation_key.id,
         |history| {
             // Automatic descent and recovery retain the caller's route epoch.
-            let route_changed = history.enter_route(selected_route);
+            let route_changed = history.enter_route(req.selected_route);
             sync_cache_boundary(
-                cache_health,
-                status_usage,
-                &conversation_key.id,
+                req.cache_health,
+                req.status_usage,
+                &req.conversation_key.id,
                 history.boundary_epoch(),
             );
             if route_changed {
-                clear_terminal_failure_notice(status_usage);
+                clear_terminal_failure_notice(req.status_usage);
             }
             let mut usage = StreamingUsage::new(provider);
             outcome = serve_anthropic_proxy(
                 stream,
                 AnthropicProxyTarget {
-                    base_url,
-                    path,
-                    injected_api_key,
-                    redaction,
-                    chat,
-                    sanitize_errors: config.standalone_client_auth,
-                    sockets: config
+                    base_url: req.base_url,
+                    path: req.path,
+                    injected_api_key: req.injected_api_key,
+                    redaction: req.redaction,
+                    chat: req.chat,
+                    sanitize_errors: req.config.standalone_client_auth,
+                    sockets: req
+                        .config
                         .standalone_client_auth
-                        .then_some(&config.standalone_upstreams),
-                    status_usage,
+                        .then_some(&req.config.standalone_upstreams),
+                    status_usage: req.status_usage,
                 },
                 body,
                 headers,
-                idle_timeout,
-                shutdown,
-                probe,
+                req.idle_timeout,
+                req.shutdown,
+                req.probe,
                 &mut usage,
             );
-            if path == "/v1/messages"
+            if req.path == "/v1/messages"
                 && matches!(outcome, ProxyOutcome::Committed { status } if status < 400)
             {
-                record_proxy_commit_and_usage(history, status_usage, provider, &model, body, usage);
+                record_proxy_commit_and_usage(
+                    history,
+                    req.status_usage,
+                    provider,
+                    &model,
+                    body,
+                    usage,
+                );
             }
             Ok(())
         },
     );
-    if let Some(flight) = heartbeat {
-        let succeeded = matches!(outcome, ProxyOutcome::Committed { status } if status < 400);
-        let target = succeeded
-            .then(|| heartbeat_replay(base_url, path, body, headers, injected_api_key, redaction))
-            .flatten();
-        let _ = flight.finish(target, Instant::now());
-    }
+    finish_proxy_heartbeat(heartbeat, &outcome, &req, body, headers);
     if let Err(error) = routed {
         return ProxyOutcome::local(write_history_error(stream, error, None));
     }
@@ -328,24 +365,26 @@ pub(super) fn serve_unified_count_tokens(
     // answer is provider-specific, so a count from a fallback route would be
     // wrong rather than merely late.
     serve_unified_anthropic_proxy(
-        config,
         stream,
-        conversations,
-        conversation_key,
-        ConversationRoute::Claude,
-        ConversationRoute::Claude,
-        &unified.anthropic_base_url,
-        "/v1/messages/count_tokens",
-        body,
-        headers,
-        None,
-        config.stream_idle_timeout,
-        shutdown,
-        false,
-        cache_health,
-        &config.status_usage,
-        unified.redactor_for(ModelProvider::Claude, Some(model)),
-        None,
+        UnifiedAnthropicProxyRequest {
+            config,
+            conversations,
+            conversation_key,
+            route: ConversationRoute::Claude,
+            selected_route: ConversationRoute::Claude,
+            base_url: &unified.anthropic_base_url,
+            path: "/v1/messages/count_tokens",
+            body,
+            headers,
+            injected_api_key: None,
+            idle_timeout: config.stream_idle_timeout,
+            shutdown,
+            probe: false,
+            cache_health,
+            status_usage: &config.status_usage,
+            redaction: unified.redactor_for(ModelProvider::Claude, Some(model)),
+            chat: None,
+        },
     );
 }
 

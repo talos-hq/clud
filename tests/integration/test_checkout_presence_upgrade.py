@@ -24,6 +24,7 @@ import psutil
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_deadline
 
 from ._daemon_helpers import managed_env
 
@@ -53,7 +54,7 @@ def _clud(clud_binary: Path, env: dict[str, str], cwd: Path, *argv: str) -> str:
 def _wait_for_presence(
     clud_binary: Path, env: dict[str, str], repo: Path, session: process.Popen
 ) -> None:
-    deadline = time.monotonic() + 30
+    deadline = scaled_deadline(30)
     while time.monotonic() < deadline:
         assert session.poll() is None, f"session exited early: {session.returncode}"
         if f"pid={session.pid} " in _clud(clud_binary, env, repo, "claim", "who"):
@@ -94,7 +95,7 @@ def _start_newer_daemon(tmp_path: Path) -> tuple[process.Popen, int, Path]:
         stderr=process.DEVNULL,
     )
     try:
-        deadline = time.monotonic() + 10
+        deadline = scaled_deadline(10)
         while not port_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert port_file.exists(), "stand-in daemon failed to start"
@@ -111,7 +112,7 @@ def _probes(count_file: Path) -> int:
 
 
 def _drain_stderr(session: process.Popen, lines: list[str], seconds: float) -> None:
-    deadline = time.monotonic() + seconds
+    deadline = scaled_deadline(seconds)
     while time.monotonic() < deadline:
         try:
             line = session.next_stderr(timeout=0.2)
@@ -126,7 +127,7 @@ def _wait_until_dead(daemon: psutil.Process, timeout: float = 15.0) -> None:
     """Gone or a zombie. A detached daemon killed inside a container whose
     PID 1 does not reap stays a zombie, which a bare `kill(pid, 0)` still
     reports as alive."""
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         try:
             if not daemon.is_running() or daemon.status() == psutil.STATUS_ZOMBIE:
@@ -142,7 +143,7 @@ def _wait_for_probes_to_stop(count_file: Path, session: process.Popen) -> int:
 
     The disabled notice is held until the session exits (#2163), so the
     probe count is the only live signal that presence gave up."""
-    deadline = time.monotonic() + 20
+    deadline = scaled_deadline(20)
     last, since = _probes(count_file), time.monotonic()
     while time.monotonic() < deadline:
         assert session.poll() is None, f"session exited early: {session.returncode}"

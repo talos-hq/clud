@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_float, scaled_http_conn
 from tests.metered_consent import consent_for
 
 pytestmark = pytest.mark.integration
@@ -130,7 +131,7 @@ def api_upstreams():
                         self.wfile.write(first + b"\n\n")
                         self.wfile.flush()
                         owner.first_frame.set()
-                        if owner.finish_stream.wait(timeout=15):
+                        if owner.finish_stream.wait(timeout=scaled_float(15)):
                             self.wfile.write(rest)
                         return
                     self.reply(
@@ -165,7 +166,7 @@ def api_upstreams():
             self.finish_stream.set()
             self.server.shutdown()
             self.server.server_close()
-            self.thread.join(timeout=5)
+            self.thread.join(timeout=scaled_float(5))
 
     claude = Provider("claude")
     openrouter = Provider("openrouter")
@@ -183,7 +184,6 @@ def api_upstreams():
 def test_serve_http_routes_streams_and_isolates_credentials(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path, api_upstreams
 ) -> None:
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -233,7 +233,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         assert address.hostname == "127.0.0.1"
 
         def call(method: str, path: str, body: dict | None, token: str = client_token):
-            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
             headers = {"x-api-key": token, "anthropic-version": "2023-06-01"}
             if body is not None:
                 headers["content-type"] = "application/json"
@@ -248,7 +248,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         assert call("GET", "/v1/models", None, "invalid")[0] == 401
         assert not claude.requests
         assert not openrouter.requests
-        malformed = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        malformed = scaled_http_conn(address.hostname, address.port, timeout=15)
         malformed.request("POST", "/v1/messages", body="{", headers={"x-api-key": client_token})
         bad_response = malformed.getresponse()
         assert bad_response.status == 400
@@ -268,7 +268,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         status, body = call("POST", "/v1/messages", request_body)
         assert status == 200
         assert json.loads(body)["content"][0]["text"] == "claude"
-        stream = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        stream = scaled_http_conn(address.hostname, address.port, timeout=15)
         stream.request(
             "POST",
             "/v1/messages",
@@ -284,10 +284,10 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         streaming = stream.getresponse()
         assert streaming.status == 200
         assert streaming.readline() == b"event: message_start\n"
-        assert claude.first_frame.wait(timeout=5)
+        assert claude.first_frame.wait(timeout=scaled_float(5))
         assert not claude.finish_stream.is_set()
         # A headerless client can complete a second request while this stream waits.
-        parallel = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+        parallel = scaled_http_conn(address.hostname, address.port, timeout=5)
         parallel.request(
             "POST",
             "/v1/messages",
@@ -322,7 +322,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         # Shutdown must not wait for a stalled upstream stream.
         claude.first_frame.clear()
         claude.finish_stream.clear()
-        active = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        active = scaled_http_conn(address.hostname, address.port, timeout=15)
         active.request(
             "POST",
             "/v1/messages",
@@ -331,7 +331,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         )
         active_response = active.getresponse()
         assert active_response.readline() == b"event: message_start\n"
-        assert claude.first_frame.wait(timeout=5)
+        assert claude.first_frame.wait(timeout=scaled_float(5))
         child.send_signal(signal.SIGINT)
         assert child.wait(timeout=5) == 0
         active.close()
@@ -353,7 +353,6 @@ def test_serve_answers_openai_chat_completions(
     The served endpoint reuses the gateway's route table, so a chat caller must
     work there too: translated in at the door and back out at the response.
     """
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -402,7 +401,7 @@ def test_serve_answers_openai_chat_completions(
         assert address.hostname is not None
         assert child.stderr is not None
 
-        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        connection = scaled_http_conn(address.hostname, address.port, timeout=15)
         request_body = {
             "model": "claude-test",
             "messages": [{"role": "user", "content": "hello"}],
@@ -442,7 +441,6 @@ def test_serve_answers_openai_chat_completions(
 def test_serve_codex_without_claude_key(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path, streaming: bool
 ) -> None:
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -481,7 +479,7 @@ def test_serve_codex_without_claude_key(
         address = urlsplit(line.strip().split("listening at ", 1)[1])
 
         def call(method, path, payload=None, client_token=token):
-            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
             connection.request(
                 method,
                 path,
@@ -573,7 +571,6 @@ def test_serve_anthropic_compat_providers_route_by_model(
     so DeepSeek and Kimi keys were usable in a launch but not from the durable
     endpoint.
     """
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -623,7 +620,7 @@ def test_serve_anthropic_compat_providers_route_by_model(
         assert address.hostname == "127.0.0.1"
 
         def call(method: str, path: str, body: dict | None):
-            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
             headers = {"x-api-key": client_token, "anthropic-version": "2023-06-01"}
             if body is not None:
                 headers["content-type"] = "application/json"
@@ -687,7 +684,6 @@ def test_serve_applies_payload_rules_to_the_upstream_body(
     omitted, and ``filter`` removes one. A rule that cannot be applied must not
     refuse the client's request.
     """
-    import http.client
     import json
     from urllib.parse import urlsplit
 
@@ -759,7 +755,7 @@ def test_serve_applies_payload_rules_to_the_upstream_body(
         line = child.next_stdout(timeout=60)
         assert isinstance(line, str), (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        connection = scaled_http_conn(address.hostname, address.port, timeout=15)
         connection.request(
             "POST",
             "/v1/messages",
@@ -814,7 +810,6 @@ def test_serve_applies_payload_rules_to_the_translated_chat_body(
     caller's shape: a ``from-protocol: openai`` rule fires for a chat caller, a
     ``from-protocol: claude`` rule does not.
     """
-    import http.client
     import json
     from urllib.parse import urlsplit
 
@@ -877,7 +872,7 @@ def test_serve_applies_payload_rules_to_the_translated_chat_body(
         line = child.next_stdout(timeout=60)
         assert isinstance(line, str), (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        connection = scaled_http_conn(address.hostname, address.port, timeout=15)
         connection.request(
             "POST",
             "/v1/chat/completions",
@@ -1018,7 +1013,7 @@ def test_serve_answers_gemini_generate_content(
         assert address.hostname is not None
 
         def call(verb: str, body: dict):
-            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=20)
+            connection = scaled_http_conn(address.hostname, address.port, timeout=20)
             connection.request(
                 "POST",
                 f"/v1beta/models/claude-test:{verb}",
@@ -1067,7 +1062,7 @@ def test_serve_answers_gemini_generate_content(
 
         # A verb this route does not serve is answered in Gemini's own shape,
         # not the generic Anthropic 404 envelope.
-        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=15)
+        connection = scaled_http_conn(address.hostname, address.port, timeout=15)
         connection.request(
             "POST",
             "/v1beta/models/claude-test:countTokens",
@@ -1091,4 +1086,4 @@ def test_serve_answers_gemini_generate_content(
             child.wait(timeout=15)
         owner.server.shutdown()
         owner.server.server_close()
-        owner.thread.join(timeout=5)
+        owner.thread.join(timeout=scaled_float(5))

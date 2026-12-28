@@ -56,18 +56,22 @@ def test_a_run_that_concluded_badly_with_no_failed_job_still_fails() -> None:
 
 
 def test_fetch_paginates_current_attempt_and_finds_failure_on_later_page(monkeypatch) -> None:
+    run_watch._ETAGS.clear()
+    run_watch._TERMINAL_RUNS.clear()
     jobs = [dict(_job(f"job-{i}", "completed", "success"), id=i + 1) for i in range(116)]
     jobs.append(dict(_job("later-failure", "completed", "failure"), id=117))
     seen = []
 
     def fake_gh(*args):
         seen.append(args)
-        if args[:2] == ("run", "view"):
-            if "status,conclusion,jobs,url,event" in args:
-                return 1, "", "HTTP 502: jobs?per_page=100"
-            return 0, json.dumps({"status": "in_progress", "conclusion": "", "attempt": 2}), ""
         if args[0] == "api":
             url = args[2]
+            if url == "repos/owner/repo/actions/runs/123":
+                return (
+                    0,
+                    json.dumps({"status": "in_progress", "conclusion": None, "run_attempt": 2}),
+                    "",
+                )
             assert "/attempts/2/jobs?per_page=30&page=" in url
             page = int(url.rsplit("=", 1)[1])
             data = {"total_count": len(jobs), "jobs": jobs[(page - 1) * 30 : page * 30]}
@@ -79,15 +83,23 @@ def test_fetch_paginates_current_attempt_and_finds_failure_on_later_page(monkeyp
     run = run_watch.fetch(123, "owner/repo")
     assert run is not None
     assert run_watch.evaluate(run)[1][0]["name"] == "later-failure"
-    assert sum(call[0] == "api" for call in seen) == 4
+    assert sum("/attempts/2/jobs" in call[2] for call in seen if call[0] == "api") == 4
 
 
 def test_fetch_rejects_incomplete_job_pages(monkeypatch, capsys) -> None:
+    run_watch._ETAGS.clear()
+    run_watch._TERMINAL_RUNS.clear()
+
     def fake_gh(*args):
-        if args[:2] == ("run", "view"):
-            return 0, json.dumps({"status": "completed", "conclusion": "success", "attempt": 2}), ""
+        if args[0] == "api" and args[2].endswith("/actions/runs/123"):
+            return (
+                0,
+                json.dumps({"status": "completed", "conclusion": "success", "run_attempt": 2}),
+                "",
+            )
         return 0, json.dumps({"total_count": 31, "jobs": []}), ""
 
+    monkeypatch.delenv("CLUD_GH_READ_BROKER", raising=False)
     monkeypatch.setattr(run_watch, "gh", fake_gh)
     assert run_watch.fetch(123, "owner/repo") is None
     assert "attempt 2 status=completed" in capsys.readouterr().err
@@ -339,43 +351,43 @@ def test_confirmed_failure_survives_run_completing_during_read(monkeypatch) -> N
 
 
 def test_enterprise_repo_host_is_preserved_explicitly_and_when_inferred(monkeypatch) -> None:
-    run = {"status": "completed", "conclusion": "success", "attempt": 2}
+    run = {"status": "completed", "conclusion": "success", "run_attempt": 2}
     calls = []
 
     def fake_gh(*args):
         calls.append(args)
         if args[:2] == ("repo", "view"):
             return 0, json.dumps({"nameWithOwner": "o/r", "url": "https://ghe.example.com/o/r"}), ""
-        if args[:2] == ("run", "view"):
-            assert "ghe.example.com/o/r" in args
-            return 0, json.dumps(run), ""
         assert args[0] == "api"
         assert "--hostname" in args
         assert "ghe.example.com" in args
+        if "repos/o/r/actions/runs/123" in args:
+            return 0, json.dumps(run), ""
         assert "repos/o/r/actions/runs/123/attempts/2/jobs?per_page=30&page=1" in args
         return 0, json.dumps({"total_count": 0, "jobs": []}), ""
 
     monkeypatch.delenv("CLUD_GH_READ_BROKER", raising=False)
     monkeypatch.setattr(run_watch, "gh", fake_gh)
     for repo in ("ghe.example.com/o/r", None):
+        run_watch._TERMINAL_RUNS.clear()
         result = run_watch.fetch(123, repo)
         assert result is not None
         assert run_watch.evaluate(result) == ("success", [])
-    assert len([args for args in calls if args[0] == "api"]) == 2
+    assert len([args for args in calls if args[0] == "api" and "/jobs?" in args[2]]) == 2
 
 
 def test_inferred_enterprise_host_preserves_port(monkeypatch) -> None:
-    run = {"status": "completed", "conclusion": "success", "attempt": 2}
+    run_watch._TERMINAL_RUNS.clear()
+    run = {"status": "completed", "conclusion": "success", "run_attempt": 2}
 
     def fake_gh(*args):
         if args[:2] == ("repo", "view"):
             data = {"nameWithOwner": "o/r", "url": "https://ghe.example.com:8443/o/r"}
             return 0, json.dumps(data), ""
-        if args[:2] == ("run", "view"):
-            assert "ghe.example.com:8443/o/r" in args
-            return 0, json.dumps(run), ""
         assert "--hostname" in args
         assert "ghe.example.com:8443" in args
+        if "repos/o/r/actions/runs/123" in args:
+            return 0, json.dumps(run), ""
         return 0, json.dumps({"total_count": 0, "jobs": []}), ""
 
     monkeypatch.delenv("CLUD_GH_READ_BROKER", raising=False)
@@ -599,3 +611,77 @@ def test_wait_complete_returns_ok_when_run_finishes_success_despite_zero_step_ca
     monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
     assert run_watch.main(["123", "--repo", "o/r", "--wait-complete"]) == run_watch.EXIT_OK
     assert "GREEN" in capsys.readouterr().out
+
+
+def test_run_metadata_uses_etag_revalidation_and_caches_terminal_runs(monkeypatch) -> None:
+    run_watch._ETAGS.clear()
+    run_watch._TERMINAL_RUNS.clear()
+    run_watch._clear_rate_limit_backoff()
+    calls: list[tuple[str, ...]] = []
+    replies = iter(
+        [
+            (
+                0,
+                'HTTP/2 200 OK\r\nETag: "meta-1"\r\n\r\n'
+                '{"status":"in_progress","conclusion":null,"run_attempt":2,'
+                '"html_url":"https://github.com/o/r/actions/runs/99","event":"push"}',
+                "",
+            ),
+            (1, "HTTP/2 304 Not Modified\r\n\r\n", ""),
+            (
+                0,
+                'HTTP/2 200 OK\r\nETag: "meta-2"\r\n\r\n'
+                '{"status":"completed","conclusion":"success","run_attempt":2,'
+                '"html_url":"https://github.com/o/r/actions/runs/99","event":"push"}',
+                "",
+            ),
+        ]
+    )
+
+    def fake_gh(*args: str):
+        calls.append(args)
+        return next(replies)
+
+    monkeypatch.delenv("CLUD_GH_READ_BROKER", raising=False)
+    monkeypatch.setattr(run_watch, "gh", fake_gh)
+
+    first = run_watch.run_metadata(99, "o/r")
+    assert first == {
+        "status": "in_progress",
+        "conclusion": "",
+        "attempt": 2,
+        "url": "https://github.com/o/r/actions/runs/99",
+        "event": "push",
+    }
+    second = run_watch.run_metadata(99, "o/r")
+    assert second == first
+    assert calls[1][-1] == 'If-None-Match: "meta-1"'
+
+    done = run_watch.run_metadata(99, "o/r")
+    assert done is not None
+    assert done["status"] == "completed"
+    # Subsequent read hits bounded terminal cache with zero additional gh calls.
+    cached = run_watch.run_metadata(99, "o/r")
+    assert cached == done
+    assert len(calls) == 3
+
+
+def test_api_get_backs_off_on_http_403_rate_limit(monkeypatch, capsys) -> None:
+    run_watch._ETAGS.clear()
+    run_watch._clear_rate_limit_backoff()
+    monkeypatch.delenv("CLUD_GH_READ_BROKER", raising=False)
+    monkeypatch.setattr(run_watch.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(
+        run_watch,
+        "gh",
+        lambda *_args: (
+            1,
+            "HTTP/2 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 45\r\n\r\n"
+            '{"message":"API rate limit exceeded"}',
+            "gh: API rate limit exceeded",
+        ),
+    )
+    assert run_watch.api_get("repos/o/r/actions/runs/77") is None
+    assert run_watch._RATE_LIMIT_UNTIL == 1045.0
+    assert "backing off 45s" in capsys.readouterr().err
+    run_watch._clear_rate_limit_backoff()

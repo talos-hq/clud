@@ -184,3 +184,27 @@ fn submodule_checkouts_are_found_from_module_configs() {
     let canon = |p: &str| std::fs::canonicalize(main.join(p)).unwrap();
     assert_eq!(found, vec![canon("b"), canon("b/inner"), canon("libs/a")]);
 }
+
+#[test]
+fn ingest_persists_cursor_atomically_with_no_leftover_tmp_files() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log = tmp.path().join("git-gh.jsonl");
+    let cursor = tmp.path().join("gc").join("shim-hints.offset");
+    write(&log, "{\"cwd\":\"/nonexistent\",\"argv\":[]}\n");
+    let source = HintSource {
+        log,
+        cursor: cursor.clone(),
+    };
+    let _ = ingest(&source);
+    let saved = std::fs::read_to_string(&cursor).unwrap();
+    assert!(saved.trim().parse::<u64>().unwrap() > 0);
+    let leftovers: Vec<_> = std::fs::read_dir(cursor.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path() != cursor)
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+}

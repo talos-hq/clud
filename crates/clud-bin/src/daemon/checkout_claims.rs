@@ -38,8 +38,7 @@ fn claim_intent_path(state_dir: &Path, session_id: &str) -> PathBuf {
 
 fn set_claim_intent(path: &Path, claimed: bool) -> io::Result<()> {
     if claimed {
-        fs::create_dir_all(path.parent().expect("claim intent has parent"))?;
-        fs::write(path, b"claimed")
+        super::io_helpers::write_bytes_atomic(path, b"claimed")
     } else if path.exists() {
         fs::remove_file(path)
     } else {

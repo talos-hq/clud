@@ -63,6 +63,21 @@ class Step:
     argv: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class PlanOptions:
+    """Typed options for building the `./push` execution plan (GEN-045)."""
+
+    python: str
+    cross: bool = False
+    test: bool = False
+    pr: bool = True
+    base: str = "main"
+    push: bool = True
+    remote_soldr: bool = False
+    draft: bool = False
+    replace_remote_head: str | None = None
+
+
 def soldr_is_paired(env: Mapping[str, str], *, home: Path | None = None) -> bool:
     """Whether this host has a Forge CI pairing credential for soldr."""
     user_home = Path.home() if home is None else home
@@ -142,41 +157,39 @@ def attest_environment(env: Mapping[str, str], *, use_remote_soldr: bool) -> Env
     return out
 
 
-def plan(
-    branch: str,
-    *,
-    python: str,
-    cross: bool,
-    test: bool,
-    pr: bool,
-    base: str = "main",
-    push: bool = True,
-    remote_soldr: bool = False,
-    draft: bool = False,
-    replace_remote_head: str | None = None,
-) -> list[Step]:
+def plan(branch: str, options: PlanOptions) -> list[Step]:
     """The steps `./push` runs, in order. Pure, so tests pin it."""
     # Run the lint lanes before any explicitly requested tests.
-    lanes = HOST_LANES + (CROSS_LANES if cross else ())
-    attest_flags = ("--remote-soldr",) if remote_soldr else ()
-    steps: list[Step] = [Step("attest", (python, "-m", "ci.attest", *attest_flags, *lanes))]
-    if test:
+    lanes = HOST_LANES + (CROSS_LANES if options.cross else ())
+    attest_flags = ("--remote-soldr",) if options.remote_soldr else ()
+    steps: list[Step] = [Step("attest", (options.python, "-m", "ci.attest", *attest_flags, *lanes))]
+    if options.test:
         steps.append(Step("test", ("bash", "test", "--host")))
-    if push:
+    if options.push:
         lease = (
-            f"--force-with-lease=refs/heads/{branch}:{replace_remote_head}"
-            if replace_remote_head
+            f"--force-with-lease=refs/heads/{branch}:{options.replace_remote_head}"
+            if options.replace_remote_head
             else "--force-with-lease"
         )
         steps.append(
             Step("push", ("git", "push", lease, "-u", "origin", f"HEAD:refs/heads/{branch}"))
         )
-        if pr:
-            draft_flag = ("--draft",) if draft else ()
+        if options.pr:
+            draft_flag = ("--draft",) if options.draft else ()
             steps.append(
                 Step(
                     "pr",
-                    ("gh", "pr", "create", *draft_flag, "--fill", "--base", base, "--head", branch),
+                    (
+                        "gh",
+                        "pr",
+                        "create",
+                        *draft_flag,
+                        "--fill",
+                        "--base",
+                        options.base,
+                        "--head",
+                        branch,
+                    ),
                 )
             )
     return steps
@@ -243,6 +256,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=None,
         help="exact 40-hex remote head SHA for --force-with-lease on rewritten history",
     )
+    ap.add_argument(
+        "--pipeline-fix",
+        action="store_true",
+        help="allow pushing when main CI or Auto Release is red (PIPE-001 override)",
+    )
     ap.add_argument("--base", default="main")
     ap.add_argument("--dry-run", action="store_true")
     return ap.parse_args(argv)
@@ -273,6 +291,15 @@ def main(
     if why:
         print(f"./push: {why}", file=sys.stderr)
         return 3
+    if run is None and environ.get("CLUD_PIPELINE_GUARD_CHECKED") != "1":
+        from ci import push_pipeline_guard
+
+        guard_rc = push_pipeline_guard.main(
+            [*(argv or ()), "--branch", branch, "--repo-root", str(root)],
+            env=environ,
+        )
+        if guard_rc != 0:
+            return guard_rc
     bypass = should_bypass_remote(local=ns.local, dry_run=ns.dry_run, env=environ)
     use_remote_soldr = (not bypass) and soldr_is_paired(environ)
     child_env = attest_environment(environ, use_remote_soldr=use_remote_soldr)
@@ -287,15 +314,17 @@ def main(
         print("./push: soldr is paired with Forge CI; using remote soldr attestation", flush=True)
     steps = plan(
         branch,
-        python=sys.executable,
-        cross=ns.cross,
-        test=ns.test,
-        pr=not ns.no_pr,
-        base=ns.base,
-        push=not ns.prove_only,
-        remote_soldr=use_remote_soldr,
-        draft=ns.draft,
-        replace_remote_head=ns.replace_remote_head,
+        PlanOptions(
+            python=sys.executable,
+            cross=ns.cross,
+            test=ns.test,
+            pr=not ns.no_pr,
+            base=ns.base,
+            push=not ns.prove_only,
+            remote_soldr=use_remote_soldr,
+            draft=ns.draft,
+            replace_remote_head=ns.replace_remote_head,
+        ),
     )
     return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=runner)
 

@@ -21,7 +21,7 @@ def _argv(steps: list[push.Step]) -> list[str]:
 
 
 def test_default_plan_attests_host_lanes_pushes_and_opens_a_pr() -> None:
-    steps = push.plan("feat/x", python="py", cross=False, test=False, pr=True)
+    steps = push.plan("feat/x", push.PlanOptions(python="py", cross=False, test=False, pr=True))
     assert [s.name for s in steps] == ["attest", "push", "pr"]
     assert _argv(steps)[0] == "py -m ci.attest py-static rust"
     # prooft amends HEAD's message, so the push needs a lease.
@@ -36,7 +36,9 @@ def test_default_plan_attests_host_lanes_pushes_and_opens_a_pr() -> None:
 
 
 def test_cross_and_test_flags_extend_the_plan() -> None:
-    steps = push.plan("feat/x", python="py", cross=True, test=True, pr=False, base="dev")
+    steps = push.plan(
+        "feat/x", push.PlanOptions(python="py", cross=True, test=True, pr=False, base="dev")
+    )
     # Lint (the attested lanes) runs before the unit tests.
     assert [s.name for s in steps] == ["attest", "test", "push"]
     assert _argv(steps)[1] == "bash test --host"
@@ -131,7 +133,10 @@ def test_remote_bypass_and_prove_only_plan() -> None:
     assert not push.should_bypass_remote(local=False, dry_run=False, env={})
 
     steps = push.plan(
-        "feat/x", python="py", cross=False, test=False, pr=True, push=False, remote_soldr=True
+        "feat/x",
+        push.PlanOptions(
+            python="py", cross=False, test=False, pr=True, push=False, remote_soldr=True
+        ),
     )
     assert [s.name for s in steps] == ["attest"]
     assert _argv(steps)[0] == "py -m ci.attest --remote-soldr py-static rust"
@@ -221,12 +226,14 @@ def test_draft_and_replace_remote_head_flags_in_plan() -> None:
     old_sha = "a" * 40
     steps = push.plan(
         "feat/x",
-        python="py",
-        cross=False,
-        test=False,
-        pr=True,
-        draft=True,
-        replace_remote_head=old_sha,
+        push.PlanOptions(
+            python="py",
+            cross=False,
+            test=False,
+            pr=True,
+            draft=True,
+            replace_remote_head=old_sha,
+        ),
     )
     assert [s.name for s in steps] == ["attest", "push", "pr"]
     expected_push = (
