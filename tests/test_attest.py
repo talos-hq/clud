@@ -57,7 +57,7 @@ RUST_GATES = (
     *(f"rust/{target}/{check}" for target in SHIPPED_TARGETS for check in ("clippy", "dylint")),
 )
 PY_GATES = (
-    "python/all/basedpyright",
+    "python/all/pyrighter",
     "python/all/ruff-check",
     "python/all/ruff-format",
 )
@@ -163,7 +163,7 @@ def test_py_static_lane_runs_every_static_check_the_hosted_lint_job_runs() -> No
     lint_job = _hosted_lint_job()
     guards = lint_job.index("ci/lint.py --static-only --within-soldr-lint")
     assert guards < lint_job.index("soldr lint rust --check --cross-dylint")
-    assert not re.search(r"-m (ruff|basedpyright)|shellcheck -S", lint_job)
+    assert not re.search(r"-m (ruff|basedpyright|pyrighter)|shellcheck -S", lint_job)
 
 
 def test_driver_path_follows_soldr_precedence(tmp_path: Path) -> None:

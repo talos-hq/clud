@@ -788,7 +788,8 @@ def test_unified_soldr_lint_runs_beside_builds_and_replaces_per_target_clippy():
 
 #: Commands that make a job a lint job. `dylint-crates` runs `cargo test` only.
 _LINT_COMMANDS = re.compile(
-    r"soldr lint|ruff|basedpyright|shellcheck|ci/lint\.py|ci\.lint|cargo fmt|cargo clippy|bash lint"
+    r"soldr lint|ruff|basedpyright|pyrighter|shellcheck"
+    r"|ci/lint\.py|ci\.lint|cargo fmt|cargo clippy|bash lint"
 )
 
 #: The static half of `lint`, in order. Each command runs exactly once.

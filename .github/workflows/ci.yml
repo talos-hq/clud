@@ -193,7 +193,7 @@ jobs:
         if: ${{ fromJSON(steps.preplan.outputs.preplan).need_ci_lint }}
         with:
           repository: forge-ci/ci.yml
-          ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
+          ref: 9b4a79f6e37f49f4ac8e4df126127e19fcaeb848
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
@@ -294,7 +294,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
-          ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
+          ref: 9b4a79f6e37f49f4ac8e4df126127e19fcaeb848
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
@@ -1151,7 +1151,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Policy precheck (ci-lint)
         if: steps.superseded.outputs.superseded != 'true'
-        run: uvx --from git+https://github.com/forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39 ci-lint precheck --local --repo .
+        run: uvx --from git+https://github.com/forge-ci/ci.yml@9b4a79f6e37f49f4ac8e4df126127e19fcaeb848 ci-lint precheck --local --repo .
       - name: Check results
         id: verify
         if: steps.superseded.outputs.superseded != 'true'
@@ -1171,7 +1171,7 @@ jobs:
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
           uv run --no-project --python '>=3.11' python -m ci.ci_plan gate-plan \
             --needs needs.json --reuse reuse-check.json --out gate-plan.json
-          uvx --from git+https://github.com/forge-ci/ci.yml@cfced7d629b382ec25e6e65d8ff23f623fdbed39 ci-lint gate \
+          uvx --from git+https://github.com/forge-ci/ci.yml@9b4a79f6e37f49f4ac8e4df126127e19fcaeb848 ci-lint gate \
             --repo . --plan gate-plan.json --attested-workflow ci.yml --needs needs.json \
             --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
           uv run --no-project --python '>=3.11' python -m ci.ci_plan ci-ok-plan \
@@ -1293,7 +1293,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
-          ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
+          ref: 9b4a79f6e37f49f4ac8e4df126127e19fcaeb848
           path: .ci-lint
           filter: blob:none
           persist-credentials: false

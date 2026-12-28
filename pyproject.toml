@@ -100,10 +100,9 @@ test = [
 ]
 dev = [
     { include-group = "test" },
-    # Pinned to 1.40.0 (#3550): 1.40.1+ embeds pyright 1.1.414, which
-    # unconditionally appends `**/.*` even when `exclude` is explicit and
-    # silently skips `.github/scripts/` and `.codex/hooks/`.
-    "basedpyright==1.40.0",
+    # pyrighter v0.3.0 fixes pyright 1.1.414's `**/.*` auto-exclude bug so
+    # `.github/scripts/` and `.codex/hooks/` stay covered without pinning 1.40.0.
+    "pyrighter @ https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/pyrighter-0.3.0-py3-none-any.whl",
     "cmake>=3.26",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
@@ -170,7 +169,7 @@ markers = [
     "daemon: Tier 1 (#2356): runs a built clud/mock-agent binary or a daemon; excluded from `bash test --host`",
 ]
 
-[tool.basedpyright]
+[tool.pyrighter]
 typeCheckingMode = "basic"
 pythonVersion = "3.11"
 reportMatchNotExhaustive = "error"
