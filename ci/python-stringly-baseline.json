@@ -152,7 +152,7 @@
       "STR001": 2
     },
     "crates/clud-bin/assets/tools/github/ci_failure_report.py": {
-      "STR001": 6
+      "STR001": 5
     },
     "crates/clud-bin/assets/tools/github/ci_flake_scan.py": {
       "STR001": 5

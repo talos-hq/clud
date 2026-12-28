@@ -77,6 +77,7 @@ def _has_timeout_ok(lines: list[str], start: int, end: int) -> bool:
     return False
 
 
+# stringly: edge
 def _imported_ci_process_names(tree: ast.AST) -> set[str]:
     names: set[str] = set()
     for node in ast.walk(tree):
@@ -94,6 +95,7 @@ def _is_forwarding_wrapper(rel_path: str, call: ast.Call) -> bool:
     return any(kw.arg is None for kw in call.keywords)
 
 
+# stringly: edge
 def _check_run_calls(rel_path: str, tree: ast.AST, lines: list[str]) -> list[TimeoutViolation]:
     imported = _imported_ci_process_names(tree)
     violations: list[TimeoutViolation] = []
@@ -122,6 +124,7 @@ def _check_run_calls(rel_path: str, tree: ast.AST, lines: list[str]) -> list[Tim
     return violations
 
 
+# stringly: edge
 def _is_wait_for_call(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
@@ -131,6 +134,7 @@ def _is_wait_for_call(node: ast.AST) -> bool:
     return any(kw.arg == "timeout" for kw in node.keywords) or len(node.args) >= 2
 
 
+# stringly: edge
 def _check_asyncio_communicate(
     rel_path: str, tree: ast.AST, lines: list[str]
 ) -> list[TimeoutViolation]:
@@ -167,6 +171,7 @@ def _check_asyncio_communicate(
     return violations
 
 
+# stringly: edge
 def _check_serve_mcp_stderr_discard(
     rel_path: str, tree: ast.AST, lines: list[str]
 ) -> list[TimeoutViolation]:

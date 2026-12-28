@@ -140,21 +140,24 @@ class GatewayManager:
                 raise
             except (OSError, ValueError, asyncio.TimeoutError):
                 await self._stop()
-                stderr_excerpt = self._format_stderr_tail(token)
-                payload = WirePayload(
-                    {
-                        "error": "gateway startup failed or timed out",
-                        "remedy": (
-                            "Check the port and upstream credentials: clud auth login codex "
-                            "--acknowledge-experimental or OPENAI_API_KEY for Codex; "
-                            "ANTHROPIC_API_KEY for Claude; "
-                            "clud auth login openrouter for OpenRouter"
-                        ),
-                    }
-                )
-                if stderr_excerpt:
-                    payload["stderr_tail"] = stderr_excerpt
-                return payload
+                return self._startup_failure_payload(token)
+
+    def _startup_failure_payload(self, token: str) -> WirePayload:
+        stderr_excerpt = self._format_stderr_tail(token)
+        payload = WirePayload(
+            {
+                "error": "gateway startup failed or timed out",
+                "remedy": (
+                    "Check the port and upstream credentials: clud auth login codex "
+                    "--acknowledge-experimental or OPENAI_API_KEY for Codex; "
+                    "ANTHROPIC_API_KEY for Claude; "
+                    "clud auth login openrouter for OpenRouter"
+                ),
+            }
+        )
+        if stderr_excerpt:
+            payload["stderr_tail"] = stderr_excerpt
+        return payload
 
     @staticmethod
     async def _capture_stderr_tail(stream: asyncio.StreamReader, tail: bytearray) -> None:
