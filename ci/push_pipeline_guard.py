@@ -120,6 +120,7 @@ def current_branch(repo_root: Path) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=15,
     )
     return (res.stdout or "").strip() if res.returncode == 0 else ""
 
