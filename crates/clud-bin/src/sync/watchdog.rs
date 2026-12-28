@@ -1,5 +1,11 @@
 //! Holder tickets ported from zccache-core's sync_watchdog. Snapshot overdue
 //! sites under the registry lock and report them after releasing it.
+//!
+//! Overdue lock-budget warnings are developer/diagnostic telemetry: they write
+//! to the per-launch verbose log file when `--verbose` file logging is active,
+//! and only emit to stderr (always via [`crate::loop_console::eprint_diagnostic`]
+//! so they never corrupt a live raw-mode PTY/TUI prompt) when
+//! [`VERBOSE_WATCHDOG_ENV`] is truthy.
 
 use std::collections::HashMap;
 use std::panic::Location;
@@ -9,6 +15,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Deadline;
+
+/// Opt-in environment variable that forwards lock-watchdog warnings to
+/// [`crate::loop_console::eprint_diagnostic`] in addition to the verbose log
+/// file. Default is silent on stderr so user terminals and interactive TUI
+/// prompts are never spammed with internal lock-budget diagnostics.
+pub(crate) const VERBOSE_WATCHDOG_ENV: &str = "CLUD_VERBOSE_LOCK_WATCHDOG";
+
+static OVERDUE_REPORTS: AtomicU64 = AtomicU64::new(0);
 
 struct Entry {
     site: &'static Location<'static>,
@@ -51,19 +65,49 @@ impl Drop for Ticket {
     }
 }
 
-fn report_overdue() {
+fn verbose_stderr_enabled() -> bool {
+    let Some(value) = std::env::var_os(VERBOSE_WATCHDOG_ENV) else {
+        return false;
+    };
+    let s = value.to_string_lossy();
+    !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+}
+
+fn emit_diagnostic(line: &str) {
+    let wrote_file = crate::verbose_log::log_to_file_only(line);
+    if verbose_stderr_enabled() && !(wrote_file && crate::loop_console::stderr_is_owned()) {
+        crate::loop_console::eprint_diagnostic(line);
+    }
+}
+
+pub(super) fn emit_overdue(site: &'static Location<'static>, elapsed: Duration) {
+    emit_diagnostic(&format!(
+        "[clud] lock held past its budget at {site} ({elapsed:?})"
+    ));
+}
+
+#[cfg(test)]
+pub(super) fn overdue_report_count() -> u64 {
+    OVERDUE_REPORTS.load(Ordering::Relaxed)
+}
+
+pub(super) fn report_overdue() {
     let overdue = with_entries(|entries| {
-        entries
+        let items = entries
             .values_mut()
             .filter(|entry| !entry.reported && entry.deadline.remaining().is_zero())
             .map(|entry| {
                 entry.reported = true;
                 (entry.site, entry.started.elapsed())
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        if !items.is_empty() {
+            OVERDUE_REPORTS.fetch_add(items.len() as u64, Ordering::Relaxed);
+        }
+        items
     });
     for (site, elapsed) in overdue {
-        eprintln!("[clud] lock held past its budget at {site} ({elapsed:?})");
+        emit_overdue(site, elapsed);
     }
 }
 
@@ -77,7 +121,7 @@ fn start() {
                 report_overdue();
             })
         {
-            eprintln!("[clud] cannot start lock watchdog: {error}");
+            emit_diagnostic(&format!("[clud] cannot start lock watchdog: {error}"));
         }
     });
 }

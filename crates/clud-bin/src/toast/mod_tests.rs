@@ -227,3 +227,39 @@ fn sticky_toast_lease_auto_closes_on_drop_and_close_keys_clears_iteration_alerts
     hub.close_keys(&["wedge_watchdog"]);
     assert!(hub.snapshot(now).unwrap().visible.is_none());
 }
+
+#[test]
+fn pty_lock_acquire_budget_stays_bounded_and_hold_budget_absorbs_scheduler_jitter() {
+    assert_eq!(PTY_LOCK_ACQUIRE_BUDGET, Duration::from_millis(10));
+    assert!(
+        PTY_LOCK_HOLD_BUDGET >= Duration::from_millis(250),
+        "hold budget must absorb ordinary OS preemption jitter (>50ms), got {PTY_LOCK_HOLD_BUDGET:?}"
+    );
+
+    let now = t0();
+    let hub = ToastHub::new();
+    let v0 = hub.version();
+    let expires = now + Duration::from_secs(5);
+    hub.publish(ToastEvent::Show(Toast::expiring(
+        "k",
+        "hello",
+        Severity::Info,
+        now,
+        Duration::from_secs(5),
+    )));
+    assert_ne!(hub.version(), v0);
+
+    let snap = hub.snapshot_with_key(now, "cpu").unwrap();
+    assert_eq!(snap.next_deadline, Some(expires));
+
+    // Contended acquisition still times out promptly instead of stalling the
+    // compositor's 100 ms tick.
+    let _held = hub.hold_lock_for_test();
+    let started = Instant::now();
+    assert_eq!(hub.snapshot_with_key(now, "cpu"), Err(WaitError::TimedOut));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "contended snapshot_with_key should respect 10 ms acquire deadline, took {:?}",
+        started.elapsed()
+    );
+}

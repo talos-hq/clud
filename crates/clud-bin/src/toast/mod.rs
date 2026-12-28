@@ -35,6 +35,7 @@ pub mod tracker;
 mod usage_ledger;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
@@ -338,6 +339,7 @@ impl ToastBoard {
 #[derive(Debug, Default)]
 pub struct ToastHub {
     state: Mutex<HubState>,
+    version: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -362,15 +364,22 @@ pub struct KeyedHubSnapshot {
     pub other_visible: Option<Toast>,
     pub visible: Option<Toast>,
     pub is_empty: bool,
+    pub next_deadline: Option<Instant>,
 }
 
-// PTY rendering and mouse input share this state. A stalled update must not
-// consume the compositor's 100 ms tick.
+// PTY rendering and mouse input share this state. Acquisition stays tight
+// (10 ms) so a stalled update cannot consume the compositor's 100 ms tick,
+// while the hold-warning budget (250 ms, matching other in-memory state locks)
+// absorbs ordinary OS scheduler preemptions on loaded hosts without false
+// lock-watchdog alarms.
+pub(super) const PTY_LOCK_ACQUIRE_BUDGET: Duration = Duration::from_millis(10);
+pub(super) const PTY_LOCK_HOLD_BUDGET: Duration = Duration::from_millis(250);
+
 #[track_caller]
 fn lock_pty<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WaitError> {
     mutex.lock_for(
-        Deadline::after(Duration::from_millis(10)),
-        Duration::from_millis(50),
+        Deadline::after(PTY_LOCK_ACQUIRE_BUDGET),
+        PTY_LOCK_HOLD_BUDGET,
     )
 }
 
@@ -379,12 +388,24 @@ impl ToastHub {
         Arc::new(Self::default())
     }
 
+    /// Monotonic version counter updated under the hub lock on every state
+    /// change, allowing the compositor's PTY hot path to skip mutex
+    /// acquisition when no toast changed and no expiry deadline is due.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn bump_version(&self, state: &mut HubState) {
+        state.version = state.version.wrapping_add(1);
+        self.version.store(state.version, Ordering::Release);
+    }
+
     pub fn publish(&self, event: ToastEvent) {
         let Ok(mut state) = lock_pty(&self.state) else {
             return;
         };
         if state.board.apply(event) {
-            state.version = state.version.wrapping_add(1);
+            self.bump_version(&mut state);
         }
     }
 
@@ -400,7 +421,7 @@ impl ToastHub {
             });
         }
         if changed {
-            state.version = state.version.wrapping_add(1);
+            self.bump_version(&mut state);
         }
     }
 
@@ -413,7 +434,7 @@ impl ToastHub {
             return;
         };
         if state.board.apply(ToastEvent::Close { key }) {
-            state.version = state.version.wrapping_add(1);
+            self.bump_version(&mut state);
         }
     }
 
@@ -430,7 +451,7 @@ impl ToastHub {
             return;
         };
         if state.board.apply(ToastEvent::Close { key }) {
-            state.version = state.version.wrapping_add(1);
+            self.bump_version(&mut state);
         }
     }
 
@@ -438,7 +459,7 @@ impl ToastHub {
     pub fn snapshot(&self, now: Instant) -> Result<HubSnapshot, WaitError> {
         let mut state = lock_pty(&self.state)?;
         if state.board.expire(now) {
-            state.version = state.version.wrapping_add(1);
+            self.bump_version(&mut state);
         }
         Ok(HubSnapshot {
             version: state.version,
@@ -456,7 +477,7 @@ impl ToastHub {
     ) -> Result<KeyedHubSnapshot, WaitError> {
         let mut state = lock_pty(&self.state)?;
         if state.board.expire(now) {
-            state.version = state.version.wrapping_add(1);
+            self.bump_version(&mut state);
         }
         Ok(KeyedHubSnapshot {
             version: state.version,
@@ -464,7 +485,18 @@ impl ToastHub {
             other_visible: state.board.visible_except(now, key).cloned(),
             visible: state.board.visible(now).cloned(),
             is_empty: state.board.is_empty(),
+            next_deadline: state.board.next_deadline(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_lock_for_test(&self) -> impl std::fmt::Debug + '_ {
+        self.state
+            .lock_for(
+                Deadline::after(Duration::from_secs(1)),
+                Duration::from_secs(1),
+            )
+            .expect("test lock")
     }
 }
 

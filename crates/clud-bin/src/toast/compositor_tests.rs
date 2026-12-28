@@ -896,6 +896,65 @@ fn cpu_hover_overrides_opacity_without_expanding_or_extending_lifetime() {
 }
 
 #[test]
+fn sync_hub_skips_mutex_on_unchanged_child_bursts_and_wakes_on_publish_and_expiry() {
+    let now = Instant::now();
+    let (mut c, hub) = compositor(ToastTier::Kitty, Fallback::None);
+    // Initial sync establishes the baseline version.
+    let _ = c.on_child(b"hello", now);
+
+    // While the hub is unchanged and no expiry deadline is due, child bursts
+    // and ticks must not contend on the hub mutex at all. Holding the lock
+    // across 20 calls would burn >= 200 ms if `sync_hub` still acquired it.
+    {
+        let _held = hub.hold_lock_for_test();
+        let started = Instant::now();
+        for _ in 0..20 {
+            let _ = c.on_child(b"x", now);
+            let _ = c.on_tick(now);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "unchanged child bursts/ticks must skip ToastHub mutex; took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // Publishing an expiring toast bumps the atomic version so the next tick
+    // syncs and draws it.
+    hub.publish(ToastEvent::Show(Toast::expiring(
+        "notice",
+        "brief alert",
+        Severity::Warn,
+        now,
+        Duration::from_secs(10),
+    )));
+    let shown = c.on_tick(now);
+    assert!(has(&shown, "a=t"), "expected toast upload after publish");
+
+    // Before expiry, unchanged bursts still skip the mutex.
+    {
+        let _held = hub.hold_lock_for_test();
+        let started = Instant::now();
+        for _ in 0..20 {
+            let _ = c.on_child(b"y", now + Duration::from_secs(5));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "pre-expiry child bursts must skip ToastHub mutex; took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // Once `now` reaches the recorded expiry deadline, `sync_hub` acquires the
+    // mutex to expire and dismiss the toast without needing another publish.
+    let expired = c.on_tick(now + Duration::from_secs(10));
+    assert!(
+        has(&expired, "d=i,i=77,p=1"),
+        "expected toast removal once expiry deadline passes"
+    );
+}
+
+#[test]
 fn narrow_resize_removes_cpu_hud_and_wide_resize_starts_fresh_clock() {
     let now = Instant::now();
     let (mut c, hub) = compositor(ToastTier::Kitty, Fallback::None);

@@ -30,19 +30,37 @@ pub fn enable_file_logging() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub fn log(message: impl std::fmt::Display) {
+fn format_line(message: impl std::fmt::Display) -> String {
     let start = LAUNCH_START.get_or_init(Instant::now);
-    let line = format!("{:.2} {}", start.elapsed().as_secs_f64(), message);
-    let mut wrote_to_file = false;
-    if let Some(log_file) = LOG_FILE.get() {
-        if let Ok(mut slot) =
-            log_file.lock_for(Deadline::after(WRITE_LOCK_BUDGET), FILE_HOLD_BUDGET)
-        {
-            if let Some(file) = slot.as_mut() {
-                wrote_to_file = writeln!(file, "{line}").and_then(|()| file.flush()).is_ok();
-            }
+    format!("{:.2} {}", start.elapsed().as_secs_f64(), message)
+}
+
+fn write_line_to_file(line: &str) -> bool {
+    let Some(log_file) = LOG_FILE.get() else {
+        return false;
+    };
+    if let Ok(mut slot) = log_file.lock_for(Deadline::after(WRITE_LOCK_BUDGET), FILE_HOLD_BUDGET) {
+        if let Some(file) = slot.as_mut() {
+            return writeln!(file, "{line}").and_then(|()| file.flush()).is_ok();
         }
     }
+    false
+}
+
+/// Append a timestamped line to the launch verbose log file when file logging
+/// is active (`--verbose`), without writing to stderr or the deferred
+/// diagnostic queue. Returns `true` if the line was written to the file.
+pub fn log_to_file_only(message: impl std::fmt::Display) -> bool {
+    if LOG_FILE.get().is_none() {
+        return false;
+    }
+    let line = format_line(message);
+    write_line_to_file(&line)
+}
+
+pub fn log(message: impl std::fmt::Display) {
+    let line = format_line(message);
+    let wrote_to_file = write_line_to_file(&line);
     // When a live raw-mode TUI or dashboard owns stderr and file logging is
     // already capturing every line, skip `DEFERRED_DIAGNOSTICS` so long
     // `--verbose` sessions do not saturate the 1,000-line exit buffer (#3394).
@@ -102,6 +120,21 @@ fn create_launch_log_file(dir: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 #[cfg(test)]
+pub(crate) fn file_log_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn clear_log_file_for_test() {
+    if let Some(log_file) = LOG_FILE.get() {
+        if let Ok(mut slot) = log_file.lock_for(Deadline::after(ENABLE_BUDGET), FILE_HOLD_BUDGET) {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -118,21 +151,6 @@ mod tests {
         let rendered = display_path(&path);
         assert!(rendered.starts_with('~'), "rendered={rendered}");
         assert!(rendered.ends_with("x.log"), "rendered={rendered}");
-    }
-
-    fn file_log_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn clear_log_file_for_test() {
-        if let Some(log_file) = LOG_FILE.get() {
-            if let Ok(mut slot) =
-                log_file.lock_for(Deadline::after(ENABLE_BUDGET), FILE_HOLD_BUDGET)
-            {
-                *slot = None;
-            }
-        }
     }
 
     #[test]

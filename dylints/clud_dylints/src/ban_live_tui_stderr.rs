@@ -69,7 +69,9 @@ fn is_live_tui_protected(path: &str) -> bool {
     ) {
         return true;
     }
-    if path.starts_with("crates/clud-bin/src/codex_bridge/")
+    if path == "crates/clud-bin/src/sync.rs"
+        || path.starts_with("crates/clud-bin/src/sync/")
+        || path.starts_with("crates/clud-bin/src/codex_bridge/")
         || path.starts_with("crates/clud-bin/src/voice/")
         || path.starts_with("crates/clud-bin/src/toast/")
     {
@@ -304,6 +306,8 @@ mod tests {
             "crates/clud-bin/src/codex_bridge/codex_chat.rs",
             "crates/clud-bin/src/voice/mode.rs",
             "crates/clud-bin/src/toast/text_tier.rs",
+            "crates/clud-bin/src/sync.rs",
+            "crates/clud-bin/src/sync/watchdog.rs",
             "crates/clud-bin/src/wedge_watchdog.rs",
             "crates/clud-bin/src/platform/windows/voice.rs",
             "crates/clud-bin/src/platform/windows/console_input.rs",

@@ -200,6 +200,11 @@ pub struct Compositor {
     cpu_transmitted: Option<(String, super::Severity, u16, u16, u8)>,
     /// The CPU toast last mirrored into Claude's status line (#2367).
     status_cpu: Option<(String, super::Severity, Instant, Option<Instant>)>,
+    /// Last observed [`ToastHub::version`] and earliest toast expiry, so the
+    /// PTY hot path skips locking `ToastHub` when nothing changed and no toast
+    /// is due to expire.
+    synced_hub_version: Option<u64>,
+    hub_next_deadline: Option<Instant>,
 }
 
 impl Compositor {
@@ -232,6 +237,8 @@ impl Compositor {
             cpu_drawn: false,
             cpu_transmitted: None,
             status_cpu: None,
+            synced_hub_version: None,
+            hub_next_deadline: None,
         }
     }
 
@@ -320,6 +327,8 @@ impl Compositor {
         if matches!(self.drawn, Drawn::Cells { .. }) {
             self.drawn = Drawn::None;
         }
+        // Screen dimensions changed: re-evaluate whether the CPU HUD fits.
+        self.synced_hub_version = None;
         self.sync_hub(now);
         self.sync_usage();
         self.sync_cpu_opacity(now);
@@ -355,9 +364,16 @@ impl Compositor {
     }
 
     fn sync_hub(&mut self, now: Instant) {
+        let current_version = self.hub.version();
+        let deadline_due = self.hub_next_deadline.is_some_and(|at| now >= at);
+        if self.synced_hub_version == Some(current_version) && !deadline_due {
+            return;
+        }
         let Ok(snapshot) = self.hub.snapshot_with_key(now, CPU_TOAST_KEY) else {
             return;
         };
+        self.synced_hub_version = Some(snapshot.version);
+        self.hub_next_deadline = snapshot.next_deadline;
         // With Claude's status line injected the CPU reading lives there: no
         // grid overlay, so nothing covers the header and nothing needs a
         // dismiss control (#2367).
