@@ -6672,10 +6672,6 @@ fn shutdown_and_drop_are_idempotent_and_close_the_listener() {
     let mut bridge = BridgeHandle::start(
         BridgeConfig {
             header_timeout: Duration::from_secs(10),
-            // Pinned, not defaulted: since #989 the default admits two
-            // workers, and this test needs a saturated listener so the
-            // second socket is still in the backlog at shutdown. It owns
-            // teardown and shutdown idempotency, not the default bound.
             max_concurrency: 1,
             ..BridgeConfig::default()
         }
@@ -6691,21 +6687,54 @@ fn shutdown_and_drop_are_idempotent_and_close_the_listener() {
         .recv_timeout(Duration::from_secs(30))
         .expect("request worker admission signal");
     assert_eq!(bridge.active_requests(), 1);
-    // This connection remains in the kernel backlog: the sole worker (see
-    // the pinned bound above) is blocked on the slow header and must not
-    // create a second worker.
-    let mut queued = TcpStream::connect(addr).unwrap();
+    let shutdown_started = Instant::now();
+    bridge.shutdown().unwrap();
+    assert!(shutdown_started.elapsed() < Duration::from_secs(5));
+    bridge.shutdown().unwrap();
+
+    // A queued upstream request waiting on a saturated upstream slot must
+    // also be torn down cleanly without writing an HTTP reply on shutdown.
+    let upstream = FakeResponses::start();
+    let (upstream_tx, upstream_rx) = std::sync::mpsc::sync_channel(4);
+    let mut saturated = BridgeHandle::start(
+        BridgeConfig {
+            header_timeout: Duration::from_secs(10),
+            max_concurrency: 1,
+            ..bridged_config(&upstream)
+        }
+        .with_request_hold(Duration::from_secs(10))
+        .with_admission_notifier(upstream_tx),
+    )
+    .unwrap();
+    let sat_addr = saturated.socket_addr();
+    let sat_token = saturated.bearer_token().to_owned();
+    let mut occupied = TcpStream::connect(sat_addr).unwrap();
+    occupied
+        .write_all(authorized("POST", "/v1/messages", &sat_token, PROBE_BODY).as_bytes())
+        .unwrap();
+    upstream_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("occupied upstream worker admitted");
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while saturated.active_upstream_requests() == 0 && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(saturated.active_upstream_requests(), 1);
+    let mut queued = TcpStream::connect(sat_addr).unwrap();
     queued
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     queued
-        .write_all(b"GET / HTTP/1.1\r\nHost: queued\r\n\r\n")
+        .write_all(authorized("POST", "/v1/messages", &sat_token, PROBE_BODY).as_bytes())
         .unwrap();
+    upstream_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("queued upstream connection accepted");
     thread::sleep(Duration::from_millis(50));
-    assert_eq!(bridge.active_requests(), 1);
-    let shutdown_started = Instant::now();
-    bridge.shutdown().unwrap();
-    assert!(shutdown_started.elapsed() < Duration::from_secs(5));
+    assert_eq!(saturated.active_upstream_requests(), 1);
+    let sat_shutdown_started = Instant::now();
+    saturated.shutdown().unwrap();
+    assert!(sat_shutdown_started.elapsed() < Duration::from_secs(5));
     let mut byte = [0_u8; 1];
     let queued_result = queued.read(&mut byte);
     assert!(
@@ -6720,7 +6749,8 @@ fn shutdown_and_drop_are_idempotent_and_close_the_listener() {
             }),
         "listener shutdown must tear down a queued socket: {queued_result:?}"
     );
-    bridge.shutdown().unwrap();
+    drop(occupied);
+    saturated.shutdown().unwrap();
 
     // Probing a released ephemeral port is racy: a test running in
     // parallel can bind it, so the connect succeeds (#1929). Prove drop
@@ -7631,18 +7661,18 @@ fn benchmark_loopback_bridge_overhead() {
     );
 }
 
-/// #1054 RED: local admission saturation is not an API error.  A second
-/// socket stays in the kernel backlog past the old finite budget, then its
-/// original request is admitted exactly once when the sole worker exits.
+/// #1054 RED: local admission saturation is not an API error. A second
+/// upstream request waits past the old finite budget, then its original
+/// request is admitted exactly once when the sole upstream slot opens.
 #[test]
 fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
-    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(1);
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(2);
     let upstream = FakeResponses::start();
     let log_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let log_path = log_dir.path().join("bridge.jsonl");
-    // Keep the first worker alive past the former admission deadline.
-    // The second request must remain unaccepted rather than collecting a
-    // synthetic 503, then make one normal upstream call after admission.
+    // Keep the first upstream worker alive past the former admission deadline.
+    // The second upstream request must wait rather than collecting a synthetic
+    // 503, then make one normal upstream call after admission.
     let bridge = BridgeHandle::start(
         BridgeConfig {
             max_concurrency: 1,
@@ -7657,25 +7687,51 @@ fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
     let addr = bridge.socket_addr();
     let token = bridge.bearer_token().to_owned();
 
-    let mut occupied = TcpStream::connect(addr).unwrap();
-    occupied
-        .write_all(authorized("HEAD", "/v1/messages", &token, "").as_bytes())
-        .unwrap();
+    let occupied_token = token.clone();
+    let occupied = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &occupied_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "occupied-1054")],
+            ),
+        )
+    });
     admitted_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("first request admitted");
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while bridge.active_upstream_requests() == 0 && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(bridge.active_upstream_requests(), 1);
 
     let queued_token = token.clone();
     let queued = thread::spawn(move || {
         request(
             addr,
-            &authorized("POST", "/v1/messages", &queued_token, PROBE_BODY),
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &queued_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "queued-1054")],
+            ),
         )
     });
     thread::sleep(Duration::from_millis(500));
     assert!(
         !queued.is_finished(),
-        "the queued socket must outlive the old admission budget"
+        "the queued request must outlive the old admission budget"
+    );
+    let occupied_response = occupied.join().expect("occupied request thread");
+    assert_eq!(
+        status(&occupied_response),
+        200,
+        "occupied request: {occupied_response}"
     );
     let response = queued.join().expect("queued request thread");
     assert_eq!(status(&response), 200, "queued request: {response}");
@@ -7686,10 +7742,9 @@ fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
             .iter()
             .filter(|request| request.starts_with("POST /v1/responses HTTP/1.1"))
             .count(),
-        1,
-        "the queued original must make exactly one upstream request"
+        2,
+        "occupied and queued originals must each reach upstream exactly once"
     );
-    drop(occupied);
     let mut bridge = bridge;
     bridge.shutdown().unwrap();
     let log = std::fs::read_to_string(log_path).unwrap_or_default();
@@ -7722,18 +7777,16 @@ fn a_lone_held_request_emits_no_admission_events() {
     assert!(!log.contains("admission_acquired"), "{log}");
 }
 
-/// #989 RED: the default must admit a second connection while the first
-/// is still held. At `DEFAULT_MAX_CONCURRENCY == 1` the later socket sat
-/// in the listen backlog and the accept loop logged `admission_queued`;
-/// the assertion here is the *absence* of admission events rather than a
-/// wall-clock threshold, because a timing threshold is flaky across exec
-/// lanes.
+/// #989 / #3584: the default must admit concurrent upstream turns without
+/// queueing while keeping lazy per-connection workers. The assertion here is
+/// the *absence* of admission events rather than a wall-clock threshold,
+/// because a timing threshold is flaky across exec lanes.
 #[test]
 fn two_concurrent_requests_are_admitted_under_the_default_concurrency() {
     assert_eq!(
         BridgeConfig::default().max_concurrency,
-        2,
-        "the default must leave one slot for the foreground turn and one for anything else"
+        8,
+        "the default must leave room for a foreground turn, parallel subagents, and side-model calls"
     );
     let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(1);
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -7789,6 +7842,445 @@ fn two_concurrent_requests_are_admitted_under_the_default_concurrency() {
         "the second connection must not wait in the backlog: {log}"
     );
     assert!(!log.contains("admission_acquired"), "{log}");
+}
+
+fn request_with_timeout(addr: SocketAddr, payload: &str, timeout: Duration) -> io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.write_all(payload.as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+/// Multi-threaded upstream SSE fixture for #3584 tests. Any request whose body
+/// contains `hold_marker` streams `response.created`, signals `in_flight_tx`,
+/// and stays genuinely open on the wire until `release()` is called (or the
+/// safety deadline expires). All other requests complete immediately.
+struct GatedStreamingUpstream {
+    base_url: String,
+    in_flight_rx: std::sync::mpsc::Receiver<()>,
+    release: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl GatedStreamingUpstream {
+    fn start(hold_marker: &'static str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (in_flight_tx, in_flight_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_release = Arc::clone(&release);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !thread_shutdown.load(Ordering::Acquire) {
+                let (stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let worker_tx = in_flight_tx.clone();
+                let worker_release = Arc::clone(&thread_release);
+                let worker_shutdown = Arc::clone(&thread_shutdown);
+                workers.push(thread::spawn(move || {
+                    serve_gated_sse_connection(
+                        stream,
+                        hold_marker,
+                        &worker_tx,
+                        &worker_release,
+                        &worker_shutdown,
+                    );
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            in_flight_rx,
+            release,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn wait_in_flight(&self, count: usize) {
+        for index in 0..count {
+            self.in_flight_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|error| {
+                    panic!("expected held stream #{index} to reach upstream: {error}")
+                });
+        }
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for GatedStreamingUpstream {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_gated_sse_connection(
+    mut upstream: TcpStream,
+    hold_marker: &str,
+    in_flight_tx: &std::sync::mpsc::Sender<()>,
+    release: &AtomicBool,
+    shutdown: &AtomicBool,
+) {
+    upstream.set_nonblocking(false).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+        match upstream.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => raw.push(byte[0]),
+        }
+    }
+    let head = String::from_utf8_lossy(&raw).to_string();
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    if length > 0 && upstream.read_exact(&mut body).is_err() {
+        return;
+    }
+    let should_hold = String::from_utf8_lossy(&body).contains(hold_marker);
+    let first_event = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
+    let tail_events = concat!(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"bridged \"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"reply\"}\n\n",
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n",
+    );
+    let total_len = first_event.len() + tail_events.len();
+    let response_head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n{first_event}"
+    );
+    if upstream.write_all(response_head.as_bytes()).is_err() || upstream.flush().is_err() {
+        return;
+    }
+    if should_hold {
+        let _ = in_flight_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !release.load(Ordering::Acquire)
+            && !shutdown.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = upstream.write_all(tail_events.as_bytes());
+    let _ = upstream.flush();
+    let _ = upstream.shutdown(Shutdown::Both);
+}
+
+#[derive(serde::Deserialize)]
+struct AdmissionLogRecord {
+    event: String,
+    wait_ms: Option<u64>,
+}
+
+/// #3584 RED -> GREEN: under `BridgeConfig::default()`, holding 2 concurrent
+/// streaming `/v1/messages` turns in flight must not block a 3rd streaming
+/// `/v1/messages` turn or local control-plane endpoints (`/v1/models` and
+/// `/_clud/context/compact`), nor trigger admission queueing.
+#[test]
+fn default_concurrency_serves_third_turn_and_control_endpoints_without_blocking_on_two_streams() {
+    let upstream = GatedStreamingUpstream::start("hold-stream");
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = dir.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig::default()
+            .with_test_upstream_url(Some(upstream.base_url.clone()))
+            .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let spawn_stream_turn = |agent_id: &'static str, content: &'static str| {
+        let token = token.clone();
+        thread::spawn(move || {
+            let body = format!(
+                r#"{{"model":"claude-x","messages":[{{"role":"user","content":"{content}"}}],"stream":true}}"#
+            );
+            request(
+                addr,
+                &authorized_with_headers(
+                    "POST",
+                    "/v1/messages",
+                    &token,
+                    &body,
+                    &[("X-Claude-Code-Agent-Id", agent_id)],
+                ),
+            )
+        })
+    };
+
+    let first = spawn_stream_turn("sub-1", "hold-stream-1");
+    let second = spawn_stream_turn("sub-2", "hold-stream-2");
+    upstream.wait_in_flight(2);
+
+    // While both streaming turns remain genuinely in flight, a 3rd streaming
+    // turn and local control-plane endpoints must all complete promptly.
+    let third_body = r#"{"model":"claude-x","messages":[{"role":"user","content":"fast-turn-3"}],"stream":true}"#;
+    let third = request_with_timeout(
+        addr,
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            &token,
+            third_body,
+            &[("X-Claude-Code-Agent-Id", "sub-3")],
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("3rd streaming /v1/messages turn must not block behind 2 active streams");
+    assert_eq!(status(&third), 200, "3rd turn: {third}");
+    assert!(third.contains("bridged "), "3rd turn body: {third}");
+
+    let models = request_with_timeout(
+        addr,
+        &authorized("GET", "/v1/models", &token, ""),
+        Duration::from_secs(2),
+    )
+    .expect("GET /v1/models must not block behind 2 active streams");
+    assert_eq!(status(&models), 200, "models: {models}");
+
+    let compact = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/compact",
+            &token,
+            r#"{"hook_event_name":"PreCompact","trigger":"auto","session_id":"compact-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/compact must not block behind 2 active streams");
+    assert_eq!(status(&compact), 204, "compact: {compact}");
+
+    upstream.release();
+    assert_eq!(status(&first.join().unwrap()), 200);
+    assert_eq!(status(&second.join().unwrap()), 200);
+
+    bridge.shutdown().unwrap();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    assert!(
+        !log.contains("admission_queued"),
+        "default concurrency must not queue on 3 concurrent turns + control calls: {log}"
+    );
+    assert!(!log.contains("admission_acquired"), "{log}");
+}
+
+/// #3584 RED -> GREEN: even when every upstream concurrency slot is occupied
+/// (`max_concurrency = 1`), local control-plane endpoints must run on an
+/// isolated lane and complete without waiting on the in-flight stream or
+/// logging admission queueing.
+#[test]
+fn local_control_endpoints_complete_when_upstream_slots_are_saturated() {
+    let upstream = GatedStreamingUpstream::start("hold-stream");
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = dir.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig {
+            max_concurrency: 1,
+            ..BridgeConfig::default()
+        }
+        .with_test_upstream_url(Some(upstream.base_url.clone()))
+        .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let first_token = token.clone();
+    let first = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &first_token,
+                r#"{"model":"claude-x","messages":[{"role":"user","content":"hold-stream-only"}],"stream":true}"#,
+                &[("X-Claude-Code-Agent-Id", "saturated-stream")],
+            ),
+        )
+    });
+    upstream.wait_in_flight(1);
+
+    let models = request_with_timeout(
+        addr,
+        &authorized("GET", "/v1/models", &token, ""),
+        Duration::from_secs(2),
+    )
+    .expect("GET /v1/models must bypass saturated upstream slots");
+    assert_eq!(status(&models), 200, "models: {models}");
+
+    let compact = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/compact",
+            &token,
+            r#"{"hook_event_name":"PreCompact","trigger":"auto","session_id":"compact-sat-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/compact must bypass saturated upstream slots");
+    assert_eq!(status(&compact), 204, "compact: {compact}");
+
+    let compact_finished = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/compact-finished",
+            &token,
+            r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"compact-sat-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/compact-finished must bypass saturated upstream slots");
+    assert_eq!(
+        status(&compact_finished),
+        204,
+        "compact-finished: {compact_finished}"
+    );
+
+    let clear = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/clear",
+            &token,
+            r#"{"hook_event_name":"SessionStart","source":"clear","session_id":"compact-sat-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/clear must bypass saturated upstream slots");
+    assert_eq!(status(&clear), 204, "clear: {clear}");
+
+    let count_tokens = request_with_timeout(
+        addr,
+        &authorized("POST", "/v1/messages/count_tokens", &token, "{}"),
+        Duration::from_secs(2),
+    )
+    .expect("POST /v1/messages/count_tokens must bypass saturated upstream slots");
+    assert_eq!(status(&count_tokens), 404, "count_tokens: {count_tokens}");
+
+    upstream.release();
+    assert_eq!(status(&first.join().unwrap()), 200);
+
+    bridge.shutdown().unwrap();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    assert!(!log.contains("admission_queued"), "{log}");
+    assert!(!log.contains("admission_acquired"), "{log}");
+}
+
+/// #3584 RED -> GREEN: `wait_ms` on `admission_acquired` must measure the
+/// queued request's own wait for an upstream permit (~500 ms), not the earlier
+/// request's total slot-occupancy duration (~1500 ms).
+#[test]
+fn queued_request_records_actual_permit_wait_not_pool_saturation_age() {
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(2);
+    let upstream = FakeResponses::start();
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = dir.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig {
+            max_concurrency: 1,
+            ..bridged_config(&upstream)
+        }
+        .with_request_hold(Duration::from_millis(1500))
+        .with_admission_notifier(admitted_tx)
+        .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let first_token = token.clone();
+    let first = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &first_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "wait-1")],
+            ),
+        )
+    });
+    admitted_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first request admitted");
+
+    // Let request #1 occupy the sole slot for 1.0 s before request #2 arrives,
+    // so request #2 only waits ~0.5 s for the remaining hold duration.
+    thread::sleep(Duration::from_secs(1));
+
+    let second_token = token.clone();
+    let second = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &second_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "wait-2")],
+            ),
+        )
+    });
+
+    assert_eq!(status(&first.join().unwrap()), 200);
+    assert_eq!(status(&second.join().unwrap()), 200);
+
+    bridge.shutdown().unwrap();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let waits: Vec<u64> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<AdmissionLogRecord>(line).ok())
+        .filter(|record| record.event == "admission_acquired")
+        .filter_map(|record| record.wait_ms)
+        .collect();
+    assert_eq!(
+        waits.len(),
+        1,
+        "expected exactly one admission_acquired event in log: {log}"
+    );
+    let wait_ms = waits[0];
+    assert!(
+        (200..1000).contains(&wait_ms),
+        "expected request #2 actual wait (~500 ms, < 1000 ms), got {wait_ms} ms in log: {log}"
+    );
 }
 
 /// Regression guard: Claude Code sends `POST /v1/messages?beta=true`.

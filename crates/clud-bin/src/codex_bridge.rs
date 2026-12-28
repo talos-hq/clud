@@ -64,32 +64,26 @@ const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// downstream status uncommitted.
 const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(300);
 /// Claude Code issues several requests at once: the foreground turn plus
-/// background side-model calls and any subagents. The bound still exists, but
-/// exceeding it now queues in the listen backlog rather than failing.
+/// parallel subagents and background side-model calls. Excess upstream turns
+/// wait for an upstream concurrency permit rather than failing with 503.
 ///
-/// Set to 2, the smallest bound under which two connections can be in flight
-/// at once: one slot for the foreground turn and one for anything else, be it
-/// a background side-model call or a subagent. At 1, any second request had
-/// to wait for the foreground turn's connection to release the sole worker,
-/// so a subagent could not put a frame on the wire until the turn finished
-/// and the wait was indistinguishable from a hang. Two is not sufficient in
-/// every case -- a subagent can still queue behind a background side-model
-/// call, and if that happens the next question is which request it queued
-/// behind, where the answer may be a separate admission lane rather than a
-/// larger pool. The only guarantee the bound makes is that a second
-/// connection can be in flight at the same time as the first.
-///
-/// The footprint argument from #778 still bounds the total: forensics
-/// captured 15 bridges constructed inside one millisecond in a single pid,
-/// each advertising a 16-worker ceiling; the ceilings are lazy, but the
-/// advertised total is the number an operator has to reason about when the
-/// host is already saturated. At 2 (#989) that arithmetic is 15 x 2 = 30
-/// advertised workers instead of 15 x 16 = 240, so the per-bridge footprint
-/// stays flat and small no matter how many bridges a process stands up.
-/// Excess connections wait in the listen backlog until a worker becomes
-/// available or the bridge shuts down. This keeps local contention out of the
-/// harness-visible API surface without accepting or buffering their bodies.
-const DEFAULT_MAX_CONCURRENCY: usize = 2;
+/// Set to 8 (#3584) so one foreground streaming turn plus parallel subagents
+/// and background side-model traffic do not head-of-line block each other.
+/// Request workers are spawned lazily per accepted connection, so an idle
+/// bridge holds zero worker threads regardless of this ceiling. Local
+/// control-plane endpoints (`/v1/models`, `/v1/messages/count_tokens`,
+/// `/_clud/context/*`, `/_clud/route/*`, `/healthz`) bypass this upstream
+/// concurrency gate so hooks and model discovery never stall behind active
+/// upstream streams.
+const DEFAULT_MAX_CONCURRENCY: usize = 8;
+/// Extra connection-worker headroom above `max_concurrency` so local
+/// control-plane endpoints and queued upstream turns are accepted immediately
+/// without head-of-line blocking in the kernel listen backlog while still
+/// bounding total concurrent lazy worker threads.
+const CONTROL_AND_QUEUE_CONNECTION_HEADROOM: usize = 32;
+/// Periodic wakeup slice while waiting for an upstream concurrency permit so
+/// waiters recheck shutdown promptly in addition to explicit condvar wakeups.
+const ADMISSION_WAIT_SLICE: Duration = Duration::from_millis(100);
 const ACCEPT_POLL: Duration = Duration::from_millis(5);
 /// Upper bound on a single blocking read. Reads are resumed until their phase
 /// deadline expires; the cap exists so a worker parked on a quiet socket still
@@ -734,6 +728,7 @@ pub struct BridgeHandle {
     bearer_token: String,
     shutdown: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    upstream_admission: Arc<UpstreamAdmission>,
     conversations: ConversationStore,
     connections: Arc<SocketRegistry>,
     upstream_sockets: Arc<crate::serve_transport::SocketRegistry>,
@@ -780,6 +775,7 @@ impl BridgeHandle {
         let base_url = format!("http://{socket_addr}");
         let shutdown = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
+        let upstream_admission = Arc::new(UpstreamAdmission::new(config.max_concurrency));
         let conversations = ConversationStore::new(config.history_limits);
         let connections = Arc::new(SocketRegistry::default());
         let log = config.log_path.clone().map(|path| {
@@ -795,6 +791,7 @@ impl BridgeHandle {
         let cache_health = Arc::new(Mutex::new(CacheHealthTracker::default()));
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_active = Arc::clone(&active);
+        let thread_upstream_admission = Arc::clone(&upstream_admission);
         let thread_conversations = conversations.clone();
         let thread_connections = Arc::clone(&connections);
         let thread_log = log.clone();
@@ -811,6 +808,7 @@ impl BridgeHandle {
                     thread_token,
                     thread_shutdown,
                     thread_active,
+                    thread_upstream_admission,
                     thread_conversations,
                     thread_connections,
                     thread_log,
@@ -821,6 +819,7 @@ impl BridgeHandle {
             .map_err(BridgeError::Spawn)?;
         if let Err(error) = sync::recv(&ready_rx, Deadline::after(BRIDGE_START_BUDGET)) {
             shutdown.store(true, Ordering::Release);
+            upstream_admission.notify_shutdown();
             let _ = connections.cancel();
             let _ = upstream_sockets.cancel();
             match sync::join(join, Deadline::after(BRIDGE_SHUTDOWN_BUDGET)) {
@@ -839,6 +838,7 @@ impl BridgeHandle {
             bearer_token,
             shutdown,
             active,
+            upstream_admission,
             conversations,
             connections,
             upstream_sockets,
@@ -897,6 +897,11 @@ impl BridgeHandle {
     }
 
     #[cfg(test)]
+    fn active_upstream_requests(&self) -> usize {
+        self.upstream_admission.in_flight()
+    }
+
+    #[cfg(test)]
     pub(crate) fn cleanup_pending(&self) -> bool {
         self.cleanup_pending
     }
@@ -915,6 +920,7 @@ impl BridgeHandle {
 
     pub fn shutdown(&mut self) -> Result<(), BridgeError> {
         self.shutdown.store(true, Ordering::Release);
+        self.upstream_admission.notify_shutdown();
         let downstream = self.connections.cancel();
         let upstream = self.upstream_sockets.cancel();
         if let Some(join) = self.join.take() {
@@ -970,6 +976,7 @@ fn serve(
     bearer_token: String,
     shutdown: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    upstream_admission: Arc<UpstreamAdmission>,
     conversations: ConversationStore,
     connections: Arc<SocketRegistry>,
     log: Option<SharedBridgeLog>,
@@ -977,101 +984,90 @@ fn serve(
     cache_health: SharedCacheHealth,
 ) -> Result<(), BridgeError> {
     let mut workers = Vec::<JoinHandle<()>>::new();
-    // When every slot is busy, decline to *accept*: pending connections wait in
-    // the kernel's listen backlog instead of being answered 503. The active
-    // worker still has first-frame and stream-idle timeouts; healthy streaming
-    // work can run for hours, so queue age must not be a local failure policy.
-    let mut full_since: Option<Instant> = None;
+    // Accept connections up to a lightweight worker cap (`max_concurrency` +
+    // control/queue headroom) so local control-plane endpoints never block
+    // behind active upstream streams and queued upstream turns measure their
+    // own exact permit wait time (#3584). Workers are spawned lazily per open
+    // connection, so an idle bridge allocates zero threads.
+    let connection_limit = config
+        .max_concurrency
+        .max(1)
+        .saturating_add(CONTROL_AND_QUEUE_CONNECTION_HEADROOM);
     while !shutdown.load(Ordering::Acquire) {
         workers.retain(|worker| !worker.is_finished());
-        let limit = config.max_concurrency.max(1);
-        if active.load(Ordering::Acquire) >= limit {
-            if full_since.is_none() {
-                full_since = Some(Instant::now());
-            }
+        if active.load(Ordering::Acquire) >= connection_limit {
             thread::sleep(ACCEPT_POLL);
             continue;
-        } else {
-            // Reserve before accepting.  The check above is only a hint: an
-            // old worker can exit (or a new worker can reserve) between it and
-            // this point. Reserving first means no accepted socket is ever
-            // discarded because admission raced after `accept`.
-            if !reserve_worker(&active, limit) {
-                continue;
-            }
-            match listener.accept() {
-                Ok((stream, _peer)) => {
-                    // The listener is non-blocking so the accept loop can poll for
-                    // shutdown. On Windows an accepted socket inherits that mode,
-                    // and a non-blocking socket ignores SO_RCVTIMEO: every read
-                    // that outruns the client's next segment returns WouldBlock,
-                    // which the readers below classify as a timeout. The result is
-                    // an instant 408 for any request whose body lands in a
-                    // separate segment from its headers. Restore blocking mode per
-                    // connection so the read deadlines are the real bound.
-                    if stream.set_nonblocking(false).is_err() {
+        }
+        // Reserve before accepting. The check above is only a hint: an old
+        // worker can exit (or a new worker can reserve) between it and this
+        // point. Reserving first means no accepted socket is ever discarded
+        // because admission raced after `accept`.
+        if !reserve_worker(&active, connection_limit) {
+            continue;
+        }
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                // The listener is non-blocking so the accept loop can poll for
+                // shutdown. On Windows an accepted socket inherits that mode,
+                // and a non-blocking socket ignores SO_RCVTIMEO: every read
+                // that outruns the client's next segment returns WouldBlock,
+                // which the readers below classify as a timeout. The result is
+                // an instant 408 for any request whose body lands in a
+                // separate segment from its headers. Restore blocking mode per
+                // connection so the read deadlines are the real bound.
+                if stream.set_nonblocking(false).is_err() {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let socket = match connections.register(&stream) {
+                    Ok(socket) => socket,
+                    Err(_) => {
                         active.fetch_sub(1, Ordering::AcqRel);
                         continue;
                     }
-                    // `full_since` begins at saturation, before the OS exposes
-                    // a readable pending socket, so `wait_ms` is a secret-free
-                    // aggregate upper bound rather than a per-client identity.
-                    // Only emit a single `admission_acquired` record now that
-                    // an actual queued socket has been accepted; a lone
-                    // occupied worker produces none (#3585).
-                    if let Some(wait) = full_since.take().map(|started| started.elapsed()) {
-                        record_admission_acquired(log.as_ref(), wait);
-                    }
-                    let socket = match connections.register(&stream) {
-                        Ok(socket) => socket,
-                        Err(_) => {
-                            active.fetch_sub(1, Ordering::AcqRel);
-                            continue;
-                        }
-                    };
-                    let worker_active = Arc::clone(&active);
-                    let worker_conversations = conversations.clone();
-                    let worker_shutdown = Arc::clone(&shutdown);
-                    let worker_config = config.clone();
-                    let worker_token = bearer_token.clone();
-                    let worker_log = log.clone();
-                    let worker_fallback_root = fallback_root.clone();
-                    let worker_cache_health = Arc::clone(&cache_health);
-                    match thread::Builder::new()
-                        .name("clud-codex-bridge-request".to_string())
-                        .spawn(move || {
-                            let _guard = ActiveWorker {
-                                active: worker_active,
-                                _socket: socket,
-                            };
-                            handle_connection(
-                                stream,
-                                &worker_config,
-                                &worker_token,
-                                &worker_shutdown,
-                                &worker_conversations,
-                                worker_log.as_ref(),
-                                &worker_fallback_root,
-                                &worker_cache_health,
-                            );
-                        }) {
-                        Ok(worker) => workers.push(worker),
-                        Err(_) => {
-                            active.fetch_sub(1, Ordering::AcqRel);
-                        }
+                };
+                let worker_active = Arc::clone(&active);
+                let worker_upstream_admission = Arc::clone(&upstream_admission);
+                let worker_conversations = conversations.clone();
+                let worker_shutdown = Arc::clone(&shutdown);
+                let worker_config = config.clone();
+                let worker_token = bearer_token.clone();
+                let worker_log = log.clone();
+                let worker_fallback_root = fallback_root.clone();
+                let worker_cache_health = Arc::clone(&cache_health);
+                match thread::Builder::new()
+                    .name("clud-codex-bridge-request".to_string())
+                    .spawn(move || {
+                        let _guard = ActiveWorker {
+                            active: worker_active,
+                            _socket: socket,
+                        };
+                        handle_connection(
+                            stream,
+                            &worker_config,
+                            &worker_token,
+                            &worker_shutdown,
+                            &worker_upstream_admission,
+                            &worker_conversations,
+                            worker_log.as_ref(),
+                            &worker_fallback_root,
+                            &worker_cache_health,
+                        );
+                    }) {
+                    Ok(worker) => workers.push(worker),
+                    Err(_) => {
+                        active.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    // There was no pending socket, so any saturation interval
-                    // was not an admission queue and must not reach the log.
-                    full_since = None;
-                    thread::sleep(ACCEPT_POLL);
-                }
-                Err(_) => {
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    break;
-                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                active.fetch_sub(1, Ordering::AcqRel);
+                thread::sleep(ACCEPT_POLL);
+            }
+            Err(_) => {
+                active.fetch_sub(1, Ordering::AcqRel);
+                break;
             }
         }
     }
@@ -1085,6 +1081,120 @@ fn serve(
         }
     }
     Ok(())
+}
+
+struct UpstreamAdmissionState {
+    in_flight: usize,
+    closed: bool,
+}
+
+/// Bounded concurrency gate for upstream-dispatching endpoints (#3584).
+///
+/// Local control-plane endpoints bypass this gate so `/v1/models`,
+/// `/v1/messages/count_tokens`, `/_clud/context/*`, `/_clud/route/*`, and
+/// `/healthz` never head-of-line block behind long-lived upstream SSE streams.
+/// Queued upstream requests record their own exact wait elapsed from permit
+/// enqueue until permit acquisition rather than pool-saturation age.
+struct UpstreamAdmission {
+    limit: usize,
+    state: Mutex<UpstreamAdmissionState>,
+    available: sync::Condvar,
+}
+
+struct UpstreamPermit {
+    admission: Arc<UpstreamAdmission>,
+}
+
+impl UpstreamAdmission {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            state: Mutex::new(UpstreamAdmissionState {
+                in_flight: 0,
+                closed: false,
+            }),
+            available: sync::Condvar::new(),
+        }
+    }
+
+    fn notify_shutdown(&self) {
+        if let Ok(mut state) = lock_state(&self.state) {
+            state.closed = true;
+        }
+        self.available.notify_all();
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        lock_state(&self.state)
+            .map(|state| state.in_flight)
+            .unwrap_or(0)
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        shutdown: &AtomicBool,
+        log: Option<&SharedBridgeLog>,
+        #[cfg(test)] request_hold: Duration,
+    ) -> Option<UpstreamPermit> {
+        let mut queued_since: Option<Instant> = None;
+        loop {
+            if shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            let Ok(mut state) = lock_state(&self.state) else {
+                continue;
+            };
+            if state.closed || shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            if state.in_flight < self.limit {
+                state.in_flight += 1;
+                drop(state);
+                if let Some(wait) = queued_since.map(|started| started.elapsed()) {
+                    record_admission_acquired(log, wait);
+                }
+                let permit = UpstreamPermit {
+                    admission: Arc::clone(self),
+                };
+                #[cfg(test)]
+                if !request_hold.is_zero() {
+                    hold_for_test(request_hold, shutdown);
+                    if shutdown.load(Ordering::Acquire) {
+                        return None;
+                    }
+                }
+                return Some(permit);
+            }
+            queued_since.get_or_insert_with(Instant::now);
+            let _ = sync::wait_until(
+                &self.available,
+                state,
+                Deadline::after(ADMISSION_WAIT_SLICE),
+            );
+        }
+    }
+}
+
+impl Drop for UpstreamPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = lock_state(&self.admission.state) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        self.admission.available.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn hold_for_test(hold: Duration, shutdown: &AtomicBool) {
+    let deadline = Instant::now() + hold;
+    while !shutdown.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
 }
 
 fn reserve_worker(active: &AtomicUsize, limit: usize) -> bool {
@@ -1112,6 +1222,7 @@ fn handle_connection(
     config: &BridgeConfig,
     bearer_token: &str,
     shutdown: &AtomicBool,
+    upstream_admission: &Arc<UpstreamAdmission>,
     conversations: &ConversationStore,
     log: Option<&SharedBridgeLog>,
     fallback_root: &str,
@@ -1120,10 +1231,6 @@ fn handle_connection(
     #[cfg(test)]
     if let Some(notifier) = &config.admission_notifier {
         let _ = notifier.try_send(());
-    }
-    #[cfg(test)]
-    if !config.request_hold.is_zero() {
-        thread::sleep(config.request_hold);
     }
     // Each phase gets its own budget. Sharing one deadline across header read,
     // body read, and response write is what made a real (multi-minute) model
@@ -1163,6 +1270,7 @@ fn handle_connection(
     let connection = ConnectionContext {
         config,
         shutdown,
+        upstream_admission,
         conversations: request_conversations.as_ref().unwrap_or(conversations),
         log,
         fallback_root,
@@ -1199,6 +1307,7 @@ fn drain_before_close(stream: &mut BridgeSocket) {
 struct ConnectionContext<'a> {
     config: &'a BridgeConfig,
     shutdown: &'a AtomicBool,
+    upstream_admission: &'a Arc<UpstreamAdmission>,
     conversations: &'a ConversationStore,
     log: Option<&'a SharedBridgeLog>,
     fallback_root: &'a str,
@@ -1310,6 +1419,44 @@ fn admit_request(
     Some(parsed)
 }
 
+fn is_upstream_route(method: &str, route: &str) -> bool {
+    match (method, route) {
+        (
+            "POST",
+            "/v1/messages"
+            | "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/responses/compact"
+            | "/v1/completions"
+            | "/v1/images/generations"
+            | "/v1/images/edits"
+            | "/v1/alpha/search"
+            | "/backend-api/codex/alpha/search",
+        ) => true,
+        ("POST", path) if path.starts_with(GEMINI_ROUTE_PREFIX) => true,
+        _ => false,
+    }
+}
+
+fn acquire_upstream_permit_if_needed(
+    connection: &ConnectionContext<'_>,
+    method: &str,
+    route: &str,
+) -> Option<Option<UpstreamPermit>> {
+    if !is_upstream_route(method, route) {
+        return Some(None);
+    }
+    connection
+        .upstream_admission
+        .acquire(
+            connection.shutdown,
+            connection.log,
+            #[cfg(test)]
+            connection.config.request_hold,
+        )
+        .map(Some)
+}
+
 /// Dispatch one admitted request to its route handler.
 fn route_request(
     stream: &mut BridgeSocket,
@@ -1325,6 +1472,10 @@ fn route_request(
     // sends a bare path.
     let route = request_route_path(&parsed.path).to_string();
     let method = parsed.method.clone();
+    let Some(_upstream_permit) = acquire_upstream_permit_if_needed(connection, &method, &route)
+    else {
+        return;
+    };
     match (method.as_str(), route.as_str()) {
         (
             "POST",
@@ -4869,12 +5020,12 @@ fn record_token_counting_unsupported(log: Option<&SharedBridgeLog>) {
     }
 }
 
-/// Record one queued socket admission with its aggregate backlog wait.
-/// Deliberately distinct from `upstream_attempt`: queue time is local
-/// scheduling, not a retried provider request. `wait_ms` is an aggregate
-/// backlog interval and contains no client identity, header, token, or
-/// request content (#3585 collapsed the redundant back-to-back
-/// `admission_queued` event into this single record).
+/// Record one queued upstream permit wait. Deliberately distinct from
+/// `upstream_attempt`: queue time is local scheduling, not a retried provider
+/// request. `wait_ms` measures this request's own wait for an upstream permit
+/// and contains no client identity, header, token, or request content (#3584,
+/// #3585 collapsed the redundant back-to-back `admission_queued` event into
+/// this single record).
 fn record_admission_acquired(log: Option<&SharedBridgeLog>, wait: Duration) {
     if let Some(log) = log {
         with_log(log, |log| {
