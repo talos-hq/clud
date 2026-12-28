@@ -19,6 +19,7 @@ from typing import Literal
 
 from ci.ci_types import JsonValue
 from ci.path_routing import RouteSelection, route_changed_files
+from ci.rust_path_policy import read_changed_files, resolve_rust_changed
 from ci.windows_sensitive import windows_reasons
 
 # `zigbuild` is gone: the strategy was retired when soldr took ownership of
@@ -414,6 +415,10 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("SKIP_HOSTED_MACOS", "false"),
     )
     parser.add_argument(
+        "--dylints-changed",
+        default=os.environ.get("DYLINTS_CHANGED", "false"),
+    )
+    parser.add_argument(
         "--changed-files",
         default=os.environ.get("CHANGED_FILES", ""),
         help="File listing the PR's changed paths, one per line (pull_request only).",
@@ -461,10 +466,22 @@ def main(argv: list[str] | None = None) -> int:
         args.pr_labels,
         skip_hosted_macos=(args.skip_hosted_macos == "true"),
     )
+    rust_decision = resolve_rust_changed(
+        event_name=args.event_name,
+        mode=tier,
+        changed_paths=read_changed_files(args.changed_files),
+        run_linux_integration=run_linux_integration,
+        run_linux_harness=run_linux_harness,
+        dylints_changed=args.dylints_changed == "true",
+        candidate_sha=args.candidate_sha,
+        repo_root=Path.cwd(),
+    )
+    print(f"::notice title=Rust path policy::{rust_decision.reason}")
     targets = selected(tier)
     emit(
         {
             "tier": tier,
+            "rust_changed": "true" if rust_decision.rust_changed else "false",
             "auto_windows": json.dumps(list(selection.windows), separators=(",", ":")),
             "auto_macos": json.dumps(list(selection.macos), separators=(",", ":")),
             "run_linux_integration": "true" if run_linux_integration else "false",

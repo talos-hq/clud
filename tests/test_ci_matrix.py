@@ -157,8 +157,8 @@ def test_pr_and_dispatch_source_ref_is_pinned_in_every_job():
         assert "ref: ${{ inputs.source_ref || github.sha }}" in reusable, name
     # 13 build/test jobs + the #1323 real-harness job.
     assert text.count("source_ref: ${{ needs.static.outputs.source_ref }}") == 14
-    # The one lint job and the dylint crate test job check out the same pinned SHA.
-    for direct in ("lint", "dylint-crates"):
+    # The one lint job, dylint crate test job, and Tier-0 python-unit job check out the same SHA.
+    for direct in ("lint", "dylint-crates", "python-unit"):
         block = _job_block(text, direct)
         assert "ref: ${{ needs.static.outputs.source_ref }}" in block, direct
 
@@ -1687,6 +1687,78 @@ def _callee_required_permissions(doc: dict[str, object]) -> dict[str, str]:
             if rank.get(str(level), 0) > rank.get(needed.get(str(scope), "none"), 0):
                 needed[str(scope)] = str(level)
     return needed
+
+
+def test_ws6_path_scoped_rust_skip_and_python_unit_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3566: non-Rust PRs/merge_group emit rust_changed=false and run python-unit."""
+    text = CI_YML.read_text(encoding="utf-8")
+    static = _job_block(text, "static")
+    assert "rust_changed: ${{ steps.mode.outputs.rust_changed }}" in static
+    assert "skip_rust" not in text
+    assert "tests/*.py" in static
+    assert "HEAD^1 HEAD" in static
+
+    pool_builds = _job_block(text, "pool-builds")
+    assert "needs.static.outputs.rust_changed == 'true'" in pool_builds
+    build_linux = _job_block(text, "build-linux-x64")
+    assert "needs.static.outputs.rust_changed == 'true'" in build_linux
+    unit_linux = _job_block(text, "test-linux-x64-unit")
+    assert "needs.static.outputs.rust_changed == 'true'" in unit_linux
+
+    py_unit = _job_block(text, "python-unit")
+    assert "name: Test python (unit)" in py_unit
+    assert "needs.static.outputs.rust_changed == 'false'" in py_unit
+    assert 'CLUD_TEST_TIER: "0"' in py_unit
+    assert "--junitxml=logs/pytest-unit.xml" in py_unit
+    assert "-m ci.suite_check --suite unit --shard py1of1 --logs-dir logs" in py_unit
+    assert "setup-soldr" not in py_unit
+    assert "setup-build" not in py_unit
+
+    gate = _job_block(text, "ci-ok")
+    assert "- python-unit" in gate
+    janitor = _job_block(text, "queue-cache-janitor")
+    assert "python-unit" in janitor
+
+    # CLI output verification on doc-only vs Rust vs push.
+    doc_out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["docs/architecture/ci.md"],
+    )
+    assert doc_out["tier"] == "minimal"
+    assert doc_out["rust_changed"] == "false"
+
+    mg_out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="merge_group",
+        changed=["README.md"],
+    )
+    assert mg_out["tier"] == "minimal"
+    assert mg_out["rust_changed"] == "false"
+
+    rust_out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=["crates/clud-bin/src/args.rs"],
+    )
+    assert rust_out["rust_changed"] == "true"
+
+    push_out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="push",
+        changed=["README.md"],
+    )
+    assert push_out["rust_changed"] == "true"
 
 
 def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:

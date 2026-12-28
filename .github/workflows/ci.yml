@@ -129,6 +129,9 @@ jobs:
       pull-requests: read
     outputs:
       mode: ${{ steps.mode.outputs.tier }}
+      # WS-6 (#3566): fail-closed Rust build path classifier. Named
+      # `rust_changed` (never `skip_*`, which `ci-lint gate` strips).
+      rust_changed: ${{ steps.mode.outputs.rust_changed }}
       run_linux_integration: ${{ steps.mode.outputs.run_linux_integration }}
       run_linux_harness: ${{ steps.mode.outputs.run_linux_harness }}
       source_ref: ${{ steps.source.outputs.ref }}
@@ -181,6 +184,8 @@ jobs:
             Cargo.toml
             .github/workflows/ci.yml
             ci/
+            tests/*.py
+            tests/ci/
           sparse-checkout-cone-mode: false
       - name: Cap git memory for forge-quick
         run: |
@@ -238,10 +243,18 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+              git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA" || true
+            fi
           fi
-          git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
+          elif [ "$GITHUB_EVENT_NAME" = merge_group ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
+          else
+            : > "$RUNNER_TEMP/changed-files.txt"
+          fi
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
           wc -l < "$RUNNER_TEMP/changed-files.txt"
       - name: Detect dylints crate changes
@@ -325,6 +338,7 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
           SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
+          DYLINTS_CHANGED: ${{ steps.dylints_filter.outputs.changed }}
         run: python -m ci.ci_matrix
       # zackees/ci.yml#157 (GEN-021): byte-identical merged-tree reuse.
       # zackees/ci.yml#310 + owner directive 2026-10-04: promote immediately.
@@ -415,9 +429,11 @@ jobs:
         env:
           SKIPS: ${{ steps.gate.outputs.skip_lint }}${{ steps.reuse_skip.outputs.skip_test-linux-x64-unit }}${{ steps.reuse.outputs.reuse }}
           MODE: ${{ steps.mode.outputs.tier }}
+          RUST_CHANGED: ${{ steps.mode.outputs.rust_changed }}
         run: |
           set -euo pipefail
           [ "$MODE" = full ] || { echo "::error::nightly run resolved mode '$MODE', not full"; exit 1; }
+          [ "$RUST_CHANGED" = true ] || { echo "::error::nightly run must not skip Rust builds (got '$RUST_CHANGED')"; exit 1; }
           [ -z "$SKIPS" ] || { echo "::error::nightly run must not skip or reuse a job (got '$SKIPS')"; exit 1; }
 
   # ------------------------------------------------------------ cache-maint --
@@ -743,9 +759,7 @@ jobs:
   pool-builds:
     name: Select Build runners
     needs: static
-    if: >-
-      ${{ !cancelled()
-          && needs.static.result == 'success' }}
+    if: ${{ needs.static.outputs.rust_changed == 'true' }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     permissions:
@@ -899,12 +913,15 @@ jobs:
     # queue, CI OK green must imply Linux passed on the same head SHA.
     # `always() && !cancelled()` for the same reason as `lint` above: a
     # skipped cache-maint must not skip this writer.
+    # WS-6 (#3566): skip on minimal PRs and merge_group runs with zero
+    # Rust/build-coupled changes (`rust_changed == 'false'`).
     if: >-
       ${{ always() && !cancelled()
           && needs.static.result == 'success'
           && (needs.cache-maint.result == 'success' || needs.cache-maint.result == 'skipped')
           && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
-          && needs.static.outputs.mode != '' }}
+          && needs.static.outputs.mode != ''
+          && needs.static.outputs.rust_changed == 'true' }}
     uses: ./.github/workflows/_build-target.yml
     permissions:
       contents: read
@@ -956,6 +973,7 @@ jobs:
           && (needs.pool-builds.result == 'success' || needs.pool-builds.result == 'skipped')
           && needs.build-linux-x64.result == 'success'
           && needs.pool-builds.outputs.linux_x64_pool != 'true'
+          && needs.static.outputs.rust_changed == 'true'
           && needs.static.outputs.skip_test-linux-x64-unit != 'true' }}
     strategy:
       fail-fast: false
@@ -1298,6 +1316,47 @@ jobs:
       suite: ${{ matrix.suite }}
       shard: ${{ matrix.shard }}
 
+  # WS-6 (#3566): Tier-0 pure-Python unit suite for non-Rust `pull_request` and
+  # `merge_group` runs (`rust_changed == 'false'`). Runs without a Rust
+  # toolchain, `setup-soldr`, or wheel build, keeping `CI OK` backed by real
+  # JUnit-verified test execution (TEST-001/TEST-002) even when `lint` is
+  # attested-skipped. Named `python-unit` (not `test-*`) so it stays disjoint
+  # from per-target `test-<triple>` matrix assertions.
+  python-unit:
+    name: Test python (unit)
+    needs: static
+    if: ${{ needs.static.outputs.rust_changed == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.static.outputs.source_ref }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.19"
+          enable-cache: ${{ runner.environment != 'self-hosted' }}
+          save-cache: ${{ runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-suffix: ${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '' }}
+      - name: Sync test tools
+        run: uv sync --frozen --no-default-groups --group test --no-install-project --python 3.11
+      - name: Run Tier-0 Python unit suite
+        env:
+          CLUD_TEST_TIER: "0"
+          CLUD_TEST_NO_SECRET_UI: "1"
+          CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
+          CLUD_TEST_BINARY: ${{ github.workspace }}/target/tier0-builds-no-binary--mark-the-test-daemon
+          CLUD_TEST_BLOCK_BAD_CMD_BINARY: ${{ github.workspace }}/target/tier0-builds-no-binary--mark-the-test-daemon
+          CLUD_TEST_MOCK_AGENT_BINARY: ${{ github.workspace }}/target/tier0-builds-no-binary--mark-the-test-daemon
+        run: .venv/bin/python -m pytest -m "not integration and not daemon" --junitxml=logs/pytest-unit.xml
+      - name: Verify non-zero executed tests
+        run: .venv/bin/python -m ci.suite_check --suite unit --shard py1of1 --logs-dir logs
+
   # ---------------------------------------------------------------- gate ----
   # Single required status check. Branch protection points here, so adding or
   # removing a triple never requires touching branch-protection settings.
@@ -1317,6 +1376,7 @@ jobs:
       - pool-builds
       - lint
       - dylint-crates
+      - python-unit
       - build-linux-x64
       - test-linux-x64-unit
       - test-linux-x64-integration
@@ -1568,7 +1628,7 @@ jobs:
   # The non-cancelling `cache-janitor` group keeps one sweep at a time.
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, cache-maint, lint-pool, lint, dylint-crates, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
+    needs: [cancel-superseded, static, cache-maint, lint-pool, lint, dylint-crates, python-unit, build-linux-x64, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
     if: always() && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
