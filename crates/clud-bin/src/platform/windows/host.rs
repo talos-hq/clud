@@ -46,3 +46,9 @@ pub fn missing_x86_features() -> Vec<&'static str> {
 pub fn open_fd_count() -> Option<usize> {
     None
 }
+
+/// Short terminal device name for stdin; Windows consoles do not expose POSIX
+/// `/dev/pts/*` paths.
+pub fn stdin_tty_name() -> Option<String> {
+    None
+}

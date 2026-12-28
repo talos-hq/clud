@@ -1806,6 +1806,25 @@ mod tests {
         assert_eq!(ops.last().unwrap().0, "daemon_start_failed");
     }
 
+    fn test_checkout_occupant(
+        session_id: &str,
+        pid: u32,
+        tool: &str,
+        started_at: u64,
+    ) -> CheckoutOccupant {
+        CheckoutOccupant {
+            session_id: session_id.into(),
+            pid,
+            tool: tool.into(),
+            run: None,
+            started_at,
+            claimed: false,
+            tty: None,
+            active: None,
+            board_id: None,
+        }
+    }
+
     #[test]
     fn checkout_claim_round_trips_through_daemon_tcp_handler() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1857,14 +1876,7 @@ mod tests {
         };
         let (presence, reply) = call(CheckoutRequest::Present {
             checkout: key.clone(),
-            occupant: CheckoutOccupant {
-                session_id: "one".into(),
-                pid: 1,
-                tool: "grind".into(),
-                run: None,
-                started_at: 1,
-                claimed: false,
-            },
+            occupant: test_checkout_occupant("one", 1, "grind", 1),
         });
         assert!(matches!(reply, CheckoutReply::Present { .. }));
         assert!(matches!(
@@ -1878,14 +1890,7 @@ mod tests {
         ));
         let (second_presence, _) = call(CheckoutRequest::Present {
             checkout: key.clone(),
-            occupant: CheckoutOccupant {
-                session_id: "two".into(),
-                pid: 2,
-                tool: "do".into(),
-                run: None,
-                started_at: 2,
-                claimed: false,
-            },
+            occupant: test_checkout_occupant("two", 2, "do", 2),
         });
         assert!(matches!(
             call(CheckoutRequest::Claim {

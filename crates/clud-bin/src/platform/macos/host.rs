@@ -1,6 +1,6 @@
 //! Compile-time facts about the macOS host, as constants neutral code can branch on.
 
-pub use super::super::unix::host::missing_x86_features;
+pub use super::super::unix::host::{missing_x86_features, stdin_tty_name};
 
 pub const WINDOWS: bool = false;
 pub const UNIX: bool = true;

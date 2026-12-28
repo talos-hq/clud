@@ -74,7 +74,8 @@ pub use board_client::{
 pub(crate) use board_location::resolve_cwd as resolve_board_location_for_cwd;
 pub(crate) use checkout_claims::claimed_by_other;
 pub use checkout_claims::{
-    foreground_session_id, run_claim_command, start_foreground_presence, ForegroundCheckoutPresence,
+    checkout_presence_identity, foreground_session_id, run_claim_command,
+    start_foreground_presence, ForegroundCheckoutPresence,
 };
 pub(crate) use client::live_daemon_version;
 pub use client::try_register_gc_watch;

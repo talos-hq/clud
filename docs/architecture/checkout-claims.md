@@ -9,11 +9,30 @@ connection, including after a killed client, removes its claim immediately.
 `clud grind`, `clud do`, and `clud fix` acquire a claim before launching their
 agent. The `/grind` and `/clud-fix-quick` skills run `clud claim acquire` when
 invoked inside an ordinary session. A second claimant gets the holder's
-session ID, tool and run, then must use another worktree or wait. An ordinary
-launch only warns when others are present. `clud list` shows live sessions and
-claims. `clud claim who` filters to the current worktree. Skills call
-`clud claim release-own` at completion; `clud claim release <checkout>` asks
-for confirmation before clearing another live claim.
+session ID, tool and run, then must use another worktree or wait.
+
+Ordinary interactive launches register non-claiming presence under their
+resolved harness (`claude`, `codex`, `antigravity`, `opencode`, `deepseek`)
+along with their process PID, start time, and optional controlling TTY name
+(`platform::host::stdin_tty_name`, e.g., `pts/18` or `ttys003` on POSIX;
+omitted on Windows or non-TTY launches). When returning checkout occupants, the
+daemon correlates live non-idle activity leases from `daemon::board` in the
+same canonical worktree (`active: Some(true)` vs `Some(false)`). Startup
+notices distinguish three states rather than labeling idle terminals as active:
+
+- **Claimed** (`[CLAIMED]`): individual notice with tool/run, PID, age,
+  optional TTY, and session ID.
+- **Actively working** (unclaimed with a live board lease): individual notice
+  with harness, PID, age, optional TTY, and session ID.
+- **Open/idle terminals** (unclaimed without an active board lease): collapsed
+  into a single summary line showing count, harness, PID, age, and optional
+  TTY, pointing to `clud claim who`.
+
+`clud list` shows live sessions and claims. `clud claim who` filters to the
+current worktree and displays each occupant's session ID, `pid=`, harness/run,
+uptime (`up <age>`), optional TTY, and state (`[CLAIMED]`, `active`, or
+`idle`). Skills call `clud claim release-own` at completion; `clud claim
+release <checkout>` asks for confirmation before clearing another live claim.
 
 The foreground client records claim intent in its daemon state directory,
 reconnects after a daemon restart and restores its claim. It removes the marker

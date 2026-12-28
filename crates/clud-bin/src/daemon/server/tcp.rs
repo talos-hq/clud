@@ -14,7 +14,8 @@ use crate::sync::{Deadline, DeadlineTcpStream};
 use super::super::activity::DaemonActivity;
 use super::super::api_session_lifecycle::ApiSessionLifecycle;
 use super::super::checkout_claims::{
-    CheckoutClaimRegistry, CheckoutReply, CheckoutRequest, CLAIM_REGISTRY_BUSY,
+    enrich_reply_from_board, CheckoutClaimRegistry, CheckoutReply, CheckoutRequest,
+    CLAIM_REGISTRY_BUSY,
 };
 use super::super::client_leases::ClientLeaseRegistry;
 use super::super::daemon_events;
@@ -128,7 +129,13 @@ pub(super) fn handle_checkout_connection(
     shutdown_requested: &AtomicBool,
 ) -> io::Result<()> {
     let connection_id = daemon_events::request_id();
-    let (reply, presence) = claims.respond(connection_id, request).unwrap_or_else(|_| {
+    let lookup_checkout = match &request {
+        CheckoutRequest::Present { checkout, .. } | CheckoutRequest::Who { checkout, .. } => {
+            Some(checkout.clone())
+        }
+        _ => None,
+    };
+    let (mut reply, presence) = claims.respond(connection_id, request).unwrap_or_else(|_| {
         (
             CheckoutReply::Refused {
                 reason: CLAIM_REGISTRY_BUSY.into(),
@@ -137,6 +144,7 @@ pub(super) fn handle_checkout_connection(
             None,
         )
     });
+    enrich_reply_from_board(&mut reply, lookup_checkout.as_ref());
     let stream = reader.get_mut();
     stream.set_write_deadline(Deadline::after(RESPONSE_WRITE_BUDGET));
     let mut result = serde_json::to_writer(&mut *stream, &reply)
