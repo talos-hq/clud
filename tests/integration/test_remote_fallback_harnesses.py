@@ -30,6 +30,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import scaled
 
 pytestmark = pytest.mark.integration
 
@@ -129,7 +130,7 @@ def remote_proxy_server(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=5)
+        thread.join(timeout=scaled(5))
 
 
 def _write_recording_script(path: Path, body: str) -> None:
