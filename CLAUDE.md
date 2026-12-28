@@ -233,6 +233,18 @@ New code gets no marker: split the function instead.
 Policy: [zackees/ci.yml#229](https://github.com/zackees/ci.yml/issues/229)
 (`RUST-018`, `PY-004`).
 
+### Rust JSON: parse typed records at the boundary
+
+Deserialize known schemas eagerly into Serde structs and enums, including in
+log readers and tests. Check typed fields and match variants; do not decode a
+record to `serde_json::Value` and discover misspelled keys or missing required
+fields through indexing. Keep opaque provider payloads at the wire boundary.
+`ci/banned_untyped_json.py` runs under `bash lint` and ratchets explicit
+`serde_json::from_{str,slice,reader,value}` decodes into `Value` (type arguments
+and annotated bindings) by file and function. It is a syntax guard, not type
+inference. Remove migrated entries from the baseline; never raise the budget
+for new code.
+
 ### Process execution: `running-process` only
 
 **Python's `subprocess` module is banned everywhere.** Do not import it, invoke it indirectly, or introduce any new exception. Python's blocking stdout/stderr reads have caused serious problems in the toolset.

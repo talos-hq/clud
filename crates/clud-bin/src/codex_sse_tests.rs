@@ -113,31 +113,59 @@ fn output_is_identical_at_every_fragmentation_boundary() {
 }
 
 #[test]
+fn direct_error_codes_override_only_generic_envelopes() {
+    for (code, expected) in [
+        ("insufficient_quota", ProviderKind::BillingError),
+        ("quota_exceeded", ProviderKind::BillingError),
+        ("rate_limit_exceeded", ProviderKind::RateLimitError),
+        ("invalid_api_key", ProviderKind::AuthenticationError),
+        ("model_not_found", ProviderKind::InvalidRequestError),
+    ] {
+        let frame = json!({"error":{"type":"invalid_request_error","code":code}});
+        let failure = InBandFailure::from_upstream(&frame);
+        assert_eq!(failure.kind, expected);
+        assert_eq!(
+            InBandFailure::from_upstream(&json!({"code":code})).kind,
+            expected
+        );
+    }
+    let prose = json!({"error":{"message":"model_not_found"}});
+    let failure = InBandFailure::from_upstream(&prose);
+    assert_eq!(failure.kind, ProviderKind::Generic);
+    assert!(failure.code.is_none());
+    let auth = json!({"error":{"type":"authentication_error","code":"usage_limit_reached"}});
+    assert_eq!(
+        InBandFailure::from_upstream(&auth).kind,
+        ProviderKind::AuthenticationError
+    );
+}
+
+#[test]
 fn invalid_request_categories_are_safe_and_specific() {
     let cases = [
         (
             json!({"response": {"error": {"type": "invalid_request", "code": "context_length_exceeded", "message": "SECRET"}, "request_id": "req_context"}}),
-            "context_length",
-            Some("context_length_exceeded"),
+            Category::ContextLength,
+            Some(ErrorCode::ContextLengthExceeded),
             "context is too long",
         ),
         (
             json!({"response": {"error": {"code": "cyber_policy", "message": "SECRET"}}}),
-            "policy",
-            Some("cyber_policy"),
+            Category::Policy,
+            Some(ErrorCode::CyberPolicy),
             "provider policy",
         ),
         (
             json!({"response": {"error": {"type": "invalid_request", "message": "SECRET"}}}),
-            "malformed_request",
+            Category::MalformedRequest,
             None,
             "unsupported or malformed",
         ),
         (
             json!({"response": {"error": {"message": "SECRET"}}}),
-            "unknown_invalid_request",
+            Category::Provider,
             None,
-            "unclassified",
+            "provider error",
         ),
     ];
     for (upstream, category, code, message) in cases {
@@ -1123,8 +1151,8 @@ fn refusal_deltas_and_invalid_request_error_are_translated() {
         .iter()
         .any(|b| b["type"] == "content_block_delta" && b["delta"]["text"] == "Cannot comply."));
     assert_eq!(
-        upstream_error_type(&json!({"error": {"type": "invalid_request_error"}})),
-        "invalid_request_error"
+        InBandFailure::from_upstream(&json!({"error": {"type": "invalid_request_error"}})).kind,
+        ProviderKind::InvalidRequestError
     );
 }
 
@@ -1207,7 +1235,7 @@ fn in_band_failure_recognizes_invalid_request_error_and_refusal_done_after_text(
     let f = InBandFailure::from_upstream(&json!({
         "response": {"error": {"type": "invalid_request_error", "message": "bad"}}
     }));
-    assert_eq!(f.category, "malformed_request");
+    assert_eq!(f.category, Category::MalformedRequest);
 
     // Refusal done fallback still emits refusal even when an earlier text delta arrived.
     let stream = [

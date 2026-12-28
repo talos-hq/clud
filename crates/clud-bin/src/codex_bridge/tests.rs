@@ -3101,7 +3101,23 @@ fn default_502_is_persisted_with_safe_diagnostics() {
     bridge.shutdown().unwrap();
 
     let text = std::fs::read_to_string(log_path).unwrap();
-    assert!(text.contains(r#""upstream_status":502"#), "{text}");
+    let outcomes: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(outcomes.len(), 1);
+    let outcome = &outcomes[0];
+    assert_eq!(outcome.upstream_status, Some(502));
+    assert_eq!(outcome.trace.operation, Operation::MessagesComplete);
+    let attempts: Vec<_> = text
+        .lines()
+        .filter_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::UpstreamAttempt { trace, .. } => {
+                assert_eq!(trace.bridge_request_id, outcome.trace.bridge_request_id);
+                Some(trace.attempt)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(outcome.trace.attempt > 1);
+    assert_eq!(attempts, (1..=outcome.trace.attempt).collect::<Vec<_>>());
     assert!(text.contains(r#""class":"transient""#), "{text}");
     assert!(text.contains("ray_772"), "{text}");
     assert!(text.contains("req_772"), "{text}");
@@ -3110,8 +3126,135 @@ fn default_502_is_persisted_with_safe_diagnostics() {
     }
 }
 
+use diagnostics::{Event, Outcome, Reason};
+
+fn terminal_failures(text: &str) -> impl Iterator<Item = Outcome> + '_ {
+    text.lines()
+        .filter_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::PipelineFailure { outcome } => Some(outcome),
+            _ => None,
+        })
+}
+
 #[test]
-fn upstream_404_only_signals_a_missing_model_for_a_structured_code() {
+fn hardening_non_http_reasons() {
+    use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
+    use UpstreamError::{Credentials, Transport};
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let path = tmp.path().join("bridge.jsonl");
+    let log = Arc::new(Mutex::new(BridgeLog::new(path.clone())));
+    let cases = [
+        (Credentials(REFRESH_REJECTED), Reason::RefreshRejected),
+        (Credentials(REFRESH_TEMPORARY), Reason::RefreshTemporary),
+        (Credentials(REFRESH_MALFORMED), Reason::RefreshMalformed),
+        (
+            Credentials(crate::codex_upstream::CREDENTIALS_EXPIRED),
+            Reason::Expired,
+        ),
+        (Credentials("canary"), Reason::Unknown),
+        (Transport("connection failed"), Reason::Connect),
+        (Transport("read failed"), Reason::Read),
+        (Transport("read timed out"), Reason::ReadTimeout),
+        (Transport("canary"), Reason::Unknown),
+    ];
+    for (error, _) in &cases {
+        log_pipeline_error(
+            &PipelineError::Upstream(error.clone()),
+            &RequestTrace::new(Some(&log), Operation::MessagesComplete),
+            false,
+        );
+    }
+    with_log(&log, BridgeLog::flush);
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(!text.contains("canary"));
+    assert_eq!(text.lines().count(), cases.len());
+    for (event, (_, reason)) in terminal_failures(&text).zip(cases) {
+        assert_eq!(event.reason, Some(reason));
+        assert!(event.upstream_status.is_none());
+    }
+}
+
+#[test]
+fn hardening_stream_outcomes() {
+    for (code, kind, early_status) in [
+        ("usage_limit_reached", ProviderKind::BillingError, 429),
+        ("rate_limit_exceeded", ProviderKind::RateLimitError, 429),
+        ("invalid_token", ProviderKind::AuthenticationError, 502),
+        ("model_not_found", ProviderKind::InvalidRequestError, 400),
+        ("cyber_policy", ProviderKind::InvalidRequestError, 400),
+        (
+            "context_length_exceeded",
+            ProviderKind::InvalidRequestError,
+            400,
+        ),
+        ("unknown", ProviderKind::Generic, 502),
+    ] {
+        for visible in [false, true] {
+            let prefix = if visible {
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n"
+            } else {
+                ""
+            };
+            let envelope = if code == "unknown" {
+                "other"
+            } else {
+                "invalid_request_error"
+            };
+            let failure = serde_json::json!({"type":"response.failed","response":{"error":{"code":code,"type":envelope,"message":"canary"}}});
+            let failed = response_with_events(&format!("event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n{prefix}event: response.failed\ndata: {failure}\n\n"));
+            let upstream = FakeResponses::start_with_responses(vec![
+                Some(failed),
+                Some(recovery_success_response()),
+            ]);
+            let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            let path = tmp.path().join("bridge.jsonl");
+            let mut bridge =
+                BridgeHandle::start(bridged_config(&upstream).with_log_path(path.clone())).unwrap();
+            let send = || {
+                request(
+                    bridge.socket_addr(),
+                    &authorized(
+                        "POST",
+                        "/v1/messages",
+                        bridge.bearer_token(),
+                        PROBE_STREAM_BODY,
+                    ),
+                )
+            };
+            let response = send();
+            let expected = if visible { 200 } else { early_status };
+            assert_eq!(status(&response), expected, "{code}: {response}");
+            // A provider login failure is not a failed client bearer check.
+            let wire_kind = if !visible && kind == ProviderKind::AuthenticationError {
+                ProviderKind::Generic
+            } else {
+                kind
+            };
+            assert!(
+                response.contains(&wire_kind.to_string()) && !response.contains("canary"),
+                "{response}"
+            );
+            if code == "model_not_found" {
+                assert!(response.contains("selected Codex model"));
+            }
+            assert_eq!(upstream.requests().len(), 1);
+            assert_eq!(status(&send()), 200);
+            bridge.shutdown().unwrap();
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains("canary"));
+            let events: Vec<_> = terminal_failures(&text).collect();
+            assert_eq!(events.len(), 1, "{text}");
+            let event = &events[0];
+            assert_eq!(event.upstream_status, Some(200));
+            assert_eq!(event.downstream_status, expected);
+            assert_eq!(event.committed, visible);
+            assert_eq!(event.provider_kind, Some(kind));
+        }
+    }
+}
+
+#[test]
+fn hardening_upstream_404_only_signals_a_missing_model_for_a_structured_code() {
     let missing = |body| Some(raw_response(404, "Not Found", body));
     let upstream = FakeResponses::start_with_responses(vec![
         missing(r#"{"detail":"Not Found"}"#),
@@ -3151,18 +3294,18 @@ fn upstream_404_only_signals_a_missing_model_for_a_structured_code() {
     assert_eq!(requests.len(), 4);
     assert!(requests.iter().all(|r| r.contains("gpt-6.3-astra")));
     let log = std::fs::read_to_string(path).unwrap();
-    let statuses: Vec<_> = log
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter(|event| event["event"] == "pipeline_failure")
-        .map(|event| {
-            (
-                event["upstream_status"].as_u64().unwrap(),
-                event["downstream_status"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(statuses, [(404, 502), (404, 502), (404, 404)]);
+    let mut ids = std::collections::HashSet::new();
+    let events: Vec<_> = terminal_failures(&log).collect();
+    assert_eq!(events.len(), 3);
+    for (event, status) in events.into_iter().zip([502, 502, 404]) {
+        assert_eq!(event.upstream_status, Some(404));
+        assert_eq!(event.downstream_status, status);
+        assert_eq!(event.trace.bridge_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(event.trace.operation, Operation::MessagesStream);
+        assert_eq!(event.trace.attempt, 1);
+        assert_eq!(event.model_not_found, Some(status == 404));
+        assert!(ids.insert(event.trace.bridge_request_id));
+    }
     assert!(log.contains("upstream_not_found"));
     assert!(!log.contains("canary"));
 }
@@ -8678,29 +8821,28 @@ fn an_in_band_400_after_a_successful_turn_is_redacted_and_classified() {
     );
     assert!(text.contains(r#""request_id":"req_second_turn""#), "{text}");
     assert!(text.contains(r#""phase":"continuation""#), "{text}");
-    // The scenario is "an in-band 400 *after a successful turn*", so the
-    // log legitimately holds one line per turn. Parsing the whole file as
-    // a single JSON value fails with `trailing characters, line: 2`.
-    // Select the event by name, the way
-    // `a_non_streaming_in_band_400_is_logged_and_sanitized` below already
-    // does against the same log.
-    let event = text
+    use crate::codex_pipeline::InputKind;
+    let (shape, status) = text
         .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|event| event["event"] == "in_band_upstream_failure")
+        .find_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::InBandUpstreamFailure {
+                request_shape,
+                upstream_status,
+                ..
+            } => Some((request_shape, upstream_status)),
+            _ => None,
+        })
         .expect("in-band failure event");
+    assert_eq!(status, 200);
     assert_eq!(
-        event.pointer("/request_shape/input_kinds"),
-        Some(&serde_json::json!([
-            "message",
-            "message",
-            "function_call_output"
-        ]))
+        shape.input_kinds,
+        [
+            InputKind::Message,
+            InputKind::Message,
+            InputKind::FunctionCallOutput
+        ]
     );
-    assert_eq!(
-        event.pointer("/request_shape/has_reasoning"),
-        Some(&serde_json::json!(true))
-    );
+    assert!(shape.has_reasoning);
     for forbidden in [secret, tool_output, upstream_secret, "Authorization"] {
         assert!(
             !second.contains(forbidden),
@@ -8739,14 +8881,7 @@ fn a_non_streaming_in_band_400_is_logged_and_sanitized() {
     assert!(response.contains("provider policy"), "{response}");
     assert!(!response.contains(upstream_secret), "{response}");
     let text = std::fs::read_to_string(log_path).unwrap();
-    let event = text
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|event| event["event"] == "in_band_upstream_failure")
-        .expect("in-band failure event");
-    assert_eq!(event["category"], "policy", "{text}");
-    assert_eq!(event["code"], "cyber_policy", "{text}");
-    assert_eq!(event["request_id"], "req_non_streaming", "{text}");
+    assert!(text.lines().any(|line| matches!(serde_json::from_str::<Event>(line).unwrap(), Event::InBandUpstreamFailure {category: crate::codex_sse::Category::Policy, code: Some(crate::codex_sse::ErrorCode::CyberPolicy), request_id: Some(id), upstream_status: 200, ..} if id == "req_non_streaming")));
     assert!(!text.contains(upstream_secret), "{text}");
 }
 
@@ -9383,7 +9518,7 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
     );
 
     let drained = PipelineError::Provider(ProviderFailure {
-        kind: "billing_error".into(),
+        kind: ProviderKind::BillingError,
         message: "quota".into(),
         diagnostic: None,
     });
@@ -9393,7 +9528,7 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
     );
 
     let unauth = PipelineError::Provider(ProviderFailure {
-        kind: "authentication_error".into(),
+        kind: ProviderKind::AuthenticationError,
         message: "expired".into(),
         diagnostic: None,
     });
@@ -9403,7 +9538,7 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
     );
 
     let malformed = PipelineError::Provider(ProviderFailure {
-        kind: "invalid_request_error".into(),
+        kind: ProviderKind::InvalidRequestError,
         message: "bad".into(),
         diagnostic: None,
     });

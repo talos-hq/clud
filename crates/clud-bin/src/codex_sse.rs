@@ -219,67 +219,9 @@ struct ThinkingState {
     signature: Option<String>,
 }
 
-/// A safe classification of an upstream error delivered inside a 200 stream.
-///
-/// Every field is allowlisted: the raw error message and response body can
-/// contain prompt content, account identifiers, or credential fragments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InBandFailure {
-    pub category: &'static str,
-    pub code: Option<&'static str>,
-    pub request_id: Option<String>,
-}
-
-impl InBandFailure {
-    fn from_upstream(value: &serde_json::Value) -> Self {
-        let code = value
-            .pointer("/response/error/code")
-            .or_else(|| value.pointer("/error/code"))
-            .or_else(|| value.get("code"))
-            .and_then(serde_json::Value::as_str);
-        let category = match code {
-            Some("context_length_exceeded") => "context_length",
-            Some("cyber_policy") => "policy",
-            _ if matches!(
-                value
-                    .pointer("/response/error/type")
-                    .or_else(|| value.pointer("/error/type"))
-                    .and_then(serde_json::Value::as_str),
-                Some("invalid_request" | "invalid_request_error")
-            ) =>
-            {
-                "malformed_request"
-            }
-            _ => "unknown_invalid_request",
-        };
-        let code = match code {
-            Some("context_length_exceeded") => Some("context_length_exceeded"),
-            Some("cyber_policy") => Some("cyber_policy"),
-            _ => None,
-        };
-        let request_id = value
-            .pointer("/response/request_id")
-            .or_else(|| value.pointer("/request_id"))
-            .or_else(|| value.get("request_id"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        Self {
-            category,
-            code,
-            request_id,
-        }
-    }
-
-    fn client_message(&self) -> &'static str {
-        match self.category {
-            "context_length" => "upstream rejected this request because its context is too long",
-            "policy" => "upstream rejected this request due to provider policy",
-            "malformed_request" => "upstream rejected an unsupported or malformed bridge request",
-            _ => "upstream rejected the request as invalid (unclassified; enable CLUD_CODEX_BRIDGE_DEBUG=1 for a safe diagnostic)",
-        }
-    }
-}
+#[path = "codex_sse_error.rs"]
+mod error;
+pub use error::{Category, ErrorCode, InBandFailure, ProviderKind};
 
 /// Responses events -> Anthropic events.
 ///
@@ -610,14 +552,15 @@ impl StreamTranslator {
         }
         let failure = InBandFailure::from_upstream(upstream);
         self.in_band_provider_failure = true;
-        let kind = upstream_error_type(upstream);
-        if kind == "invalid_request_error" {
-            self.in_band_failure = Some(failure.clone());
-        }
-        if matches!(kind, "billing_error" | "authentication_error") {
+        let kind = failure.kind;
+        self.in_band_failure = Some(failure.clone());
+        if matches!(
+            kind,
+            ProviderKind::BillingError | ProviderKind::AuthenticationError
+        ) {
             self.terminal_account_failure = true;
         }
-        if kind == "authentication_error" {
+        if kind == ProviderKind::AuthenticationError {
             self.authentication_failure = true;
         }
         out.push(anthropic_frame(
@@ -633,11 +576,7 @@ impl StreamTranslator {
                     // it was that the body was never *read*, so every failure
                     // collapsed onto one constant and an out-of-credits
                     // condition could not be reported as one.
-                    "message": if kind == "invalid_request_error" {
-                        failure.client_message()
-                    } else {
-                        upstream_error_message(kind)
-                    },
+                    "message": failure.client_message(),
                 },
             }),
         ));
@@ -1055,50 +994,6 @@ fn map_stop_reason(kind: &str, value: &serde_json::Value, saw_tool_call: bool) -
         _ => "end_turn",
     }
     .to_string()
-}
-
-fn upstream_error_type(value: &serde_json::Value) -> &'static str {
-    let code = value
-        .pointer("/response/error/code")
-        .or_else(|| value.pointer("/error/code"))
-        .or_else(|| value.get("code"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let kind = value
-        .pointer("/response/error/type")
-        .or_else(|| value.pointer("/error/type"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    match (code, kind) {
-        ("invalid_token" | "token_expired" | "invalid_api_key" | "unauthorized", _)
-        | (_, "authentication_error" | "invalid_token") => "authentication_error",
-        ("cyber_policy", _)
-        | ("invalid_request" | "invalid_request_error", _)
-        | (_, "invalid_request" | "invalid_request_error") => "invalid_request_error",
-        ("rate_limit_exceeded", _) => "rate_limit_error",
-        // `usage_limit_reached` is how the ChatGPT backend spells an
-        // exhausted plan; it is a billing condition, not a throttle.
-        ("insufficient_quota", _) | ("usage_limit_reached", _) | ("quota_exceeded", _) => {
-            "billing_error"
-        }
-        ("context_length_exceeded", _) => "invalid_request_error",
-        _ => "api_error",
-    }
-}
-
-/// A safe, actionable message per error class.
-///
-/// Derived, never echoed: every string here is one we wrote.
-fn upstream_error_message(kind: &str) -> &'static str {
-    match kind {
-        "billing_error" => {
-            "upstream account quota exhausted -- check your plan usage, or switch providers with --claude"
-        }
-        "rate_limit_error" => "upstream rate limited this request",
-        "invalid_request_error" => "upstream rejected the request as invalid",
-        "authentication_error" => "upstream rejected the bridge's credentials",
-        _ => "upstream provider error",
-    }
 }
 
 fn merge_identity(call: &mut CallState, item: &serde_json::Value) {
