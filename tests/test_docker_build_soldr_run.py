@@ -77,6 +77,6 @@ def test_run_uses_running_process_with_inherited_output(monkeypatch, tmp_path: P
     assert observed == [
         (
             ["docker", "exec", "-w", "/src", name, "sh", "-c", "work"],
-            {"check": False, "capture_output": False, "text": True},
+            {"check": False, "capture_output": False, "text": True, "timeout": 3600},
         )
     ]

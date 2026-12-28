@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn command_spec_for_subprocess_unwraps_npm_cmd_shim_to_direct_node_argv() {
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-        let js_dir = dir.path().join("node_modules/pkg/bin");
+        let js_dir = dir.path().join("node_modules").join("pkg").join("bin");
         std::fs::create_dir_all(&js_dir).unwrap();
         let script = js_dir.join("cli.js");
         std::fs::write(&script, "console.log('ok');\n").unwrap();
