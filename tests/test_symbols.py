@@ -35,7 +35,8 @@ def test_asset_name_matches_the_rel_009_contract() -> None:
 
 def test_asset_name_matches_the_rust_fetcher() -> None:
     source = (ROOT / "crates/clud-bin/src/symbols.rs").read_text()
-    assert 'format!("clud-v{version}-{target}-symbols.tar.zst")' in source
+    assert 'format!("clud-v{version}-{triple}-symbols.tar.zst")' in source
+    assert "TargetTriple::parse(target)" in source
 
 
 def test_split_runs_keep_debug_then_strip_then_debuglink(
