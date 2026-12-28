@@ -103,7 +103,7 @@ impl CredentialSource for ApiKeyCredentials {
 /// The metered `OPENAI_API_KEY` fallback, refused unless the operator set
 /// both metered overrides for Codex. A missing subscription never silently
 /// becomes pay-per-token billing.
-pub(super) const METERED_API_KEY_REFUSED: &str =
+pub(crate) const METERED_API_KEY_REFUSED: &str =
     "no clud ChatGPT subscription login; OPENAI_API_KEY is metered and needs \
      CLUD_ALLOW_METERED=1 and CLUD_METERED_PROVIDER=codex";
 
@@ -221,9 +221,10 @@ impl CludSubscriptionCredentials {
     }
 }
 
-fn subscription_upstream_error(error: &codex_auth::CodexAuthLoadError) -> UpstreamError {
+pub(crate) fn subscription_upstream_error(error: &codex_auth::CodexAuthLoadError) -> UpstreamError {
     let message = match error {
-        codex_auth::CodexAuthLoadError::RefreshTemporary => codex_auth::REFRESH_TEMPORARY,
+        codex_auth::CodexAuthLoadError::RefreshTemporary
+        | codex_auth::CodexAuthLoadError::LockContended => codex_auth::REFRESH_TEMPORARY,
         codex_auth::CodexAuthLoadError::RefreshRejected => codex_auth::REFRESH_REJECTED,
         codex_auth::CodexAuthLoadError::RefreshMalformed => codex_auth::REFRESH_MALFORMED,
         codex_auth::CodexAuthLoadError::Missing => codex_auth::NO_SUBSCRIPTION_LOGIN,
@@ -239,7 +240,8 @@ fn classify_subscription_load_error(
 ) -> CodexBridgeCredentialError {
     match error {
         codex_auth::CodexAuthLoadError::Missing => CodexBridgeCredentialError::Missing,
-        codex_auth::CodexAuthLoadError::RefreshTemporary => {
+        codex_auth::CodexAuthLoadError::RefreshTemporary
+        | codex_auth::CodexAuthLoadError::LockContended => {
             CodexBridgeCredentialError::RefreshTemporary
         }
         codex_auth::CodexAuthLoadError::RefreshMalformed => {
@@ -724,5 +726,52 @@ mod preflight_tests {
         .unwrap()
         .subscription_record();
         assert_eq!(credentials.email.as_deref(), Some("id@example.test"));
+    }
+
+    #[test]
+    fn expired_credentials_lock_timeout_maps_to_refresh_temporary() {
+        use crate::file_lock::FileExt;
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let expired = SubscriptionCredentials {
+            access_token: "expired-access-secret".to_string(),
+            refresh_token: "expired-refresh-secret".to_string(),
+            account_id: Some("acct-expired-secret".to_string()),
+            email: Some("person@example.test".to_string()),
+            expires_at_unix: Some(1),
+        };
+        codex_auth::save_at(home.path(), &expired).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(home.path().join(".clud").join("codex-auth.lock"))
+            .unwrap();
+        lock.lock_exclusive_until(crate::sync::Deadline::after(Duration::from_secs(1)))
+            .unwrap();
+
+        let load_err = codex_auth::load_fresh_typed_at_with_lock_timeout(
+            home.path(),
+            Duration::from_millis(50),
+        )
+        .expect_err("held exclusive lock must fail locked refresh path");
+        assert_eq!(load_err, codex_auth::CodexAuthLoadError::LockContended);
+        let rendered_load = load_err.to_string();
+        for secret in [
+            "expired-access-secret",
+            "expired-refresh-secret",
+            "acct-expired-secret",
+        ] {
+            assert!(!rendered_load.contains(secret));
+        }
+
+        let upstream = subscription_upstream_error(&load_err);
+        assert_eq!(
+            upstream,
+            UpstreamError::Credentials(codex_auth::REFRESH_TEMPORARY)
+        );
+        assert_eq!(
+            classify_subscription_load_error(&load_err),
+            CodexBridgeCredentialError::RefreshTemporary
+        );
     }
 }

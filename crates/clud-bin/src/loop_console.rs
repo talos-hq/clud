@@ -108,10 +108,20 @@ const MAX_DEFERRED_DIAGNOSTICS: usize = 1000;
 static DEFERRED_DIAGNOSTICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static DROPPED_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 
-/// Print a diagnostic now, or queue it for the chat stream if a dashboard owns the screen.
-pub(crate) fn eprint_diagnostic(line: &str) {
+/// Write one line to `out`, swallowing any `io::Error` (e.g. `EIO` on a
+/// revoked controlling TTY or `EPIPE` on a closed stderr pipe) so diagnostics
+/// and `Drop` paths never panic (#3583).
+fn write_stderr_line(out: &mut impl Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+}
+
+fn write_stderr_line_locked(line: &str) {
+    write_stderr_line(&mut io::stderr().lock(), line);
+}
+
+fn emit_diagnostic_with(line: &str, write_line: impl FnOnce(&str)) {
     if !owns_stderr() {
-        eprintln!("{line}");
+        write_line(line);
         return;
     }
     match DEFERRED_DIAGNOSTICS.lock_for(
@@ -127,7 +137,13 @@ pub(crate) fn eprint_diagnostic(line: &str) {
     }
 }
 
-/// `eprintln!` for code that can run while a dashboard owns the screen.
+/// Print a diagnostic now, or queue it for the chat stream if a dashboard owns the screen.
+pub(crate) fn eprint_diagnostic(line: &str) {
+    emit_diagnostic_with(line, write_stderr_line_locked);
+}
+
+/// Fallible stderr diagnostic for code that can run while a dashboard owns the
+/// screen or during exit/Drop teardown (#3384, #3583).
 macro_rules! diagnostic {
     ($($arg:tt)*) => {
         $crate::loop_console::eprint_diagnostic(&std::fmt::format(format_args!($($arg)*)))
@@ -145,13 +161,27 @@ fn take_deferred_diagnostics() -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn flush_deferred_diagnostics() {
+fn flush_deferred_diagnostics_to(out: &mut impl Write) {
     for line in take_deferred_diagnostics() {
-        eprintln!("{line}");
+        write_stderr_line(out, &line);
     }
     let dropped = DROPPED_DIAGNOSTICS.swap(0, Ordering::SeqCst);
     if dropped > 0 {
-        eprintln!("[clud] {dropped} more diagnostic lines were dropped");
+        write_stderr_line(
+            out,
+            &format!("[clud] {dropped} more diagnostic lines were dropped"),
+        );
+    }
+}
+
+fn flush_deferred_diagnostics() {
+    let mut out = io::stderr().lock();
+    flush_deferred_diagnostics_to(&mut out);
+}
+
+fn emit_transcript_to(transcript: &str, out: &mut impl Write) {
+    if !transcript.is_empty() {
+        write_stderr_line(out, transcript);
     }
 }
 
@@ -317,6 +347,14 @@ fn flush_run(run: &mut Vec<Event>, out: &mut Vec<Event>, continuing: bool) -> bo
 }
 
 impl Dashboard {
+    fn transcript(&self) -> String {
+        self.logical
+            .iter()
+            .map(|(line, _)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn event(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
@@ -692,12 +730,7 @@ impl LoopConsole {
     }
 
     pub(crate) fn transcript(&self) -> String {
-        self.dashboard
-            .logical
-            .iter()
-            .map(|(line, _)| line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.dashboard.transcript()
     }
 
     pub(crate) fn set_iteration(&mut self, iteration: u32) {
@@ -801,7 +834,7 @@ impl Drop for LoopConsole {
         // The alternate screen is gone: this is the only copy left in scrollback.
         let transcript = self.transcript();
         if !transcript.is_empty() {
-            eprintln!("{transcript}");
+            emit_transcript_to(&transcript, &mut io::stderr().lock());
         }
         DASHBOARD_ACTIVE.store(false, Ordering::SeqCst);
         if !owns_stderr() {
@@ -1425,5 +1458,282 @@ mod tests {
         assert_eq!(ui.event(key(KeyCode::Char('q'))), None);
         assert_eq!(ui.mode, Mode::Confirm);
         assert_eq!(ui.draft, "draft");
+    }
+
+    struct FailingWriter {
+        make_error: fn() -> io::Error,
+        attempts: usize,
+    }
+
+    impl FailingWriter {
+        fn eio() -> Self {
+            Self {
+                make_error: || io::Error::from_raw_os_error(5),
+                attempts: 0,
+            }
+        }
+
+        fn epipe() -> Self {
+            Self {
+                make_error: || io::Error::from(io::ErrorKind::BrokenPipe),
+                attempts: 0,
+            }
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            Err((self.make_error)())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err((self.make_error)())
+        }
+    }
+
+    #[test]
+    fn eprint_diagnostic_swallows_eio_and_epipe_without_panicking_3583() {
+        let _lock = deferred_test_lock();
+        let _ = take_deferred_diagnostics();
+        assert!(!owns_stderr());
+
+        for mut sink in [FailingWriter::eio(), FailingWriter::epipe()] {
+            emit_diagnostic_with("[clud] codex bridge log: /tmp/bridge.jsonl", |line| {
+                write_stderr_line(&mut sink, line);
+            });
+            assert!(sink.attempts > 0, "write should have been attempted");
+        }
+
+        let mut healthy = Vec::new();
+        emit_diagnostic_with("[clud] healthy diagnostic", |line| {
+            write_stderr_line(&mut healthy, line);
+        });
+        assert_eq!(
+            String::from_utf8(healthy).unwrap(),
+            "[clud] healthy diagnostic\n"
+        );
+    }
+
+    #[test]
+    fn flush_deferred_diagnostics_swallows_eio_and_epipe_without_panicking_3583() {
+        let _lock = deferred_test_lock();
+        let _ = take_deferred_diagnostics();
+        DROPPED_DIAGNOSTICS.store(0, Ordering::SeqCst);
+
+        for mut sink in [FailingWriter::eio(), FailingWriter::epipe()] {
+            {
+                let _guard = StderrGuard::acquire();
+                eprint_diagnostic("[clud] deferred line 1");
+                eprint_diagnostic("[clud] deferred line 2");
+                DROPPED_DIAGNOSTICS.store(3, Ordering::SeqCst);
+                flush_deferred_diagnostics_to(&mut sink);
+            }
+            assert!(sink.attempts >= 3, "expected writes for deferred + dropped");
+            assert!(take_deferred_diagnostics().is_empty());
+            assert_eq!(DROPPED_DIAGNOSTICS.load(Ordering::SeqCst), 0);
+        }
+
+        let mut healthy = Vec::new();
+        {
+            let _guard = StderrGuard::acquire();
+            eprint_diagnostic("[clud] deferred ok");
+            DROPPED_DIAGNOSTICS.store(2, Ordering::SeqCst);
+            flush_deferred_diagnostics_to(&mut healthy);
+        }
+        assert_eq!(
+            String::from_utf8(healthy).unwrap(),
+            "[clud] deferred ok\n[clud] 2 more diagnostic lines were dropped\n"
+        );
+    }
+
+    #[test]
+    fn loop_console_transcript_emission_swallows_eio_and_epipe_without_panicking_3583() {
+        let mut ui = Dashboard::default();
+        ui.push("iteration 1 output");
+        ui.push("iteration 2 output");
+        let transcript = ui.transcript();
+        assert!(!transcript.is_empty());
+
+        for mut sink in [FailingWriter::eio(), FailingWriter::epipe()] {
+            emit_transcript_to(&transcript, &mut sink);
+            assert!(sink.attempts > 0, "transcript write should be attempted");
+        }
+
+        let mut healthy = Vec::new();
+        emit_transcript_to(&transcript, &mut healthy);
+        assert_eq!(
+            String::from_utf8(healthy).unwrap(),
+            format!("{transcript}\n")
+        );
+    }
+
+    #[test]
+    fn broken_stderr_pipe_teardown_paths_do_not_panic_or_crash_3583() {
+        use std::process::Command; // running-process: command-builder
+
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("temp dir");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("create state dir");
+        let stdout_path = tmp.path().join("child-stdout.log");
+        let stdout_file = std::fs::File::create(&stdout_path).expect("create stdout capture");
+
+        // Close the read end immediately so every stderr write in the child
+        // hits EPIPE / BrokenPipe on both Unix and Windows without mutating
+        // this test runner's own process-wide stderr.
+        let (reader, writer) = os_pipe::pipe().expect("create stderr pipe");
+        drop(reader);
+        let broken_stderr = crate::platform::test_capture::pipe_writer_file(writer);
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut command = Command::new(&exe); // running-process: command-builder
+        command
+            .args([
+                "--exact",
+                "loop_console::tests::broken_stderr_pipe_teardown_child_3583",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(crate::daemon::ENV_STATE_DIR, &state_dir)
+            .env("CLUD_TEST_BROKEN_STDERR_CHILD", "1");
+        let stdio = running_process::SpawnStdio {
+            stdin: running_process::StdioSource::Null,
+            stdout: running_process::StdioSource::File(&stdout_file),
+            stderr: running_process::StdioSource::File(&broken_stderr),
+            drain_timeout: None,
+            show_console: false,
+        };
+        let mut child = running_process::spawn_with_env_policy(
+            &mut command,
+            stdio,
+            running_process::EnvironmentPolicy::Inherit,
+        )
+        .expect("spawn broken-stderr child");
+        drop(broken_stderr);
+        drop(stdout_file);
+
+        let deadline = Deadline::after(Duration::from_secs(30));
+        let exit_code = loop {
+            if let Some(code) = child.try_wait().expect("poll child") {
+                break code;
+            }
+            if deadline.remaining().is_zero() {
+                let _ = child.kill_tree();
+                panic!("broken-stderr child timed out");
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        };
+
+        let child_stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        let crashes_dir = state_dir.join("crashes");
+        let crash_files: Vec<PathBuf> = std::fs::read_dir(&crashes_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect();
+
+        assert_eq!(
+            exit_code, 0,
+            "broken-stderr child failed (exit {exit_code}); crash_files={crash_files:?}\nstdout:\n{child_stdout}"
+        );
+        assert!(
+            crash_files.is_empty(),
+            "broken-stderr teardown must not emit crash reports: {crash_files:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "child process helper invoked by broken_stderr_pipe_teardown_paths_do_not_panic_or_crash_3583"]
+    fn broken_stderr_pipe_teardown_child_3583() {
+        if std::env::var_os("CLUD_TEST_BROKEN_STDERR_CHILD").is_none() {
+            return;
+        }
+        crate::crash_report::install("foreground");
+
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("child temp dir");
+
+        // 1. Direct diagnostic + StderrGuard drop with deferred diagnostics.
+        eprint_diagnostic("[clud] direct diagnostic on broken stderr");
+        {
+            let _guard = StderrGuard::acquire();
+            diagnostic!("[clud] deferred diagnostic flushed on StderrGuard::drop");
+        }
+
+        // 2. BridgeHandle::shutdown and BridgeHandle::drop with notable bridge logs.
+        let log_path_1 = tmp.path().join("bridge-1.jsonl");
+        let mut bridge_1 = crate::codex_bridge::BridgeHandle::start(
+            crate::codex_bridge::BridgeConfig::default()
+                .with_standalone_client_auth()
+                .with_log_path(log_path_1),
+        )
+        .expect("start bridge 1");
+        bridge_1.record_notable_log_for_test("broken stderr shutdown");
+        bridge_1
+            .shutdown()
+            .expect("BridgeHandle::shutdown should succeed on broken stderr");
+        assert!(
+            !bridge_1.cleanup_pending(),
+            "BridgeHandle::shutdown must complete cleanup_pending = false"
+        );
+
+        let log_path_2 = tmp.path().join("bridge-2.jsonl");
+        let bridge_2 = crate::codex_bridge::BridgeHandle::start(
+            crate::codex_bridge::BridgeConfig::default()
+                .with_standalone_client_auth()
+                .with_log_path(log_path_2),
+        )
+        .expect("start bridge 2");
+        bridge_2.record_notable_log_for_test("broken stderr drop");
+        drop(bridge_2);
+
+        // 3. LaunchLogHandle::finish hitting its warning path when the record file is missing.
+        let launch_dir = tmp.path().join("launches-state");
+        std::fs::create_dir_all(&launch_dir).expect("create launches state dir");
+        let handle = crate::launch_log::start_direct_launch(
+            &launch_dir,
+            crate::launch_log::DirectLaunchRecord {
+                source: "test".into(),
+                backend: "claude".into(),
+                launch_mode: crate::backend::LaunchMode::Pty,
+                cwd: None,
+                command: vec!["claude".into()],
+                clud_argv: vec!["clud".into()],
+                soul: None,
+            },
+        )
+        .expect("start direct launch");
+        // Remove the launches directory so `finish_launch` returns Err and hits the warning log.
+        std::fs::remove_dir_all(launch_dir.join("launches")).expect("remove launches dir");
+        handle.finish(1);
+
+        // 4. orphan_reaper::report_and_reap with keep=true/explain=true and keep=false (spared).
+        let fake_pid = u32::MAX - 1;
+        let daemons: std::collections::HashSet<u32> = [fake_pid].into_iter().collect();
+        let _ = crate::orphan_reaper::report_and_reap_for_test(
+            fake_pid,
+            "node",
+            "node vite.js preview --port 5173",
+            "[clud] found",
+            &crate::orphan_reaper::ReapOpts {
+                keep: true,
+                quiet: false,
+                explain: true,
+            },
+            &daemons,
+        );
+        let _ = crate::orphan_reaper::report_and_reap_for_test(
+            fake_pid,
+            "node",
+            "node vite.js preview --port 5173",
+            "[clud] found",
+            &crate::orphan_reaper::ReapOpts {
+                keep: false,
+                quiet: false,
+                explain: false,
+            },
+            &daemons,
+        );
     }
 }

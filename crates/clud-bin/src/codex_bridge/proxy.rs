@@ -211,7 +211,7 @@ pub(super) fn retain_proxy_replay(
         history.failed_turn(),
         history.proxy_replay_start(),
     ) {
-        history.record_proxy_turn(replay.pending_start, replay.replay_end);
+        history.record_proxy_turn(replay.anchor, replay.replay_end);
     }
 }
 

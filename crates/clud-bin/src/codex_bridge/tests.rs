@@ -6419,6 +6419,10 @@ fn canonical_compaction_reply() -> Vec<u8> {
 fn automatic_compaction_fallback_preserves_canonical_prefix_after_503() {
     let upstream = FakeResponses::start_with_responses(vec![
         Some(canonical_compaction_reply()),
+        // #3591 classifies 503 as Transient, so `compact()` retries up to its
+        // clamped 3-attempt cap before falling back to harness compaction.
+        Some(raw_response(503, "Service Unavailable", "{}")),
+        Some(raw_response(503, "Service Unavailable", "{}")),
         Some(raw_response(503, "Service Unavailable", "{}")),
         None,
         None,
@@ -6482,12 +6486,12 @@ fn automatic_compaction_fallback_preserves_canonical_prefix_after_503() {
             .iter()
             .filter(|request| request.starts_with("POST /v1/responses/compact HTTP/1.1"))
             .count(),
-        1
+        3
     );
     let compact_body: serde_json::Value =
         serde_json::from_str(captured_body(&requests[1])).unwrap();
     let summarize_body: serde_json::Value =
-        serde_json::from_str(captured_body(&requests[2])).unwrap();
+        serde_json::from_str(captured_body(&requests[4])).unwrap();
     let prefix = compact_body["input"].as_array().unwrap();
     assert!(prefix.iter().any(|item| item["id"] == "rs_canonical"));
     assert!(
@@ -9715,5 +9719,646 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
     assert_eq!(
         codex_pre_commit_failover_verdict(&prose_mentioning_temporary),
         Some(RouteVerdict::Unauthenticated)
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct RejectionLogLine {
+    event: String,
+    downstream_status: u16,
+    reason: String,
+    method: Option<String>,
+    route: Option<String>,
+}
+
+fn parse_rejection_lines(text: &str) -> Vec<RejectionLogLine> {
+    text.lines()
+        .map(|line| serde_json::from_str::<RejectionLogLine>(line).unwrap())
+        .collect()
+}
+
+fn unified_test_bridge_config(log_path: std::path::PathBuf) -> BridgeConfig {
+    BridgeConfig::default()
+        .with_unified_gateway(UnifiedGatewayConfig::new(
+            Some("deepseek-test-secret".to_string()),
+            true,
+        ))
+        .with_log_path(log_path)
+}
+
+#[test]
+fn head_api_hello_probe_succeeds_without_auth_or_notable_log_in_codex_and_unified_modes() {
+    let probes = [
+        "HEAD /api/hello HTTP/1.1\r\nConnection: keep-alive\r\nUser-Agent: Bun/1.5.0\r\nAccept: */*\r\nHost: 127.0.0.1\r\n\r\n",
+        "HEAD /api/hello?probe=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    ];
+
+    for (mode_name, unified) in [("codex", false), ("unified", true)] {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = tmp.path().join("bridge.jsonl");
+        let config = if unified {
+            unified_test_bridge_config(log_path.clone())
+        } else {
+            BridgeConfig::default().with_log_path(log_path.clone())
+        };
+        let mut bridge = BridgeHandle::start(config).unwrap();
+
+        for probe in probes {
+            let response = request(bridge.socket_addr(), probe);
+            assert_eq!(status(&response), 200, "{mode_name}: {response}");
+            assert!(
+                response.ends_with("\r\n\r\n"),
+                "{mode_name}: HEAD /api/hello must return an empty body: {response}"
+            );
+        }
+
+        // An authenticated HEAD /api/hello should also succeed cleanly.
+        let token = bridge.bearer_token().to_string();
+        let authed_probe = if unified {
+            authorized_with_headers(
+                "HEAD",
+                "/api/hello",
+                "native-claude-credential",
+                "",
+                &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+            )
+        } else {
+            authorized("HEAD", "/api/hello", &token, "")
+        };
+        let authed_response = request(bridge.socket_addr(), &authed_probe);
+        assert_eq!(
+            status(&authed_response),
+            200,
+            "{mode_name}: {authed_response}"
+        );
+        assert!(
+            authed_response.ends_with("\r\n\r\n"),
+            "{mode_name}: authenticated HEAD /api/hello must return an empty body"
+        );
+
+        let log = bridge.log.as_ref().expect("configured log");
+        assert!(
+            !lock_log(log).unwrap().has_notable_records(),
+            "{mode_name}: HEAD /api/hello must not mark log notable"
+        );
+        assert!(
+            !lock_log(log).unwrap().has_records(),
+            "{mode_name}: HEAD /api/hello must not emit any log record"
+        );
+        bridge.shutdown().unwrap();
+        assert!(
+            !log_path.exists(),
+            "{mode_name}: HEAD /api/hello must not create bridge.jsonl on disk"
+        );
+    }
+}
+
+#[test]
+fn head_api_hello_followed_by_catalog_discovery_stays_ambient_retention() {
+    let fake = FakeResponses::start();
+    for (mode_name, unified) in [("codex", false), ("unified", true)] {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = tmp.path().join("bridge.jsonl");
+        let config = if unified {
+            BridgeConfig::default()
+                .with_unified_gateway(
+                    UnifiedGatewayConfig::new(Some("deepseek-test-secret".to_string()), true)
+                        .with_upstreams(fake.base_url.clone(), fake.base_url.clone()),
+                )
+                .with_log_path(log_path.clone())
+        } else {
+            bridged_config(&fake).with_log_path(log_path.clone())
+        };
+        let mut bridge = BridgeHandle::start(config).unwrap();
+        let token = bridge.bearer_token().to_string();
+
+        let hello = request(
+            bridge.socket_addr(),
+            "HEAD /api/hello HTTP/1.1\r\nConnection: keep-alive\r\nUser-Agent: Bun/1.5.0\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert_eq!(status(&hello), 200, "{mode_name}: {hello}");
+
+        let models_req = if unified {
+            authorized_with_headers(
+                "GET",
+                "/v1/models?limit=1000",
+                "native-claude-credential",
+                "",
+                &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+            )
+        } else {
+            authorized("GET", "/v1/models?limit=1000", &token, "")
+        };
+        let models = request(bridge.socket_addr(), &models_req);
+        assert_eq!(status(&models), 200, "{mode_name}: {models}");
+
+        let log = bridge.log.as_ref().expect("configured log");
+        assert!(
+            !lock_log(log).unwrap().has_notable_records(),
+            "{mode_name}: startup handshake must leave has_notable_records == false"
+        );
+        bridge.shutdown().unwrap();
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains(r#""event":"catalog_advertised""#), "{text}");
+        assert!(!text.contains(r#""event":"request_rejected""#), "{text}");
+        assert_eq!(
+            crate::gc::session_state::classify(tmp.path()),
+            crate::gc::session_state::Retention::Ambient,
+            "{mode_name}: startup handshake must classify as Retention::Ambient"
+        );
+    }
+}
+
+#[test]
+fn head_api_hello_auth_boundary_rejects_wrong_credentials_methods_bodies_and_other_routes() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "wrong Authorization on HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\n\r\n",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "wrong X-Clud-Gateway-Token on HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nX-Clud-Gateway-Token: wrong-token\r\n\r\n",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "wrong x-api-key on HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong-token\r\n\r\n",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "non-zero body on unauthenticated HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "unauthenticated GET /api/hello",
+            "GET /api/hello HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET",
+            "hello",
+        ),
+        (
+            "unauthenticated POST /api/hello",
+            "POST /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "POST",
+            "hello",
+        ),
+        (
+            "unauthenticated HEAD /v1/messages",
+            "HEAD /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HEAD",
+            "messages",
+        ),
+        (
+            "unauthenticated HEAD /healthz",
+            "HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HEAD",
+            "healthz",
+        ),
+    ];
+
+    for (mode_name, unified, expected_reason) in [
+        ("codex", false, "bearer_mismatch"),
+        ("unified", true, "gateway_token_mismatch"),
+    ] {
+        for (label, wire, expected_method, expected_route) in cases {
+            let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            let log_path = tmp.path().join("bridge.jsonl");
+            let config = if unified {
+                unified_test_bridge_config(log_path.clone())
+            } else {
+                BridgeConfig::default().with_log_path(log_path.clone())
+            };
+            let mut bridge = BridgeHandle::start(config).unwrap();
+            let response = request(bridge.socket_addr(), wire);
+            assert_eq!(status(&response), 401, "{mode_name} / {label}: {response}");
+
+            let log = bridge.log.as_ref().expect("configured log");
+            assert!(
+                lock_log(log).unwrap().has_notable_records(),
+                "{mode_name} / {label}: 401 rejection must mark log notable"
+            );
+            bridge.shutdown().unwrap();
+
+            let text = std::fs::read_to_string(&log_path).unwrap();
+            let lines = parse_rejection_lines(&text);
+            assert_eq!(lines.len(), 1, "{mode_name} / {label}: {text}");
+            assert_eq!(lines[0].event, "request_rejected");
+            assert_eq!(lines[0].downstream_status, 401);
+            assert_eq!(lines[0].reason, expected_reason);
+            assert_eq!(lines[0].method.as_deref(), Some(*expected_method));
+            assert_eq!(lines[0].route.as_deref(), Some(*expected_route));
+        }
+    }
+}
+
+#[test]
+fn genuine_request_rejections_log_static_route_classification_without_leaking_paths_or_tokens() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(BridgeConfig::default().with_log_path(log_path.clone())).unwrap();
+    let bearer = bridge.bearer_token().to_string();
+
+    let wrong_bearer_canary = "secret-bearer-canary-3586";
+    let secret_path_canary = "secret-path-canary-3586";
+    let secret_query_canary = "sk-query-canary-3586";
+    let custom_verb_canary = "CUSTOM_SECRET_VERB";
+    let unrouted_path_canary = "unrouted-secret-path-3586";
+
+    let requests = [
+        (
+            format!(
+                "POST /v1/messages?beta=true HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {wrong_bearer_canary}\r\nContent-Length: 0\r\n\r\n"
+            ),
+            401_u16,
+            "bearer_mismatch",
+            "POST",
+            "messages",
+        ),
+        (
+            "POST /_clud/context/compact HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            401_u16,
+            "bearer_mismatch",
+            "POST",
+            "context_control",
+        ),
+        (
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            401_u16,
+            "bearer_mismatch",
+            "POST",
+            "count_tokens",
+        ),
+        (
+            "GET /v1/models?limit=1000 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+            401_u16,
+            "bearer_mismatch",
+            "GET",
+            "models",
+        ),
+        (
+            format!(
+                "{custom_verb_canary} /{secret_path_canary}?api_key={secret_query_canary} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {wrong_bearer_canary}\r\n\r\n"
+            ),
+            401_u16,
+            "bearer_mismatch",
+            "OTHER",
+            "other",
+        ),
+        (
+            authorized(
+                "GET",
+                &format!("/{unrouted_path_canary}?token={secret_query_canary}"),
+                &bearer,
+                "",
+            ),
+            404_u16,
+            "unrouted_request",
+            "GET",
+            "other",
+        ),
+    ];
+
+    for (wire, expected_status, _, _, _) in &requests {
+        let response = request(bridge.socket_addr(), wire);
+        assert_eq!(status(&response), *expected_status, "{response}");
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    for secret in [
+        bearer.as_str(),
+        wrong_bearer_canary,
+        secret_path_canary,
+        secret_query_canary,
+        custom_verb_canary,
+        unrouted_path_canary,
+    ] {
+        assert!(
+            !text.contains(secret),
+            "bridge.jsonl must never persist `{secret}`: {text}"
+        );
+    }
+
+    let lines = parse_rejection_lines(&text);
+    assert_eq!(lines.len(), requests.len(), "{text}");
+    for (line, (_, expected_status, expected_reason, expected_method, expected_route)) in
+        lines.iter().zip(requests.iter())
+    {
+        assert_eq!(line.event, "request_rejected");
+        assert_eq!(line.downstream_status, *expected_status);
+        assert_eq!(line.reason, *expected_reason);
+        assert_eq!(line.method.as_deref(), Some(*expected_method));
+        assert_eq!(line.route.as_deref(), Some(*expected_route));
+    }
+}
+
+fn render_pipeline_error_response(error: &PipelineError) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let mut socket = BridgeSocket::new(server, DEFAULT_HEADER_TIMEOUT);
+    let trace = RequestTrace::new(None, Operation::MessagesComplete);
+    write_pipeline_error(&mut socket, error, &trace, None).unwrap();
+    drop(socket);
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).unwrap();
+    String::from_utf8(raw).unwrap()
+}
+
+#[test]
+fn lock_contention_on_expired_credentials_is_503_non_terminal_refresh_temporary() {
+    use crate::codex_auth::{self, SubscriptionCredentials, REFRESH_TEMPORARY};
+    use crate::codex_upstream::subscription_upstream_error;
+    use crate::file_lock::FileExt;
+
+    let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    codex_auth::save_at(
+        home.path(),
+        &SubscriptionCredentials {
+            access_token: "expired-access-secret".to_string(),
+            refresh_token: "expired-refresh-secret".to_string(),
+            account_id: Some("acct-secret".to_string()),
+            email: Some("person@example.test".to_string()),
+            expires_at_unix: Some(1),
+        },
+    )
+    .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(home.path().join(".clud").join("codex-auth.lock"))
+        .unwrap();
+    lock.lock_exclusive_until(crate::sync::Deadline::after(Duration::from_secs(1)))
+        .unwrap();
+
+    let load_err =
+        codex_auth::load_fresh_typed_at_with_lock_timeout(home.path(), Duration::from_millis(50))
+            .unwrap_err();
+    let upstream = subscription_upstream_error(&load_err);
+    assert_eq!(upstream, UpstreamError::Credentials(REFRESH_TEMPORARY));
+    assert_eq!(
+        diagnostics::reason(&upstream),
+        Some(Reason::RefreshTemporary)
+    );
+
+    let pipeline_err = PipelineError::Upstream(upstream);
+    assert_eq!(pipeline_err.http_status(), 503);
+    assert!(!pipeline_err.is_terminal_account_failure());
+    let response = render_pipeline_error_response(&pipeline_err);
+    assert_eq!(status(&response), 503, "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("x-should-retry"),
+        "transient lock contention 503 must remain retryable: {response}"
+    );
+    for secret in [
+        "expired-access-secret",
+        "expired-refresh-secret",
+        "acct-secret",
+    ] {
+        assert!(!response.contains(secret), "{response}");
+    }
+}
+
+#[test]
+fn terminal_credential_502_sets_x_should_retry_false_while_refresh_temporary_stays_retryable() {
+    use crate::codex_auth::{
+        NO_SUBSCRIPTION_LOGIN, REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY,
+    };
+    use crate::codex_upstream::{
+        CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, METERED_API_KEY_REFUSED,
+    };
+
+    for terminal in [
+        REFRESH_REJECTED,
+        CLUD_CREDENTIALS_EXPIRED,
+        CREDENTIALS_EXPIRED,
+        NO_SUBSCRIPTION_LOGIN,
+        METERED_API_KEY_REFUSED,
+    ] {
+        let error = PipelineError::Upstream(UpstreamError::Credentials(terminal));
+        assert_eq!(error.http_status(), 502, "{terminal}");
+        assert!(error.is_terminal_account_failure(), "{terminal}");
+        assert!(
+            pipeline_error_headers(&error)
+                .iter()
+                .any(|(k, v)| k == "x-should-retry" && v == "false"),
+            "missing x-should-retry: false for {terminal}"
+        );
+        let response = render_pipeline_error_response(&error);
+        assert_eq!(status(&response), 502, "{terminal}: {response}");
+        assert!(
+            response.contains("x-should-retry: false"),
+            "wire response missing x-should-retry: false for {terminal}: {response}"
+        );
+    }
+
+    let temporary = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY));
+    assert_eq!(temporary.http_status(), 503);
+    assert!(!temporary.is_terminal_account_failure());
+    assert!(
+        !pipeline_error_headers(&temporary)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-should-retry")),
+        "REFRESH_TEMPORARY must not suppress retries"
+    );
+    let temp_response = render_pipeline_error_response(&temporary);
+    assert_eq!(status(&temp_response), 503, "{temp_response}");
+    assert!(
+        !temp_response
+            .to_ascii_lowercase()
+            .contains("x-should-retry"),
+        "wire 503 must remain retryable: {temp_response}"
+    );
+
+    let malformed = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_MALFORMED));
+    assert_eq!(malformed.http_status(), 502);
+    assert!(!malformed.is_terminal_account_failure());
+    assert!(
+        !pipeline_error_headers(&malformed)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-should-retry")),
+        "non-terminal REFRESH_MALFORMED must not set x-should-retry: false"
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct AnthropicErrorEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    error: AnthropicErrorBody,
+}
+
+#[derive(serde::Deserialize)]
+struct AnthropicErrorBody {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+fn parse_error_envelope(response: &str) -> AnthropicErrorEnvelope {
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    serde_json::from_str(body).expect("JSON error envelope")
+}
+
+#[test]
+fn pre_output_in_band_overloaded_error_returns_529_and_logs_overloaded_code() {
+    let upstream_secret = "SECRET_OVERLOAD_UPSTREAM_PROSE";
+    let failed = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"overloaded_error\",\"message\":\"{upstream_secret}\"}},\"request_id\":\"req_overload\"}}}}\n\n"
+    ));
+    let upstream = FakeResponses::start_with_response(Some(failed));
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 529, "{response}");
+    let envelope = parse_error_envelope(&response);
+    assert_eq!(envelope.kind, "error");
+    assert_eq!(envelope.error.kind, "overloaded_error");
+    assert!(
+        envelope.error.message.contains("overloaded"),
+        "expected safe overload message: {}",
+        envelope.error.message
+    );
+    assert!(!response.contains(upstream_secret), "{response}");
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(!text.contains(upstream_secret), "{text}");
+    assert!(
+        text.contains(r#""event":"in_band_upstream_failure""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""code":"overloaded""#), "{text}");
+    assert!(text.lines().any(|line| matches!(
+        serde_json::from_str::<Event>(line).unwrap(),
+        Event::InBandUpstreamFailure {
+            category: crate::codex_sse::Category::Throttle,
+            code: Some(crate::codex_sse::ErrorCode::Overloaded),
+            request_id: Some(ref id),
+            upstream_status: 200,
+            ..
+        } if id == "req_overload"
+    )));
+    let failures: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    assert_eq!(failures[0].downstream_status, 529);
+    assert_eq!(failures[0].upstream_status, Some(200));
+    assert!(!failures[0].committed);
+    assert_eq!(
+        failures[0].provider_kind,
+        Some(ProviderKind::OverloadedError)
+    );
+}
+
+#[test]
+fn pre_output_in_band_server_error_returns_502_and_logs_server_error_code() {
+    let upstream_secret = "SECRET_SERVER_ERROR_UPSTREAM_PROSE";
+    let failed = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"server_error\",\"message\":\"{upstream_secret}\"}},\"request_id\":\"req_server_err\"}}}}\n\n"
+    ));
+    let upstream = FakeResponses::start_with_response(Some(failed));
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 502, "{response}");
+    let envelope = parse_error_envelope(&response);
+    assert_eq!(envelope.kind, "error");
+    assert_eq!(envelope.error.kind, "api_error");
+    assert!(!response.contains(upstream_secret), "{response}");
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(!text.contains(upstream_secret), "{text}");
+    assert!(
+        text.contains(r#""event":"in_band_upstream_failure""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""code":"server_error""#), "{text}");
+    assert!(text.lines().any(|line| matches!(
+        serde_json::from_str::<Event>(line).unwrap(),
+        Event::InBandUpstreamFailure {
+            category: crate::codex_sse::Category::Provider,
+            code: Some(crate::codex_sse::ErrorCode::ServerError),
+            request_id: Some(ref id),
+            upstream_status: 200,
+            ..
+        } if id == "req_server_err"
+    )));
+    let failures: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    assert_eq!(failures[0].downstream_status, 502);
+    assert_eq!(failures[0].upstream_status, Some(200));
+    assert!(!failures[0].committed);
+    assert_eq!(failures[0].provider_kind, Some(ProviderKind::Generic));
+}
+
+#[test]
+fn error_type_for_and_http_status_preserve_provider_kind_distinctions() {
+    let cases = [
+        (ProviderKind::BillingError, 429, "billing_error"),
+        (ProviderKind::RateLimitError, 429, "rate_limit_error"),
+        (
+            ProviderKind::InvalidRequestError,
+            400,
+            "invalid_request_error",
+        ),
+        (ProviderKind::OverloadedError, 529, "overloaded_error"),
+        // Upstream auth failures stay HTTP 502 / api_error so the local
+        // bridge bearer is not blamed for dead upstream credentials.
+        (ProviderKind::AuthenticationError, 502, "api_error"),
+        (ProviderKind::Generic, 502, "api_error"),
+    ];
+    for (kind, expected_status, expected_type) in cases {
+        let error = PipelineError::Provider(ProviderFailure {
+            kind,
+            message: "safe".into(),
+            diagnostic: None,
+        });
+        assert_eq!(error.http_status(), expected_status, "{kind}");
+        assert_eq!(error_type_for(&error), expected_type, "{kind}");
+    }
+    let overloaded = PipelineError::Provider(ProviderFailure {
+        kind: ProviderKind::OverloadedError,
+        message: "overloaded".into(),
+        diagnostic: None,
+    });
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&overloaded),
+        Some(RouteVerdict::ProviderFault)
     );
 }

@@ -194,7 +194,7 @@ pub struct LaunchLogHandle {
 impl LaunchLogHandle {
     pub fn finish(&self, exit_code: i32) {
         if let Err(err) = finish_launch(&self.state_dir, &self.id, exit_code) {
-            eprintln!("[clud] warning: failed to record launch exit: {err}");
+            crate::loop_console::diagnostic!("[clud] warning: failed to record launch exit: {err}");
         }
     }
 }

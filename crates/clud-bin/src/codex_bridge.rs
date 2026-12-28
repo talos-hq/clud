@@ -618,7 +618,7 @@ impl BridgeConfig {
     }
 
     #[cfg(test)]
-    fn with_log_path(mut self, path: std::path::PathBuf) -> Self {
+    pub(crate) fn with_log_path(mut self, path: std::path::PathBuf) -> Self {
         self.log_path = Some(path);
         self
     }
@@ -886,6 +886,23 @@ impl BridgeHandle {
     #[cfg(test)]
     fn active_requests(&self) -> usize {
         self.active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_pending(&self) -> bool {
+        self.cleanup_pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_notable_log_for_test(&self, detail: &str) {
+        if let Some(log) = &self.log {
+            if let Ok(mut guard) = lock_log(log) {
+                guard.record(serde_json::json!({
+                    "event": "test_notable",
+                    "detail": detail,
+                }));
+            }
+        }
     }
 
     pub fn shutdown(&mut self) -> Result<(), BridgeError> {
@@ -1196,6 +1213,34 @@ impl ConnectionContext<'_> {
     }
 }
 
+fn request_route_path(path: &str) -> &str {
+    path.split('?').next().unwrap_or_default()
+}
+
+fn has_any_credential_header(parsed: &ParsedRequest) -> bool {
+    parsed.authorization.is_some()
+        || parsed.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("x-api-key")
+                || name.eq_ignore_ascii_case(UNIFIED_GATEWAY_TOKEN_HEADER)
+        })
+}
+
+/// Claude Code's Bun runtime sends an unauthenticated bodyless
+/// `HEAD /api/hello` preconnect/reachability probe before `GET /v1/models` in
+/// both Codex and Unified modes (#3586). Answering it before auth avoids
+/// logging a false-positive notable 401 on every session startup while keeping
+/// every credentialed, non-HEAD, or body-bearing variant on the strict auth
+/// path.
+fn is_unauthenticated_hello_probe(parsed: &ParsedRequest) -> bool {
+    parsed.method == "HEAD"
+        && request_route_path(&parsed.path) == "/api/hello"
+        && parsed.content_length == 0
+        && parsed.body_prefix.is_empty()
+        && parsed.header("transfer-encoding").is_none()
+        && !has_any_credential_header(parsed)
+}
+
 /// Read the request headers and admit the request: size and credential
 /// checks. A refusal is recorded and answered here; `None` means the
 /// connection is done.
@@ -1219,8 +1264,12 @@ fn admit_request(
         };
 
     if parsed.content_length > config.max_body_bytes {
-        record_rejection(log, 413, "request_body_too_large");
+        record_request_rejection(log, 413, "request_body_too_large", &parsed);
         let _ = write_bridge_error(stream, 413);
+        return None;
+    }
+    if is_unauthenticated_hello_probe(&parsed) {
+        let _ = write_response(stream, 200, "application/json", b"", true);
         return None;
     }
     let authenticated = if config.standalone_client_auth {
@@ -1233,7 +1282,7 @@ fn admit_request(
             GatewayMode::Codex => "bearer_mismatch",
             GatewayMode::Unified(_) => "gateway_token_mismatch",
         };
-        record_rejection(log, 401, reason);
+        record_request_rejection(log, 401, reason, &parsed);
         if config.standalone_client_auth {
             let remaining = parsed
                 .content_length
@@ -1266,12 +1315,7 @@ fn route_request(
     // so matching the raw request target 404s a request that is perfectly
     // valid -- a defect only a live client surfaces, since the mock probe
     // sends a bare path.
-    let route = parsed
-        .path
-        .split('?')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let route = request_route_path(&parsed.path).to_string();
     let method = parsed.method.clone();
     match (method.as_str(), route.as_str()) {
         (
@@ -1288,7 +1332,7 @@ fn route_request(
         ("POST", "/_clud/route/clear") => route_clear(stream, connection, &mut parsed),
         ("GET", "/healthz") => serve_health(stream, false),
         ("HEAD", "/healthz") => serve_health(stream, true),
-        ("HEAD", "/v1/messages") => {
+        ("HEAD", "/v1/messages" | "/api/hello") => {
             let _ = write_response(stream, 200, "application/json", b"", true);
         }
         ("POST", "/v1/messages/count_tokens") => {
@@ -1348,7 +1392,7 @@ fn route_request(
                     parsed.path
                 );
             }
-            record_rejection(log, 404, "unrouted_request");
+            record_request_rejection(log, 404, "unrouted_request", &parsed);
             let _ = write_bridge_error(stream, 404);
         }
     }
@@ -4650,27 +4694,41 @@ fn write_pipeline_error(
 /// reaching the client: a drained account and an ordinary throttle are both
 /// 429, and the status has already lost the distinction the pipeline computed.
 fn error_type_for(error: &PipelineError) -> &'static str {
+    if let PipelineError::Provider(failure) = error {
+        return match failure.kind {
+            ProviderKind::BillingError => "billing_error",
+            ProviderKind::RateLimitError => "rate_limit_error",
+            ProviderKind::InvalidRequestError => "invalid_request_error",
+            ProviderKind::OverloadedError => "overloaded_error",
+            // Keep `api_error` with HTTP 502 on pre-output upstream auth
+            // failures so the caller's bridge bearer is not blamed for dead
+            // upstream credentials (see `hardening_stream_outcomes` and
+            // `PipelineError::http_status`).
+            ProviderKind::AuthenticationError | ProviderKind::Generic => "api_error",
+        };
+    }
     match error.failure_class() {
         Some(FailureClass::Exhausted) => "billing_error",
         _ => anthropic_error_type(error.http_status()),
     }
 }
 
-/// `Retry-After`, echoed to the client on a throttle or an exhaustion.
-///
-/// The bridge previously emitted exactly four hardcoded headers and never this
-/// one, on any status -- so a client showing a reset time was reporting its own
-/// separate accounting, about a different limit than the one that broke the
-/// turn.
+/// Additional response headers for pipeline errors:
+/// - `x-should-retry: false` on generic upstream 404s (mapped to 502) and
+///   terminal account/credential failures so SDK clients do not enter retry
+///   storms against permanently rejected or expired credentials.
+/// - `Retry-After`, echoed to the client on a throttle or an exhaustion.
 fn pipeline_error_headers(error: &PipelineError) -> Vec<(String, String)> {
-    // Preserve the permanent 404 retry policy despite the downstream 502.
-    if error.is_generic_upstream_404() {
-        return vec![("x-should-retry".to_string(), "false".to_string())];
+    let mut headers = Vec::new();
+    // Preserve the permanent 404 retry policy despite the downstream 502, and
+    // tell SDK clients not to retry terminal account/credential failures.
+    if error.is_generic_upstream_404() || error.is_terminal_account_failure() {
+        headers.push(("x-should-retry".to_string(), "false".to_string()));
     }
-    match error.retry_after_seconds() {
-        Some(seconds) => vec![("Retry-After".to_string(), seconds.to_string())],
-        None => Vec::new(),
+    if let Some(seconds) = error.retry_after_seconds() {
+        headers.push(("Retry-After".to_string(), seconds.to_string()));
     }
+    headers
 }
 
 #[track_caller]
@@ -4685,15 +4743,89 @@ fn with_log(log: &SharedBridgeLog, record: impl FnOnce(&mut BridgeLog)) {
     }
 }
 
+fn classify_rejection_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+fn classify_rejection_route(path: &str) -> &'static str {
+    match request_route_path(path) {
+        "/api/hello" => "hello",
+        "/healthz" => "healthz",
+        "/v1/messages" => "messages",
+        "/v1/messages/count_tokens" => "count_tokens",
+        "/v1/models" => "models",
+        route if route.starts_with(MODELS_DETAIL_PREFIX) => "models",
+        "/_clud/context/compact" | "/_clud/context/clear" | "/_clud/context/compact-finished" => {
+            "context_control"
+        }
+        "/_clud/route/status" | "/_clud/route/clear" => "route_control",
+        "/v1/chat/completions" => "chat_completions",
+        "/v1/responses" => "responses",
+        "/v1/responses/compact" => "responses_compact",
+        "/v1/completions" => "completions",
+        "/v1beta/models" => "gemini_models",
+        route if route.starts_with(GEMINI_ROUTE_PREFIX) => "gemini",
+        "/v1/images/generations" | "/v1/images/edits" => "images",
+        "/v1/alpha/search" | "/backend-api/codex/alpha/search" => "alpha_search",
+        _ => "other",
+    }
+}
+
 fn record_rejection(log: Option<&SharedBridgeLog>, status: u16, reason: &'static str) {
+    record_rejection_with_route(log, status, reason, None);
+}
+
+fn record_request_rejection(
+    log: Option<&SharedBridgeLog>,
+    status: u16,
+    reason: &'static str,
+    parsed: &ParsedRequest,
+) {
+    record_rejection_with_route(
+        log,
+        status,
+        reason,
+        Some((
+            classify_rejection_method(&parsed.method),
+            classify_rejection_route(&parsed.path),
+        )),
+    );
+}
+
+fn record_rejection_with_route(
+    log: Option<&SharedBridgeLog>,
+    status: u16,
+    reason: &'static str,
+    classified: Option<(&'static str, &'static str)>,
+) {
     if let Some(log) = log {
         with_log(log, |log| {
-            log.record(serde_json::json!({
-                "ts_ms": unix_ms(),
-                "event": "request_rejected",
-                "downstream_status": status,
-                "reason": reason,
-            }))
+            let record = match classified {
+                Some((method, route)) => serde_json::json!({
+                    "ts_ms": unix_ms(),
+                    "event": "request_rejected",
+                    "downstream_status": status,
+                    "reason": reason,
+                    "method": method,
+                    "route": route,
+                }),
+                None => serde_json::json!({
+                    "ts_ms": unix_ms(),
+                    "event": "request_rejected",
+                    "downstream_status": status,
+                    "reason": reason,
+                }),
+            };
+            log.record(record);
         });
     }
 }
@@ -4933,6 +5065,7 @@ fn anthropic_error_type(status: u16) -> &'static str {
         // #764 stopped folding these into 502; they need types of their own.
         499 => "request_cancelled",
         504 => "timeout_error",
+        529 => "overloaded_error",
         _ => "api_error",
     }
 }
@@ -5286,6 +5419,7 @@ fn write_response_with(
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        529 => "Overloaded",
         _ => "Error",
     };
     write!(

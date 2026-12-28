@@ -815,7 +815,7 @@ fn report_and_reap(
 
     if !opts.quiet {
         let action_word = scan_action_word(opts.keep, found, spared.len());
-        eprintln!("{header} {found} env-tagged descendant(s) {action_word}");
+        crate::loop_console::diagnostic!("{header} {found} env-tagged descendant(s) {action_word}");
         for (label, ds) in &by_label {
             // Issue #360: `{label:<30}` is a min-width pad, not a max-width
             // truncate. A misclassified powershell `-EncodedCommand <base64>`
@@ -824,7 +824,7 @@ fn report_and_reap(
             // line. Cap defensively so the reaper's output stays one line
             // per row no matter what shape the cmdline took.
             let safe_label = truncate_with_ellipsis(label, PRINTED_LABEL_MAX);
-            eprintln!(
+            crate::loop_console::diagnostic!(
                 "         {count}x  {safe_label:<30}  pids=[{joined}]",
                 count = ds.len(),
                 safe_label = safe_label,
@@ -837,7 +837,11 @@ fn report_and_reap(
                     } else {
                         d.command.clone()
                     };
-                    eprintln!("            pid={:<7} {}", d.pid, cmd_display);
+                    crate::loop_console::diagnostic!(
+                        "            pid={:<7} {}",
+                        d.pid,
+                        cmd_display
+                    );
                 }
             }
         }
@@ -845,7 +849,7 @@ fn report_and_reap(
         // above. This used to be one line per PID — the report that filed the
         // issue printed nineteen of them, identical but for the number.
         for row in &rows {
-            eprintln!("{}", row.render());
+            crate::loop_console::diagnostic!("{}", row.render());
         }
     }
 
@@ -891,12 +895,14 @@ fn report_and_reap(
     }
 
     if !opts.quiet {
-        eprintln!("[clud] reaped {reaped} of {found} env-tagged descendant(s)");
+        crate::loop_console::diagnostic!(
+            "[clud] reaped {reaped} of {found} env-tagged descendant(s)"
+        );
         if !spared.is_empty() {
-            eprintln!("{}", spared_summary_line(&spared, &rows));
+            crate::loop_console::diagnostic!("{}", spared_summary_line(&spared, &rows));
         }
         if skipped_recycled > 0 {
-            eprintln!(
+            crate::loop_console::diagnostic!(
                 "[clud] skipped {skipped_recycled} descendant(s) whose PID was \
                  recycled or exited between scan and reap"
             );
@@ -911,6 +917,28 @@ fn report_and_reap(
         spared,
         labels,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn report_and_reap_for_test(
+    pid: u32,
+    name: &str,
+    command: &str,
+    header: &str,
+    opts: &ReapOpts,
+    daemons: &HashSet<u32>,
+) -> ReapOutcome {
+    report_and_reap(
+        vec![Descendant {
+            pid,
+            start_time: crate::process_identity::UNKNOWN_START_TIME,
+            name: name.to_owned(),
+            command: command.to_owned(),
+        }],
+        header,
+        opts,
+        daemons,
+    )
 }
 
 #[cfg(test)]

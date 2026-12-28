@@ -375,7 +375,7 @@ pub struct ConversationHistory {
     reset_after_harness_compaction: bool,
     provider_compaction_len: Option<usize>,
     failed_turn: Option<FailedTurn>,
-    proxy_replay_start: Option<usize>,
+    proxy_replay_start: Option<ReplayAnchor>,
     /// Maps sanitized or provisional downstream `tool_use_id`s back to the
     /// raw upstream `function_call.call_id` stored in canonical history (#3277).
     sanitized_call_ids: HashMap<String, String>,
@@ -389,10 +389,23 @@ pub struct ConversationHistory {
     epoch_counter: Arc<AtomicU64>,
 }
 
-/// Positions in the harness replay, independent of assistant message text.
-#[derive(Debug, Clone)]
-pub(crate) struct FailedTurn {
+/// Content-anchored boundary in the harness Messages replay (#3588).
+///
+/// Anchors a positional replay start (`pending_start`) to a SHA-256 digest of
+/// `messages[..anchor_end]`, covering both the committed prefix
+/// (`messages[..pending_start]`) and the boundary turn's pending messages
+/// (`messages[pending_start..anchor_end]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplayAnchor {
     pub pending_start: usize,
+    pub anchor_end: usize,
+    pub prefix_digest: [u8; 32],
+}
+
+/// Positions in the harness replay, independent of assistant message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedTurn {
+    pub anchor: ReplayAnchor,
     pub assistant_positions: Vec<usize>,
 }
 
@@ -580,43 +593,60 @@ impl ConversationHistory {
         self.items.is_empty()
     }
 
-    pub(crate) fn proxy_replay_start(&self) -> Option<usize> {
+    pub(crate) fn proxy_replay_start(&self) -> Option<ReplayAnchor> {
         self.proxy_replay_start
     }
 
     /// The proxy answered this turn; its visible reply is real, not a synthetic
     /// failed-Codex assistant. Replay it on the next Codex continuation.
-    pub(crate) fn record_proxy_turn(&mut self, pending_start: usize, replay_end: usize) {
-        self.proxy_replay_start = Some(
-            self.proxy_replay_start
-                .map_or(pending_start, |previous| previous.min(pending_start)),
-        );
+    pub(crate) fn record_proxy_turn(&mut self, anchor: ReplayAnchor, replay_end: usize) {
+        let preserve_existing = self
+            .proxy_replay_start
+            .is_some_and(|previous| previous == anchor || anchor.anchor_end < previous.anchor_end);
+        if !preserve_existing {
+            self.proxy_replay_start = Some(anchor);
+        }
         if let Some(failed) = &mut self.failed_turn {
-            failed
-                .assistant_positions
-                .retain(|position| *position != replay_end);
-            if failed.assistant_positions.is_empty() {
-                self.failed_turn = None;
+            if failed.anchor == anchor {
+                failed
+                    .assistant_positions
+                    .retain(|position| *position != replay_end);
+                if failed.assistant_positions.is_empty() {
+                    self.failed_turn = None;
+                }
             }
         }
     }
 
-    pub(crate) fn begin_turn(&mut self, pending_start: usize, replay_end: usize) {
-        if self.failed_turn.as_ref().is_some_and(|failed| {
-            failed
-                .assistant_positions
-                .last()
-                .is_some_and(|end| replay_end < *end)
-        }) {
-            self.failed_turn = None;
+    pub(crate) fn begin_turn(&mut self, anchor: ReplayAnchor, replay_end: usize) {
+        if let Some(existing) = &mut self.failed_turn {
+            if existing.anchor == anchor
+                && existing
+                    .assistant_positions
+                    .last()
+                    .is_none_or(|end| replay_end >= *end)
+            {
+                if existing.assistant_positions.last() != Some(&replay_end) {
+                    existing.assistant_positions.push(replay_end);
+                }
+                return;
+            }
+            // Do not let a shorter variant request (such as Claude Code's
+            // stripped-messages retry) clobber an active longer FailedTurn
+            // anchor while canonical history is populated (#3588).
+            if !self.items.is_empty()
+                && existing
+                    .assistant_positions
+                    .last()
+                    .is_some_and(|end| replay_end < *end)
+            {
+                return;
+            }
         }
-        let failed = self.failed_turn.get_or_insert_with(|| FailedTurn {
-            pending_start,
-            assistant_positions: Vec::new(),
+        self.failed_turn = Some(FailedTurn {
+            anchor,
+            assistant_positions: vec![replay_end],
         });
-        if failed.assistant_positions.last() != Some(&replay_end) {
-            failed.assistant_positions.push(replay_end);
-        }
     }
 
     /// Copy the complete canonical transcript. Values are opaque Responses
@@ -784,25 +814,35 @@ mod tests {
         Value::Object(object)
     }
 
+    fn test_anchor(pending_start: usize, anchor_end: usize, tag: u8) -> ReplayAnchor {
+        ReplayAnchor {
+            pending_start,
+            anchor_end,
+            prefix_digest: [tag; 32],
+        }
+    }
+
     /// #2565: recovery state belongs to the bridge and ends at commit.
     #[test]
     fn failed_turn_prompt_marker_clears_only_on_success_or_reset() {
         let mut history = ConversationHistory::new(HistoryLimits::default());
-        history.begin_turn(2, 3);
-        history.begin_turn(4, 5);
+        let first = test_anchor(2, 3, 1);
+        history.begin_turn(first, 3);
+        history.begin_turn(first, 5);
         let failed = history.failed_turn().unwrap();
-        assert_eq!(failed.pending_start, 2);
+        assert_eq!(failed.anchor, first);
         assert_eq!(failed.assistant_positions, [3, 5]);
         assert!(history.snapshot().is_empty());
-        history.begin_turn(0, 1);
+        let short = test_anchor(0, 1, 2);
+        history.begin_turn(short, 1);
         let independent = history.failed_turn().unwrap();
-        assert_eq!(independent.pending_start, 0);
+        assert_eq!(independent.anchor, short);
         assert_eq!(independent.assistant_positions, [1]);
         history
             .append_successful_turn(&[item("message", serde_json::json!({"role": "user"}))], &[])
             .unwrap();
         assert!(history.failed_turn().is_none());
-        history.begin_turn(6, 7);
+        history.begin_turn(test_anchor(6, 7, 3), 7);
         history.clear();
         assert!(history.failed_turn().is_none());
     }
@@ -811,13 +851,42 @@ mod tests {
     #[test]
     fn failed_turn_prompt_marker_clears_when_provider_compaction_finishes() {
         let mut history = ConversationHistory::new(HistoryLimits::default());
-        history.begin_turn(2, 3);
+        history.begin_turn(test_anchor(2, 3, 1), 3);
         history
             .install_provider_compaction(&[item("compaction", serde_json::json!({}))])
             .unwrap();
         assert!(history.failed_turn().is_some());
         assert!(history.finish_compaction());
         assert!(history.failed_turn().is_none());
+    }
+
+    /// #3588: a shorter stripped-messages variant on a populated conversation
+    /// must not overwrite an active longer FailedTurn anchor.
+    #[test]
+    fn shorter_variant_does_not_overwrite_longer_failed_turn_when_history_populated() {
+        let mut history = ConversationHistory::new(HistoryLimits::default());
+        history
+            .append_successful_turn(&[item("message", serde_json::json!({"role": "user"}))], &[])
+            .unwrap();
+        let full = test_anchor(8, 9, 0xaa);
+        let stripped = test_anchor(2, 3, 0xbb);
+        history.begin_turn(full, 9);
+        history.begin_turn(stripped, 3);
+        let failed = history.failed_turn().unwrap();
+        assert_eq!(failed.anchor, full);
+        assert_eq!(failed.assistant_positions, [9]);
+    }
+
+    /// #3588: a shorter stripped-messages proxy turn must not pull an active
+    /// proxy replay anchor backwards.
+    #[test]
+    fn shorter_variant_does_not_pull_proxy_replay_anchor_backwards() {
+        let mut history = ConversationHistory::new(HistoryLimits::default());
+        let full = test_anchor(8, 9, 0xaa);
+        let stripped = test_anchor(2, 3, 0xbb);
+        history.record_proxy_turn(full, 9);
+        history.record_proxy_turn(stripped, 3);
+        assert_eq!(history.proxy_replay_start(), Some(full));
     }
 
     #[test]

@@ -66,6 +66,7 @@ fn is_live_tui_protected(path: &str) -> bool {
             | "crates/clud-bin/src/cpu_banner.rs"
             | "crates/clud-bin/src/wedge_watchdog.rs"
             | "crates/clud-bin/src/cache_heartbeat.rs"
+            | "crates/clud-bin/src/sync/watchdog.rs"
     ) {
         return true;
     }
@@ -95,6 +96,25 @@ fn is_live_tui_protected(path: &str) -> bool {
             ..
         ]
     )
+}
+
+/// Modules where panicking `eprint!` / `eprintln!` is banned (#3394, #3583).
+/// `loop_console.rs` keeps `io::stderr()` permitted for crossterm and its
+/// fallible `writeln!` helper, but must never invoke raw `eprint!`/`eprintln!`.
+fn is_raw_eprint_banned(path: &str) -> bool {
+    is_live_tui_protected(path) || is_raw_mode_owner(path)
+}
+
+fn raw_eprint_message(name: &str, rel: &str) -> String {
+    if is_raw_mode_owner(rel) {
+        format!(
+            "raw `{name}!` in `loop_console.rs` panics on EIO/EPIPE during Drop; use the fallible `writeln!(io::stderr().lock(), ...)` helper instead (#3583)"
+        )
+    } else {
+        format!(
+            "raw `{name}!` in live-TUI/background module `{rel}`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)"
+        )
+    }
 }
 
 fn source_filename(context: &EarlyContext<'_>, span: Span) -> String {
@@ -197,14 +217,8 @@ fn check_macro_tokens(context: &EarlyContext<'_>, span: Span, tokens: &TokenStre
             trees.get(index + 1),
             Some(TokenTree::Token(t, _)) if t.kind == TokenKind::Bang
         );
-        if is_live_tui_protected(rel) && matches!(name, "eprint" | "eprintln") && next_is_bang {
-            emit(
-                context,
-                span,
-                format!(
-                    "raw `{name}!` in live-TUI/background module `{rel}`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)"
-                ),
-            );
+        if is_raw_eprint_banned(rel) && matches!(name, "eprint" | "eprintln") && next_is_bang {
+            emit(context, span, raw_eprint_message(name, rel));
             return;
         }
         let next_is_sep = matches!(
@@ -243,14 +257,8 @@ impl EarlyLintPass for BanLiveTuiStderr {
             return;
         };
         if let Some(tail) = mac.path.segments.last().map(|s| s.ident.name.as_str()) {
-            if matches!(tail, "eprint" | "eprintln") && is_live_tui_protected(&rel) {
-                emit(
-                    context,
-                    mac.span(),
-                    format!(
-                        "raw `{tail}!` in live-TUI/background module `{rel}`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)"
-                    ),
-                );
+            if matches!(tail, "eprint" | "eprintln") && is_raw_eprint_banned(&rel) {
+                emit(context, mac.span(), raw_eprint_message(tail, &rel));
                 return;
             }
         }
@@ -286,7 +294,7 @@ impl EarlyLintPass for BanLiveTuiStderr {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_live_tui_protected, is_raw_mode_owner, repo_relative};
+    use super::{is_live_tui_protected, is_raw_eprint_banned, is_raw_mode_owner, repo_relative};
 
     #[test]
     fn raw_mode_is_confined_to_loop_console() {
@@ -305,21 +313,37 @@ mod tests {
             "crates/clud-bin/src/voice/mode.rs",
             "crates/clud-bin/src/toast/text_tier.rs",
             "crates/clud-bin/src/wedge_watchdog.rs",
+            "crates/clud-bin/src/sync/watchdog.rs",
             "crates/clud-bin/src/platform/windows/voice.rs",
             "crates/clud-bin/src/platform/windows/console_input.rs",
             "crates/clud-bin/src/platform/windows/dnd/console_drop_target.rs",
         ] {
             assert!(is_live_tui_protected(path), "{path} should be protected");
+            assert!(
+                is_raw_eprint_banned(path),
+                "{path} should ban raw eprint!/eprintln!"
+            );
         }
+        assert!(
+            !is_live_tui_protected("crates/clud-bin/src/loop_console.rs"),
+            "loop_console.rs must keep io::stderr() permitted for crossterm and fallible writeln!"
+        );
+        assert!(
+            is_raw_eprint_banned("crates/clud-bin/src/loop_console.rs"),
+            "loop_console.rs must ban panicking eprint!/eprintln! (#3583)"
+        );
         for path in [
             "crates/clud-bin/src/main.rs",
-            "crates/clud-bin/src/loop_console.rs",
             "crates/clud-bin/src/daemon/entry.rs",
             "crates/clud-bin/src/codex_auth.rs",
         ] {
             assert!(
                 !is_live_tui_protected(path),
                 "{path} should not be in live-TUI stderr ban"
+            );
+            assert!(
+                !is_raw_eprint_banned(path),
+                "{path} should not ban raw eprint!/eprintln!"
             );
         }
     }

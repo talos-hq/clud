@@ -1383,3 +1383,75 @@ fn in_band_failure_recognizes_invalid_request_error_and_refusal_done_after_text(
         .iter()
         .any(|b| b["type"] == "content_block_delta" && b["delta"]["text"] == "Refused."));
 }
+
+#[test]
+fn in_band_server_error_and_overloaded_codes_are_classified_and_sanitized() {
+    let secret = "SECRET_UPSTREAM_INTERNAL_PROSE_acct_99";
+
+    for frame in [
+        json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"code": "internal_error", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"code": "internal_server_error", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"code": "bad_gateway", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"type": "server_error", "message": secret}}}),
+    ] {
+        let failure = InBandFailure::from_upstream(&frame);
+        assert_eq!(failure.kind, ProviderKind::Generic, "{frame}");
+        assert_eq!(failure.category, Category::Provider, "{frame}");
+        assert_eq!(failure.code, Some(ErrorCode::ServerError), "{frame}");
+        assert!(!failure.client_message().contains(secret));
+        assert_eq!(failure.client_message(), "upstream provider error");
+    }
+
+    for frame in [
+        json!({"type": "response.failed", "response": {"error": {"code": "overloaded", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"code": "overloaded_error", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"type": "overloaded_error", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"code": "service_unavailable", "message": secret}}}),
+        json!({"type": "response.failed", "response": {"error": {"code": "slow_down", "message": secret}}}),
+    ] {
+        let failure = InBandFailure::from_upstream(&frame);
+        assert_eq!(failure.kind, ProviderKind::OverloadedError, "{frame}");
+        assert_eq!(failure.category, Category::Throttle, "{frame}");
+        assert_eq!(failure.code, Some(ErrorCode::Overloaded), "{frame}");
+        assert!(!failure.client_message().contains(secret));
+        assert!(
+            failure.client_message().contains("overloaded"),
+            "{}",
+            failure.client_message()
+        );
+    }
+
+    let unknown = json!({
+        "type": "response.failed",
+        "response": {"error": {"code": "unlisted_vendor_fault", "message": secret}}
+    });
+    let failure = InBandFailure::from_upstream(&unknown);
+    assert_eq!(failure.kind, ProviderKind::Generic);
+    assert_eq!(failure.category, Category::Provider);
+    assert_eq!(failure.code, None);
+    assert!(!failure.client_message().contains(secret));
+
+    // Verify end-to-end StreamTranslator frame rendering for response.failed.
+    let overloaded_stream = [
+        upstream("response.created", json!({})),
+        upstream(
+            "response.failed",
+            json!({"response": {"error": {"code": "overloaded_error", "message": secret}}}),
+        ),
+    ]
+    .concat();
+    let mut decoder = FrameDecoder::default();
+    let mut translator = StreamTranslator::new("msg_overload", "gpt-5.4");
+    let mut frames = Vec::new();
+    for frame in decoder.push(overloaded_stream.as_bytes()) {
+        frames.extend(translator.push(&frame));
+    }
+    let rendered = frames.join("");
+    assert!(rendered.contains("overloaded_error"), "{rendered}");
+    assert!(rendered.contains("overloaded"), "{rendered}");
+    assert!(!rendered.contains(secret), "{rendered}");
+    let recorded = translator.in_band_failure().expect("in-band failure");
+    assert_eq!(recorded.kind, ProviderKind::OverloadedError);
+    assert_eq!(recorded.code, Some(ErrorCode::Overloaded));
+}
