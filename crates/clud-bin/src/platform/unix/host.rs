@@ -1,4 +1,31 @@
-//! Shared POSIX CPU-feature probe used by `linux::host` and `macos::host`.
+//! Shared POSIX host helpers used by `linux::host` and `macos::host`.
+
+/// Short human-readable name of the controlling terminal on stdin (for example
+/// `"pts/18"` on Linux or `"ttys003"` on macOS), stripped of any leading
+/// `"/dev/"`. Returns `None` when stdin is not a TTY or `ttyname_r` fails.
+pub fn stdin_tty_name() -> Option<String> {
+    // SAFETY: `isatty` takes an integer file descriptor with no memory preconditions.
+    if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid writable storage of `buf.len()` bytes and `ttyname_r`
+    // writes a NUL-terminated path into it on success (`0`).
+    let rc = unsafe {
+        libc::ttyname_r(
+            libc::STDIN_FILENO,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0)?;
+    let raw = std::str::from_utf8(&buf[..nul]).ok()?;
+    let trimmed = raw.strip_prefix("/dev/").unwrap_or(raw).trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 
 /// x86_64 instruction set features commonly required by precompiled native
 /// runtimes (x86-64-v2/Bun baseline plus AVX/AVX2) that are absent on this

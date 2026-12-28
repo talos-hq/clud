@@ -591,6 +591,43 @@ impl Agents {
         self.cards.get(id).map(|card| card.view(now_ms))
     }
 
+    /// Active board cards in `worktree_key` at `now_ms`, returning each card's
+    /// `(id, parent)` pair.
+    pub(crate) fn active_ids_in_worktree(
+        &mut self,
+        worktree_key: &str,
+        now_ms: u64,
+    ) -> Vec<(String, String)> {
+        if worktree_key.is_empty() {
+            return Vec::new();
+        }
+        self.prune_expired(now_ms);
+        self.cards
+            .values()
+            .filter(|card| card.is_active(now_ms) && card.worktree_key == worktree_key)
+            .map(|card| (card.id.clone(), card.parent.clone()))
+            .collect()
+    }
+
+    /// All active board cards at `now_ms`, returning `(worktree_key, id, parent)`.
+    pub(crate) fn active_cards_by_worktree(
+        &mut self,
+        now_ms: u64,
+    ) -> Vec<(String, String, String)> {
+        self.prune_expired(now_ms);
+        self.cards
+            .values()
+            .filter(|card| card.is_active(now_ms) && !card.worktree_key.is_empty())
+            .map(|card| {
+                (
+                    card.worktree_key.clone(),
+                    card.id.clone(),
+                    card.parent.clone(),
+                )
+            })
+            .collect()
+    }
+
     /// List cards matching `filter`, ordered active-first then newest-first,
     /// along with `(active_count, idle_count)` of the matched set.
     pub(crate) fn list_views(

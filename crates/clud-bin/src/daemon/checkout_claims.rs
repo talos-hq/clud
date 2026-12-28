@@ -61,13 +61,19 @@ pub(crate) struct CheckoutOccupant {
     pub(crate) run: Option<String>,
     pub(super) started_at: u64,
     pub(super) claimed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) board_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClaimRefusal {
     UnknownSession,
     StartupGrace,
-    HeldBy(CheckoutOccupant),
+    HeldBy(Box<CheckoutOccupant>),
     Wait(WaitError),
 }
 
@@ -217,7 +223,7 @@ impl CheckoutClaimRegistry {
                 },
                 Err(ClaimRefusal::HeldBy(holder)) => CheckoutReply::Refused {
                     reason: "checkout is already claimed".to_string(),
-                    holder: Some(holder),
+                    holder: Some(*holder),
                 },
                 Err(ClaimRefusal::Wait(error)) => return Err(error),
             },
@@ -252,7 +258,7 @@ impl CheckoutClaimRegistry {
                 && presence.occupant.claimed
                 && presence.occupant.session_id != session_id
         }) {
-            return Err(ClaimRefusal::HeldBy(holder.occupant.clone()));
+            return Err(ClaimRefusal::HeldBy(Box::new(holder.occupant.clone())));
         }
         if !restoring && Instant::now() < self.grace_until {
             return Err(ClaimRefusal::StartupGrace);
@@ -359,6 +365,321 @@ pub(super) fn checkout_from(cwd: &Path) -> io::Result<Option<CheckoutKey>> {
     }))
 }
 
+/// Resolve `(tool, run, claim)` for a foreground checkout presence registration.
+///
+/// Exclusive subcommands (`grind`, `do`, `fix`) acquire a checkout claim under
+/// their subcommand name; ordinary interactive sessions register non-claiming
+/// presence under their resolved harness (`claude`, `codex`, `antigravity`,
+/// `opencode`, `deepseek`).
+pub fn checkout_presence_identity(
+    command: Option<&crate::args::Command>,
+    harness: crate::backend::Backend,
+) -> (&'static str, Option<String>, bool) {
+    match command {
+        Some(crate::args::Command::Grind { url }) => ("grind", url.clone(), true),
+        Some(crate::args::Command::Do { target }) => ("do", target.clone(), true),
+        Some(crate::args::Command::Fix { url }) => ("fix", url.clone(), true),
+        _ => (harness.settings_name(), None, false),
+    }
+}
+
+const MAX_IDLE_SUMMARY_ITEMS: usize = 3;
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+pub(super) fn format_age(started_at: u64, now_unix: u64) -> String {
+    if started_at == crate::process_identity::UNKNOWN_START_TIME {
+        return "unknown".to_string();
+    }
+    let elapsed = now_unix.saturating_sub(started_at);
+    if elapsed < 60 {
+        return "<1m".to_string();
+    }
+    let total_mins = elapsed / 60;
+    if total_mins < 60 {
+        return format!("{total_mins}m");
+    }
+    let total_hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if total_hours < 24 {
+        return if mins == 0 {
+            format!("{total_hours}h")
+        } else {
+            format!("{total_hours}h {mins}m")
+        };
+    }
+    let days = total_hours / 24;
+    let hours = total_hours % 24;
+    if hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d {hours}h")
+    }
+}
+
+fn format_tool_and_run(occupant: &CheckoutOccupant) -> String {
+    match occupant
+        .run
+        .as_deref()
+        .map(str::trim)
+        .filter(|run| !run.is_empty())
+    {
+        Some(run) => format!("{} {run}", occupant.tool),
+        None => occupant.tool.clone(),
+    }
+}
+
+fn clean_tty(occupant: &CheckoutOccupant) -> Option<&str> {
+    occupant
+        .tty
+        .as_deref()
+        .map(str::trim)
+        .filter(|tty| !tty.is_empty())
+}
+
+fn format_detail_parens(
+    occupant: &CheckoutOccupant,
+    now_unix: u64,
+    include_session: bool,
+) -> String {
+    let mut parts = vec![
+        format!("pid={}", occupant.pid),
+        format!("up {}", format_age(occupant.started_at, now_unix)),
+    ];
+    if let Some(tty) = clean_tty(occupant) {
+        parts.push(tty.to_string());
+    }
+    if include_session {
+        parts.push(occupant.session_id.clone());
+    }
+    parts.join(", ")
+}
+
+fn format_compact_idle_item(occupant: &CheckoutOccupant, now_unix: u64) -> String {
+    let mut item = format!(
+        "{} pid={} up {}",
+        format_tool_and_run(occupant),
+        occupant.pid,
+        format_age(occupant.started_at, now_unix),
+    );
+    if let Some(tty) = clean_tty(occupant) {
+        item.push(' ');
+        item.push_str(tty);
+    }
+    item
+}
+
+fn sort_newest_first(list: &mut [&CheckoutOccupant]) {
+    list.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+}
+
+pub(super) fn format_presence_notices(others: &[CheckoutOccupant], now_unix: u64) -> Vec<String> {
+    let mut claimed = Vec::new();
+    let mut active = Vec::new();
+    let mut idle = Vec::new();
+    for other in others {
+        if other.claimed {
+            claimed.push(other);
+        } else if other.active == Some(true) {
+            active.push(other);
+        } else {
+            idle.push(other);
+        }
+    }
+    sort_newest_first(&mut claimed);
+    sort_newest_first(&mut active);
+    sort_newest_first(&mut idle);
+
+    let mut notices =
+        Vec::with_capacity(claimed.len() + active.len() + usize::from(!idle.is_empty()));
+    for other in claimed {
+        notices.push(format!(
+            "[clud] note: checkout is claimed by {} ({}) [CLAIMED]",
+            format_tool_and_run(other),
+            format_detail_parens(other, now_unix, true),
+        ));
+    }
+    for other in active {
+        notices.push(format!(
+            "[clud] note: active session in this checkout: {} ({})",
+            format_tool_and_run(other),
+            format_detail_parens(other, now_unix, true),
+        ));
+    }
+    if idle.len() == 1 {
+        let other = idle[0];
+        notices.push(format!(
+            "[clud] note: 1 other open terminal in this checkout (idle): {} ({}) — run `clud claim who` to inspect",
+            format_tool_and_run(other),
+            format_detail_parens(other, now_unix, false),
+        ));
+    } else if idle.len() > 1 {
+        let mut items: Vec<String> = idle
+            .iter()
+            .take(MAX_IDLE_SUMMARY_ITEMS)
+            .map(|other| format_compact_idle_item(other, now_unix))
+            .collect();
+        if idle.len() > MAX_IDLE_SUMMARY_ITEMS {
+            items.push(format!("+{} more", idle.len() - MAX_IDLE_SUMMARY_ITEMS));
+        }
+        notices.push(format!(
+            "[clud] note: {} other open terminals in this checkout (idle): {} — run `clud claim who` to inspect",
+            idle.len(),
+            items.join(", "),
+        ));
+    }
+    notices
+}
+
+pub(super) fn format_claim_who_line(occupant: &CheckoutOccupant, now_unix: u64) -> String {
+    let mut parts = vec![
+        occupant.session_id.clone(),
+        format!("pid={}", occupant.pid),
+        format_tool_and_run(occupant),
+        format!("up {}", format_age(occupant.started_at, now_unix)),
+    ];
+    if let Some(tty) = clean_tty(occupant) {
+        parts.push(tty.to_string());
+    }
+    let status = if occupant.claimed {
+        "[CLAIMED]"
+    } else if occupant.active == Some(true) {
+        "active"
+    } else {
+        "idle"
+    };
+    parts.push(status.to_string());
+    parts.join(" ")
+}
+
+fn checkout_worktree_key(checkout: &CheckoutKey) -> String {
+    let canonical = crate::path_norm::canonicalize_lenient(&checkout.worktree);
+    crate::path_norm::normalize_for_key(&canonical)
+}
+
+fn explicit_foreground_board_id() -> Option<String> {
+    let non_empty = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let in_clud = non_empty("IN_CLUD").as_deref() == Some("1");
+    let board_id = non_empty("CLUD_BOARD_ID");
+    let session_id = non_empty("CLUD_SESSION_ID");
+    let owner_id = non_empty("CLUD_BOARD_OWNER");
+    if in_clud {
+        board_id.filter(|id| Some(id) != session_id.as_ref() && Some(id) != owner_id.as_ref())
+    } else {
+        board_id.or(session_id)
+    }
+}
+
+fn board_id_matches_occupant(board_id: &str, occupant: &CheckoutOccupant) -> bool {
+    if board_id.is_empty() {
+        return false;
+    }
+    if board_id == occupant.session_id {
+        return true;
+    }
+    if let Some(explicit) = occupant
+        .board_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        if board_id == explicit
+            || board_id
+                .strip_prefix(explicit)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    let pid_prefix = format!("clud-{}-", occupant.pid);
+    board_id.starts_with(&pid_prefix)
+}
+
+fn occupant_is_board_active(
+    occupant: &CheckoutOccupant,
+    active_agents: &[(String, String)],
+) -> bool {
+    active_agents.iter().any(|(id, parent)| {
+        board_id_matches_occupant(id, occupant) || board_id_matches_occupant(parent, occupant)
+    })
+}
+
+fn annotate_occupants_activity(
+    occupants: &mut [CheckoutOccupant],
+    active_agents: &[(String, String)],
+) {
+    for occupant in occupants {
+        occupant.active = Some(occupant_is_board_active(occupant, active_agents));
+    }
+}
+
+pub(super) fn enrich_reply_activity(
+    reply: &mut CheckoutReply,
+    checkout: Option<&CheckoutKey>,
+    active_for_worktree: impl Fn(&str) -> Vec<(String, String)>,
+) {
+    match reply {
+        CheckoutReply::Present { others } => {
+            if !others.is_empty() {
+                if let Some(checkout) = checkout {
+                    let active = active_for_worktree(&checkout_worktree_key(checkout));
+                    annotate_occupants_activity(others, &active);
+                }
+            }
+        }
+        CheckoutReply::Who { occupants } => {
+            if !occupants.is_empty() {
+                if let Some(checkout) = checkout {
+                    let active = active_for_worktree(&checkout_worktree_key(checkout));
+                    annotate_occupants_activity(occupants, &active);
+                }
+            }
+        }
+        CheckoutReply::WhoAll { occupants } => {
+            let mut cache: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            for (checkout, occupant) in occupants {
+                let wt_key = checkout_worktree_key(checkout);
+                let active = cache
+                    .entry(wt_key)
+                    .or_insert_with_key(|key| active_for_worktree(key));
+                occupant.active = Some(occupant_is_board_active(occupant, active));
+            }
+        }
+        CheckoutReply::Claimed | CheckoutReply::Released { .. } | CheckoutReply::Refused { .. } => {
+        }
+    }
+}
+
+pub(super) fn enrich_reply_from_board(reply: &mut CheckoutReply, checkout: Option<&CheckoutKey>) {
+    if let CheckoutReply::WhoAll { occupants } = reply {
+        if occupants.is_empty() {
+            return;
+        }
+        let mut by_worktree: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (wt_key, id, parent) in super::board::active_agents_by_worktree() {
+            by_worktree.entry(wt_key).or_default().push((id, parent));
+        }
+        enrich_reply_activity(reply, checkout, |wt_key| {
+            by_worktree.get(wt_key).cloned().unwrap_or_default()
+        });
+    } else {
+        enrich_reply_activity(reply, checkout, super::board::active_agents_in_worktree);
+    }
+}
+
 /// This foreground process's session id, as recorded in its checkout claim.
 pub fn foreground_session_id() -> String {
     format!(
@@ -394,16 +715,14 @@ pub fn start_foreground_presence(
         run,
         started_at: crate::process_identity::self_start_time(),
         claimed: false,
+        tty: crate::platform::host::stdin_tty_name(),
+        active: None,
+        board_id: explicit_foreground_board_id(),
     };
     let (stream, others) = connect_presence(state_dir, &checkout, &occupant)?;
-    for other in others {
-        eprintln!(
-            "[clud] note: session {} is also active in this checkout ({}{}){}",
-            other.session_id,
-            other.tool,
-            other.run.map_or_else(String::new, |run| format!(" {run}")),
-            if other.claimed { " [CLAIMED]" } else { "" }
-        );
+    let now_unix = now_unix_secs();
+    for line in format_presence_notices(&others, now_unix) {
+        eprintln!("{line}");
     }
     if claim {
         claim_until_ready(state_dir, &checkout, &session_id, false)?;
@@ -491,17 +810,9 @@ pub fn run_claim_command(action: &crate::args::ClaimSubcommand) -> i32 {
                     },
                 )?;
                 if let CheckoutReply::Who { occupants } = reply {
+                    let now_unix = now_unix_secs();
                     for occupant in occupants {
-                        println!(
-                            "{} pid={} {}{}{}",
-                            occupant.session_id,
-                            occupant.pid,
-                            occupant.tool,
-                            occupant
-                                .run
-                                .map_or_else(String::new, |run| format!(" {run}")),
-                            if occupant.claimed { " [CLAIMED]" } else { "" }
-                        );
+                        println!("{}", format_claim_who_line(&occupant, now_unix));
                     }
                 }
             }
@@ -920,6 +1231,9 @@ mod tests {
             run: Some("#1342".to_string()),
             started_at: 1,
             claimed: false,
+            tty: None,
+            active: None,
+            board_id: None,
         }
     }
 
@@ -936,10 +1250,10 @@ mod tests {
         assert_eq!(registry.claim("first", &key, false), Ok(()));
         assert_eq!(
             registry.claim("second", &key, false),
-            Err(ClaimRefusal::HeldBy(CheckoutOccupant {
+            Err(ClaimRefusal::HeldBy(Box::new(CheckoutOccupant {
                 claimed: true,
                 ..occupant("first")
-            }))
+            })))
         );
         drop(_connection_1);
         assert_eq!(registry.claim("second", &key, false), Ok(()));
@@ -1245,5 +1559,476 @@ mod tests {
         );
         assert!(lost.is_some_and(|notice| notice.contains("claim lost")));
         assert!(interrupted.load(Ordering::SeqCst));
+    }
+
+    /// #3542: interactive foreground launches register their resolved harness
+    /// name rather than a generic `"clud"`, while exclusive subcommands keep
+    /// their subcommand name and `claim = true`.
+    #[test]
+    fn checkout_presence_identity_uses_resolved_harness_for_interactive_sessions() {
+        use crate::args::Command;
+        use crate::backend::Backend;
+
+        for (harness, expected) in [
+            (Backend::Claude, "claude"),
+            (Backend::Codex, "codex"),
+            (Backend::Antigravity, "antigravity"),
+            (Backend::OpenCode, "opencode"),
+            (Backend::DeepSeek, "deepseek"),
+        ] {
+            assert_eq!(
+                checkout_presence_identity(None, harness),
+                (expected, None, false),
+                "interactive launch for {harness:?}"
+            );
+        }
+
+        assert_eq!(
+            checkout_presence_identity(
+                Some(&Command::Grind {
+                    url: Some("#3542".into()),
+                }),
+                Backend::Claude,
+            ),
+            ("grind", Some("#3542".into()), true)
+        );
+        assert_eq!(
+            checkout_presence_identity(
+                Some(&Command::Do {
+                    target: Some("fix bug".into()),
+                }),
+                Backend::Codex,
+            ),
+            ("do", Some("fix bug".into()), true)
+        );
+        assert_eq!(
+            checkout_presence_identity(
+                Some(&Command::Fix {
+                    url: Some("https://example.com/1".into()),
+                }),
+                Backend::Antigravity,
+            ),
+            ("fix", Some("https://example.com/1".into()), true)
+        );
+    }
+
+    /// #3542: age formatting covers seconds, minutes, hours, days, and unknown.
+    #[test]
+    fn format_age_renders_human_readable_durations() {
+        let now = 1_800_000_000;
+        assert_eq!(format_age(0, now), "unknown");
+        assert_eq!(format_age(now, now), "<1m");
+        assert_eq!(format_age(now - 59, now), "<1m");
+        assert_eq!(format_age(now - 12 * 60, now), "12m");
+        assert_eq!(format_age(now - (3 * 3600 + 40 * 60), now), "3h 40m");
+        assert_eq!(format_age(now - 3 * 3600, now), "3h");
+        assert_eq!(format_age(now - (6 * 86_400 + 21 * 3600), now), "6d 21h");
+        assert_eq!(format_age(now - 2 * 86_400, now), "2d");
+    }
+
+    /// #3542: idle unclaimed terminals never claim `"is also active"` or
+    /// `"(clud)"`; they surface harness, pid, age, optional tty, collapse
+    /// multiple idle entries cleanly, and point to `clud claim who`.
+    #[test]
+    fn format_presence_notices_collapses_idle_terminals_without_claiming_active() {
+        let now = 1_800_000_000;
+        let single_idle = CheckoutOccupant {
+            session_id: "clud-17388-1797821207".into(),
+            pid: 17_388,
+            tool: "claude".into(),
+            run: None,
+            started_at: now - (6 * 86_400 + 21 * 3600),
+            claimed: false,
+            tty: Some("pts/18".into()),
+            active: Some(false),
+            board_id: None,
+        };
+        let notices = format_presence_notices(std::slice::from_ref(&single_idle), now);
+        assert_eq!(notices.len(), 1);
+        let line = &notices[0];
+        assert!(
+            !line.contains("is also active in this checkout"),
+            "idle notice must not claim active: {line}"
+        );
+        assert!(
+            !line.contains("(clud)"),
+            "idle notice must show harness, not (clud): {line}"
+        );
+        assert!(
+            line.contains("1 other open terminal in this checkout (idle)"),
+            "{line}"
+        );
+        assert!(line.contains("claude"), "{line}");
+        assert!(line.contains("pid=17388"), "{line}");
+        assert!(line.contains("up 6d 21h"), "{line}");
+        assert!(line.contains("pts/18"), "{line}");
+        assert!(line.contains("clud claim who"), "{line}");
+
+        let many_idle = vec![
+            single_idle,
+            CheckoutOccupant {
+                session_id: "clud-17416-1797821207".into(),
+                pid: 17_416,
+                tool: "codex".into(),
+                run: None,
+                started_at: now - (2 * 86_400),
+                claimed: false,
+                tty: Some("pts/19".into()),
+                active: Some(false),
+                board_id: None,
+            },
+            CheckoutOccupant {
+                session_id: "clud-17417-1797821207".into(),
+                pid: 17_417,
+                tool: "antigravity".into(),
+                run: None,
+                started_at: now - 3600,
+                claimed: false,
+                tty: Some("pts/20".into()),
+                active: None,
+                board_id: None,
+            },
+            CheckoutOccupant {
+                session_id: "clud-2369915-1798165387".into(),
+                pid: 2_369_915,
+                tool: "opencode".into(),
+                run: None,
+                started_at: now - 300,
+                claimed: false,
+                tty: None,
+                active: Some(false),
+                board_id: None,
+            },
+        ];
+        let collapsed = format_presence_notices(&many_idle, now);
+        assert_eq!(collapsed.len(), 1);
+        let summary = &collapsed[0];
+        assert!(
+            !summary.contains("is also active in this checkout"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("4 other open terminals in this checkout (idle)"),
+            "{summary}"
+        );
+        // Newest-first ordering puts opencode (5m), antigravity (1h), codex (2d) first,
+        // and summarizes the 4th oldest entry as `+1 more`.
+        assert!(summary.contains("opencode pid=2369915 up 5m"), "{summary}");
+        assert!(
+            summary.contains("antigravity pid=17417 up 1h pts/20"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("codex pid=17416 up 2d pts/19"),
+            "{summary}"
+        );
+        assert!(summary.contains("+1 more"), "{summary}");
+        assert!(summary.contains("clud claim who"), "{summary}");
+    }
+
+    /// #3542: claimed and board-active sessions emit distinct individual
+    /// notices ahead of any collapsed idle summary.
+    #[test]
+    fn format_presence_notices_highlights_claimed_and_board_active_sessions() {
+        let now = 1_800_000_000;
+        let occupants = vec![
+            CheckoutOccupant {
+                session_id: "clud-100-1".into(),
+                pid: 100,
+                tool: "claude".into(),
+                run: None,
+                started_at: now - 7200,
+                claimed: false,
+                tty: Some("pts/1".into()),
+                active: Some(false),
+                board_id: None,
+            },
+            CheckoutOccupant {
+                session_id: "clud-200-2".into(),
+                pid: 200,
+                tool: "codex".into(),
+                run: None,
+                started_at: now - 600,
+                claimed: false,
+                tty: Some("pts/2".into()),
+                active: Some(true),
+                board_id: None,
+            },
+            CheckoutOccupant {
+                session_id: "clud-300-3".into(),
+                pid: 300,
+                tool: "grind".into(),
+                run: Some("#3542".into()),
+                started_at: now - 120,
+                claimed: true,
+                tty: Some("pts/3".into()),
+                active: Some(true),
+                board_id: None,
+            },
+        ];
+        let notices = format_presence_notices(&occupants, now);
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(
+            notices[0].contains("checkout is claimed by grind #3542"),
+            "{}",
+            notices[0]
+        );
+        assert!(notices[0].contains("pid=300"), "{}", notices[0]);
+        assert!(notices[0].contains("up 2m"), "{}", notices[0]);
+        assert!(notices[0].contains("pts/3"), "{}", notices[0]);
+        assert!(notices[0].contains("[CLAIMED]"), "{}", notices[0]);
+
+        assert!(
+            notices[1].contains("active session in this checkout: codex"),
+            "{}",
+            notices[1]
+        );
+        assert!(notices[1].contains("pid=200"), "{}", notices[1]);
+        assert!(notices[1].contains("up 10m"), "{}", notices[1]);
+        assert!(notices[1].contains("pts/2"), "{}", notices[1]);
+
+        assert!(
+            notices[2].contains("1 other open terminal in this checkout (idle)"),
+            "{}",
+            notices[2]
+        );
+        assert!(notices[2].contains("claude"), "{}", notices[2]);
+    }
+
+    /// #3542: `clud claim who` formats session id, pid, harness/run, age,
+    /// optional tty, and status (`[CLAIMED]`, `active`, or `idle`).
+    #[test]
+    fn format_claim_who_line_includes_harness_age_tty_and_status() {
+        let now = 1_800_000_000;
+        let idle = CheckoutOccupant {
+            session_id: "clud-17388-1797821207".into(),
+            pid: 17_388,
+            tool: "claude".into(),
+            run: None,
+            started_at: now - (6 * 86_400 + 21 * 3600),
+            claimed: false,
+            tty: Some("pts/18".into()),
+            active: Some(false),
+            board_id: None,
+        };
+        assert_eq!(
+            format_claim_who_line(&idle, now),
+            "clud-17388-1797821207 pid=17388 claude up 6d 21h pts/18 idle"
+        );
+
+        let active = CheckoutOccupant {
+            session_id: "clud-17416-1797821207".into(),
+            pid: 17_416,
+            tool: "codex".into(),
+            run: None,
+            started_at: now - 12 * 60,
+            claimed: false,
+            tty: None,
+            active: Some(true),
+            board_id: None,
+        };
+        assert_eq!(
+            format_claim_who_line(&active, now),
+            "clud-17416-1797821207 pid=17416 codex up 12m active"
+        );
+
+        let claimed = CheckoutOccupant {
+            session_id: "clud-17417-1797821207".into(),
+            pid: 17_417,
+            tool: "grind".into(),
+            run: Some("#3542".into()),
+            started_at: now - 300,
+            claimed: true,
+            tty: Some("ttys003".into()),
+            active: Some(false),
+            board_id: None,
+        };
+        assert_eq!(
+            format_claim_who_line(&claimed, now),
+            "clud-17417-1797821207 pid=17417 grind #3542 up 5m ttys003 [CLAIMED]"
+        );
+    }
+
+    /// #3542: wire compatibility — legacy `CheckoutOccupant` and
+    /// `CheckoutRequest::Present` JSON payloads omitting `tty` and `active`
+    /// deserialize cleanly.
+    #[test]
+    fn checkout_wire_types_deserialize_legacy_payloads_without_tty_or_active() {
+        let legacy_occupant = r#"{
+            "session_id": "clud-99-1700000000",
+            "pid": 99,
+            "tool": "clud",
+            "run": null,
+            "started_at": 1700000000,
+            "claimed": false
+        }"#;
+        let parsed: CheckoutOccupant = serde_json::from_str(legacy_occupant).unwrap();
+        assert_eq!(parsed.session_id, "clud-99-1700000000");
+        assert_eq!(parsed.pid, 99);
+        assert_eq!(parsed.tty, None);
+        assert_eq!(parsed.active, None);
+        assert_eq!(parsed.board_id, None);
+
+        let legacy_present = r#"{
+            "checkout_op": "present",
+            "checkout": {
+                "worktree": "/repo",
+                "common_git_dir": "/repo/.git"
+            },
+            "occupant": {
+                "session_id": "clud-99-1700000000",
+                "pid": 99,
+                "tool": "clud",
+                "run": null,
+                "started_at": 1700000000,
+                "claimed": false
+            }
+        }"#;
+        let req: CheckoutRequest = serde_json::from_str(legacy_present).unwrap();
+        assert!(matches!(
+            req,
+            CheckoutRequest::Present { occupant, .. }
+                if occupant.session_id == "clud-99-1700000000"
+                    && occupant.tty.is_none()
+                    && occupant.active.is_none()
+        ));
+    }
+
+    fn test_occupant(session_id: &str, pid: u32, tool: &str, started_at: u64) -> CheckoutOccupant {
+        CheckoutOccupant {
+            session_id: session_id.into(),
+            pid,
+            tool: tool.into(),
+            run: None,
+            started_at,
+            claimed: false,
+            tty: Some(format!("pts/{pid}")),
+            active: None,
+            board_id: None,
+        }
+    }
+
+    fn seeded_board_agents(now_ms: u64) -> super::super::board_agents::Agents {
+        use super::super::board_agents::{AgentUpdate, Agents};
+
+        let mut agents = Agents::default();
+        for (id, parent, wt) in [
+            ("clud-101-999999999-0", None, "/repo"),
+            ("clud-102-999999999-0", None, "/repo"),
+            ("clud-103-999999999-0", None, "/other-repo"),
+            (
+                "clud-104-999999999-0/explore-ab12",
+                Some("clud-104-999999999-0"),
+                "/repo",
+            ),
+            ("worker-alpha", None, "/repo"),
+        ] {
+            agents
+                .upsert(
+                    AgentUpdate {
+                        id: id.into(),
+                        parent: parent.map(str::to_string),
+                        worktree: Some(wt.into()),
+                        active: Some(true),
+                        ..AgentUpdate::default()
+                    },
+                    now_ms,
+                )
+                .unwrap();
+        }
+        agents.release("clud-102-999999999-0", now_ms + 10);
+        agents
+    }
+
+    /// #3542: daemon board enrichment marks occupants active only when a live,
+    /// non-idle board lease matches the occupant in the same canonical worktree.
+    #[test]
+    fn enrich_reply_activity_correlates_active_and_idle_board_leases() {
+        let now_ms = 1_000_000;
+        let mut agents = seeded_board_agents(now_ms);
+        let key = checkout("/repo");
+        let mut named = test_occupant("clud-105-1700000006", 105, "codex", 1_700_000_006);
+        named.board_id = Some("worker-alpha".into());
+        let mut reply = CheckoutReply::Who {
+            occupants: vec![
+                test_occupant("clud-101-1700000001", 101, "claude", 1_700_000_001),
+                test_occupant("clud-102-1700000002", 102, "codex", 1_700_000_002),
+                test_occupant("clud-103-1700000003", 103, "antigravity", 1_700_000_003),
+                test_occupant("clud-104-1700000004", 104, "claude", 1_700_000_004),
+                test_occupant("clud-10-1700000005", 10, "claude", 1_700_000_005),
+                named,
+            ],
+        };
+
+        let repo_key = super::super::board_location::normalize_worktree("/repo").1;
+        let active_in_repo = agents.active_ids_in_worktree(&repo_key, now_ms + 100);
+        enrich_reply_activity(&mut reply, Some(&key), |wt_key| {
+            if wt_key == repo_key {
+                active_in_repo.clone()
+            } else {
+                Vec::new()
+            }
+        });
+
+        let CheckoutReply::Who { occupants } = reply else {
+            panic!("expected Who reply");
+        };
+        assert_eq!(occupants[0].active, Some(true), "pid 101 active in /repo");
+        assert_eq!(occupants[1].active, Some(false), "pid 102 released -> idle");
+        assert_eq!(
+            occupants[2].active,
+            Some(false),
+            "pid 103 active only in /other-repo"
+        );
+        assert_eq!(
+            occupants[3].active,
+            Some(true),
+            "pid 104 active via child subagent in /repo"
+        );
+        assert_eq!(
+            occupants[4].active,
+            Some(false),
+            "pid 10 must not prefix-collide with pid 101"
+        );
+        assert_eq!(
+            occupants[5].active,
+            Some(true),
+            "explicit CLUD_BOARD_ID matches worker-alpha in /repo"
+        );
+    }
+
+    /// #3542: `WhoAll` enrichment matches each occupant against its own worktree.
+    #[test]
+    fn enrich_reply_activity_correlates_who_all_across_worktrees() {
+        let now_ms = 1_000_000;
+        let mut agents = seeded_board_agents(now_ms);
+        let mut who_all = CheckoutReply::WhoAll {
+            occupants: vec![
+                (
+                    checkout("/repo"),
+                    test_occupant("clud-101-1700000001", 101, "claude", 1_700_000_001),
+                ),
+                (
+                    checkout("/other-repo"),
+                    test_occupant("clud-103-1700000003", 103, "antigravity", 1_700_000_003),
+                ),
+            ],
+        };
+        let mut by_wt: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (wt_key, id, parent) in agents.active_cards_by_worktree(now_ms + 100) {
+            by_wt.entry(wt_key).or_default().push((id, parent));
+        }
+        enrich_reply_activity(&mut who_all, None, |wt_key| {
+            by_wt.get(wt_key).cloned().unwrap_or_default()
+        });
+        let CheckoutReply::WhoAll { occupants } = who_all else {
+            panic!("expected WhoAll reply");
+        };
+        assert_eq!(occupants[0].1.active, Some(true), "pid 101 active in /repo");
+        assert_eq!(
+            occupants[1].1.active,
+            Some(true),
+            "pid 103 active in /other-repo"
+        );
     }
 }

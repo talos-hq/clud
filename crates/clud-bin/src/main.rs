@@ -145,8 +145,12 @@ fn run(mut args: args::Args) {
     admit_provider_bridge(&args, launch.target);
     set_daemon_spawn_authority(&args);
     let foreground_client_lease = start_early_daemon(&args);
-    let foreground_checkout_presence =
-        start_checkout_presence(&args, foreground_client_lease.is_some(), &interrupted);
+    let foreground_checkout_presence = start_checkout_presence(
+        &args,
+        launch.target.effective_harness,
+        foreground_client_lease.is_some(),
+        &interrupted,
+    );
     compact_do_goal(&mut args, launch.target);
 
     // #569: the persistent daemon deliberately starts before this foreground
@@ -219,18 +223,14 @@ fn prepare_video_launch(args: &args::Args) {
 
 fn start_checkout_presence(
     args: &args::Args,
+    harness: backend::Backend,
     daemon_ready: bool,
     interrupted: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<daemon::ForegroundCheckoutPresence> {
     if args.dry_run {
         return None;
     }
-    let (tool, run, claim) = match args.command.as_ref() {
-        Some(args::Command::Grind { url }) => ("grind", url.clone(), true),
-        Some(args::Command::Do { target }) => ("do", target.clone(), true),
-        Some(args::Command::Fix { url }) => ("fix", url.clone(), true),
-        _ => ("clud", None, false),
-    };
+    let (tool, run, claim) = daemon::checkout_presence_identity(args.command.as_ref(), harness);
     if !daemon_ready {
         if claim {
             eprintln!("[clud] cannot claim checkout: daemon is unavailable; use a new worktree");

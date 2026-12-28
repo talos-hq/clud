@@ -616,6 +616,18 @@ pub(super) fn snapshot_repos() -> Vec<RepoOccupancy> {
     with_agents(|agents| agents.repos(&AgentFilter::default(), now_ms())).unwrap_or_default()
 }
 
+/// Snapshot active board card `(id, parent)` pairs for one canonical worktree
+/// key without extra I/O (used to annotate checkout-claim presence, #3542).
+pub(super) fn active_agents_in_worktree(worktree_key: &str) -> Vec<(String, String)> {
+    with_agents(|agents| agents.active_ids_in_worktree(worktree_key, now_ms())).unwrap_or_default()
+}
+
+/// Snapshot all active board card `(worktree_key, id, parent)` tuples without
+/// extra I/O (used to annotate `WhoAll` checkout-claim listings, #3542).
+pub(super) fn active_agents_by_worktree() -> Vec<(String, String, String)> {
+    with_agents(|agents| agents.active_cards_by_worktree(now_ms())).unwrap_or_default()
+}
+
 fn handle_repos(request: Request, method: &Method, url: &str) {
     if !matches!(method, Method::Get) {
         error(request, 405, "method_not_allowed", "use GET");
