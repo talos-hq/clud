@@ -94,9 +94,7 @@ def _is_forwarding_wrapper(rel_path: str, call: ast.Call) -> bool:
     return any(kw.arg is None for kw in call.keywords)
 
 
-def _check_run_calls(
-    rel_path: str, tree: ast.AST, lines: list[str]
-) -> list[TimeoutViolation]:
+def _check_run_calls(rel_path: str, tree: ast.AST, lines: list[str]) -> list[TimeoutViolation]:
     imported = _imported_ci_process_names(tree)
     violations: list[TimeoutViolation] = []
     for node in ast.walk(tree):
@@ -160,7 +158,10 @@ def _check_asyncio_communicate(
                         path=rel_path,
                         line=node.lineno,
                         rule="unbounded-communicate",
-                        detail="await proc.communicate() must be wrapped in asyncio.wait_for(..., timeout=...)",
+                        detail=(
+                            "await proc.communicate() must be wrapped in "
+                            "asyncio.wait_for(..., timeout=...)"
+                        ),
                     )
                 )
     return violations
@@ -184,7 +185,10 @@ def _check_serve_mcp_stderr_discard(
                             path=rel_path,
                             line=node.lineno,
                             rule="discarded-stderr",
-                            detail="serve_mcp.py discards gateway stderr instead of retaining a bounded tail",
+                            detail=(
+                                "serve_mcp.py discards gateway stderr instead of "
+                                "retaining a bounded tail"
+                            ),
                         )
                     )
     return violations
@@ -209,7 +213,11 @@ def iter_production_python_files(root: Path = ROOT) -> list[Path]:
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_PARTS)
         for name in sorted(files):
-            if name.endswith(".py") and not name.startswith("test_") and not name.endswith("_test.py"):
+            if (
+                name.endswith(".py")
+                and not name.startswith("test_")
+                and not name.endswith("_test.py")
+            ):
                 paths.append(Path(dirpath, name))
     return paths
 

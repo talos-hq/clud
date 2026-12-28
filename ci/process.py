@@ -8,9 +8,7 @@ from typing import Any
 from running_process import PIPE, CompletedProcess, RunningProcess
 
 
-def run(
-    *args: Any, timeout: int | float | None = None, **kwargs: Any
-) -> CompletedProcess[Any]:
+def run(*args: Any, timeout: int | float | None = None, **kwargs: Any) -> CompletedProcess[Any]:
     """Run a command while preserving `subprocess.run` capture semantics."""
     kwargs.setdefault(
         "text",

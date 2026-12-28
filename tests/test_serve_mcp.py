@@ -59,7 +59,9 @@ def test_gateway_startup_failure_surfaces_bounded_redacted_stderr(tmp_path: Path
     assert len(tail.encode("utf-8")) <= _STDERR_TAIL_LIMIT
 
 
-def test_mcp_communicate_bounded_kills_and_reaps_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mcp_communicate_bounded_kills_and_reaps_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def _run() -> tuple[object, str]:
         monkeypatch.setattr(mcp_server, "_CLI_API_INFO_TIMEOUT", 0.2)
         real_exec = asyncio.create_subprocess_exec

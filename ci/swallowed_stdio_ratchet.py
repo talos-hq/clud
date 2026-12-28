@@ -302,9 +302,7 @@ def collect_inventory(root: Path = ROOT) -> list[Hit]:
     return hits
 
 
-def evaluate_ratchet(
-    actual: dict[str, int], baseline: dict[str, int], label: str
-) -> list[str]:
+def evaluate_ratchet(actual: dict[str, int], baseline: dict[str, int], label: str) -> list[str]:
     errors: list[str] = []
     for path, count in sorted(actual.items()):
         expected = baseline.get(path, 0)
@@ -380,7 +378,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     failures = check_inventory(hits)
     if not failures:
-        print("swallowed_stdio_ratchet: OK (0 Python DEVNULL, 0 unreasoned Rust allows, ratchets matched).")
+        print(
+            "swallowed_stdio_ratchet: OK "
+            "(0 Python DEVNULL, 0 unreasoned Rust allows, ratchets matched)."
+        )
         return 0
     for msg in failures:
         print(msg, file=sys.stderr)

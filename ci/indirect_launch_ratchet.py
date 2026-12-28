@@ -218,7 +218,9 @@ def _scan_py_call(rel_path: str, node: ast.Call, locals_map: dict[str, str]) -> 
         return []
     found: list[Finding] = []
     if _has_shell_true(node):
-        found.append(Finding(rel_path, node.lineno, FindingKind.PY_SHELL_TRUE, f"{name}(shell=True)"))
+        found.append(
+            Finding(rel_path, node.lineno, FindingKind.PY_SHELL_TRUE, f"{name}(shell=True)")
+        )
     if node.args:
         arg0 = node.args[0]
         classified = _classify_py_argv(arg0)
@@ -226,7 +228,9 @@ def _scan_py_call(rel_path: str, node: ast.Call, locals_map: dict[str, str]) -> 
             classified = locals_map.get(arg0.id)
         if classified is not None:
             found.append(
-                Finding(rel_path, node.lineno, FindingKind.PY_INDIRECT_ARGV, f"{name}({classified})")
+                Finding(
+                    rel_path, node.lineno, FindingKind.PY_INDIRECT_ARGV, f"{name}({classified})"
+                )
             )
     return found
 
@@ -351,13 +355,16 @@ def _audit_tool_manifest_file(tool_name: str, tool_dir: Path) -> list[str]:
 
     manifest_path = tool_dir / "manifest.rs"
     if not manifest_path.is_file():
-        return [f"tools/{tool_name}: missing required manifest.rs implementing ToolManifest (#3554)"]
+        return [
+            f"tools/{tool_name}: missing required manifest.rs implementing ToolManifest (#3554)"
+        ]
     text = manifest_path.read_text(encoding="utf-8")
     masked = _rust_code_only(text)
     violations: list[str] = []
     if "ToolManifest for " not in masked or "fn render(" not in masked:
         violations.append(
-            f"tools/{tool_name}/manifest.rs: must implement ToolManifest with fn render(...) (#3554)"
+            f"tools/{tool_name}/manifest.rs: must implement ToolManifest "
+            "with fn render(...) (#3554)"
         )
     has_golden = (
         "#[test]" in text
@@ -382,11 +389,14 @@ def _audit_tool_client_file(tools_root: Path, rs_file: Path) -> list[str]:
                 violations.append(f"{rel}:{lineno}: `{ctor}` forbidden outside manifest.rs (#3554)")
         for method in RUST_ARGV_METHODS:
             if method in line:
-                violations.append(f"{rel}:{lineno}: `{method}` forbidden outside manifest.rs (#3554)")
+                violations.append(
+                    f"{rel}:{lineno}: `{method}` forbidden outside manifest.rs (#3554)"
+                )
         for escape in RUST_ESCAPE_IDENTS:
             if _contains_ident(line, escape):
                 violations.append(
-                    f"{rel}:{lineno}: raw argv escape hatch `{escape}` forbidden in tool clients (#3554)"
+                    f"{rel}:{lineno}: raw argv escape hatch `{escape}` "
+                    "forbidden in tool clients (#3554)"
                 )
     return violations
 
@@ -456,9 +466,7 @@ def collect_repo_findings(repo_root: Path = ROOT) -> list[Finding]:
     return findings
 
 
-def evaluate_ratchet(
-    actual: dict[str, int], baseline: dict[str, int], label: str
-) -> list[str]:
+def evaluate_ratchet(actual: dict[str, int], baseline: dict[str, int], label: str) -> list[str]:
     errors: list[str] = []
     for path, count in sorted(actual.items()):
         expected = baseline.get(path, 0)

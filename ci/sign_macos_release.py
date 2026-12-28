@@ -423,9 +423,7 @@ def sign_dist(dist_dir: Path, config: SigningConfig, tool_dir: Path) -> None:
         def sign_files(label: str, files: list[Path]) -> None:
             for path in files:
                 print(f"rcodesign: signing {label}:{path.name} as {config.identity}")
-                process.run(
-                    sign_command(rcodesign, p12, password, path), check=True, timeout=300
-                )
+                process.run(sign_command(rcodesign, p12, password, path), check=True, timeout=300)
 
         failures = []
         for wheel in macos_wheels(dist_dir):

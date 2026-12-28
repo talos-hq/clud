@@ -51,7 +51,9 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def run(command: list[str], *, timeout: int | float = 60, **kwargs: Any) -> process.CompletedProcess[Any]:
+def run(
+    command: list[str], *, timeout: int | float = 60, **kwargs: Any
+) -> process.CompletedProcess[Any]:
     log(f"  $ {' '.join(command)}")
     return process.run(command, check=True, timeout=timeout, **kwargs)
 
